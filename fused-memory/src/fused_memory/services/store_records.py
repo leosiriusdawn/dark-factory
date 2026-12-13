@@ -1,15 +1,20 @@
-"""How backend store records and store failures are rendered into fused-memory's dict and diagnostic shapes for ``services/memory_service.py::MemoryService``'s reads (``get_entity``, ``get_episodes``, ``search``)."""
+"""The deterministic Mem0 record reads, and how backend store records and store failures are rendered into fused-memory's dict and diagnostic shapes for ``services/memory_service.py::MemoryService``'s reads (``get_entity``, ``get_episodes``, ``search``)."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fused_memory.models.enums import SourceStore
+from fused_memory.models.scope import Scope
+from fused_memory.services.memory_metadata_policy import normalize_task_id_metadata
 from fused_memory.services.provider_billing import billing_source_of, classify_billing_exhaustion
 from fused_memory.utils.mem0_content_keys import mem0_payload_text
+
+if TYPE_CHECKING:
+    from fused_memory.backends.mem0_client import Mem0Backend
 
 logger = logging.getLogger(__name__)
 
@@ -273,3 +278,104 @@ def store_failure_diagnostics(
         # see the `project_id` Args note above.
         'project_id': project_id,
     }
+
+
+async def count_memories_by_metadata(
+    mem0: Mem0Backend,
+    project_id: str,
+    filters: dict,
+) -> int:
+    """Deterministic Mem0 count for the given metadata equality filters.
+
+    Use this when you need a reliable key-equality lookup instead of
+    semantic search — e.g. counting persistence markers or escalation
+    markers keyed by ``flag_id``.  Goes through ``Mem0Backend.count_by_metadata``
+    which talks to Qdrant's count API directly with a payload filter, so
+    the result is exact rather than top-N-bounded.
+
+    A ``task_id`` filter is normalized to str here too (task 2620
+    amendment), symmetric with the add_memory/add_system_record
+    write-side coercion — see ``normalize_task_id_metadata``'s
+    docstring. This protects a caller that queries with an int-typed
+    task_id filter (forgetting the str convention) against the
+    now-str-normalized data those write paths produce — it does NOT
+    retroactively make historical int-typed task_id values, or
+    anything written by a path that bypasses add_memory/
+    add_system_record, matchable. Qdrant's payload filter is
+    type-sensitive, so a str-coerced query can only ever match
+    str-typed stored data; reaching legacy int-typed rows needs a
+    separate backfill/migration, not this read-side coercion.
+    """
+    scope = Scope(project_id=project_id)
+    filters = dict(filters)
+    normalize_task_id_metadata(filters)
+    return await mem0.count_by_metadata(scope, filters)
+
+
+async def get_memories_by_metadata(
+    mem0: Mem0Backend,
+    project_id: str,
+    filters: dict,
+    limit: int = 1000,
+) -> list[dict]:
+    """Deterministic (non-semantic) enumeration of Mem0 memories matching *filters*.
+
+    Counterpart to ``count_memories_by_metadata``: where that returns only
+    an int, this returns the full list of matching memory dicts so callers
+    can inspect IDs, timestamps, and metadata for GC or pool-cap enforcement.
+
+    Goes through ``Mem0Backend.scroll_by_metadata`` which talks to Qdrant's
+    scroll API directly with a payload filter — NOT semantic search.  Using
+    semantic search for pool GC is the failure mode that caused the
+    stage2_cycle_summary pool to grow unboundedly (tasks 20e8c2f1, 45489c2b,
+    db2ea69e).
+
+    Returns a list of ``{'id', 'created_at', 'metadata'}`` dicts.
+
+    A ``task_id`` filter is normalized to str here too — see
+    ``count_memories_by_metadata`` above and ``normalize_task_id_metadata``'s
+    docstring (task 2620 amendment).
+
+    A Qdrant read-timeout is PROPAGATED (raises ``TimeoutError``), not
+    returned as ``[]`` — aligning with ``count_memories_by_metadata`` — and
+    is surfaced at the MCP boundary as ``{'error', 'error_type':
+    'TimeoutError'}`` via the ``@mcp_tool_errors`` decorator.
+    """
+    scope = Scope(project_id=project_id)
+    filters = dict(filters)
+    normalize_task_id_metadata(filters)
+    return await mem0.scroll_by_metadata(scope, filters, limit)
+
+
+async def get_memory_by_id(
+    mem0: Mem0Backend,
+    project_id: str,
+    memory_id: str,
+) -> dict | None:
+    """Raw Mem0 point-id read (content + full payload), non-semantic.
+
+    Fetches a single Mem0 record by its raw Qdrant point-id (the memory
+    UUID) via ``Mem0Backend.get_point_by_id`` — bypassing BOTH semantic
+    ranking (``search``) and metadata-equality filtering
+    (``count_memories_by_metadata`` / ``get_memories_by_metadata``). Distinct
+    from the fingerprint-only ``MemoryService.get_memory`` (which returns only
+    {category, agent_id, created_at} through the mem0 layer and raises on a
+    miss): this returns the full raw payload plus a ready-to-read content
+    string.
+
+    Returns ``{'id', 'content', 'metadata'}`` — where ``content`` is the
+    first non-empty string among the canonical
+    ``utils/mem0_content_keys.py::MEM0_CONTENT_KEYS``
+    (``data`` → ``memory`` → ``content``) and ``metadata`` is the FULL
+    unprocessed Qdrant payload — or ``None`` on a genuine not-found.
+
+    A Qdrant read-timeout is PROPAGATED (raises ``TimeoutError``), NOT
+    collapsed into ``None`` — so the caller can distinguish "memory
+    genuinely absent" from "backend timed out" (no-silent-fail invariant);
+    surfaced at the MCP boundary as ``{'error', 'error_type': 'TimeoutError'}``.
+    """
+    scope = Scope(project_id=project_id)
+    payload = await mem0.get_point_by_id(memory_id, scope)
+    if payload is None:
+        return None
+    return {'id': memory_id, 'content': mem0_payload_text(payload), 'metadata': payload}

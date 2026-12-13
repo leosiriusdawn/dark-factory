@@ -46,7 +46,7 @@ from shared.async_sqlite_base import (
 )
 from shared.sqlite_column_migration import add_column_if_missing
 
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_TTL,
     GROUNDS_ENUM,
     RECORD_KIND_ENTITY_STANDING_DECISION,
@@ -609,9 +609,9 @@ class ReconLedgerStore:
         kind is excluded from the ``expires_at < now`` DELETE arm in *both*
         branches, and instead — within the same transaction — every ACTIVE
         standing row past its ``expires_at`` is flipped to
-        :data:`~fused_memory.reconciliation.standing_decision_constants.STATE_EXPIRED`
+        :data:`~fused_memory.recon_state.standing_decision_constants.STATE_EXPIRED`
         with ``payload_json`` ``expiry_reason`` stamped
-        :data:`~fused_memory.reconciliation.standing_decision_constants.EXPIRY_REASON_TTL`.
+        :data:`~fused_memory.recon_state.standing_decision_constants.EXPIRY_REASON_TTL`.
         The flip is gated on ``state = active`` and so is idempotent — an
         already-expired standing row is neither re-stamped nor deleted. The
         expiry_reason stamp reuses :meth:`mark_addressed`'s per-row
@@ -798,11 +798,11 @@ class ReconLedgerStore:
 
         A standing decision records that a class of complaint about a specific
         entity — identified by ``grounds`` (a closed-enum value in
-        :data:`~fused_memory.reconciliation.standing_decision_constants.GROUNDS_ENUM`)
+        :data:`~fused_memory.recon_state.standing_decision_constants.GROUNDS_ENUM`)
         — has been investigated and dismissed, so future recon flags matching
         that (entity, grounds) can be filtered/annotated (γ/δ) rather than
         re-raised. The record kind is
-        :data:`~fused_memory.reconciliation.standing_decision_constants.RECORD_KIND_ENTITY_STANDING_DECISION`.
+        :data:`~fused_memory.recon_state.standing_decision_constants.RECORD_KIND_ENTITY_STANDING_DECISION`.
 
         **PK-slot mapping** (PRD Open Question 3, decided in α): the ledger PK
         is fixed at ``(project_id, record_kind, task_id, flag_type, run_id)``,
@@ -964,7 +964,7 @@ class ReconLedgerStore:
         ``flag_type=grounds``, ``run_id=entity_uuid``, plus the indexed
         ``entity_uuid`` column — so a streak row and its decision row share an
         identity a reader can join on, while the distinct record kind
-        (:data:`~fused_memory.reconciliation.standing_decision_constants.RECORD_KIND_ENTITY_SUPPRESSION_STREAK`)
+        (:data:`~fused_memory.recon_state.standing_decision_constants.RECORD_KIND_ENTITY_SUPPRESSION_STREAK`)
         keeps this write from touching the decision row's payload.
 
         Unlike the decision row, a streak row is HARD-DELETED by :meth:`gc` once

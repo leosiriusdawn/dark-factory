@@ -25,7 +25,9 @@ from shared.merge_evidence import (
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import tested_tree
+from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, plan_members
 from orchestrator.merge_lane.observation import (
     VerdictCapture,
     VerdictDeliveredTwice,
@@ -33,6 +35,7 @@ from orchestrator.merge_lane.observation import (
     skipped_facts,
     verdict_facts,
 )
+from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult, confirm_merge_verify_flake_suppressible
@@ -400,19 +403,34 @@ class TestObservationData:
 
         data = merge_observation_data(
             observation_id='obs-1', request_id='req-1', merge_commit='m1', tree=tree, facts=facts,
+            rule_plan=None,
         )
 
         assert data == {
             'observation_id': 'obs-1', 'request_id': 'req-1', 'merge_commit': 'm1',
-            'tree': tree.to_wire(), 'facts': facts.to_event_data(),
+            'tree': tree.to_wire(), 'facts': facts.to_event_data(), 'rule_plan': None,
         }
         assert VerdictFacts.from_event_data(data['facts']) == facts
+
+    def test_the_row_carries_the_rules_shadow_plan(self) -> None:
+        plan = plan_members(
+            Candidate('req-1', Kind.NEW), [Candidate('req-2', Kind.NEW)], start_rates(MergeEvidenceConfig()),
+            caps=Caps(max_fresh=12, max_total=24), scanning=False,
+        )
+
+        data = merge_observation_data(
+            observation_id='obs-1', request_id='req-1', merge_commit='m1', tree=None,
+            facts=skipped_facts(host='h'), rule_plan=plan,
+        )
+
+        assert data['rule_plan'] == plan.to_wire()
 
     def test_a_row_without_a_tree(self) -> None:
         facts = skipped_facts(host='h')
 
         data = merge_observation_data(
             observation_id='obs-2', request_id='req-2', merge_commit='m2', tree=None, facts=facts,
+            rule_plan=None,
         )
 
         assert data['tree'] is None

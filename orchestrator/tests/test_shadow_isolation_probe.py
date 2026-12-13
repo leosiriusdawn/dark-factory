@@ -15,7 +15,7 @@ import pytest
 import pytest_asyncio
 from _shadow_coordinator_doubles import build_coordinator, make_task
 from shared.cost_store import CostStore
-from shared.eval_lane import is_eval_fixture_task_id
+from shared.eval_lane import SHADOW_FIXTURE_ID_RE, is_eval_fixture_task_id
 
 from orchestrator.agents.roles import IMPLEMENTER, ROLES
 from orchestrator.agents.sandbox_dispatch import Backend
@@ -37,13 +37,20 @@ from orchestrator.evals.shadow_isolation import (
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
+from orchestrator.mcp import escalation_recorder
 from orchestrator.mcp_lifecycle import McpLifecycle
-from orchestrator.workflow import PER_INVOCATION_MCP_SERVERS, PLAN_TOOLS_MCP_SERVER
+from orchestrator.workflow import (
+    PER_INVOCATION_MCP_SERVERS,
+    PLAN_TOOLS_MCP_SERVER,
+    escalation_mcp_url,
+)
 from orchestrator.workflow_types import WorkflowState
 
 _SHADOW_ID = 'shadow_4242_0123456789abcdef0123456789abcdef'
 _IMPL = EvalConfig('probe', 'claude', 'sonnet', 'high')
 _SANDBOXED_ROLES = {role.name for role in ROLES.values() if role.sandboxed}
+# The shadow profile confines the steward eval leg although roles.py::STEWARD is unsandboxed.
+_PROBED_SANDBOXED_ROLES = _SANDBOXED_ROLES | {'steward'}
 
 
 def _landlock() -> Backend:
@@ -110,6 +117,19 @@ def _architect_eval_leg(legs: tuple[LegInvocation, ...]) -> LegInvocation:
     return leg
 
 
+def _steward_eval_leg(legs: tuple[LegInvocation, ...]) -> LegInvocation:
+    [leg] = [leg for leg in legs if leg.dispatch is LegDispatch.STEWARD_EVAL]
+    return leg
+
+
+def _gaps_of_dispatch(
+    legs: tuple[LegInvocation, ...], dispatch: LegDispatch,
+) -> list[IsolationGap]:
+    return [
+        finding.gap for finding in probe_isolation(legs).findings if finding.dispatch is dispatch
+    ]
+
+
 def test_the_built_shadow_implementer_leg_is_isolated(tmp_path: Path) -> None:
     legs = shadow_leg_invocations(_sandboxed_base(tmp_path), resolve_backend=_landlock)
 
@@ -127,6 +147,9 @@ def test_the_built_legs_cover_every_role_plus_the_architect_eval(tmp_path: Path)
 
     workflow_roles = sorted(leg.role for leg in legs if leg.dispatch is LegDispatch.WORKFLOW)
     assert workflow_roles == sorted(role.name for role in ROLES.values())
+    assert sorted(
+        (leg.dispatch, leg.role) for leg in legs if leg.dispatch is not LegDispatch.WORKFLOW
+    ) == [(LegDispatch.ARCHITECT_EVAL, 'architect'), (LegDispatch.STEWARD_EVAL, 'steward')]
     architect_eval = _architect_eval_leg(legs)
     assert architect_eval.role == 'architect'
     assert architect_eval.strict_mcp_config is True
@@ -138,9 +161,15 @@ def test_the_built_legs_cover_every_role_plus_the_architect_eval(tmp_path: Path)
 def test_the_built_legs_carry_only_per_invocation_mcp_servers(tmp_path: Path) -> None:
     legs = shadow_leg_invocations(_sandboxed_base(tmp_path), resolve_backend=_landlock)
 
-    assert all(leg.mcp_servers <= PER_INVOCATION_MCP_SERVERS for leg in legs)
+    assert all(
+        leg.mcp_servers <= PER_INVOCATION_MCP_SERVERS | leg.contained_servers for leg in legs
+    )
     assert _workflow_leg_for(legs, 'implementer').mcp_servers == {PLAN_TOOLS_MCP_SERVER}
     assert _architect_eval_leg(legs).mcp_servers == {PLAN_TOOLS_MCP_SERVER}
+    assert _steward_eval_leg(legs).contained_servers == {'escalation'}
+    assert all(
+        not leg.contained_servers for leg in legs if leg.dispatch is not LegDispatch.STEWARD_EVAL
+    )
 
 
 def test_a_shadow_leg_handed_the_production_mcp_lifecycle_is_live_mcp_server(
@@ -232,11 +261,11 @@ def test_a_sandbox_disabled_base_closes_the_shadow_probe(tmp_path: Path) -> None
     findings = probe_isolation(legs).findings
 
     assert {finding.gap for finding in findings} == {IsolationGap.SANDBOX_OFF}
-    assert {finding.role for finding in findings} == _SANDBOXED_ROLES
+    assert {finding.role for finding in findings} == _PROBED_SANDBOXED_ROLES
     assert _architect_eval_leg(legs).sandbox_modules is None
-    assert [
-        finding.gap for finding in findings if finding.dispatch is LegDispatch.ARCHITECT_EVAL
-    ] == [IsolationGap.SANDBOX_OFF]
+    assert _gaps_of_dispatch(legs, LegDispatch.ARCHITECT_EVAL) == [IsolationGap.SANDBOX_OFF]
+    assert _steward_eval_leg(legs).sandbox_modules is None
+    assert _gaps_of_dispatch(legs, LegDispatch.STEWARD_EVAL) == [IsolationGap.SANDBOX_OFF]
 
 
 def test_a_shadow_profile_leg_under_no_backend_is_sandbox_unwrapped(tmp_path: Path) -> None:
@@ -258,10 +287,49 @@ def test_no_backend_leaves_the_unsandboxed_legs_without_a_sandbox_gap(tmp_path: 
     findings = probe_isolation(legs).findings
 
     assert {finding.gap for finding in findings} == {IsolationGap.SANDBOX_UNWRAPPED}
-    assert {finding.role for finding in findings} == _SANDBOXED_ROLES
-    assert [
-        finding.gap for finding in findings if finding.dispatch is LegDispatch.ARCHITECT_EVAL
-    ] == [IsolationGap.SANDBOX_UNWRAPPED]
+    assert {finding.role for finding in findings} == _PROBED_SANDBOXED_ROLES
+    assert _gaps_of_dispatch(legs, LegDispatch.ARCHITECT_EVAL) == [IsolationGap.SANDBOX_UNWRAPPED]
+    assert _gaps_of_dispatch(legs, LegDispatch.STEWARD_EVAL) == [IsolationGap.SANDBOX_UNWRAPPED]
+
+
+def test_the_built_steward_eval_leg_is_isolated(tmp_path: Path) -> None:
+    legs = shadow_leg_invocations(_sandboxed_base(tmp_path), resolve_backend=_landlock)
+
+    leg = _steward_eval_leg(legs)
+    assert leg.role == 'steward'
+    assert leg.strict_mcp_config is True
+    assert leg.mcp_servers == {'escalation'}
+    assert leg.contained_servers == {'escalation'}
+    assert leg.memory_url == FM_NULL_SENTINEL_URL
+    assert leg.sandboxed_role is True
+    assert leg.sandbox_modules == ()
+    assert leg.sandbox_backend == 'landlock'
+    assert SHADOW_FIXTURE_ID_RE.fullmatch(leg.task_id)
+    assert leg.cwd == _workflow_leg_for(legs, 'implementer').cwd
+    assert _gaps_of_dispatch(legs, LegDispatch.STEWARD_EVAL) == []
+
+
+def test_a_steward_leg_on_the_live_escalation_server_is_live_mcp_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = _sandboxed_base(tmp_path)
+    live_entry = {'type': 'http', 'url': escalation_mcp_url(base.escalation)}
+    assert not escalation_recorder.is_recorder_entry(live_entry)
+    monkeypatch.setattr(
+        'orchestrator.evals.steward_shadow.recorder_server_entry',
+        lambda record_to, snapshot: live_entry,
+    )
+
+    legs = shadow_leg_invocations(base, resolve_backend=_landlock)
+
+    assert _steward_eval_leg(legs).contained_servers == frozenset()
+    [finding] = [
+        finding for finding in probe_isolation(legs).findings
+        if finding.dispatch is LegDispatch.STEWARD_EVAL
+    ]
+    assert finding.gap is IsolationGap.LIVE_MCP_SERVER
+    assert 'escalation' in finding.observed
+    assert shadow_isolation_available(base, resolve_backend=_landlock) is False
 
 
 def test_an_empty_probe_refuses_to_claim_isolation() -> None:

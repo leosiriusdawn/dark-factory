@@ -25,7 +25,7 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
-from fused_memory.reconciliation.recon_self_model import MCP_CALL_SIGNATURES
+from fused_memory.recon_state.recon_self_model import MCP_CALL_SIGNATURES
 from fused_memory.server.tools import create_mcp_server
 
 _PROJECT_ID = 'dark_factory'

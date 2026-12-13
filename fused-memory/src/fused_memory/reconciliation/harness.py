@@ -47,10 +47,10 @@ from fused_memory.models.scope import (
     configured_known_projects_map,
     configured_primary_root,
 )
+from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
-from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
     gc_run_config_dir,
@@ -135,8 +135,8 @@ from fused_memory.services.live_workflow_detector import (
     worktree_index_kwargs,
 )
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
 from fused_memory.utils.async_utils import ThreadStartError, run_to_completion_in_thread
+from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
@@ -1489,6 +1489,8 @@ class ReconciliationHarness:
             return FilteredTaskTree(unavailable_reason=TaskTreeUnavailableReason.non_absolute_project_root)
         try:
             tasks_data = await self.taskmaster.get_tasks(project_root=project_root)
+            if not isinstance(tasks_data, dict):
+                raise TypeError(f'get_tasks returned {type(tasks_data).__name__}, not dict')
             raw_count = len(tasks_data.get('tasks', []))
             filtered = filter_task_tree(tasks_data)
             # Anomaly predicate is intentionally narrow (task-985 policy): only the

@@ -65,17 +65,21 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 )
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
 from orchestrator.shadow_types import ShadowShape
+from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
 from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
+from orchestrator.verify_selection import SelectorMode
 
 logger = logging.getLogger(__name__)
 
@@ -1729,14 +1733,15 @@ class MergeDeepConfig(BaseModel):
                 f'depth_table depths must be >= 2 (depth 1 is the implicit '
                 f'else-row); offending rows: {too_shallow!r}'
             )
-        for column in ('min_pass_estimate', 'depth'):
-            unordered = [
-                later
-                for earlier, later in pairwise(table)
-                if getattr(later, column) >= getattr(earlier, column)
-            ]
+        descending = (
+            ('thresholds', [
+                later for earlier, later in pairwise(table)
+                if later.min_pass_estimate >= earlier.min_pass_estimate
+            ]),
+            ('depths', [later for earlier, later in pairwise(table) if later.depth >= earlier.depth]),
+        )
+        for label, unordered in descending:
             if unordered:
-                label = 'thresholds' if column == 'min_pass_estimate' else 'depths'
                 raise ValueError(
                     f'depth_table {label} must be strictly descending; offending '
                     f'rows: {unordered!r}'
@@ -4417,6 +4422,13 @@ class ShadowEvalConfig(BaseModel):
         default_factory=list,
         description='The candidates that also run end-to-end cells; each must be in candidates.',
     )
+    consequence_implementer: _CandidateName = Field(
+        default='implementer-opus-xhigh-control',
+        description=(
+            "The EvalConfig name of the incumbent implementer that executes a candidate "
+            "architect's plan in consequence leg 2, resolved by name when the leg runs."
+        ),
+    )
     max_concurrent: int = Field(default=1, ge=1, description='Cells running at once.')
     daily_budget_usd: float = Field(
         default=50.0,
@@ -4442,6 +4454,14 @@ class ShadowEvalConfig(BaseModel):
         description='Pairs below which a report line is UNDERPOWERED (provisional, PRD open question 2).',
     )
     seed: int = Field(default=0, description='Seed of the sampling RNG.')
+    stuck_active_hours: float = Field(
+        default=24.0, gt=0,
+        description=(
+            "Active hours (wall time less the time spent queued for a verify slot or "
+            "parked on a usage limit; running verify counts) after which a workflow "
+            "cell is ended as stuck; never shorter than production_work_limit_secs."
+        ),
+    )
 
     @model_validator(mode='after')
     def _listed_candidates_only(self) -> 'ShadowEvalConfig':
@@ -4460,6 +4480,73 @@ class ShadowEvalConfig(BaseModel):
 
     def sample_rate_for(self, candidate: str) -> float:
         return self.candidate_sample_rates.get(candidate, self.sample_rate)
+
+
+_MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
+
+
+def _production_work_limits(config: 'OrchestratorConfig') -> dict[str, float]:
+    """Each limit production applies to one task's work, in seconds, by config path.
+
+    A module's own verify timeouts are named by its prefix, and count only once
+    ``load_config`` has registered the module.
+    """
+    limits = {
+        'invocation_timeout': config.invocation_timeout,
+        'verify_command_timeout_secs': config.verify_command_timeout_secs,
+    }
+    if config.verify_cold_command_timeout_secs is not None:
+        limits['verify_cold_command_timeout_secs'] = config.verify_cold_command_timeout_secs
+    for name, secs in config.timeouts.model_dump().items():
+        limits[f'timeouts.{name}'] = secs
+    for prefix, module in config.module_configs_or_empty.items():
+        for name in _MODULE_VERIFY_TIMEOUTS:
+            if (secs := getattr(module, name)) is not None:
+                limits[f'{prefix}/orchestrator.yaml:{name}'] = secs
+    return limits
+
+
+def production_work_limit_secs(config: 'OrchestratorConfig') -> float:
+    """The longest limit production applies to the same work a shadow cell does."""
+    return max(_production_work_limits(config).values())
+
+
+def stuck_limit_shortfall(config: 'OrchestratorConfig') -> str | None:
+    """Why ``shadow_eval.stuck_active_hours`` is shorter than :func:`production_work_limit_secs`, or None when it is not."""
+    stuck_secs = config.shadow_eval.stuck_active_hours * 3600
+    if stuck_secs >= production_work_limit_secs(config):
+        return None
+    limits = _production_work_limits(config)
+    bound_by = max(limits, key=limits.__getitem__)
+    return (
+        f'shadow_eval.stuck_active_hours={config.shadow_eval.stuck_active_hours} '
+        f"({stuck_secs}s) is shorter than production's longest work limit, "
+        f'{bound_by}={limits[bound_by]}s. Raise shadow_eval.stuck_active_hours '
+        f'to at least {limits[bound_by] / 3600} hours.'
+    )
+
+
+@dataclass(frozen=True)
+class ModuleResolution:
+    """What a set of paths resolves to in the module registry."""
+
+    configs: list[ModuleConfig]
+    """One config per registered prefix the paths resolve to, in first-seen order."""
+    unconfigured: set[str]
+    """The top-level directory of each path no registered prefix covers."""
+
+
+def resolve_module_configs(config: 'OrchestratorConfig', paths: Sequence[str]) -> ModuleResolution:
+    """Resolve each of *paths* through ``config.for_module``, one config per registered prefix."""
+    by_prefix: dict[str, ModuleConfig] = {}
+    unconfigured: set[str] = set()
+    for path in paths:
+        module = config.for_module(path)
+        if module:
+            by_prefix[module.prefix] = module
+        else:
+            unconfigured.add(path.strip('/').split('/')[0])
+    return ModuleResolution(list(by_prefix.values()), unconfigured)
 
 
 def _prefix_shape_problem(prefix: str) -> str | None:
@@ -4659,7 +4746,8 @@ class OrchestratorConfig(BaseSettings):
     # Rollback switch only (task 6580, Leo ruling 2026-10-09): the merge
     # phase rebases and submits; the merge gate verifies every landing
     # (task 1724). True restores the advisory task-role re-verify of the
-    # rebased tip. OPERATIONS.md §"Config reload vs restart" (green tier).
+    # rebased tip, and stands the merge-phase strand sweep down (task 4589).
+    # OPERATIONS.md §"Config reload vs restart" (green tier).
     pre_merge_reverify: bool = Field(default=False)
     max_merge_retries: int = Field(default=3)
     inter_iteration_rebase: bool = Field(default=True)
@@ -5254,7 +5342,7 @@ class OrchestratorConfig(BaseSettings):
     # digest of the L0s this steward already concluded; 'resume' keeps one resumed
     # session across L0s (the shadow-eval comparison arm, task 5820). Behaviour:
     # orchestrator/src/orchestrator/steward.py::TaskSteward.
-    steward_session_mode: Literal['fresh_per_l0', 'resume'] = Field(default='fresh_per_l0')
+    steward_session_mode: StewardSessionMode = Field(default='fresh_per_l0')
 
     # ── Architect cost optimisations ────────────────────────────────────
     # Lever B — skip the revalidation architect call when the diff main has
@@ -5309,6 +5397,18 @@ class OrchestratorConfig(BaseSettings):
             'ignoring the ambient project .mcp.json. Code default False; a project opts in '
             'in its own yaml. EVAL_PROFILE sets it True so an eval agent cannot reach live '
             'escalation / task DB / fused-memory (task 4757).'
+        ),
+    )
+    claude_md_in_system_prompt: list[str] = Field(
+        default_factory=list,
+        description=(
+            'Dispatch roles (role.name) whose system prompt carries the session '
+            "directory's CLAUDE.md and ~/.claude/CLAUDE.md, with "
+            'CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 set so the CLI does not load them again. '
+            'Honoured by the TaskWorkflow, steward and deep-reviewer dispatches. The '
+            "default [] changes nothing. The collapsed key 'reviewer' is inert; use "
+            "'reviewer_comprehensive'. Composed in "
+            'shared/src/shared/claude_md_system_prompt.py (task 10454).'
         ),
     )
 
@@ -6362,6 +6462,8 @@ class OrchestratorConfig(BaseSettings):
     # When a no-module-config fallback verify's test slot runs nothing, True lets it
     # pass and False fails it as no_tests_ran; see docs/fallback-test-floor.md.
     verify_allow_no_tests_ran: bool = Field(default=False)
+    # Task-role pytest narrowing for tests-only diffs; see docs/tests-only-task-selection.md.
+    verify_task_tests_only_selection: SelectorMode = Field(default=SelectorMode.OFF)
 
     # Fused memory
     fused_memory: FusedMemoryConfig = Field(default_factory=FusedMemoryConfig)
@@ -6432,6 +6534,10 @@ class OrchestratorConfig(BaseSettings):
     # plans/priority-at-later-gates-prd.md). Nothing reads it yet.
     merge_pool: MergePoolConfig = Field(default_factory=MergePoolConfig)
 
+    # What the lane does with the evidence of a red batch (task 11051,
+    # plans/merge-pool-batches-prd.md 6.7): scanning, batch caps, checkpoints, rates.
+    merge_evidence: MergeEvidenceConfig = Field(default_factory=MergeEvidenceConfig)
+
     # The docs-only and comments-only merge gate (task 5411, docs/narrow-merge-gate.md). Off by default.
     narrow_merge_gate: NarrowMergeGateConfig = Field(default_factory=NarrowMergeGateConfig)
 
@@ -6496,6 +6602,9 @@ class OrchestratorConfig(BaseSettings):
 
     # Progress-age detector (task 3171).
     progress_age: ProgressAgeConfig = Field(default_factory=ProgressAgeConfig)
+
+    # Merge-phase strand sweep (task 4589).
+    merge_phase_strand: MergePhaseStrandConfig = Field(default_factory=MergePhaseStrandConfig)
 
     # Structured recovery-decision emission (task 3535, PRD D5). An absent
     # stanza in orchestrator.yaml yields the ENABLED-by-default instance —
@@ -6855,6 +6964,27 @@ class OrchestratorConfig(BaseSettings):
                 )
         return v
 
+    @field_validator('claude_md_in_system_prompt', mode='after')
+    @classmethod
+    def _warn_unknown_claude_md_roles(cls, v: list[str]) -> list[str]:
+        """WARN (never reject) on a role name no dispatch carries, as role_env_overrides does."""
+        live_role_names = KNOWN_ROLE_NAMES - RETIRED_ROLE_NAMES
+        for role_name in v:
+            if role_name in RETIRED_ROLE_NAMES:
+                logger.warning(
+                    'claude_md_in_system_prompt: retired role %r -- no dispatch site uses '
+                    'it, so this entry switches nothing on; remove it',
+                    role_name,
+                )
+            elif role_name not in live_role_names:
+                logger.warning(
+                    'claude_md_in_system_prompt: unrecognized role %r (known roles: %s) -- '
+                    'this entry switches nothing on; check for a typo',
+                    role_name,
+                    sorted(live_role_names),
+                )
+        return v
+
     @model_validator(mode='after')
     def _warn_billing_mode_route_disagreement(self) -> 'OrchestratorConfig':
         """WARN (never raise) when billing_mode disagrees with the key-carrying env routes.
@@ -6940,6 +7070,17 @@ class OrchestratorConfig(BaseSettings):
                 f'claimant_heartbeat_interval_secs={self.claimant_heartbeat_interval_secs} and '
                 f'claimant_liveness_ttl_secs={self.claimant_liveness_ttl_secs}: {violation}'
             )
+        return self
+
+    @model_validator(mode='after')
+    def _shadow_stuck_limit_covers_production(self) -> 'OrchestratorConfig':
+        """A shadow cell is never ended as stuck sooner than production would end the same work.
+
+        Module verify timeouts are registered after construction, so
+        ``evals/cell_run_limit.py::ActiveTimeLimit`` checks again at use.
+        """
+        if (shortfall := stuck_limit_shortfall(self)) is not None:
+            raise ValueError(shortfall)
         return self
 
     @model_validator(mode='after')
@@ -7779,6 +7920,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('merge_screen', MergeScreenConfig),
     # The merge pool's knobs (task 9933): every leaf hot, as merge_deep's are.
     _submodel_leaf_paths('merge_pool', MergePoolConfig),
+    # The merge evidence knobs (task 11051): every leaf read when it acts, so all hot.
+    _submodel_leaf_paths('merge_evidence', MergeEvidenceConfig),
     # The narrow merge gate (task 5411): read per merge verify, so its kill switch applies live.
     _submodel_leaf_paths('narrow_merge_gate', NarrowMergeGateConfig),
     # Verify-result cache (task 5652): read per verify decision, so green tier;
@@ -7869,6 +8012,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Flat field read at use by the brief, the EXECUTE cap and resolve_route off
         # the shared live object (task 5385), like pre_merge_reverify.
         'implementer_brief_variant',
+        # Read at each dispatch through invocation_scope off the shared live config (task 10454).
+        'claude_md_in_system_prompt',
         # EASY-backfill admission (task 3823 / PRD C7).  Explicit literals, not
         # a _submodel_leaf_paths group: these are FLAT top-level fields, not a
         # submodel.  Green-tier on purpose — PRD Open Q3 ships safety_factor
@@ -7938,6 +8083,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'progress_age.threshold_secs',
         'progress_age.escalated_threshold_secs',
         'progress_age.queue_wait_threshold_secs',
+        # Merge-phase strand sweep (task 4589): read on every stranded-reconcile pass.
+        'merge_phase_strand.enabled',
+        'merge_phase_strand.threshold_secs',
         # Loop-pass thresholds (+ the two crashloop-window params read live
         # per rotation; the misconfigured-guard params are a distinct
         # failure-mode family and stay restart-only)
@@ -7974,6 +8122,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'verify_cold_preprovision_command',
         # Read fresh off the config at each fallback verify; decides one verdict only.
         'verify_allow_no_tests_ran',
+        # Read fresh at each fallback task verify; decides that verify's pytest scope only.
+        'verify_task_tests_only_selection',
         # Per-land remote-green cross-check gate (task 2822, fix b) — green-tier
         # unlike its restart-only merge_verify_workspace/merge_verify_breadth
         # siblings: it only ever ADDS a second-opinion local verify, so flipping

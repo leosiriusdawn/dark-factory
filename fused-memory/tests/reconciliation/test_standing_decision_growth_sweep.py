@@ -18,14 +18,14 @@ import pytest_asyncio
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
-from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_GROWTH,
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     RECORD_KIND_ENTITY_STANDING_DECISION,
     STATE_ACTIVE,
     STATE_EXPIRED,
 )
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from fused_memory.reconciliation.standing_decision_growth_sweep import (
     ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY,
     ENTITY_STANDING_DECISION_GROWTH_SWEEP_ESCALATION_CATEGORY,

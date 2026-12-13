@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _orch_helpers import HermeticMcpSession
 from escalation.queue import EscalationQueue
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
@@ -139,7 +140,7 @@ async def test_illegal_transition_refusal_names_the_server_reported_transition(
     store.refusal = _illegal_transition('in-progress', 'pending')
 
     with pytest.raises(SetTaskStatusRejected) as info:
-        await scheduler.set_task_status(TID, 'pending')
+        await scheduler.set_task_status(TID, TaskStatus.PENDING)
 
     exc = info.value
     assert exc.error_code == 'illegal_transition'
@@ -155,7 +156,7 @@ async def test_refusal_without_from_status_renders_an_unknown_origin(
     store.refusal = {'success': False, 'error': 'something_unexpected'}
 
     with pytest.raises(SetTaskStatusRejected) as info:
-        await scheduler.set_task_status(TID, 'in-progress')
+        await scheduler.set_task_status(TID, TaskStatus.IN_PROGRESS)
 
     assert info.value.old_status is None
     assert info.value.attempted_transition == 'unknown -> in-progress'
@@ -169,7 +170,7 @@ async def test_terminal_exit_refusal_reports_the_row_already_terminal(
     scheduler = Scheduler(OrchestratorConfig(project_root=tmp_path), mcp_session=store)
 
     with pytest.raises(TerminalExitRejection) as info:
-        await scheduler.set_task_status(TID, 'pending')
+        await scheduler.set_task_status(TID, TaskStatus.PENDING)
 
     assert info.value.attempted_transition == 'done -> pending'
     assert info.value.row_already_terminal is True
@@ -182,7 +183,7 @@ async def test_generic_refusal_from_a_terminal_row_reports_the_row_already_termi
     store.refusal = _illegal_transition('done', 'pending')
 
     with pytest.raises(SetTaskStatusRejected) as info:
-        await scheduler.set_task_status(TID, 'pending')
+        await scheduler.set_task_status(TID, TaskStatus.PENDING)
 
     assert type(info.value) is SetTaskStatusRejected
     assert info.value.row_already_terminal is True
@@ -207,7 +208,7 @@ async def test_done_family_refusal_names_a_done_target(
     store.refusal = refusal
 
     with pytest.raises(SetTaskStatusRejected) as info:
-        await scheduler.set_task_status(TID, 'done')
+        await scheduler.set_task_status(TID, TaskStatus.DONE)
 
     assert info.value.target_status == 'done'
     assert info.value.attempted_transition == 'unknown -> done'

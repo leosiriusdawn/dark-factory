@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 from _flake_golden import merge_gate_deflake_description
+from _lane_episode_fakes import PYTEST_TIMEOUT_LINE, QUIET_WINDOW, STARVED_WINDOW
 from _offline_lane_red_path_fixtures import (
     COMMIT_SPAWNS,
     NINE,
@@ -220,6 +221,40 @@ async def test_scenario_26_a_first_clear_owes_debt_and_the_drain_files_its_owner
 
     assert [owner['id'] for owner in lane.store.deflake_tasks()] == [task['id']]
     assert lane.due() == []
+
+
+TIMED_OUT_A = Run(failed={A: PYTEST_TIMEOUT_LINE})
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+async def test_a_starved_harness_timeout_the_confirm_clears_is_recorded_and_owes_no_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, pressure=[STARVED_WINDOW.cpu_some_percent, 0.0])
+
+    cleared = await lane.advance(TIMED_OUT_A, GREEN_A)
+
+    assert cleared.detect is not None and cleared.detect.pressure == STARVED_WINDOW
+    assert cleared.outcome == {
+        'arm': 'confirmed', 'mode': 'narrowed', 'reproduced': [], 'cleared': [A], 'inconclusive': [],
+    }
+    assert [(row.verdict, row.call_site) for row in lane.rows(A)] == [('passes_in_isolation', 'offline_lane')]
+    assert lane.due() == []
+    assert effect_of(cleared)['debts_starved'] == [A]
+    assert offered(cleared) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+async def test_an_unstarved_harness_timeout_the_confirm_clears_owes_cleared_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, pressure=[QUIET_WINDOW.cpu_some_percent, 0.0])
+
+    cleared = await lane.advance(TIMED_OUT_A, GREEN_A)
+
+    assert cleared.detect is not None and cleared.detect.pressure == QUIET_WINDOW
+    [item] = lane.due()
+    assert (item.test_id, trigger_of(item)) == (A, DebtTrigger.cleared)
+    assert effect_of(cleared)['debts_starved'] == []
+    assert offered(cleared) == [(A, 'cleared')]
 
 
 @pytest.mark.asyncio

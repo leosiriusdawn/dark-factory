@@ -14,12 +14,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _measured_cli_results import MEASURED_ORG_DISABLED_403
+from _usage_gate_test_helpers import SCOPE
 from test_config_dir import PROBE_PREFIX, find_dead_pid, plant
 
 from shared.cli_invoke import AgentResult
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
+from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import (
     _LEGAL_TRANSITIONS,
     AccountPhase,
@@ -27,6 +29,7 @@ from shared.usage_gate import (
     IllegalTransitionError,
     UsageGate,
 )
+from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium
 
@@ -2969,3 +2972,107 @@ class TestDetectCapHitClassifyInvocationConsistency:
         assert result is True
         assert gate._accounts[0].near_cap is True
         assert gate._accounts[0].capped is False
+
+
+# ---------------------------------------------------------------------------
+# A park is a limit wait on the bound time ledger (shared.wait_ledger)
+# ---------------------------------------------------------------------------
+
+
+class _SpanWatchingLedger(TimeLedger):
+    """A TimeLedger that lists every span opened on it and signals the first."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.kinds: list[SpanKind] = []
+        self.opened = asyncio.Event()
+
+    def span(self, kind: SpanKind):
+        self.kinds.append(kind)
+        self.opened.set()
+        return super().span(kind)
+
+
+_PARK_DEADLINE_SECS = 5.0
+
+
+async def _park_then(ledger: _SpanWatchingLedger, clock: FakeClock, gate: UsageGate, **kwargs):
+    """Start before_invoke under *ledger*, and advance *clock* 30 s once its wait span opens."""
+    with bound_ledger(ledger):
+        parked = asyncio.create_task(gate.before_invoke(**kwargs))
+    # noqa: wall-clock-deadline — shared/tests cannot import wait_responsive; a hang guard on the span the gate opens as it parks  # debt: ticket tkt_0RVCE77JGW0CZGWPSFFZ00REB5
+    await asyncio.wait_for(ledger.opened.wait(), timeout=_PARK_DEADLINE_SECS)
+    clock.advance(30)
+    return parked
+
+
+class TestParksAreLimitWaits:
+    async def test_the_all_capped_park_is_a_limit_wait(self):
+        clock = FakeClock()
+        ledger = _SpanWatchingLedger(clock)
+        gate = make_gate(['a'])
+        acct = gate._accounts[0]
+        acct.capped = True
+        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
+
+        parked = await _park_then(ledger, clock, gate)
+        acct.capped = False
+        gate._open.set()
+        lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
+        clock.advance(4)
+
+        assert lease is not None and lease.token == 'fake-token-a'
+        assert (ledger.waited(), ledger.active()) == (30, 4)
+        assert set(ledger.kinds) == {SpanKind.LIMIT_WAIT}
+
+    async def test_the_scoped_park_is_a_limit_wait(self):
+        clock = FakeClock()
+        ledger = _SpanWatchingLedger(clock)
+        gate = make_gate(['a'])
+        async with gate.invoke_slot(scope=SCOPE) as slot:
+            slot.report(CapHit(
+                resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
+            ))
+        assert not gate.is_paused, 'a scope cap must leave the fleet open, or this is the all-capped park'
+
+        parked = await _park_then(ledger, clock, gate, scope=SCOPE)
+        gate._accounts[0].scope_caps[SCOPE].capped = False
+        gate._scope_waiter(SCOPE).set()
+        lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
+        clock.advance(4)
+
+        assert lease is not None and lease.token == 'fake-token-a'
+        assert (ledger.waited(), ledger.active()) == (30, 4)
+        assert set(ledger.kinds) == {SpanKind.LIMIT_WAIT}
+
+    async def test_a_call_that_does_not_park_records_nothing(self):
+        clock = FakeClock()
+        ledger = _SpanWatchingLedger(clock)
+        gate = make_gate(['a'])
+
+        with bound_ledger(ledger):
+            lease = await gate.before_invoke()
+
+        assert lease is not None
+        assert ledger.kinds == []
+
+    async def test_a_park_started_outside_a_binding_ends_as_before_and_reaches_no_ledger(self):
+        clock = FakeClock()
+        elsewhere = _SpanWatchingLedger(clock)
+        gate = make_gate(['a'])
+        acct = gate._accounts[0]
+        acct.capped = True
+        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
+
+        parked = asyncio.create_task(gate.before_invoke())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not parked.done(), 'with every account capped, before_invoke must park'
+        with bound_ledger(elsewhere):
+            clock.advance(30)
+            acct.capped = False
+            gate._open.set()
+            lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
+
+        assert lease is not None and lease.token == 'fake-token-a'
+        assert (elsewhere.kinds, elsewhere.waited()) == ([], 0)

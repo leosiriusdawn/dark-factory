@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from functools import partial
 from pathlib import Path
@@ -55,6 +55,7 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.cost_store import CostStore
 from shared.declared_checks import declared_checks
+from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
@@ -143,11 +144,27 @@ from orchestrator.config import (
     EscalationConfig,
     ModuleConfig,
     OrchestratorConfig,
+    resolve_module_configs,
 )
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
 from orchestrator.declared_scope_outcome import declared_scope_outcome
+from orchestrator.defect_record_writes import send_defect_events
 from orchestrator.defect_records import awaits_a_ruling
+from orchestrator.defect_tests import (
+    PlanCheckAction,
+    PlanCheckRecord,
+    PlanCheckSite,
+    declared_defects,
+    plan_check_action,
+    plan_check_applies,
+    plan_defect_declarations,
+    plan_reproduces_declared_defects,
+    recorded_retirements,
+    undelivered_plan_declarations,
+    vetoes_simple_path,
+)
+from orchestrator.defect_tests_config import DefectTestsMode
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     gate_mark_done_on_delivered_checks,
@@ -275,7 +292,6 @@ from orchestrator.review_defects import (
     reports_a_defect,
     review_defect_declarations,
     review_ruling_events,
-    send_defect_events,
     with_live_defect_records,
 )
 from orchestrator.review_inputs import gather_review_subject
@@ -335,7 +351,7 @@ from orchestrator.routing import (
     _config_key,
     resolve_route,
 )
-from orchestrator.routing_dispatch import plan_shape_fields
+from orchestrator.routing_dispatch import ceiling_spend_by_model, plan_shape_fields
 from orchestrator.scheduler import (
     BlastRadiusResult,
     SetTaskStatusRejected,
@@ -936,6 +952,9 @@ class _BriefingLike(Protocol):
     ) -> str: ...
     async def build_plan_schema_repair_prompt(
         self, task: dict, context: str | None = ...,
+    ) -> str: ...
+    async def build_defect_plan_repair_prompt(
+        self, task: dict, check: PlanCheck, context: str | None = ...,
     ) -> str: ...
     async def build_replan_prompt(
         self, task: dict, review_feedback: str, context: str | None = ...,
@@ -1646,18 +1665,6 @@ def _routing_inputs_digest(
     return hashlib.sha256(basis).hexdigest()[:16]
 
 
-def _trailing_24h_window() -> tuple[str, str]:
-    """Return ``(start_iso, end_iso)`` for the trailing-24h window ending now.
-
-    Mirrors the ``cutoff_24h_iso, now_iso`` pattern used by
-    ``harness.py``'s ``_enforce_cost_ceilings``/``digest.py``'s cost-stats
-    helper — kept as its own function here (rather than inlined) so
-    ``_invoke``'s ceiling-spend lookup reads as one call.
-    """
-    now = datetime.now(UTC)
-    return (now - timedelta(hours=24)).isoformat(), now.isoformat()
-
-
 def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> str:
     if charter_class is None:
         return detail
@@ -2050,17 +2057,12 @@ class TaskWorkflow:
         its declaration) composes the PARTIAL identity
         ``'/{session_id}/pid={pid}'``.  That string carries the ``/pid=``
         marker, so it passes ``escalation.pins._norm_id``'s shape guard and is
-        then compared whole as if it were KNOWN.  The ``plan.lock`` writer
-        deliberately does the OPPOSITE — it omits the key entirely when the
-        run id is unknown, so ``TaskGroundTruth`` resolves a fail-safe
-        ``None`` (see the :meth:`Artifacts.lock_plan` call site and the
-        ``Claimant`` docstring), and ``Harness._filing_claimant_run_id``
-        makes that same choice because it has no DB counterpart to match.
-        Task 3563 landed while deliberately leaving THIS side alone, so the
-        asymmetry is ratified and owned elsewhere.  Normalising it is the
-        follow-up's job; do not "fix" it by changing the plan.lock side to
-        match, and do not change it here — this side must keep matching the
-        DB stamp it composes.
+        then compared whole as if it were KNOWN.
+        ``Harness._filing_claimant_run_id`` deliberately does the OPPOSITE,
+        because it has no DB counterpart to match.  Task 3563 landed while
+        deliberately leaving THIS side alone, so the asymmetry is ratified and
+        owned elsewhere.  Normalising it is the follow-up's job; do not change
+        it here — this side must keep matching the DB stamp it composes.
 
         Both components are read via ``getattr`` because this sits on the
         ESCALATION-FILING path, which ``object.__new__(TaskWorkflow)`` test
@@ -2078,6 +2080,11 @@ class TaskWorkflow:
             getattr(self, 'session_id', None) or '',
             os.getpid(),
         )
+
+    @property
+    def claimant_run_id(self) -> str:
+        """This incarnation's claimant identity: the value its dispatch stamp writes, and the one ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease`` re-asserts over a late lease stamp."""
+        return self._filing_claimant_run_id
 
     @property
     def state(self) -> WorkflowState:
@@ -2132,7 +2139,7 @@ class TaskWorkflow:
         so the worktree is naturally preserved as γ₁'s observable signal.
         """
         self._enter_phase(WorkflowState.MERGE_DEFERRED)
-        await self.scheduler.set_task_status(self.task_id, 'merge-deferred')
+        await self.scheduler.set_task_status(self.task_id, TaskStatus.MERGE_DEFERRED)
         # Clear any requeue counter accumulated from prior failed attempts: the
         # task is workspace-green now, so those attempts are no longer relevant.
         # The harness's _handle_outcome_post only special-cases REQUEUED/DONE;
@@ -2177,7 +2184,7 @@ class TaskWorkflow:
         with merged provenance once the absorbing request lands.
         """
         self._enter_phase(WorkflowState.MERGE_DEFERRED)
-        await self.scheduler.set_task_status(self.task_id, 'merge-deferred')
+        await self.scheduler.set_task_status(self.task_id, TaskStatus.MERGE_DEFERRED)
         # Clear any requeue counter accumulated from prior failed attempts: the
         # task's work is structurally complete — its branch was absorbed — so
         # old retry counts are no longer relevant.  Mirrors _enter_merge_deferred.
@@ -3229,7 +3236,7 @@ class TaskWorkflow:
         # used to live here.
         # orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease refreshes the heartbeat from here on (task 10941).
         await self.scheduler.set_task_status(
-            self.task_id, 'in-progress',
+            self.task_id, TaskStatus.IN_PROGRESS,
             claimant_run_id=self._filing_claimant_run_id,
             heartbeat_at=datetime.now(UTC).isoformat(),
         )
@@ -3487,16 +3494,7 @@ class TaskWorkflow:
             elif self.initial_plan:
                 self.artifacts.write_plan(self.initial_plan)
                 self.artifacts.stamp_plan_provenance(self.session_id)
-                # run_id lets TaskGroundTruth compose a full
-                # shared.task_claimant.compose_claimant_run_id identity from
-                # this lock (task 3563).  lock_plan records os.getpid() in
-                # THIS process and we pass THIS session_id, so the resulting
-                # identity is byte-identical to the DB claimant stamp built
-                # from the same three components above.  Passed RAW, not
-                # `or ''` as the DB stamp does: a harness-less workflow must
-                # write no run_id key and degrade to a fail-safe unknown
-                # rather than to a well-shaped-but-wrong identity.
-                self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id)
+                self.artifacts.lock_plan(self.session_id)
                 self.plan = self.artifacts.read_plan()
                 logger.info(
                     f'Task {self.task_id}: using provided plan '
@@ -4248,7 +4246,9 @@ class TaskWorkflow:
         main but still runs the finalise tail, exactly as the inline tail did.
         Once the branch is final the deferred review suggestions are flushed,
         judged against the head the final review passed and its fork point from
-        main (task 8031).
+        main (task 8031). The completion record is written only once
+        :meth:`_finalise_merged_done` returns DONE, because a sha-less success
+        it cannot attribute, or a refused done write, ends BLOCKED (task 7245).
         """
         reviewed = await self._reviewed_tip()
         # MERGE (skip for eval mode — no merge into main)
@@ -4273,14 +4273,6 @@ class TaskWorkflow:
         # fresh stamp. Idempotent no-op when unstamped.
         await self._clear_merge_phase_entered()
 
-        # SUCCESS — write completion knowledge (best-effort after merge)
-        try:
-            await self._write_completion_to_memory()
-        except Exception as e:
-            logger.warning(
-                f'Task {self.task_id}: completion memory write failed '
-                f'(non-fatal): {e}'
-            )
         await self._flush_deferred_suggestions(reviewed)
         # Info leftovers are the exit finalizer's (_disposition_info_l0s), not a steward's.
         if self._pending_steward_l0s():
@@ -4288,7 +4280,16 @@ class TaskWorkflow:
         await self._await_steward_completion(
             escalation_id=None, wait=StewardWait.DRAIN_GRACE,
         )
-        return await self._finalise_merged_done()
+        outcome = await self._finalise_merged_done()
+        if outcome is WorkflowOutcome.DONE:
+            try:
+                await self._write_completion_to_memory()
+            except Exception as e:
+                logger.warning(
+                    f'Task {self.task_id}: completion memory write failed '
+                    f'(non-fatal): {e}'
+                )
+        return outcome
 
     async def _reviewed_tip(self) -> ReviewedTip:
         """The head the final review passed and its fork point, read before the merge: once the branch lands, main contains the head."""
@@ -4712,11 +4713,16 @@ class TaskWorkflow:
             return _defer
 
         self._enter_phase(WorkflowState.MERGE)
+        # The in-memory pre-enqueue stamp is written here at merge entry, so it
+        # covers the pre-loop git probes below, and again at each attempt. It is
+        # the signal of the self-redeploy coordinator and of the merge-phase
+        # strand sweep (task 4589).
+        self.scheduler.note_merge_phase_entered(self.task_id)
 
         # task 2991: write the durable merge-phase liveness stamp on merge
         # entry, BEFORE _check_scope_invariant, which reuses the returned
-        # metadata. (Distinct from the in-memory note_merge_phase_entered at the
-        # retry-loop top, which is the self-redeploy coordinator's signal.)
+        # metadata. (Distinct from the in-memory note_merge_phase_entered,
+        # written at merge entry and at each attempt.)
         _entry_metadata = await self._stamp_merge_phase_entered()
 
         # Tripwire (task 2505): plan.files must equal metadata.files by
@@ -4785,15 +4791,12 @@ class TaskWorkflow:
             return _r
 
         for _merge_attempt in range(self.config.max_merge_retries):
-            # task 2753: stamp the pre-enqueue MERGE-phase grace on the
-            # Scheduler at the TOP of the retry loop — this is the precise
-            # pre-enqueue window (Phase-1 rebase, and the rollback-only
-            # re-verify `pre_merge_reverify`, + Phase-2 submit, before
-            # register_and_enqueue_merge_request emits merge_queued). Re-stamps
-            # on each REQUEUED retry (each re-runs a vulnerable pre-enqueue
-            # window). The orchestrator self-redeploy
-            # coordinator reads this so a polite/force-fire restart does not
-            # cancel the workflow before it reaches the durable merge journal.
+            # task 2753: re-stamp the in-memory pre-enqueue MERGE-phase stamp
+            # (first written at merge entry, task 4589) at the top of every
+            # attempt: each REQUEUED retry opens a new pre-enqueue window
+            # (Phase-1 rebase, the rollback-only `pre_merge_reverify`, Phase-2
+            # submit) after the enqueue boundary cleared it. Read by the
+            # self-redeploy coordinator and the merge-phase strand sweep.
             # Cleared at the durable-enqueue boundary in _submit_to_merge_queue
             # and defensively in the harness _run_slot finally.
             self.scheduler.note_merge_phase_entered(self.task_id)
@@ -5265,22 +5268,14 @@ class TaskWorkflow:
         mods = modules if modules is not None else self.modules
         if not mods:
             return []
-        seen: dict[str, ModuleConfig] = {}
-        missing: set[str] = set()
-        for m in mods:
-            mc = self.config.for_module(m)
-            if mc:
-                seen[mc.prefix] = mc
-            else:
-                prefix = m.strip('/').split('/')[0]
-                missing.add(prefix)
-        if missing:
+        resolved = resolve_module_configs(self.config, mods)
+        if resolved.unconfigured:
             logger.warning(
                 'Task %s: subprojects without orchestrator.yaml: %s — '
                 'these will use global verification config',
-                self.task_id, missing,
+                self.task_id, resolved.unconfigured,
             )
-        return list(seen.values())
+        return resolved.configs
 
     def _maybe_warn_missing_escalation(self, role_name: str) -> None:
         """Emit a single WARNING when an escalation-capable role is invoked without a queue."""
@@ -6008,7 +6003,7 @@ class TaskWorkflow:
         cancellation signal CX-1 requires be caught only in ``run()``.
         """
         try:
-            await self.scheduler.set_task_status(self.task_id, 'pending')
+            await self.scheduler.set_task_status(self.task_id, TaskStatus.PENDING)
         except TerminalExitRejection as exc:
             self._note_exit_status_write('pending', None)
             return self._observed_terminal_outcome(exc.old_status)
@@ -6066,7 +6061,7 @@ class TaskWorkflow:
                     f'Task {self.task_id}: plan.lock is held by session {lock_owner!r}, '
                     f'skipping architect — requeuing to avoid duplicate execution'
                 )
-                await self.scheduler.set_task_status(self.task_id, 'pending')
+                await self.scheduler.set_task_status(self.task_id, TaskStatus.PENDING)
                 return WorkflowOutcome.REQUEUED
             # Lock was stale and cleared.  Decide what to keep:
             #  - provenance-stamped or finalized → a complete plan from a prior
@@ -6232,19 +6227,24 @@ class TaskWorkflow:
             build_prompt = build_fresh_prompt
 
         if before_plan is None:
+            check = partial(self._validate_prerequisites_or_block, 'initial plan')
             if outcome := await self._run_architect_for_plan(build_prompt):
                 return outcome
-            if outcome := await self._validate_prerequisites_or_block('initial plan'):
+            if outcome := await check():
+                return outcome
+            if outcome := await self._gate_plan_on_declared_defects(
+                PlanCheckSite.PLAN, 'initial plan', revalidate=check,
+            ):
                 return outcome
         elif outcome := await self._revise_plan_keeping_done_steps(
             before_plan, build_prompt, revalidation_changed_files, text_drift,
         ):
             return outcome
 
-        # Stamp provenance and acquire lock (run_id — task 3563; see _drive)
+        # Stamp provenance and acquire lock
         applied = await self._write_back_premise_corrections()
         await self._stamp_architect_plan(finalized_before_invoke, applied=applied)
-        self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id)
+        self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
         if revalidation and self.event_store:
@@ -6603,12 +6603,13 @@ class TaskWorkflow:
         self, before: dict, build_prompt: PromptBuilder,
         changed_files: list[str], text_drift: TaskTextDrift | None,
     ) -> WorkflowOutcome | None:
-        """Until β and the prerequisite check pass, every exit puts *before* back, so the next dispatch revalidates under β instead of taking the completion pass or fresh-plan branch."""
+        """Until β, the prerequisite check and the declared-defect plan check pass, every exit puts *before* back, so the next dispatch revalidates under β instead of taking the completion pass or fresh-plan branch."""
+        check = partial(self._check_revised_plan, before, changed_files, text_drift)
         try:
             outcome = (
                 await self._run_architect_for_plan(build_prompt)
-                or await self._enforce_done_step_integrity(before, changed_files, text_drift)
-                or await self._validate_prerequisites_or_block('initial plan')
+                or await check()
+                or await self._gate_plan_on_declared_defects(PlanCheckSite.PLAN, 'initial plan', revalidate=check)
             )
         except BaseException:
             self._restore_plan_under_exception(before)
@@ -6616,6 +6617,15 @@ class TaskWorkflow:
         if outcome is not None:
             self._restore_plan(before)
         return outcome
+
+    async def _check_revised_plan(
+        self, before: dict, changed_files: list[str], text_drift: TaskTextDrift | None,
+    ) -> WorkflowOutcome | None:
+        """β, then the prerequisite check, over the plan an architect pass left on the revalidation branch."""
+        return (
+            await self._enforce_done_step_integrity(before, changed_files, text_drift)
+            or await self._validate_prerequisites_or_block('initial plan')
+        )
 
     def _restore_plan_under_exception(self, before: dict) -> None:
         """Restore *before* while another exception propagates, logging a restore failure instead of raising it over that exception."""
@@ -6936,6 +6946,17 @@ class TaskWorkflow:
         signal the caller should fall through to the architect path."""
         assert self.artifacts is not None and self.worktree is not None
 
+        # Enforce sends a plan that misses a declared defect to the architect
+        # path, whose own plan check repairs or blocks it (PRD I5).
+        await self._deliver_plan_declarations()
+        record = await self._check_plan(PlanCheckSite.REVALIDATION_SKIP, repaired=False)
+        if record is not None and record.action is PlanCheckAction.FALL_THROUGH:
+            logger.info(
+                'Task %s: revalidation skip declined — the plan does not reproduce declared defects %s',
+                self.task_id, list(record.check.defect_refs),
+            )
+            return None
+
         # Re-derive modules from plan files; if scope grew, ask scheduler
         # to expand the lock. Denial means a sibling task holds an
         # overlapping module — fall through to the architect path which
@@ -6967,7 +6988,7 @@ class TaskWorkflow:
         # Acquire plan lock (the architect path also does this; the eval
         # path skips it entirely).  If another session holds the lock,
         # fall through to the architect path which has its own retry logic.
-        if not self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id):
+        if not self.artifacts.lock_plan(self.session_id):
             logger.info(
                 'Task %s: revalidation skip declined — plan.lock contended',
                 self.task_id,
@@ -7016,6 +7037,10 @@ class TaskWorkflow:
         SIMPLE_TASK dispatch has demonstrably exhausted its turn cap
         (``_stamp_simple_saturated``), the "simple" label is retired and every
         subsequent dispatch takes the full architect path.
+
+        ``vetoes_simple_path`` is the defect-test runtime veto (task 7052): in
+        enforce, a task with an open declared defect takes the architect path,
+        whose plan check can repair or block its plan.
         """
         metadata = self.task.get('metadata') or {}
         return (
@@ -7025,6 +7050,7 @@ class TaskWorkflow:
             and not metadata.get('force_full_path')
             and is_declared_simple_task(self.task)
             and not RoutingState.from_metadata(metadata).simple_saturated
+            and not vetoes_simple_path(self.config.defect_tests.mode, declared_defects(metadata))
         )
 
     async def _run_simple_task(self) -> WorkflowOutcome | None:
@@ -7139,7 +7165,7 @@ class TaskWorkflow:
                 self.task_id, exc,
             )
             return None
-        self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id)
+        self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
         # A conflict means the scheduler already re-pended the row and
@@ -7154,6 +7180,12 @@ class TaskWorkflow:
                 'SIMPLE_TASK plan expansion',
             )
 
+        # The delivery is the only path by which SIMPLE_TASK's plan
+        # declarations reach the task. The check is recorded only: enforce
+        # keeps a task with an open defect off this path in
+        # _should_run_simple_task.
+        await self._deliver_plan_declarations()
+        await self._check_plan(PlanCheckSite.SIMPLE_TASK, repaired=False)
         await self._stamp_optimistic_path('simple_task')
 
         if self.event_store:
@@ -7209,13 +7241,16 @@ class TaskWorkflow:
 
         A NARROW single-key merge write, mirroring ``_stamp_simple_saturated``
         below (task 3579).  Both call sites stamp immediately after
-        ``_reconcile_plan_scope``, whose lock refinement persists the refined
-        ``metadata.files`` backend-only and never refreshes
-        ``self.task['metadata']`` — so writing the whole in-memory blob at
-        shallow-merge mode would re-assert the stale dispatch-time ``files``
-        over the value just persisted, reverting the task's scope.  A payload
-        holding only ``optimistic_path`` cannot clobber a sibling key under
-        any merge mode.
+        ``_reconcile_plan_scope``, which can persist ``metadata.files`` by two
+        routes.  A lock refinement (a module-set change) persists it inside the
+        scheduler's ``handle_blast_radius_expansion`` and leaves
+        ``self.task['metadata']`` holding the stale dispatch-time ``files``;
+        the heal route, ``_heal_metadata_files_if_diverged`` (task 3113),
+        writes through ``_write_metadata_files``, which refreshes the in-memory
+        mirror once the write lands.  After a lock refinement, writing the
+        whole in-memory blob would re-assert the stale ``files`` over the value
+        just persisted, reverting the task's scope.  A payload holding only
+        ``optimistic_path`` cannot clobber a sibling key under any merge mode.
         """
         try:
             await self.scheduler.update_task(
@@ -7351,6 +7386,116 @@ class TaskWorkflow:
             self.task_id,
         )
         return False
+
+    async def _live_defect_metadata(self) -> tuple[dict, bool]:
+        """The task's defect metadata, and whether it was read live rather than from the dispatch snapshot."""
+        task, live = await self._read_task_defect_records()
+        metadata = task.get('metadata')
+        return (metadata if isinstance(metadata, dict) else {}), live
+
+    async def _deliver_plan_declarations(self) -> None:
+        """Copy the plan's closures and retirements that the task's records lack to the task, in every mode.
+
+        A contract write, not a gate: it is the only path by which an
+        architect's or SIMPLE_TASK's declare_not_reproducible,
+        declare_withdrawn and retire_defect_test reach the task.
+        """
+        assert self.artifacts is not None
+        metadata, _ = await self._live_defect_metadata()
+        undelivered = undelivered_plan_declarations(
+            plan_defect_declarations(self.artifacts.read_plan()),
+            declared_defects(metadata), recorded_retirements(metadata),
+        )
+        if undelivered:
+            await send_defect_events(
+                self.scheduler.dispatch_tool, project_root=str(self.config.project_root),
+                task_id=self.task_id, events=undelivered,
+            )
+
+    async def _check_plan(self, site: PlanCheckSite, *, repaired: bool) -> PlanCheckRecord | None:
+        """Check the plan against the task's defect records (PRD I5) and emit the ``defect_plan_check`` record.
+
+        None when the mode is off or the check has nothing to say. A check
+        that could only read the dispatch snapshot says so on its record and
+        does not act.
+        """
+        assert self.artifacts is not None
+        settings = self.config.defect_tests
+        if settings.mode is DefectTestsMode.OFF:
+            return None
+        plan = self.artifacts.read_plan()
+        metadata, live = await self._live_defect_metadata()
+        defects = declared_defects(metadata)
+        if not plan_check_applies(plan, defects):
+            return None
+        check = plan_reproduces_declared_defects(plan, defects)
+        repairs_total = self.artifacts.get_defect_plan_repairs_total()
+        action = plan_check_action(
+            check, mode=settings.mode, site=site, repairs_total=repairs_total,
+            max_repairs=settings.max_plan_repairs, repaired=repaired, live_records=live,
+        )
+        record = PlanCheckRecord(
+            site=site, mode=settings.mode, check=check, action=action,
+            repairs_total=repairs_total, live_records=live,
+        )
+        if self.event_store:
+            self.event_store.emit(
+                EventType.defect_plan_check, task_id=self.task_id, phase='plan', data=record.event_data(),
+            )
+        return record
+
+    async def _gate_plan_on_declared_defects(
+        self, site: PlanCheckSite, context: str, *,
+        revalidate: Callable[[], Awaitable[WorkflowOutcome | None]],
+    ) -> WorkflowOutcome | None:
+        """The I5 plan gate at a plan or replan site: None lets the plan proceed, else the outcome that ends planning.
+
+        A refused plan gets at most one repair pass, held to *revalidate* (the
+        site's own post-architect checks) and then checked again. The plan's
+        declarations are delivered before each check.
+        """
+        repaired = False
+        while True:
+            await self._deliver_plan_declarations()
+            record = await self._check_plan(site, repaired=repaired)
+            if record is None or record.action is PlanCheckAction.PROCEED:
+                return None
+            if record.action is not PlanCheckAction.REPAIR:
+                return await self._block_on_plan_check(record, context)
+            if outcome := await self._repair_defect_plan(record.check):
+                return outcome
+            if outcome := await revalidate():
+                return outcome
+            repaired = True
+
+    async def _repair_defect_plan(self, check: PlanCheck) -> WorkflowOutcome | None:
+        """One architect pass over the plan *check* refused, routed as a first pass is; None once it left a confirmed plan with steps.
+
+        The refused plan is reopened first, so only the repair's own
+        ``confirm_plan`` completes it: otherwise a repair run that failed
+        would be salvaged as the refused plan's confirmation. The repair is
+        counted before it runs, so a run that dies mid-repair still spends
+        the task-lifetime allowance. A repair that ends in a requeue (a
+        provider 5xx) is refunded: it never got to answer *check*.
+        """
+        assert self.artifacts is not None
+        spent = self.artifacts.get_defect_plan_repairs_total()
+        self.artifacts.set_review_counters(defect_plan_repairs_total=spent + 1)
+        self.artifacts.reopen_plan()
+        live_task = await self._task_with_live_defect_records()
+        build_prompt = partial(self.briefing.build_defect_plan_repair_prompt, live_task, check)
+        outcome = await self._run_architect_for_plan(build_prompt)
+        if outcome is WorkflowOutcome.REQUEUED:
+            self.artifacts.set_review_counters(defect_plan_repairs_total=spent)
+        return outcome
+
+    async def _block_on_plan_check(self, record: PlanCheckRecord, context: str) -> WorkflowOutcome:
+        refs = ', '.join(record.check.defect_refs)
+        return await self._mark_blocked(
+            f'Planning refused ({context}): the plan does not reproduce declared defects '
+            f'{refs} ({record.check.outcome})',
+            detail=json.dumps(record.event_data(), indent=2),
+        )
 
     async def _read_fresh_backend_metadata(
         self,
@@ -9086,7 +9231,7 @@ class TaskWorkflow:
         return WorkflowOutcome.BLOCKED
 
     async def _persist_blocked_row(
-        self, *, why: str, status: str = 'blocked',
+        self, *, why: str, status: TaskStatus = TaskStatus.BLOCKED,
     ) -> WorkflowOutcome | None:
         """Durably write the park *status* for a non-escalating terminal exit.
 
@@ -9763,7 +9908,7 @@ class TaskWorkflow:
                             detail=info.get('detail', ''),
                             category='infra_issue',
                             escalate_to_human=True,
-                            block_status='infra-hold',
+                            block_status=TaskStatus.INFRA_HOLD,
                         )
                     if self._inherited_break_info is not None:
                         return await self._block_on_inherited_break(
@@ -9854,7 +9999,7 @@ class TaskWorkflow:
                         requeue_cause=triage.requeue_cause,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
-            self.metrics.review_rounds += (ReviewRoundCounts.of(reviews),)
+            self.metrics.review_rounds += (ReviewRoundCounts.of(reviews, review_tree_hash),)
             await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
             if not reviews.has_blocking_issues:
                 reviews = await self._scope_review_suggestions(
@@ -9931,6 +10076,12 @@ class TaskWorkflow:
                     # the reviews-amend archive + set_review_counters above.
                     pre_amendment_head = await self._get_head_commit()
                     amend_ok = await self._amend(in_scope, amendment_round)
+                    if not amend_ok and self.escalation_queue is None:
+                        return await self._mark_blocked(
+                            'The suggestion amendment overwrote the plan, and '
+                            'there is no escalation queue to resolve it',
+                            detail=reviews.format_for_escalation(),
+                        )
                     if not amend_ok:
                         return WorkflowOutcome.ESCALATED
                     self.metrics.amendment_rounds += 1
@@ -10031,7 +10182,12 @@ class TaskWorkflow:
                     'Architect replan produced no valid steps',
                     detail=f'Replan content:\n{clip_document(plan_dump)}',
                 )
-            if outcome := await self._validate_prerequisites_or_block('replan'):
+            check = partial(self._validate_prerequisites_or_block, 'replan')
+            if outcome := await check():
+                return outcome
+            if outcome := await self._gate_plan_on_declared_defects(
+                PlanCheckSite.REPLAN, 'replan', revalidate=check,
+            ):
                 return outcome
             self.artifacts.stamp_plan_provenance(
                 self.session_id, task_text_fp=stamped_fp, base_commit=stamped_base,
@@ -12976,7 +13132,9 @@ class TaskWorkflow:
         """Feed review feedback back to architect for re-planning.
 
         The architect answers reviewer findings, which are judged against every
-        ruling, so it is shown every ruling however recently the plan was confirmed.
+        ruling, so it is shown every ruling however recently the plan was confirmed,
+        and the task's live defect records, so a defect this review just declared
+        is one the replan can reproduce.
         """
         assert self.worktree is not None and self.artifacts is not None
         self.plan = self.artifacts.read_plan()
@@ -12984,7 +13142,7 @@ class TaskWorkflow:
 
         async def build_prompt() -> str:
             return await self.briefing.build_replan_prompt(
-                self.task, feedback,
+                await self._task_with_live_defect_records(), feedback,
                 rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
             )
 
@@ -14852,7 +15010,7 @@ class TaskWorkflow:
 
         # Block each failer: set status blocked and submit an L1.
         for r in failers:
-            await self.scheduler.set_task_status(r.member_id, 'blocked')
+            await self.scheduler.set_task_status(r.member_id, TaskStatus.BLOCKED)
             if self.escalation_queue:
                 from escalation.models import Escalation
                 # Copy the base train_state and override failing_member to the
@@ -15530,37 +15688,6 @@ class TaskWorkflow:
             'CLAUDE_SPAWN_PARENT_ID': parent_id,
         }
 
-    async def _ceiling_spend_by_model(self) -> dict[str, float]:
-        """Trailing-24h USD spend per model carrying a configured
-        ``routing.per_model_daily_ceiling_usd`` entry (PRD adaptive-model-
-        routing, task ε invariant 6).
-
-        Queried ONLY for ceiling'd models, and only when a cost_store is
-        wired — empty at stock config (no ceilings configured), so zero
-        cost_store reads fire and byte-equivalence (invariant 3) holds.
-        Best-effort per model: a query failure for one model is logged and
-        that model is simply omitted from the result — ``resolve_route``
-        then defaults its spend to 0.0 (fail-open; a dispatch is never
-        blocked by a cost-query hiccup, mirroring harness.py's
-        ``_enforce_cost_ceilings``).
-        """
-        ceilings = self.config.routing.per_model_daily_ceiling_usd
-        if not ceilings or not self.cost_store:
-            return {}
-        start_iso, end_iso = _trailing_24h_window()
-        spend: dict[str, float] = {}
-        for model_name in ceilings:
-            try:
-                spend[model_name] = await self.cost_store.model_cost_in_window(
-                    model_name, start_iso, end_iso,
-                )
-            except Exception:
-                logger.warning(
-                    'Task %s: failed to fetch trailing-24h spend for model %s',
-                    self.task_id, model_name, exc_info=True,
-                )
-        return spend
-
     def _scope_capacity_snapshot(self) -> dict[str, bool] | None:
         """Resolve-time advisory per-scoped-model headroom snapshot for the
         routing resolver (task δ, invariants S7/S8).
@@ -15570,8 +15697,7 @@ class TaskWorkflow:
         ``scope_capacity_snapshot()`` (task γ): True per scoped model iff >=1
         account has headroom, ``{}`` when the scoped-cap kill switch is off.
         Best-effort/fail-open — a read hiccup is logged and degrades to
-        ``None`` (mirrors ``_ceiling_spend_by_model``), so a snapshot failure
-        NEVER blocks dispatch (S7). The snapshot is advisory only: the gate's
+        ``None``, so a snapshot failure NEVER blocks dispatch (S7). The snapshot is advisory only: the gate's
         own invoke-time scope predicate stays authoritative, so a stale
         snapshot degrades to a scope-wait/failover, never a wrong-and-stuck
         decision (S8).
@@ -15764,7 +15890,7 @@ class TaskWorkflow:
             routing_tier=routing_state.routing_tier,
             dispatch_count=int(task_metadata.get('dispatch_count', 0)),
             role_defaults=role_defaults,
-            spend_by_model=await self._ceiling_spend_by_model(),
+            spend_by_model=await ceiling_spend_by_model(self.config, self.cost_store),
             scope_capacity=self._scope_capacity_snapshot(),
         )
         decision = resolve_route(route_inputs, self.config)
@@ -16159,6 +16285,7 @@ class TaskWorkflow:
                     disallowed_tools=role.disallowed_tools or None,
                     mcp_config=mcp_config,
                     strict_mcp_config=strict_mcp,
+                    claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
                     output_schema=output_schema,
                     sandbox_modules=sandbox_modules,
                     sandbox_extras=sandbox_extras,
@@ -17258,7 +17385,7 @@ class TaskWorkflow:
         this edge existed — and that is logged rather than escalated.
         """
         try:
-            await self.scheduler.set_task_status(mid, 'pending')
+            await self.scheduler.set_task_status(mid, TaskStatus.PENDING)
         except Exception:
             logger.warning(
                 'Task %s: train %r member %s (%s) — delivered-checks withheld '
@@ -18588,7 +18715,7 @@ class TaskWorkflow:
         bypass_summary = clip_summary(f'bypass detected: {reason}')
         try:
             await self.scheduler.set_task_status(
-                self.task_id, 'blocked', reopen_reason=bypass_summary,
+                self.task_id, TaskStatus.BLOCKED, reopen_reason=bypass_summary,
             )
         except Exception as reopen_error:
             logger.exception(
@@ -18707,7 +18834,7 @@ class TaskWorkflow:
 
     async def _mark_blocked(
         self, reason: str, *, detail: str = '',
-        block_status: str = 'blocked',
+        block_status: TaskStatus = TaskStatus.BLOCKED,
         skip_escalation: bool = False,
         merge_phase: bool = False,
         escalate_to_human: bool = False,
@@ -19048,7 +19175,7 @@ class TaskWorkflow:
                             data={'outcome': 'requeued'},
                         )
                     if not merge_phase:
-                        await self.scheduler.set_task_status(self.task_id, 'pending')
+                        await self.scheduler.set_task_status(self.task_id, TaskStatus.PENDING)
                         logger.info(
                             f'Task {self.task_id}: steward resolved blocking '
                             f'escalation, reset to pending for re-scheduling'
@@ -19316,7 +19443,7 @@ class TaskWorkflow:
         )
 
     async def _park_merge_phase_row(
-        self, merge_phase: bool, block_status: str, *, why: str,
+        self, merge_phase: bool, block_status: TaskStatus, *, why: str,
     ) -> WorkflowOutcome | None:
         """Write the park status for a ``merge_phase=True`` SLOT-EXITING return.
 
@@ -20115,9 +20242,10 @@ class TaskWorkflow:
         """The review-cap arm with no escalation queue: defer the suggestions, then amend the blockers.
 
         Returns None once amendment round ``amendment_round + 1`` has run, and
-        the loop re-reviews in full. Otherwise it returns the outcome that ends
-        the loop: BLOCKED, with the review inlined, when the amendment allowance
-        is spent; ESCALATED when the amendment overwrote the plan.
+        the loop re-reviews in full. Otherwise it ends the loop BLOCKED, with
+        the review inlined: when the amendment allowance is spent, or when the
+        amendment overwrote the plan, which an escalation would otherwise leave
+        for a resolver this workflow does not have.
         """
         scoped, disposition = await self._defer_capped_review_suggestions(
             reviews, amendment_ctx, amendment_round,
@@ -20138,7 +20266,11 @@ class TaskWorkflow:
         if not await self._amend_review_blockers(
             reviews.blocking_issues, amendment_round + 1,
         ):
-            return WorkflowOutcome.ESCALATED
+            return await self._mark_blocked(
+                'The blocker amendment at the review cap overwrote the plan, and '
+                'there is no escalation queue to resolve it',
+                detail=scoped.format_for_escalation(),
+            )
         return None
 
     async def _amend_review_blockers(
@@ -20594,6 +20726,11 @@ class TaskWorkflow:
 
     async def _task_with_live_defect_records(self) -> dict:
         """The dispatch task with its defect records as the store holds them now, else as dispatched."""
+        task, _ = await self._read_task_defect_records()
+        return task
+
+    async def _read_task_defect_records(self) -> tuple[dict, bool]:
+        """:meth:`_task_with_live_defect_records`, and whether the store answered (False: the dispatch snapshot)."""
         fresh: object = None
         try:
             fresh = await self.scheduler.get_task(self.task_id)
@@ -20605,7 +20742,7 @@ class TaskWorkflow:
                 'Task %s: could not re-read its defect records (%s); using the dispatch snapshot',
                 self.task_id, unreadable,
             )
-        return with_live_defect_records(self.task, fresh)
+        return with_live_defect_records(self.task, fresh), unreadable is None
 
     async def _defect_records_await_a_ruling(self) -> bool:
         """Whether the live task holds a defect closure or retirement that only a review can rule on (PRD B8, B23)."""

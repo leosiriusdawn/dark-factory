@@ -371,14 +371,15 @@ class _Ensured:
 
 
 @dataclass(frozen=True)
-class _Dispatch:
-    """One commit's full-gate dispatch, the same for every runner it is sent to."""
+class GateDispatch:
+    """One commit's full-gate dispatch to a verify host, the same for every runner it is sent to."""
 
     sha: str
     spec: MergeVerifySpec
     archive_root: Path
     gate: DeployedSha
     clock: Callable[[], float]
+    archive_key: str = PREFLIGHT_ARCHIVE_KEY
 
     async def on(self, name: str, runner: PreflightRunner) -> RunnerVerdict:
         """*runner*'s verdict; a RunnerUnavailable becomes a no-verdict record, anything else propagates."""
@@ -388,7 +389,7 @@ class _Dispatch:
             report = await runner.ensure_gate()
             ensured = _Ensured(secs=self.clock() - start, built=report.built)
             result = await runner.run_merge_verify(
-                self.sha, self.spec, task_id=PREFLIGHT_ARCHIVE_KEY, archive_root=self.archive_root,
+                self.sha, self.spec, task_id=self.archive_key, archive_root=self.archive_root,
             )
         except RunnerUnavailable as exc:
             return self._unavailable(
@@ -462,7 +463,7 @@ async def run_preflight(
         () if reference_config is None
         else load_skip_parity_exceptions(config.project_root / SKIP_PARITY_EXCEPTIONS_RELPATH)
     )
-    dispatch = _Dispatch(
+    dispatch = GateDispatch(
         sha=commit, spec=full_gate_spec(config), archive_root=_archive_root(config),
         gate=deployed_sha, clock=clock,
     )
@@ -477,7 +478,7 @@ async def run_preflight(
 
 
 async def _verify_all(
-    dispatch: _Dispatch, targets: Sequence[VerifyRunnerConfig], build_runner: BuildRunner,
+    dispatch: GateDispatch, targets: Sequence[VerifyRunnerConfig], build_runner: BuildRunner,
 ) -> list[RunnerVerdict]:
     runners = [(target.name, build_runner(target)) for target in targets]
     async with asyncio.TaskGroup() as group:

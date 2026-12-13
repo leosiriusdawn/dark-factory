@@ -18,6 +18,7 @@ from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPAT
 
 from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
+from fused_memory.config.embedder_scope import EmbedderScopeConfig
 from fused_memory.config.overlay import (
     OVERLAY_ENV_VAR,
     PROVENANCE_FIELD,
@@ -248,6 +249,8 @@ class ServerConfig(BaseModel):
             '60 s (the CLI HTTP transport aborts after max(60000 ms, MCP_TOOL_TIMEOUT, '
             'MCP_TIMEOUT)), so the server answers with a structured ReadDeadlineExceeded '
             "before that client gives up with a bare 'The operation timed out.'. "
+            'It is also resolve_ticket\'s wait when the caller omits timeout_seconds, so an '
+            "undecided ticket's wait ends before that same client floor. "
             'Restart-only: server/main.py captures it when it calls create_mcp_server.'
         ),
     )
@@ -255,6 +258,18 @@ class ServerConfig(BaseModel):
         default=5.0,
         gt=0,
         description='The pause a ReadDeadlineExceeded reply advises before the read is retried.',
+    )
+    add_memory_response_deadline_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How long the add_memory tool waits for its write before answering "
+            "write_outcome='unresolved' while the write continues "
+            '(server/add_memory_replay.py). Like read_deadline_seconds, it sits below the '
+            'Claude Code MCP client floor of 60 s, so the server answers before that '
+            "client gives up with a bare 'The operation timed out.'. "
+            'Restart-only: server/main.py captures it when it calls create_mcp_server.'
+        ),
     )
     recon_report_port: int = Field(
         default=8003,
@@ -707,6 +722,7 @@ class QueueConfig(BaseModel):
         'ServerDisconnectedError',
         'OperationalError',
         'APITimeoutError',
+        'EmbedderWidthUnverified',
     ])
     write_timeout_seconds: float = Field(default=120.0)
     write_timeout_max_seconds: float = Field(default=480.0)
@@ -810,6 +826,11 @@ class WriteJournalConfig(BaseModel):
     #: ``idempotent_ops`` client keys, which only need to outlive the retry
     #: window they guard (``services/write_journal.py::WriteJournal.prune_idempotent_ops``).
     idempotent_ops_retention_days: float = Field(default=7.0, gt=0)
+    #: How long an identical add_memory is answered from its recorded ack
+    #: (``server/add_memory_replay.py::AddMemoryReplay``). The record is an
+    #: ``idempotent_ops`` row, so the window must fit inside that table's
+    #: retention.
+    add_memory_replay_window_seconds: float = Field(default=3600.0, gt=0)
 
     @model_validator(mode='after')
     def _validate_search_outlives_reads(self) -> 'WriteJournalConfig':
@@ -826,6 +847,25 @@ class WriteJournalConfig(BaseModel):
                 f'read_retention_days ({self.read_retention_days}): search rows are '
                 'the only journalled reads with a downstream consumer (leaf eta), '
                 'so they must not be aged out sooner than consumer-less task reads.'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _validate_replay_window_fits_retention(self) -> 'WriteJournalConfig':
+        """An add_memory replay record must outlive its replay window.
+
+        The startup prune deletes ``idempotent_ops`` rows older than
+        ``idempotent_ops_retention_days``. A window longer than that would let
+        an identical retry miss its pruned record and write twice.
+        """
+        retention_seconds = self.idempotent_ops_retention_days * 86400
+        if self.add_memory_replay_window_seconds > retention_seconds:
+            raise ValueError(
+                f'add_memory_replay_window_seconds ({self.add_memory_replay_window_seconds}) '
+                f'must be <= idempotent_ops_retention_days '
+                f'({self.idempotent_ops_retention_days}) * 86400 = {retention_seconds}: '
+                'a replay record pruned before its window ends lets an identical '
+                'add_memory retry write twice.'
             )
         return self
 
@@ -4338,6 +4378,8 @@ class FusedMemoryConfig(BaseSettings):
     server: ServerConfig = Field(default_factory=ServerConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embedder: EmbedderConfig = Field(default_factory=EmbedderConfig)
+    # Restart-only: the width guard captures its rules at construction.
+    embedder_scope: EmbedderScopeConfig = Field(default_factory=EmbedderScopeConfig)
     graphiti: GraphitiBackendConfig = Field(default_factory=GraphitiBackendConfig)
     mem0: Mem0BackendConfig = Field(default_factory=Mem0BackendConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)

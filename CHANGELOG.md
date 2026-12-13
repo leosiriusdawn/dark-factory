@@ -10,6 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- A fused-memory Mem0 write refused because the embedder width guard could not verify the collection's width (`EmbedderWidthUnverified`) is now deferred for server-side retry (`stores_pending_retry=['mem0']`), under the `width_unverified` retry reason. Before, `add_memory` reported it in `store_errors`, and the retry worker dead-lettered an intent already acked as pending. `EmbedderWidthMismatch` still fails, since the guard holds a mismatch terminal for the process (task 13734).
+- fused-memory's `add_memory` and `add_system_record` replies now carry `store_errors`, a map from store (`graphiti`, `mem0`) to that leg's error text, `{}` when nothing failed. A store in it is in none of `stores_written`, `stores_queued` and `stores_pending_retry`, and the model rejects a reply that reports one store twice. A Mem0 leg queued for retry is not an error. Before, a failed leg's text was only in `message`. The journal row's `result_summary` carries the same map, so a dual write whose two legs both fail now keeps both texts; `write_ops.error` is still the first failing store's text. `message` is rendered from the fields, and a Mem0 empty result now reads `[mem0_error: empty_result: …]`, not `[empty_result: …]`. A Mem0 add that raises an exception with no message now reports the exception's type name as its error text; before, it was reported in no outcome. `scripts/sweep_toolcall_xml_leak.py` now checks a re-add against `store_errors`, not the message text (task 9839).
+- `update_task(metadata_mode='replace')` now keeps a task's stored `metadata.pending_since` and `pending_since_backfilled`. Before, a read-modify-write replace (the orchestrator's restart clearing `merge_retry_pending`, the sweep scripts, agents) deleted the anchor, and an already-pending task then scored at age 0 for the rest of its wait (esc-__anchorless_rate__-1). The task store's schema v7 back-fills the anchorless pending rows from `updated_at` once, at the next connection-open, marked `pending_since_backfilled`. The x-namespace and retry-ledger sweep scripts (`migrate_task_metadata_to_x_namespace.py`, `nest_legacy_retry_ledger_counters.py`) now treat the anchor as a carried sibling (task 13268).
 - fused-memory's topic-cluster soft-blocks no longer route writers to finished gate tasks. The four seeded hints that named done gates 3011, 2973, 3342 and 3417 now name the canonical entries those corpora were consolidated into, by full uuid, and offer the same three outcomes as the pytest-xdist hint: `allow_near_duplicate`, skip, or `escalate_blocker`. `ProceduralTopicCluster` gains an optional `gate`, a project-qualified `QualifiedTaskRef` rendered `project_id:N`. `add_memory` reads it from the live task registry when a block fires and puts it in the block's new `gate` key, with a routing clause in the hint, only while the task is open. A done, absent or unverifiable gate is left out and logged as a `topic_cluster_gate.not_routed` WARNING (task 5541).
 - `resolve_issue` now refuses the `escalation-watcher-auto` and executor identities any `close_only`, `resume`, `restart` or `abandon` of a pending cancel-children residue record, or of an L2 whose cascade reaches one, with code `cancel_children_residue_requires_late_disposition` and a structured `cancel_children_residue` list of `{escalation_id, task_id}`. Before, a `stale_task_scoped` close quoting `status=cancelled` cascade-closed the residue record with its children never dispositioned. `claim_policy_class` refuses the executor the same records with the same code, so it holds no claim it could never spend, and such a claim would refuse the coordinator `claimed_by_executor` for `CLAIM_TTL`. Header-less callers and the coordinator are unaffected (task 12940).
 - The `escalation-watcher-auto` rotation now promotes a cancel-children residue record (a `scope_violation` with `cancel_children` set) to its own 1-member L2 per cancelled parent, root_cause `cancel-children-residue:<parent>`, with explicit `severity='blocking'`. Before, its cancelled subject let the rotation close it as stale, resume it or file it as work, leaving the parent's children undecided. The rotation also never closes an L2 holding one under the `stale_task_scoped` carve-out. Whoever resolves that L2 runs `/cancel-with-children <parent> --late`, then closes the L2; its cascade closes the residue record (task 12874).
@@ -27,6 +30,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - fused-memory's task-mention scan (`fused_memory/utils/canonical_labels.py::scan_content`) now refuses digits glued to a letter or underscore (`task 8c7e163fcf` and `reify:8c7e163` yield nothing, no longer Task 8 and reify:8), reads every number of a `tasks A, B and C` / `tasks A/B` list after the plural task word (not only the first), and, given a project registry, reads `Reify task N` and `in reify, task N` as `reify:N` instead of the local Task N. Write-time derived referents (`utils/referent_resolution.py::resolve_referents`) change accordingly; without a registry the project-name reading is off (task 10082).
 
 ### Added
+
+#### A merge phase stranded before enqueue is recovered (task 4589)
+
+A live workflow could sit in the merge phase before it enqueued a merge
+request, `in-progress` with a fresh heartbeat and nothing in the merge lane,
+and no sweep recovered it (task 4471 sat three hours). The stranded-reconcile
+pass gains a fourth step, `merge_phase_strand.py::MergePhaseStrandSweep`. It
+reads the scheduler's in-memory pre-enqueue stamp through the new
+`Scheduler.merge_phase_ages()`; the workflow now writes that stamp at merge
+entry as well as at each merge attempt. A task holding the stamp past
+`merge_phase_strand.threshold_secs` (default 1800s) with a live slot, status
+`in-progress`, no merge-lane request or train and no pinning escalation is
+recovered. The age starts no earlier than the last usage-pause resume or the
+task's latest escalation resolution, and no pass acts while
+`pre_merge_reverify` puts a task-role verify inside the window. A first
+strand files an `info` L0 `merge_phase_stranded` receipt, then re-pends the
+task and cancels its workflow through the escalation `restart` teardown. A
+repeat, counted from the task's escalation history, files a pinning
+`blocking` L1 and parks it. Both statuses come from the `restart` and `park`
+rows of Table B (`escalation/src/escalation/action_effects.py::ACTION_EFFECTS`).
+`merge_phase_strand.enabled` is the kill switch; both knobs are green-tier.
+The fleet-pause floor `ProgressAgeDetector` kept privately moves to
+`pause_floor.py::PauseFloor`, shared by both detectors. Runbook:
+`OPERATIONS.md` §"A merge phase stranded before enqueue
+(`merge_phase_stranded`, task 4589)".
 
 #### A premise the architect refuted is written back to the task text (task 4560)
 

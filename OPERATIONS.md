@@ -334,9 +334,13 @@ and `effect`: `tests_counted`, `episodes_started`,
 `episodes_extended`, `episodes_ended`, `threshold_reached`, `stale_heads`,
 `no_decision`, `tasks_filed`, `escalations_raised`, `debts_offered` (the tests
 this pass put on the flake ledger's due list, each with its trigger, `cleared`
-or `recovered`, and the head of its evidence) and `debts_undecided` (the cleared
+or `recovered`, and the head of its evidence), `debts_undecided` (the cleared
 tests it did not offer because their covering fix task's status could not be
-read; the orchestrator log names each at ERROR). `effect` is `null` while
+read; the orchestrator log names each at ERROR) and `debts_starved` (the cleared
+or recovered tests it did not offer because every run they failed in was a
+test-harness timeout in a window the lane was starved of CPU; each run block's
+`pressure` holds that window's reading, and the log names each test at INFO;
+`plans/offline-lane-red-path-prd.md` D6, amended by task 12679). `effect` is `null` while
 a pass is still running, and stays `null` if the pass was cut short (it is
 written after the engine observes).
 
@@ -2653,6 +2657,87 @@ dependencies, a pin, run-slot pressure, or a status that is no longer
 `pending`. If the work should not land, cancel the task; that releases the
 hold. If it should, clear what blocks the dispatch and close the L1.
 
+### A merge phase stranded before enqueue (`merge_phase_stranded`, task 4589)
+
+A workflow in the merge phase can stall before it ever enqueues a merge
+request. Its task stays `in-progress`, its heartbeat stays fresh (the claimant
+lease beats from one per-process loop), and the merge lane holds nothing for
+it, so every liveness sweep calls it healthy. The specimen, task 4471, sat
+three hours in that window with no event.
+
+**The signal.** The scheduler keeps an in-memory stamp per task for the
+pre-enqueue window. The workflow writes it at merge entry and again at the top
+of each merge attempt. It is cleared when the merge request is durably
+enqueued, and when the workflow slot exits. The self-redeploy coordinator reads
+the same stamp for its merge-phase grace.
+
+**What holds a task.** A stamp past the threshold is recovered only if
+**none** of these holds the task:
+
+- no live workflow slot holds it (the stamp outlived its slot);
+- its task status is anything but `in-progress`, or cannot be read, so a
+  task you deferred or blocked by hand stays as you left it;
+- a merge request or a train in the merge lane holds it;
+- an open escalation pins it, such as an in-slot steward wait's L0.
+
+**When the age starts.** The age starts no earlier than the last resume from a
+fleet-wide usage pause. It also starts no earlier than the task's latest
+escalation resolution, so a steward wait that has just ended, whose workflow
+has not yet re-stamped, is not read as a strand. While `UsageGate.is_paused`
+holds, the sweep does nothing. It learns of a pause only from the passes that
+see one, so a pause that starts and ends between two passes is not floored and
+counts toward the age. Such a pause is shorter than one interval, and the
+threshold leaves room for one on top of the worst measured window
+(364s + 900s < 1800s).
+
+**When it runs.** As the last step of every stranded-reconcile pass
+(`stranded_reconcile_interval_secs`, default 900s), so a strand is recovered
+within about threshold plus one interval. It runs only while
+`stranded_reconcile_enabled` is true: `false` turns it off with the rest of
+the pass. No pass acts while `pre_merge_reverify` is on, because that rollback
+switch puts a full task-role verify inside the stamped window, which the
+threshold's basis below excludes.
+
+**What recovery does.** Each task is judged at its own turn. Its open
+escalations are read first, from the queue root alone. Only when none pins it
+is its full history read, archive included, for its latest resolution and its
+strand count. The record is filed before anything is done, and a failed read
+or filing means no action.
+
+- **First strand** → an `info` L0 (`close_only`) receipt from
+  `harness-merge-phase-strand`, then the task is re-pended and its workflow
+  cancelled (soft, then hard), as an escalation `restart` would.
+- **Repeat strand** (any earlier record from `harness-merge-phase-strand`) →
+  a `blocking` L1 (`investigate_merge_phase_strand`), then the task is parked
+  `blocked`. The L1 pins it, so it waits for you. Find where the merge phase
+  hung (the task's runs.db events and the orchestrator log around the stamp
+  age the record gives), fix the cause, settle the task's status by hand,
+  then close the escalation.
+
+**Knobs.** Both are green-tier, so a reload applies them from the next pass:
+
+| knob | default | meaning |
+|---|---|---|
+| `merge_phase_strand.enabled` | `true` | kill switch |
+| `merge_phase_strand.threshold_secs` | 1800 | seconds a live workflow may hold the stamp |
+
+To hold one task by hand, keep a non-info escalation at L1 or above open on
+it. A `blocking` L0 also pins it, but it is routed to a steward, which may
+resolve it and so release the hold. `stranded_reconcile_enabled: false` and
+`pre_merge_reverify: true` also stand the sweep down (see "When it runs").
+
+**The threshold's basis.** Measured 2026-12-10 from `phase_enter merge` to
+the first `merge_queued` or `merge_coalesced` of the same run and task: DF
+runs.db since 2026-11-20, n=872, p99 212s, max 349s; reify runs.db since
+2026-11-20, n=479, p99 198s, max 364s. No window exceeded 600s. 1800s is
+about 5x the worst of the 1351 samples.
+
+**Relation to progress-age.** The progress-age detector (§"A workflow that
+makes no progress") sees the same quadrant, but for the merge phase it waits
+`progress_age.queue_wait_threshold_secs` (72h), shared with post-enqueue queue
+waits, and only escalates. This sweep is the pre-enqueue-specific edge, and the
+only one that recovers.
+
 ### Bringing up or checking a verify host (roster file, task 11733)
 
 The roster file, the contract and both scripts are described in SETUP.md §12;
@@ -2756,13 +2841,34 @@ remote verdict is accepted as that host's leg; otherwise that leg runs too.
 Each leg that runs takes its host's next free slot, ahead of queued merges. It
 honours the operator halt and the restart drain, and while it holds the slot
 it shows in `merge_heartbeat` `occupancy.leases` with activity `drift_check`.
-A leg held by a halt, by a remote quarantined when the leg claims it, or by a
-warm lane that cannot be seeded runs nothing, logs why at INFO, and stays owed
-until a later landing re-arms it.
+A remote leg whose host is quarantined or no longer a verify host moves to an
+eligible remote (logged at INFO) and stays there across a restart (task 7316).
+A leg held by a halt, by a remote it cannot claim when no other remote is
+eligible, or by a warm lane that cannot be seeded runs nothing, logs why at
+INFO, and stays owed until a later landing re-arms it.
 The owed check, its sample and each recorded leg persist in
 `data/orchestrator/drift_check_state.json`, so a restart resumes a killed leg
 on the same commit. The env probes run once, at the tick that makes a check
 owed, and hold no slot. `drift_check_deferred` is no longer emitted.
+
+Two WARNINGs on the `orchestrator.merge_lane` logger report a starved check
+(task 7316); neither is an event or an escalation. `Drift check starved` comes
+each time an owed check has stayed owed for another
+`verify_drift_check_every_n_lands` counted landings, so with every_n 20 the
+first comes 20 counted landings after the check fell owed, and the count
+survives a restart. It says either that the check is unsampled (no landing has
+rested on a remote host's verdict on main since it fell owed: every remote
+quarantined, or the lane verifying locally), or which commit and legs it waits
+on, the remote leg's host, and whether a leg is verifying now (naming the
+hosts whose slot it holds) or no leg holds a slot. Either way it ends with
+every host's slot state and quarantine. A leg
+whose slot claim outlasts one merge verify's per-command budget logs one
+WARNING naming the commit, the leg, its host and that host's slot state. The
+budget is the longest command timeout a merge verify can be granted, the same
+figure the restart drain uses for in-flight deadlines
+(`orchestrator/src/orchestrator/verify.py::merge_verify_command_budget_secs`),
+so a wait that long means the slot's holder is past its own timeout or the
+host is parked or quarantined.
 
 **Drift-check outcomes** (task 11000). The drift check runs one landed
 commit's full gate on the dispatching host and on a remote. It benches no host
@@ -3526,6 +3632,12 @@ write it.
   `pytest` default, task role, no test touched): the verify then fails as
   `no_tests_ran` unless this is true. Green-tier because it is read fresh per
   verify. Rationale: `docs/fallback-test-floor.md`.
+- `verify_task_tests_only_selection` (default off; off|log|on). Task role
+  only, on projects with no module configs: a diff whose declared files all
+  sit under the test roots runs the touched tests plus the repo-wide readers
+  instead of the configured suite (on), or records that selection while still
+  running the suite (log). Green-tier because it is read fresh per verify.
+  Rationale: `docs/tests-only-task-selection.md`.
 - `verify_cgroup_cpu_weight_merge` / `_task` / `_background` (the per-role
   cgroup `CPUWeight` a verify scope is spawned with when
   `verify_use_cgroup_scope` is on; read at each scope spawn, so a reload
@@ -3631,7 +3743,10 @@ write it.
   The workflow merge phase rebases the task branch onto main and submits it
   with no task-role verify: the merge gate verifies every landing (task 1724),
   so that verdict had no reader. `true` restores the advisory post-rebase
-  re-verify — a rollback switch only, read at each merge attempt.
+  re-verify — a rollback switch only, read at each merge attempt. While it
+  is `true` the merge-phase strand sweep stands down, because the re-verify
+  runs inside the pre-enqueue window it times (§"A merge phase stranded
+  before enqueue (`merge_phase_stranded`, task 4589)").
 - `implementer_brief_variant` (default `whole-plan`; task 5385). `one-step`
   makes each EXECUTE iteration's implementer complete exactly one plan step:
   the iteration cap becomes the plan's item count + 3, and the implementer's
@@ -3641,6 +3756,14 @@ write it.
   apart from them. An eval axis
   (`<candidate>@one-step`, `plans/live-shadow-eval-prd.md` decision 14); no
   production config sets it. Read at each brief, cap check and route.
+- `claude_md_in_system_prompt` (default `[]`; task 10454). Each role named
+  (by `role.name`: TaskWorkflow roles, `steward`, `deep_reviewer`) gets its
+  session directory's `CLAUDE.md` and `~/.claude/CLAUDE.md` appended to its
+  `--system-prompt-file`, with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` so the CLI
+  does not load them a second time. Read per dispatch, and composed afresh on
+  every attempt, so a resumed session gets the current composition. A role
+  name no dispatch uses logs a WARNING. Human gate task 10455 runs a
+  behavioural check before any production yaml sets it.
 
 **Red tier (restart-only — the edit is accepted into the file but has no
 effect until a full restart):**
@@ -4053,7 +4176,11 @@ routing:
   of the ladder; a model absent from `ladder` can't be bumped from.
 - **`per_model_daily_ceiling_usd`** — optional per-model trailing-24h USD
   spend ceiling. Empty by default (no ceiling check, no extra cost-store
-  read).
+  read). When a ceiling'd model's trailing-24h spend cannot be read (the
+  cost store is unreadable or not wired), that model is refused as
+  `model-ceiling-unevaluated` rather than treated as $0 spent. Eval and
+  shadow cells carry no ceilings: they read and record no spend, and
+  production's trailing-24h spend does not gate them.
 - **`rules`** — the ordered policy-rule table, first match wins. Empty in
   the base schema; any shipped default rule lives in the orchestrator's
   own defaults file so it can be retuned without a code change.
@@ -4110,9 +4237,12 @@ Whenever a higher layer would set `model`, the candidate is checked
 against `routing.allowed_models` and `per_model_daily_ceiling_usd`. On
 failure, that layer's model assignment is skipped — the next-lower layer's
 already-validated model is kept — and a reason string
-(`model-not-in-allowlist`, `model-ceiling-exhausted`, or
-`model-capacity-exhausted` — see below) is recorded on the routing
-decision. **A dispatch is never blocked by a routing misconfiguration.**
+(`model-not-in-allowlist`, `model-ceiling-exhausted`,
+`model-ceiling-unevaluated`, or `model-capacity-exhausted` — see below) is
+recorded on the routing decision. When a ceiling'd model's trailing-24h
+spend cannot be read (cost store unreadable or not wired), that candidate
+is refused as `model-ceiling-unevaluated` and the next-lower layer's model
+is kept. **A dispatch is never blocked by a routing misconfiguration.**
 This validation applies only to claude-backend roles.
 
 ### Model-scoped account caps (`usage_cap.scoped_cap_models`)
@@ -5969,7 +6099,11 @@ check `applied`/`restart_required` on your reload call, per
 **Multi-account failover (`usage_cap.*`)** is on in every shipped config. A
 pool whose roster resolves no token is EMPTY, and every invocation then raises
 in `UsageGate.before_invoke`: the gate never adopts the operator's `~/.claude`
-login unless told to (ruling 2026-11-01, task 8161). A single-user setup has two
+login unless told to (ruling 2026-11-01, task 8161). A
+`usage_cap.accounts_file` that names no file is not a silent empty pool: it is
+refused at config load (`shared/src/shared/config_models.py::UsageCapConfig`,
+task 6628). On a unit that means a startup crash loop whose journal names the
+path, and a hot reload that would load it is refused. A single-user setup has two
 supported routes: `usage_cap.enabled: false`, or
 `usage_cap.fallback_to_default_credential: true` (interactive or single-user
 only: the whole fleet then rides that login). The pool
@@ -6264,7 +6398,7 @@ table names the task that landed each command.
 
 | Lane command | Task | What it does |
 |---|---|---|
-| `verify-cache-audit` | 5655 (ε) | Runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg (exit 1, violations found) is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg; a leg exiting 2 or more checked nothing (a failed `uv` spawn, a pyright config error), so, like a timed-out leg, it names no failure and withholds the summary. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure. Each run's per-module logs, and for a detect its pass record (the head, and each module test leg's CPU user and system time with how it ended), go to a new directory under the main checkout's `data/orchestrator/verify-cache-observations/`, never inside the lane tree, so the `log=` paths the report prints outlive the tree. Directories older than 30 days are pruned at the start of each run, and a store that cannot be used leaves the run's exit status and report unchanged, with the reason in `store.log` of the run's fallback directory, a `df-verify-cache-audit-*` directory under the system temp dir that is pruned after the same 30 days (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
+| `verify-cache-audit` | 5655 (ε) | Switched off 2026-12-10 (task 13559, Leo's ruling): the cache replays nothing yet, so the audit protects no replay; stage 1's observed pass is the separate `verify-cache-observe` command. When enabled, runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg (exit 1, violations found) is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg; a leg exiting 2 or more checked nothing (a failed `uv` spawn, a pyright config error), so, like a timed-out leg, it names no failure and withholds the summary. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure. Each run's per-module logs, and for a detect its pass record (the head, and each module test leg's CPU user and system time with how it ended), go to a new directory under the main checkout's `data/orchestrator/verify-cache-observations/`, never inside the lane tree, so the `log=` paths the report prints outlive the tree. Directories older than 30 days are pruned at the start of each run, and a store that cannot be used leaves the run's exit status and report unchanged, with the reason in `store.log` of the run's fallback directory, a `df-verify-cache-audit-*` directory under the system temp dir that is pruned after the same 30 days (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
 | `verify-cache-record` | 5656 (ζ1) | Switched off 2026-12-07 (task 13119; see "Per-test recordings" below). When enabled, runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module's red tests are rerun alone and unrecorded, in the audit's narrowed confirm form: only those tests, serial, each under the confirm's per-test timeout and all under the module's unscaled timeout. So the rerun costs what the audit's narrowed confirm of the same tests costs, at most that timeout of lane wall time per red module. A module whose tests are red there too is reported `not recorded`, naming them, and left to the audit. A test red under recording but green rerun alone unrecorded fails the run (task 12728). The rerun differs from the recording session in isolation as well as in recording, so such a red may be order- or xdist-dependent rather than caused by recording. A red the run cannot rerun unrecorded, or whose rerun reaches no verdict, fails it too. Each fails the run alongside the recording failures (no verdict, no shard, a malformed shard, or an unreadable tree or registry), so the lane files its fix task. It consumes green runs only, so it does not wait for the audit |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`

@@ -28,7 +28,7 @@ file is looked for.  The fallback arm needs one extra layer: that branch hands
 ``run_verification`` the ModuleConfig rather than the plan, so the widening is
 applied to the ALREADY-EXECUTED config
 (``verify_plan.widen_fallback_for_marker_deselection``) and the plan record is
-reconciled to match (``verify._executed_fallback_plan``'s ``pytest_reason``).
+reconciled to match (``verify._executed_fallback_plan``'s ``pytest_rewrite``).
 Taking the executed config is also what makes the over-fire task 3494's
 docstring feared structurally impossible: by then any subproject rescoping has
 already happened, so the command's own shape decides.
@@ -87,6 +87,7 @@ from orchestrator.pytest_markers import (
 from orchestrator.verify import run_scoped_verification
 from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_plan import (
+    PytestSlotRewrite,
     ScopeKind,
     VerifyPlan,
     derive_verify_plan,
@@ -2822,7 +2823,7 @@ class TestBothArmsAgreeOnClassLevelMarkers:
 
 @pytest.mark.usefixtures('code_default_config')
 class TestExecutedFallbackPlanRecordsTheWidening:
-    """``verify._executed_fallback_plan(plan, fallback, pytest_reason=...)``.
+    """``verify._executed_fallback_plan(plan, fallback, pytest_rewrite=...)``.
 
     In the fallback branch the plan is a RECORD, not the execution driver:
     ``run_scoped_verification`` hands ``run_verification`` the ModuleConfig, not
@@ -2874,7 +2875,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         assert decided.scope_kind is ScopeKind.FILE_SCOPED
 
         executed = verify._executed_fallback_plan(
-            plan, self._widened_fallback(), pytest_reason=self._WIDENED_REASON,
+            plan, self._widened_fallback(), pytest_rewrite=PytestSlotRewrite(self._WIDENED_REASON),
         )
         run = _run_for(executed, '__fallback__', 'pytest:')
         assert run is not None
@@ -2891,7 +2892,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         """Task 3219's scoped_targets propagation must not regress on lint/pyright."""
         plan = self._decision_plan(['tests/test_smoke.py'], tmp_path)
         executed = verify._executed_fallback_plan(
-            plan, self._widened_fallback(), pytest_reason=self._WIDENED_REASON,
+            plan, self._widened_fallback(), pytest_rewrite=PytestSlotRewrite(self._WIDENED_REASON),
         )
         for tool_word in ('lint:', 'pyright:'):
             before = _run_for(plan, '__fallback__', tool_word)
@@ -2907,7 +2908,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         fallback = self._widened_fallback()
         assert (
             verify._executed_fallback_plan(plan, fallback).to_dict()
-            == verify._executed_fallback_plan(plan, fallback, pytest_reason=None).to_dict()
+            == verify._executed_fallback_plan(plan, fallback, pytest_rewrite=None).to_dict()
         )
 
     def test_a_skipped_pytest_slot_does_not_crash(self, tmp_path):
@@ -2920,7 +2921,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         executed = verify._executed_fallback_plan(
             plan,
             ModuleConfig(prefix='__fallback__', lint_command='ruff check src/mod.py'),
-            pytest_reason=self._WIDENED_REASON,
+            pytest_rewrite=PytestSlotRewrite(self._WIDENED_REASON),
         )
         lint = _run_for(executed, '__fallback__', 'lint:')
         assert lint is not None
@@ -2935,7 +2936,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         executed = verify._executed_fallback_plan(
             plan,
             ModuleConfig(prefix='__fallback__', test_command='pytest'),
-            pytest_reason=self._WIDENED_REASON,
+            pytest_rewrite=PytestSlotRewrite(self._WIDENED_REASON),
         )
         assert executed.runs == plan.runs
 

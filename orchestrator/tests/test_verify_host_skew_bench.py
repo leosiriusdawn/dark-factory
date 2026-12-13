@@ -87,8 +87,15 @@ class _Events(EventStore):
         object.__init__(self)
         self.events: list[tuple[Any, dict[str, Any]]] = []
 
-    def emit(self, event_type: Any, *, data: dict[str, Any] | None = None, **_: Any) -> None:
+    def emit(self, event_type: Any, *, data: dict[str, Any] | None = None, **_: Any) -> int:
         self.events.append((event_type, dict(data or {})))
+        return len(self.events)
+
+    def fetch_newest(self, event_type: EventType) -> dict[str, Any] | None:
+        return None
+
+    def fetch_events_after(self, event_types: Any, after_id: int, limit: int) -> list[dict[str, Any]]:
+        return []
 
     def of(self, event_type: Any) -> list[dict[str, Any]]:
         return [data for kind, data in self.events if kind == event_type]

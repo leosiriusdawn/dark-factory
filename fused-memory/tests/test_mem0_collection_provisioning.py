@@ -19,6 +19,7 @@ import httpx
 import pytest
 from _stub_qdrant_server import stub_qdrant_server
 from qdrant_client.http.exceptions import UnexpectedResponse
+from shared.testing_held_loop_clock import held_loop_clock
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import FusedMemoryConfig
@@ -80,11 +81,14 @@ async def test_a_create_overrunning_the_write_budget_raises_a_timeout_naming_it_
 ):
     squeezed = config.model_copy(deep=True)
     squeezed.queue.backend_write_timeout_seconds = budget = 0.5
-    with stub_qdrant_server(
+    # The loop clock stands still until the create reaches the stub, so the squeezed
+    # budget counts from its arrival: a stalled loop cannot spend it before the send.
+    with held_loop_clock() as release_clock, stub_qdrant_server(
         create_delay_s={target: 2 * budget},
         # mem0 lists collections while it builds an instance: held past the squeeze,
         # so the next call fails outright, not flakily, if it ever inherits the squeeze.
         list_collections_delay_s=2 * budget,
+        on_create_received={target: release_clock},
     ) as stub:
         async with backend_against(stub.url, squeezed) as backend:
             with pytest.raises(TimeoutError, match=re.escape(f'Mem0 create_collection timed out after {budget}s')):

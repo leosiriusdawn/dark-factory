@@ -27,14 +27,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fused_memory.recon_state.recon_ledger import SuppressionStreakRow
-from fused_memory.reconciliation.flag_dedup import EntityStandingSuppressionResult
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     CATEGORY_STANDING_DECISION_STORM,
     STANDING_DECISION_TTL_DAYS,
     SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
     SUPPRESSION_STREAK_THRESHOLD_CYCLES,
     SUPPRESSION_STREAK_VOLUME_THRESHOLD,
 )
+from fused_memory.reconciliation.flag_dedup import EntityStandingSuppressionResult
 
 # Optional escalation dependency: the reconciliation package must import
 # cleanly where the escalation package is not installed, and both filers no-op

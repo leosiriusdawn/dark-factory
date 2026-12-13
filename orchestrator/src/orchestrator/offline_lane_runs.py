@@ -47,6 +47,12 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
     classify_exit,
 )
+from orchestrator.offline_lane_starvation import (
+    HostStallSnapshot,
+    PressureMeter,
+    host_pressure_totals,
+    window_pressure,
+)
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.verify import (
     _extract_failing_test_ids_from_junit,
@@ -310,6 +316,18 @@ async def _within_bound(
             await _terminate_group(proc)
 
 
+def _pressure_reading(meter: PressureMeter, lane_pass: LanePass, phase: Phase) -> HostStallSnapshot | None:
+    """One reading of *meter*; a meter that fails is logged and reads as none, never failing the sub-run."""
+    try:
+        return meter()
+    except Exception as exc:
+        logger.warning(
+            'offline-lane: %s %s run head=%s: no pressure reading: %s',
+            lane_pass.command, phase.value, lane_pass.head[:12], exc,
+        )
+        return None
+
+
 def _log_overrun(lane_pass: LanePass, phase: Phase, timeout_secs: float, overran: _Overran) -> None:
     logger.warning(
         'offline-lane: %s %s run head=%s timed out after %ss; %s',
@@ -328,6 +346,7 @@ async def launch(
     output_format: OutputFormat,
     timeout_secs: float,
     junit_path: Path | None = None,
+    meter: PressureMeter = host_pressure_totals,
 ) -> Launched:
     """Run *argv* with its output streamed to *lane_pass*'s *phase* log, then record it.
 
@@ -338,16 +357,19 @@ async def launch(
     The whole output comes back as ``text``; ``tail`` is its last ``_TAIL_CHARS`` characters.
     A child still running after *timeout_secs* has its process group killed, and any other group still
     under *cwd* with it, and its run is recorded ``ended_by`` timeout.
+    The record's ``pressure`` is the window between *meter*'s readings just before the spawn and after the end.
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
     async with private_pytest_temp_root() as temp_root:
         with output_path.open('wb') as output:
+            before = _pressure_reading(meter, lane_pass, phase)
             proc = await spawn_group_leader(
                 *argv, kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
                 stdout=output.fileno(), stderr=asyncio.subprocess.STDOUT,
             )
             ended = await _within_bound(proc, proc.wait(), timeout_secs, cwd)
+            after = _pressure_reading(meter, lane_pass, phase)
         ended_at = store.now()
     returncode = proc.returncode or 0
     ended_by = EndedBy.TIMEOUT if isinstance(ended, _Overran) else classify_exit(returncode)
@@ -373,6 +395,7 @@ async def launch(
             outcomes=_outcomes(text, output_format, junit_path, cwd),
             session_complete=_session_complete(text, output_format, ended_by),
             probe=None,
+            pressure=window_pressure(before, after),
         )
         store.write_run(lane_pass, record)
         return Launched(record, text[-_TAIL_CHARS:], text)
@@ -531,6 +554,7 @@ class _PassConfirmRunner:
     lane_pass: LanePass
     junit_path: Path
     run_bound: RunBound
+    meter: PressureMeter
 
     async def __call__(
         self,
@@ -550,12 +574,19 @@ class _PassConfirmRunner:
             output_format=output_format,
             timeout_secs=self.run_bound(),
             junit_path=junit_path,
+            meter=self.meter,
         )
 
 
-def confirm_runner(store: RunRecordStore, lane_pass: LanePass, run_bound: RunBound) -> ConfirmRunner:
+def confirm_runner(
+    store: RunRecordStore,
+    lane_pass: LanePass,
+    run_bound: RunBound,
+    *,
+    meter: PressureMeter = host_pressure_totals,
+) -> ConfirmRunner:
     """*lane_pass*'s confirm seam: ``launch`` in the confirm phase with the lane's environment, bounded by *run_bound*."""
-    return _PassConfirmRunner(store, lane_pass, lane_pass.junit_path(Phase.CONFIRM), run_bound)
+    return _PassConfirmRunner(store, lane_pass, lane_pass.junit_path(Phase.CONFIRM), run_bound, meter)
 
 
 def require_current_pass(store: RunRecordStore, command: str) -> LanePass:
@@ -573,7 +604,9 @@ def _with_junit(command: str, junit_path: Path) -> tuple[str, Path | None]:
     return render(rewritten), junit_path
 
 
-def suite_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
+def suite_runner(
+    store: RunRecordStore, run_bound: RunBound, *, meter: PressureMeter = host_pressure_totals,
+) -> SuiteRunner:
     """The numeric leg's detect seam: reify's offline-deep script, which self-nices."""
 
     async def run_suite(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
@@ -586,13 +619,16 @@ def suite_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
             phase=Phase.DETECT,
             output_format=OutputFormat.OPAQUE,
             timeout_secs=run_bound(),
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 
     return run_suite
 
 
-def infra_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
+def infra_runner(
+    store: RunRecordStore, run_bound: RunBound, *, meter: PressureMeter = host_pressure_totals,
+) -> SuiteRunner:
     """The infra leg's detect seam: H9's host-infra scope, serial under its own flock."""
 
     async def run_infra(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
@@ -605,13 +641,16 @@ def infra_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
             phase=Phase.DETECT,
             output_format=OutputFormat.INFRA,
             timeout_secs=run_bound(),
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 
     return run_infra
 
 
-def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
+def command_runner(
+    store: RunRecordStore, run_bound: RunBound, *, meter: PressureMeter = host_pressure_totals,
+) -> CommandRunner:
     """A generic command's detect seam: ``sh -c`` at idle nice/ionice in ``<wt>/<cmd.cwd>``.
 
     A structured pytest command also writes a junit report into the pass directory.
@@ -630,6 +669,7 @@ def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
             output_format=OutputFormat.PYTEST,
             timeout_secs=run_bound(),
             junit_path=junit_path,
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 

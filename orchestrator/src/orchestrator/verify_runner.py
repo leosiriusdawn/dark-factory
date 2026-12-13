@@ -5175,8 +5175,9 @@ class HostAllocator:
 
         For leaseless work against a remote's environment (the drift check's
         env probes, task 11001), like the main-health probe in the class
-        docstring: slot state is neither read nor changed, so a busy remote is
-        still named and stays with its holder.
+        docstring, and for naming the eligible remote a drift leg moves to
+        before claiming it by name (task 7316): slot state is neither read nor
+        changed, so a busy remote is still named and stays with its holder.
         """
         return next(
             (runner for name, runner in self._remote_runners.items() if name not in self._quarantine),

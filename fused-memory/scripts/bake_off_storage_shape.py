@@ -1698,7 +1698,7 @@ def as_memory_results(hits: list[ScoredHit]) -> list[Any]:
     """
     from fused_memory.models.enums import MemoryCategory, SourceStore
     from fused_memory.models.memory import MemoryResult
-    from fused_memory.services.memory_service import RRF_K
+    from fused_memory.services.memory_reads import RRF_K
 
     results = []
     for rank, hit in enumerate(hits, start=1):

@@ -29,6 +29,7 @@ from _poll_responsive import poll_responsive
 from _shadow_coordinator_doubles import (
     PROJECT_ID,
     CoordinatorRig,
+    architect_role_config,
     build_coordinator,
     make_task,
     shadow_config,
@@ -278,7 +279,9 @@ class TestTheImplementerCellFreezesTheEdgePlan:
 
     async def test_an_architect_cell_is_handed_no_plan(self, tmp_path, costs):
         rig = build_coordinator(
-            tmp_path, costs, config=shadow_config(shapes=[ShadowShape.ARCHITECT]),
+            tmp_path, costs, config=shadow_config(
+                shapes=[ShadowShape.ARCHITECT], candidates=[architect_role_config().name],
+            ),
         )
         rig.reader.tasks[_TASK] = make_task(_TASK)
         rig.plans.plans[_TASK] = copy.deepcopy(_ACCEPTED_PLAN)

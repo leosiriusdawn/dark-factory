@@ -40,7 +40,7 @@ from shared.memory_eval_metrics import (
 
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.read_telemetry import (
     SEARCH_TELEMETRY_SCHEMA_VERSION,
     fallback_search_summary,

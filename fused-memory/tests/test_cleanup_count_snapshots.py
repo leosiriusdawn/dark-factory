@@ -22,6 +22,7 @@ from _store_mutation_preflight_contract import (
     fail_closed_records,
     neutralise_fixture,
 )
+from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_PAGE_CAP,
@@ -78,6 +79,8 @@ class TestIsCountSnapshot:
         '1505 done / 148 cancelled tasks',
         '1505 Done / 148 Cancelled tasks',
         '1 blocked ticket, please keep 2 pending items',
+        '12 total / 40 done',
+        '3 canceled, 40 done',
     ])
     def test_a_count_snapshot_matches(self, text):
         assert _mod.is_count_snapshot(text) is True
@@ -89,6 +92,14 @@ class TestIsCountSnapshot:
     ])
     def test_prose_without_a_delimited_count_pair_does_not_match(self, text):
         assert _mod.is_count_snapshot(text) is False
+
+    @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
+    def test_every_task_status_word_counts_after_a_slash(self, status):
+        assert _mod.is_count_snapshot(f'40 pending / 12 {status.value}') is True
+
+    @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
+    def test_every_task_status_word_counts_before_a_comma(self, status):
+        assert _mod.is_count_snapshot(f'12 {status.value}, 40 done') is True
 
 
 # ===========================================================================

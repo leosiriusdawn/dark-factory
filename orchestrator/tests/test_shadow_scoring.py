@@ -8,9 +8,11 @@ from orchestrator.evals.judge import score_plan_structure
 from orchestrator.evals.metrics import DECLINE_KINDS, EvalMetrics, compute_composite
 from orchestrator.shadow_scoring import (
     ArchitectScore,
+    CellVerdict,
     ImplementerScore,
     ShadowReference,
     consequence_leg_warranted,
+    implementer_verdict,
     score_architect_cell,
     score_implementer_cell,
 )
@@ -38,6 +40,69 @@ def _passing(**overrides) -> EvalMetrics:
     }
     fields.update(overrides)
     return EvalMetrics(**fields)
+
+
+_FINAL = 'tree-final'
+
+
+def _round(blocking: int, tree: str | None = _FINAL) -> dict:
+    return {'blocking': blocking, 'suggestions': 0, 'tree': tree}
+
+
+def _green(**overrides) -> EvalMetrics:
+    fields = {
+        'tests_pass': True, 'lint_clean': True, 'typecheck_clean': True,
+        'final_tree': _FINAL, 'review_rounds': [_round(0)], 'review_blocking_issues': 0,
+    }
+    fields.update(overrides)
+    return EvalMetrics(**fields)
+
+
+class TestImplementerVerdict:
+    def test_green_gates_and_a_pass_on_the_final_tree_are_usable(self):
+        assert implementer_verdict(_green()) is CellVerdict.USABLE
+
+    def test_an_earlier_blocked_round_does_not_spoil_a_final_pass(self):
+        assert implementer_verdict(_green(review_rounds=[_round(2, 'tree-0'), _round(0)])) is (
+            CellVerdict.USABLE
+        )
+
+    @pytest.mark.parametrize('rounds', [None, []], ids=['unrecorded', 'no-decided-round'])
+    def test_green_gates_with_no_decided_review_are_unreviewed(self, rounds):
+        assert implementer_verdict(_green(review_rounds=rounds)) is CellVerdict.UNREVIEWED
+
+    @pytest.mark.parametrize('tree', ['tree-earlier', None], ids=['another-tree', 'no-tree'])
+    def test_a_pass_on_a_tree_other_than_the_final_one_is_unreviewed(self, tree):
+        assert implementer_verdict(_green(review_rounds=[_round(0, tree)])) is CellVerdict.UNREVIEWED
+
+    def test_a_pass_when_the_final_tree_is_unrecorded_is_unreviewed(self):
+        assert implementer_verdict(_green(final_tree=None)) is CellVerdict.UNREVIEWED
+
+    @pytest.mark.parametrize('tree', [_FINAL, 'tree-earlier', None])
+    def test_a_last_round_with_blocking_issues_is_not_usable_whatever_the_tip(self, tree):
+        assert implementer_verdict(_green(review_rounds=[_round(1, tree)])) is CellVerdict.NOT_USABLE
+
+    @pytest.mark.parametrize('gate', ['tests_pass', 'lint_clean', 'typecheck_clean'])
+    @pytest.mark.parametrize('value', [False, None])
+    @pytest.mark.parametrize('rounds', [[_round(0)], None], ids=['passed', 'unreviewed'])
+    def test_a_red_or_unmeasured_gate_is_not_usable_whatever_the_review(self, gate, value, rounds):
+        metrics = _green(review_rounds=rounds, **{gate: value})
+
+        assert implementer_verdict(metrics) is CellVerdict.NOT_USABLE
+
+    def test_a_legacy_green_cell_with_no_trees_is_unreviewed(self):
+        legacy = EvalMetrics.from_dict({
+            'tests_pass': True, 'lint_clean': True, 'typecheck_clean': True,
+            'review_rounds': [{'blocking': 0, 'suggestions': 3}], 'review_blocking_issues': 0,
+        })
+
+        assert implementer_verdict(legacy) is CellVerdict.UNREVIEWED
+
+    def test_the_implementer_score_carries_the_verdict(self):
+        assert score_implementer_cell(_green(), _LANDED).verdict is CellVerdict.USABLE
+        assert score_implementer_cell(_green(review_rounds=None), _NONE).verdict is (
+            CellVerdict.UNREVIEWED
+        )
 
 
 class TestShadowReference:

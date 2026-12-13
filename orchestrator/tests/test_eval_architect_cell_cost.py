@@ -355,11 +355,10 @@ class TestArchitectCellResolvesCostProvenance:
             f'{[r.message for r in caplog.records]}'
         )
 
-    async def test_orch_config_never_built_still_lands_a_cell(self):
-        """The price table lives on the eval orch config, which is built INSIDE
-        the try — so a harness crash before it is bound must leave an explicit
-        ``None`` the resolver tolerates, never an ``UnboundLocalError`` /
-        ``AttributeError`` that loses the whole cell.
+    async def test_a_crash_before_the_architect_is_asked_still_lands_a_cell(self):
+        """A harness crash before the architect is invoked must land a marked,
+        excluded cell, never an ``UnboundLocalError`` / ``AttributeError`` that
+        loses the whole cell.
 
         That path never invoked the architect (0 tokens, $0.00), so no price
         table could have changed the number anyway.
@@ -367,7 +366,7 @@ class TestArchitectCellResolvesCostProvenance:
         result, mocks = await run_architect_eval_hermetic(
             self._cfg(env_overrides={}),
             produced_plan=well_formed_plan(),
-            orch_config_side_effect=RuntimeError('config build exploded'),
+            open_artifacts_side_effect=RuntimeError('artifacts exploded'),
         )
 
         persisted = mocks['save'].call_args.args[0].metrics

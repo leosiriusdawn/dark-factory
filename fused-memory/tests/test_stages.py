@@ -57,6 +57,12 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.standing_decision_constants import (
+    CATEGORY_STANDING_DECISION_STORM,
+    GROUNDS_STRUCTURAL_SIZE_CONFLATION,
+    SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
+    SUPPRESSION_STREAK_THRESHOLD_CYCLES,
+)
 from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER
 from fused_memory.reconciliation.cli_stage_runner import (
     DISALLOW_BUILTIN,
@@ -126,12 +132,6 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     _sweep_stale_mem0_flag_markers,
     retire_flag_markers_for_terminal_task,
     select_tasks_needing_hint_attention,
-)
-from fused_memory.reconciliation.standing_decision_constants import (
-    CATEGORY_STANDING_DECISION_STORM,
-    GROUNDS_STRUCTURAL_SIZE_CONFLATION,
-    SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
-    SUPPRESSION_STREAK_THRESHOLD_CYCLES,
 )
 from fused_memory.reconciliation.task_filter import (
     MAX_CANCELLED_TASKS_RETAINED,
@@ -5743,12 +5743,16 @@ class TestBriefingKnownGapsRefresh:
         mock_proc = MagicMock()
         mock_proc.communicate = AsyncMock(return_value=(b'', b''))
 
+        def time_out_cancelling_inner(awaitable, timeout):
+            awaitable.close()
+            raise TimeoutError
+
         with patch(
             'asyncio.create_subprocess_exec',
             return_value=mock_proc,
         ), patch(
             'asyncio.wait_for',
-            side_effect=TimeoutError,
+            side_effect=time_out_cancelling_inner,
         ), caplog.at_level(
             logging.WARNING,
             logger=_BRIEFING_LOGGER,
@@ -16432,27 +16436,29 @@ class TestResolveTerminalTaskIds:
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_non_mapping_statuses_result_is_fail_safe_empty(self):
+    async def test_non_mapping_statuses_result_is_fail_safe_empty(self, caplog):
         """A get_statuses whose return value is not dict-like — e.g. an
         unconfigured AsyncMock, as many pre-existing mock_deps fixtures across
         this file use for taskmaster without stubbing get_statuses — must not
         propagate out of run(). Degrades to [] exactly like an outright raise,
         since this function's contract is to never propagate regardless of
-        the failure's shape."""
+        the failure's shape. The warning names the rejected type."""
         from fused_memory.reconciliation.stages.task_knowledge_sync import (
             _resolve_terminal_task_ids,
         )
 
         taskmaster = AsyncMock()
         # Deliberately left unconfigured: taskmaster.get_statuses(...) resolves
-        # to a plain AsyncMock, not a dict, so .items() is itself async-mocked
-        # and calling it raises TypeError rather than returning an iterable.
+        # to a plain AsyncMock, not a dict, which is rejected before any method
+        # is called on it.
 
-        result = await _resolve_terminal_task_ids(
-            taskmaster, _scope('reify', '/home/leo/src/reify'), 'r1',
-        )
+        with caplog.at_level(logging.WARNING, logger=_TKS_LOGGER):
+            result = await _resolve_terminal_task_ids(
+                taskmaster, _scope('reify', '/home/leo/src/reify'), 'r1',
+            )
 
         assert result == []
+        assert 'get_statuses returned AsyncMock, not dict' in caplog.text
 
 
 class TestGcReconMarkers:

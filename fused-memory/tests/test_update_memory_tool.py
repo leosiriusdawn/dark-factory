@@ -194,7 +194,7 @@ class TestCategoryIsProtectedAtTheBoundary:
 
     The service layer already stops `category` being lost SILENTLY: a
     `metadata_mode='replace'` that never named the key carries it through
-    (`_apply_metadata_delta`). This closes the EXPLICIT half of the same hole —
+    (`apply_metadata_delta`). This closes the EXPLICIT half of the same hole —
     a caller-supplied delta that names the key destructively — which that
     carry-through deliberately leaves reachable.
 

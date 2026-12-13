@@ -13,10 +13,13 @@ from _shadow_report_seed import (
     OPENED_AT,
     OTHER_CANDIDATE,
     PROJECT_ID,
+    STEWARD_ARM,
     SeededProject,
     make_project,
     seed_cell,
     seed_production_cost,
+    seed_production_steward_handling,
+    seed_steward_cell,
     seed_two_lines,
     table_header,
     table_row,
@@ -158,3 +161,60 @@ def test_no_usable_config_is_refused_as_every_sibling_refuses_it(tmp_path, monke
 
     assert result.exit_code == 1
     assert f'Config file not found: {absent}' in result.output
+
+
+def _seed_steward_pairs(project: SeededProject) -> None:
+    for candidate, incumbent in ((STEWARD_ARM, 'fresh_per_l0'), ('fresh_per_l0', 'resume')):
+        cell = seed_steward_cell(project, candidate=candidate, incumbent=incumbent, cost_usd=1.0)
+        seed_production_steward_handling(project.db_path, cell, cost_usd=2.0)
+
+
+def test_the_steward_shape_renders_the_steward_view_in_both_forms(project, tmp_path):
+    _seed_steward_pairs(project)
+    config = str(write_config(tmp_path, project.project_root, 1))
+
+    text = _report('--config', config, '--shape', 'steward')
+    as_json = _report('--config', config, '--shape', 'steward', '--json')
+
+    assert text.exit_code == 0, text.output
+    assert 'agreement' in text.stdout
+    assert 'null memory' in text.stdout
+    assert as_json.exit_code == 0, as_json.output
+    payload = json.loads(as_json.stdout)
+    assert payload['shape'] == 'steward'
+    assert sorted(line['candidate'] for line in payload['lines']) == ['fresh_per_l0', STEWARD_ARM]
+    assert all(line['pairs'] == 1 for line in payload['lines'])
+
+
+def test_the_steward_view_filters_by_arm(project, tmp_path):
+    _seed_steward_pairs(project)
+    config = str(write_config(tmp_path, project.project_root, 1))
+
+    as_json = _report('--config', config, '--shape', 'steward', '--candidate', 'fresh_per_l0', '--json')
+
+    assert as_json.exit_code == 0, as_json.output
+    assert [line['candidate'] for line in json.loads(as_json.stdout)['lines']] == ['fresh_per_l0']
+
+
+def test_an_incomplete_steward_view_exits_1_in_both_forms(project, tmp_path):
+    gone = seed_steward_cell(project)
+    seed_production_steward_handling(project.db_path, gone, cost_usd=1.0)
+    assert gone.result_path is not None
+    gone.result_path.unlink()
+    config = str(write_config(tmp_path, project.project_root, 1))
+
+    text = _report('--config', config, '--shape', 'steward')
+    as_json = _report('--config', config, '--shape', 'steward', '--json')
+
+    assert text.exit_code == 1
+    assert gone.cell_id in text.stdout
+    assert as_json.exit_code == 1
+    assert json.loads(as_json.stdout)['complete'] is False
+
+
+def test_the_steward_view_refuses_a_project_with_no_runs_db(tmp_path):
+    result = _report('--config', str(write_config(tmp_path, tmp_path, 1)), '--shape', 'steward')
+
+    assert result.exit_code == 1
+    assert str(runs_db(tmp_path)) in result.output
+    assert not runs_db(tmp_path).exists()

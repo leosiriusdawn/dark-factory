@@ -36,13 +36,13 @@ from reconciliation.stage_builders import build_stage
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.recon_self_model import (
+    render_task_creation_accounting_section,
+    render_task_hints_update_accounting_section,
+)
 from fused_memory.reconciliation.prompts.stage2 import (
     STAGE2_SYSTEM_PROMPT,
     build_stage2_system_prompt,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    render_task_creation_accounting_section,
-    render_task_hints_update_accounting_section,
 )
 from fused_memory.reconciliation.stage2_counter_grounding import coerce_count
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync

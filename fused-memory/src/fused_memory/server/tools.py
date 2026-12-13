@@ -22,12 +22,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import StrictBool
 from shared.async_sqlite_base import CheckpointResult, apply_full_durability_pragmas, connect_daemon
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
-from shared.delivered_check_polarity import (
-    GATE_REF,
-    extract_delivered_checks,
-    lint_delivered_checks,
-    polarity_error,
-)
+from shared.delivered_check_polarity import extract_delivered_checks
 from shared.project_id import normalize_project_id
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.task_metadata import TASK_METADATA_CAPABILITIES
@@ -63,9 +58,11 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
     ProceduralTopicCluster,
     ServerConfig,
+    WriteJournalConfig,
 )
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
+from fused_memory.embedder.width_sweep import WidthSweep
 from fused_memory.mcp_tools.scheduler_state import (
     read_scheduler_events,
     served_scheduler_state,
@@ -80,6 +77,14 @@ from fused_memory.middleware.cross_project_provenance import (
     with_cross_project_provenance,
 )
 from fused_memory.middleware.deferral_gate import StatusWriteScope
+from fused_memory.middleware.delivered_check_polarity_gate import (
+    PolarityVerdict,
+    gate_release,
+    gate_submission,
+    gate_update,
+    lint_checks,
+    with_polarity_warnings,
+)
 from fused_memory.middleware.delivered_checks_guard import delivered_checks_error
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
@@ -168,10 +173,8 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     is_mixed_temporal_framing,
     is_proposed_resolution_framing,
 )
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_STATUSES,
-    INACTIVE_TASK_STATUSES,
-)
+from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
+from fused_memory.server.add_memory_replay import AddMemoryReplay, WriteAttempt, write_key
 from fused_memory.server.consolidation import (
     ProposalLimits,
     build_consolidation_result,
@@ -210,6 +213,7 @@ from fused_memory.server.grouped_read import (
     group_search_results,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
+from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
 from fused_memory.server.manifest_root import resolve_manifest_root
 from fused_memory.server.manifest_stamping import (
     stamp_capability_manifests,
@@ -309,10 +313,9 @@ from fused_memory.services.consolidation_ops import (
     read_topic_closure,
 )
 from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
-from fused_memory.services.memory_service import (
-    MemoryService,
-    memory_not_found,
-)
+from fused_memory.services.memory_metadata_policy import fold_fixable_topic
+from fused_memory.services.memory_mutations import memory_not_found
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.read_telemetry import (
     caller_params,
     fallback_search_summary,
@@ -341,9 +344,9 @@ if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
 
     from fused_memory.middleware.task_interceptor import TaskInterceptor
+    from fused_memory.recon_state.backlog_policy import BacklogPolicy
     from fused_memory.recon_state.event_queue import EventQueue
     from fused_memory.recon_state.journal import ReconciliationJournal
-    from fused_memory.reconciliation.backlog_policy import BacklogPolicy
     from fused_memory.reconciliation.harness import ReconciliationHarness
     from fused_memory.server.markup_residue_spool import MarkupResidueSpool
     from fused_memory.services.write_journal import WriteJournal
@@ -695,7 +698,14 @@ Conventions:
   timeout, call get_wal_status (no I/O); if it answers, the server is up: retry a READ once. A
   timed-out WRITE may still land: check (search, get_task) before retrying, unless it carried a
   client_op_id (set_task_status, update_task, add_dependency, remove_dependency): repeat it with
-  the same client_op_id. Stop at a second bare timeout and report it; do not vary the arguments.
+  the same client_op_id. Repeat a timed-out add_memory unchanged: it won't write twice
+  (barring a restart mid-write); it answers write_outcome='replayed' (first ids) or
+  'unresolved' (server deadline) while running. Stop at a second bare timeout and report it;
+  do not vary the arguments.
+- "Unable to connect" means this server is unreachable, not that your arguments are wrong: every
+  fused-memory call fails alike, so do not retry with other ids, tickets or tools. Report the
+  outage once, carry on with work that does not need it, and later probe get_wal_status before
+  resuming.
 
 Memory categories (primary store in parentheses):
 """
@@ -980,7 +990,7 @@ def _validate_update_memory_arms(
     ``MemoryService.update_memory`` stays permissive for a direct in-process
     caller (recon Stage 1 dispatches it with ``_source`` set): the service
     layer's job is preventing SILENT loss, which
-    ``_apply_metadata_delta``'s protected-key carry-through does structurally
+    ``services/memory_mutations.py::apply_metadata_delta``'s protected-key carry-through does structurally
     for every caller, while this boundary is where a self-reported EXTERNAL
     caller's explicit destructive intent is refused. Do not "helpfully"
     duplicate these checks down into the service — two copies of a rule this
@@ -1517,13 +1527,19 @@ def create_mcp_server(
     id_resolver: IdResolver | None = None,
     markup_residue_spool: MarkupResidueSpool | None = None,
     embedder_probe: EmbedderEndpointProbe | None = None,
+    width_sweep: WidthSweep | None = None,
     read_deadline: ReadDeadline | None = None,
+    add_memory_replay: AddMemoryReplay | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools."""
 
     mcp = FastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
     _read_deadline = (
         read_deadline if read_deadline is not None else ReadDeadline.from_config(ServerConfig())
+    )
+    _add_memory_replay = (
+        add_memory_replay if add_memory_replay is not None
+        else AddMemoryReplay.from_config(WriteJournalConfig(), ServerConfig(), journal=write_journal)
     )
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
@@ -3246,7 +3262,7 @@ def create_mcp_server(
                         'task_id': str(task.get('id')),
                         'status': status,
                         'paths': paths,
-                        'terminal': status in INACTIVE_TASK_STATUSES,
+                        'terminal': status in TERMINAL_STATUSES,
                     })
         # DEBUG, not INFO: this now runs on EVERY mem0 delete, so it is the
         # common path and must not be chatty by default. It is the only place
@@ -3654,6 +3670,31 @@ def create_mcp_server(
         overwrite. No agent class is force-stored (task 3134).
         Your own classification of a record is not triage's to replace.
 
+        LINKING A NOTE TO A PARENT. ``metadata={'parent_id': <id>}`` links the
+        write under an existing memory only together with a child ``kind``,
+        and only when ``parent_id`` is a non-empty string:
+
+        * ``kind: 'amendment'`` when the note adds to its parent; also set
+          ``x_contested: true`` when it says the parent is wrong, outdated or
+          different.
+        * ``kind: 'sighting'`` only for a pure restatement of the parent.
+        * ANY other kind, or no kind, leaves ``parent_id`` inert: the record is
+          stored as written, but the read path ignores the link and treats the
+          record as an ordinary peer. A ``parent_id`` that is not a non-empty
+          string leaves the link inert the same way.
+        * The read path finds children only among Mem0 records, so a write
+          that leaves none (a Graphiti-primary category without
+          ``dual_write``, or a failed Mem0 leg) also leaves the link inert.
+
+        A write carrying ``parent_id`` returns ``link`` in its ack:
+        ``{'status': 'child' | 'inert', 'reason': <why>}``. ``status`` is
+        ``child`` exactly when the stored ``kind`` is a child kind,
+        ``parent_id`` is a non-empty string AND the write has a Mem0 record
+        (or one queued for retry), otherwise ``inert``; ``reason`` says which
+        failed. ``child`` does not check that the parent exists. Nothing is
+        rejected or rewritten either way, and a write without ``parent_id``
+        carries no ``link`` field.
+
         To correct a memory, write the correction as a new memory with
         ``metadata={'supersedes': [<id>]}``: it is always stored standalone
         (never attached under the record it replaces), and each superseded
@@ -3661,8 +3702,16 @@ def create_mcp_server(
         ``search`` and ``get_memory_by_id`` return, briefings render as
         ``superseded by <id>``, and the ack's ``supersession`` key reports.
 
-        A write whose ``metadata.topic`` is a valid slug, with an explicit
-        category that reaches Mem0, is numbered by the server: it is stamped
+        ``metadata.topic`` must be a slug: lowercase letters and digits in
+        hyphen-joined runs, at most 100 chars. A fixable spelling (snake_case,
+        dots, spaces, capitals) is folded to its slug at the service seam and
+        censused as ``topic_slug_folded``. An unfoldable one (too long, or
+        nothing alphanumeric) is censused, and rejected only while
+        ``memory_metadata.enforce`` is on.
+
+        A write whose ``metadata.topic`` AS SENT is a valid slug, with an
+        explicit category that reaches Mem0, is numbered by the server (a
+        topic that needed folding is not numbered): it is stamped
         ``metadata.x_topic_ordinal``, greater than every live member's stamped
         ordinal and than the topic's live member count, so it is unique among
         live members and increasing, with gaps allowed. The ack's
@@ -3739,9 +3788,27 @@ def create_mcp_server(
         memory_ids is empty, the message says mem0_pending_retry, and the
         server retries the write for as long as its failures stay transient. A
         later non-transient failure dead-letters it (status 'dead' in the
-        write journal's mem0_intents, logged at ERROR). Do NOT re-submit the
-        same content (that would duplicate it). The Mem0 leg has landed only
+        write journal's mem0_intents, logged at ERROR). Re-issuing the
+        identical call does not duplicate it: it is answered from this write
+        (see TIMEOUTS AND RETRIES). The Mem0 leg has landed only
         when the ack lists mem0 in stores_written and memory_ids is non-empty.
+
+        TIMEOUTS AND RETRIES. If a call times out client-side or returns
+        write_outcome='unresolved' (the server's own deadline reply; the write
+        is still running and may land), re-issue the IDENTICAL call: same
+        project_id, agent_id, category, dual_write, content, metadata and
+        entities. Within write_journal.add_memory_replay_window_seconds
+        (default 1 h) it does not write twice, barring the residuals listed in
+        :mod:`fused_memory.server.add_memory_replay` (chiefly a server restart
+        mid-write): it returns the original write's ack plus
+        write_outcome='replayed', write_key and replay_source ('in_flight' or
+        'recorded'). An identical call made deliberately within the window is
+        answered the same way, even after a delete_memory of the written
+        memory: it then names the deleted ids and stores nothing, so change
+        the call to store it again. A call that joins an identical write still
+        running shares its outcome; a rejection or an ack that reached no store
+        comes back unmarked. Such an outcome is not recorded, so a retry after
+        the write finishes is a fresh attempt.
 
         Args:
             content: The memory itself (a fact, preference, procedure, etc.)
@@ -3796,16 +3863,51 @@ def create_mcp_server(
             return err
         if err := _known_project_gate(project_id):
             return err
+        key = write_key(
+            project_id=project_id,
+            agent_id=agent_id,
+            category=category,
+            dual_write=dual_write,
+            content=content,
+            metadata=metadata,
+            entities=entities,
+        )
+        return await _add_memory_replay.run(
+            key,
+            lambda: _add_memory_unkeyed(
+                content=content,
+                project_id=project_id,
+                category=category,
+                agent_id=agent_id,
+                session_id=session_id,
+                metadata=metadata,
+                dual_write=dual_write,
+                entities=entities,
+            ),
+        )
+
+    async def _add_memory_unkeyed(
+        *,
+        content: str,
+        project_id: str,
+        category: str | None,
+        agent_id: str | None,
+        session_id: str | None,
+        metadata: dict | None,
+        dual_write: bool,
+        entities: Any,
+    ) -> WriteAttempt:
+        """add_memory's write past identity and project validation; run under its replay key."""
         if err := await _backlog_gate(project_id):
-            return err
+            return WriteAttempt.refused(err)
         if category is not None and category not in _VALID_CATEGORIES:
-            return {
+            return WriteAttempt.refused({
                 'error': (
                     f'Invalid category {category!r}. '
                     f'Must be one of {sorted(_VALID_CATEGORIES)} or None.'
                 ),
                 'error_type': 'ValidationError',
-            }
+            })
         # task 3669 / PRD leaf delta: reject a declaration the content itself
         # contradicts. Grouped with the structural argument validations above
         # and deliberately ahead of EVERY I/O-bearing gate below — write
@@ -3834,7 +3936,7 @@ def create_mcp_server(
             agent_id=agent_id,
             declaration_recorded=declaration_recorded,
         ):
-            return err
+            return WriteAttempt.refused(err)
         submitted = SubmittedWrite(
             content=content,
             category=category,
@@ -3863,7 +3965,7 @@ def create_mcp_server(
             and agent_id.startswith('recon-stage-')
             and is_mixed_temporal_framing(content)
         ):
-            return await record_rejected_write(
+            return WriteAttempt.refused(await record_rejected_write(
                 write_journal,
                 submitted,
                 RejectingGate.RECON_MIXED_TEMPORAL_FRAMING,
@@ -3873,11 +3975,11 @@ def create_mcp_server(
                     'agent_id': agent_id,
                     **excerpt_fields(content_excerpt=content),
                 },
-            )
+            ))
         if (block := _flag_kind_refusal_block(agent_id, content, metadata)) is not None:
-            return await record_rejected_write(
+            return WriteAttempt.refused(await record_rejected_write(
                 write_journal, submitted, RejectingGate.FLAG_MARKER, block
-            )
+            ))
         allow_near_duplicate = (
             isinstance(metadata, dict) and metadata.get('allow_near_duplicate') is True
         )
@@ -4006,7 +4108,7 @@ def create_mcp_server(
                 if topic_match is not None:
                     matched_cluster, matched_phrases = topic_match
                     live_gate = await _live_topic_gate(matched_cluster)
-                    return await record_rejected_write(
+                    return WriteAttempt.refused(await record_rejected_write(
                         write_journal,
                         submitted,
                         RejectingGate.TOPIC_CLUSTER,
@@ -4017,7 +4119,7 @@ def create_mcp_server(
                             ),
                             'category': category,
                         },
-                    )
+                    ))
         # Cosine near-duplicate search — kept procedural_knowledge-only. Unlike
         # the topic pre-check above (task 3430 widened that one to also cover
         # preferences_and_norms), this path stays scoped to procedural_knowledge:
@@ -4081,7 +4183,7 @@ def create_mcp_server(
                 near_dup_results = []
             near_dup_match = find_near_duplicate_memory(near_dup_results, near_dup_threshold)
             if near_dup_match is not None:
-                return await record_rejected_write(
+                return WriteAttempt.refused(await record_rejected_write(
                     write_journal,
                     submitted,
                     RejectingGate.NEAR_DUPLICATE,
@@ -4090,7 +4192,7 @@ def create_mcp_server(
                     ),
                     matched_memory_id=near_dup_match.id,
                     similarity=cosine_of(near_dup_match),
-                )
+                ))
         # task 4715: checked after every tool-level reject guard above, so a
         # write they reject pays no authority I/O; for every writer, like
         # add_episode's. Reported only once the service has accepted the write
@@ -4337,6 +4439,9 @@ def create_mcp_server(
             )
         if topic_ordinal is not None:
             ack[TOPIC_ORDINAL_ACK_KEY] = topic_ordinal.to_ack()
+        link = link_ack(metadata, mem0_write_state=result.mem0_write_state)
+        if link is not None:
+            ack[LINK_ACK_KEY] = link.to_ack()
         if triage_decision is not None:
             # Purely ADDITIVE over the AddMemoryResponse: every existing caller
             # reads those fields and must keep working untouched.
@@ -4375,7 +4480,7 @@ def create_mcp_server(
         )
         if task_facts is not None:
             ack['task_facts'] = task_facts
-        return ack
+        return WriteAttempt.written(ack, result)
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -5276,7 +5381,7 @@ def create_mcp_server(
         A miss now carries an optional ``tombstone`` key (task 3041) when the
         record was DELIBERATELY deleted by a tombstone-writing delete path —
         one of the deleter tags listed at
-        ``reconciliation/recon_self_model.py::MEM0_TOMBSTONE_DELETERS``. Its
+        ``recon_state/recon_self_model.py::MEM0_TOMBSTONE_DELETERS``. Its
         presence proves the record is gone on purpose — naming the deleter
         (``deleter``), the run that performed the deletion
         (``deleting_run_id``, distinct from the victim's own ``run_id``), when,
@@ -5294,7 +5399,7 @@ def create_mcp_server(
         delete paths write no tombstone at all. The maintained enumeration
         of them is the module docstring of
         ``reconciliation/mem0_tombstone.py``, and
-        ``reconciliation/recon_self_model.py::render_cycle_summary_section``
+        ``recon_state/recon_self_model.py::render_cycle_summary_section``
         restates it for agents. (2) Even a written tombstone
         expires after ``mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS``. The
         lookup is guarded and never runs on the hit branch, so it can only add
@@ -6566,7 +6671,11 @@ def create_mcp_server(
                 claim the surviving canonical will state.
             topic: The cluster's topic slug, validated against the ONE
                 namespace shared with ``ProceduralTopicCluster.topic_id``
-                (see ``fused_memory.topic_slug``).
+                (see ``fused_memory.topic_slug``). A fixable spelling is
+                folded through
+                ``services/memory_metadata_policy.py::fold_fixable_topic``,
+                and the envelope's ``topic`` is the folded slug; an
+                unfoldable one is refused with ``ValidationError``.
             project_id: Project scope (required).
             supersedes: Ids to FOLD AND DELETE. Each is reparented, deleted
                 and then re-read to confirm it is actually gone. LIST EACH ID
@@ -6696,6 +6805,9 @@ def create_mcp_server(
             return err
         if err := _known_project_gate(project_id):
             return err
+        # The write seam's own fold rule:
+        # services/memory_metadata_policy.py::fold_fixable_topic.
+        topic = fold_fixable_topic(topic, project_id=project_id, agent_id=agent_id)
         # RETURNED, never raised: `mcp_tool_errors` flattens an exception to
         # {'error', 'error_type'} and would drop the `hint` that tells the
         # caller how to fix the arguments.
@@ -8300,7 +8412,12 @@ def create_mcp_server(
 
         When the server runs the startup embedder probe, the top-level
         ``embedder`` block reports the probed endpoint, and ``config_overlay``
-        the active config overlay's provenance.
+        the active config overlay's provenance. With the startup width sweep,
+        ``embedder.scope.registry`` names the project registry the vector
+        containers were classified against, and ``embedder.width_guard``
+        reports each in-scope container's width verdict (``status`` is
+        ``pending``, ``ok``, ``unknown`` or ``mismatch``) beside the
+        ``excluded`` and ``unclassified`` containers.
 
         The top-level ``plan_route`` field is the ChatGPT-plan route's cap
         latch (task 9944): ``state`` (``ok``, ``capped`` or ``unconfigured``),
@@ -8399,7 +8516,7 @@ def create_mcp_server(
             result['markup_residue'] = await asyncio.to_thread(markup_residue_spool.status)
 
         if embedder_probe is not None and isinstance(result, dict) and 'error' not in result:
-            result.update(embedder_identity_status(memory_service.config, embedder_probe))
+            result.update(embedder_identity_status(memory_service.config, embedder_probe, width_sweep))
 
         return result
 
@@ -9736,6 +9853,11 @@ def create_mcp_server(
         Reconciliation may: attach memory_hints to the task, write completion
         knowledge to memory stores, or flag dependent tasks that need attention.
 
+        A ``pending`` write to a task stored ``deferred`` runs the
+        delivered_check polarity gate on its stored checks first, all-or-nothing
+        over a comma-separated batch (``DeliveredCheckPolarityViolation``, or
+        ``delivered_check_warnings``; ``docs/task-authoring.md`` §3.3).
+
         Pre-done hook: when ``FUSED_MEMORY_PREDONE_HOOK_<PROJECT_ID>`` is
         configured (where ``<PROJECT_ID>`` is the upper-cased project id
         derived from ``project_root``, e.g. ``FUSED_MEMORY_PREDONE_HOOK_REIFY``
@@ -9871,10 +9993,18 @@ def create_mcp_server(
                 ),
                 'error_type': 'ValidationError',
             }
+        _polarity = await gate_release(
+            [tid.strip() for tid in id.split(',') if tid.strip()],
+            status=status,
+            project_root=project_root,
+            read_task=lambda tid: task_interceptor.get_task(tid, project_root, tag),
+        )
+        if _polarity.rejection is not None:
+            return _polarity.rejection
         claimant_kwargs: dict[str, Any] = _maybe_kwargs(
             _CLAIMANT_WIRE_UNSET, claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at,
         )
-        return await task_interceptor.set_task_status(
+        result = await task_interceptor.set_task_status(
             task_id=id,
             status=status,
             project_root=project_root,
@@ -9892,6 +10022,7 @@ def create_mcp_server(
             ),
             **claimant_kwargs,
         )
+        return with_polarity_warnings(result, _polarity)
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -9961,6 +10092,11 @@ def create_mcp_server(
         Returns ``{"ticket": "tkt_<id>"}`` so the caller can either poll or
         block via ``resolve_ticket``.  Does NOT call the Taskmaster backend
         directly — that happens asynchronously in the curator worker.
+
+        Off ``planning_mode``, ``metadata.delivered_checks`` passes the
+        delivered_check polarity gate first (``DeliveredCheckPolarityViolation``,
+        or ``delivered_check_warnings`` with ``task_id`` null;
+        ``docs/task-authoring.md`` §3.3).
 
         Callers should follow up with ``resolve_ticket`` to obtain the final
         task_id once the curator has decided (create / drop / combine).
@@ -10186,6 +10322,11 @@ def create_mcp_server(
         _dc_err = delivered_checks_error(metadata)
         if _dc_err is not None:
             return _dc_err
+        _polarity = await gate_submission(
+            metadata, project_root=project_root, planning_mode=planning_mode
+        )
+        if _polarity.rejection is not None:
+            return _polarity.rejection
 
         # Execution-class guard η: for recon-stage callers, require + validate
         # metadata.execution_class (declaration layer, PRD §8.5), then normalise
@@ -10443,7 +10584,7 @@ def create_mcp_server(
             log_gitignored_deliverable_flagged(_gitignored_finding)
         if _enumeration.stats is not None and interceptor_write_succeeded(result):
             result['enumeration_liveness'] = _enumeration.stats
-        return result
+        return with_polarity_warnings(result, _polarity)
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -10481,9 +10622,15 @@ def create_mcp_server(
         Args:
             ticket: Ticket id returned by ``submit_task`` (must start with ``tkt_``)
             project_root: Absolute path to project root (same as supplied to submit_task)
-            timeout_seconds: Maximum seconds to wait.  Defaults to 115 s (just
-                under the MCP 120 s hard limit) so external callers that omit this
-                parameter cannot hang indefinitely on an orphaned ticket.
+            timeout_seconds: Maximum seconds to wait.  Omitted, the wait is the
+                server's read deadline (``server.read_deadline_seconds``), which
+                ends before a Claude Code client's own 60 s deadline, so an
+                undecided ticket comes back as an open answer.  A value at or
+                above that client's deadline outlives it, and the client then
+                reports a bare "The operation timed out." instead of the
+                answer.  ``0`` reads the ticket's state without waiting.  A bare
+                timeout says nothing about the ticket: resolve the SAME ticket
+                again, never another ticket and never a re-submit.
         """
         if not is_ticket_id(ticket):
             # Idempotent passthrough: if the caller passed a numeric task id,
@@ -10506,9 +10653,7 @@ def create_mcp_server(
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
-        # Apply a safe default timeout at the MCP layer so external callers
-        # cannot block indefinitely.
-        effective_timeout = 115.0 if timeout_seconds is None else timeout_seconds
+        effective_timeout = _read_deadline.deadline_s if timeout_seconds is None else timeout_seconds
         return await task_interceptor.resolve_ticket(
             ticket=ticket,
             project_root=project_root,
@@ -11057,11 +11202,13 @@ def create_mcp_server(
         capability. A batch containing any such check is rejected WHOLE with
         ``error_type='DeliveredCheckPolarityViolation'`` — nothing is flipped —
         and the payload names each offending check, its diagnosis code
-        (``vacuous_present`` / ``vacuous_absent`` / ``filename_shaped``, plus
-        the ``vacuous_present_self_referential`` and
-        ``vacuous_present_comment_only`` refinements) and the remedy. Repair
+        (``vacuous_present`` / ``vacuous_absent`` / ``filename_shaped`` /
+        ``unevaluable_descriptor``, plus the ``vacuous_present_self_referential``
+        and ``vacuous_present_comment_only`` refinements) and the remedy. Repair
         the descriptor and re-commit; ``shared.delivered_check_polarity`` holds
-        the rules and ``docs/task-authoring.md`` §3.3 the author-facing guide.
+        the rules, ``fused_memory.middleware.delivered_check_polarity_gate`` the
+        write-path gate every task write shares, and ``docs/task-authoring.md``
+        §3.3 the author-facing guide.
 
         The gate runs ONLY for ``target_status='pending'`` — the one status
         that releases a task for scheduling, and so the one at which its
@@ -11073,8 +11220,8 @@ def create_mcp_server(
         could not be evaluated at all (no git, root not a repo, unresolvable
         ref) is neither rejected nor silently passed: it is reported under the
         ``delivered_check_warnings`` response key, alongside the non-blocking
-        ``absent_overbroad`` warning (an over-broad ``expect=absent`` pattern
-        is genuinely undecidable at authoring time, so it is advisory by
+        ``absent_overbroad`` and ``filename_self_scoped`` warnings (each is
+        genuinely undecidable at authoring time, so it is advisory by
         design). Each entry is ``{task_id, name, code, severity, message}``.
         Like ``manifest_stamping``, the key is attached ONLY when non-empty,
         so a clean batch's response is byte-identical to the pre-gate one.
@@ -11151,77 +11298,29 @@ def create_mcp_server(
         tasks_data = await asyncio.gather(
             *[task_interceptor.get_task(tid, project_root) for tid in ids]
         )
-        # Delivered-check POLARITY gate (task 3500). A delivered_check is a
-        # dep-gate: the scheduler withholds a dependent until the producer's
-        # check reports DELIVERED. A check that is already GREEN when it is
-        # written gates nothing (its dependent dispatches as if unguarded);
-        # one that can NEVER go green wedges its dependent forever — and at
-        # runtime that is indistinguishable from a genuinely undelivered
-        # capability, which is what let the measured 5799 -> 5919 wedge sit
-        # unnoticed. The invariant, enforced here: a sound delivered_check
-        # FAILS at the authoring tree and PASSES once its producer lands.
-        #
-        # The reference tree is GATE_REF (main), the tree the runtime gate
-        # reads, and needs no commit-ordering premise: commit_planning runs
-        # BEFORE the batch lands, so main IS the pre-task tree. (That does
-        # not generalize backwards to an already-landed task — see
-        # shared.delivered_check_polarity's module docstring and the
-        # status-aware scripts/audit_delivered_checks.py.)
-        #
-        # Layered INTO the lock-charter loop above deliberately: the tasks
-        # are already fetched, so the lint costs no extra get_task reads, and
-        # running it AFTER the directory_locks check keeps the lock-charter
-        # rejection's precedence — the new gate must never mask the old one.
-        # `lint_delivered_checks` shells out to git and never raises, so it
-        # goes through asyncio.to_thread rather than blocking the MCP event
-        # loop.
+        # Delivered-check POLARITY gate (task 3500), layered into the
+        # lock-charter loop so it reuses the fetched tasks and never masks a
+        # lock-charter rejection. Rules and rationale:
+        # fused_memory.middleware.delivered_check_polarity_gate.
         polarity_warnings: list[dict[str, Any]] = []
         for tid, task in zip(ids, tasks_data, strict=False):
             meta = task.get('metadata') if isinstance(task, dict) else None
             dirs = directory_locks(extract_files(meta))
             if dirs:
                 return lock_charter_error(dirs, task_id=tid)
-
-            # Scoped to `pending`: it is the only target status that releases
-            # a task for scheduling, and so the only one at which its
-            # delivered_checks begin gating dependents. A `cancelled` or
-            # `deferred` commit releases nothing, so gating it would only
-            # block cleanup of exactly the mis-authored batch the author is
-            # discarding.
+            # Only `pending` releases a task for scheduling; gating a
+            # `cancelled`/`deferred` commit would only block cleanup.
             if target_status != 'pending':
                 continue
-            checks = extract_delivered_checks(meta)
-            if not checks:
-                continue
-            findings = await asyncio.to_thread(
-                lint_delivered_checks,
-                checks,
+            verdict = await lint_checks(
+                extract_delivered_checks(meta),
                 files=extract_files(meta),
-                repo_root=project_root,
-                ref=GATE_REF,
+                project_root=project_root,
+                task_id=tid,
             )
-            if any(f.severity == 'reject' for f in findings):
-                # All-or-nothing, before the flip — mirrors the lock-charter
-                # arm above. The caller is a live agent that can repair the
-                # descriptor and re-commit, which is why this wire point
-                # REJECTS where the capability-manifest stamper (contractually
-                # never-blocking) merely refuses to copy.
-                return polarity_error(findings, task_id=tid)
-            # 'warn' (undecidable at authoring time) and 'errored' (the check
-            # could not be EVALUATED — non-git root, git missing, ref
-            # unresolvable) are reported, never blocking: fail closed on a
-            # VERDICT, fail open on INFRASTRUCTURE. Attached to the response
-            # by the step-14 arm below.
-            polarity_warnings.extend(
-                {
-                    'task_id': tid,
-                    'name': f.check_name,
-                    'code': f.code,
-                    'severity': f.severity,
-                    'message': f.message,
-                }
-                for f in findings
-            )
+            if verdict.rejection is not None:
+                return verdict.rejection
+            polarity_warnings.extend(verdict.warnings)
 
         agent_id, _ = _resolve_identity(agent_id, None, ctx)
         result = await task_interceptor.set_task_status(
@@ -11264,22 +11363,7 @@ def create_mcp_server(
                 action_required = stamping_action_required(manifest_report)
                 if action_required:
                     result['manifest_stamping_action_required'] = action_required
-        # Non-blocking half of the polarity gate (task 3500), attached in the
-        # same CONDITIONAL shape as `manifest_stamping` directly above: only
-        # when non-empty, so a clean batch's response is byte-identical to the
-        # pre-gate one (several tests in test_task_tools.py assert
-        # `result == {'success': True}` exactly).
-        #
-        # Everything reaching this list has ALREADY been decided not to block:
-        # a 'warn' is undecidable at authoring time, and an 'errored' is an
-        # availability failure — git missing, root not a repo, ref
-        # unresolvable. An unevaluable check degrades toward the PRE-GATE
-        # status quo (the task commits; its dependent dispatches ungated),
-        # never toward the wedge this gate exists to prevent — but it is
-        # reported here rather than dropped, so it is never a silent pass.
-        if polarity_warnings and isinstance(result, dict):
-            result['delivered_check_warnings'] = polarity_warnings
-        return result
+        return with_polarity_warnings(result, PolarityVerdict(warnings=tuple(polarity_warnings)))
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -11318,6 +11402,11 @@ def create_mcp_server(
         ``prompt`` is legacy: it routes through the LLM-driven Taskmaster
         path which can drift on re-rewrite. It will be removed once the
         sqlite cutover is complete.
+
+        The ``metadata.delivered_checks`` entries a write introduces or changes
+        pass the delivered_check polarity gate first, except on a done or
+        cancelled task (``DeliveredCheckPolarityViolation``, or
+        ``delivered_check_warnings``; ``docs/task-authoring.md`` §3.3).
 
         A call that supplies none of ``prompt``, ``metadata``, ``title``,
         ``description``, ``details``, ``priority`` or ``dependencies`` is
@@ -11485,6 +11574,14 @@ def create_mcp_server(
         _dc_err = delivered_checks_error(metadata)
         if _dc_err is not None:
             return _dc_err
+        _polarity = await gate_update(
+            metadata,
+            task_id=id,
+            project_root=project_root,
+            read_task=lambda: task_interceptor.get_task(id, project_root, tag),
+        )
+        if _polarity.rejection is not None:
+            return _polarity.rejection
 
         # Enumeration liveness gate (task 3056), update half: see the matching
         # submit_task call site and enumeration_guard's module docstring.
@@ -11523,7 +11620,7 @@ def create_mcp_server(
         )
         if _enumeration.stats is not None and interceptor_write_succeeded(result):
             result['enumeration_liveness'] = _enumeration.stats
-        return result
+        return with_polarity_warnings(result, _polarity)
 
     @mcp.tool()
     @mcp_tool_errors()

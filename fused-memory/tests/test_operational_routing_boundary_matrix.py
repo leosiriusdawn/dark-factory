@@ -798,9 +798,9 @@ def test_recon_stage_prompts_carry_source_completion_directives():
        'file it yourself' / 'Relay it to Stage 2' would break on a benign
        reword with no behavioral regression).
     """
+    from fused_memory.recon_state.recon_self_model import render_source_completion_section
     from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
     from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-    from fused_memory.reconciliation.recon_self_model import render_source_completion_section
 
     stage1_prompt = STAGE1_SYSTEM_PROMPT
     stage2_prompt = build_stage2_system_prompt('dark_factory')

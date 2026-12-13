@@ -19,33 +19,71 @@ down.
 ``_orch_suite_fixtures``, its hooks are session-global. The snapshot is taken
 per test, so a seam patched by a module-, class- or session-scoped fixture
 trips the guard by design.
+
+Each seam is read and written through its attribute's name, so the verify
+cache's source model can follow it (plans/verify-result-cache-prd-a7-per-test.md
+A7.8).
 """
 
 from __future__ import annotations
 
-import importlib
-from collections.abc import Generator, Iterable
+import asyncio
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
+
+import orchestrator.verify as verify
 
 
 @dataclass(frozen=True)
 class SpawnSeam:
-    module: str
-    attribute: str
+    """A process-global spawn seam, with a read and a write that name its attribute on its module."""
 
-    @property
-    def qualname(self) -> str:
-        return f'{self.module}.{self.attribute}'
+    qualname: str
+    read: Callable[[], object]
+    write: Callable[[Any], None]
+
+
+def _read_verify_run_cmd() -> object:
+    return verify._run_cmd
+
+
+def _write_verify_run_cmd(value: Any) -> None:
+    verify._run_cmd = value
+
+
+def _read_create_subprocess_exec() -> object:
+    return asyncio.create_subprocess_exec
+
+
+def _write_create_subprocess_exec(value: Any) -> None:
+    asyncio.create_subprocess_exec = value
+
+
+def _read_create_subprocess_shell() -> object:
+    return asyncio.create_subprocess_shell
+
+
+def _write_create_subprocess_shell(value: Any) -> None:
+    asyncio.create_subprocess_shell = value
 
 
 # 'orchestrator.verify.asyncio.…' and 'shared.cli_invoke.asyncio.…' patch
 # targets mutate this same asyncio module object, so these entries cover them.
 VERIFY_SPAWN_SEAMS: tuple[SpawnSeam, ...] = (
-    SpawnSeam('orchestrator.verify', '_run_cmd'),
-    SpawnSeam('asyncio', 'create_subprocess_exec'),
-    SpawnSeam('asyncio', 'create_subprocess_shell'),
+    SpawnSeam('orchestrator.verify._run_cmd', _read_verify_run_cmd, _write_verify_run_cmd),
+    SpawnSeam(
+        'asyncio.create_subprocess_exec',
+        _read_create_subprocess_exec,
+        _write_create_subprocess_exec,
+    ),
+    SpawnSeam(
+        'asyncio.create_subprocess_shell',
+        _read_create_subprocess_shell,
+        _write_create_subprocess_shell,
+    ),
 )
 
 
@@ -67,20 +105,16 @@ _REMEDY = (
 )
 
 
-def _resolve(seam: SpawnSeam) -> object:
-    return getattr(importlib.import_module(seam.module), seam.attribute)
-
-
 def snapshot_spawn_seams(seams: Iterable[SpawnSeam] = VERIFY_SPAWN_SEAMS) -> SpawnSeamSnapshot:
     """Capture the value each of *seams* holds right now."""
-    return SpawnSeamSnapshot(tuple((seam, _resolve(seam)) for seam in seams))
+    return SpawnSeamSnapshot(tuple((seam, seam.read()) for seam in seams))
 
 
 def _leaked_seams(snapshot: SpawnSeamSnapshot) -> list[tuple[SpawnSeam, object, object]]:
     """Each seam whose current value is not the captured one: (seam, captured, leftover)."""
     leaked = []
     for seam, captured in snapshot.captured:
-        leftover = _resolve(seam)
+        leftover = seam.read()
         if leftover is not captured:
             leaked.append((seam, captured, leftover))
     return leaked
@@ -90,7 +124,7 @@ def restore_spawn_seams(snapshot: SpawnSeamSnapshot) -> list[tuple[SpawnSeam, ob
     """Put back every seam left replaced since *snapshot*: (seam, captured, leftover) each."""
     leaked = _leaked_seams(snapshot)
     for seam, captured, _ in leaked:
-        setattr(importlib.import_module(seam.module), seam.attribute, captured)
+        seam.write(captured)
     return leaked
 
 

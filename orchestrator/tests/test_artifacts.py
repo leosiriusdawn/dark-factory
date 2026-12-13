@@ -748,6 +748,22 @@ class TestBumpRevalidationStamp:
         assert after.lifecycle.session_id == 'planner'
 
 
+class TestReopenPlan:
+    def test_it_clears_the_confirmation_and_keeps_the_steps(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+
+        artifacts.reopen_plan()
+
+        reopened = artifacts.read_plan()
+        assert '_finalized_at' not in reopened
+        assert reopened['steps'] == CONFIRMED_PLAN_WITH_STEPS['steps']
+
+    def test_without_a_plan_it_writes_nothing(self, artifacts: TaskArtifacts):
+        artifacts.reopen_plan()
+
+        assert artifacts.read_plan_model() is None
+
+
 class TestSetPlanFiles:
     """Tests for ``set_plan_files`` — the orchestrator-side plan.files widen
     used by the resume-path scope-grant consumer (task 2505)."""
@@ -923,70 +939,6 @@ class TestPlanLock:
         result = artifacts.lock_plan('session-abc')
         assert result is True
         assert lock_path.exists()
-
-
-class TestPlanLockRunId:
-    """``lock_plan`` persists the process-level run id (task 3563).
-
-    plan.lock historically carried only ``session_id``/``locked_at``/
-    ``owner_pid``, so ``TaskGroundTruth``'s PLAN_LOCK claimant source had no
-    run_id to compose a full ``compose_claimant_run_id`` identity from.
-    Recording it here makes the lock-derived identity byte-identical to the
-    DB claimant stamp that the SAME incarnation writes.
-
-    The key is written ONLY when the run id is known and non-blank, so an
-    ABSENT ``run_id`` unambiguously means "unknown" — covering both legacy
-    locks already on disk and harness-less (test/eval) workflows.  It must
-    never be written as ``''``, which the resolver could not distinguish from
-    a genuinely empty run_id component.
-    """
-
-    def test_lock_plan_persists_run_id_alongside_existing_keys(
-        self, artifacts: TaskArtifacts
-    ):
-        assert artifacts.lock_plan('sess-x', run_id='run-abc') is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert lock_data['run_id'] == 'run-abc'
-        # The pre-existing keys are untouched.
-        assert lock_data['session_id'] == 'sess-x'
-        assert lock_data['owner_pid'] == os.getpid()
-        assert 'locked_at' in lock_data
-
-    def test_legacy_positional_call_writes_no_run_id_key(self, artifacts: TaskArtifacts):
-        """The un-widened call site must leave the key ABSENT, not empty."""
-        assert artifacts.lock_plan('sess-x') is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert 'run_id' not in lock_data
-
-    @pytest.mark.parametrize(
-        'run_id',
-        [None, '', '   ', '\t\n'],
-        ids=['none', 'empty', 'spaces', 'whitespace'],
-    )
-    def test_unknown_or_blank_run_id_omits_the_key_entirely(
-        self, artifacts: TaskArtifacts, run_id
-    ):
-        assert artifacts.lock_plan('sess-x', run_id=run_id) is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert 'run_id' not in lock_data, (
-            'a blank/unknown run_id must be omitted, never written as a '
-            'falsy value the resolver would mistake for a known component'
-        )
-
-    def test_run_id_does_not_change_acquire_semantics(self, artifacts: TaskArtifacts):
-        """The return contract is untouched: True on acquire, False when held."""
-        first = artifacts.lock_plan('sess-x', run_id='run-abc')
-        second = artifacts.lock_plan('sess-other', run_id='run-other')
-        assert first is True
-        assert second is False
-        # The loser must not have clobbered the winner's record.
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert lock_data['session_id'] == 'sess-x'
-        assert lock_data['run_id'] == 'run-abc'
 
 
 class TestAgentSession:
@@ -2866,6 +2818,59 @@ class TestReviewCounters:
         rec = artifacts.get_cached_verdict('tree_abc')
         assert rec is not None and rec['verdict'] == 'suggestions_only'
         assert rec['reviewer_fingerprint'] == 'FP1'
+
+
+class TestDefectPlanRepairsCounter:
+    """The task-lifetime count of defect plan repairs (plans/defect-tests-prd.md leaf ε)."""
+
+    def test_defaults_zero_without_review_state(self, artifacts: TaskArtifacts):
+        assert not artifacts.artifact_path('review_state.json').exists()
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_persists_and_preserves_the_other_review_state(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('tree_abc', 'suggestions_only', True)
+        artifacts.set_review_counters(amendment_rounds_total=3, review_cycles_total=1)
+
+        artifacts.set_review_counters(defect_plan_repairs_total=2)
+
+        assert artifacts.get_defect_plan_repairs_total() == 2
+        assert artifacts.get_amendment_rounds_total() == 3
+        assert artifacts.get_review_cycles_total() == 1
+        rec = artifacts.get_cached_verdict('tree_abc')
+        assert rec is not None and rec['verdict'] == 'suggestions_only'
+
+    def test_setting_another_counter_leaves_it_intact(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=2)
+
+        artifacts.set_review_counters(review_cycles_total=4)
+
+        assert artifacts.get_defect_plan_repairs_total() == 2
+
+    def test_survives_a_redispatch(self, artifacts: TaskArtifacts, worktree: Path):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        assert TaskArtifacts(worktree).get_defect_plan_repairs_total() == 1
+
+    def test_the_operator_reset_grants_a_fresh_repair(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.clear_review_counters()
+
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_a_retired_lineage_that_zeroes_counters_zeroes_it(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.record_retired_lineage({'branch': 'task/1'}, zero_counters=True)
+
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_a_retired_lineage_that_keeps_counters_keeps_it(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.record_retired_lineage({'branch': None}, zero_counters=False)
+
+        assert artifacts.get_defect_plan_repairs_total() == 1
 
 
 _LANE_ARTIFACT_WRITERS: dict[str, Callable[[TaskArtifacts], None]] = {

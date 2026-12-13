@@ -53,3 +53,13 @@ def elide_tail_at_word(text: str, cap: int) -> str:
         return text
     tail = word_boundary_tail(text, _budget_beside_marker(text, cap))
     return elision_marker(len(text) - len(tail)) + tail
+
+
+def elide_middle_at_word(text: str, cap: int) -> str:
+    """``text`` if it fits ``cap``, else a word-boundary head, the counted marker and a word-boundary tail, the whole within ``cap``."""
+    if len(text) <= cap:
+        return text
+    budget = _budget_beside_marker(text, cap)
+    tail = word_boundary_tail(text, budget // 2)
+    head = word_boundary_head(text, budget - budget // 2)
+    return head + elision_marker(len(text) - len(head) - len(tail)) + tail

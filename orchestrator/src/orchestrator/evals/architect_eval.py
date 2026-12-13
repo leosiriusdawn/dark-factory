@@ -395,11 +395,12 @@ def _deliver_plan_tools_outbox(artifacts: TaskArtifacts, label: str) -> None:
         )
 
 
-def _eval_write_set(task: dict, worktree: Path) -> WriteSet:
-    """The eval architect's write set: its worktree, with the meta root as its task root."""
-    return compute_write_set(
-        worktree, task_id=str(task['id']), task_root=_meta_root_for_worktree(worktree),
-    )
+def eval_write_set(worktree: Path, *, task_id: str) -> WriteSet:
+    """An eval dispatch's write set: its worktree, with the meta root as its task root.
+
+    The architect's and the shadow steward's confined dispatches share it.
+    """
+    return compute_write_set(worktree, task_id=task_id, task_root=_meta_root_for_worktree(worktree))
 
 
 class ArchitectDispatch(NamedTuple):
@@ -426,7 +427,7 @@ def architect_invocation(
     """
     isolation = architect_eval_isolation(orch_config, worktree)
     confined = isolation['sandbox_modules'] is not None
-    write_set = _eval_write_set(task, worktree) if confined else None
+    write_set = eval_write_set(worktree, task_id=str(task['id'])) if confined else None
     tool_env = sandbox_tool_env(write_set) if write_set is not None else {}
     invocation: dict[str, Any] = {
         'prompt': prompt,

@@ -25,6 +25,9 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectRoot, ProjectScope
+from fused_memory.recon_state.recon_pool_map import (
+    STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
+)
 from fused_memory.reconciliation.blocked_gate_audit_section import (
     render_blocked_gate_audit_section,
 )
@@ -57,9 +60,6 @@ from fused_memory.reconciliation.prompts import (
     PROJECT_ID_GUIDELINE,
 )
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.recon_pool_map import (
-    STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
-)
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
 )
@@ -957,11 +957,14 @@ async def _resolve_terminal_task_ids(
 
     try:
         statuses = await taskmaster.get_statuses(scope.project_root)
+        if not isinstance(statuses, dict):
+            raise TypeError(f'get_statuses returned {type(statuses).__name__}, not dict')
         return sorted(str(tid) for tid, status in statuses.items() if status in TERMINAL_STATUSES)
-    except Exception:
+    except Exception as exc:
         logger.warning(
-            'reconciliation._resolve_terminal_task_ids: get_statuses failed for project_id=%s',
+            'reconciliation._resolve_terminal_task_ids: get_statuses failed for project_id=%s: %s',
             scope.project_id,
+            exc,
             extra={'project_id': scope.project_id, 'run_id': run_id},
         )
         return []

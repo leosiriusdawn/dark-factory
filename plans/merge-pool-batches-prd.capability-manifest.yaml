@@ -11,12 +11,12 @@ tasks:
         binding: "`grep:orchestrator/src/orchestrator/guard_state.py::PersistentSet` wired: the worker already backs a set with it (`grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.__init__`)"
         verdict: PASS
       - name: "mark-survives-restart"
-        binding: "built here: the un-chained mark is reloaded by a worker built after a restart"
+        binding: "built here: the un-chained mark is reloaded by a worker built after a restart; task 11051 (ρ) replaced the mark with BatchState.alone, and its restart row lives on in the repathed test"
         verdict: PASS
         delivered_check:
           kind: "path"
           expect: "present"
-          paths: ["orchestrator/tests/test_merge_queue_unchained_mark_restart.py"]
+          paths: ["orchestrator/tests/test_merge_queue_batch_state_restart.py"]
   - label: "α1"
     task_id: 11048
     title: "Merge lane: record the tested tree on each in-flight entry (root, base, members)"

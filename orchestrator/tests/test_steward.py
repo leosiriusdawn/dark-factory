@@ -3477,6 +3477,28 @@ class TestStewardDispatchArgv:
         assert ('--strict-mcp-config' in argv) is strict
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('listed', 'expected'), [(['steward'], True), ([], False)], ids=['on', 'off'],
+)
+async def test_steward_session_forwards_the_claude_md_switch(make_steward, listed, expected):
+    """The steward forwards its claude_md_in_system_prompt decision (task 10454)."""
+    steward = make_steward(config_overrides={'claude_md_in_system_prompt': listed})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['claude_md_in_system_prompt'] is expected
+
+
 
 # ---------------------------------------------------------------------------
 # escalation_in_hand: the steward's read-only "busy with this record" signal

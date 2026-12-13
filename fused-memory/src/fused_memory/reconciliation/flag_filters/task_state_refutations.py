@@ -6,6 +6,8 @@ import asyncio
 import logging
 from typing import Any
 
+from shared.task_statuses import TERMINAL
+
 from fused_memory.reconciliation.flag_identity import FamilyMatch, FlagTypeFamily
 from fused_memory.reconciliation.task_corroboration import safe_get_task, safe_get_task_or_none
 
@@ -22,21 +24,6 @@ STALE_METADATA_FAMILY = FlagTypeFamily(
     spellings=frozenset({'stale_metadata', 'task_metadata_stale'}),
     drift_tokens=frozenset({'stale'}),
 )
-
-#: Task statuses that represent terminal states with no further execution need.
-#: A task in one of these states will never re-execute, so its metadata blobs
-#: have no execution-time consumer and stale_metadata flags for it are noise.
-#:
-#: Deliberately excludes ``'deferred'`` and ``'blocked'``: although the steward
-#: treats those as terminal decisions, a deferred or blocked task *may* resume
-#: and still have live execution-time need for its metadata.  Add them here only
-#: if it is confirmed that deferred/blocked tasks are permanently non-executable
-#: in this deployment.
-TERMINAL_STATUSES: frozenset[str] = frozenset({
-    'cancelled',
-    'done',
-})
-
 
 def _extract_terminal_status(result: object) -> str:
     """Extract task status from a get_task result, mirroring task_interceptor._extract_status.
@@ -74,8 +61,9 @@ async def filter_terminal_metadata_flags(
     For each flag whose ``flag_type`` :data:`STALE_METADATA_FAMILY` matches
     (case/separator/word-order variants included) and that carries a
     ``task_id``, calls ``taskmaster.get_task(task_id, project_root)`` and DROPS
-    the flag iff the extracted status is in ``TERMINAL_STATUSES``
-    (``'cancelled'`` or ``'done'``).
+    the flag iff the extracted status is in ``shared.task_statuses.TERMINAL``.
+    ``deferred`` and ``blocked`` are not terminal: such a task may resume and
+    still need its metadata.
 
     **Fail-safe direction**: this filter DROPS flags, so it drops ONLY on
     positively-confirmed terminal status.  get_task errors, non-dict results,
@@ -142,7 +130,7 @@ async def filter_terminal_metadata_flags(
         status = _extract_terminal_status(result)
         task_id = flag.get('task_id')
 
-        if status in TERMINAL_STATUSES:
+        if status in TERMINAL:
             logger.info(
                 'reconciliation.terminal_metadata_flag_dropped task_id=%s status=%s',
                 task_id, status,

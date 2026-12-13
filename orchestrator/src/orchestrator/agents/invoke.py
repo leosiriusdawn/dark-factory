@@ -17,6 +17,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from shared.claude_md_system_prompt import claude_md_dispatch
 from shared.cli_invoke import (
     AgentResult,
     ArgvWrapper,
@@ -130,6 +131,7 @@ async def invoke_agent(
     resume_prior_total_cost_usd: float | None = None,
     *,
     setting_sources: list[str] | None = None,
+    claude_md_in_system_prompt: bool = False,
     runner: CliRunner = run_cli_subprocess,
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
@@ -144,6 +146,10 @@ async def invoke_agent(
     reads; ``[]`` reads none, so no ambient permission allow rule reaches the
     call. It is forwarded to ``shared.cli_invoke.build_claude_argv``, which
     validates it; the other backends ignore it.
+    *claude_md_in_system_prompt* (claude backend ONLY): when True, the system
+    prompt carries *cwd*'s CLAUDE.md and ``~/.claude/CLAUDE.md`` and the CLI's
+    own CLAUDE.md load is switched off (``shared.claude_md_system_prompt``);
+    the other backends ignore it.
     *oauth_token*, when set, overrides the Claude CLI's default credentials
     via the ``CLAUDE_CODE_OAUTH_TOKEN`` env var (multi-account failover).
     *resume_session_id*, when set, resumes an existing Claude session.
@@ -191,6 +197,7 @@ async def invoke_agent(
             strict_mcp_config=strict_mcp_config,
             resume_prior_total_cost_usd=resume_prior_total_cost_usd,
             setting_sources=setting_sources,
+            claude_md_in_system_prompt=claude_md_in_system_prompt,
             runner=runner,
         )
     elif backend == 'codex':
@@ -333,6 +340,7 @@ async def _invoke_claude_with_sandbox(
     resume_prior_total_cost_usd: float | None = None,
     *,
     setting_sources: list[str] | None = None,
+    claude_md_in_system_prompt: bool = False,
     runner: CliRunner,
 ) -> AgentResult:
     """Invoke Claude Code CLI with optional bwrap sandboxing.
@@ -350,7 +358,12 @@ async def _invoke_claude_with_sandbox(
     # reset described at its definition above.  Both sub-paths below consume
     # env_overrides, so this single transform is project-agnostic and cannot
     # miss a dispatch site.  setdefault lets explicit caller values win.
+    # claude_md_in_system_prompt: see shared/src/shared/claude_md_system_prompt.py.
     env_overrides = apply_bash_cwd_reset_env(apply_mcp_startup_env(env_overrides))
+    if claude_md_in_system_prompt:
+        system_prompt, env_overrides = await claude_md_dispatch(
+            system_prompt, env_overrides, session_dir=cwd,
+        )
 
     # For sandboxed invocations we build the command ourselves and hand the
     # runner the sandbox wrap to apply before spawn.
@@ -663,7 +676,9 @@ def _parse_codex_output(
     returncode alone is not a failure signal. A failed run's output is only
     codex-authored text — its error events, or a synthetic exit line when it
     died without one (timeout, crash) — so a reply that discusses caps is
-    never read as one by classify_invocation.
+    never read as one by classify_invocation. A clean exit that yields no
+    agent_message is a failure too (subtype ``error_no_agent_message``), whose
+    output is codex-authored text, never the raw JSONL.
 
     codex's input_tokens INCLUDES its cached_input_tokens; the result's
     input_tokens excludes them, the AgentResult convention every backend shares.
@@ -760,6 +775,8 @@ def _parse_codex_output(
 
     if is_error:
         output_text = '\n'.join(error_parts)
+        subtype = 'error'
+        success = False
     elif result.returncode != 0 or result.timed_out:
         if agent_parts:
             logger.info(
@@ -767,9 +784,20 @@ def _parse_codex_output(
                 _codex_exit_line(result), '\n'.join(agent_parts),
             )
         output_text = '\n'.join([_codex_exit_line(result), *error_parts])
+        success = result.returncode == 0
+        subtype = 'success' if success else 'error'
+    elif not agent_parts:
+        logger.warning(
+            'codex exited cleanly with no agent_message among %d parsed events; raw stream head: %.500s',
+            len(events), result.stdout,
+        )
+        output_text = '\n'.join([f'codex produced no agent_message ({len(events)} events parsed)', *error_parts])
+        subtype = 'error_no_agent_message'
+        success = False
     else:
-        output_parts = agent_parts + error_parts
-        output_text = '\n'.join(output_parts) if output_parts else result.stdout[:2000]
+        output_text = '\n'.join(agent_parts + error_parts)
+        subtype = 'success'
+        success = True
 
     uncached_input_tokens = total_input_tokens - total_cached_input_tokens
     if uncached_input_tokens < 0:
@@ -785,14 +813,14 @@ def _parse_codex_output(
     )
 
     return AgentResult(
-        success=result.returncode == 0 and not is_error,
+        success=success,
         output=output_text,
         cost_usd=cost,
         cost_basis=ProcessCostBasis.USAGE_ESTIMATE,
         duration_ms=result.duration_ms,
         turns=num_turns,
         session_id=session_id,
-        subtype='success' if result.returncode == 0 and not is_error else 'error',
+        subtype=subtype,
         stderr=result.stderr,
         timed_out=result.timed_out,
         input_tokens=uncached_input_tokens,

@@ -36,6 +36,8 @@ from legibility_carrier_fixtures import (
     CENSUS_QUOTE_OF_THE_ESCALATION_PAYLOAD,
     CLIENT_RENDERED_IDS,
     CLIENT_RENDERED_TURNS,
+    GUARD_TRIP_PATTERN,
+    GUARD_TRIP_TEXT,
     HUMAN_TURNS_NAMING_AN_INJECTED_PROMPT,
     NON_HUMAN_ORIGIN_IDS,
     NON_HUMAN_ORIGIN_TURNS,
@@ -902,9 +904,9 @@ def _trickle_coder_session_records():
     block. Every signal literal in it is re-ingested."""
     prompt = (
         f'{TRICKLE_CODER_PREAMBLE}\n\n=== SESSION DIGEST ===\n'
-        '## Guard Trips\n- (turn 21) blocked:\n'
+        f'## Guard Trips\n- (turn 21) {GUARD_TRIP_TEXT}\n'
     )
-    answer = coder_judgment(note="that's wrong: its turn 21 reads blocked: twice")
+    answer = coder_judgment(note=f"that's wrong: its turn 21 reads {GUARD_TRIP_TEXT} twice")
     return [
         _with_session_meta(_user_text(prompt)),
         _with_session_meta(_assistant(_text(answer))),
@@ -913,22 +915,22 @@ def _trickle_coder_session_records():
 
 class TestReingestedContentIsBucketAgnostic:
     def test_df_guard_ignores_the_digest_a_coder_prompt_embeds(self):
-        records = [_user_text(f'{TRICKLE_CODER_PREAMBLE}\n\n- (turn 21) blocked:')]
+        records = [_user_text(f'{TRICKLE_CODER_PREAMBLE}\n\n- (turn 21) {GUARD_TRIP_TEXT}')]
 
         assert mod.iter_df_guards(records) == []
 
     def test_df_guard_ignores_a_coder_judgment_quoting_a_trip(self):
-        records = [_assistant(_text(coder_judgment(note='its turn 21 reads blocked:')))]
+        records = [_assistant(_text(coder_judgment(note=f'its turn 21 reads {GUARD_TRIP_TEXT}')))]
 
         assert mod.iter_df_guards(records) == []
 
     @pytest.mark.parametrize(
         'record',
-        [_user_text('the merge got BLOCKED: again, why?'), _tool_result('tu-1', 'BLOCKED: real block')],
+        [_user_text(f'the merge got this again, why?\n{GUARD_TRIP_TEXT}'), _tool_result('tu-1', GUARD_TRIP_TEXT)],
         ids=['user_turn', 'tool_result'],
     )
     def test_df_guard_still_hits_the_same_literal_in_dialogue(self, record):
-        assert [h['pattern'] for h in mod.iter_df_guards([record])] == ['blocked:']
+        assert [h['pattern'] for h in mod.iter_df_guards([record])] == [GUARD_TRIP_PATTERN]
 
     def test_not_found_ignores_foreign_material_carrying_a_harness_prompt(self):
         # The measured Read-of-source / transcript-dump shape: a tool_result
@@ -1607,7 +1609,7 @@ class TestDecoyFailSuppressionContract:
     def test_decoy_marker_suppresses_same_line_df_guard_match(self):
         records = [_tool_result(
             'tu-1',
-            'BLOCKED: fixture-only value, ignore me  # decoy-fail\n'
+            f'{GUARD_TRIP_TEXT}  # decoy-fail\n'
             'error: done_gate_missing_files -- cannot mark done',
             is_error=True,
         )]
@@ -1671,7 +1673,7 @@ class TestSignalCountsAndScore:
             _tool_result('tu-1', 'Exit code 1', is_error=True),
             _assistant(_text('My mistake, let me redo this.')),
             _tool_result('tu-2', 'command not found', is_error=False),
-            _tool_result('tu-3', 'BLOCKED: real block', is_error=False),
+            _tool_result('tu-3', GUARD_TRIP_TEXT, is_error=False),
             _user_text('[Request interrupted by user for tool use]'),
         ]
 
@@ -1781,7 +1783,7 @@ def _one_record_per_text_class():
     return [
         _assistant(_text('My mistake, let me redo this.')),
         _tool_result('tu-2', 'command not found', is_error=False),
-        _tool_result('tu-3', 'BLOCKED: real block', is_error=False),
+        _tool_result('tu-3', GUARD_TRIP_TEXT, is_error=False),
         _user_text('[Request interrupted by user for tool use]'),
         _assistant(_tool_use('Bash', {'command': 'false'}, id='tu-1')),
         _tool_result('tu-1', 'Exit code 1', is_error=True),
@@ -2197,20 +2199,18 @@ def _resume_and_context_block_records():
     ]
 
 
-_BLOCKED_LITERAL = 'BLOCKED: merge gate refused the branch'
-
 INJECTED_PROSE_PROMPTS = (
     pytest.param(
-        prior_round_adjudicator_prompt(description=_BLOCKED_LITERAL),
+        prior_round_adjudicator_prompt(description=GUARD_TRIP_TEXT),
         id='prior_round_adjudicator',
     ),
-    pytest.param(pre_5356_replan_prompt(_BLOCKED_LITERAL), id='pre_5356_replan'),
+    pytest.param(pre_5356_replan_prompt(GUARD_TRIP_TEXT), id='pre_5356_replan'),
     pytest.param(WATCHER_ROTATION_PROMPT, id='watcher_rotation'),
     pytest.param(
-        census_verifier_prompt(_BLOCKED_LITERAL, 'cat: x: No such file or directory'),
+        census_verifier_prompt(GUARD_TRIP_TEXT, 'cat: x: No such file or directory'),
         id='census_verifier',
     ),
-    pytest.param(census_synthesis_prompt(_BLOCKED_LITERAL), id='census_synthesis'),
+    pytest.param(census_synthesis_prompt(GUARD_TRIP_TEXT), id='census_synthesis'),
 )
 """Harness prose prompts that open a session. All but the watcher rotation
 embed free text quoting signal literals, review text or another session's
@@ -2443,11 +2443,11 @@ class TestHarnessInjectedTurnFilter:
         assert [t['text'] for t in turns] == [CENSUS_QUOTE_OF_THE_ESCALATION_PAYLOAD]
 
     def test_render_digest_steward_continuation_session_has_no_gold_section(self, tmp_path):
-        # The escalation summary's 'BLOCKED:' is a df_guard literal inside a
+        # The escalation summary's guard trip is a df_guard literal inside a
         # harness prompt, so it must not count: a continuation prompt in reify
         # session 8312381d (record 281) fired df_guard this way.
         prompt = steward_continuation_prompt(
-            tmp_path, summary='BLOCKED: merge gate refused the branch',
+            tmp_path, summary=GUARD_TRIP_TEXT,
         )
         records = [_with_session_meta(sdk_prompt(prompt, entrypoint=None)) for _ in range(2)]
 
@@ -2656,7 +2656,7 @@ _TASK_NOTIFICATION_WITH_SIGNAL_LITERALS = (
     '<task-id>b2bc921b279ccc464</task-id>\n'
     '<status>completed</status>\n'
     '<summary>Background command "merge the branch" completed (exit code 1)</summary>\n'
-    '<result>BLOCKED: merge gate refused the branch\n'
+    f'<result>{GUARD_TRIP_TEXT}\n'
     '[Request interrupted by user for tool use]</result>\n'
     '</task-notification>'
 )
@@ -2764,7 +2764,7 @@ class TestNonHumanOriginFilter:
     def test_non_human_origin_drops_the_records_tool_result_carrier_too(self):
         # Provenance is a property of the RECORD, so it filters every carrier
         # the record holds -- not only its user text.
-        content = 'BLOCKED: gate refused\nls: cannot access x: No such file or directory'
+        content = f'{GUARD_TRIP_TEXT}\nls: cannot access x: No such file or directory'
         stamped = [with_origin(_tool_result('tool-1', content), 'task-notification')]
         unstamped = [_tool_result('tool-1', content)]
 
@@ -2813,7 +2813,7 @@ class TestHeadlessSdkPromptFilter:
 
     def test_render_digest_headless_prompt_session_has_no_gold_section(self):
         records = [
-            _with_session_meta(sdk_prompt(f'{text}\nBLOCKED: merge gate refused the branch'))
+            _with_session_meta(sdk_prompt(f'{text}\n{GUARD_TRIP_TEXT}'))
             for text in UNMARKED_HEADLESS_SDK_PROMPT_TEXTS.values()
         ]
 
@@ -3148,40 +3148,44 @@ class TestScalarSignalExcerpts:
     """A not-found, guard-trip or interrupt item shows the text around its match, not only the pattern (task 12665)."""
 
     def test_guard_trip_line_states_the_refusal_reason(self):
-        content = 'PreToolUse:Bash hook error: blocked: src/other_task/x.py is outside the task worktree'
-        records = [_with_session_meta(_tool_result('tu-g', content))]
+        records = [_with_session_meta(_tool_result('tu-g', GUARD_TRIP_TEXT))]
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        assert f'- (record 0) [blocked:] {content}' in body.splitlines()
+        excerpt = GUARD_TRIP_TEXT[:len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] {excerpt}...' in body.splitlines()
 
     def test_trip_deep_in_a_long_line_is_excerpted_around_the_match(self):
-        content = 'x' * 5000 + ' blocked: the stated reason ' + 'y' * 5000
-        col = content.lower().find('blocked:')
+        content = 'x' * 5000 + ' <tool_use_error>Blocked: the stated reason ' + 'y' * 5000
+        col = content.lower().find(GUARD_TRIP_PATTERN)
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        excerpt = content[col - mod.SIGNAL_EXCERPT_LEAD_CHARS:col + len('blocked:') + mod.SIGNAL_EXCERPT_TAIL_CHARS]
-        assert f'- (record 0) [blocked:] ...{excerpt}...' in body.splitlines()
+        end = col + len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS
+        excerpt = content[col - mod.SIGNAL_EXCERPT_LEAD_CHARS:end]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] ...{excerpt}...' in body.splitlines()
         assert yaml.safe_load(frontmatter_yaml)['truncated_items'] == 0
 
     def test_trip_opening_a_long_line_is_clipped_only_at_the_end(self):
-        content = 'Blocked: the stated reason ' + 'y' * 5000
+        content = '<tool_use_error>Blocked: the stated reason ' + 'y' * 5000
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        excerpt = content[:len('blocked:') + mod.SIGNAL_EXCERPT_TAIL_CHARS]
-        assert f'- (record 0) [blocked:] {excerpt}...' in body.splitlines()
+        excerpt = content[:len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] {excerpt}...' in body.splitlines()
 
     def test_trip_ending_a_window_wide_tail_is_clipped_only_at_the_start(self):
-        content = 'x' * (mod.SIGNAL_EXCERPT_LEAD_CHARS + 1) + 'blocked:' + 'y' * mod.SIGNAL_EXCERPT_TAIL_CHARS
+        content = (
+            'x' * (mod.SIGNAL_EXCERPT_LEAD_CHARS + 1) + '<tool_use_error>Blocked:'
+            + 'y' * mod.SIGNAL_EXCERPT_TAIL_CHARS
+        )
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        assert f'- (record 0) [blocked:] ...{content[1:]}' in body.splitlines()
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] ...{content[1:]}' in body.splitlines()
 
     def test_not_found_line_names_what_was_missing(self):
         content = 'cat: /x/missing.md: No such file or directory'
@@ -3190,6 +3194,23 @@ class TestScalarSignalExcerpts:
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
         assert f'- (record 0) [no such file or directory] {content}' in body.splitlines()
+
+
+class TestSourceTextIsNoGuardTrip:
+    """The census sighting at render level (task 13520): a diff line naming
+    'mark_blocked: AsyncMock' rendered as a Guard Trip."""
+
+    def test_a_session_whose_only_blocked_text_is_a_diff_renders_no_guard_trip(self):
+        diff = (
+            'diff --git a/orchestrator/tests/test_x.py b/orchestrator/tests/test_x.py\n'
+            '+def _reasons(mark_blocked: AsyncMock) -> list[str]:'
+        )
+        records = [_with_session_meta(_tool_result('tu-d', diff))]
+
+        frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert yaml.safe_load(frontmatter_yaml)['signal_counts']['df_guard'] == 0
+        assert f"## {mod.SECTION_HEADINGS['df_guard']}" not in body.splitlines()
 
 
 # ---------------------------------------------------------------------------

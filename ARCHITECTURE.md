@@ -902,12 +902,14 @@ submit→poll contract for both humans and agents; prefer it over raw
 ### 5.2 Two layers
 
 - **Layer 1 — the speculative suffix.** A reorderable graph of queued
-  requests, ordered by conflict footprint. A younger request that conflicts
-  with an older one is bounced (a mechanical speculative rebase is tried
-  first, and a clean rebase simply stays queued); a request whose rebase hits
-  a real conflict, or that is bounced more than `MERGE_BOUNCE_CAP` times,
-  resolves `blocked` with a needs-rebase `reason` (block category
-  `merge_needs_rebase`).
+  requests, ordered by conflict footprint. The pick order follows
+  `merge_pool.order` (`arrival` by default; `priority` takes each lane by task
+  priority, `orchestrator/src/orchestrator/merge_lane/pool_order.py`). A
+  younger request that conflicts with an older one is bounced (a mechanical
+  speculative rebase is tried first, and a clean rebase simply stays queued);
+  a request whose rebase hits a real conflict, or that is bounced more than
+  `merge_pool.bounce_cap` times (default 20), resolves `blocked` with a
+  needs-rebase `reason` (block category `merge_needs_rebase`).
 - **Layer 2 — the frozen verify frontier.** The prefix of
   `{verifying} ∪ {landed}` requests is immutable; the actively-verifying
   request's tests run against that frozen prefix's tip, not a

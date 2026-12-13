@@ -17,6 +17,12 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
+from fused_memory.recon_state.recon_pool_map import (
+    STAGE1_CYCLE_SUMMARY_RECON_POOL as _STAGE1_CYCLE_SUMMARY_RECON_POOL,
+)
+from fused_memory.recon_state.standing_decision_constants import (
+    SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
+)
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE1_DISALLOWED,
 )
@@ -62,9 +68,6 @@ from fused_memory.reconciliation.preservation_specimen_guard import (
 )
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
-from fused_memory.reconciliation.recon_pool_map import (
-    STAGE1_CYCLE_SUMMARY_RECON_POOL as _STAGE1_CYCLE_SUMMARY_RECON_POOL,
-)
 from fused_memory.reconciliation.stage1_flag_chain import FlagChainContext, run_stage1_flag_chain
 from fused_memory.reconciliation.stage1_payload_format import (
     append_note,
@@ -91,9 +94,6 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
     sweep_stale_priority_override_edges,
-)
-from fused_memory.reconciliation.standing_decision_constants import (
-    SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
 )
 from fused_memory.reconciliation.standing_decision_storm_escape import (
     maybe_escalate_suppression_storm,

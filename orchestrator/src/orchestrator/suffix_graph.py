@@ -26,8 +26,8 @@ unit-testable standalone AND stays correct if the caller later reassigns e.g.
 ``worker._git_ops`` (amend: reviewer
 robustness_stale_reference / consistency, task δ=1988).
 
-A moved method that reads a worker-resident constant (``MERGE_BOUNCE_CAP``,
-``NEEDS_REBASE_REASON_PREFIX``, which stay in ``merge_lane/worker.py``)
+The escalation path reads the worker-resident constant
+``NEEDS_REBASE_REASON_PREFIX``, which stays in ``merge_lane/worker.py``, and
 resolves it through a function-local (deferred) import from
 :mod:`orchestrator.merge_lane.worker` rather than a top-level import.  This
 mirrors the reach-back convention of :mod:`orchestrator.merge_lane.liveness` /
@@ -35,7 +35,9 @@ mirrors the reach-back convention of :mod:`orchestrator.merge_lane.liveness` /
 top-level import of the worker (which would deadlock module load, since the
 worker imports this module at module level and needs it fully defined first).
 ``MERGE_LANES`` is imported at the top from :mod:`orchestrator.merge_lane.intake`,
-which loads neither the worker nor this module.
+which loads neither the worker nor this module.  The bounce cap is not a
+constant: it is ``merge_pool.bounce_cap`` on the :class:`MergePoolConfig` the
+tracker holds, read at each bounce (task 9935).
 """
 
 from __future__ import annotations
@@ -45,7 +47,7 @@ import dataclasses
 import functools
 import logging
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
 
 from orchestrator.git_ops import ConflictProbe, GitOps
@@ -57,6 +59,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
 )
+from orchestrator.merge_pool_config import MergePoolConfig, MergePoolOrder
 from orchestrator.overlap_footprint import Footprint, get_overlap_detector
 from orchestrator.rebase_recovery import WedgedWorktreeError
 
@@ -82,9 +85,9 @@ class SuffixConflictGraph:
       the current main tip (the δ user-signal).
 
     **Node identity** — request_id (the stable per-MergeRequest UUID, e.g.
-    ``'mr-a1b2c3d4'``).  Nodes are stored in pick order (high lane before
-    normal, FIFO within each lane) so the tuple doubles as the ordered view
-    of the suffix.
+    ``'mr-a1b2c3d4'``).  Nodes are stored in the pool order at the last
+    recompute (``MergeIntake.pool_order``; a reorder alone does not
+    recompute), so the tuple doubles as the ordered view of the suffix.
 
     **Immutability** — frozen dataclass; every field is a frozenset or tuple
     so the graph can be shared safely across the async event loop without
@@ -94,7 +97,7 @@ class SuffixConflictGraph:
     """
 
     nodes: tuple[str, ...]
-    """Request IDs in pick order (high lane → normal lane, FIFO within each lane)."""
+    """Request IDs in pool order at the last recompute (a reorder alone does not recompute)."""
 
     textual_edges: frozenset[frozenset[str]]
     """Unordered pairs {rid_a, rid_b} with a confirmed 3-way textual conflict."""
@@ -138,7 +141,8 @@ class SuffixConflictGraph:
         """Return a JSON-safe dict representation suitable for heartbeat snapshots.
 
         Output format:
-          nodes: list[str]                 — in pick order
+          nodes: list[str]                 — in pool order at the last recompute
+                                             (a reorder alone does not recompute)
           textual_edges: list[list[str]]   — each inner list sorted; outer sorted
           footprint_edges: list[list[str]] — same shape as textual_edges
           conflicts_with_main: list[str]   — sorted
@@ -160,24 +164,36 @@ EMPTY_SUFFIX_CONFLICT_GRAPH = SuffixConflictGraph(
 """Sentinel empty SuffixConflictGraph for the default/zero-suffix case."""
 
 
-@functools.lru_cache(maxsize=1)
-def _worker_constants() -> tuple[int, str]:
-    """Resolve MERGE_BOUNCE_CAP / NEEDS_REBASE_REASON_PREFIX once.
+@dataclasses.dataclass(frozen=True)
+class SuffixSignature:
+    """What a conflict graph was computed over: the waiting request ids, the main
+    SHA and the pool order (task 9935).
 
-    Both stay in ``merge_lane/worker.py`` (see module docstring).  The
+    A set, not a sequence: a reorder of the same requests (a promotion) leaves
+    every edge as it was, while a flip of ``merge_pool.order`` changes the
+    footprint rule and so forces a recompute.
+    """
+
+    waiting: frozenset[str]
+    main_sha: str
+    order: MergePoolOrder
+
+
+@functools.lru_cache(maxsize=1)
+def _needs_rebase_reason_prefix() -> str:
+    """Resolve the worker's NEEDS_REBASE_REASON_PREFIX once.
+
+    It stays in ``merge_lane/worker.py`` (see module docstring).  The
     function-local (deferred) import is required to avoid deadlocking the
     worker's own module load, but that constraint only binds at *module import
-    time*; by the time :meth:`SuffixConflictTracker.bounce_conflicting_suffix_items`
-    or its escalation path actually run (the merge-acquire hot path), both
-    modules are already fully loaded.  Memoizing the lookup here means those
-    hot-path calls pay for the sys.modules dict lookup + attribute rebind once,
-    not on every call (amend: reviewer performance).
+    time*; by the time :meth:`SuffixConflictTracker._escalate` actually runs
+    (the merge-acquire hot path), both modules are already fully loaded.
+    Memoizing the lookup here means those hot-path calls pay for the
+    sys.modules dict lookup + attribute rebind once, not on every call (amend:
+    reviewer performance).
     """
-    from orchestrator.merge_lane.worker import (
-        MERGE_BOUNCE_CAP,
-        NEEDS_REBASE_REASON_PREFIX,
-    )
-    return MERGE_BOUNCE_CAP, NEEDS_REBASE_REASON_PREFIX
+    from orchestrator.merge_lane.worker import NEEDS_REBASE_REASON_PREFIX
+    return NEEDS_REBASE_REASON_PREFIX
 
 
 class SuffixConflictTracker:
@@ -200,9 +216,9 @@ class SuffixConflictTracker:
     Attributes:
         graph: The current :class:`SuffixConflictGraph` (starts at the empty
             sentinel).
-        signature: Debounce signature ``(ordered_rids, main_sha)`` from the
-            last successful :meth:`recompute`, or ``None`` before the first
-            compute (or after invalidation by a bounce).
+        signature: The :class:`SuffixSignature` of the last successful
+            :meth:`recompute`, or ``None`` before the first compute (or after
+            invalidation by a bounce).
         last_known_main_sha: The real main SHA cached at the last successful
             :meth:`recompute` call.
         bounce_registry: Per-branch bounce counter for the needs-rebase cap.
@@ -217,15 +233,19 @@ class SuffixConflictTracker:
         frozen_prefix_tip: Callable[[str], str],
         retire_item: Callable[[str], None],
         is_reserved: Callable[[str], bool],
+        waiting: Callable[[], Iterable[MergeRequest]],
+        settings: MergePoolConfig,
     ) -> None:
         self._git_ops = git_ops
+        self._waiting = waiting
+        self._settings = settings
         self._is_reserved = is_reserved
         self._lane_buffers = lane_buffers
         self._frozen_requests = frozen_requests
         self._frozen_prefix_tip = frozen_prefix_tip
         self._retire_item = retire_item
         self.graph: SuffixConflictGraph = EMPTY_SUFFIX_CONFLICT_GRAPH
-        self.signature: tuple[tuple[str, ...], str] | None = None
+        self.signature: SuffixSignature | None = None
         self.last_known_main_sha: str | None = None
         self.bounce_registry: MergeBounceRegistry = MergeBounceRegistry()
         self._escalations_issued: int = 0
@@ -246,7 +266,7 @@ class SuffixConflictTracker:
         item that never lands.  Accepted: the steward resolves it, and if the
         frozen item fails, the branch requeues without prejudice.
         """
-        _, NEEDS_REBASE_REASON_PREFIX = _worker_constants()
+        NEEDS_REBASE_REASON_PREFIX = _needs_rebase_reason_prefix()
         self._escalations_issued += 1
         ordinal = self._escalations_issued
         branch = req.branch.bare_id
@@ -269,26 +289,32 @@ class SuffixConflictTracker:
     async def recompute(self) -> None:
         """Recompute and store the conflict-graph over the unfrozen suffix (task δ=1889).
 
-        Enumerates _lane_buffers in pick order (high → normal, FIFO within each
-        lane), resolves each item's branch head SHA and changed-paths footprint,
+        Enumerates the waiting requests in pool order (the ``waiting`` port,
+        task 9935), resolves each item's branch head SHA and changed-paths footprint,
         builds footprint_edges (γ path-overlap) and textual_edges (β 3-way merge
         probe), and marks items that conflict with the current main tip.
 
-        **Debounce** — short-circuits when the signature (ordered suffix
-        request_ids, main_sha) is unchanged since the last recompute.  Any change
-        to the suffix (submit/resubmit → new request_id, landing → item removed +
-        main advances, reorder → order changes) breaks the signature and forces a
-        full recompute.  Within a recompute, merge_tree_conflicts results are
+        **Debounce** — short-circuits when the :class:`SuffixSignature` (the SET
+        of waiting request_ids, main_sha, ``merge_pool.order``) is unchanged
+        since the last recompute.  A submit/resubmit (new request_id), a
+        landing (item removed + main advances) or a flip of the order breaks
+        the signature and forces a full recompute; a reorder of the same
+        requests does not, because no edge depends on the order.  Within a recompute, merge_tree_conflicts results are
         memoized by (base_sha, head_sha) to avoid duplicate probes.
 
         **Fail-open** — any probe error → conservative (treat as conflict/edge);
         items with missing branch refs are skipped without aborting.  Never raises.
 
-        **Textual pruning** — the β/γ contract idealises textual-conflict ⇒
-        footprint-overlap.  The footprint is approximated via
-        ``get_changed_files(main_sha, head)`` (current-main..head delta) rather
-        than the true merge-base..head delta; this can under-report a branch's
+        **Footprint** — under ``merge_pool.order`` ``'priority'`` it is what
+        the branch itself changed, ``get_branch_changed_files(head)``
+        (main...head, three-dot); a returned error is a probe error.  Under
+        ``'arrival'`` it is approximated via ``get_changed_files(main_sha,
+        head)`` (current-main..head delta), which also counts files main
+        changed after the branch was cut, and can under-report a branch's
         footprint when main has since converged to identical content.
+
+        **Textual pruning** — the β/γ contract idealises textual-conflict ⇒
+        footprint-overlap.
         Downstream ζ/η consumers should treat ``footprint_edges`` as a
         best-effort (not guaranteed-complete) superset.  Only
         footprint-overlapping pairs are probed via merge_tree_conflicts,
@@ -306,13 +332,9 @@ class SuffixConflictTracker:
         frozen_rids: frozenset[str] = frozenset(
             req.request_id for req in self._frozen_requests()
         )
-        suffix: list[MergeRequest] = []
-        for lane in MERGE_LANES:  # high → normal
-            for req in self._lane_buffers()[lane]:  # FIFO within each lane
-                if req.request_id not in frozen_rids:
-                    suffix.append(req)
-
+        suffix = [req for req in self._waiting() if req.request_id not in frozen_rids]
         ordered_rids = tuple(req.request_id for req in suffix)
+        order = self._settings.order
 
         # ── 2. Debounce: fetch main_sha once, compare signature ───────────────
         try:
@@ -328,7 +350,7 @@ class SuffixConflictTracker:
         # base-chain violation during normal in-flight verify.
         self.last_known_main_sha = main_sha
 
-        sig = (ordered_rids, main_sha)
+        sig = SuffixSignature(frozenset(ordered_rids), main_sha, order)
         if sig == self.signature:
             return  # Suffix + main unchanged — prior graph is still valid
 
@@ -376,19 +398,8 @@ class SuffixConflictTracker:
             if head is None:
                 changed_paths_list.append(None)
                 continue
-            try:
-                # Branch delta = from merge-base to branch head; approximate
-                # using branch..main ancestor as from (git diff main..branch).
-                # Simpler: get_changed_files(main_sha, head) captures the branch
-                # delta relative to current main (sufficient for overlap detection).
-                paths = await self._git_ops().get_changed_files(main_sha, head)
-            except Exception:
-                logger.warning(
-                    'recompute_suffix_conflict_graph: get_changed_files failed for %r; '
-                    'treating footprint as unknown', ref, exc_info=True,
-                )
-                paths = None
-                _any_probe_error = True
+            paths = await self._footprint(order, main_sha, head, ref)
+            _any_probe_error = _any_probe_error or paths is None
             changed_paths_list.append(paths)
 
         # ── 5. Build footprint_edges via path-set intersection ────────────────
@@ -537,6 +548,32 @@ class SuffixConflictTracker:
         if not _any_probe_error:
             self.signature = sig
 
+    async def _footprint(
+        self, order: MergePoolOrder, main_sha: str, head: str, ref: str | None,
+    ) -> list[str] | None:
+        """The paths branch *head* is taken to change, or None when the probe failed.
+
+        Under ``'priority'`` what the branch itself changed (three-dot, against
+        the main branch); under ``'arrival'`` the current-main..head delta.
+        """
+        if order == 'priority':
+            paths, error = await self._git_ops().get_branch_changed_files(head)
+            if error is None:
+                return paths
+            logger.warning(
+                'recompute_suffix_conflict_graph: get_branch_changed_files failed for %r: %s; '
+                'treating footprint as unknown', ref, error,
+            )
+            return None
+        try:
+            return await self._git_ops().get_changed_files(main_sha, head)
+        except Exception:
+            logger.warning(
+                'recompute_suffix_conflict_graph: get_changed_files failed for %r; '
+                'treating footprint as unknown', ref, exc_info=True,
+            )
+            return None
+
     async def _rebase_onto_frozen_tip(self, req: MergeRequest, frozen_tip: str) -> str | None:
         """Rebase *req* onto *frozen_tip*; the escalation reason when it did not land."""
         try:
@@ -557,8 +594,8 @@ class SuffixConflictTracker:
         1. Skip :class:`GroupMergeRequest` items (trains keep their existing
            TRAIN_REBASE_CONFLICT path), and requests a deep chain reserves.
         2. Emit a structured ``needs_rebase`` log line.
-        3. Bump the bounce registry; if the count exceeds :data:`MERGE_BOUNCE_CAP`
-           → escalate via :meth:`_escalate` (ordinal-bearing reason) WITHOUT
+        3. Bump the bounce registry; if the count exceeds
+           ``merge_pool.bounce_cap`` (read now, so a reload retunes it) → escalate via :meth:`_escalate` (ordinal-bearing reason) WITHOUT
            rebasing.
         4. Else: attempt a mechanical rebase onto the frozen tip via
            ``rebase_onto_main(req.worktree, onto=frozen_tip)``.
@@ -579,10 +616,6 @@ class SuffixConflictTracker:
         Fail-open: if ``get_main_sha()`` raises, log a warning and return
         without touching any item.
         """
-        # Deferred reach-back, memoized after the first call — see
-        # _worker_constants() (amend: reviewer performance).
-        MERGE_BOUNCE_CAP, _ = _worker_constants()
-
         if not self.graph.conflicts_with_main:
             return  # nothing to bounce — leave signature intact
 
@@ -592,12 +625,12 @@ class SuffixConflictTracker:
         # recompute() and here; a freshly-fetched main_sha would give a frozen_tip
         # inconsistent with the probe_base that actually flagged the conflict —
         # causing an unnecessary rebase/escalation off a stale graph (TOCTOU).
-        # Reading sig[1] (the main_sha stored in the debounce signature) gives
-        # exactly the same base used during recompute().
+        # Reading signature.main_sha (stored by the debounce) gives exactly the
+        # same base used during recompute().
         # Fall back to a fresh fetch only when the signature is None (cleared by a
         # prior bounce in the same acquire cycle — rare, but handle fail-open).
         if self.signature is not None:
-            main_sha = self.signature[1]
+            main_sha = self.signature.main_sha
         else:
             try:
                 main_sha = await self._git_ops().get_main_sha()
@@ -640,16 +673,17 @@ class SuffixConflictTracker:
             count = self.bounce_registry.record_bounce(branch)
             _any_bounced = True
 
-            if count > MERGE_BOUNCE_CAP:
+            bounce_cap = self._settings.bounce_cap
+            if count > bounce_cap:
                 # Cap exceeded — escalate WITHOUT rebasing.
                 ordinal = self._escalate(
-                    lane, req, f'bounce cap exceeded (count={count}, cap={MERGE_BOUNCE_CAP})',
+                    lane, req, f'bounce cap exceeded (count={count}, cap={bounce_cap})',
                     self.graph.conflict_evidence.get(rid),
                 )
                 logger.warning(
                     '_bounce_conflicting_suffix_items: cap exceeded task_id=%s '
                     'branch=%s count=%d cap=%d escalation=#%d; escalating without rebase',
-                    req.task_id, branch, count, MERGE_BOUNCE_CAP, ordinal,
+                    req.task_id, branch, count, bounce_cap, ordinal,
                 )
                 continue
 

@@ -12,7 +12,7 @@ from _task_facts_store import TaskFactsStore
 from mcp.server.fastmcp import FastMCP
 from orchestrator.agents.memory_recall import render_entity_block
 
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from server.task_facts_harness import served, task_facts_store_fixture
 from server.write_triage_harness import (
     configure_pass_through_add_memory,

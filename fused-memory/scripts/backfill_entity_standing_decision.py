@@ -90,7 +90,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from fused_memory.config.checkout_anchor import CHECKOUT_ROOT, anchor_at_checkout
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     STATE_ACTIVE,
 )

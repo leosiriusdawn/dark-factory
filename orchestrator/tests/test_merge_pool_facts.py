@@ -1,7 +1,10 @@
-"""The bounds of the merge lane's pick records (task 9908).
+"""The bounds of the merge lane's pick records (task 9908) and the standing
+each one carries (task 9935).
 
 A pick record is capped in what it lists and how many are held, says how many
-waiting requests it left out, and never lets a failure reach the pick.
+waiting requests it left out, and never lets a failure reach the pick. The
+pick passes each request's standing (``rank``, ``age_secs`` and, when
+promotion moved it, ``base_rank``) as ``rank_fields``.
 """
 from __future__ import annotations
 
@@ -74,6 +77,76 @@ def test_a_failure_while_recording_leaves_no_record_and_does_not_raise() -> None
     records.record(_req(1), 'normal', {'high': [], 'normal': [_req(2)]}, broken_graph)
 
     assert records.take('mr-1') == {}
+
+
+_TODAYS_PICK_KEYS = {
+    'request_id', 'lane', 'tier', 'pinned', 'in_graph', 'waiting', 'waiting_dropped',
+    'halted_lanes', 'textual_conflict_pairs', 'footprint_pair_count',
+}
+_TODAYS_WAITING_KEYS = {
+    'request_id', 'task_id', 'lane', 'tier', 'pinned', 'first_enqueued_at', 'reserved', 'in_graph',
+}
+
+
+def _standing(req: Any) -> dict[str, object]:
+    fields: dict[str, object] = {'rank': int(req.task_id), 'age_secs': 10.0 * int(req.task_id)}
+    if req.task_id == '2':
+        fields['base_rank'] = 4
+    return fields
+
+
+def test_rank_fields_are_merged_into_the_pick_and_each_waiting_entry() -> None:
+    records = _records()
+
+    records.record(
+        _req(1), 'normal', {'high': [_req(2)], 'normal': [_req(3)]},
+        EMPTY_SUFFIX_CONFLICT_GRAPH, rank_fields=_standing,
+    )
+
+    record: dict[str, Any] = records.take('mr-1')
+    assert (record['rank'], record['age_secs']) == (1, 10.0)
+    assert [(w['task_id'], w['rank'], w['age_secs']) for w in record['waiting']] == [
+        ('2', 2, 20.0), ('3', 3, 30.0),
+    ]
+    assert set(record) == _TODAYS_PICK_KEYS | {'rank', 'age_secs'}
+
+
+def test_base_rank_appears_only_where_rank_fields_supplies_it() -> None:
+    records = _records()
+
+    records.record(
+        _req(1), 'normal', {'high': [_req(2)], 'normal': [_req(3)]},
+        EMPTY_SUFFIX_CONFLICT_GRAPH, rank_fields=_standing,
+    )
+
+    record: dict[str, Any] = records.take('mr-1')
+    assert 'base_rank' not in record
+    assert [w.get('base_rank') for w in record['waiting']] == [4, None]
+    assert 'base_rank' not in record['waiting'][1]
+
+
+def test_a_raising_rank_fields_leaves_no_record_and_does_not_raise() -> None:
+    records = _records()
+
+    def broken(req: Any) -> dict[str, object]:
+        raise RuntimeError(f'no standing for {req.request_id}')
+
+    records.record(
+        _req(1), 'normal', {'high': [], 'normal': [_req(2)]},
+        EMPTY_SUFFIX_CONFLICT_GRAPH, rank_fields=broken,
+    )
+
+    assert records.take('mr-1') == {}
+
+
+def test_a_record_without_rank_fields_keeps_todays_keys() -> None:
+    records = _records()
+
+    records.record(_req(1), 'normal', {'high': [], 'normal': [_req(2)]}, EMPTY_SUFFIX_CONFLICT_GRAPH)
+
+    record: dict[str, Any] = records.take('mr-1')
+    assert set(record) == _TODAYS_PICK_KEYS
+    assert [set(w) for w in record['waiting']] == [_TODAYS_WAITING_KEYS]
 
 
 @dataclasses.dataclass(frozen=True)

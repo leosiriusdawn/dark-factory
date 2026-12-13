@@ -33,7 +33,7 @@ from fused_memory.server.write_triage import (
     triage_write,
 )
 from fused_memory.server.write_triage_judge import judge_write
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from server.write_triage_harness import T_HIGH, T_LOW, search_candidate
 
 pytestmark = pytest.mark.medium

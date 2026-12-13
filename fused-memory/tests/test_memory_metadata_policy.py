@@ -66,7 +66,7 @@ class TestReconPoolAutoTag:
         the stage constants plus TestReconPoolMapImportOrder's fresh-
         subprocess import-order check; this test only pins that today's
         objects are aliased, not redefined."""
-        from fused_memory.reconciliation.recon_pool_map import (
+        from fused_memory.recon_state.recon_pool_map import (
             STAGE1_CYCLE_SUMMARY_RECON_POOL,
             STAGE2_CYCLE_SUMMARY_RECON_POOL,
         )
@@ -90,7 +90,7 @@ class TestReconPoolAutoTag:
     def test_map_is_the_shared_recon_pool_map_object(self):
         """CYCLE_SUMMARY_STAGE_TO_RECON_POOL is imported from, not a copy of,
         the leaf module's canonical dict (task 2140)."""
-        from fused_memory.reconciliation.recon_pool_map import (
+        from fused_memory.recon_state.recon_pool_map import (
             CYCLE_SUMMARY_STAGE_TO_RECON_POOL,
         )
         assert memory_metadata_policy.CYCLE_SUMMARY_STAGE_TO_RECON_POOL is CYCLE_SUMMARY_STAGE_TO_RECON_POOL

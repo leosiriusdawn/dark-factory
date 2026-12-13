@@ -36,6 +36,7 @@ from shared.cancel_dispositions import (
     ChildRow,
     rows_to_json,
 )
+from shared.task_statuses import TaskStatus
 from shared.testing_cancel_children import EVAL_WORKTREE, PROJECT, child_row, family_view
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -1153,6 +1154,10 @@ class TestTeardownStampClear:
 # harness genuinely reads its target/routing through effect_for().
 # ---------------------------------------------------------------------------
 
+# A status Table B gives no action, so a write of it can only come from a patched table.
+TABLE_SENTINEL_TARGET = TaskStatus.REVIEW.value
+
+
 @pytest.mark.asyncio
 class TestActionEffectsTableCoupling:
     """ω3: dispatch must read its target_status/routing from Table B."""
@@ -1163,7 +1168,8 @@ class TestActionEffectsTableCoupling:
     ):
         """Patching a teardown action's table target_status must change what
         the harness writes — proving the write is sourced from the table, not
-        from a hardcoded local copy (_ACTION_TARGETS).
+        from a hardcoded local copy (_ACTION_TARGETS). The sentinel is a real
+        status no action targets, since the write parses it as a TaskStatus.
         """
         orig = ACTION_EFFECTS[(action, ANY, ANY)]
         task_id = f'task-table-{action}'
@@ -1180,13 +1186,13 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {(action, ANY, ANY): TaskEffect('__SENTINEL_TARGET__', orig.workflow_disposition)},
+            {(action, ANY, ANY): TaskEffect(TABLE_SENTINEL_TARGET, orig.workflow_disposition)},
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, '__SENTINEL_TARGET__',
+            task_id, TABLE_SENTINEL_TARGET,
         )
 
     async def test_routing_follows_workflow_disposition(self, harness: Harness):
@@ -1262,13 +1268,13 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {('resume', ANY, ANY): TaskEffect('__RESUME_SENTINEL__', orig.workflow_disposition)},
+            {('resume', ANY, ANY): TaskEffect(TABLE_SENTINEL_TARGET, orig.workflow_disposition)},
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, '__RESUME_SENTINEL__',
+            task_id, TABLE_SENTINEL_TARGET,
         )
 
 

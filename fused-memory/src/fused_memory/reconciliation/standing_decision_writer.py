@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     MEM0_KIND_INVESTIGATION_OUTCOME,
     RECORD_KIND_ENTITY_STANDING_DECISION,
     STANDING_DECISION_TTL_DAYS,

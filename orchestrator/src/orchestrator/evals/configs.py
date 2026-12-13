@@ -27,6 +27,11 @@ from .metrics import CANDIDATE_ROLES, EndpointKind, RoleUnderTest
 
 logger = logging.getLogger(__name__)
 
+# The roles whose runner takes its turn cap from the candidate
+# (evals/steward_shadow.py::run_steward_l0). Every other role refuses
+# max_turns, where it would be silently ignored.
+_TURN_CAP_ROLES = frozenset({RoleUnderTest.STEWARD})
+
 
 @dataclass
 class EvalConfig:
@@ -54,12 +59,29 @@ class EvalConfig:
     gpu_type: str | None = None           # RunPod GPU type id
     gpu_count: int = 1
     container_disk_gb: int = 50           # ~50 for baked images, 2.5× model size for :latest
+    # The turn cap the candidate's agent runs at, for a role in _TURN_CAP_ROLES.
+    max_turns: int | None = None
 
     def __post_init__(self) -> None:
         if self.role not in CANDIDATE_ROLES:
             raise ValueError(
                 f'EvalConfig {self.name!r}: role {self.role.value!r} is not a candidate '
                 f'role; expected one of {sorted(r.value for r in CANDIDATE_ROLES)}',
+            )
+        self._refuse_a_misfit_turn_cap()
+
+    def _refuse_a_misfit_turn_cap(self) -> None:
+        if self.max_turns is None:
+            return
+        if isinstance(self.max_turns, bool) or not isinstance(self.max_turns, int) or self.max_turns < 1:
+            raise ValueError(
+                f'EvalConfig {self.name!r}: role {self.role.value!r} max_turns must be a '
+                f'positive int (got {self.max_turns!r})',
+            )
+        if self.role not in _TURN_CAP_ROLES:
+            raise ValueError(
+                f'EvalConfig {self.name!r}: role {self.role.value!r} forbids max_turns '
+                f'(got {self.max_turns!r}); its runner never reads it, so it would be silently ignored',
             )
 
 

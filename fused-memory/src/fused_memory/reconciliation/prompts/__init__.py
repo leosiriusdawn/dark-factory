@@ -6,13 +6,13 @@ import logging
 from collections.abc import Mapping
 
 from fused_memory.models.reconciliation import FINDING_SEVERITY_VALUES, FindingSeverity
+from fused_memory.recon_state.recon_self_model import (
+    ENTITY_STANDING_DECISIONS_HEADING,
+    INVESTIGATION_OUTCOME_RECORDS_HEADING,
+)
 from fused_memory.reconciliation.dangling_citation import (
     DANGLING_CITATION_LINE_LABEL,
     DANGLING_CROSS_RUN_CITATION_FLAG_TYPE,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    ENTITY_STANDING_DECISIONS_HEADING,
-    INVESTIGATION_OUTCOME_RECORDS_HEADING,
 )
 from fused_memory.reconciliation.standing_decision_writer import ARM2_MIN_DISTINCT_RUNS
 from fused_memory.utils.referent_resolution import render_referent_declaration_guidance
@@ -690,7 +690,7 @@ def render_escalation_boundary_note(*, can_escalate: bool) -> str:
     """Render the escalation-store boundary note for one stage.
 
     Follows the :func:`render_source_completion_section` precedent
-    (reconciliation/recon_self_model.py): one shared stage-agnostic body plus a
+    (recon_state/recon_self_model.py): one shared stage-agnostic body plus a
     single clause selected by what the stage is actually sanctioned to do, with
     a keyword-only capability flag.
 

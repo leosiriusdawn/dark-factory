@@ -8,7 +8,7 @@ Drives PRD boundary-tests #1, #2, and #7 against the REAL fused-memory
 wire transport (``Scheduler.dispatch_tool``), bridged directly to the real
 interceptor in-process and wrapped in the same envelope
 (``{result: {structuredContent: <payload>}}``) that
-``extract_structured_rejection``/``extract_rejection`` parse in production.
+``parse_rejection`` parses in production.
 The full ``Harness`` dispatch loop is intentionally NOT wired: the
 load-bearing gate is ``Scheduler.set_task_status``'s rejection
 classification (task 2677 / PRD task beta) plus ``ProvenanceConflictSink``'s
@@ -50,6 +50,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from shared.task_statuses import TaskStatus
 
 pytest.importorskip('fused_memory')
 pytest.importorskip('graphiti_core')
@@ -166,7 +167,7 @@ async def _build_rig(tmp_path: Path, event_buffer: EventBuffer) -> _Rig:
         """Stand-in MCP transport for 'set_task_status' only.
 
         Calls the real interceptor and wraps its payload in the MCP envelope
-        shape ``extract_structured_rejection``/``extract_rejection`` expect,
+        shape ``parse_rejection`` expects,
         so the real ``Scheduler.set_task_status`` classification logic runs
         unmodified against a REAL rejection payload.
         """
@@ -222,7 +223,7 @@ async def _gate_tick(
     this test's provenance construction, not a case this e2e models.
     """
     try:
-        await rig.scheduler.set_task_status(task_id, status, **kwargs)
+        await rig.scheduler.set_task_status(task_id, TaskStatus(status), **kwargs)
     except StaleEvidenceRejection as exc:
         rig.sink.record_from_rejection(exc, gate_source='dispatch_gate')
         return exc

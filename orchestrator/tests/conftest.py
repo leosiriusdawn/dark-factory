@@ -53,6 +53,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Insert this worktree's src directories at the front of sys.path so that
@@ -646,6 +647,7 @@ def pytest_configure(config: pytest.Config) -> None:
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
     arm_verify_cache_plugin(config)
+    arm_test_environment(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
     from shared import usage_gate
@@ -1098,7 +1100,7 @@ def make_steward(tmp_path: Path):
         below (``test_steward.py``'s ``steward_max_attempts=1`` rides this channel)
       - ``task`` — the task dict; ``task_id`` is derived from ``task['id']`` so
         the two can never disagree
-      - ``event_store`` / ``cost_store`` — forwarded verbatim
+      - ``event_store`` / ``cost_store`` / ``shadow`` — forwarded verbatim
       - ``escalation_queue`` — substitutes a caller-built queue (e.g. a real
         filesystem-backed ``EscalationQueue``) for the mock one; when supplied,
         no mock queue is built and the caller's own ``queue_dir`` is left alone
@@ -1145,6 +1147,7 @@ def make_steward(tmp_path: Path):
         event_store=None,
         cost_store=None,
         escalation_queue=None,
+        shadow=None,
     ):
         from orchestrator.steward import TaskSteward
 
@@ -1237,6 +1240,7 @@ def make_steward(tmp_path: Path):
             usage_gate=None,
             event_store=event_store,
             cost_store=cost_store,
+            shadow=shadow,
         )
 
     return _make

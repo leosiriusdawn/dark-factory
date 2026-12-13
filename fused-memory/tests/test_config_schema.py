@@ -136,6 +136,18 @@ class TestServerConfigReadDeadline:
             ServerConfig.model_validate({field: value})
 
 
+class TestServerConfigAddMemoryResponseDeadline:
+    """ServerConfig.add_memory_response_deadline_seconds feeds server/add_memory_replay.py."""
+
+    def test_default_sits_below_the_claude_code_client_floor(self):
+        assert ServerConfig().add_memory_response_deadline_seconds == 30.0
+
+    @pytest.mark.parametrize('value', [0, -1.0])
+    def test_non_positive_value_is_rejected(self, value):
+        with pytest.raises(ValidationError):
+            ServerConfig.model_validate({'add_memory_response_deadline_seconds': value})
+
+
 class TestServerConfigGracefulShutdownTimeout:
     """Tests for ServerConfig.graceful_shutdown_timeout field (survey finding D1).
 
@@ -2305,6 +2317,16 @@ class TestQueueConfigTransientErrorFields:
         denying one of the two lists' errors the extended retry budget.
         """
         assert set(QueueConfig().transient_error_names) == DEFAULT_TRANSIENT_ERROR_NAMES
+
+    def test_embedder_width_unverified_is_transient_in_every_copy(self, monkeypatch):
+        """Task 6800 (D11): a Graphiti write refused while the width probe is
+        unverified keeps the transient retry budget, in all three copies."""
+        assert 'EmbedderWidthUnverified' in DEFAULT_TRANSIENT_ERROR_NAMES
+        assert 'EmbedderWidthUnverified' in QueueConfig().transient_error_names
+        monkeypatch.delenv('QUEUE__TRANSIENT_ERROR_NAMES', raising=False)
+        yaml_path = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
+        monkeypatch.setenv('CONFIG_PATH', str(yaml_path))
+        assert 'EmbedderWidthUnverified' in FusedMemoryConfig().queue.transient_error_names
 
     def test_deployed_config_transient_retry_policy(self, monkeypatch):
         """Task 3585: the DEPLOYED config (config.yaml layered over the schema
@@ -4786,6 +4808,47 @@ class TestWriteJournalConfig:
             'RED: a 0-day horizon deletes every row of its table at each startup; '
             'the rejection must name the field'
         )
+
+    def test_add_memory_replay_window_has_a_one_hour_default(self):
+        from fused_memory.config.schema import WriteJournalConfig
+
+        assert WriteJournalConfig().add_memory_replay_window_seconds == 3600.0
+
+    @pytest.mark.parametrize('value', [0, -1.0])
+    def test_a_non_positive_add_memory_replay_window_is_rejected(self, value):
+        from fused_memory.config.schema import WriteJournalConfig
+
+        with pytest.raises(ValidationError) as excinfo:
+            WriteJournalConfig.model_validate({'add_memory_replay_window_seconds': value})
+        assert 'add_memory_replay_window_seconds' in str(excinfo.value)
+
+    def test_a_replay_window_outliving_its_records_is_rejected(self):
+        from fused_memory.config.schema import WriteJournalConfig
+
+        with pytest.raises(ValidationError) as excinfo:
+            WriteJournalConfig.model_validate(
+                {
+                    'idempotent_ops_retention_days': 0.01,
+                    'add_memory_replay_window_seconds': 3600,
+                }
+            )
+        message = str(excinfo.value)
+        assert 'add_memory_replay_window_seconds' in message, (
+            'RED: a replay record pruned before its window ends lets a retry '
+            'write twice; the rejection must name both fields'
+        )
+        assert 'idempotent_ops_retention_days' in message
+
+    def test_a_replay_window_equal_to_the_retention_is_accepted(self):
+        from fused_memory.config.schema import WriteJournalConfig
+
+        section = WriteJournalConfig.model_validate(
+            {
+                'idempotent_ops_retention_days': 0.5,
+                'add_memory_replay_window_seconds': 0.5 * 86400,
+            }
+        )
+        assert section.add_memory_replay_window_seconds == 43200.0
 
     def test_search_rows_outlive_task_read_rows(self):
         section = FusedMemoryConfig().write_journal

@@ -46,6 +46,7 @@ from shared.invocation_outcome import (
     ZeroOutputWedge,
 )
 from shared.testing import make_gate_mock
+from shared.testing_fake_clock import FakeClock
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import (
     AccountLease,
@@ -55,6 +56,7 @@ from shared.usage_gate import (
     SessionBudgetExhausted,
     UsageGate,
 )
+from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium
 
@@ -1504,6 +1506,55 @@ class TestCapRetryCooldown:
                 _MAX_CAP_COOLDOWN_SECS,
             )
             assert s == expected, f'Hit {consecutive}: expected {expected}, got {s}'
+
+
+class _KindLedger(TimeLedger):
+    """A TimeLedger that also lists the kind of every span opened on it."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.kinds: list[SpanKind] = []
+
+    def span(self, kind: SpanKind):
+        self.kinds.append(kind)
+        return super().span(kind)
+
+
+@pytest.mark.asyncio
+class TestCapRetryCooldownIsALimitWait:
+    """The cool-down after a cap hit is a limit wait on the bound ledger (shared.wait_ledger)."""
+
+    async def test_the_cooldown_sleep_is_recorded_for_its_length(self):
+        clock = FakeClock()
+        ledger = _KindLedger(clock)
+        gate = _mock_gate(
+            account_count=1,
+            before_invoke=AsyncMock(side_effect=['tok', 'tok']),
+            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            active_account_name='acct',
+        )
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[make_cap_result(), make_result()]),
+            patch(_SLEEP_PATCH, new=AsyncMock(side_effect=clock.sleep)),
+            bound_ledger(ledger),
+        ):
+            await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
+
+        assert clock.sleeps == (_CAP_HIT_COOLDOWN_SECS,)
+        assert (ledger.waited(), ledger.active()) == (_CAP_HIT_COOLDOWN_SECS, 0)
+        assert ledger.kinds == [SpanKind.LIMIT_WAIT]
+
+    async def test_a_run_with_no_cap_records_no_wait(self):
+        clock = FakeClock()
+        ledger = _KindLedger(clock)
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=make_result()),
+            patch(_SLEEP_PATCH, new=AsyncMock(side_effect=clock.sleep)),
+            bound_ledger(ledger),
+        ):
+            await invoke_with_cap_retry(_mock_gate(), 'lbl', prompt='hi')
+
+        assert (ledger.waited(), ledger.kinds) == (0, [])
 
 
 # ===================================================================

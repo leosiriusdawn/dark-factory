@@ -664,9 +664,17 @@ def test_two_selectors_on_one_list_are_two_keys(tmp_path, capsys):
     assert verdict["checked"] == {a_key: "applied", b_key: "applied"}
 
 
+OBSERVE_COMMAND = (
+    'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator '
+    "verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml"
+)
+OBSERVE_KEY = f"{LANE_COMMANDS}[name=verify-cache-observe].command"
+OBSERVE_EXPECTED = f"{OBSERVE_KEY}={OBSERVE_COMMAND}"
+
+
 # The deterministic tasks' subcheck text, verbatim: each runs through the gate
 # runner, which shlex-splits it with no shell.
-RHO_O_SUBCHECK = """.venv/bin/python scripts/reload_orchestrator_config.py --expect 'git.offline_lane_commands[name=verify-cache-audit].command=DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache audit-run --observe-every-hours 24 --config dark-factory-orchestrator.yaml'"""
+RHO_O_SUBCHECK = """.venv/bin/python scripts/reload_orchestrator_config.py --expect 'git.offline_lane_commands[name=verify-cache-observe].command=DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'"""
 RHO_R_SUBCHECK = """.venv/bin/python scripts/reload_orchestrator_config.py --expect 'git.offline_lane_commands[name=verify-cache-report].name=verify-cache-report'"""
 RHO_C_SUBCHECK = """.venv/bin/python scripts/reload_orchestrator_config.py --expect 'git.offline_lane_commands[name=verify-cache-env-census].name=verify-cache-env-census'"""
 
@@ -682,13 +690,20 @@ def test_the_observation_subcheck_passes_its_value_as_one_literal_argument():
     assert args[0] == "--expect"
     assert len(args) == 2
     assert '"$PWD"' in args[1]
-    assert args[1] == AUDIT_EXPECTED
+    assert args[1] == OBSERVE_EXPECTED
+
+
+def test_the_observation_subcheck_expects_the_committed_entry_s_command():
+    lanes = yaml.safe_load(ROOT_CONFIG.read_text())["git"]["offline_lane_commands"]
+    [command] = [lane["command"] for lane in lanes if lane["name"] == "verify-cache-observe"]
+
+    assert command == OBSERVE_COMMAND
 
 
 @pytest.mark.parametrize(
     ("subcheck", "key"),
     [
-        (RHO_O_SUBCHECK, AUDIT_KEY),
+        (RHO_O_SUBCHECK, OBSERVE_KEY),
         (RHO_R_SUBCHECK, f"{LANE_COMMANDS}[name=verify-cache-report].name"),
         (RHO_C_SUBCHECK, f"{LANE_COMMANDS}[name=verify-cache-env-census].name"),
     ],
@@ -696,7 +711,7 @@ def test_the_observation_subcheck_passes_its_value_as_one_literal_argument():
 )
 def test_a_deterministic_tasks_subcheck_passes_once_its_entry_landed(tmp_path, capsys, subcheck, key):
     body = _lanes(
-        _lane("verify-cache-audit", AUDIT_COMMAND), _lane("verify-cache-report"),
+        _lane("verify-cache-observe", OBSERVE_COMMAND), _lane("verify-cache-report"),
         _lane("verify-cache-env-census"))
     with FakeEscalationMcp() as server:
         config = _write_config(tmp_path, server.port, body)

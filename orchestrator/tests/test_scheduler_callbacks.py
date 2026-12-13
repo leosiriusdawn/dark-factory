@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 from _workflow_helpers import FakeScheduler
 from escalation.models import ParkStopTripFacts
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig, StarvationWatchdogConfig
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks
@@ -118,7 +119,7 @@ class TestConstructorInjectedHooksFire:
         mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('1', 'blocked')
+        await scheduler.set_task_status('1', TaskStatus.BLOCKED)
 
         spy.assert_called_once_with(
             {'blocked_in_window': 1, 'window_secs': 3600.0, 'threshold': 1},
@@ -138,7 +139,7 @@ class TestConstructorInjectedHooksFire:
             config, callbacks=SchedulerCallbacks(suppress_blocked_write=suppress)
         )
 
-        await scheduler.set_task_status('T1', 'blocked')
+        await scheduler.set_task_status('T1', TaskStatus.BLOCKED)
 
         suppress.assert_called_once_with('T1')
         assert len(scheduler._blocked_transitions) == 0, (
@@ -489,6 +490,53 @@ class TestMergePhaseGraceTracking:
         assert scheduler.merge_phase_grace_active(100.0) is True
         scheduler.clear_merge_phase('FRESH')
         assert scheduler.merge_phase_grace_active(100.0) is False
+
+    def test_merge_phase_ages_empty_when_nothing_stamped(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.merge_phase_ages() == {}
+
+    def test_merge_phase_ages_reports_seconds_since_the_stamp(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0}
+
+    def test_merge_phase_ages_tracks_the_most_recent_stamp(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1200.0
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 100.0}
+
+    def test_merge_phase_ages_drops_a_cleared_task(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        scheduler.clear_merge_phase('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {}
+
+    def test_merge_phase_ages_reports_each_task_independently(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1250.0
+        scheduler.note_merge_phase_entered('T2')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0, 'T2': 50.0}
+
+    def test_merge_phase_ages_returns_a_snapshot(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        ages = scheduler.merge_phase_ages()
+        ages['T1'] = 0.0
+        ages['T9'] = 5.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0}
 
 
 class TestStartupGate:

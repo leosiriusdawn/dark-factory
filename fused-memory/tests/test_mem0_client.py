@@ -16,6 +16,7 @@ from _mem0_live_probe import (
     reapable_config,
 )
 from _qdrant_responses import missing_collection_404
+from _qdrant_width import qdrant_reporting_width
 from _stub_qdrant_server import StubQdrantServer, stub_qdrant_server
 from mem0 import AsyncMemory
 from mem0.configs.base import MemoryConfig
@@ -39,9 +40,18 @@ _UNSET = object()
 
 
 @pytest.fixture
-def backend(mock_config):
-    """Mem0Backend using mock config (no real Qdrant/Mem0 needed)."""
-    return Mem0Backend(mock_config)
+def backend(mock_config, monkeypatch):
+    """Mem0Backend using mock config (no real Qdrant/Mem0 needed).
+
+    Its Qdrant client is a double reporting the configured width, so the embedder width probe
+    in front of every vector write and search never dials a real Qdrant. A test patching
+    ``_get_async_qdrant`` itself replaces the double.
+    """
+    backend = Mem0Backend(mock_config)
+    monkeypatch.setattr(
+        backend, '_get_async_qdrant', AsyncMock(return_value=qdrant_reporting_width(mock_config.embedder.dimensions)),
+    )
+    return backend
 
 
 class TestMem0BackendSearch:

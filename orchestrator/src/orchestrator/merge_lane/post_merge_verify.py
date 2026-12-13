@@ -859,6 +859,7 @@ class _PostMergeVerify:
             main_health_probe_handles=self.main_health_probe_handles,
             merge_base_sha=self.merge_base_sha, main_sha=self.main_sha,
             origin_is_local=self.runner is None or getattr(self.runner, 'is_local', True),
+            own_members=self.chain_items,
         )
 
     async def _pass_outcome(self, verify: VerifyResult) -> MergeOutcome | None:

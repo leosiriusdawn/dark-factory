@@ -52,6 +52,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Make this file's directory importable by test modules so
@@ -91,6 +92,9 @@ from _fm_helpers import (  # noqa: E402
     resolve_xdist_worker_id,
 )
 from _graphiti_fake import FakeGraphitiClient  # noqa: E402
+from _width_guards import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    empty_registry_guard,
+)
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
@@ -130,6 +134,7 @@ def pytest_configure(config):
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
     arm_verify_cache_plugin(config)
+    arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients
     from shared import usage_gate
@@ -628,6 +633,7 @@ def make_backend():
     ``graph_access=`` injects the provider every raw Cypher call resolves its
     graph through; ``_graph_access_fake.FakeGraphAccess`` is the test one.
     For a real driver and spec'd sub-clients, use make_wired_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, *, registered_graph_ids=(), driver=None, graph_access=None,
@@ -637,6 +643,7 @@ def make_backend():
             MagicMock() if driver is None else driver,
             registered_graph_ids=registered_graph_ids,
             graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
         )
         backend.client = MagicMock()
         return backend
@@ -732,14 +739,16 @@ class WiredBackend(NamedTuple):
 
 @pytest.fixture
 def make_wired_backend(make_graph_driver):
-    """Factory fixture: returns a callable(config, driver=None) -> WiredBackend.
+    """Factory fixture: returns a callable(config, driver=None, *, graph_access=None) -> WiredBackend.
 
     The backend is GraphitiBackend.with_driver over *driver* and fresh spec'd
     sub-client doubles, returned beside it so a test can assert identity.  The
     default driver is ``make_graph_driver({})``, which wires no graph.  Unlike
     make_backend, it assigns no base ``client``.  The registry is empty.
+    An injected ``graph_access`` serves every raw Cypher call, as in make_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
-    def _factory(config, driver=None) -> WiredBackend:
+    def _factory(config, driver=None, *, graph_access=None) -> WiredBackend:
         sub_clients = SubClients(
             llm_client=MagicMock(spec=LLMClient),
             embedder=MagicMock(spec=EmbedderClient),
@@ -749,6 +758,8 @@ def make_wired_backend(make_graph_driver):
             config,
             make_graph_driver({}) if driver is None else driver,
             registered_graph_ids=(),
+            graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
             **sub_clients._asdict(),
         )
         return WiredBackend(backend, sub_clients)
@@ -770,11 +781,14 @@ def make_backend_over_fake_graphiti():
     driver and the fake ignores ``client.search(driver=...)``.
     ``install_identity_mocks`` keeps the post-write reconcile off the
     nonexistent driver.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, fake: FakeGraphitiClient, *, registered_graph_ids=(),
     ) -> GraphitiBackend:
-        backend = GraphitiBackend(config, registered_graph_ids=registered_graph_ids)
+        backend = GraphitiBackend(
+            config, registered_graph_ids=registered_graph_ids, width_guard=empty_registry_guard(config),
+        )
         backend.client = fake  # type: ignore[assignment]
         backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
         backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925

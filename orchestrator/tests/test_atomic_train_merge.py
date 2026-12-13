@@ -31,6 +31,7 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import make_lane, merge_through_lane, running_lane, times_out
 from _orch_helpers import wire_scheduler_liveness_mock
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import AdvanceOutcome, GitOps, TrainMembership, _run
@@ -1727,7 +1728,7 @@ class TestScenario10DoneProvGateUnweakened:
         with pytest.raises(ProvenanceValidationRejection) as excinfo:
             await sched10.set_task_status(
                 "task42",
-                "done",
+                TaskStatus.DONE,
                 done_provenance={"kind": "merged", "commit": "deadbeef"},
             )
 
@@ -2317,6 +2318,16 @@ class _SpyEventStore:
             "task_id": task_id,
             "data": data or {},
         })
+
+    def emit_checked(self, event_type: Any, *, data: dict | None = None, **_: Any) -> bool:
+        self.emit(event_type, data=data)
+        return True
+
+    def fetch_newest(self, event_type: Any) -> dict | None:
+        return None
+
+    def fetch_events_after(self, event_types: Any, after_id: int, limit: int) -> list[dict]:
+        return []
 
     def by_type(self, event_type_str: str) -> list[dict]:
         return [e for e in self.events if e["event_type"] == event_type_str]

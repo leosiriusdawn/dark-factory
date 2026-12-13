@@ -123,6 +123,7 @@ def test_a_rejection_on_a_decision_that_resolved_elsewhere_is_still_reported(run
     [
         'config:model-not-in-allowlist',
         'policy_rule:model-ceiling-exhausted',
+        'config:model-ceiling-unevaluated',
         'metadata_override:model-capacity-exhausted',
     ],
 )

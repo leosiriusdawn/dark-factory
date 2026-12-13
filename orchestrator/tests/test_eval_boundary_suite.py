@@ -747,9 +747,9 @@ async def test_b9_set_task_claimant_heartbeat_no_warning(
 
     ``Scheduler.set_task_claimant`` dispatches the ``set_task_claimant`` MCP tool
     and WARNs on EITHER a raised dispatch error (an un-stubbed tool →
-    ``NotImplementedError``, swallowed best-effort) OR an ``extract_rejection``
+    ``NotImplementedError``, swallowed best-effort) OR a ``parse_rejection``
     non-None response. δ's stub branch returns a clean envelope
-    (``extract_rejection`` → None), so a ≥90s eval run no longer floods the log
+    (``parse_rejection`` → None), so a ≥90s eval run no longer floods the log
     with best-effort heartbeat WARNINGs (the D2/B9 spam). GREEN on main (δ).
     """
     base = OrchestratorConfig(project_root=tmp_path)

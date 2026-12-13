@@ -17,15 +17,17 @@ skills reference it:
 
 ```
 ticket = submit_task(title=..., description=..., metadata=...)
-resolve = resolve_ticket(ticket=ticket, project_root=..., timeout_seconds=60)
+resolve = resolve_ticket(ticket=ticket, project_root=...)
 ```
 
-`timeout_seconds=60` is set below the server default (115 s) so that an expired
-wait answers before MCP's ~120 s transport window closes — producing an explicit
-open answer instead of a silently dropped result.  60 s leaves ~55 s headroom
-below the 120 s MCP transport window to absorb network jitter and
-response-serialization overhead; intermediate values like 90 s or 110 s would
-leave too little margin.  See [Open statuses](#open-statuses-pending-awaiting_curation).
+Omit `timeout_seconds`.  The server's default wait ends before a Claude Code
+client's own deadline, so an undecided ticket comes back as an explicit open
+answer.  An explicit value at or above that client deadline gets a bare "The
+operation timed out." with no answer.  That is not a verdict on the ticket:
+resolve the **SAME** ticket again without a larger wait; never switch ticket ids
+and never re-submit.  To read the state of many tickets without waiting, pass
+`timeout_seconds=0`.  For any other fused-memory timeout or connection failure,
+follow the fused-memory server instructions.  See [Open statuses](#open-statuses-pending-awaiting_curation).
 
 `resolve["status"]` is one of seven values.  OPEN (not decided yet):
 `"pending"` and `"awaiting_curation"`.  TERMINAL: `"created"`, `"combined"`,

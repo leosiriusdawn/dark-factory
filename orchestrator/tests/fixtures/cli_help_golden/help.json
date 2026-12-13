@@ -313,7 +313,7 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
       ],
       [
-        "--shape [implementer|architect|architect-consequence|end-to-end]",
+        "--shape [implementer|architect|architect-consequence|end-to-end|steward]",
         "Cell shape to report.  [default: implementer]"
       ],
       [
@@ -506,6 +506,32 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "verify-cache observe-run": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree observed."
+      ],
+      [
+        "--every-hours FLOAT RANGE",
+        "How long a usable observed pass stays current before the next is due.  [x>0; required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache observed-pass-check": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "verify-cache record-run": {
     "options": [
       [
@@ -519,6 +545,23 @@
       [
         "--registry PATH",
         "The registry the recordings are written to (default: the registry of the tree's main checkout)."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache report": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the observed tree."
+      ],
+      [
+        "--file-every-hours FLOAT RANGE",
+        "At most 10 defect tasks are filed per this many hours; the report's own window (24) when omitted.  [x>0]"
       ],
       [
         "--help",

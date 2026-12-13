@@ -11,32 +11,67 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator
+import subprocess
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
-from escalation.queue import EscalationQueue
+from _shadow_coordinator_doubles import FakeRunner
+from _steward_shadow_doubles import steward_cell, steward_l0
+from escalation.queue import Escalation, EscalationQueue
 from shared.cost_store import CostStore
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 from shared.usage_gate import UsageGate
 
 from orchestrator import shadow_wiring
+from orchestrator.agents.roles import STEWARD, STEWARD_ROUTE_DEFAULTS
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import ModelsConfig, OrchestratorConfig, ShadowEvalConfig
-from orchestrator.evals.configs import EvalConfig
-from orchestrator.evals.shadow_runner import ImplementerShadowRunner
-from orchestrator.event_store import EventStore, ShadowSkipReason
+from orchestrator.config import (
+    ModelsConfig,
+    OrchestratorConfig,
+    RoutingRule,
+    RuleMatch,
+    RuleSet,
+    ShadowEvalConfig,
+)
+from orchestrator.evals.configs import EvalConfig, RoleUnderTest
+from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_cell import ShapeNotWired
+from orchestrator.evals.shadow_runner import (
+    ConsequenceShadowRunner,
+    EndToEndShadowRunner,
+    ImplementerShadowRunner,
+)
+from orchestrator.evals.snapshots import read_worktree_head
+from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
+from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
 from orchestrator.git_ops import GitOps
-from orchestrator.run_store import RunStore
-from orchestrator.shadow_eval import ShadowCoordinator, StormTrip
-from orchestrator.shadow_types import ShadowShape, ShadowStormCause
+from orchestrator.routing import RoutingDecision
+from orchestrator.routing_dispatch import resolve_and_record_route
+from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.shadow_eval import (
+    CellRequest,
+    CellRunOutcome,
+    RunEnd,
+    ShadowCoordinator,
+    ShadowCoordinatorDeps,
+    ShadowRunner,
+    StewardShapeDeps,
+    StormTrip,
+)
+from orchestrator.shadow_steward import steward_arm_config
+from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowStormCause
 from orchestrator.shadow_wiring import (
+    ShadowRunnerByShape,
     build_shadow_coordinator,
     incumbent_names,
     production_plan_reader,
+    steward_shape_deps,
     storm_escalator,
 )
 from orchestrator.workflow_types import WorkflowState
@@ -208,6 +243,303 @@ class TestBuild:
         assert built is not None
         assert len(built_with) == 1
         assert built_with[0]['usage_gate'] is gate
+
+    async def test_without_an_escalation_queue_a_steward_trigger_is_shape_disabled(
+        self, tmp_path, run_store, event_store, costs,
+    ):
+        config = _config(tmp_path, shadow_eval=ShadowEvalConfig(
+            enabled=True, shapes=[ShadowShape.STEWARD], sample_rate=0.0,
+        ))
+        built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
+        assert built is not None
+
+        built.notify_steward_l0(steward_l0('esc-5820-1', worktree=tmp_path / 'production-worktree'))
+        await built.join()
+
+        assert _skip_reasons(event_store) == [ShadowSkipReason.SHAPE_DISABLED.value]
+
+    @pytest.mark.medium
+    async def test_with_an_escalation_queue_a_steward_trigger_reaches_the_open_gates(
+        self, tmp_path, run_store, event_store, costs,
+    ):
+        config = _config(tmp_path, shadow_eval=ShadowEvalConfig(
+            enabled=True, shapes=[ShadowShape.STEWARD], sample_rate=0.0,
+        ))
+        built = _build(
+            config, run_store=run_store, event_store=event_store, cost_store=costs,
+            escalation_queue=EscalationQueue(tmp_path / 'escalations'),
+        )
+        assert built is not None
+
+        built.notify_steward_l0(steward_l0('esc-5820-1', worktree=_git_worktree(tmp_path)))
+        await built.join()
+
+        assert _skip_reasons(event_store) == [ShadowSkipReason.SAMPLED_OUT.value]
+
+
+def _git_worktree(tmp_path: Path) -> Path:
+    """A real checkout with one commit, standing in for production's task worktree."""
+    worktree = tmp_path / 'production-worktree'
+    worktree.mkdir()
+    git = ['git', '-C', str(worktree), '-c', 'user.name=t', '-c', 'user.email=t@t']
+    subprocess.run([*git, 'init', '-q'], check=True)
+    subprocess.run([*git, 'commit', '-q', '--allow-empty', '-m', 'base'], check=True)
+    return worktree
+
+
+def _skip_reasons(event_store: EventStore) -> list[str]:
+    return [
+        event['data']['reason']
+        for event in event_store.fetch_events_by_type_all_runs(EventType.shadow_cell_skipped)
+    ]
+
+
+async def _production_steward_route(config: OrchestratorConfig, task: dict) -> RoutingDecision:
+    """The route production's steward resolves for *task*: its own call, with no stores to record into."""
+    return await resolve_and_record_route(
+        role_name=STEWARD.name,
+        system_prompt=STEWARD.system_prompt,
+        role_defaults=STEWARD_ROUTE_DEFAULTS,
+        config=config,
+        task_id=str(task['id']),
+        task_metadata=task.get('metadata'),
+    )
+
+
+class TestStewardShapeDeps:
+    def test_no_escalation_queue_wires_no_steward_shape_and_says_so(self, tmp_path, caplog):
+        with caplog.at_level(logging.INFO, logger='orchestrator.shadow_wiring'):
+            deps = steward_shape_deps(_config(tmp_path), escalation_queue=None, usage_gate=None)
+
+        assert deps is None
+        assert any('steward' in record.getMessage() for record in caplog.records)
+
+    def test_the_escalation_read_answers_from_the_queue(self, tmp_path):
+        queue = EscalationQueue(tmp_path / 'escalations')
+        escalation = Escalation(
+            id=queue.make_id(_TASK), task_id=_TASK, agent_role='implementer',
+            severity='blocking', category='design_concern', summary='needs a ruling',
+        )
+        queue.submit(escalation)
+
+        deps = steward_shape_deps(_config(tmp_path), escalation_queue=queue, usage_gate=None)
+
+        assert deps is not None
+        read = deps.read_escalation(escalation.id)
+        assert read is not None and read.id == escalation.id
+        assert read.summary == 'needs a ruling'
+
+    def test_the_head_read_is_the_eval_worktree_head_read(self, tmp_path):
+        deps = steward_shape_deps(
+            _config(tmp_path), escalation_queue=EscalationQueue(tmp_path / 'escalations'),
+            usage_gate=None,
+        )
+
+        assert deps is not None
+        assert deps.read_head is read_worktree_head
+
+    def test_the_lineage_runner_is_a_steward_shadow_runner(self, tmp_path):
+        deps = steward_shape_deps(
+            _config(tmp_path), escalation_queue=EscalationQueue(tmp_path / 'escalations'),
+            usage_gate=None,
+        )
+
+        assert deps is not None
+        assert isinstance(deps.runner, StewardShadowRunner)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('arm', ['fresh_per_l0', 'resume'])
+    async def test_an_arm_runs_as_the_claude_steward_production_would_route(self, tmp_path, arm):
+        config = _config(tmp_path, models=ModelsConfig(steward='sonnet'))
+        task = {'id': _TASK, 'metadata': {}}
+        deps = steward_shape_deps(
+            config, escalation_queue=EscalationQueue(tmp_path / 'escalations'), usage_gate=None,
+        )
+        assert deps is not None
+
+        candidate = deps.arm_config(arm, task)
+
+        route = await _production_steward_route(config, task)
+        assert candidate is not None
+        assert candidate == EvalConfig(
+            arm, 'claude', route.model, route.effort, role=RoleUnderTest.STEWARD,
+            max_turns=route.max_turns,
+        )
+        assert candidate.model == 'sonnet'
+
+    @pytest.mark.parametrize('arm', ['fresh_per_l0', 'resume'])
+    def test_an_arm_runs_on_a_policy_rules_turn_cap(self, tmp_path, arm):
+        rule = RoutingRule(
+            id='steward-turns', match=RuleMatch(role=['steward']), set=RuleSet(max_turns=7),
+        )
+        config = _config(tmp_path, routing=_config(tmp_path).routing.model_copy(update={'rules': [rule]}))
+        task = {'id': _TASK, 'metadata': {}}
+        deps = steward_shape_deps(
+            config, escalation_queue=EscalationQueue(tmp_path / 'escalations'), usage_gate=None,
+        )
+        assert deps is not None
+
+        candidate = deps.arm_config(arm, task)
+
+        assert candidate is not None
+        assert candidate.max_turns == 7
+        assert config.max_turns.steward != 7
+
+    @pytest.mark.asyncio
+    async def test_a_task_model_override_for_the_steward_is_honoured(self, tmp_path):
+        config = _config(tmp_path)
+        task = {'id': _TASK, 'metadata': {'model_overrides': {'steward': 'haiku'}}}
+        deps = steward_shape_deps(
+            config, escalation_queue=EscalationQueue(tmp_path / 'escalations'), usage_gate=None,
+        )
+        assert deps is not None
+
+        candidate = deps.arm_config('resume', task)
+
+        assert candidate is not None
+        assert candidate.model == 'haiku' == (await _production_steward_route(config, task)).model
+        assert candidate.role is RoleUnderTest.STEWARD
+
+
+_OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
+_ROUTED = {
+    ShadowShape.IMPLEMENTER: ImplementerShadowRunner,
+    ShadowShape.ARCHITECT: ArchitectShadowRunner,
+    ShadowShape.ARCHITECT_CONSEQUENCE: ConsequenceShadowRunner,
+    ShadowShape.END_TO_END: EndToEndShadowRunner,
+}
+
+
+def _request(shape: ShadowShape) -> CellRequest:
+    candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
+    cell = ShadowCell(
+        cell_id=f'cell-{shape.value}', project_id=_PROJECT, task_id=_TASK, shape=shape,
+        candidate=candidate.name, incumbent='opus', stratum=('df', 'small', 'feature'),
+        base_sha='a' * 40, state=ShadowCellState.OPENED, cost_basis=CostBasis.METERED,
+        configured_model=candidate.model, opened_at=_OPENED_AT,
+        settle_deadline=_OPENED_AT + timedelta(hours=48),
+    )
+    return CellRequest(cell=cell, task={'id': _TASK}, candidate=candidate)
+
+
+def _steward_request(tmp_path: Path) -> CellRequest:
+    cell = steward_cell(project_id=_PROJECT, escalation_id='esc-5820-1')
+    return CellRequest(
+        cell=cell,
+        task={'id': cell.task_id},
+        candidate=steward_arm_config('resume', model='opus', effort='high', max_turns=100),
+        steward=steward_l0('esc-5820-1', worktree=tmp_path / 'production-worktree'),
+    )
+
+
+def _recording(runner: type, calls: list[tuple[str, str, ShadowShape]]) -> type:
+    """*runner* with every effect replaced by a record of which runner was asked to do what."""
+
+    class Recording(runner):
+        async def prepare(self, request: CellRequest) -> Path:
+            calls.append((runner.__name__, 'prepare', request.cell.shape))
+            return Path('/eval') / request.cell.cell_id
+
+        async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
+            calls.append((runner.__name__, 'run', request.cell.shape))
+            return CellRunOutcome(end=RunEnd.USAGE_CAP)
+
+        async def release(self, request: CellRequest, worktree: Path) -> None:
+            calls.append((runner.__name__, 'release', request.cell.shape))
+
+    return Recording
+
+
+@dataclass
+class _Bound:
+    runner: ShadowRunner
+    steward: StewardShapeDeps | None
+
+
+@pytest.mark.asyncio
+class TestRunnerDispatch:
+    @pytest.fixture
+    def calls(self) -> list[tuple[str, str, ShadowShape]]:
+        return []
+
+    @pytest.fixture
+    def bind(
+        self, tmp_path, run_store, event_store, costs, monkeypatch, calls,
+    ) -> Callable[..., _Bound]:
+        """Build a coordinator, every shape runner recording; returns the deps it bound."""
+        for runner in (*_ROUTED.values(), StewardShadowRunner):
+            monkeypatch.setattr(shadow_wiring, runner.__name__, _recording(runner, calls))
+
+        def bind(*, escalation_queue: EscalationQueue | None = None) -> _Bound:
+            bound: list[_Bound] = []
+
+            def capture(**fields: Any) -> ShadowCoordinatorDeps:
+                bound.append(_Bound(fields['runner'], fields.get('steward')))
+                return ShadowCoordinatorDeps(**fields)
+
+            monkeypatch.setattr(shadow_wiring, 'ShadowCoordinatorDeps', capture)
+            built = _build(
+                _config(tmp_path), run_store=run_store, event_store=event_store, cost_store=costs,
+                escalation_queue=escalation_queue,
+            )
+            assert built is not None
+            [one] = bound
+            return one
+
+        return bind
+
+    @pytest.mark.parametrize('with_queue', [False, True])
+    @pytest.mark.parametrize('shape', list(_ROUTED))
+    async def test_each_wired_shape_is_prepared_run_and_released_by_its_own_runner(
+        self, tmp_path, bind, calls, shape, with_queue,
+    ):
+        queue = EscalationQueue(tmp_path / 'escalations') if with_queue else None
+        runner = bind(escalation_queue=queue).runner
+        request = _request(shape)
+
+        worktree = await runner.prepare(request)
+        await runner.run(request, worktree)
+        await runner.release(request, worktree)
+
+        name = _ROUTED[shape].__name__
+        assert calls == [(name, 'prepare', shape), (name, 'run', shape), (name, 'release', shape)]
+
+    async def test_with_an_escalation_queue_a_steward_cell_runs_on_the_lineage_runner(
+        self, tmp_path, bind, calls,
+    ):
+        bound = bind(escalation_queue=EscalationQueue(tmp_path / 'escalations'))
+        request = _steward_request(tmp_path)
+
+        worktree = await bound.runner.prepare(request)
+        await bound.runner.run(request, worktree)
+        await bound.runner.release(request, worktree)
+
+        name = StewardShadowRunner.__name__
+        steward = ShadowShape.STEWARD
+        assert calls == [(name, 'prepare', steward), (name, 'run', steward), (name, 'release', steward)]
+        assert isinstance(bound.runner, ShadowRunnerByShape)
+        assert bound.steward is not None
+        assert bound.steward.runner is bound.runner.runners[ShadowShape.STEWARD]
+
+    async def test_without_an_escalation_queue_a_steward_cell_is_refused_naming_it(
+        self, tmp_path, bind, calls,
+    ):
+        bound = bind(escalation_queue=None)
+
+        with pytest.raises(ShapeNotWired, match=ShadowShape.STEWARD.value):
+            await bound.runner.prepare(_steward_request(tmp_path))
+
+        assert bound.steward is None
+        assert calls == []
+
+    async def test_a_shape_with_no_runner_bound_is_refused_naming_it(self, tmp_path):
+        implementer = FakeRunner(tmp_path)
+        runner = ShadowRunnerByShape({ShadowShape.IMPLEMENTER: implementer})
+
+        with pytest.raises(ShapeNotWired, match=ShadowShape.END_TO_END.value):
+            await runner.prepare(_request(ShadowShape.END_TO_END))
+
+        assert implementer.prepared == []
 
 
 class TestIncumbentNames:

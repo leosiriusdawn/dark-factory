@@ -20,7 +20,8 @@ from fused_memory.backends.graphiti_client import NodeNotFoundError
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService, SearchResults
+from fused_memory.services.memory_reads import SearchResults
+from fused_memory.services.memory_service import MemoryService
 
 PROJECT = 'dark_factory'
 NO_STORE = {'unavailable': 'no task store configured'}

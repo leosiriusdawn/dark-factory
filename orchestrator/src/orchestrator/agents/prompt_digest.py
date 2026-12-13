@@ -35,6 +35,7 @@ ROLE_BRIEFINGS: Mapping[str, tuple[Callable[..., object], ...]] = MappingProxyTy
         _B.build_plan_completion_prompt,
         _B.build_plan_tightening_prompt,
         _B.build_plan_schema_repair_prompt,
+        _B.build_defect_plan_repair_prompt,
         _B.build_replan_prompt,
     ),
     'implementer': (

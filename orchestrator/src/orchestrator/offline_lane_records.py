@@ -179,6 +179,35 @@ class ProbeResult:
         )
 
 
+def _non_negative_number(fields: Mapping[str, Any], key: str) -> float:
+    value = fields.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        raise ValueError(f"'pressure' {key!r} must be a non-negative number, got {value!r}")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class WindowPressure:
+    """Mean percentages of a sub-run's wall time during which some host task stalled on CPU or IO."""
+
+    cpu_some_percent: float
+    io_some_percent: float
+
+    @classmethod
+    def from_json(cls, payload: object) -> WindowPressure:
+        fields = _mapping(payload, 'pressure')
+        return cls(
+            cpu_some_percent=_non_negative_number(fields, 'cpu_some_percent'),
+            io_some_percent=_non_negative_number(fields, 'io_some_percent'),
+        )
+
+
+def _pressure_from_json(fields: Mapping[str, Any]) -> WindowPressure | None:
+    """Absent or null for a record written before the lane took window readings (task 12679)."""
+    reading = fields.get('pressure')
+    return None if reading is None else WindowPressure.from_json(reading)
+
+
 @dataclass(frozen=True)
 class RunRecord:
     command: str
@@ -196,6 +225,7 @@ class RunRecord:
     outcomes: dict[str, str] | None
     session_complete: bool
     probe: ProbeResult | None
+    pressure: WindowPressure | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -214,6 +244,7 @@ class RunRecord:
             'outcomes': self.outcomes,
             'session_complete': self.session_complete,
             'probe': None if self.probe is None else asdict(self.probe),
+            'pressure': None if self.pressure is None else asdict(self.pressure),
         }
 
     @classmethod
@@ -241,6 +272,7 @@ class RunRecord:
             outcomes=outcomes,
             session_complete=_get(fields, 'session_complete', bool),
             probe=None if probe is None else ProbeResult.from_json(probe),
+            pressure=_pressure_from_json(fields),
         )
 
 

@@ -1629,10 +1629,10 @@ _QUEUE_FILERS_OUTSIDE_THE_SWEEP: dict[str, str] = {
         'its project-queue filer, `_file_finding_task_escalation`, files under '
         "the finding's real task id; the synthetic `recon-<run_id>` records of "
         '`_escalate` go to the reconciliation queue, a different store',
-    'fused_memory.reconciliation.backlog_policy':
+    'fused_memory.recon_state.backlog_policy':
         'files `task_id=None` and folds on a content fingerprint, so there is '
         'no anchor to squat',
-    'fused_memory.reconciliation.bulk_reset_guard':
+    'fused_memory.recon_state.bulk_reset_guard':
         'writes `task_id=None` records under a timestamped id and rate-limits '
         'in memory, so there is no anchor to squat',
 }

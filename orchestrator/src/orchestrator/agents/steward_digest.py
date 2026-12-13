@@ -3,7 +3,9 @@
 Two records: the L0s the steward instance concluded (``HandledL0``, rendered by
 ``render_handled_digest``) and the sessions that already ran on the L0 in hand
 without concluding it (``EarlierAttempts``, rendered by
-``render_earlier_attempts``).
+``render_earlier_attempts``). ``choose_steward_briefing`` decides, per
+handling, whether a briefing is sent at all and which of those records it
+carries; production's steward and its shadow both ask it.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import assert_never
 
+from orchestrator.steward_session_mode import StewardSessionMode, carries_session_across_l0s
 from orchestrator.workflow_types import (
     StewardBudgetExhausted,
     StewardInterrupted,
@@ -26,6 +29,8 @@ __all__ = [
     'DIGEST_RESOLUTION_MAX_CHARS',
     'EarlierAttempts',
     'HandledL0',
+    'StewardBriefingChoice',
+    'choose_steward_briefing',
     'render_earlier_attempts',
     'render_handled_digest',
 ]
@@ -63,6 +68,48 @@ class EarlierAttempts:
     timed_out: int = 0
     left_pending: int = 0
     no_output: int = 0
+
+
+@dataclass(frozen=True)
+class StewardBriefingChoice:
+    """How one handling starts: a full briefing (``initial``) or a continuation of a carried session."""
+
+    initial: bool
+    resume_session_id: str | None
+    handled: tuple[HandledL0, ...]
+    earlier_attempts: EarlierAttempts
+
+
+def choose_steward_briefing(
+    mode: StewardSessionMode,
+    *,
+    carried_session_id: str | None,
+    handled: tuple[HandledL0, ...],
+    earlier_attempts: EarlierAttempts,
+) -> StewardBriefingChoice:
+    """Pick the briefing for one handling under *mode*.
+
+    ``fresh_per_l0`` drops any carried session and briefs fully with the
+    history it is given. ``resume`` continues a carried session; without one it
+    briefs fully but with NO history, on every such briefing (the first L0, the
+    L0 after an empty-output drop, a fresh retry after a rejected resume). That
+    keeps the resume arm byte-identical to the pre-5819 steward, which is what
+    makes it the shadow-eval comparison arm (task 5820).
+    """
+    if not carries_session_across_l0s(mode):
+        return StewardBriefingChoice(
+            initial=True, resume_session_id=None, handled=handled,
+            earlier_attempts=earlier_attempts,
+        )
+    if carried_session_id is None:
+        return StewardBriefingChoice(
+            initial=True, resume_session_id=None, handled=(),
+            earlier_attempts=EarlierAttempts(),
+        )
+    return StewardBriefingChoice(
+        initial=False, resume_session_id=carried_session_id, handled=(),
+        earlier_attempts=EarlierAttempts(),
+    )
 
 
 def _describe(outcome: StewardOutcome) -> str:

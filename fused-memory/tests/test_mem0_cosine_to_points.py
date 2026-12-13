@@ -49,6 +49,12 @@ class _RecordingEmbedder:
         return list(QUERY_VECTOR)
 
 
+@pytest.fixture(autouse=True)
+def _config_width_matches_the_collection(mock_config):
+    """The configured embedder width is the in-memory collection's, as the width guard requires."""
+    mock_config.embedder.dimensions = len(QUERY_VECTOR)
+
+
 def _collection(config) -> str:
     return Scope(project_id=PROJECT).mem0_collection_name(config.mem0.collection_prefix)
 

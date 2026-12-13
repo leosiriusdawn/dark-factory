@@ -672,7 +672,7 @@ unguarded. The opposite failure is worse — a check that can *never* go green
 blocks its dependent forever, and at runtime that is indistinguishable from a
 genuinely undelivered capability.
 
-**Reject codes** (all seven block; the `_self_referential` and `_comment_only`
+**Reject codes** (all eight block; the `_self_referential` and `_comment_only`
 entries are diagnostic refinements of `vacuous_present` for grep, not separate
 gates):
 
@@ -682,15 +682,17 @@ gates):
 | `vacuous_present_self_referential` | the only matches are the descriptor's own `pattern:` line in a manifest | task **2863**'s `fable-architect-eval-decision`, whose first match was the sidecar declaring it |
 | `vacuous_present_comment_only` | the only matches are comments, not code; in a markdown file only an HTML `<!--` comment line counts, and a heading or bullet is content | task **2792**'s `archive_task_transcripts`, matching one fossil comment in `git_ops.py` |
 | `vacuous_absent` | `expect: absent` check already passes at authoring (the pattern does not match, or no listed path exists) | the mirror cell: nothing to remove, so the check is green before any work starts |
-| `filename_shaped` | `kind: grep`, `expect: present` pattern has zero content matches and either names a tracked **filename**, or is exactly the basename or stem of a file the task declares in `metadata.files` inside the check's `paths` (the file need not exist yet) | task **3536**'s `test_workflow_merge_gating_strand` — authored before 3536 created that module, and a test module does not mention its own name, so `git grep` (which reads *contents*) could never see it. The rejection names the `kind: "path"` descriptor that says what was meant (see *Choosing a descriptor*) |
+| `filename_shaped` | `kind: grep`, `expect: present` pattern has zero content matches and either names a tracked **filename**, or is exactly the basename or stem of a file the task declares in `metadata.files` inside the check's `paths` (the file need not exist yet); a `paths` naming nothing but that declared file is the `filename_self_scoped` warn instead | task **3536**'s `test_workflow_merge_gating_strand` — authored before 3536 created that module, and a test module does not mention its own name, so `git grep` (which reads *contents*) could never see it. The rejection names the `kind: "path"` descriptor that says what was meant (see *Choosing a descriptor*) |
 | `shim_path` | a `kind: grep`, `expect: present` check whose `paths` names a `.py` file that rebinds `sys.modules[__name__]`: an alias shim, so the code it asserts lives elsewhere | task **5036** left `orchestrator/src/orchestrator/merge_queue.py`, `landing_evidence.py`, `merge_gates.py` and others as 12-line shims over `orchestrator/merge_lane/`, stranding checks of 2886, 2887, 4033, 4646–4648, 4651, 4652, 4830 and 5388 |
 | `removed_path` | an `expect: present` grep or path check naming a path a mainline (first-parent) commit deleted or moved away; the message names that commit | the move-shaped twin of `shim_path`: the path can never reappear unless someone re-creates it |
+| `unevaluable_descriptor` | git cannot evaluate the descriptor at a ref that resolves: an ERE `git grep -E` rejects (`foo(`, `a{1,99999}`), or an absolute, `..` or bad-magic pathspec. The finding carries git's own error line | at runtime the check is `ERRORED` on every pass and holds its dependent forever; measured on git 2.43, each of these exits 128 once `main` resolves |
 
-**Warn code** (reported, never blocking):
+**Warn codes** (reported, never blocking):
 
 | Code | What fired | Why it is not a reject |
 |---|---|---|
 | `absent_overbroad` | an `expect: absent` pattern also matches files outside the task's declared `metadata.files` | genuinely undecidable at authoring time — task **3534**'s pattern legitimately matched inside the very file it owned. On a hard gate a false reject costs more than a missed catch |
+| `filename_self_scoped` | a `kind: grep`, `expect: present` pattern names a declared file and every `paths` entry IS that file, so the grep goes green only if the file names itself | true for a component or class that defines its own name, often false for a module or test file, and nothing at authoring time tells the two apart. Measured on SCP tasks 209, 448, 453, 470, 474 and 475; `consent_enums.py` is the shape where it fails. Prefer the symbol the producer defines, or `kind: "path"` |
 
 **The standing authoring preference.** Assert the **new** symbol positively
 rather than banning the old one: `kind: grep`, `expect: present`, `pattern` = a
@@ -714,38 +716,66 @@ tripwire sees sidecars only; metadata-only descriptors are the audit's. Repair:
 repath BOTH halves (sidecar and task record), or drop the descriptor; a task
 that genuinely re-creates a removed file scopes a grep to its parent directory.
 
-**Two enforcement points, deliberately different contracts:**
+**Where it is enforced.** Every write that introduces or changes a
+delivered_check, through one gate
+(`fused-memory/src/fused_memory/middleware/delivered_check_polarity_gate.py`),
+with two deliberately different contracts:
 
-- **`commit_planning`** — a synchronous gate whose caller is a live agent that
-  can fix the metadata and re-commit. A reject-tier finding on any task in the
-  batch returns `error_type: "DeliveredCheckPolarityViolation"` and **flips
-  nothing** — all-or-nothing, before `set_task_status`, exactly like the
-  existing lock-charter rejection (which keeps precedence). Scoped to
-  `target_status == 'pending'`: that is the only status that releases a task
-  for scheduling, so gating a `cancelled`/`deferred` commit would only block
-  cleanup.
+- **Live-agent writes REJECT**: the caller can fix the metadata and retry. A
+  reject-tier finding returns `error_type: "DeliveredCheckPolarityViolation"`
+  and **writes nothing**.
+  - **`commit_planning`**, `target_status == 'pending'` only: that is the only
+    status that releases a task for scheduling, so gating a
+    `cancelled`/`deferred` commit would only block cleanup. All-or-nothing
+    over the batch, before any flip; the lock-charter rejection keeps
+    precedence.
+  - **`update_task`**: only the entries the write introduces or changes (an
+    unchanged echo is never re-judged, under any `metadata_mode`), and never on
+    a `done` or `cancelled` task, whose landed capability makes a correct
+    repair green at `main`. Stored status is the gate's only sign that a
+    producer has landed. A producer that landed without reaching `done` is
+    still judged, and a correct repair to it is refused as
+    `vacuous_present`. Two such cases: a task `blocked` with a stale charter
+    because its own check failed at `main`, and a train member put back to
+    `pending` after the train advanced `main`. To repair one, first stamp
+    it `done` with `found_on_main` provenance and then write the repair, or
+    drop the check.
+  - **`submit_task`** on the curator path. A `planning_mode` task is judged
+    when it is released.
+  - **`set_task_status`** to `pending` of a task stored `deferred`:
+    all-or-nothing over a comma-separated batch.
 - **The capability-manifest stamper** — contractually never-raising and never
-  blocking, so it cannot reject. It **refuses to copy** the offending check
-  into `metadata.delivered_checks` and names it in
-  `manifest_stamping.errors`. Dropping degrades toward the safe direction
-  (a dependent dispatched ungated, the pre-gate status quo) rather than the
-  wedge (a dependent blocked forever).
+  blocking, so it cannot reject. A declared-filename `filename_shaped` reject
+  carries the `kind: "path"`, `expect: "present"` descriptor it prescribes;
+  the stamper **substitutes** that descriptor when it passes the lint, reports
+  it under `manifest_stamping.substitutions` with an action line asking for
+  the sidecar descriptor to be resynced, and otherwise **refuses to copy** the
+  offending check and names it in `manifest_stamping.errors`. Dropping
+  degrades toward the safe direction (a dependent dispatched ungated, the
+  pre-gate status quo) rather than the wedge (a dependent blocked forever).
 
 **Fail closed on a verdict, fail open on infrastructure.** The validation is
 applied unconditionally, but "git could not answer" is never a verdict: an
-unevaluable check (no repo, unresolvable ref, `git grep` rc ≥ 2, `git ls-tree`
-rc ≠ 0) is reported as
-`unevaluable` and **never** rejects. An availability failure must not be able
-to halt planning — but it must not read as a clean bill of health either, which
-is why it is reported rather than silently passed.
+unevaluable check (no repo, an unresolvable ref, a git timeout, missing git,
+or an argv no command line can carry) is reported as `unevaluable` and
+**never** rejects. An availability failure must not be able to halt planning
+— but it must not read as a clean bill of health either, which is why it is
+reported rather than silently passed. Git erroring at a ref that RESOLVED is
+not infrastructure: the lint resolves `main` first, so a `git grep` rc ≥ 2 or
+a `git ls-tree` rc ≠ 0 there blames the descriptor, the
+`unevaluable_descriptor` reject.
 
-**Response keys**, both attached **only when non-empty** so a clean call's
-response stays byte-identical to what it was before the gate existed:
+**Response keys**, each attached **only when non-empty** so a clean call's
+response stays byte-identical to what it was before the gate existed.
+`delivered_check_warnings` is attached only to a reply that
+`shared/src/shared/mcp_envelope.py::write_failure_reason` counts as a
+successful write, so a refused or failed write never carries it:
 
 | Key | On | Carries |
 |---|---|---|
-| `delivered_check_warnings` | `commit_planning`'s result | every `warn`- and `errored`-severity finding — the latter coded `unevaluable` — as `{task_id, name, code, severity, message}` |
+| `delivered_check_warnings` | the result of `commit_planning`, `update_task`, `submit_task` and `set_task_status` | every `warn`- and `errored`-severity finding — the latter coded `unevaluable` — as `{task_id, name, code, severity, message}`; `task_id` is null for a submission |
 | `polarity_warnings` | the `manifest_stamping` report | warn-tier findings for checks that were still copied |
+| `substitutions` | the `manifest_stamping` report | `{task_id, label, name, code, replaced, substitute}` for each declared-filename grep copied as the `kind: "path"` check it prescribes |
 
 **Auditing the existing population.** `scripts/audit_delivered_checks.py` is a
 read-only, status-aware sweep over the descriptors already committed, which the
@@ -817,8 +847,9 @@ canonical specimen, measured: task 3536 asserted `kind: "grep"`,
 mention its own filename, so the check could never go green — and it blocked
 four dependents (3537, 3544, 3545, 3837). `kind: "path"` with
 `paths: ["orchestrator/tests/test_workflow_merge_gating_strand.py"]` says
-what was meant. The grep form is now refused at `commit_planning` as
-`filename_shaped`, whose message names this `kind: "path"` fix.
+what was meant. The grep form is now refused at every task write as
+`filename_shaped`, whose message names this `kind: "path"` fix, and the
+capability-manifest stamper copies that fix in its place.
 
 When the capability IS behavioural, prefer `kind: "script"` pointing at a
 COMMITTED predicate. If the same invariant is already gated elsewhere (a
@@ -2505,18 +2536,23 @@ chokepoints (`sqlite_task_backend.py::stamp_pending_since`, reached from
 `add_task`, `set_task_status` and `set_status_and_stamp_audit`) on a
 `* -> pending` landing, and read by the orchestrator scheduler's age term
 through `orchestrator/src/orchestrator/pending_age.py::read_pending_age`.
-`pending_since_backfilled` is written only by the one-shot v4 ->
-v5 migration, marking the rows it anchored from `updated_at` so that
-population stays countable.
+`pending_since_backfilled` is written only by the one-shot task-store
+back-fills (schema v4 -> v5 and v6 -> v7), marking the rows they anchored from
+`updated_at` so that population stays countable.
 
 The strip is a write-**authority** rule, not a schema rule: the anchor is the
 scheduler's input, so a caller able to write it could price its own dispatch
 and jump the queue permanently. It is enforced at every caller -> store
 boundary from one implementation,
-`sqlite_task_backend.py::strip_machine_authored_metadata`. Note that
-`update_task(metadata_mode='replace')` still drops a stored anchor along with
-the rest of the blob — fail-safe, since the row then reads as anchorless
-(age 0) rather than pre-aged.
+`sqlite_task_backend.py::strip_machine_authored_metadata`. The rule runs both
+ways: a caller can neither write nor remove a machine-authored key. So the two
+whole-blob writers, `update_task(metadata_mode='replace')` and
+`rewrite_audit_trail`, carry the stored `pending_since` and
+`pending_since_backfilled` across, both through
+`sqlite_task_backend.py::carry_machine_authored_metadata`. Pending rows a
+replace left anchorless before task 13268 are re-anchored from `updated_at`
+once, by the v6 -> v7 back-fill at each store's next connection-open, and
+carry `pending_since_backfilled`.
 
 Two unrelated curators appear in this list, and the prefixes keep them
 apart: `curator_action` / `curator_justification` / `combined_at` are
@@ -3426,8 +3462,9 @@ were prose.
   the default shallow merge can add and overwrite but never delete. Send
   the complete new blob — a `replace` drops every key you omit, including
   the gate markers (`task_kind`, `operational_mode`, `always_escalates`,
-  `execution_class`). It also drops the stored `pending_since` anchor, even
-  one you copy into the blob (§8).
+  `execution_class`). It keeps the stored `pending_since` and
+  `pending_since_backfilled` whatever the blob carries, since no caller may
+  write or remove them (§8).
 - Four keys are the exception: a `replace` must carry `done_provenance`,
   `defects` and `defect_test_retirements` (§8) and `deferral` (§9
   "Deferring a task") exactly as stored, present if stored and absent if

@@ -8,6 +8,7 @@ import pytest
 
 from shared.elision import (
     elide_at_word,
+    elide_middle_at_word,
     elide_tail_at_word,
     elision_marker,
     word_boundary_head,
@@ -137,3 +138,54 @@ class TestElideTailAtWord:
     def test_a_cap_that_cannot_hold_the_marker_is_refused(self):
         with pytest.raises(ValueError, match='cap'):
             elide_tail_at_word('N' * 600, 10)
+
+
+class TestElideMiddleAtWord:
+    @pytest.mark.parametrize('text', ['', 'short', 'x' * 50])
+    def test_text_that_fits_is_returned_unchanged(self, text):
+        assert elide_middle_at_word(text, 50) == text
+
+    def test_a_tiny_cap_is_fine_when_nothing_is_cut(self):
+        assert elide_middle_at_word('ab', 3) == 'ab'
+
+    def test_prose_keeps_a_word_bounded_head_and_tail_around_a_counted_marker(self):
+        result = elide_middle_at_word(PROSE, 120)
+        head = commonprefix([result, PROSE])
+        tail = common_suffix(result, PROSE)
+        assert len(result) <= 120
+        assert result == head + elision_marker(len(PROSE) - len(head) - len(tail)) + tail
+        assert head
+        assert tail
+        assert PROSE[len(head)].isspace()
+        assert PROSE[len(PROSE) - len(tail) - 1].isspace()
+
+    def test_text_without_whitespace_is_hard_cut_at_both_ends(self):
+        text = 'N' * 600
+        result = elide_middle_at_word(text, 100)
+        head = len(commonprefix([result, text]))
+        tail = len(common_suffix(result, text))
+        assert head
+        assert tail
+        assert result == 'N' * head + elision_marker(600 - head - tail) + 'N' * tail
+        assert len(result) <= 100
+
+    @pytest.mark.parametrize(
+        ('text', 'cap'),
+        [
+            ('N' * 600, 30),
+            ('N' * 600, 100),
+            ('N' * 600, 200),
+            (PROSE, 30),
+            (PROSE, 120),
+            (PROSE, 500),
+            ('short prose', 120),
+        ],
+    )
+    def test_the_result_never_exceeds_the_cap_and_is_unchanged_only_when_it_fits(self, text, cap):
+        result = elide_middle_at_word(text, cap)
+        assert len(result) <= cap
+        assert (result == text) == (len(text) <= cap)
+
+    def test_a_cap_that_cannot_hold_the_marker_is_refused(self):
+        with pytest.raises(ValueError, match='cap'):
+            elide_middle_at_word('N' * 600, 10)

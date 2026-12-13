@@ -201,7 +201,7 @@ outcome for that task becomes known. Cells are rows in a `shadow_cells` table; r
 so a cell has no branch; nothing about a cell is a task, an escalation, a merge request or a
 memory write.
 
-### The four shapes
+### The shapes
 
 | Shape | Trigger | Candidate runs… | Shared with production | Primary outcome (paired vs production) |
 |---|---|---|---|---|
@@ -209,6 +209,7 @@ memory write.
 | `architect` | `phase_enter(PLAN)` | the architect, live, plan-only | base, briefing | `terminal_kind` split, `plan_quality` (judge, secondary) |
 | `architect-consequence` | as `architect`, then on the candidate plan | leg 1: candidate architect; leg 2: the **incumbent** implementer on the candidate's plan | base, implementer | leg-2 `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd`; judge secondary |
 | `end-to-end` | `phase_enter(PLAN)` | candidate architect **and** candidate implementer | base | as `implementer`, plus $/done |
+| `steward` | production's steward handing one L0 to its agent, after every guard | the steward under the **other** `steward_session_mode` arm, on the same L0, at production's worktree HEAD | L0, task, base, briefing builders | paired cost per L0, action agreement; see §Steward shape (task 5820) |
 
 `architect-consequence` is the instrument for Leo's hypothesis: same task, same base, same
 implementer; only the plan differs.
@@ -259,8 +260,9 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
    invocation profile: `EVAL_PROFILE` + `strict_mcp_config=True` + null-routed memory +
    the landlock sandbox for implementer legs. A cap is waited out as production waits it
    out, through the harness's own gate (decision 6, amended 2026-11-25). The cell ends
-   `cap_excluded` only when that wait's sanity bound is spent (reason `usage_cap`) or a
-   provider refuses it on a limit no detector classifies yet (reason `provider_limit`).
+   `cap_excluded` only when that wait's sanity bound is spent (reason `usage_cap`), a
+   provider refuses it on a limit no detector classifies yet (reason `provider_limit`), or a
+   workflow cell spends its active-time budget (reason `stuck`, decision 6).
 4. **Await reference.** On `merge_finalized(state=done)` for `task/<task_id>`, the
    reference is `merge_sha` against `branch_base_sha`. The cell settles with
    `reference_kind=none` only when the task's live record reaches `cancelled`. A
@@ -271,6 +273,144 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
 5. **Settle.** Score per shape (contract C4), write `settled_at`, save the `EvalResult`,
    emit `shadow_cell_settled`. A cell whose production task has no terminal event by
    `settle_deadline` settles as `expired` — never left open (INV-7).
+
+### Steward shape (task 5820)
+
+The four shapes above compare models on a task's code. The steward shape compares the two
+`steward_session_mode` arms, `fresh_per_l0` and `resume` (task 5819), on the same L0, to inform
+Leo's ruling on that knob. This section is the rationale home that `shadow_steward.py`,
+`evals/steward_shadow.py` and `evals/steward_shadow_runner.py` point at.
+
+- **One cell per L0.** `shadow_cells` gains a nullable `escalation_id`. The old unique index on
+  `(project_id, task_id, shape, candidate)` allowed one cell per task per candidate. A RunStore
+  migration replaces it with `idx_shadow_cells_one_per_key` on
+  `(project_id, task_id, shape, candidate, coalesce(escalation_id, ''))`. It is created in a
+  migration because the fresh DDL runs before migrations. A phase cell carries no escalation
+  key. A steward cell always carries one.
+- **The subject axis.** `ShadowShape.subject` is `PHASE` for the four code shapes and `L0` for
+  `steward`. That one axis decides:
+  - which reference kinds a cell may settle on. An L0 cell settles on `l0_resolved`,
+    `l0_dismissed`, `l0_escalated` or `l0_abandoned`, each naming a `StewardAction`;
+  - whether a cell carries an escalation key;
+  - how it settles: on a landing, or on the L0's conclusion;
+  - where its incumbent comes from: the static model map, or production's mode at open;
+  - whether the cost-ratio storm guard sees it.
+- **Role.** The arm's `EvalConfig` carries `RoleUnderTest.STEWARD`, and
+  `shadow_eval._ADMITTED_ROLES` admits exactly that role for the shape. The candidate is named
+  by its arm. Its model, effort and turn cap are what `resolve_route` gives production's steward
+  for the task, so a `model_overrides` pin and a policy rule's `max_turns` are honoured. They are
+  resolved once, when the cell opens, from `roles.py::STEWARD_ROUTE_DEFAULTS` through
+  `routing_dispatch.py::route_inputs_for`, and the turn cap rides on the candidate as
+  `EvalConfig.max_turns`.
+- **Trigger.** `TaskSteward._handle_escalation` calls `notify_steward_l0` after every guard,
+  just before production hands the L0 to its agent. The hook carries production's pending
+  escalations for the task. Production reads them once per handling and briefs its first
+  dispatch from that same list; a production cap-retry rebuild re-reads the live queue. The
+  shadow arm is briefed on the captured list at every dispatch (task 13647). The cell's base
+  is production's worktree HEAD, read as the trigger's first await. The candidate arm is the
+  opposite of production's mode at that moment.
+- **Lineage.** A lineage is one production `TaskSteward` instance, identified by an id minted
+  per instance. `StewardShadowRunner` gives each lineage one eval worktree, reseeded to each
+  cell's base, because the resume arm needs a stable cwd. The runner also holds the arm's
+  carried memory: the session id and reported total for `resume`, and the handled-L0 digest a
+  `fresh_per_l0` arm is briefed with. A per-lineage lock serialises its cells, in order. The
+  steward's `stop` ends the lineage, but never drops a cell already queued on it: the lineage,
+  its carried memory and its worktree live until its last queued cell releases, so a give-up
+  production handles just before it stops is still measured. A lineage ended before its first
+  cell reaches the runner is remembered as ended (a bounded set of ids), so that cell runs once
+  and its worktree goes at release. Lineage directories left by an earlier process are
+  reclaimed at start.
+- **Recording escalation MCP.** The shadow arm's only MCP server is a per-invocation stdio
+  server named `escalation` (`mcp/escalation_recorder.py`). It mirrors the live tool schemas.
+  It appends every write call to `<meta root>/steward-shadow/<cell_id>/calls.jsonl` under the
+  lineage worktree's meta root, which the sandbox write set grants and cell release removes.
+  It answers reads from a snapshot of the L0 and that pending list: `get_escalation` answers
+  any of those records, and the list reads honour `task_id` and `level`. Nothing the arm files
+  reaches the live queue. A client reaching the recorder's tool table leaves a `served` marker
+  beside `calls.jsonl`. The marker is cleared before each CLI attempt, because a cap retry or a
+  fresh fallback starts a new recorder. `run_steward_l0` fails a cell whose final attempt's
+  recorder never served (`runner_raised:RecorderNeverServed`, naming how the agent ended) rather than recording its silence as action `none`,
+  which the report counts as a give-up (task 13650). The isolation probe has a steward leg.
+  That leg is forced sandboxed whenever the shadow config enables a sandbox, although
+  production's steward is unsandboxed.
+- **Settle.** A steward cell settles on production's conclusion for the L0, never on a
+  landing. `shadow_steward.py::production_reference` classifies the published
+  `StewardOutcome` where it says more than the escalation record does:
+  - a re-escalation, a spent budget or a wip-less interruption is `l0_escalated`;
+  - a wip-gated interruption is `l0_abandoned`;
+  - otherwise the record decides, by its level first. A record raised off L0 in place is
+    `l0_escalated` whatever its status: `queue.park` is the only writer that does that, and the
+    level survives a human's later resolve;
+  - only then does the record's status decide.
+
+  A conclusion can arrive before its cell is awaiting, so it waits in an in-process
+  `StewardConclusions` stash holding the published `StewardOutcome`. `notify_steward_concluded`
+  records it synchronously. Every settle path reads production's record first and the stash
+  second, because production dismisses the L0 and publishes in one synchronous step
+  (`steward.py::TaskSteward._auto_escalate_to_human`, `::_give_up_with_wip`). An entry is
+  dropped when its cell settles, fails or is cap-excluded. A lineage end drops only entries
+  whose escalation has no live (held or awaiting) steward cell. Residual: an L0 whose cell is
+  not yet inserted when its lineage ends settles from the record alone. The hook fires before
+  production's agent runs, so the open has normally landed by then.
+- **Storm guards.** Steward cells are excluded from the cost-ratio guard. That guard divides by
+  production's whole-task invocation cost, which is the wrong denominator for one L0. Steward
+  cells still count toward the daily budget and failure-streak guards.
+- **Report.** `orchestrator eval-shadow report --shape steward`
+  (`evals/steward_shadow_report.py`) prints one line per (candidate arm, incumbent mode). A pair
+  is a settled cell whose result loads and whose L0 has at least one production steward
+  `invocation_end` row, summed across production's handlings. The line reports:
+  - the paired cost delta with a bootstrap CI;
+  - per-arm turns, duration, budget kills and fresh fallbacks;
+  - shadow verify passes;
+  - action agreement, with a disagreement listing;
+  - per-task spend and give-ups. An arm gave up on an L0 when it neither resolved nor dismissed
+    it itself (action `escalate` or `none`); one definition serves both arms.
+
+  Its preamble names the pair's known confounds beyond session mode: the shadow arm runs under
+  null memory, against the recording escalation stub, and in a whole-worktree sandbox. Its
+  escalation reads answer from production's pending list as captured when production began
+  the L0, so it sees only this task's records, no archived records and no later filings.
+  Production's live history read includes the archive, and its unfiltered
+  `get_pending_escalations` answers every pending escalation in the project. Production caps
+  each invocation at `budgets.steward` clamped by what remains of its steward lifetime budget,
+  while the shadow arm is capped at `budgets.steward` alone, with no lifetime budget.
+- **Activation.** The shape ships disabled, like every shape. Enabling it stays behind Leo's
+  campaign gate, task 5393.
+
+### Production's conditions (task 11768)
+
+A workflow cell (implementer, consequence leg 2, end-to-end) runs under the conditions
+production resolves, so a difference between the arms is the model's, not the harness's.
+`evals/shadow_invocation.py::build_shadow_orch_config` builds the corpus eval config and then
+puts back, from the base config, what the corpus profile pins differently:
+
+- **The reviewer seat** is production's resolved one: its model, backend, effort and budget.
+- **The loop limits** are production's: `max_review_cycles` and `max_execute_iterations` are
+  read from the base, and `max_verify_attempts` and `max_amendment_rounds` were already
+  inherited from it.
+- **The debugger** gets production's budget and effort, and keeps the candidate's model and
+  backend.
+- **No policy rule sets the implementer's model or effort**, nor the architect's in an
+  end-to-end cell. The corpus routing already clears every rule's model. Before any rule that
+  could match a role under test and sets an effort, a copy of it narrowed to that role, with
+  its effort and model cleared, takes the first match. The role keeps the rule's id, budget
+  and turn headroom.
+- **The review cap ends BLOCKED without an escalation queue.** A cell has no queue, so
+  `workflow.py::_amend_or_block_at_review_cap` amends the blockers and then blocks once the
+  amendment allowance is spent. A blocker amendment that overwrote the plan used to return
+  `escalated`, which a queueless run re-entered at once; it now blocks too, so every
+  queueless review-cap end is deterministic. An in-scope suggestion amendment that
+  overwrote the plan blocks the same way when there is no queue.
+- **The final check is production's scoped task verify** over the modules the cell's diff
+  touches, at the cell's final tip (`shadow_invocation.py::ScopedFinalGate`), not the
+  corpus fixture's commands (C4). An infrastructure failure there is retried within
+  production's `verify_infra_retry_*` window, as the workflow's own verify is. A cell a
+  limit ended (`evals/outcome.py::EXCLUDED_OUTCOMES`) is never scored, so its final check
+  is not run and its gates stay unmeasured.
+
+Kept different from production on purpose, and the same for every arm, the control
+included: the judge runs after each iteration, and memory and escalation tools are off
+(decision 9).
 
 ## Resolved design decisions
 
@@ -317,10 +457,18 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
      slot). They neither park on, lease from nor sleep their own window behind a frozen
      Claude pool. A cell's Claude-backed roles, such as its judge, still wait for the pool,
      as production's do.
-   - **Waiting is not a timeout.** A cell's whole-run ceiling is no shorter than the cap-wait
-     sanity bound (`evals/shadow_runner.py::SHADOW_CELL_CEILING_MINUTES`), so a parked cell
-     is never scored `timeout`. The real whole-run limit, an active-time stuck-catcher, is
-     task 11768's.
+   - **Waiting is not a timeout (task 11768).** A workflow cell's only whole-run limit is an
+     active-time stuck-catcher: `shadow_eval.stuck_active_hours` (24 by default) of active
+     time, never shorter than `config.py::production_work_limit_secs`, the longest limit
+     production applies to the same work, a module's own verify timeouts included. The
+     config refuses a shorter limit when it loads, and the stuck-catcher refuses it again
+     at use, once the modules are registered. Active time is wall time less the time the cell
+     spends queued for a verify slot or parked on a usage limit (`shared/wait_ledger.py`);
+     time spent running verify counts as active. A cell the stuck-catcher ends is
+     `cap_excluded` with reason `stuck`, and is never scored. The plan-only architect cell
+     (consequence leg 1) keeps its cap-wait-sized wall ceiling
+     (`evals/shadow_architect_runner.py::_PLAN_ONLY_CELL_CEILING_MINUTES`) until task
+     13613 gives it the stuck-catcher.
 
    A `cap_excluded` cell neither extends nor breaks a failure streak. Capped cells are not
    re-sampled.
@@ -593,6 +741,8 @@ shadow_cells(
                                        -- never inferred from the candidate name (heuristic 12)
   configured_model TEXT NOT NULL,      -- EvalConfig.model at open (decision 12, task 8086)
   served_model TEXT,                   -- the model reported when the run ended; NULL = not observable
+  tip_sha TEXT,                        -- a workflow cell's final tip, kept when its run ended
+                                       -- (task 11768); NULL = none kept
   run_id TEXT,                         -- the orchestrator run that opened it; startup
                                        -- reconciliation reads this to find orphans
   opened_at TEXT NOT NULL, running_at TEXT, settled_at TEXT,
@@ -609,6 +759,15 @@ state carries a non-empty `reason`; `settle_deadline` is never NULL and `owner` 
 (`reason=orphaned_by_restart`) at startup, because the fleet redeploys on an ~8h clock and
 soft-cancels every in-flight task, so an abandoned claim is the common case, not an edge
 (INV-6 `status-matches-liveness`).
+
+**What a workflow cell produced is kept (task 11768).** Before its worktree is released,
+the cell's final tip is kept under `refs/dark-factory/shadow-cell-tips/<cell_id>`, outside
+`refs/heads`, so no branch listing, reaper or merge lane sees it. `git diff <base_sha> <tip>`
+is written beside the result JSON (`evals/shadow_cell.py::cell_diff_path`), and the tip's sha
+is the row's `tip_sha`, so the ref is found without loading the result. Keeping the tip is
+best-effort: a failure is logged at ERROR and leaves `tip_sha` NULL, and never fails a
+measured cell. **Retention:** nothing prunes these refs or diffs before gate task 5393 rules
+on the campaign. Removing them is a deliberate action taken after that ruling.
 
 ### C2 — `ShadowCoordinator` (new module `orchestrator/shadow_eval.py`)
 
@@ -738,8 +897,23 @@ convert a data-plumbing bug into a capability measurement (INV-11 `no-silent-fai
 
 | Shape | `reference_kind=landed` | `reference_kind=none` |
 |---|---|---|
-| `implementer`, `end-to-end`, consequence leg 2 | verify gates at `base_sha`; judge vs `reference_sha` diff; composite as `compute_composite` | verify gates + review outcome only; `composite_score` left `None`, never 0.0 |
+| `implementer`, `end-to-end`, consequence leg 2 | verify gates (below); judge vs `reference_sha` diff; composite as `compute_composite` | verify gates + review outcome only; `composite_score` left `None`, never 0.0 |
 | `architect` | `terminal_kind`; `plan_quality` judged vs reference diff | `terminal_kind`; `score_plan_structure` only; `plan_quality=None` |
+
+For the workflow shapes (task 11768), the final verify gates are production's scoped task
+verify over the modules the diff touches, at the cell's final tip. A cell's verdict
+(`shadow_scoring.py::CellVerdict`) is:
+
+- **usable** only when the gates are green and the last decided (non-error) review round
+  had no blocking issues and reviewed the final tree, the tree the cell ended on;
+- **not usable** when the gates are red or unmeasured, whatever the review, or when the last
+  decided review round had blocking issues, whatever the tip. A final gate still failing on
+  infrastructure after production's retry window leaves the gates unmeasured, and so not
+  usable. This is deliberate: production holds such a task rather than landing it, so the
+  cell's work was not shown to be landable either;
+- **unreviewed** when the gates are green but no decided review round passed on the final
+  tree: none was decided, or the last one reviewed an earlier tree. An unreviewed cell is
+  counted on its own and never paired.
 
 **[S1]** Production's paired metrics for the same task are read through leaf α's two
 accessors — `RunStore.get_task_outcome` over `task_results` for the outcome, and
@@ -750,7 +924,11 @@ site. A cell settles exactly once.
 
 ### C5 — report (`orchestrator eval-shadow report`)
 
-Per `(shape, candidate)`: `pairs`, `unpaired`, `cap_excluded`, `expired`, `failed`; the
+Per `(shape, candidate)`: `pairs`, `unpaired`, `unreviewed`, `cap_excluded`, `stuck`,
+`expired`, `failed`; `unreviewed` counts the cells C4 calls unreviewed, and `stuck` the
+`cap_excluded` cells whose reason is `stuck`, which `cap_excluded` then leaves out. The
+report parses a `cap_excluded` row's reason into `CellEndReason` and refuses a row whose
+reason is none. A consequence line's leg-1 cells that never settled are split the same way. The
 shape's primary outcome as paired mean difference with a 95% bootstrap CI; **both cost
 columns** — `credits per usable outcome` and `$ per usable outcome`, for candidate and incumbent
 — with **every imputed figure tagged at the point of display** (decision 16; a row whose
@@ -758,19 +936,25 @@ columns** — `credits per usable outcome` and `$ per usable outcome`, for candi
 tag it omits the dollar figure rather than printing it bare); `terminal_kind` split; and `n_min`
 (contract: a line whose `pairs < n_min` is printed with an `UNDERPOWERED` tag, not hidden).
 Machine form: `--json` emits the same rows, `cost_basis` included so a machine consumer can also
-tell a measured cost from a modelled one.
+tell a measured cost from a modelled one. Each workflow cell's result JSON also carries
+`active_secs`, `waited_secs` and `verify_wall_secs` (task 11768); the report does not show
+them yet, and they are carried for report task 5392.
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
 
 `enabled` (default **false**), `sample_rate` (0..1, per candidate override map),
 `shapes` (enabled set), `candidates` (list of `EvalConfig` names, optionally
 `<name>@<variant>`), `end_to_end_candidates`,
+`consequence_implementer` (`implementer-opus-xhigh-control` — the `EvalConfig` name of the
+incumbent implementer consequence leg 2 runs, resolved when the leg runs),
 `max_concurrent` (1), `daily_budget_usd` (50.0 — the `auto_eval_redo_budget_usd` budget
 semantics, but **[S2]** *not* its reload tier: that field is restart-only, so `shadow_eval`
 is made green-tier by an explicit `_submodel_leaf_paths('shadow_eval', ShadowEvalConfig)`
 entry in `config.py::RELOADABLE_FIELDS`),
 `settle_deadline_hours` (168), `failure_streak_pause` (5), `cost_ratio_ceiling` (3.0),
-`n_min` (12, provisional — see Open questions), `seed`.
+`n_min` (12, provisional — see Open questions), `seed`,
+`stuck_active_hours` (24.0; a workflow cell's active-time budget, decision 6, which the
+config refuses when it is shorter than `config.py::production_work_limit_secs`).
 
 ## Boundary-test sketch (H) — the integration-gate signal
 
@@ -963,10 +1147,63 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   paired against production's implementer metrics for the same task. G7:
   `contracts-machine-checked` — the leg link is a column, not a string convention. Modules:
   `orchestrator`, `orchestrator/evals`. Prereqs: ε2, θ1.
+
+  > **As built (task 5390).** Where this bullet and the code differ, the code is authoritative.
+  >
+  > - **Leg 1** runs through `orchestrator/src/orchestrator/evals/shadow_architect_runner.py::ArchitectShadowRunner`,
+  >   via `orchestrator/src/orchestrator/evals/shadow_invocation.py::run_shadow_architect_eval`, at
+  >   production's `max_turns.architect`.
+  > - **Leg 2** runs through `orchestrator/src/orchestrator/evals/shadow_runner.py::ConsequenceShadowRunner`,
+  >   with the incumbent named by `orchestrator/src/orchestrator/config.py::ShadowEvalConfig.consequence_implementer`.
+  > - **A candidate opens only the shapes that put its `EvalConfig.role` under test**
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  > - **Leg 2 is not re-sampled:** it inherits leg 1's draw
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::_sampled_out`).
+  > - **The consequence report line's `terminal_kind` split** is taken over the candidate's leg-1
+  >   population, joined to leg 2 by `parent_cell_id`
+  >   (`orchestrator/src/orchestrator/evals/shadow_report.py::_leg_one_terminal_kinds`).
+  >   Leg-1 cells that ended `cap_excluded`, `expired` or `failed` have no terminal kind and are
+  >   counted on the line as `leg_one_ended` (text: `leg1_<state>` in the `terminal_kind` column).
+  > - **The consequence line's incumbent cost columns are biased:** production's spend is taken
+  >   since leg 2 opened (`orchestrator/src/orchestrator/evals/shadow_report.py::_production_costs`),
+  >   a window fitted to the implementer shape, so it can omit production's early implementer spend
+  >   or include its architect spend. A follow-up (ticket `tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C`) bounds
+  >   it by role or phase.
+  > - **A subscription-basis architect opens no leg 2:** leg 2 spends the incumbent's metered
+  >   dollars, which that line's cost basis would tag imputed
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator._maybe_open_leg_two`).
+  > - **With leg 2 enabled, leg 1 refuses a cell whose incumbent does not resolve** before any spend
+  >   (`orchestrator/src/orchestrator/evals/shadow_architect_runner.py::ArchitectShadowRunner.prepare`);
+  >   leg 2 still checks it at use.
 - **η — end-to-end shape** *(leaf, task **5391**)*. Through `run_end_to_end`, which already
   takes the two role configs separately, gated on `end_to_end_candidates`. **Signal:** a cell
   for a listed candidate runs both roles live and settles with `$/done` paired; an unlisted
   candidate is `skipped(reason=shape_disabled)`. Prereqs: ζ.
+
+  > **As built (task 5391).** Where this bullet and the code differ, the code is authoritative.
+  >
+  > - **The runner** is `orchestrator/src/orchestrator/evals/shadow_runner.py::EndToEndShadowRunner`,
+  >   via `orchestrator/src/orchestrator/evals/shadow_invocation.py::run_shadow_end_to_end`. Like
+  >   every shadow runner it cuts the cell's worktree in `prepare()`, and `run_end_to_end` adopts
+  >   it through its `worktree_path`. It hands the workflow no initial plan, so the architect plans
+  >   live only because the worktree's lane root holds no plan.json: `run_end_to_end` refuses an
+  >   adopted worktree that holds one, which its workflow would otherwise resume.
+  > - **One candidate drives both roles:** the cell's architect and implementer are both the
+  >   candidate's model, backend and effort. Pairing a candidate with an incumbent for the other
+  >   role is the consequence instrument, not this one.
+  > - **The admitted roles** are implementer and architect; a judge-role candidate opens no
+  >   end-to-end cell (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  > - **An unlisted candidate is refused by the open gate**
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::_shape_disabled`): every shape offers every
+  >   candidate to the gate, so the refusal is a named `shadow_cell_skipped`, never a silent no-op.
+  > - **The architect candidate's endpoint env** reaches the cell's architect through
+  >   `role_env_overrides['architect']`, layered in
+  >   `orchestrator/src/orchestrator/evals/fixture_agent_env.py::cell_role_env_overrides`; the
+  >   workflow forwards `env_overrides` only to the implementer and debugger.
+  > - **The report line's cost columns are whole-run dollars per done on both sides:** the cell
+  >   opens at production's PLAN entry, so the `since=opened_at` window covers production's whole
+  >   run (`orchestrator/src/orchestrator/evals/shadow_report.py::_production_costs`), as the
+  >   cell's `cost_usd` covers its whole workflow.
 - **θ2 — full report and the η-gate view** *(leaf, task **5392**)*. All shapes;
   `terminal_kind` split; per-stratum breakdown; observed pair variance and iterations-per-step;
   the `architect-consequence` view for `architect-fable-max` vs `architect-opus-max` that
@@ -1053,9 +1290,10 @@ Resolved at decompose on 2026-09-11 are struck through with their resolution; th
 5. ~~**Cross-project report aggregation.**~~ **RESOLVED** in θ1, task 5389: per-project
    `orchestrator eval-shadow report --config <project yaml>`, no merged view; the reasoning
    is in the θ1 CLI commit message.
-6. **Consequence leg 2 reviewer.** Whether leg 2 runs the reviewer (adds cost, gives
-   `review_blocking_issues`) or stops at verify. **Suggested resolution:** run it —
-   review outcome is half the signal for "better plan". Decide in ζ.
+6. ~~**Consequence leg 2 reviewer.**~~ **RESOLVED** in ζ, task 5390: leg 2 runs the reviewer,
+   keeping `run_eval`'s default review cycles; boundary row 9 pins it. The cost reasoning is in
+   the commit message of ζ's wiring step ("wiring binds one runner per shape; consequence leg 2
+   runs the reviewer").
 7. **One-step bound values.** The per-invocation `max_turns`/`budget_usd` under
    `one-step` and the iteration `slack`. **Suggested resolution:** turns and budget at
    one third of the whole-plan role defaults, slack of 3; ν records the chosen values

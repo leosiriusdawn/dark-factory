@@ -23,6 +23,7 @@ import pytest
 from _eval_diff_repo import repo_with_commit
 
 from orchestrator.evals import runner
+from orchestrator.evals.fixture_gate import fixture_final_gate
 from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest
 from orchestrator.evals.results import EvalResult
 from orchestrator.evals.runner import collect_metrics
@@ -354,6 +355,7 @@ def _workflow(plan: dict, blocking_issues: list[dict]) -> MagicMock:
     reviews.blocking_issues = blocking_issues
     reviews.suggestions = []
     wf.artifacts.aggregate_reviews.return_value = reviews
+    wf.git_ops.get_head_tree_hash = AsyncMock(return_value='final-tree')
     return wf
 
 
@@ -376,6 +378,7 @@ async def _collect_recovered(tmp_path: Path, task: dict, wf: MagicMock) -> EvalM
             wf, worktree, {**task, 'pre_task_commit': base},
             role=RoleUnderTest.IMPLEMENTER, sandbox_backend='none',
             endpoint_kind=EndpointKind.NATIVE_ANTHROPIC, outcome='done',
+            final_gate=fixture_final_gate,
         )
 
 

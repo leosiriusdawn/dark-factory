@@ -29,7 +29,7 @@ from fused_memory.recon_state.recon_ledger import (
     ReconLedgerRecord,
     ReconLedgerStore,
 )
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_MERGE,
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     RECORD_KIND_ENTITY_STANDING_DECISION,

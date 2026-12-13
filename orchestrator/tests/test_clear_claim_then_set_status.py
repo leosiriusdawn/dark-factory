@@ -20,6 +20,7 @@ import pytest
 from _orch_helpers import HermeticMcpSession
 from escalation.queue import EscalationQueue
 from shared.task_claimant import is_stranded
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
@@ -102,7 +103,7 @@ def scheduler(tmp_path: Path, store: _TaskRowStore) -> Scheduler:
 async def test_clears_claimant_then_writes_status(
     scheduler: Scheduler, store: _TaskRowStore, forbid_live_mcp,
 ) -> None:
-    await scheduler.clear_claim_then_set_status(TID, 'pending')
+    await scheduler.clear_claim_then_set_status(TID, TaskStatus.PENDING)
 
     row = await scheduler.get_task(TID)
     assert row is not None
@@ -118,7 +119,7 @@ async def test_failed_clear_does_not_block_the_flip(
 ) -> None:
     store.fail_claimant_write = True
 
-    await scheduler.clear_claim_then_set_status(TID, 'pending')
+    await scheduler.clear_claim_then_set_status(TID, TaskStatus.PENDING)
 
     row = await scheduler.get_task(TID)
     assert row is not None
@@ -132,7 +133,7 @@ async def test_rejected_flip_leaves_cleared_row_never_pending_with_stale_claiman
     store.fail_status_write = True
 
     with pytest.raises(SetTaskStatusRejected):
-        await scheduler.clear_claim_then_set_status(TID, 'pending')
+        await scheduler.clear_claim_then_set_status(TID, TaskStatus.PENDING)
 
     row = await scheduler.get_task(TID)
     assert row is not None

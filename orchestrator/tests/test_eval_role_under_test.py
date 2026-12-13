@@ -27,12 +27,17 @@ from orchestrator.evals.metrics import CANDIDATE_ROLES, EvalMetrics, RoleUnderTe
 
 def test_persisted_role_values_are_the_storage_vocabulary():
     assert {r.value for r in RoleUnderTest} == {
-        'implementer', 'architect', 'judge', 'end_to_end',
+        'implementer', 'architect', 'judge', 'end_to_end', 'steward',
     }
 
 
 def test_candidate_roles_exclude_the_end_to_end_stage():
-    expected = {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT, RoleUnderTest.JUDGE}
+    expected = {
+        RoleUnderTest.IMPLEMENTER,
+        RoleUnderTest.ARCHITECT,
+        RoleUnderTest.JUDGE,
+        RoleUnderTest.STEWARD,
+    }
     assert expected == CANDIDATE_ROLES
 
 
@@ -40,10 +45,36 @@ class TestEvalConfigRole:
     def test_defaults_to_implementer(self):
         assert EvalConfig('x', 'claude', 'sonnet', 'high').role is RoleUnderTest.IMPLEMENTER
 
+    def test_steward_is_a_candidate_role(self):
+        cfg = EvalConfig('resume', 'claude', 'opus', 'high', role=RoleUnderTest.STEWARD)
+        assert cfg.role is RoleUnderTest.STEWARD
+
     def test_end_to_end_is_not_a_candidate_role(self):
         with pytest.raises(ValueError, match='end_to_end') as excinfo:
             EvalConfig('x', 'claude', 'sonnet', 'high', role=RoleUnderTest.END_TO_END)
         assert "'x'" in str(excinfo.value)
+
+
+class TestEvalConfigMaxTurns:
+    def test_defaults_to_none(self):
+        assert EvalConfig('x', 'claude', 'sonnet', 'high').max_turns is None
+
+    def test_a_steward_candidate_carries_a_positive_turn_cap(self):
+        cfg = EvalConfig('resume', 'claude', 'opus', 'high', role=RoleUnderTest.STEWARD, max_turns=60)
+        assert cfg.max_turns == 60
+
+    def test_a_role_whose_runner_never_reads_it_is_refused_naming_the_role_and_value(self):
+        with pytest.raises(ValueError) as excinfo:
+            EvalConfig('x', 'claude', 'sonnet', 'high', max_turns=7)
+        message = str(excinfo.value)
+        assert "'x'" in message
+        assert RoleUnderTest.IMPLEMENTER.value in message
+        assert '(got 7)' in message
+
+    @pytest.mark.parametrize('value', [0, -1, True])
+    def test_a_cap_that_is_not_a_positive_int_is_refused_naming_it(self, value):
+        with pytest.raises(ValueError, match=repr(value)):
+            EvalConfig('resume', 'claude', 'opus', 'high', role=RoleUnderTest.STEWARD, max_turns=value)
 
 
 def _shipped_candidates() -> list[EvalConfig]:

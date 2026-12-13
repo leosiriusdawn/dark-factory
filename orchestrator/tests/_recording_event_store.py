@@ -10,17 +10,25 @@ triggering sys.modules['conftest'] collisions across subprojects.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
+from datetime import UTC, datetime
 from pathlib import Path
 
 from orchestrator.event_store import EventStore, EventType
 
 
 class _RecordingEventStore(EventStore):
-    """An EventStore capturing emit() calls in-memory; opens no sqlite file."""
+    """An EventStore capturing emit() calls in-memory; opens no sqlite file.
+
+    ``emit`` returns a row id, and the two cross-run reads the merge lane's
+    batch state rebuilds from (``fetch_newest``, ``fetch_events_after``)
+    answer from the captured events, as the real store answers from its rows.
+    """
 
     def __init__(self, run_id: str = 'run-test') -> None:
         object.__init__(self)
         self.events: list[tuple[str, dict]] = []
+        self._stamps: list[str] = []
         # Several dispatch sites read ``event_store.run_id`` unconditionally
         # when threading cost telemetry into ``invoke_with_cap_retry`` (e.g.
         # steward.py / dry_run_unblock.py); expose it so this store can stand
@@ -38,7 +46,7 @@ class _RecordingEventStore(EventStore):
         data=None,
         cost_usd=None,
         duration_ms=None,
-    ) -> None:
+    ) -> int:
         self.events.append((
             str(event_type),
             {
@@ -46,6 +54,26 @@ class _RecordingEventStore(EventStore):
                 'data': dict(data or {}),
             },
         ))
+        self._stamps.append(datetime.now(UTC).isoformat())
+        return len(self.events)
+
+    def _row(self, index: int) -> dict:
+        event_type, fields = self.events[index]
+        return {
+            'id': index + 1, 'timestamp': self._stamps[index], 'run_id': self.run_id,
+            'task_id': fields['task_id'], 'event_type': event_type, 'data': dict(fields['data']),
+        }
+
+    def fetch_newest(self, event_type: EventType) -> dict | None:
+        matching = [i for i, (kind, _) in enumerate(self.events) if kind == event_type.value]
+        return self._row(matching[-1]) if matching else None
+
+    def fetch_events_after(
+        self, event_types: Collection[EventType], after_id: int, limit: int,
+    ) -> list[dict]:
+        kinds = {t.value for t in event_types}
+        rows = [self._row(i) for i, (kind, _) in enumerate(self.events) if kind in kinds and i + 1 > after_id]
+        return rows[:limit]
 
 
 _BellKey = tuple[EventType, str | None]

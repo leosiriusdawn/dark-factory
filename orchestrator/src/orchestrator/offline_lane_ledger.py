@@ -44,6 +44,7 @@ from orchestrator.offline_lane_episode_state import (
     unconfirmable_node,
 )
 from orchestrator.offline_lane_records import FailureRecord, PassRecord, RunRecord
+from orchestrator.offline_lane_starvation import explained_by_starvation
 
 LANE_RUNNER = 'local'
 NUMERIC_UNNAMED_CLEAR = 'numeric_leg_cleared_unnamed'
@@ -191,14 +192,25 @@ class DebtDecision(StrEnum):
     COVERED = 'covered'
     UNDECIDED = 'undecided'
     NEVER = 'never'
+    STARVED = 'starved'
 
 
 def debt_decision(
-    node: str, command: str, episode: Episode | None, covering: CoveringStatuses,
+    node: str,
+    command: str,
+    episode: Episode | None,
+    covering: CoveringStatuses,
+    *,
+    evidence: Sequence[RunRecord | None],
 ) -> DebtDecision:
-    """ELIGIBLE unless a live fix task covers *node*: COVERED when its read status is open or deferred, UNDECIDED when unreadable."""
+    """ELIGIBLE unless a live fix task covers *node*: COVERED when its read status is open or deferred, UNDECIDED when unreadable.
+
+    STARVED, before any covering read, when starvation of the lane explains every run of *evidence* that failed *node*.
+    """
     if node in (unconfirmable_node(command), UNKNOWN_TEST_ID):
         return DebtDecision.NEVER
+    if explained_by_starvation(node, evidence):
+        return DebtDecision.STARVED
     task_id = None if episode is None else episode.covering_task_id
     if episode is None or task_id is None or episode.binding_swallowed:
         return DebtDecision.ELIGIBLE

@@ -1,0 +1,409 @@
+{
+ "exported_at": "2026-12-11",
+ "source": "dark_factory data/orchestrator/runs.db, events table, event_type merge_dequeued, selected by id (604142, 734046, 771256, 779430, 784070, 819879, 874746, 962479, 970248); read-only export, payloads verbatim",
+ "rows": [
+  {
+   "id": 604142,
+   "timestamp": "2026-11-15T10:33:26.668564+00:00",
+   "task_id": "5281",
+   "data": {
+    "branch": "5281",
+    "queue_depth": 0
+   }
+  },
+  {
+   "id": 734046,
+   "timestamp": "2026-11-25T02:46:35.492222+00:00",
+   "task_id": "11642",
+   "data": {
+    "request_id": "mr-3fe967be",
+    "lane": "normal",
+    "tier": "medium",
+    "pinned": false,
+    "in_graph": true,
+    "waiting": [
+     {
+      "request_id": "mr-16389d28",
+      "task_id": "11578",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1795524928.288067,
+      "reserved": false,
+      "in_graph": false
+     }
+    ],
+    "waiting_dropped": 0,
+    "halted_lanes": [],
+    "textual_conflict_pairs": [],
+    "footprint_pair_count": 0,
+    "branch": "11642",
+    "queue_depth": 0
+   }
+  },
+  {
+   "id": 771256,
+   "timestamp": "2026-11-28T13:18:22.332750+00:00",
+   "task_id": "11998",
+   "data": {
+    "request_id": "mr-1daab34b",
+    "lane": "normal",
+    "tier": "medium",
+    "pinned": false,
+    "in_graph": false,
+    "waiting": [
+     {
+      "request_id": "mr-3cb20694",
+      "task_id": "3587",
+      "lane": "normal",
+      "tier": "high",
+      "pinned": false,
+      "first_enqueued_at": 1795868327.7762098,
+      "reserved": false,
+      "in_graph": false
+     },
+     {
+      "request_id": "mr-25a3e349",
+      "task_id": "9305",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1795869737.4144564,
+      "reserved": false,
+      "in_graph": false
+     }
+    ],
+    "waiting_dropped": 0,
+    "halted_lanes": [],
+    "textual_conflict_pairs": [],
+    "footprint_pair_count": 0,
+    "branch": "11998",
+    "queue_depth": 0
+   }
+  },
+  {
+   "id": 779430,
+   "timestamp": "2026-11-29T16:16:32.023636+00:00",
+   "task_id": "4861",
+   "data": {
+    "request_id": "mr-16576436",
+    "lane": "high",
+    "tier": "medium",
+    "pinned": false,
+    "in_graph": true,
+    "waiting": [
+     {
+      "request_id": "mr-9c31dee3",
+      "task_id": "7920",
+      "lane": "normal",
+      "tier": "high",
+      "pinned": false,
+      "first_enqueued_at": 1795948486.1678822,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-b7e78dab",
+      "task_id": "6696",
+      "lane": "normal",
+      "tier": "pinned",
+      "pinned": true,
+      "first_enqueued_at": 1795957318.5023587,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-6873e2c5",
+      "task_id": "7056",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1795958811.0931451,
+      "reserved": false,
+      "in_graph": true
+     }
+    ],
+    "waiting_dropped": 0,
+    "halted_lanes": [],
+    "textual_conflict_pairs": [],
+    "footprint_pair_count": 6,
+    "branch": "4861",
+    "queue_depth": 0
+   }
+  },
+  {
+   "id": 784070,
+   "timestamp": "2026-11-30T08:24:34.523015+00:00",
+   "task_id": "3322",
+   "data": {
+    "request_id": "mr-04b71de1",
+    "lane": "normal",
+    "tier": "high",
+    "pinned": false,
+    "in_graph": false,
+    "waiting": [
+     {
+      "request_id": "mr-28e1ca8c",
+      "task_id": "12248",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1796018999.5426128,
+      "reserved": true,
+      "in_graph": false
+     }
+    ],
+    "waiting_dropped": 0,
+    "halted_lanes": [],
+    "textual_conflict_pairs": [],
+    "footprint_pair_count": 0,
+    "branch": "3322",
+    "queue_depth": 0
+   }
+  },
+  {
+   "id": 819879,
+   "timestamp": "2026-12-03T12:45:23.183898+00:00",
+   "task_id": "4693",
+   "data": {
+    "request_id": "mr-7cb04cb9",
+    "lane": "normal",
+    "tier": "low",
+    "pinned": false,
+    "in_graph": true,
+    "waiting": [
+     {
+      "request_id": "mr-8bf671f3",
+      "task_id": "12537",
+      "lane": "normal",
+      "tier": "low",
+      "pinned": false,
+      "first_enqueued_at": 1796287937.718944,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-7fc8878f",
+      "task_id": "12527",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1796291039.4758873,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-dfad9a7f",
+      "task_id": "10434",
+      "lane": "normal",
+      "tier": "high",
+      "pinned": false,
+      "first_enqueued_at": 1796292241.250182,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-482c2886",
+      "task_id": "4687",
+      "lane": "normal",
+      "tier": "high",
+      "pinned": false,
+      "first_enqueued_at": 1796292900.4461465,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-b42def44",
+      "task_id": "4876",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1796295702.999288,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-d1aa4a3d",
+      "task_id": "12091",
+      "lane": "normal",
+      "tier": "high",
+      "pinned": false,
+      "first_enqueued_at": 1796292139.5197866,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-daa94719",
+      "task_id": "8031",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1796282039.9134393,
+      "reserved": false,
+      "in_graph": false
+     },
+     {
+      "request_id": "mr-70ab5be8",
+      "task_id": "4667",
+      "lane": "normal",
+      "tier": "low",
+      "pinned": false,
+      "first_enqueued_at": 1796299884.4401836,
+      "reserved": false,
+      "in_graph": false
+     },
+     {
+      "request_id": "mr-8b78057a",
+      "task_id": "10433",
+      "lane": "normal",
+      "tier": "high",
+      "pinned": false,
+      "first_enqueued_at": 1796300095.9584963,
+      "reserved": false,
+      "in_graph": false
+     }
+    ],
+    "waiting_dropped": 0,
+    "halted_lanes": [],
+    "textual_conflict_pairs": [
+     [
+      "mr-482c2886",
+      "mr-7cb04cb9"
+     ]
+    ],
+    "footprint_pair_count": 13,
+    "branch": "4693",
+    "queue_depth": 0
+   }
+  },
+  {
+   "id": 874746,
+   "timestamp": "2026-12-06T05:44:33.695523+00:00",
+   "task_id": "12876",
+   "data": {
+    "request_id": "mr-83462e35",
+    "lane": "docs",
+    "tier": "high",
+    "pinned": false,
+    "in_graph": false,
+    "waiting": [
+     {
+      "request_id": "mr-42b92614",
+      "task_id": "deploy-memory-metadata-census-20261206T050500Z",
+      "lane": "normal",
+      "tier": null,
+      "pinned": false,
+      "first_enqueued_at": 1796533525.8473966,
+      "reserved": true,
+      "in_graph": false
+     }
+    ],
+    "waiting_dropped": 0,
+    "halted_lanes": [],
+    "textual_conflict_pairs": [],
+    "footprint_pair_count": 0,
+    "branch": "12876",
+    "queue_depth": 0
+   }
+  },
+  {
+   "id": 962479,
+   "timestamp": "2026-12-11T05:04:27.268161+00:00",
+   "task_id": "deploy-memory-metadata-census-20261211T050423Z",
+   "data": {
+    "request_id": "mr-9789393b",
+    "lane": "normal",
+    "tier": null,
+    "pinned": false,
+    "in_graph": true,
+    "waiting": [],
+    "waiting_dropped": 0,
+    "halted_lanes": [],
+    "textual_conflict_pairs": [],
+    "footprint_pair_count": 0,
+    "branch": "deploy-memory-metadata-census-20261211T050423Z",
+    "queue_depth": 0
+   }
+  },
+  {
+   "id": 970248,
+   "timestamp": "2026-12-11T17:14:39.644691+00:00",
+   "task_id": "13664",
+   "data": {
+    "request_id": "mr-d586a793",
+    "lane": "normal",
+    "tier": "low",
+    "pinned": false,
+    "in_graph": true,
+    "waiting": [
+     {
+      "request_id": "mr-9b7ddbd4",
+      "task_id": "13323",
+      "lane": "normal",
+      "tier": "pinned",
+      "pinned": true,
+      "first_enqueued_at": 1797003557.8474207,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-43551a76",
+      "task_id": "9935",
+      "lane": "normal",
+      "tier": "pinned",
+      "pinned": true,
+      "first_enqueued_at": 1797003997.0173397,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-b0834220",
+      "task_id": "6802",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1797004674.7668486,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-510a4cf7",
+      "task_id": "12462",
+      "lane": "normal",
+      "tier": "medium",
+      "pinned": false,
+      "first_enqueued_at": 1797007265.2645414,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-f96cade0",
+      "task_id": "13034",
+      "lane": "normal",
+      "tier": "high",
+      "pinned": false,
+      "first_enqueued_at": 1797003487.7853768,
+      "reserved": false,
+      "in_graph": true
+     },
+     {
+      "request_id": "mr-90ae220f",
+      "task_id": "9839",
+      "lane": "normal",
+      "tier": "high",
+      "pinned": false,
+      "first_enqueued_at": 1797007783.0264385,
+      "reserved": false,
+      "in_graph": true
+     }
+    ],
+    "waiting_dropped": 0,
+    "halted_lanes": [],
+    "textual_conflict_pairs": [],
+    "footprint_pair_count": 21,
+    "branch": "13664",
+    "queue_depth": 0
+   }
+  }
+ ]
+}

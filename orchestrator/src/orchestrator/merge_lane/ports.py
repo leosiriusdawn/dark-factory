@@ -197,6 +197,10 @@ class EscalationPort(Protocol):
         """File *record*; returns the escalation id, or ``None`` when nothing was filed."""
         ...
 
+    def has_open_l1(self, task_id: str, *, category: str) -> bool:
+        """Whether a level-1 escalation of *category* is still pending under *task_id*."""
+        ...
+
 
 class TaskMetadataPort(Protocol):
     """Where the worker reads a task's metadata at decision time (task 4324)."""
@@ -344,6 +348,9 @@ class ProductionEscalations:
         self.queue.submit(escalation)
         return escalation.id
 
+    def has_open_l1(self, task_id: str, *, category: str) -> bool:
+        return self.queue.has_open_l1(task_id, category=category)
+
 
 class DiscardingEscalations:
     """``EscalationPort`` for a worker wired without an escalation queue.
@@ -354,6 +361,9 @@ class DiscardingEscalations:
 
     def file(self, record: EscalationRecord) -> None:
         return None
+
+    def has_open_l1(self, task_id: str, *, category: str) -> bool:
+        return False
 
 
 def escalation_port(queue: Any) -> EscalationPort:

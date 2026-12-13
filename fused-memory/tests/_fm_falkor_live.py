@@ -86,8 +86,9 @@ def _falkor_available() -> bool:
 
     Deliberately NOT cached: each consuming module pays its own probe at its
     own collection time. Memoising would break the call-time tracking
-    ``falkor_skipif`` relies on, and test_integration_marker_real_service.py
-    budgets for the per-module cost explicitly.
+    ``falkor_skipif`` relies on, and
+    ``_fm_collect_only.py::COLLECT_ONLY_OWN_TIME_BUDGET_S`` budgets for the
+    per-module cost explicitly.
     """
     from falkordb import FalkorDB
 

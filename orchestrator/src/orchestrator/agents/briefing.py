@@ -14,6 +14,7 @@ from typing import Any
 from escalation.models import Escalation
 from shared.briefing_queries import BriefingScope
 from shared.declared_checks import DeclaredChecks, declared_checks
+from shared.defects import PlanCheck
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, parse_item
 from shared.task_text_fingerprint import TaskTextDrift
 
@@ -24,6 +25,7 @@ from orchestrator.agents.defect_briefing import (
     format_declared_defects,
     format_defect_test_retirements,
 )
+from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 from orchestrator.agents.harness_guidance import WAIT_PATTERN_REMINDER
 from orchestrator.agents.landed_sha_searches import LandedShaSearches, already_merged_step
 from orchestrator.agents.memory_recall import MemoryRecall
@@ -1065,6 +1067,16 @@ here — read the file in full.
 If the file holds no step content to restructure, do not invent steps: stop
 without calling `confirm_plan()` and the task will be re-planned.
 """
+
+    async def build_defect_plan_repair_prompt(
+        self,
+        task: dict,
+        check: PlanCheck,
+        context: str | None = None,
+    ) -> str:
+        """Architect pass that repairs a plan the declared-defect plan check refused."""
+        preamble = await self._task_preamble(task, 'architect', context)
+        return f'{preamble}\n\n{render_defect_plan_repair(check)}'
 
     async def build_replan_prompt(
         self,

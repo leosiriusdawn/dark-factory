@@ -484,7 +484,7 @@ class _NarrowLane:
         self.recorder = NarrowGateRecorder()
         self.results: list[VerifyResult] = []
 
-    def config(self, *, enabled: bool, workspace: bool = False) -> OrchestratorConfig:
+    def config(self, *, enabled: bool) -> OrchestratorConfig:
         path = self.tmp_path / 'dark-factory-orchestrator.yaml'
         path.write_text(yaml.safe_dump({
             'project_root': str(self.repo),
@@ -493,17 +493,16 @@ class _NarrowLane:
             }),
             'escalate_preexisting_main_break': False,
             'verify_cross_check_remote_green': True,
-            'merge_verify_workspace': workspace,
             'narrow_merge_gate': {'enabled': enabled, 'docs_paths': ['docs/**']},
         }))
         return load_config(path)
 
     async def merge(
-        self, files: dict[str, str], *, enabled: bool = True, workspace: bool = False,
+        self, files: dict[str, str], *, enabled: bool = True,
     ) -> tuple[_Scene, str]:
         """The merged scene and the main sha it was built on."""
         base = await GitOps(_git_config(), self.repo).get_main_sha()
-        return await _merged_scene(self.repo, self.config(enabled=enabled, workspace=workspace), files), base
+        return await _merged_scene(self.repo, self.config(enabled=enabled), files), base
 
     async def verify(self, scene: _Scene, **options: Any) -> MergeOutcome | None:
         return await scene.verify(
@@ -569,8 +568,11 @@ class TestNarrowMergeGate:
         }
         assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
 
-    async def test_a_workspace_forced_verify_records_the_full_gate_it_ran(self, lane: _NarrowLane) -> None:
-        scene, base = await lane.merge(_DOCS, workspace=True)
+    async def test_a_verify_that_did_not_run_the_decided_plan_records_the_full_gate_it_ran(
+        self, lane: _NarrowLane,
+    ) -> None:
+        lane.recorder = NarrowGateRecorder(runs_narrow=False)
+        scene, base = await lane.merge(_DOCS)
 
         await lane.verify(scene, narrow_gate_base=base)
 
