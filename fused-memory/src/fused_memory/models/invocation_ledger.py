@@ -1,4 +1,4 @@
-"""Where a recon or link-adjudicator LLM call lands in the CostStore ``invocations`` ledger.
+"""Where a recon, link-adjudicator or overtaken-claim adjudicator LLM call lands in the CostStore ``invocations`` ledger.
 
 A LedgerRole names the CALL SITE that spent the money. It is not a route role
 (task 9699's config rows that choose model and effort), and not the reserve
@@ -39,6 +39,7 @@ class LedgerRole(StrEnum):
     RECON_JUDGE = 'recon_judge'
     RECON_VERIFY = 'recon_verify'
     LINK_ADJUDICATOR = 'link_adjudicator'
+    OVERTAKEN_CLAIM_ADJUDICATOR = 'overtaken_claim_adjudicator'
 
     @classmethod
     def for_stage(cls, stage: StageId) -> LedgerRole:
