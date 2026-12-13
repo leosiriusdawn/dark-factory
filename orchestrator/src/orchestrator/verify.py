@@ -4085,20 +4085,21 @@ def _record_leg_outcomes(
 def leg_outcomes_of(reports: Iterable[JunitReportRef], *, worktree: Path) -> tuple[LegOutcomes, ...] | None:
     """Each of *reports* that parsed, as the per-test outcomes a runner host ships.
 
-    () when there are no reports, as for a lint-only verify or a test command
-    that writes no junit; None only when there were reports and none parsed.
-    Never raises: a report that cannot be converted warns and contributes nothing.
+    () when no leg wrote a junit report: a lint-only verify, a test command
+    that is not a structured pytest, or a leg killed before writing its report.
+    None only when a report was written and none parsed. Never raises: a
+    report that cannot be converted warns and contributes nothing.
     """
-    reports = tuple(reports)
+    written = tuple(report for report in reports if report.path.is_file())
     legs: list[LegOutcomes] = []
-    for report in reports:
+    for report in written:
         try:
             executions = _report_executions(report.path, worktree=worktree, module_prefix=report.module_prefix)
             if executions is not None:
                 legs.append(LegOutcomes.of(_outcome_leg(report.module_prefix), report.segment_label, executions))
         except Exception:  # observability may not fail a verify
             logger.warning('leg_outcomes_of: could not read the junit report %s', report.path, exc_info=True)
-    return tuple(legs) if legs or not reports else None
+    return tuple(legs) if legs or not written else None
 
 
 def _report_executions(
@@ -5861,8 +5862,8 @@ class VerifyResult:
     run_key: str | None = remote_gate.off_wire_field(default=None, compare=False)
     case_timings: tuple[LegCaseTimings, ...] | None = field(default=None, compare=False)
     # Task 12335: set on a runner host by leg_outcomes_of, () when no leg wrote a junit report;
-    # None from a host predating the field or whose reports none parsed. Consumed and dropped by
-    # orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._recorded.
+    # None from a host predating the field, or junit reports that were written and none parsed.
+    # Consumed and dropped by orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._recorded.
     leg_outcomes: tuple[LegOutcomes, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None

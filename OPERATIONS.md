@@ -479,12 +479,12 @@ under heavy concurrent verify load the store can miss legs. That covers:
   verifies from `task_verify_dispatch`, merge verifies from the merge pool,
   and host preflights (stage `merge`, `task_id` `preflight`). The drift
   probes and the verdict-parity harness pass no archive and record nothing.
-  A verify whose legs wrote no junit report (lint or type only, or a test
-  command that is not a structured pytest, such as reify's `verify.sh`)
-  records nothing, quietly, as a local one does. A host that predates task
-  12335, or whose junit reports none parsed, ships no outcomes: its verdict
-  stands, its run key has no `verify_run` row, and the dispatcher logs one
-  WARNING.
+  A verify whose legs wrote no junit report (lint or type only, a test
+  command that is not a structured pytest, such as reify's `verify.sh`, or
+  a leg killed before it wrote its report) records nothing, quietly, as a
+  local one does. A host that predates task 12335, or whose junit reports
+  were written and none parsed, ships no outcomes: its verdict stands, its
+  run key has no `verify_run` row, and the dispatcher logs one WARNING.
 
 Nothing else writes rows yet: on-main probes, the history leg
 (`merge_lane/history_leg.py`), the merge-lane gates that call

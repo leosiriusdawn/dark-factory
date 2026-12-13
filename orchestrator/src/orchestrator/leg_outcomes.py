@@ -101,13 +101,13 @@ def record_remote_leg_outcomes(
     """Record each of *outcomes* under *run* through ``verify_outcome_store.record_leg``; never raises.
 
     () records nothing quietly: no leg wrote a junit report, as a local verify
-    records nothing then. None warns: the host predates task 12335 or none of
-    its reports parsed (``verify.leg_outcomes_of``).
+    records nothing then. None warns: the host predates task 12335, or its
+    junit reports were written and none parsed (``verify.leg_outcomes_of``).
     """
     if outcomes is None:
         logger.warning(
             'leg_outcomes: remote verify run %s on %s at %s carries no per-test outcomes (a host predating '
-            'task 12335, or junit reports none of which parsed), so nothing is recorded',
+            'task 12335, or junit reports that were written and none parsed), so nothing is recorded',
             run.run_key, run.runner, run.sha,
         )
         return
