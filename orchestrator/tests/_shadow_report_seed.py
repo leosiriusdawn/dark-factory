@@ -4,10 +4,12 @@ One home for what ``test_shadow_report.py``, ``test_steward_shadow_report.py``
 and ``test_eval_shadow_cli.py`` share: the seeded cells, their result JSONs and
 production spend, and the C5 table's contracted columns with a parser for the
 rendered rows. Steward cells carry a written ``StewardCellResult``, and
-production's steward handlings are ``invocation_end`` events. Everything is
+production's steward handlings are ``invocation_end`` events. A landed-test
+record sits beside a cell's result, as the landed-test check writes it, and
+the landed-test table is read back like the C5 one. Everything is
 written through the public ``RunStore``, ``ResultStore``, ``CostStore`` and
-``EventStore`` APIs and ``write_steward_result``, so a seeded store is one the
-production writers could have produced. A
+``EventStore`` APIs, ``write_steward_result`` and ``save_arm_record``, so a
+seeded store is one the production writers could have produced. A
 module rather than ``conftest.py`` for the reason ``_briefing_helpers.py``
 gives.
 """
@@ -26,6 +28,18 @@ import yaml
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
 
+from orchestrator.evals.landed_test_records import (
+    AdapterRuling,
+    AdapterVerdict,
+    ArmRecord,
+    ArmUnmeasured,
+    CannotRunCause,
+    FailureKind,
+    TestOutcome,
+    TestRecord,
+    TestRun,
+    save_arm_record,
+)
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.event_store import EventStore, EventType
@@ -53,7 +67,7 @@ LANDED_SHA = 'b' * 40
 CONTRACTED_COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
     'stuck', 'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
-    'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'tags',
+    'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
 )
 
 FINAL_TREE = 'f' * 40
@@ -287,6 +301,65 @@ def table_rows(text: str) -> list[dict[str, str]]:
 def table_row(text: str, candidate: str) -> dict[str, str]:
     [row] = [row for row in table_rows(text) if row['candidate'] == candidate]
     return row
+
+
+KEPT_TIP = 'e' * 40
+LANDED_TEST_PATH = 'pkg/tests/test_calc.py'
+
+
+def seed_tipped_cell(project: SeededProject, **overrides: Any) -> ShadowCell:
+    """A settled cell with its result written and its final tip kept, as a workflow cell ends."""
+    fields: dict[str, Any] = {'tip_sha': KEPT_TIP, 'run_ended_at': SETTLED_AT - timedelta(minutes=5)}
+    fields.update(overrides)
+    return seed_scored_cell(project, **fields)
+
+
+def passing_landed_test(name: str) -> TestRecord:
+    return TestRecord(f'{LANDED_TEST_PATH}::{name}', LANDED_TEST_PATH, TestRun(TestOutcome.PASSED))
+
+
+def failing_landed_test(name: str) -> TestRecord:
+    """A production test whose assertion failed unmodified: a behavioural failure."""
+    return TestRecord(
+        f'{LANDED_TEST_PATH}::{name}', LANDED_TEST_PATH,
+        TestRun(TestOutcome.FAILED, failure=FailureKind.ASSERTION, detail='assert 5 == 6'),
+    )
+
+
+def not_portable_landed_test(name: str) -> TestRecord:
+    node_id = f'{LANDED_TEST_PATH}::{name}'
+    return TestRecord(
+        node_id, LANDED_TEST_PATH,
+        TestRun(TestOutcome.CANNOT_RUN, cause=CannotRunCause.IMPORT, detail='ImportError: mul'),
+        ruling=AdapterRuling(node_id, AdapterVerdict.NOT_PORTABLE, 'reaches a private table', internal='calc._TABLE'),
+    )
+
+
+def write_landed_record(
+    cell: ShadowCell, *tests: TestRecord, unmeasured: ArmUnmeasured | None = None,
+) -> ArmRecord:
+    """*cell*'s landed-test record over *tests*, saved beside its result."""
+    assert cell.result_path is not None and cell.reference_sha is not None and cell.tip_sha is not None
+    record = ArmRecord(
+        project_id=cell.project_id, task_id=cell.task_id, cell_id=cell.cell_id, candidate=cell.candidate,
+        base_sha=cell.base_sha, reference_sha=cell.reference_sha, tip_sha=cell.tip_sha,
+        tests=tests, unmeasured=unmeasured,
+    )
+    save_arm_record(record, cell.result_path)
+    return record
+
+
+def landed_table_rows(text: str) -> dict[str, dict[str, str]]:
+    """The rendered landed-test table's rows keyed by arm, each keyed by the header's column names."""
+    split = [_row_cells(line) for line in text.splitlines()]
+    [start] = [index for index, cells in enumerate(split) if cells[0] == 'arm']
+    header = split[start]
+    rows = {}
+    for cells in split[start + 2:]:
+        if cells == ['']:
+            break
+        rows[cells[0]] = dict(zip(header, cells, strict=True))
+    return rows
 
 
 STEWARD_ARM = 'resume'

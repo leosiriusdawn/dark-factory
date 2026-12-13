@@ -1,4 +1,4 @@
-"""`orchestrator eval-shadow report`: the per-project CLI over the C5 shadow report."""
+"""`orchestrator eval-shadow`: the per-project CLI over the C5 shadow report and the landed-test check."""
 
 from __future__ import annotations
 
@@ -15,21 +15,29 @@ from _shadow_report_seed import (
     PROJECT_ID,
     STEWARD_ARM,
     SeededProject,
+    failing_landed_test,
+    landed_table_rows,
     make_project,
+    passing_landed_test,
     seed_cell,
     seed_production_cost,
     seed_production_steward_handling,
     seed_steward_cell,
+    seed_tipped_cell,
     seed_two_lines,
     table_header,
     table_row,
     table_rows,
     write_config,
+    write_landed_record,
 )
 from click.testing import CliRunner, Result
 from shared.project_layout import runs_db
 
 from orchestrator.cli import main
+from orchestrator.config import ShadowEvalConfig
+from orchestrator.evals.landed_test_records import ArmRecord, ArmUnmeasured
+from orchestrator.evals.landed_test_report import build_landed_test_report
 from orchestrator.evals.shadow_report import UnsupportedShapeError
 from orchestrator.shadow_types import ReferenceKind
 
@@ -153,6 +161,7 @@ def test_the_group_and_its_report_command_are_listed():
     group = CliRunner().invoke(main, ['eval-shadow', '--help'])
     assert group.exit_code == 0, group.output
     assert 'report' in group.output
+    assert 'landed-tests' in group.output
 
 
 def test_no_usable_config_is_refused_as_every_sibling_refuses_it(tmp_path, monkeypatch):
@@ -216,6 +225,102 @@ def test_an_incomplete_steward_view_exits_1_in_both_forms(project, tmp_path):
 
 def test_the_steward_view_refuses_a_project_with_no_runs_db(tmp_path):
     result = _report('--config', str(write_config(tmp_path, tmp_path, 1)), '--shape', 'steward')
+
+    assert result.exit_code == 1
+    assert str(runs_db(tmp_path)) in result.output
+    assert not runs_db(tmp_path).exists()
+
+
+CONTROL = ShadowEvalConfig().consequence_implementer
+_LANDED_TASK = '7001'
+
+
+def _landed(*args: str) -> Result:
+    return CliRunner().invoke(main, ['eval-shadow', 'landed-tests', *args])
+
+
+def _seed_landed_task(project: SeededProject, *, unmeasured: ArmUnmeasured | None = None) -> list[ArmRecord]:
+    """One landed task with the control's and CANDIDATE's kept tips, each with a record beside its result."""
+    control = seed_tipped_cell(project, candidate=CONTROL, task_id=_LANDED_TASK)
+    arm = seed_tipped_cell(project, candidate=CANDIDATE, task_id=_LANDED_TASK)
+    arm_tests = () if unmeasured else (passing_landed_test('test_mul'), failing_landed_test('test_div'))
+    return [
+        write_landed_record(control, passing_landed_test('test_mul'), passing_landed_test('test_div')),
+        write_landed_record(arm, *arm_tests, unmeasured=unmeasured),
+    ]
+
+
+def test_landed_tests_report_only_prints_each_arm_against_the_configured_control(project, tmp_path):
+    _seed_landed_task(project)
+
+    result = _landed('--config', str(write_config(tmp_path, project.project_root, 3)), '--report-only')
+
+    assert result.exit_code == 0, result.output
+    assert f'against the control {CONTROL}' in result.stdout
+    rows = landed_table_rows(result.stdout)
+    assert set(rows) == {CONTROL, CANDIDATE}
+    assert (rows[CANDIDATE]['unmod'], rows[CANDIDATE]['fail'], rows[CANDIDATE]['ctl unmod']) == (
+        '50.0%', '50.0%', '100.0%',
+    )
+
+
+def test_landed_tests_control_option_overrides_the_configured_control(project, tmp_path):
+    _seed_landed_task(project)
+    config = str(write_config(tmp_path, project.project_root, 3))
+
+    result = _landed('--config', config, '--report-only', '--control', CANDIDATE)
+
+    assert result.exit_code == 0, result.output
+    assert f'against the control {CANDIDATE}' in result.stdout
+    assert landed_table_rows(result.stdout)[CONTROL]['ctl unmod'] == '50.0%'
+
+
+def test_landed_tests_json_form_is_the_reports_dict(project, tmp_path):
+    records = _seed_landed_task(project)
+    config = str(write_config(tmp_path, project.project_root, 3))
+
+    result = _landed('--config', config, '--report-only', '--json')
+
+    assert result.exit_code == 0, result.output
+    expected = build_landed_test_report(records, control=CONTROL).to_dict()
+    assert json.loads(result.stdout) == json.loads(json.dumps(expected))
+
+
+def test_landed_tests_with_an_unmeasured_arm_record_exits_1_in_both_forms(project, tmp_path):
+    _seed_landed_task(project, unmeasured=ArmUnmeasured.PROVISIONING_FAILED)
+    config = str(write_config(tmp_path, project.project_root, 3))
+
+    text = _landed('--config', config, '--report-only')
+    as_json = _landed('--config', config, '--report-only', '--json')
+
+    assert text.exit_code == 1, text.output
+    assert f'unmeasured arm records: {CANDIDATE} 1' in text.stdout
+    assert as_json.exit_code == 1, as_json.output
+    assert json.loads(as_json.stdout)['complete'] is False
+
+
+def test_landed_tests_without_a_landed_cell_runs_the_check_on_nothing_and_reports_zero_tasks(project, tmp_path):
+    seed_tipped_cell(project, candidate=CONTROL, reference_kind=ReferenceKind.NONE)
+    seed_tipped_cell(project, reference_kind=ReferenceKind.NONE)
+
+    result = _landed('--config', str(write_config(tmp_path, project.project_root, 3)))
+
+    assert result.exit_code == 0, result.output
+    assert 'Landed tasks with records: 0' in result.stdout
+    assert landed_table_rows(result.stdout)[CONTROL]['tests'] == '0'
+
+
+def test_landed_tests_refuses_a_zero_task_limit_as_a_usage_error(project, tmp_path):
+    config = str(write_config(tmp_path, project.project_root, 3))
+
+    result = _landed('--config', config, '--limit-tasks', '0')
+
+    assert result.exit_code == 2
+    assert 'Invalid value' in result.output
+
+
+def test_landed_tests_refuses_a_project_with_no_runs_db_and_leaves_it_without_one(tmp_path):
+    result = _landed('--config', str(write_config(tmp_path, tmp_path, 3)), '--report-only')
 
     assert result.exit_code == 1
     assert str(runs_db(tmp_path)) in result.output

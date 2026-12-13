@@ -7,11 +7,10 @@ git, no pytest, no LLM.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import replace
 
 import pytest
-from _shadow_report_seed import build_cell
+from _shadow_report_seed import build_cell, landed_table_rows
 
 from orchestrator.evals.landed_test_check import (
     LandedTestRun,
@@ -250,20 +249,6 @@ class TestCompleteness:
         assert report.complete
 
 
-def _rows(text: str) -> dict[str, dict[str, str]]:
-    """The rendered table's rows keyed by arm, each keyed by the header's column names."""
-    lines = text.splitlines()
-    split = [re.split(r'\s{2,}', line.strip()) for line in lines]
-    (start,) = [index for index, cells in enumerate(split) if cells[0] == 'arm']
-    header = split[start]
-    rows = {}
-    for cells in split[start + 2:]:
-        if cells == ['']:
-            break
-        rows[cells[0]] = dict(zip(header, cells, strict=True))
-    return rows
-
-
 class TestRendering:
     def test_to_dict_is_json_with_the_report_fields(self):
         run = LandedTestRun(
@@ -295,7 +280,7 @@ class TestRendering:
         assert CONTROL in preamble
         assert '10%' in preamble
         assert "Production's landed tests (task 11772)" in preamble
-        rows = _rows(text)
+        rows = landed_table_rows(text)
         assert set(rows) == {CONTROL, ALPHA, BETA}
         assert (rows[ALPHA]['unmod'], rows[ALPHA]['adapt'], rows[ALPHA]['np'], rows[ALPHA]['fail']) == (
             '16.7%', '33.3%', '16.7%', '16.7%',
