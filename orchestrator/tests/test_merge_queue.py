@@ -20886,16 +20886,15 @@ class TestOperatorHalt:
             caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'),
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Operator halt while the verify is in flight.
             worker.operator_halt('operator halt test')
 
             # The mock verify is never released: the drive returns only if the
-            # abort poll cancels it on the halt.
-            result = await wait_responsive(task, label='the halted verify is aborted')
+            # abort poll cancels it on the halt. A drive that never notices the
+            # halt is a real hang, left to the per-test timeout.
+            result = await task
 
         # (a) no advance.
         assert result is False, f'Expected False after operator-halt abort; got {result!r}'
