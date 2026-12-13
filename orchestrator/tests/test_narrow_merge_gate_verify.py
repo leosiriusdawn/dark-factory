@@ -136,6 +136,27 @@ def cargo_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     return _built_scene(tmp_path, monkeypatch, registry=False)
 
 
+class TestSceneHermeticity:
+
+    def test_a_rebased_scene_builds_with_no_git_identity_from_outside_its_repository(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        outside = tmp_path / 'outside'
+        (outside / 'home').mkdir(parents=True)
+        gitconfig = outside / 'gitconfig'
+        gitconfig.write_text('[user]\n\tuseConfigOnly = true\n')
+        monkeypatch.setenv('HOME', str(outside / 'home'))
+        monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(gitconfig))
+        monkeypatch.setenv('GIT_CONFIG_SYSTEM', str(gitconfig))
+        for name in ('EMAIL', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'):
+            monkeypatch.delenv(name, raising=False)
+
+        scene = _Scene(tmp_path)
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+
+        assert rebased.rebased_sha != rebased.verified
+
+
 def _full(reason: MissReason, path: str | None = None) -> tuple[MergeGateResolution, GateMiss, None]:
     return MergeGateResolution.FULL, GateMiss(reason, path), None
 
