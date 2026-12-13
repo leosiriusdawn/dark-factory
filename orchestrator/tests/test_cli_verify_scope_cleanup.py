@@ -16,6 +16,7 @@ if the scope is really stopped.
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from _fake_systemd_scopes import (
@@ -51,6 +53,7 @@ from _verify_task_cli import (
     wait_for_child,
 )
 from click.testing import Result
+from shared.proc_group import pid_running
 
 import orchestrator.cli as cli_module
 import orchestrator.cli_config as cli_config
@@ -245,7 +248,6 @@ class TestARunWhoseCleanupFailsStillExitsThroughTheErrorContract:
 
 _CHILD_EXIT_BOUND_SECS = 60
 _LEG_TAIL = 'sleep 300'
-_SPAWNER_LINGER_SECS = 2
 # Ignoring SIGTERM keeps the run blocked on its leg until the watchdog's
 # SIGKILL, which its os._exit follows at once: the main thread's own
 # scope-run close never gets to run first.
@@ -275,7 +277,9 @@ def _kill_leftover_scopes(fake: FakeScopeSystemd) -> None:
 class _RealVerifyTask:
     """A real ``verify-task --request-id`` child whose one leg leaves an orphaned scope.
 
-    The orphan is handed over only once it has escaped the child's /proc tree.
+    The orphan's spawner holds it inside the child's /proc tree until
+    wait_for_leg_orphan opens the spawner gate, so every run exercises the wait
+    for its escape: it is handed over only once outside that tree.
 
     Its stderr goes to a file and its stdout to /dev/null, so no wait can block
     on a pipe the test is not reading. Only stdin, the dispatch channel, is a pipe.
@@ -296,10 +300,12 @@ class _RealVerifyTask:
         )
         self.pgid_file = pgid_file(GitOps(self.config.git, repo).worktree_base, request_id)
         self.orphan_pidfile = tmp_path / 'orphan.pid'
+        self._spawner_gate = tmp_path / 'spawner.gate'
+        os.mkfifo(self._spawner_gate)
         self._stderr_file = tmp_path / 'verify-task.stderr'
         self._fake = fake
         test_command = (
-            f'{orphan_command(self.orphan_pidfile, spawner_linger_secs=_SPAWNER_LINGER_SECS)}; '
+            f'{orphan_command(self.orphan_pidfile, spawner_gate=self._spawner_gate)}; '
             f'{leg_tail}'
         )
         with self._stderr_file.open('wb') as stderr:
@@ -341,25 +347,43 @@ class _RealVerifyTask:
                 self.child.stdin.close()
 
     def wait_for_leg_orphan(self) -> int:
-        """The leg orphan's pid, once it is outside the child's /proc walk, on the child's own time."""
+        """The live leg orphan's pid, once it is outside the child's /proc walk, on the child's own time."""
+        if not wait_for_child(self.child, self._open_spawner_gate):
+            self._fail('never reached its spawner gate')
         if not wait_for_child(self.child, self._leg_orphan_escaped):
-            returncode = self.child.poll()
             orphan = _held_pid(self.orphan_pidfile)
-            unmet = (
-                'never started its leg orphan' if orphan is None
-                else f"leg orphan {orphan} never left the child's /proc tree"
-            )
-            pytest.fail(
-                f'verify-task (poll={returncode!r}) {unmet}; stderr: {self.stop()[-3000:]}'
-            )
+            if orphan is None:
+                self._fail('never started its leg orphan')
+            elif not pid_running(orphan):
+                self._fail(f"leg orphan {orphan} died before it left the child's /proc tree")
+            else:
+                self._fail(f"leg orphan {orphan} never left the child's /proc tree")
         orphan = _held_pid(self.orphan_pidfile)
         assert orphan is not None
         return orphan
 
+    def _open_spawner_gate(self) -> bool:
+        """Release the spawner if it is blocked on its gate; False while it is not there yet."""
+        try:
+            fd = os.open(self._spawner_gate, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno != errno.ENXIO:
+                raise
+            return False
+        os.close(fd)
+        return True
+
     def _leg_orphan_escaped(self) -> bool:
         orphan = _held_pid(self.orphan_pidfile)
-        return orphan is not None and orphan not in collect_descendants(
-            self.child.pid, read_ppid_map(),
+        return (
+            orphan is not None
+            and pid_running(orphan)
+            and orphan not in collect_descendants(self.child.pid, read_ppid_map())
+        )
+
+    def _fail(self, unmet: str) -> NoReturn:
+        pytest.fail(
+            f'verify-task (poll={self.child.poll()!r}) {unmet}; stderr: {self.stop()[-3000:]}'
         )
 
     def stop(self) -> str:
