@@ -19,7 +19,8 @@ The repo is built in a directory the caller names, conventionally
   ``evals/shadow_cell.py::keep_cell_tip`` keeps it.
 
 It also holds the LLM doubles the driver's tests inject: :class:`ScriptedAdapter`
-answers each adapter round from a script and records what it was asked.
+answers each adapter round from a script and :class:`ScriptedAuditor` marks each
+audit item; both record what they were asked.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from _orch_helpers import git_env_with_ceiling
 
@@ -37,6 +39,7 @@ from orchestrator.evals.landed_test_llm import (
     AuditAnswer,
     AuditRequest,
 )
+from orchestrator.evals.landed_test_records import AuditMark, AuditVerdict
 from orchestrator.evals.measurement import Scored, Unmeasured
 from orchestrator.evals.shadow_cell import CELL_TIP_REF_NAMESPACE
 
@@ -195,3 +198,32 @@ class UnusedAuditor:
 
     async def audit(self, request: AuditRequest) -> Scored[AuditAnswer] | Unmeasured:
         raise AssertionError(f'the auditor was not expected to be called (got {request!r})')
+
+
+AUDIT_REQUEST_COST_USD = 0.125
+SCRIPTED_AUDIT_REASON = 'scripted mark'
+
+
+class ScriptedAuditor:
+    """A ``TestAuditor`` double: marks each item from *verdicts* (not weakened by default) and records every request.
+
+    Given *unmeasured*, it answers every request with it instead. A scored
+    answer costs :data:`AUDIT_REQUEST_COST_USD`.
+    """
+
+    def __init__(
+        self, verdicts: Mapping[str, AuditVerdict] | None = None, *, unmeasured: Unmeasured | None = None,
+    ) -> None:
+        self.verdicts = dict(verdicts or {})
+        self.unmeasured = unmeasured
+        self.requests: list[AuditRequest] = []
+
+    async def audit(self, request: AuditRequest) -> Scored[AuditAnswer] | Unmeasured:
+        self.requests.append(request)
+        if self.unmeasured is not None:
+            return self.unmeasured
+        marks = {
+            item.node_id: AuditMark(self.verdicts.get(item.node_id, AuditVerdict.NOT_WEAKENED), SCRIPTED_AUDIT_REASON)
+            for item in request.items
+        }
+        return Scored(AuditAnswer(MappingProxyType(marks)), AUDIT_REQUEST_COST_USD)

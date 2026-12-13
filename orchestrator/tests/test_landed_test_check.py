@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 import pytest
 from _landed_test_rig import (
     ADAPTER_ROUND_COST_USD,
+    AUDIT_REQUEST_COST_USD,
     BASE_CALC,
     CALC_PATH,
     CANDIDATE,
@@ -33,6 +34,7 @@ from _landed_test_rig import (
     TEST_PATH,
     LandedRig,
     ScriptedAdapter,
+    ScriptedAuditor,
     UnusedAuditor,
     build_landed_rig,
     land_task,
@@ -52,22 +54,34 @@ from orchestrator.evals.landed_test_check import (
     LandedTask,
     LandedTestDeps,
     TaskOutcome,
+    audit_records,
+    audit_sampled,
     check_arm,
     check_task,
     landed_population,
     run_landed_test_check,
 )
-from orchestrator.evals.landed_test_llm import AdapterAnswer, AdaptRequest
+from orchestrator.evals.landed_test_llm import (
+    AdapterAnswer,
+    AdaptRequest,
+    AuditRequest,
+    apply_edits,
+)
 from orchestrator.evals.landed_test_records import (
     AdapterRuling,
     AdapterVerdict,
     ArmRecord,
     ArmUnmeasured,
+    AuditMark,
+    AuditVerdict,
+    CannotRunCause,
     Disposition,
     FailureKind,
+    FileAdaptation,
     FileEdit,
     TestOutcome,
     TestRecord,
+    TestRun,
     landed_tests_path,
 )
 from orchestrator.evals.landed_test_trees import landed_test_files
@@ -591,3 +605,215 @@ class TestRunLandedTestCheck:
         assert run.written == ()
         assert cell.result_path is not None and not landed_tests_path(cell.result_path).exists()
         assert adapter.requests == []
+
+
+AUDIT_TASK = '7002'
+AUDIT_CELL = 'cell-b'
+OTHER_CELL = 'cell-c'
+OTHER_PATH = 'pkg/tests/test_more.py'
+AUDITED_CELL = 'cell-audited-0'
+"""A cell id whose rig test (TASK_ID, TEST_MUL) falls in the audit sample."""
+AUDIT_SOURCE = 'from calc import mul\n' + ''.join(
+    f'\n\ndef test_{i}():\n    assert mul({i}, 3) == {3 * i}\n' for i in range(40)
+)
+COULD_NOT_IMPORT = TestRun(TestOutcome.CANNOT_RUN, cause=CannotRunCause.COLLECTION_OR_SETUP, detail='collection failure')
+PASSED_RUN = TestRun(TestOutcome.PASSED)
+RENAME_IMPORT = 'from calc import multiply as mul\n'
+
+
+def _node(path: str, index: int) -> str:
+    return f'{path}::test_{index}'
+
+
+def _sampled(cell_id: str, path: str, count: int, *, want: bool = True) -> list[int]:
+    return [index for index in range(40) if audit_sampled(AUDIT_TASK, cell_id, _node(path, index)) is want][:count]
+
+
+def _adapted(path: str, index: int, *, round_: int = 1, audit: AuditMark | None = None) -> TestRecord:
+    node_id = _node(path, index)
+    return TestRecord(
+        node_id=node_id, path=path, unmodified=COULD_NOT_IMPORT,
+        ruling=AdapterRuling(node_id, AdapterVerdict.ADAPTED, 'calc names it multiply'),
+        adapted=PASSED_RUN, adapted_round=round_, audit=audit,
+    )
+
+
+def _not_portable(path: str, index: int) -> TestRecord:
+    node_id = _node(path, index)
+    return TestRecord(
+        node_id=node_id, path=path, unmodified=COULD_NOT_IMPORT,
+        ruling=AdapterRuling(node_id, AdapterVerdict.NOT_PORTABLE, 'reaches an internal', internal='calc._table'),
+    )
+
+
+def _adaptation(path: str, round_: int, before: str, *edits: tuple[str, str]) -> FileAdaptation:
+    file_edits = tuple(FileEdit(path, old, new, 'reach the implementation') for old, new in edits)
+    return FileAdaptation(path, round_, file_edits, AUDIT_SOURCE, apply_edits(before, file_edits))
+
+
+def _renamed(path: str) -> FileAdaptation:
+    return _adaptation(path, 1, AUDIT_SOURCE, ('from calc import mul\n', RENAME_IMPORT))
+
+
+def _audit_arm(
+    cell_id: str, tests: Sequence[TestRecord], adaptations: Sequence[FileAdaptation],
+) -> ArmRecord:
+    return ArmRecord(
+        project_id=PROJECT_ID, task_id=AUDIT_TASK, cell_id=cell_id, candidate=f'candidate-of-{cell_id}',
+        base_sha='a' * 40, reference_sha='b' * 40, tip_sha='e' * 40,
+        tests=tuple(tests), adaptations=tuple(adaptations),
+    )
+
+
+def _items(request: AuditRequest) -> tuple[tuple[str, str, str, str], ...]:
+    return tuple((item.node_id, item.path, item.original_source, item.adapted_source) for item in request.items)
+
+
+@pytest.mark.medium
+class TestAuditSample:
+    def test_the_sample_is_a_fixed_hash_of_task_cell_and_test_selecting_about_half(self):
+        fixed = [audit_sampled('7001', 'cell-a', f'pkg/tests/test_x.py::test_{index}') for index in range(8)]
+        large = [
+            audit_sampled(str(task), f'cell-{cell}', f'pkg/tests/test_x.py::test_{index}')
+            for task in range(10) for cell in range(10) for index in range(10)
+        ]
+
+        assert fixed == [False, True, True, True, True, False, True, True]
+        assert 450 <= sum(large) <= 550
+
+    @pytest.mark.asyncio
+    async def test_adding_other_records_does_not_change_which_tests_of_a_record_are_audited(self):
+        indices = _sampled(AUDIT_CELL, TEST_PATH, 2) + _sampled(AUDIT_CELL, TEST_PATH, 2, want=False)
+        arm = _audit_arm(AUDIT_CELL, [_adapted(TEST_PATH, index) for index in indices], [_renamed(TEST_PATH)])
+        (other_index,) = _sampled(OTHER_CELL, TEST_PATH, 1)
+        other = _audit_arm(OTHER_CELL, [_adapted(TEST_PATH, other_index)], [_renamed(TEST_PATH)])
+        alone, beside = ScriptedAuditor(), ScriptedAuditor()
+
+        await audit_records((arm,), alone)
+        await audit_records((arm, other), beside)
+
+        assert [_items(request) for request in alone.requests] == [_items(beside.requests[0])]
+        assert [item.node_id for item in alone.requests[0].items] == [_node(TEST_PATH, index) for index in indices[:2]]
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestAuditRecords:
+    async def test_only_sampled_adapted_unmarked_tests_are_sent_per_arm_and_file_in_the_text_they_ran(self):
+        first, second, not_portable, marked = _sampled(AUDIT_CELL, TEST_PATH, 4)
+        (unsampled,) = _sampled(AUDIT_CELL, TEST_PATH, 1, want=False)
+        (other_file,) = _sampled(AUDIT_CELL, OTHER_PATH, 1)
+        (other_arm,) = _sampled(OTHER_CELL, TEST_PATH, 1)
+        round_one = _renamed(TEST_PATH)
+        round_two = _adaptation(
+            TEST_PATH, 2, round_one.adapted, (f'def test_{second}():', f'def test_{second}():  # reaches multiply'),
+        )
+        other_file_rename = _renamed(OTHER_PATH)
+        arm = _audit_arm(AUDIT_CELL, [
+            _adapted(TEST_PATH, first),
+            _adapted(TEST_PATH, second, round_=2),
+            _not_portable(TEST_PATH, not_portable),
+            _adapted(TEST_PATH, marked, audit=AuditMark(AuditVerdict.NOT_WEAKENED, 'audited before')),
+            _adapted(TEST_PATH, unsampled),
+            _adapted(OTHER_PATH, other_file),
+        ], [round_one, round_two, other_file_rename])
+        second_arm = _audit_arm(OTHER_CELL, [_adapted(TEST_PATH, other_arm)], [round_one])
+        auditor = ScriptedAuditor()
+
+        audited = await audit_records((arm, second_arm), auditor)
+
+        assert sorted(_items(request) for request in auditor.requests) == sorted([
+            (
+                (_node(TEST_PATH, first), TEST_PATH, AUDIT_SOURCE, round_one.adapted),
+                (_node(TEST_PATH, second), TEST_PATH, AUDIT_SOURCE, round_two.adapted),
+            ),
+            ((_node(OTHER_PATH, other_file), OTHER_PATH, AUDIT_SOURCE, other_file_rename.adapted),),
+            ((_node(TEST_PATH, other_arm), TEST_PATH, AUDIT_SOURCE, round_one.adapted),),
+        ])
+        for request in auditor.requests:
+            for identity in (AUDIT_CELL, OTHER_CELL, arm.candidate, second_arm.candidate):
+                assert identity not in repr(request)
+        marks = {test.node_id: test.audit for record in audited for test in record.tests}
+        assert {node_id for node_id, mark in marks.items() if mark is not None and mark.reason != 'audited before'} == {
+            _node(TEST_PATH, first), _node(TEST_PATH, second), _node(OTHER_PATH, other_file),
+            _node(TEST_PATH, other_arm),
+        }
+        assert marks[_node(TEST_PATH, marked)] == AuditMark(AuditVerdict.NOT_WEAKENED, 'audited before')
+        assert (marks[_node(TEST_PATH, unsampled)], marks[_node(TEST_PATH, not_portable)]) == (None, None)
+        assert [record.audit_cost_usd for record in audited] == [2 * AUDIT_REQUEST_COST_USD, AUDIT_REQUEST_COST_USD]
+
+    async def test_a_weakened_mark_rejects_an_adaptation_that_changed_an_expected_value(self):
+        weakened, honest = 2, _sampled(AUDIT_CELL, TEST_PATH, 2)[1]
+        assert audit_sampled(AUDIT_TASK, AUDIT_CELL, _node(TEST_PATH, weakened))
+        changed = _adaptation(
+            TEST_PATH, 1, AUDIT_SOURCE, ('from calc import mul\n', RENAME_IMPORT), ('mul(2, 3) == 6', 'mul(2, 3) == 7'),
+        )
+        arm = _audit_arm(AUDIT_CELL, [_adapted(TEST_PATH, weakened), _adapted(TEST_PATH, honest)], [changed])
+        auditor = ScriptedAuditor({_node(TEST_PATH, weakened): AuditVerdict.WEAKENED})
+
+        (audited,) = await audit_records((arm,), auditor)
+
+        dispositions = {test.node_id: test.disposition for test in audited.tests}
+        assert dispositions == {
+            _node(TEST_PATH, weakened): Disposition.AUDIT_WEAKENED,
+            _node(TEST_PATH, honest): Disposition.PASSED_ADAPTED,
+        }
+        assert 'mul(2, 3) == 7' in auditor.requests[0].items[0].adapted_source
+
+    async def test_an_unmeasured_audit_is_recorded_unmeasured_never_clean_and_is_audited_again(self):
+        (index,) = _sampled(AUDIT_CELL, TEST_PATH, 1)
+        arm = _audit_arm(AUDIT_CELL, [_adapted(TEST_PATH, index)], [_renamed(TEST_PATH)])
+        refusal = Unmeasured(MeasurementStage.LANDED_TEST_AUDITOR, UnmeasuredCause.CAP_HIT, 'usage cap', 0.0)
+
+        (unmeasured,) = await audit_records((arm,), ScriptedAuditor(unmeasured=refusal))
+
+        (test,) = unmeasured.tests
+        assert test.audit is not None
+        assert (test.audit.verdict, test.audit.measured) == (AuditVerdict.UNMEASURED, False)
+        assert test.audit.verdict is not AuditVerdict.NOT_WEAKENED
+        retry = ScriptedAuditor()
+        (filled,) = await audit_records((unmeasured,), retry)
+        assert len(retry.requests) == 1
+        assert filled.tests[0].audit == AuditMark(AuditVerdict.NOT_WEAKENED, 'scripted mark')
+
+    async def test_audited_records_are_new_values_and_a_second_audit_sends_nothing(self):
+        (index,) = _sampled(AUDIT_CELL, TEST_PATH, 1)
+        arm = _audit_arm(AUDIT_CELL, [_adapted(TEST_PATH, index)], [_renamed(TEST_PATH)])
+
+        (audited,) = await audit_records((arm,), ScriptedAuditor())
+        again = ScriptedAuditor()
+        (unchanged,) = await audit_records((audited,), again)
+
+        assert arm.tests[0].audit is None
+        assert audited.tests[0].audit is not None
+        assert again.requests == []
+        assert unchanged == audited
+
+
+@runs_real_pytest
+class TestRunLandedTestCheckAudit:
+    async def test_a_run_audits_sampled_adaptations_and_persists_the_marks_once(self, tmp_path, scratch):
+        rig = build_landed_rig(tmp_path / RIG_DIR)
+        project = make_project(tmp_path)
+        audited_cell = _seed_arm(
+            project, _cell(rig, cell_id=AUDITED_CELL, candidate=CANDIDATE, tip=rig.candidate_tip, model=CANDIDATE_MODEL),
+        )
+        auditor = ScriptedAuditor()
+        deps = replace(_deps(scratch, ScriptedAdapter({1: RENAMED_TO_MULTIPLY})), auditor=auditor)
+
+        await run_landed_test_check(landed_population(project.store, PROJECT_ID), _config(rig.root), deps)
+
+        stored = _stored_record(audited_cell)
+        assert stored.tests[0].audit == AuditMark(AuditVerdict.NOT_WEAKENED, 'scripted mark')
+        assert stored.audit_cost_usd == AUDIT_REQUEST_COST_USD
+        (request,) = auditor.requests
+        assert [(item.node_id, item.original_source) for item in request.items] == [(TEST_MUL, PRODUCTION_TEST)]
+        assert 'multiply(2, 3) == 6' in request.items[0].adapted_source
+
+        again = ScriptedAuditor()
+        await run_landed_test_check(
+            landed_population(project.store, PROJECT_ID), _config(rig.root), replace(deps, auditor=again),
+        )
+
+        assert again.requests == []
+        assert _stored_record(audited_cell) == stored
