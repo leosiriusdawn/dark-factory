@@ -12,6 +12,7 @@ forwarding to the wrong collaborator method fails.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -30,7 +31,7 @@ from _memory_mutations_fixtures import (
 
 from fused_memory.backends.mem0_client import split_managed_metadata
 from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.content_amend_contract import PARENT_CONTENT_AMEND_REFUSED
+from fused_memory.content_amend_contract import PARENT_CONTENT_AMEND_REFUSED, REDACTION_ADDS_TEXT
 from fused_memory.memory_metadata import SUPERSEDED_BY_METADATA_KEY, ParentHasChildrenError
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.scope import Scope
@@ -193,6 +194,29 @@ class TestServiceDelegateParity:
         assert via_direct['error_type'] == PARENT_CONTENT_AMEND_REFUSED
         for journal in (service_journal, direct_journal):
             assert await comparable_journal_rows(journal, 'update_memory') == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_a_parent_redaction_agrees_on_result_and_rows(
+        self, mock_config, build_memory_service, open_journal, escalators,
+    ):
+        (service, service_journal), (direct, direct_journal) = await _both_paths(
+            mock_config, build_memory_service, open_journal, _secret_family(),
+        )
+        redaction: dict[str, Any] = {
+            'memory_id': _DM_PARENT, 'project_id': 'proj',
+            'content': 'deploy uses token [REDACTED: api token] for the api',
+            'reason': 'remove leaked token', 'redaction': True, 'agent_id': 'curator-x',
+        }
+
+        via_service = await service.update_memory(**redaction)
+        via_direct = await direct.update_memory(**redaction)
+
+        assert via_service == via_direct
+        assert via_direct['status'] == 'updated'
+        service_rows = await comparable_journal_rows(service_journal, 'update_memory')
+        direct_rows = await comparable_journal_rows(direct_journal, 'update_memory')
+        assert service_rows == direct_rows
+        assert direct_rows[0][0]['params']['redaction'] is True
 
     @pytest.mark.asyncio
     async def test_hierarchy_reads_agree_and_journal_nothing(
@@ -967,3 +991,97 @@ class TestParentContentIsFrozen:
         assert refused['error_type'] == PARENT_CONTENT_AMEND_REFUSED
         assert refused['truncated'] is True
         mem0.update.assert_not_awaited()
+
+
+_SECRET = 'sk-FAKE-123'
+_SECRET_TEXT = f'deploy uses token {_SECRET} for the api'
+
+
+def _secret_family() -> dict[str, dict]:
+    """``_family()`` with a leaked secret in the parent's text."""
+    family = _family()
+    family[_DM_PARENT] = {**family[_DM_PARENT], 'data': _SECRET_TEXT}
+    return family
+
+
+def _warnings_naming(caplog, memory_id: str) -> list[logging.LogRecord]:
+    return [
+        record for record in caplog.records
+        if record.name == memory_mutations.logger.name
+        and record.levelno >= logging.WARNING
+        and memory_id in record.getMessage()
+    ]
+
+
+class TestRedactionEscape:
+    @pytest.mark.asyncio
+    async def test_a_marked_redaction_of_a_parent_lands_logged_without_its_pre_image(
+        self, family_store, caplog,
+    ):
+        family = await family_store(_secret_family())
+        redacted = 'deploy uses token [REDACTED: api token] for the api'
+
+        with caplog.at_level(logging.WARNING, logger=memory_mutations.logger.name):
+            result = await family.mutations.update_memory(
+                _DM_PARENT, project_id='proj', content=redacted,
+                reason='remove leaked token', redaction=True, agent_id='curator-x',
+            )
+
+        assert result['status'] == 'updated'
+        assert family.points.points[_DM_PARENT]['data'] == redacted
+        [warning] = _warnings_naming(caplog, _DM_PARENT)
+        assert _DM_CHILD_A in warning.getMessage()
+        assert _DM_CHILD_B in warning.getMessage()
+        rows = await family.update_rows()
+        [write_row], _ = rows
+        assert write_row['params']['redaction'] is True
+        assert 'content_before' not in json.dumps(rows, default=str)
+        assert _SECRET not in json.dumps(rows, default=str)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('memory_id', 'content'),
+        [
+            pytest.param(
+                _DM_PARENT, 'deploy uses token [REDACTED] for the api, verified working', id='parent',
+            ),
+            pytest.param(_DM_CHILD_A, 'child a, verified working', id='childless'),
+        ],
+    )
+    async def test_a_redaction_that_adds_text_is_refused(self, family_store, memory_id, content):
+        family = await family_store(_secret_family())
+
+        refused = await family.mutations.update_memory(
+            memory_id, project_id='proj', content=content, reason='x', redaction=True,
+        )
+
+        assert refused['error_type'] == REDACTION_ADDS_TEXT
+        assert refused['id'] == memory_id
+        assert family.points.writes == []
+        assert await family.update_rows() == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_an_unmarked_tail_cut_of_a_parent_lands(self, family_store):
+        family = await family_store(_secret_family())
+
+        result = await family.mutations.update_memory(
+            _DM_PARENT, project_id='proj', content='deploy uses token', reason='x', redaction=True,
+        )
+
+        assert result['status'] == 'updated'
+        assert family.points.points[_DM_PARENT]['data'] == 'deploy uses token'
+
+    @pytest.mark.asyncio
+    async def test_a_redaction_of_a_childless_record_lands_without_a_parent_warning(
+        self, family_store, caplog,
+    ):
+        family = await family_store(_secret_family())
+
+        with caplog.at_level(logging.WARNING, logger=memory_mutations.logger.name):
+            result = await family.mutations.update_memory(
+                _DM_CHILD_A, project_id='proj', content='child', reason='x', redaction=True,
+            )
+
+        assert result['status'] == 'updated'
+        assert family.points.points[_DM_CHILD_A]['data'] == 'child'
+        assert _warnings_naming(caplog, _DM_CHILD_A) == []
