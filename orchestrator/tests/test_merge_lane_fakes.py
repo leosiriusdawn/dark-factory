@@ -513,9 +513,13 @@ async def _raises_boom() -> None:
     raise RuntimeError('boom')
 
 
+async def _drive_returns_false() -> bool:
+    return False
+
+
 @contextlib.asynccontextmanager
 async def _lane_run(
-    run: Callable[[], Coroutine[Any, Any, None]] = _runs_until_cancelled,
+    run: Callable[[], Coroutine[Any, Any, object]] = _runs_until_cancelled,
 ) -> AsyncIterator[LaneRun]:
     """A ``LaneRun`` around a stand-in ``run()`` task; by default one that never ends."""
     task = asyncio.create_task(run())
@@ -637,6 +641,16 @@ class TestLaneRunReachesABarrier:
 
         assert raised.value.label == 'H under way'
         assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_harness_drive_that_returns_a_value_first_fails_naming_the_barrier(self):
+        barrier = asyncio.Event()
+        async with _lane_run(_drive_returns_false) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(LaneStoppedBeforeBarrier) as raised:
+                    await run.reaches(barrier, label='verify_started')
+
+        assert raised.value.label == 'verify_started'
 
     @pytest.mark.asyncio
     async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
