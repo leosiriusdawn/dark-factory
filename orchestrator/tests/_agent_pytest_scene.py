@@ -8,7 +8,6 @@ test process's interpreter: the interpreter of another checkout.
 from __future__ import annotations
 
 import asyncio
-import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -16,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from shared.agent_pytest_recording import with_agent_pytest_recording
 from shared.cli_invoke import SubprocessResult
 
 from orchestrator.agents.invoke import invoke_agent
@@ -101,17 +99,12 @@ def agent_spawn_env(record_dir: Path | None, monkeypatch: pytest.MonkeyPatch, cw
         return SubprocessResult(stdout='', stderr='canned failure', returncode=1, duration_ms=1)
 
     recording: dict[str, Any] = {} if record_dir is None else {'pytest_record_dir': record_dir}
-    try:
-        asyncio.run(
-            invoke_agent(
-                prompt='p', system_prompt='s', cwd=cwd, backend='claude', sandbox_modules=None,
-                runner=capture, **recording,
-            )
+    asyncio.run(
+        invoke_agent(
+            prompt='p', system_prompt='s', cwd=cwd, backend='claude', sandbox_modules=None,
+            runner=capture, **recording,
         )
-    except TypeError:
-        if record_dir is None:
-            raise
-        return with_agent_pytest_recording(os.environ, record_dir)
+    )
     return captured[0]
 
 

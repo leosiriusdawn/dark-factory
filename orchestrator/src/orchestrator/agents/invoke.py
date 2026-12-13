@@ -17,6 +17,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from shared.agent_pytest_recording import with_agent_pytest_recording
 from shared.claude_md_system_prompt import claude_md_dispatch
 from shared.cli_invoke import (
     AgentResult,
@@ -132,6 +133,7 @@ async def invoke_agent(
     *,
     setting_sources: list[str] | None = None,
     claude_md_in_system_prompt: bool = False,
+    pytest_record_dir: Path | None = None,
     runner: CliRunner = run_cli_subprocess,
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
@@ -175,7 +177,13 @@ async def invoke_agent(
     sandbox (see ``codex_exec_argv``).
     *runner* spawns every backend's CLI; tests inject one in place of
     ``run_cli_subprocess``.
+    *pytest_record_dir*, when set, makes every pytest session the agent runs
+    record into that dir (``shared.agent_pytest_recording``), whatever the
+    backend: each spawn's final env goes through
+    ``with_agent_pytest_recording``.
     """
+    if pytest_record_dir is not None:
+        runner = _recording_runner(runner, pytest_record_dir)
     if backend == 'claude':
         return await _invoke_claude_with_sandbox(
             prompt=prompt, system_prompt=system_prompt, cwd=cwd, model=model,
@@ -254,6 +262,28 @@ async def invoke_agent(
         )
     else:
         raise ValueError(f'Unknown backend: {backend!r}')
+
+
+def _recording_runner(runner: CliRunner, record_dir: Path) -> CliRunner:
+    async def run(
+        cmd: list[str],
+        cwd: Path,
+        env: dict[str, str],
+        *,
+        backend: str,
+        model: str,
+        timeout_seconds: float | None = None,
+        stdin_data: bytes | None = None,
+        wrap_argv: ArgvWrapper | None = None,
+        transcript: TranscriptWatch | None = None,
+    ) -> SubprocessResult:
+        return await runner(
+            cmd, cwd, with_agent_pytest_recording(env, record_dir),
+            backend=backend, model=model, timeout_seconds=timeout_seconds,
+            stdin_data=stdin_data, wrap_argv=wrap_argv, transcript=transcript,
+        )
+
+    return run
 
 
 def _sandbox_wrap(
