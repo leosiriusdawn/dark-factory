@@ -153,6 +153,21 @@ class JudgmentRecord:
             )
 
 
+def _judgment_record(row: sqlite3.Row) -> JudgmentRecord:
+    return JudgmentRecord(
+        key=ClaimKey(row['project_id'], row['note_id'], ClaimKind(row['kind']), row['subject']),
+        seen=row['seen'],
+        note_sha256=row['note_sha256'],
+        model=row['model'],
+        prompt_sha256=row['prompt_sha256'],
+        judged_at=datetime.fromisoformat(row['judged_at']),
+        verdict=None if row['verdict'] is None else ClaimVerdict(row['verdict']),
+        sentence=row['sentence'],
+        failure=row['failure'],
+        failure_detail=row['failure_detail'],
+    )
+
+
 @dataclass(frozen=True)
 class AmendmentRow:
     claim: AmendmentClaim
@@ -228,6 +243,11 @@ class OvertakenClaimsLedger:
                     record.failure_detail, _stamp(record.judged_at),
                 ),
             )
+
+    def run_judgments(self, run_id: str) -> tuple[JudgmentRecord, ...]:
+        """Every judgment *run_id* recorded, in the order it recorded them."""
+        rows = self._conn.execute('SELECT * FROM judgments WHERE run_id = ? ORDER BY id', (run_id,))
+        return tuple(_judgment_record(row) for row in rows)
 
     def latest_verdict(self, key: ClaimKey) -> PriorJudgment | None:
         """The newest verdict for *key*; a failed judgment is no verdict."""

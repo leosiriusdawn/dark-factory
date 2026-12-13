@@ -20,7 +20,7 @@ from typing import Any
 
 from fused_memory.config.schema import OvertakenClaimsConfig
 from fused_memory.maintenance.overtaken_claim_adjudicator import AdjudicatorIdentity
-from fused_memory.maintenance.overtaken_claim_calibration import KindStanding, WriteStanding
+from fused_memory.maintenance.overtaken_claim_calibration import KindStanding
 from fused_memory.maintenance.overtaken_claim_candidates import ClaimKind, ClaimVerdict
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 
@@ -33,9 +33,6 @@ UNCLEAR_SHARE_ANCHOR = 'overtaken-claims-unclear-share'
 OVERTAKEN_BAND_ANCHOR = 'overtaken-claims-overtaken-band'
 BACKLOG_ANCHOR = 'overtaken-claims-backlog'
 WRITES_WITHHELD_ANCHOR = 'overtaken-claims-writes-withheld'
-
-_WITHHOLDING_STANDINGS = frozenset({WriteStanding.IDENTITY_UNMATCHED, WriteStanding.UNCALIBRATED})
-
 
 @dataclass(frozen=True)
 class Alarm:
@@ -154,7 +151,7 @@ def writes_withheld_alarm(
     kind: ClaimKind, standing: KindStanding, identity: AdjudicatorIdentity, withheld: int,
 ) -> Alarm | None:
     """A kind switched on whose current identity no calibration record holds, and that withheld writes."""
-    if standing.standing not in _WITHHOLDING_STANDINGS or withheld < 1:
+    if not standing.withholds or withheld < 1:
         return None
     return Alarm(
         anchor=WRITES_WITHHELD_ANCHOR,

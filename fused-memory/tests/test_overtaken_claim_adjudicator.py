@@ -174,6 +174,10 @@ class TestTypedFailures:
                 {'id': 'c1', 'verdict': 'corrects', 'sentence': 's'},
                 {'id': 'c2', 'verdict': 'holds', 'sentence': 's'},
             ]), AdjudicationFailure.PARSE_FAILURE),
+            (_reply([
+                {'id': 'c1', 'verdict': 'overtaken', 'sentence': '  '},
+                {'id': 'c2', 'verdict': 'holds', 'sentence': 's'},
+            ]), AdjudicationFailure.PARSE_FAILURE),
         ],
     )
     @pytest.mark.asyncio

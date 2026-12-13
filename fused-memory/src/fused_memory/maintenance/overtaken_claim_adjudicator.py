@@ -317,6 +317,8 @@ def _entry_problem(entry: Any) -> str | None:
         return 'a field is not a string'
     if entry['verdict'] not in _VERDICT_WORDS:
         return f'{entry["verdict"]!r} is not a verdict word'
+    if not entry['sentence'].strip():
+        return 'the sentence is empty'
     return None
 
 

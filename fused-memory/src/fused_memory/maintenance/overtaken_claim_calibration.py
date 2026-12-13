@@ -152,6 +152,11 @@ class KindStanding:
     record: CalibrationRecord | None
     recorded_identities: tuple[AdjudicatorIdentity, ...] = ()
 
+    @property
+    def withholds(self) -> bool:
+        """The kind's writes are on, but no record holds the adjudicator's current identity."""
+        return self.standing in {WriteStanding.IDENTITY_UNMATCHED, WriteStanding.UNCALIBRATED}
+
 
 def write_standing(
     kind: ClaimKind,
