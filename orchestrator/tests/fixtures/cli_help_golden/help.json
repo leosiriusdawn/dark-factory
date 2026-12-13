@@ -553,6 +553,23 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "verify-cache report": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the observed tree."
+      ],
+      [
+        "--file-every-hours FLOAT RANGE",
+        "At most 10 defect tasks are filed per this many hours; the report's own window (24) when omitted.  [x>0]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "verify-cache status": {
     "options": [
       [

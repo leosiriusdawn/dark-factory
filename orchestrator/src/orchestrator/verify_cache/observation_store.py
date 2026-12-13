@@ -431,6 +431,14 @@ def _sub_directories(parent: Path) -> list[os.DirEntry[str]]:
 
 
 @dataclass(frozen=True)
+class StoredPass:
+    """One pass in the store: the run directory holding its record, and the record."""
+
+    directory: Path
+    record: PassRecord
+
+
+@dataclass(frozen=True)
 class ObservationStore:
     """The store's root: one sub-directory per audit run or observed pass, a detect's or an observed pass's holding its pass record."""
 
@@ -442,11 +450,19 @@ class ObservationStore:
     def write_record(self, run_dir: Path, record: PassRecord) -> None:
         atomic_write_text(run_dir / _RECORD_NAME, json.dumps(record.to_json(), indent=2) + '\n')
 
+    def passes(self) -> tuple[StoredPass, ...]:
+        """Every pass directory with its record, oldest pass first; a directory without one (a confirm's) is skipped."""
+        directories = [Path(entry.path) for entry in _sub_directories(self.root)]
+        found = [
+            StoredPass(directory, _read_record(directory / _RECORD_NAME))
+            for directory in directories
+            if (directory / _RECORD_NAME).is_file()
+        ]
+        return tuple(sorted(found, key=lambda stored: stored.record.started_at))
+
     def records(self) -> tuple[PassRecord, ...]:
         """Every pass directory's record, oldest pass first; a directory without one (a confirm's) is skipped."""
-        paths = [Path(entry.path) / _RECORD_NAME for entry in _sub_directories(self.root)]
-        found = [_read_record(path) for path in paths if path.is_file()]
-        return tuple(sorted(found, key=lambda record: record.started_at))
+        return tuple(stored.record for stored in self.passes())
 
     def prune(self, now: datetime) -> Pruned:
         """Remove every run directory last modified more than RETENTION before *now*, each on its own."""

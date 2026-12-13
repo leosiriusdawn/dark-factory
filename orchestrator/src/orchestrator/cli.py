@@ -25,6 +25,7 @@ from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
+from orchestrator.verify_cache.stage1_report_limits import FILE_EVERY_HOURS_DEFAULT, FILING_CAP
 from orchestrator.verify_cancel import (
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
@@ -609,6 +610,48 @@ def verify_cache_observed_pass_check_cmd():
     from orchestrator.verify_cache.observed_pass import run_check
 
     sys.exit(run_check(store_of(Path.cwd())))
+
+
+@verify_cache_group.command('report')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree.')
+@click.option('--file-every-hours', type=click.FloatRange(min=0, min_open=True), default=FILE_EVERY_HOURS_DEFAULT,
+              help=f'At most {FILING_CAP} defect tasks are filed per this many hours; '
+                   f'the report\'s own window ({FILE_EVERY_HOURS_DEFAULT:g}) when omitted.')
+def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float):
+    """Print the stage-1 report's four defect tables from the observation store, filing the first and the third.
+
+    plans/verify-result-cache-prd-a7-per-test.md A7.4. Every line is a '# ' comment naming no test.
+    Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
+    an unreachable task server or a filing already in progress is printed and exits 0.
+    """
+    from datetime import UTC, datetime
+
+    from shared.project_layout import CheckoutRootError, main_checkout_of
+
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.stage1_report import (
+        EXIT_COULD_NOT_READ,
+        ReportInputs,
+        run_report,
+    )
+
+    tree = Path(config.project_root)
+    try:
+        main_checkout = main_checkout_of(tree)
+    except CheckoutRootError as exc:
+        say(f'could not read what the passes wrote: no main checkout for {tree}: {exc}')
+        sys.exit(EXIT_COULD_NOT_READ)
+    inputs = ReportInputs(
+        tree=tree,
+        store=store_of(tree),
+        main_checkout=main_checkout,
+        base_url=config.fused_memory.url,
+        file_every_hours=file_every_hours,
+        now=datetime.now(UTC),
+        home=Path.home(),
+    )
+    sys.exit(asyncio.run(run_report(inputs)))
 
 
 @verify_cache_group.command('record-run')
