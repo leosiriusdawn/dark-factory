@@ -32,7 +32,7 @@ from _fm_helpers import extract_params
 from _graph_access_fake import FakeGraphAccess
 from _width_guards import empty_registry_guard
 
-from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.graphiti_client import GraphitiBackend, IdentityCaller
 from fused_memory.utils.validation import PathShapedProjectIdError
 
 _PATH_SHAPED = '-home-leo-src-x'
@@ -264,6 +264,7 @@ _POSITIVE_PATH_COVERED = frozenset({
     'search_nodes',
     'build_communities',
     'identity_locks',
+    'bounded_identity_locks',
 })
 
 
@@ -444,15 +445,20 @@ class TestCompletenessSweep:
 
 
 class TestIdentityLocksSkipsPathShapedIds:
-    """identity_locks drops a path-shaped id and holds its canonical siblings (task 13035)."""
+    """identity_locks and bounded_identity_locks drop a path-shaped id and hold its
+    canonical siblings (task 13035)."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('hold', [
+        lambda backend, ids: backend.identity_locks(ids, timeout=None),
+        lambda backend, ids: backend.bounded_identity_locks(ids, caller=IdentityCaller.INTERACTIVE),
+    ], ids=['identity_locks', 'bounded_identity_locks'])
     async def test_a_path_shaped_id_is_skipped_while_its_sibling_is_held(
-        self, mock_config, make_backend,
+        self, mock_config, make_backend, hold,
     ):
         backend = make_backend(mock_config)
 
-        async with backend.identity_locks([_PATH_SHAPED, 'know-live'], timeout=None):
+        async with hold(backend, [_PATH_SHAPED, 'know-live']):
             assert backend.identity_lock_held('know_live') is True
 
         assert backend._identity_lock_for('know_live').locked() is False

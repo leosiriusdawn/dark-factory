@@ -12,6 +12,8 @@ Cross-process contention is in test_identity_lock_cross_process.py.
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 
 import pytest
@@ -19,7 +21,7 @@ from _fm_helpers import identity_lock_held_by_another_task
 from _width_guards import empty_registry_guard
 from shared.testing_virtual_clock import virtual_clock_test
 
-from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.graphiti_client import GraphitiBackend, IdentityCaller
 from fused_memory.backends.identity_holds import (
     default_namespace,
     find_holder,
@@ -450,6 +452,126 @@ class TestMultiGroupAcquisition:
             async with backend.identity_locks(['-home-leo-src-x', 'know-live'], timeout=1.0):
                 assert try_hold(hold_name(default_namespace(), 'know_live')) is None
                 _assert_free_host_wide('-home-leo-src-x')
+
+
+
+_BOUND_LEAF = {
+    IdentityCaller.INTERACTIVE: 'acquire_timeout_seconds',
+    IdentityCaller.MAINTENANCE: 'maintenance_acquire_timeout_seconds',
+}
+_OVERRUN_PREFIX = 'identity_hold_overrun: '
+
+
+def _overrun_records(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
+    return [
+        json.loads(record.getMessage().removeprefix(_OVERRUN_PREFIX))
+        for record in caplog.records
+        if record.getMessage().startswith(_OVERRUN_PREFIX)
+    ]
+
+
+class TestBoundedIdentityLocks:
+    """bounded_identity_locks(group_ids, *, caller): the caller class picks the bound,
+    read live from the backend's config on every call."""
+
+    @staticmethod
+    async def _refused_after(backend: GraphitiBackend, caller: IdentityCaller) -> float:
+        async with identity_lock_held_by_another_task(backend, 'g1'):
+            with pytest.raises(IdentityLockBusy) as exc_info:
+                async with backend.bounded_identity_locks(['g1'], caller=caller):
+                    pass
+        return exc_info.value.waited_s
+
+    @virtual_clock_test
+    async def test_interactive_refuses_after_the_interactive_bound(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        mock_config.identity_lock.acquire_timeout_seconds = 0.5
+        mock_config.identity_lock.maintenance_acquire_timeout_seconds = _HANG_GUARD_S * 2
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            waited = await self._refused_after(backend, IdentityCaller.INTERACTIVE)
+
+        assert waited == pytest.approx(0.5)
+
+    @virtual_clock_test
+    async def test_maintenance_refuses_after_the_maintenance_bound(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        mock_config.identity_lock.maintenance_acquire_timeout_seconds = 2.0
+        mock_config.identity_lock.acquire_timeout_seconds = _HANG_GUARD_S * 2
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            waited = await self._refused_after(backend, IdentityCaller.MAINTENANCE)
+
+        assert waited == pytest.approx(2.0)
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('caller', list(_BOUND_LEAF))
+    async def test_the_bound_is_read_live_per_call(self, mock_config, make_backend, caller):
+        backend = make_backend(mock_config)
+        leaf = _BOUND_LEAF[caller]
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            setattr(mock_config.identity_lock, leaf, 0.25)
+            first = await self._refused_after(backend, caller)
+            setattr(mock_config.identity_lock, leaf, 0.75)
+            second = await self._refused_after(backend, caller)
+
+        assert (first, second) == (pytest.approx(0.25), pytest.approx(0.75))
+
+    @virtual_clock_test
+    async def test_the_queue_worker_is_refused_before_anything_is_held(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with pytest.raises(ValueError, match='queue_worker'):
+                async with backend.bounded_identity_locks(['g1'], caller=IdentityCaller.QUEUE_WORKER):
+                    pass
+
+        assert backend.identity_lock_held('g1') is False
+        assert backend._identity_lock_for('g1').locked() is False
+        _assert_free_host_wide('g1')
+
+    @virtual_clock_test
+    async def test_a_maintenance_hold_over_budget_logs_one_overrun_on_release(
+        self, mock_config, make_backend, caplog,
+    ):
+        backend = make_backend(mock_config)
+        mock_config.identity_lock.maintenance_max_hold_seconds = 1.0
+
+        with caplog.at_level(logging.WARNING):
+            async with asyncio.timeout(_HANG_GUARD_S):
+                async with backend.bounded_identity_locks(['g1'], caller=IdentityCaller.MAINTENANCE):
+                    await asyncio.sleep(2.0)
+
+        (overrun,) = _overrun_records(caplog)
+        assert overrun['groups'] == ['g1']
+        assert isinstance(overrun['held_s'], float) and overrun['held_s'] > 1.0
+        assert overrun['max_hold_s'] == 1.0
+        assert overrun['pid'] == os.getpid()
+
+    @virtual_clock_test
+    @pytest.mark.parametrize(('caller', 'held_s'), [
+        (IdentityCaller.MAINTENANCE, 0.5),
+        (IdentityCaller.INTERACTIVE, 2.0),
+    ])
+    async def test_no_overrun_under_budget_or_for_an_interactive_hold(
+        self, mock_config, make_backend, caplog, caller, held_s,
+    ):
+        backend = make_backend(mock_config)
+        mock_config.identity_lock.maintenance_max_hold_seconds = 1.0
+
+        with caplog.at_level(logging.WARNING):
+            async with asyncio.timeout(_HANG_GUARD_S):
+                async with backend.bounded_identity_locks(['g1'], caller=caller):
+                    await asyncio.sleep(held_s)
+
+        assert _overrun_records(caplog) == []
 
 
 def test_identity_lock_busy_requires_its_holder() -> None:

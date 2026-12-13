@@ -76,7 +76,7 @@ _HOLDERS = [
 @pytest.fixture
 def service(build_memory_service, mock_config):
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-    install_identity_mocks(injected_backends(svc).graphiti)
+    install_identity_mocks(injected_backends(svc).graphiti, config=svc.config)
     injected_backends(svc).graphiti.merge_entities = AsyncMock(return_value={'merged': True})
     injected_backends(svc).graphiti.rename_entity_node = AsyncMock(return_value={'renamed': True})
     injected_backends(svc).graphiti.delete_entity = AsyncMock(return_value={'deleted_uuid': 'n1'})

@@ -69,7 +69,7 @@ def service(build_memory_service, mock_config, known_projects):
     injected_backends(svc).graphiti._mint_entity_node = AsyncMock(return_value='uuid-new')
     injected_backends(svc).graphiti.ensure_entity_node = AsyncMock(return_value='uuid-unreached')
     injected_backends(svc).graphiti.merge_entities = AsyncMock()
-    install_identity_mocks(injected_backends(svc).graphiti)
+    install_identity_mocks(injected_backends(svc).graphiti, config=svc.config)
     return svc
 
 
@@ -428,9 +428,9 @@ class TestEntityMintStormAlarm:
         return {_PROJECT: '/tmp/df-root'}
 
     @pytest.fixture
-    def graphiti(self):
+    def graphiti(self, mock_config):
         """Every exact-name pre-read answers no match, so every call mints."""
-        return graph_double()
+        return graph_double(config=mock_config)
 
     @pytest.fixture
     def stormy(self, mock_config, graphiti, known_projects, monkeypatch):
