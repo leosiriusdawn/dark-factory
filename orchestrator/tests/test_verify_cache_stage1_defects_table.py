@@ -34,10 +34,10 @@ from orchestrator.verify_cache.defect_filing import ChildReadSite, CodeSite, Def
 from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableRow,
-    LibraryPackage,
     defects_table,
 )
 from orchestrator.verify_cache.stage1.passes import ReadPasses, read_store
+from orchestrator.verify_cache.stage1.sites import site_text
 
 THING_READ = FunctionId('orchestrator/src/orchestrator/x.py', 'Thing.read', 10)
 OTHER = FunctionId('orchestrator/src/orchestrator/y.py', 'other', 3)
@@ -149,6 +149,7 @@ class TestSiteRule:
         records = (observed_test(T, children=(child(THING_READ, accesses=(reach,)),)),)
         [row] = _table(store, tree, home, records)
         assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert row.site_text == site_text(THING_READ)
         assert not row.home_only
 
     def test_a_package_load_is_a_library_row_that_is_not_fileable(
@@ -160,7 +161,8 @@ class TestSiteRule:
             observed_load(owner, T, accesses=(path_access('/srv/yaml.conf', Row.UNLISTED_OUTSIDE_PATH, owner),)),
         )
         [row] = _table(store, tree, home, records)
-        assert row.site == LibraryPackage('yaml')
+        assert row.site == owner
+        assert row.site_text == site_text(owner)
         assert not row.fileable
         assert row.unfileable_reason is not None
         assert 'library package' in row.unfileable_reason
