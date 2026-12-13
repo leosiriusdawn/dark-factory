@@ -7,6 +7,7 @@ candidate whose restored hold waits for a start.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -14,6 +15,7 @@ from typing import NamedTuple
 import pytest
 from _task_store_session import AppliedWritesTaskStoreSession
 from shared.psi import PsiSample
+from shared.scheduler_state import SchedulerStateSnapshot
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
     ReserveClock,
@@ -274,3 +276,33 @@ class TestEveryGateStillApplies:
         assert await rig.start(DispatchScope.MAIN_HEALTH_FIX) == '30'
 
         assert rig.scheduler.lock_table.held_modules('90') == held
+
+
+class TestTheSnapshotListsTheMembers:
+    async def test_get_scheduler_state_lists_the_waiting_members_in_start_order(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = _rig(tmp_path, [_row('90'), _row('91'), _row('92')])
+        younger = _T0 + timedelta(minutes=5)
+        rig.member('91', younger)
+        rig.member('90', _T0)
+        rig.scheduler.restore_hold(
+            '92', sorted(rig.keys('92')), reason='recovered_merge',
+            kind=RestoredHoldKind.RECOVERED_REQUEST,
+        )
+        rig.scheduler.finish_startup()
+
+        expected = [
+            {'task_id': '90', 'kind': 'waiting_for_start', 'waiting_since': _T0.isoformat()},
+            {'task_id': '91', 'kind': 'waiting_for_start', 'waiting_since': younger.isoformat()},
+        ]
+        assert [entry.model_dump() for entry in rig.scheduler.get_state_snapshot().start_first_queue] == expected
+
+        await rig.scheduler.flush_state_snapshot()
+        served = SchedulerStateSnapshot.from_json(
+            json.loads((tmp_path / 'scheduler_state.json').read_text()),
+        )
+        assert [entry.model_dump() for entry in served.start_first_queue] == expected
+
+        assert await rig.start() == '90'
+        assert [entry.task_id for entry in rig.scheduler.get_state_snapshot().start_first_queue] == ['91']
