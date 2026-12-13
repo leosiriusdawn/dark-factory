@@ -578,6 +578,27 @@ class TestKeyHeld:
         assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 5.0)
         assert (figure.passes, figure.merge_verifies, figure.unreadable) == (1, 1, ())
         assert figure.rule_version == RULE_VERSION
+        assert figure.not_yet_keyed == 0
+
+    def test_a_merge_verify_not_yet_keyed_beside_a_compared_one_is_counted_not_yet_keyed(self) -> None:
+        record = _record({H0: KeyedTree({T1: _keys('k0')}), A: KeyedTree({T1: _keys('k0')})}, {T1: 2.0})
+
+        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+
+        assert (figure.merge_verifies, figure.not_yet_keyed) == (1, 1)
+
+    def test_a_merge_verify_after_a_tree_not_yet_keyed_waits_for_it_rather_than_comparing_across_it(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k0')}), A: KeyedTree({T1: _keys('k0')}), L1: KeyedTree({T1: _keys('k1')})},
+            {T1: 2.0},
+        )
+
+        figure = _measured(
+            key_held([KeyedWindow(_window('p1', H0, A, B, L1), record)], KeyVariant.NARROW), KeyHeldFigure,
+        )
+
+        assert _tally(figure.held.modules[MODULE]) == (1, 1, 2.0, 2.0)
+        assert (figure.merge_verifies, figure.not_yet_keyed) == (1, 2)
 
     def test_each_merge_verify_is_compared_with_the_previous_tree_of_its_window(self) -> None:
         record = _record(
@@ -683,7 +704,25 @@ class TestSameKeyDifferentInputs:
         assert set(figure.by_field) == {'executed'}
         assert _tally(figure.by_field['executed'].modules[MODULE]) == (1, 3, 2.0, 10.0)
         assert _tally(figure.any_field.modules[MODULE]) == (1, 3, 2.0, 10.0)
-        assert figure.passes == 1
+        assert (figure.passes, figure.not_yet_keyed) == (1, 0)
+
+    def test_a_comparison_not_yet_made_beside_a_made_one_is_counted_not_yet_keyed(self) -> None:
+        made = _record(
+            {H0: KeyedTree({T1: _keys('k1')}), H1: KeyedTree({T1: _keys('k1')})},
+            {T1: 2.0},
+            next_pass_differs={T1: ('executed',)},
+        )
+        waiting = _record({H1: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
+        windows = [
+            KeyedWindow(_window('p1', H0, next_head=H1), made),
+            KeyedWindow(_window('p2', H1, next_head=L1), waiting),
+        ]
+
+        figure = _measured(
+            same_key_different_inputs(windows, KeyVariant.NARROW, SampleKind.CONSECUTIVE_PASSES), SameKeyFigure,
+        )
+
+        assert (figure.passes, figure.not_yet_keyed) == (1, 1)
 
     def test_the_second_run_is_its_own_sample(self) -> None:
         record = _record(
@@ -1087,6 +1126,16 @@ class TestStateLines:
         assert isinstance(figures.key_held[KeyVariant.NARROW], NotYetKeyed)
         body = _figure_sections(figures)[f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key']
         assert _carries(body, STATE_TEXT[SectionState.NOT_YET_KEYED])
+
+    def test_a_measured_figure_whose_work_remains_prints_how_much(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+
+        figures = _figures(two.scene, _limits(units=3))
+
+        held = _measured(figures.key_held[KeyVariant.NARROW], KeyHeldFigure)
+        assert held.not_yet_keyed == 2
+        body = _figure_sections(figures)[f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key']
+        assert _carries(body, f'{STATE_TEXT[SectionState.NOT_YET_KEYED]}: 2 merge verifies')
 
     def test_an_unreadable_runs_db_prints_input_unreadable_naming_it(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)

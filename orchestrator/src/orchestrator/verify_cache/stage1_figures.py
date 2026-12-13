@@ -220,7 +220,9 @@ class KeyedWindow:
 @dataclass(frozen=True)
 class KeyHeldFigure:
     """How often a sampled test's key held at a merge verify: equal to its key at the window's previous readable
-    tree. *on_widest* is the share of those compared that reach a fall-back place at the merge verify."""
+    tree. *on_widest* is the share of those compared that reach a fall-back place at the merge verify.
+    *not_yet_keyed* counts the merge verifies not compared yet because they, or a tree before them in their window,
+    are not yet keyed; none is compared across a tree not yet keyed."""
 
     variant: KeyVariant
     held: ModuleShares
@@ -229,28 +231,33 @@ class KeyHeldFigure:
     merge_verifies: int
     unreadable: tuple[str, ...]
     rule_version: int
+    not_yet_keyed: int
 
 
 def key_held(records: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigure | FigureState:
     held: list[_Counted] = []
     widest: list[_Counted] = []
     contributing: list[KeyedPass] = []
-    merge_verifies = 0
+    merge_verifies = not_yet_keyed = 0
     unreadable: dict[str, None] = {}
-    any_verify = due = False
+    any_verify = False
     for keyed in records:
         previous: KeyedTree | None = None
-        compared_here = False
+        waiting = compared_here = False
         for ref in keyed.window.trees:
-            any_verify = any_verify or ref.role is TreeRole.MERGE_VERIFY
+            is_verify = ref.role is TreeRole.MERGE_VERIFY
+            any_verify = any_verify or is_verify
             found = _keyed(keyed.record, ref)
             if found is None:
-                due = True
+                not_yet_keyed += is_verify
+                previous, waiting = None, True
                 continue
             if isinstance(found, UnreadableTree):
                 unreadable[found.reason] = None
                 continue
-            if ref.role is TreeRole.MERGE_VERIFY and previous is not None:
+            if is_verify and previous is None and waiting:
+                not_yet_keyed += 1
+            if is_verify and previous is not None:
                 assert keyed.record is not None
                 seconds = keyed.record.sample.tests
                 both = [test for test in found.tests if test in previous.tests]
@@ -261,17 +268,19 @@ def key_held(records: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigu
                 widest.extend(_Counted(test, seconds[test], bool(found.tests[test].places)) for test in both)
                 merge_verifies += bool(both)
                 compared_here = compared_here or bool(both)
-            previous = found
+            previous, waiting = found, False
         if compared_here:
             assert keyed.record is not None
             contributing.append(keyed.record)
     if not any_verify:
         return Unproduced('a merge verify in the window of a usable observed pass')
     if not held:
-        return NotYetKeyed() if due else InputUnreadable('the merge-verified trees', _no_comparison(unreadable))
+        if not_yet_keyed:
+            return NotYetKeyed()
+        return InputUnreadable('the merge-verified trees', _no_comparison(unreadable))
     return KeyHeldFigure(
         variant, _shares(held, contributing), _shares(widest, contributing), len(contributing), merge_verifies,
-        tuple(unreadable), contributing[0].rule_version,
+        tuple(unreadable), contributing[0].rule_version, not_yet_keyed,
     )
 
 
@@ -294,7 +303,8 @@ class SampleKind(StrEnum):
 @dataclass(frozen=True)
 class SameKeyFigure:
     """Sampled tests whose key held while their observed inputs differed, by the field that differed: between a
-    pass and the next one at their two heads, or between a pass's first and second run. Nothing is marked or filed."""
+    pass and the next one at their two heads, or between a pass's first and second run. Nothing is marked or filed.
+    *not_yet_keyed* counts the passes whose comparison is not made yet."""
 
     variant: KeyVariant
     kind: SampleKind
@@ -302,6 +312,7 @@ class SameKeyFigure:
     by_field: Mapping[str, ModuleShares]
     passes: int
     rule_version: int
+    not_yet_keyed: int
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'by_field', MappingProxyType(dict(self.by_field)))
@@ -331,17 +342,17 @@ def same_key_different_inputs(
         return Unproduced(_SAME_KEY_SOURCES[kind])
     compared: list[_Compared] = []
     contributing: list[KeyedPass] = []
-    due = False
+    not_yet_keyed = 0
     for keyed in candidates:
         found = _compare(keyed, variant, kind)
         if found is None:
-            due = True
+            not_yet_keyed += 1
         elif found:
             assert keyed.record is not None
             compared.extend(found)
             contributing.append(keyed.record)
     if not compared:
-        return NotYetKeyed() if due else InputUnreadable('the keyed heads', 'no sampled test was keyed at both')
+        return NotYetKeyed() if not_yet_keyed else InputUnreadable('the keyed heads', 'no sampled test was keyed at both')
     fields = sorted({name for one in compared if one.same_key for name in one.fields})
     return SameKeyFigure(
         variant,
@@ -353,6 +364,7 @@ def same_key_different_inputs(
         },
         len(contributing),
         contributing[0].rule_version,
+        not_yet_keyed,
     )
 
 
@@ -772,6 +784,7 @@ def _key_held_lines(figure: KeyHeldFigure) -> Iterator[str]:
     yield from _share_lines('on the widest key', figure.on_widest)
     if figure.unreadable:
         yield f'  merge-verified trees that could not be read: {len(figure.unreadable)}'
+    yield from _not_yet_keyed_line(figure.not_yet_keyed, 'merge verifies')
 
 
 def _same_key_lines(figure: SameKeyFigure) -> Iterator[str]:
@@ -779,6 +792,7 @@ def _same_key_lines(figure: SameKeyFigure) -> Iterator[str]:
     yield from _share_lines('same key, an input differed', figure.any_field)
     for name, shares in figure.by_field.items():
         yield from _share_lines(f'same key, {name} differed', shares)
+    yield from _not_yet_keyed_line(figure.not_yet_keyed, 'comparisons')
 
 
 def _blocked_lines(figure: BlockedAtLoadFigure) -> Iterator[str]:
@@ -823,8 +837,13 @@ def _landings_lines(figure: LandingsFigure) -> Iterator[str]:
             )
             yield f'    added {_place_text(added.place)}: {reaching}'
         yield from (f'    removed {_place_text(place)}' for place in landing.removed)
-    if figure.not_yet_keyed:
-        yield f'  {STATE_TEXT[SectionState.NOT_YET_KEYED]}: {figure.not_yet_keyed} landings'
+    yield from _not_yet_keyed_line(figure.not_yet_keyed, 'landings')
+
+
+def _not_yet_keyed_line(count: int, what: str) -> Iterator[str]:
+    """A measured figure's work still remaining, so a partial figure is never printed as complete (INV-11)."""
+    if count:
+        yield f'  {STATE_TEXT[SectionState.NOT_YET_KEYED]}: {count} {what}'
 
 
 def _place_text(place: Place) -> str:

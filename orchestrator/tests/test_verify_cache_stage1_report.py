@@ -307,13 +307,13 @@ class TestStates:
         assert record['read']['tables_pass'] is None
         assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS}
         for name in ('table_1', 'table_2', 'table_3', 'table_4'):
-            assert record['sections'][name] == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0}
+            assert record['sections'][name] == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0, 'not_yet_keyed': None}
         for name in FIGURE_SECTIONS:
             assert record['sections'][name]['state'] == 'could_not_read', name
         assert record['keying']['state'] == 'could_not_read'
         assert not keyed_directory(layout.checkout).exists()
         assert record['sections']['failed_unobserved_too'] == {
-            'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': None,
+            'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': None, 'not_yet_keyed': None,
         }
         filing = record['filing']
         assert filing['attempted'] is False
@@ -854,7 +854,7 @@ class TestRunRecord:
         assert record['read']['tables_pass'] == str(usable)
         assert record['read']['unknown_seconds'] == []
         table_1 = record['sections']['table_1']
-        assert table_1 == {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': 2.0}
+        assert table_1 == {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': 2.0, 'not_yet_keyed': None}
         assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS}
         assert record['sections']['table_4']['state'] == 'input_unreadable'
         filing = record['filing']
@@ -885,13 +885,13 @@ class TestRunRecord:
         )
         observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T, seconds=2.0, accesses=reads),)}))
         await _report(layout, server_url, capsys)
-        assert _last_run(layout)['sections']['table_1'] == {'state': 'measured', 'rows': 2, 'tests': 1, 'seconds': 2.0}
+        assert _last_run(layout)['sections']['table_1'] == {'state': 'measured', 'rows': 2, 'tests': 1, 'seconds': 2.0, 'not_yet_keyed': None}
 
     @pytest.mark.parametrize(
         ('arrange', 'expected'),
         [
-            (_measured_pass, {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': None}),
-            (_an_empty_store, {'state': 'no_producer', 'rows': 0, 'tests': 0, 'seconds': None}),
+            (_measured_pass, {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': None, 'not_yet_keyed': None}),
+            (_an_empty_store, {'state': 'no_producer', 'rows': 0, 'tests': 0, 'seconds': None, 'not_yet_keyed': None}),
         ],
         ids=['measured', 'no-producer'],
     )
@@ -1153,6 +1153,28 @@ class TestFigures:
             'events': 'measured',
             'failure': None,
         }
+
+    async def test_a_partly_keyed_figure_prints_and_records_how_many_merge_verifies_remain(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene = _keyed_scene(layout, runs_db=False)
+        later = FixtureRepo(layout.checkout, layout.lane).commit_on_main({'docs/l2.txt': 'l2\n'}, 'L2')
+        scene.runs_db.parent.mkdir(parents=True, exist_ok=True)
+        write_merge_verifies(scene.runs_db, [
+            MergeVerifyRow(STARTED + timedelta(hours=1), scene.landed),
+            MergeVerifyRow(STARTED + timedelta(hours=2), later),
+        ])
+        head_and_first_verify = KeyingLimits(2, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)
+
+        await run_report(replace(_inputs(layout, server_url), keying=head_and_first_verify))
+
+        held = _section(capsys.readouterr().out.splitlines(), f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key')
+        assert any(f'{STATE_TEXT[SectionState.NOT_YET_KEYED]}: 1 merge verifies' in line for line in held), held
+        sections = _last_run(layout)['sections']
+        assert sections[f'key_held_{KeyVariant.NARROW}']['state'] == 'measured'
+        assert sections[f'key_held_{KeyVariant.NARROW}']['not_yet_keyed'] == 1
+        assert sections['landings']['not_yet_keyed'] == 0
+        assert sections['table_1']['not_yet_keyed'] is None
 
     async def test_the_figures_file_nothing(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],

@@ -456,15 +456,23 @@ def _filed_lines(filed: Filed) -> Iterator[str]:
 
 @dataclass(frozen=True)
 class SectionRecord:
-    """A section's state, rows and distinct tests, and their seconds; None tests or seconds were not measured."""
+    """A section's state, rows and distinct tests, and their seconds; None tests or seconds were not measured.
+    *not_yet_keyed* is a measured figure's work still remaining, None for a section that keys nothing."""
 
     state: SectionState
     rows: int
     tests: int | None
     seconds: float | None
+    not_yet_keyed: int | None = None
 
     def to_json(self) -> dict[str, object]:
-        return {'state': self.state.value, 'rows': self.rows, 'tests': self.tests, 'seconds': self.seconds}
+        return {
+            'state': self.state.value,
+            'rows': self.rows,
+            'tests': self.tests,
+            'seconds': self.seconds,
+            'not_yet_keyed': self.not_yet_keyed,
+        }
 
 
 @dataclass(frozen=True)
@@ -681,7 +689,19 @@ def _figure_sections(figures: Figures | FiguresNotMeasured) -> dict[str, Section
         'load_records': figures.load_records,
         'landings': figures.landings,
     }
-    return {name: SectionRecord(section_state(figure), _figure_rows(figure), None, None) for name, figure in named.items()}
+    return {
+        name: SectionRecord(section_state(figure), _figure_rows(figure), None, None, _not_yet_keyed(figure))
+        for name, figure in named.items()
+    }
+
+
+def _not_yet_keyed(figure: object) -> int | None:
+    """The work a measured figure still has to key; None for a figure that does not count it."""
+    match figure:
+        case KeyHeldFigure(not_yet_keyed=count) | SameKeyFigure(not_yet_keyed=count) | LandingsFigure(not_yet_keyed=count):
+            return count
+        case _:
+            return None
 
 
 def _figure_rows(figure: object) -> int:
