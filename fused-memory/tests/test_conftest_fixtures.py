@@ -551,16 +551,16 @@ class TestMakeBackendOverFakeGraphiti:
         )
         assert backend.registered_graph_ids == frozenset({'reg_a'})
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_backend_holds_its_own_identity_lock(
         self, mock_config, make_backend_over_fake_graphiti,
     ):
         backend = make_backend_over_fake_graphiti(mock_config, FakeGraphitiClient())
 
-        async with backend.identity_lock('g', timeout=None):
+        async with asyncio.timeout(5), backend.identity_lock('g', timeout=None):
             assert backend.identity_lock_held('g') is True
             with pytest.raises(IdentityLockReentry):
-                async with backend.identity_lock('g', timeout=None):
+                async with backend.identity_lock('g', timeout=0.05):
                     pass
 
         assert backend.identity_lock_held('g') is False
