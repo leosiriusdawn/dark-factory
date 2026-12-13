@@ -16,11 +16,14 @@ from unittest.mock import AsyncMock
 import pytest
 from _briefing_helpers import _result, answering_by_tool, memory_transport
 from _related_tasks_helpers import (
+    fact_entry,
     landed_files_reply,
     landed_task,
     similar_hit,
     similar_tasks_reply,
+    task_facts_reply,
 )
+from shared.project_id import normalize_project_id
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.memory_recall import MEMORY_CONTEXT_CAVEAT
@@ -30,6 +33,7 @@ from orchestrator.agents.related_tasks import (
     SIMILAR_TASKS_LABEL,
 )
 from orchestrator.agents.review_briefing import ChangedFile, ReviewChange, ReviewSubject
+from orchestrator.agents.steward_digest import EarlierAttempts
 from orchestrator.scope_drift import ScopeBoundary, build_scope_drift_report
 
 TASK_STORE_TOOLS = ('get_task_facts', 'search_tasks', 'find_tasks_by_landed_files')
@@ -227,3 +231,86 @@ class TestRelatedSectionInBriefings:
 
         await _prompt(briefing, LANDED_BUILDERS['implementer'][0], AsyncMock(side_effect=answer))
         assert any('search' in names and names & set(TASK_STORE_TOOLS) for names in overlaps)
+
+
+DEPENDENT_TASK = {**TASK, 'dependencies': [{'id': '7403'}, '7404']}
+TITLED_LINE = '**Dependencies:** 7403 "Short title" (done) · 7404 "Other title" (pending)'
+BARE_LINE = '**Dependencies:** 7403, 7404'
+
+
+def _with_facts(briefing: BriefingAssembler, **overrides) -> dict:
+    project = normalize_project_id(briefing.project_id)
+    facts = task_facts_reply(
+        fact_entry(f'{project}:7403', status='done', title='Short title'),
+        fact_entry(f'{project}:7404', status='pending', title='Other title'),
+    )
+    return _replies(**{'get_task_facts': facts, **overrides})
+
+
+def _steward(task: dict, worktree) -> Build:
+    return lambda b: b.build_steward_initial_prompt(
+        task, {'id': 'esc-9000-1', 'category': 'design_concern', 'summary': 'S'}, [], worktree,
+        handled=(), earlier_attempts=EarlierAttempts(),
+    )
+
+
+class TestDependencyLineInBriefings:
+    @pytest.mark.asyncio
+    async def test_architect_task_block_titles_each_dependency_with_its_status(self, briefing):
+        transport = answering_by_tool(_with_facts(briefing))
+        prompt = await _prompt(briefing, lambda b: b.build_architect_prompt(DEPENDENT_TASK), transport)
+        task_block = prompt.split('\n# Task\n', 1)[1]
+        assert TITLED_LINE in task_block.splitlines()
+        assert BARE_LINE not in prompt.splitlines()
+        assert SIMILAR_TASKS_LABEL in prompt
+        assert _calls(transport, 'get_task_facts') == [{
+            'refs': ['7403', '7404'],
+            'project_id': briefing.project_id,
+            'caller_agent_id': 'claude-task-9000-architect',
+            'caller_task_id': '9000',
+        }]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('name', ['simple_task', 'steward', 'context_complete_reviewer'])
+    async def test_other_task_block_roles_title_their_dependencies(self, briefing, tmp_path, name):
+        build = {
+            'simple_task': lambda b: b.build_simple_task_prompt(DEPENDENT_TASK),
+            'steward': _steward(DEPENDENT_TASK, tmp_path),
+            'context_complete_reviewer': lambda b: b.build_context_complete_reviewer_prompt(
+                'reviewer_comprehensive', _subject(DEPENDENT_TASK),
+            ),
+        }[name]
+        transport = answering_by_tool(_with_facts(briefing))
+        prompt = await _prompt(briefing, build, transport)
+        assert TITLED_LINE in prompt.splitlines()
+        assert len(_calls(transport, 'get_task_facts')) == 1
+
+    @pytest.mark.asyncio
+    async def test_plan_briefed_roles_have_no_dependency_line(self, briefing):
+        transport = answering_by_tool(_with_facts(briefing))
+        prompt = await _prompt(briefing, LANDED_BUILDERS['implementer'][0], transport)
+        assert _calls(transport, 'get_task_facts') == []
+        assert '**Dependencies:**' not in prompt
+
+    @pytest.mark.asyncio
+    async def test_failed_dependency_read_keeps_the_ids_and_names_why(self, briefing):
+        transport = answering_by_tool(_with_facts(
+            briefing, get_task_facts=ConnectionRefusedError(111, 'Connection refused'),
+        ))
+        prompt = await _prompt(briefing, lambda b: b.build_architect_prompt(DEPENDENT_TASK), transport)
+        assert f'{BARE_LINE} (title and status could not be read: transport)' in prompt.splitlines()
+        assert RECALLED_FACT in prompt
+        assert '- 7701 "Per-lane fault guard" (cancelled)' in prompt
+
+    @pytest.mark.asyncio
+    async def test_no_dependencies_make_no_read(self, briefing):
+        transport = answering_by_tool(_with_facts(briefing))
+        await _prompt(briefing, lambda b: b.build_architect_prompt(TASK), transport)
+        assert _calls(transport, 'get_task_facts') == []
+
+    @pytest.mark.asyncio
+    async def test_explicit_context_prints_bare_ids_without_a_read(self, briefing):
+        transport = answering_by_tool(_with_facts(briefing))
+        prompt = await _prompt(briefing, lambda b: b.build_architect_prompt(DEPENDENT_TASK, context=''), transport)
+        assert transport.await_count == 0
+        assert BARE_LINE in prompt.splitlines()
