@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 import sqlite3
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
@@ -29,13 +30,17 @@ from orchestrator.verify_outcome_store import (
     RunIdentity,
     RunStamp,
     Stage,
+    WorktreeSession,
+    WorktreeSessionRecord,
     file_last_runs,
     file_run_totals,
     new_run_key,
     node_totals,
     non_passing,
     record_leg,
+    record_worktree_session,
     run_identity,
+    worktree_sessions,
 )
 
 pytestmark = pytest.mark.medium
@@ -477,3 +482,125 @@ class TestStoreCreatedBeforeTheDispatchReason:
         assert record_leg(db, new, leg='pkg', segment=None, executions=_green(_PLAIN), recorded_at=_AT) is True
         identity = run_identity(db, new.run_key)
         assert identity is not None and identity.dispatch_reason == 'remote'
+
+
+_WT_PASS = f'{_FILE}::test_wt_pass'
+_WT_SKIP = f'{_FILE}::test_wt_skip'
+_WT_FAIL = f'{_FILE}::test_wt_fail'
+
+
+def _worktree_run(**changes: object) -> RunIdentity:
+    run = RunIdentity(new_run_key(), Stage.WORKTREE, LOCAL_RUNNER, '7', 0, 'abc', None, None)
+    return dataclasses.replace(run, **changes) if changes else run
+
+
+def _session(**changes: object) -> WorktreeSession:
+    session = WorktreeSession(
+        agent_session_id='s-1',
+        agent_role='implementer',
+        args=('-q', 'tests/test_x.py'),
+        invocation_dir='sub',
+        rootdir='sub',
+        dirty_files=('sub/tests/test_x.py',),
+        exit_status=1,
+    )
+    return dataclasses.replace(session, **changes) if changes else session
+
+
+def _worktree_executions() -> list[NodeExecution]:
+    return [
+        NodeExecution(_WT_PASS, Outcome.PASS, 0.1),
+        NodeExecution(_WT_SKIP, Outcome.SKIP, 0.0),
+        NodeExecution(_WT_FAIL, Outcome.FAIL, 0.2, 'AssertionError', 'assert 1 == 2'),
+    ]
+
+
+def _record_session(db: Path, run: RunIdentity, session: WorktreeSession | None = None) -> bool:
+    return record_worktree_session(
+        db, run, session or _session(), leg='sub', executions=_worktree_executions(), recorded_at=_AT,
+    )
+
+
+class TestWorktreeSession:
+    def test_a_recorded_session_reads_back_through_every_reader(self, db: Path) -> None:
+        run = _worktree_run()
+        assert _record_session(db, run) is True
+
+        sessions = worktree_sessions(db, since=_AT, until=_AT)
+        assert sessions == [WorktreeSessionRecord(run.run_key, '7', 'abc', _AT, _session())]
+        assert worktree_sessions(db, since=_AT, until=_AT, task_id='7') == sessions
+        assert worktree_sessions(db, since=_AT, until=_AT, task_id='8') == []
+
+        assert node_totals(db, _WT_PASS, since=_DAY, until=_DAY) == [
+            NodeTotals(Stage.WORKTREE, LOCAL_RUNNER, 'sub', 1, 0, 0, 0, 0.1)
+        ]
+        rows = non_passing(db, since=_AT, until=_AT)
+        assert rows is not None
+        assert [(r.node_id, r.stage, r.run_key, r.dispatch_reason) for r in rows] == [
+            (_WT_FAIL, Stage.WORKTREE, run.run_key, None)
+        ]
+        last = file_last_runs(db, _FILE)
+        assert last is not None
+        assert [entry.stage for entry in last] == [Stage.WORKTREE]
+        assert run_identity(db, run.run_key) == run
+
+    def test_a_second_record_under_the_same_run_key_adds_nothing(self, db: Path) -> None:
+        run = _worktree_run()
+        assert _record_session(db, run) is True
+        assert _record_session(db, run) is True
+
+        totals = node_totals(db, _WT_PASS, since=_DAY, until=_DAY)
+        assert totals is not None and [t.executions for t in totals] == [1]
+        rows = non_passing(db, since=_AT, until=_AT)
+        assert rows is not None and len(rows) == 1
+
+    def test_unknown_dirty_files_and_exit_status_read_back_as_none(self, db: Path) -> None:
+        unknown = _worktree_run()
+        clean = _worktree_run()
+        assert _record_session(db, unknown, _session(dirty_files=None, exit_status=None)) is True
+        assert _record_session(db, clean, _session(dirty_files=())) is True
+
+        sessions = worktree_sessions(db, since=_AT, until=_AT)
+        assert sessions is not None
+        by_key = {record.run_key: record.session for record in sessions}
+        assert (by_key[unknown.run_key].dirty_files, by_key[unknown.run_key].exit_status) == (None, None)
+        assert by_key[clean.run_key].dirty_files == ()
+
+    @pytest.mark.parametrize(
+        ('field', 'value'),
+        [
+            ('chain_task_ids', ('7',)),
+            ('base_sha', _BASE_SHA),
+            ('attempt', 1),
+            ('dispatch_reason', 'remote'),
+        ],
+    )
+    def test_a_worktree_run_refuses_dispatcher_fields_naming_the_run_and_value(
+        self, field: str, value: object,
+    ) -> None:
+        key = new_run_key()
+        with pytest.raises(ValueError, match=f'{key}.*{re.escape(repr(value))}'):
+            _worktree_run(run_key=key, **{field: value})
+
+    def test_a_task_stage_run_is_refused_and_writes_no_run(self, db: Path) -> None:
+        run = _task_run()
+        assert _record_session(db, run) is False
+        assert run_identity(db, run.run_key) is None
+
+    def test_record_leg_refuses_a_worktree_run(self, db: Path) -> None:
+        run = _worktree_run()
+        assert record_leg(
+            db, run, leg='sub', segment=None, executions=_worktree_executions(), recorded_at=_AT,
+        ) is False
+        assert run_identity(db, run.run_key) is None
+        assert node_totals(db, _WT_PASS, since=_DAY, until=_DAY) == []
+
+    def test_a_store_created_without_the_session_table_accepts_a_session(self, db: Path) -> None:
+        _record(db, _task_run(), _green(_PLAIN))
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute('DROP TABLE worktree_session')
+
+        run = _worktree_run()
+        assert _record_session(db, run) is True
+        sessions = worktree_sessions(db, since=_AT, until=_AT)
+        assert sessions is not None and [s.run_key for s in sessions] == [run.run_key]
