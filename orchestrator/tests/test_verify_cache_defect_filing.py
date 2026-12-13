@@ -25,6 +25,7 @@ from orchestrator.verify_cache.defect_filing import (
     Instrument,
     RunRecordUnreadable,
     Severity,
+    check_attempt,
     file_rows,
     read_run_record,
     row_key,
@@ -437,6 +438,23 @@ class TestRefusedBeforeAnyCall:
             await _attempt(server.url, [_row(seconds=1.0), twin], _run(tmp_path, T0))
 
         assert fake.calls() == ()
+
+    @pytest.mark.parametrize(('rows', 'cap', 'hours', 'match'), [
+        ([_row(table=DefectTable.CENSUS_HOME_AND_GIT)], CAP, WINDOW_HOURS, 'kind:census-home-and-git'),
+        ([_row(seconds=1.0), _row(seconds=5.0)], CAP, WINDOW_HOURS, _key(_row(seconds=5.0))),
+        (_numbered_rows(1), -1, WINDOW_HOURS, 'cap'),
+        (_numbered_rows(1), CAP, 0.0, 'filing interval'),
+    ], ids=['another-instrument', 'one-key-twice', 'negative-cap', 'zero-window'])
+    def test_check_attempt_refuses_what_file_rows_refuses(
+        self, tmp_path: Path, rows: list[DefectRow], cap: int, hours: float, match: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            check_attempt(rows, cap, hours, _run(tmp_path, T0))
+
+    def test_check_attempt_accepts_rows_file_rows_would_file_and_touches_no_file(self, tmp_path: Path) -> None:
+        assert check_attempt(_numbered_rows(3), CAP, WINDOW_HOURS, _run(tmp_path, T0)) is None
+
+        assert not run_record_path(tmp_path, Instrument.REPORT).parent.exists()
 
 
 class TestTicketStatuses:
