@@ -2139,6 +2139,26 @@ class TestParseDeclaration:
         declaration = parse_declaration([{'kind': 'file', 'path': 'pkg/a..b.py'}], group_id=GROUP)
         assert declaration.file_paths == ('pkg/a..b.py',)
 
+    @pytest.mark.parametrize(
+        'spelling',
+        ['scripts/x.py', './scripts/x.py', 'scripts//x.py', ' scripts/x.py ', 'scripts/./x.py'],
+    )
+    def test_every_spelling_of_one_file_is_stored_as_one(self, spelling):
+        declaration = parse_declaration([{'kind': 'file', 'path': spelling}], group_id=GROUP)
+        assert declaration.file_paths == ('scripts/x.py',)
+
+    def test_two_spellings_of_one_file_collapse(self):
+        declaration = parse_declaration(
+            [{'kind': 'file', 'path': './a.py'}, {'kind': 'file', 'path': 'a.py'}],
+            group_id=GROUP,
+        )
+        assert declaration.file_paths == ('a.py',)
+
+    def test_the_file_limit_counts_distinct_files(self):
+        entries = [{'kind': 'file', 'path': f'f{n}.py'} for n in range(MAX_FILE_LINKS)]
+        entries.append({'kind': 'file', 'path': './f0.py'})
+        assert len(parse_declaration(entries, group_id=GROUP).file_paths) == MAX_FILE_LINKS
+
     def test_ten_file_entries_are_accepted(self):
         entries = [{'kind': 'file', 'path': f'f{n}.py'} for n in range(MAX_FILE_LINKS)]
         assert len(parse_declaration(entries, group_id=GROUP).file_paths) == MAX_FILE_LINKS
@@ -2164,6 +2184,9 @@ class TestParseDeclarationRejections:
             [{'kind': 'file', 'path': '../x'}],
             [{'kind': 'file', 'path': 'a/../x'}],
             [{'kind': 'file', 'path': 'a/..'}],
+            [{'kind': 'file', 'path': 'scripts\\x.py'}],
+            [{'kind': 'file', 'path': '.'}],
+            [{'kind': 'file', 'path': '   '}],
             [{'kind': 'file', 'path': f'f{n}.py'} for n in range(MAX_FILE_LINKS + 1)],
             [{'kind': 'file', 'path': 'a.py', 'id': 3127}],
             [{'kind': 'file', 'path': 'a.py', 'relation': 'fix'}],
@@ -2181,6 +2204,9 @@ class TestParseDeclarationRejections:
             'leading-dotdot',
             'inner-dotdot',
             'trailing-dotdot',
+            'backslash',
+            'dot-only',
+            'blank-path',
             'eleven-files',
             'file-with-id',
             'file-with-relation',

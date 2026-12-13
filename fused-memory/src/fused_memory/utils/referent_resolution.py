@@ -58,6 +58,7 @@ canonical_labels whose shape it copies.
 
 from __future__ import annotations
 
+import posixpath
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -117,8 +118,8 @@ _DECLARED_REFERENT_HINT = (
     f"'relation' is one of {_RELATION_WORDS}, and one task takes at most one "
     'relation word. A file entry is '
     "{'kind': 'file', 'path': <repo-relative path>}: a file in the write's "
-    "project, with no leading '/' and no '..' segment, and at most "
-    f'{MAX_FILE_LINKS} file entries per write.'
+    "project, with no leading '/', no '..' segment and no backslash, and at "
+    f'most {MAX_FILE_LINKS} distinct files per write.'
 )
 
 
@@ -725,14 +726,25 @@ def _declared_relation(entry: dict) -> Relation | None:
     )
 
 
+def repo_relative_path(path: object) -> str | None:
+    """*path* in the one spelling a file link is stored under, or None if it cannot name one.
+
+    Surrounding whitespace, '.' segments and repeated or trailing '/' fold
+    away, so './a//b.py ' is stored as 'a/b.py'. A non-str, a leading '/', a
+    '..' segment, a backslash or nothing left after folding gives None.
+    """
+    if not isinstance(path, str):
+        return None
+    text = path.strip()
+    if not text or text.startswith('/') or '\\' in text or '..' in text.split('/'):
+        return None
+    folded = posixpath.normpath(text)
+    return None if folded == '.' else folded
+
+
 def is_repo_relative_path(path: object) -> TypeGuard[str]:
-    """Whether *path* may name a file link: a non-empty str, no leading '/', no '..' segment."""
-    return (
-        isinstance(path, str)
-        and bool(path.strip())
-        and not path.startswith('/')
-        and '..' not in path.split('/')
-    )
+    """Whether *path* is a file link already in its one stored spelling."""
+    return path is not None and repo_relative_path(path) == path
 
 
 def _declared_path(entry: dict) -> str:
@@ -742,11 +754,12 @@ def _declared_path(entry: dict) -> str:
             f'declared file {_safe_repr(entry)} has unrecognized key(s) '
             f'{sorted(unknown, key=str)}. {_DECLARED_REFERENT_HINT}'
         )
-    path = entry.get('path')
-    if not is_repo_relative_path(path):
+    path = repo_relative_path(entry.get('path'))
+    if path is None:
         raise InputValidationError(
             f'declared file {_safe_repr(entry)} needs a non-empty repo-relative '
-            f"'path' with no leading '/' and no '..' segment. {_DECLARED_REFERENT_HINT}"
+            f"'path' with no leading '/', no '..' segment and no backslash. "
+            f'{_DECLARED_REFERENT_HINT}'
         )
     return path
 
@@ -769,7 +782,9 @@ def parse_declaration(declared: list[dict], *, group_id: str) -> Declaration:
     The single parser of both entry shapes (:data:`_DECLARED_REFERENT_HINT`).
     Task links and file paths each keep first-seen order and are de-duplicated:
     the same task twice collapses to one link, an absent relation merges with a
-    stated one, and two distinct relation words raise.
+    stated one, and two distinct relation words raise. A path is stored in its
+    :func:`repo_relative_path` spelling, and the file limit counts distinct
+    paths in that spelling.
 
     A malformed entry RAISES :class:`InputValidationError`; it is never
     dropped and never smuggled into ``.conflicts``. Dropping would flip
@@ -797,7 +812,6 @@ def parse_declaration(declared: list[dict], *, group_id: str) -> Declaration:
 
     relations: dict[Referent, Relation | None] = {}
     paths: dict[str, None] = {}
-    file_entries = 0
     for entry in declared:
         if not isinstance(entry, dict):
             raise InputValidationError(
@@ -805,13 +819,12 @@ def parse_declaration(declared: list[dict], *, group_id: str) -> Declaration:
                 f'{_DECLARED_REFERENT_HINT}'
             )
         if entry.get('kind') == _FILE_KIND:
-            file_entries += 1
-            if file_entries > MAX_FILE_LINKS:
-                raise InputValidationError(
-                    f'a declaration carries more than {MAX_FILE_LINKS} file '
-                    f'entries. {_DECLARED_REFERENT_HINT}'
-                )
             paths[_declared_path(entry)] = None
+            if len(paths) > MAX_FILE_LINKS:
+                raise InputValidationError(
+                    f'a declaration names more than {MAX_FILE_LINKS} distinct '
+                    f'files. {_DECLARED_REFERENT_HINT}'
+                )
             continue
         if unknown := set(entry) - _TASK_ENTRY_KEYS:
             # Rejected, not ignored: 'projectId' would otherwise resolve

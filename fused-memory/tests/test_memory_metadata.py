@@ -1529,6 +1529,11 @@ class TestReadDeclaration:
                 id='malformed-file-path',
             ),
             pytest.param(
+                {'file_links': ['./a.py', 'b.py']},
+                Declaration(file_paths=('b.py',)),
+                id='file-path-not-in-its-stored-spelling',
+            ),
+            pytest.param(
                 {'task_links': ['dark_factory:1'], 'task_link_relations': ['fix']},
                 Declaration(task_links=(DeclaredLink(Referent(number='1', project_id=_PROJECT)),)),
                 id='non-dict-relation-map',
