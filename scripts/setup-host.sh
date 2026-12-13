@@ -232,7 +232,7 @@ UV_PATH="$(command -v uv)"
 # KNOWN_PROJECT_ROOTS_ENV, and reconciliation/harness.py raises
 # UnknownProjectError for a project outside the resulting set. Collapsing it
 # de-registers every OTHER project from RECONCILIATION — and invisibly, because
-# the post-install parity gate (section 12) cannot see this variable's value:
+# the post-install parity gate (section 11) cannot see this variable's value:
 # its required directives exclude host-local names, and its comparison against
 # a fresh render of the template is a PRESERVING render, which keeps this
 # host's value from the installed unit before comparing.
@@ -1277,7 +1277,7 @@ else
     fail "  nothing about this host. Check the script path and its flags."
     ;;
   parity)
-    ok "Fused-memory unit: parity with template (all safety directives present)"
+    ok "Fused-memory unit: parity with template (required directives present, matches a fresh render)"
     ;;
   absent)
     warn "Fused-memory unit: not installed at $UNIT_DIR/fused-memory.service (skipping parity check)"
