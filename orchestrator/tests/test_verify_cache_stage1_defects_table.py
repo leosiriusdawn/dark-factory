@@ -34,8 +34,8 @@ from df_observation_file import (
 from orchestrator.verify_cache.defect_filing import ChildReadSite, CodeSite, DefectTable
 from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
 from orchestrator.verify_cache.stage1.defects_table import (
+    DefectsTableBuilder,
     DefectsTableRow,
-    defects_table,
 )
 from orchestrator.verify_cache.stage1.passes import ReadPasses, read_store
 from orchestrator.verify_cache.stage1.sites import site_text
@@ -73,11 +73,22 @@ def _table(
     module: str = 'orchestrator',
     main_checkout: Path | None = None,
 ) -> tuple[DefectsTableRow, ...]:
-    observations: Mapping[str, Sequence[Record]] = {module: records}
+    return _table_of(store, tree, home, {module: records}, main_checkout=main_checkout)
+
+
+def _table_of(
+    store: ObservationStore,
+    tree: Path,
+    home: Path,
+    observations: Mapping[str, Sequence[Record]],
+    *,
+    main_checkout: Path | None = None,
+) -> tuple[DefectsTableRow, ...]:
     observed_pass(store, PassSpec(observations=observations))
-    read = read_store(store)
+    builder = DefectsTableBuilder(tree=tree, home=home, main_checkout=main_checkout or tree)
+    read = read_store(store, builder.add)
     assert isinstance(read, ReadPasses)
-    return defects_table(read, tree=tree, home=home, main_checkout=main_checkout or tree)
+    return builder.rows(read.tables_seconds)
 
 
 def _ref(test: str, module: str = 'orchestrator') -> TestRef:
@@ -354,6 +365,18 @@ class TestRows:
         )
         [row] = _table(store, tree, home, records)
         assert row.tests == frozenset({_ref(T), _ref(T2)})
+        assert row.seconds == 4.5
+
+    def test_a_site_reached_from_two_modules_is_one_row_with_both_modules_tests_and_seconds(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        access = path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, THING_READ)
+        observations = {
+            'orchestrator': (observed_test(T, seconds=3.0, accesses=(access,)),),
+            'shared': (observed_test(T, seconds=1.5, accesses=(access,)),),
+        }
+        [row] = _table_of(store, tree, home, observations)
+        assert row.tests == frozenset({_ref(T), _ref(T, 'shared')})
         assert row.seconds == 4.5
 
     def test_a_row_with_a_defect_access_outside_home_is_not_home_only(

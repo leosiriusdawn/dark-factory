@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import fcntl
 import functools
+import gc
 import json
 import shutil
 import subprocess
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -39,7 +41,7 @@ from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
 
 from orchestrator.cli import main
-from orchestrator.verify_cache import registry
+from orchestrator.verify_cache import registry, stage1_report
 from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
@@ -63,6 +65,7 @@ from orchestrator.verify_cache.observation_store import (
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
+from orchestrator.verify_cache.stage1.passes import ModuleObservations, StoreRead, read_store
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
     STATE_TEXT,
@@ -245,6 +248,25 @@ class TestStates:
         assert any(str(path) in line for line in lines)
         assert fake.calls() == ()
 
+    async def test_an_older_pass_s_unreadable_flagged_module_prints_its_seconds_unknown_exits_0_and_files(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, T2)}))
+        older = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T2),)}, flags=flags))
+        [path] = observation_dir(older, PassRun.FIRST, MODULE).iterdir()
+        path.write_text(path.read_text().replace('"format": 2', '"format": 1', 1))
+        newer = PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)})
+        observed_pass(layout.store, newer)
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert any('unknown' in line and str(path) in line for line in _section(lines, 'Table 3')), lines
+        assert _site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout) in fake.submitted_keys()
+        read = _last_run(layout)['read']
+        assert read['failure'] is None
+        [unknown] = read['unknown_seconds']
+        assert unknown['tests'] == [f'{MODULE}: {T2}']
+        assert str(path) in unknown['reason']
+
 
 def _measured_pass(layout: Layout) -> None:
     flagged = TestRef(MODULE, T2)
@@ -287,6 +309,34 @@ class TestRows:
         assert lines.index(listed[0]) > table_3
         assert any(MODULE in line and 'tests/test_x.py:test_t' in line and 'test_t2' not in line for line in listed[1:])
 
+
+    async def test_the_tables_keep_no_module_once_it_has_been_added_to_them(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={
+            'alpha': (_read_at('/srv/alpha', OTHER_READ, 1.0),), MODULE: (_read_at('/srv/data', THING_READ, 2.0),),
+        }))
+        added: list[weakref.ref[object]] = []
+        released: list[bool] = []
+
+        def watching_read(store: ObservationStore, each_module: Callable[[ModuleObservations], None]) -> StoreRead:
+            def watched(module: ModuleObservations) -> None:
+                each_module(module)
+                added.append(weakref.ref(module))
+                added.extend(weakref.ref(observed) for observed in module.files)
+
+            read = read_store(store, watched)
+            gc.collect()
+            released.append(all(ref() is None for ref in added))
+            return read
+
+        monkeypatch.setattr(stage1_report, 'read_store', watching_read)
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert len(added) >= 2
+        assert released == [True]
+        table_1 = _section(lines, 'Table 1')
+        assert all(any(site in line for line in table_1) for site in ('y.py:Other.read', 'x.py:Thing.read')), table_1
 
 
 # --- filing, holds, the run record and row 48 ---------------------------------------------------
@@ -716,6 +766,7 @@ class TestRunRecord:
         assert passes[0]['head'] == 'a' * 40
         assert passes[0]['started_at'] == STARTED.isoformat()
         assert record['read']['tables_pass'] == str(usable)
+        assert record['read']['unknown_seconds'] == []
         table_1 = record['sections']['table_1']
         assert table_1 == {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': 2.0}
         assert record['sections']['table_4']['state'] == 'no_producer'

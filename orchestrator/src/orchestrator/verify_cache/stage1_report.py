@@ -41,8 +41,8 @@ from orchestrator.verify_cache.observation_store import (
 )
 from orchestrator.verify_cache.observed_pass import say
 from orchestrator.verify_cache.stage1.defects_table import (
+    DefectsTableBuilder,
     DefectsTableRow,
-    defects_table,
 )
 from orchestrator.verify_cache.stage1.flags_table import (
     FlagsTableRow,
@@ -50,17 +50,18 @@ from orchestrator.verify_cache.stage1.flags_table import (
     unobserved_too_list,
 )
 from orchestrator.verify_cache.stage1.gaps_table import (
+    GapsTableBuilder,
     GapsTableRow,
-    gaps_table,
 )
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
 from orchestrator.verify_cache.stage1.passes import (
+    ModuleObservations,
     NoProducer,
     ReadFailure,
     ReadPasses,
     StoreRead,
+    UnknownSeconds,
     read_store,
-    seconds_by_test,
 )
 from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_cache.tree_objects import TreeReadError
@@ -142,11 +143,10 @@ class Report:
 
 async def run_report(inputs: ReportInputs) -> int:
     """Read the store, build the tables, file tables 1 and 3, print, and write the run record (I19)."""
-    read = await asyncio.to_thread(read_store, inputs.store)
+    read, tables = await asyncio.to_thread(_read_tables, inputs)
     if isinstance(read, ReadFailure):
-        report = Report(read, Tables(), FilingNotAttempted(STATE_TEXT[SectionState.COULD_NOT_READ]))
+        report = Report(read, tables, FilingNotAttempted(STATE_TEXT[SectionState.COULD_NOT_READ]))
     else:
-        tables = await asyncio.to_thread(_tables, read, inputs)
         home_hold = await _home_hold(read, tables, inputs.tree)
         report = Report(read, tables, await _file(inputs, tables, home_hold))
     _print(report)
@@ -158,12 +158,21 @@ async def run_report(inputs: ReportInputs) -> int:
     return EXIT_COULD_NOT_READ if isinstance(read, ReadFailure) else 0
 
 
-def _tables(read: StoreRead, inputs: ReportInputs) -> Tables:
+def _read_tables(inputs: ReportInputs) -> tuple[StoreRead, Tables]:
+    """Read the store, feeding each module of the tables pass to tables 1 and 2 as it is read."""
+    defects = DefectsTableBuilder(tree=inputs.tree, home=inputs.home, main_checkout=inputs.main_checkout)
+    gaps = GapsTableBuilder()
+
+    def each_module(module: ModuleObservations) -> None:
+        defects.add(module)
+        gaps.add(module)
+
+    read = read_store(inputs.store, each_module)
     if not isinstance(read, ReadPasses):
-        return Tables()
-    return Tables(
-        defects=defects_table(read, tree=inputs.tree, home=inputs.home, main_checkout=inputs.main_checkout),
-        gaps=gaps_table(read),
+        return read, Tables()
+    return read, Tables(
+        defects=defects.rows(read.tables_seconds),
+        gaps=gaps.rows(read.tables_seconds),
         flags=flags_table(read, inputs.tree),
         unobserved_too=unobserved_too_list(read),
     )
@@ -235,6 +244,8 @@ def render(report: Report) -> Iterator[str]:
     yield from _section('Table 2: where the observer could not see', _tables_state(read), read, _from_tables_pass)
     yield from (_gaps_line(row) for row in report.tables.gaps)
     yield from _section('Table 3: fails only under observation', _flags_state(read), read, _from_every_pass)
+    if isinstance(read, ReadPasses):
+        yield from (_unknown_seconds_line(unknown) for unknown in read.unknown_seconds)
     yield from (_flags_line(row) for row in report.tables.flags)
     yield from _section(
         'Failed unobserved too, in the newest observed pass (not filed)', _flags_state(read), read, _from_newest_pass,
@@ -243,6 +254,11 @@ def render(report: Report) -> Iterator[str]:
     yield 'Table 4: On the widest key'
     yield f'  {STATE_TEXT[_TABLE_4_STATE]}'
     yield from _filing_lines(report.filing)
+
+
+def _unknown_seconds_line(unknown: UnknownSeconds) -> str:
+    tests = '; '.join(f'{ref.module}: {ref.test}' for ref in sorted(unknown.tests))
+    return f'  seconds unknown, counted 0, for {tests}: {unknown.reason}'
 
 
 def _tables_state(read: NoProducer | ReadPasses) -> SectionState:
@@ -396,9 +412,9 @@ class ReportRunRecord:
 
 def _read_json(read: StoreRead) -> dict[str, object]:
     if isinstance(read, ReadFailure):
-        return {'passes': [], 'tables_pass': None, 'failure': list(read.reasons)}
+        return {'passes': [], 'tables_pass': None, 'failure': list(read.reasons), 'unknown_seconds': []}
     if isinstance(read, NoProducer):
-        return {'passes': [], 'tables_pass': None, 'failure': None}
+        return {'passes': [], 'tables_pass': None, 'failure': None, 'unknown_seconds': []}
     passes = [
         {
             'directory': str(stored.directory),
@@ -409,7 +425,11 @@ def _read_json(read: StoreRead) -> dict[str, object]:
         for stored in read.observed
     ]
     tables_pass = None if read.tables_pass is None else str(read.tables_pass.directory)
-    return {'passes': passes, 'tables_pass': tables_pass, 'failure': None}
+    unknown = [
+        {'tests': [f'{ref.module}: {ref.test}' for ref in sorted(item.tests)], 'reason': item.reason}
+        for item in read.unknown_seconds
+    ]
+    return {'passes': passes, 'tables_pass': tables_pass, 'failure': None, 'unknown_seconds': unknown}
 
 
 def _sections(report: Report) -> dict[str, SectionRecord]:
@@ -418,7 +438,7 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         failed = SectionRecord(SectionState.COULD_NOT_READ, 0, 0, 0.0)
         return dict.fromkeys(('table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'), failed)
     flagged = [test for row in tables.flags for test in row.tests]
-    seconds = _tables_seconds(read)
+    seconds = read.tables_seconds if isinstance(read, ReadPasses) else {}
     return {
         'table_1': _counts(_tables_state(read), tables.defects, seconds),
         'table_2': _counts(_tables_state(read), tables.gaps, seconds),
@@ -428,12 +448,6 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         ),
         'table_4': SectionRecord(_TABLE_4_STATE, 0, 0, 0.0),
     }
-
-
-def _tables_seconds(read: NoProducer | ReadPasses) -> dict[TestRef, float]:
-    if isinstance(read, NoProducer):
-        return {}
-    return {test: seconds for module in read.modules for test, seconds in seconds_by_test(module).items()}
 
 
 def _counts(
