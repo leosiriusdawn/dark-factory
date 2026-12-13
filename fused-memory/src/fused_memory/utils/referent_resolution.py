@@ -61,7 +61,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal, get_args
+from typing import Literal, TypeGuard, get_args
 
 from fused_memory.utils.canonical_labels import (
     LabelScan,
@@ -696,11 +696,21 @@ def _declared_relation(entry: dict) -> Relation | None:
     raw = entry.get('relation')
     if raw is None:
         return None
-    if isinstance(raw, str) and raw in Relation._value2member_map_:
+    if isinstance(raw, str) and raw in Relation:
         return Relation(raw)
     raise InputValidationError(
         f'declared referent {_safe_repr(entry)} has relation {_safe_repr(raw)}, '
         f'which is not one of {_RELATION_WORDS}. {_DECLARED_REFERENT_HINT}'
+    )
+
+
+def is_repo_relative_path(path: object) -> TypeGuard[str]:
+    """Whether *path* may name a file link: a non-empty str, no leading '/', no '..' segment."""
+    return (
+        isinstance(path, str)
+        and bool(path.strip())
+        and not path.startswith('/')
+        and '..' not in path.split('/')
     )
 
 
@@ -712,12 +722,7 @@ def _declared_path(entry: dict) -> str:
             f'{sorted(unknown, key=str)}. {_DECLARED_REFERENT_HINT}'
         )
     path = entry.get('path')
-    if (
-        not isinstance(path, str)
-        or not path.strip()
-        or path.startswith('/')
-        or '..' in path.split('/')
-    ):
+    if not is_repo_relative_path(path):
         raise InputValidationError(
             f'declared file {_safe_repr(entry)} needs a non-empty repo-relative '
             f"'path' with no leading '/' and no '..' segment. {_DECLARED_REFERENT_HINT}"
