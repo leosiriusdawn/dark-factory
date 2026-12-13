@@ -4,8 +4,8 @@ test session (plans/verify-result-cache-prd-a7-per-test.md A7.7, leaf H1).
 
 The switch and the toolchain lookup are pure seams tested here directly. The session mask is
 driven through in-process inner sessions (``medium``), so row 47 runs in the merge gate; only
-the ``uv run`` check spawns a nested session (``large``), because it must inherit the real
-environment.
+the ``uv run`` and ``cargo`` checks spawn nested sessions (``large``), because they must inherit
+the real environment.
 """
 from __future__ import annotations
 
@@ -270,6 +270,15 @@ def test_rustups_home_under_home_is_exported_when_rustup_home_is_unset(
     assert toolchain_dirs(environ)['RUSTUP_HOME'] == str(home / '.rustup')
 
 
+def test_a_set_rustup_home_wins_over_a_rustup_dir_under_home(tmp_path: Path) -> None:
+    home = tmp_path / 'home'
+    _empty_dir(home / '.rustup')
+    elsewhere = str(tmp_path / 'elsewhere')
+    environ = {**_uv_dirs_preset(tmp_path), 'HOME': str(home), 'RUSTUP_HOME': elsewhere}
+
+    assert toolchain_dirs(environ)['RUSTUP_HOME'] == elsewhere
+
+
 @pytest.mark.parametrize('home', ['empty', 'unset', 'relative'])
 def test_no_rustup_home_is_exported_without_a_rustup_dir_under_an_absolute_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: str,
@@ -525,6 +534,7 @@ def test_cargo_runs_inside_a_masked_test(tmp_path: Path, monkeypatch: pytest.Mon
     seen = _records(root)['cargo']
     assert seen['ran']['returncode'] == 0, seen
     assert seen['ran']['stdout'].startswith('cargo '), seen
+    assert seen['home_entries'] == [], seen
 
 
 def _git_config_environ() -> dict[str, str | None]:
