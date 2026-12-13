@@ -1154,10 +1154,14 @@ class TestTheCanonicalCarriesItsGroupsLinks:
     async def test_the_group_is_the_explicit_argument_not_the_retained_peers(self):
         """The auto executor narrows retain_ids to the unstamped members; the
         links still come from the whole group."""
-        svc = make_service(member_meta={M1: _linked('blocker'), M3: _linked()})
+        svc = make_service(member_meta={
+            M1: _linked('blocker'),
+            M3: {**_linked(), 'file_links': ['scripts/only_m3.py']},
+        })
 
         await call_execute(svc, retain_ids=[M1], group_ids=[M1, M3])
 
-        assert _links_by_task(_canonical_declaration(svc)) == {
-            (PROJECT_ID, '3127'): Relation.BLOCKER,
-        }
+        declaration = _canonical_declaration(svc)
+        assert declaration is not None
+        assert _links_by_task(declaration) == {(PROJECT_ID, '3127'): Relation.BLOCKER}
+        assert declaration.file_paths == ('scripts/only_m3.py',)

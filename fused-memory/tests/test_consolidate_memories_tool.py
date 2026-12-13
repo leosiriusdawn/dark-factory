@@ -38,6 +38,7 @@ from fused_memory.server.consolidation import build_consolidation_result
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_cluster_store import TopicClusterStore
 from fused_memory.services.memory_mutations import DescendantScan
+from fused_memory.utils.referent_resolution import Relation, parse_declaration
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -139,6 +140,7 @@ def make_service(
     recount_errors=None,
     events=None,
     contents=None,
+    member_meta=None,
 ):
     """A MemoryService mock modelling one consolidation cluster.
 
@@ -189,6 +191,9 @@ def make_service(
 
     *contents* maps an id to the text BOTH reads return for it; an unmapped
     id reads as ``record <id>``.
+
+    *member_meta* maps an id to the extra payload keys its pre-mint
+    group-link read returns, e.g. the declared-link keys it carries.
     """
     gone = set(gone)
     children = children or {}
@@ -203,6 +208,7 @@ def make_service(
     child_scan_errors = child_scan_errors or {}
     recount_errors = recount_errors or {}
     contents = contents or {}
+    member_meta = member_meta or {}
     members = SUPERSEDES if topic_members is None else topic_members
     log = events if events is not None else []
 
@@ -244,6 +250,7 @@ def make_service(
             return _point_row(
                 memory_id, content=contents.get(memory_id),
                 **({'canonical': True} if memory_id in canonical_peers else {}),
+                **member_meta.get(memory_id, {}),
             )
         seen = reads_seen.get(memory_id, 0)
         reads_seen[memory_id] = seen + 1
@@ -463,6 +470,31 @@ class TestHappyPath:
         await call_consolidate(svc)
 
         svc.search.assert_not_called()
+
+
+class TestTheCanonicalKeepsItsSupersedesLinks:
+    """A superseded member is deleted right after the mint, so the canonical is
+    the only place its declared links can survive."""
+
+    @pytest.mark.asyncio
+    async def test_a_superseded_members_links_reach_the_canonical(self):
+        svc = make_service(member_meta={
+            S2: {
+                'task_links': [f'{PROJECT_ID}:3127'],
+                'task_link_relations': {f'{PROJECT_ID}:3127': 'blocker'},
+                'file_links': ['scripts/x.py'],
+            },
+        })
+
+        await call_consolidate(svc)
+
+        declared = svc.add_memory.await_args.kwargs['declared_referents']
+        declaration = parse_declaration(declared, group_id=PROJECT_ID)
+        assert [
+            (link.referent.project_id or PROJECT_ID, link.referent.number, link.relation)
+            for link in declaration.task_links
+        ] == [(PROJECT_ID, '3127', Relation.BLOCKER)]
+        assert declaration.file_paths == ('scripts/x.py',)
 
 
 class TestValidationIsRefusedBeforeAnyWrite:
