@@ -43,6 +43,7 @@ ROOTS = (
 GRAPH_MUTATIONS = REPO_ROOT / 'fused-memory' / 'src' / 'fused_memory' / 'services' / 'graph_mutations.py'
 RAW_WRITE_ATTRS = frozenset({'query', 'delete'})
 MODULE_SCOPE = '<module>'
+MIN_REASON_WORDS = 4
 
 
 class SiteKey(NamedTuple):
@@ -59,6 +60,13 @@ class UnderMaintenanceLock:
 @dataclass(frozen=True)
 class NotIdentity:
     reason: str
+
+    def __post_init__(self) -> None:
+        if len(self.reason.split()) < MIN_REASON_WORDS:
+            raise ValueError(
+                f'a NotIdentity reason says why the site is not an identity write, in at least '
+                f'{MIN_REASON_WORDS} words: {self.reason!r}'
+            )
 
 
 Disposition = UnderMaintenanceLock | NotIdentity
@@ -379,14 +387,13 @@ class TestLiveTree:
             for key, (_count, disposition) in PINNED.items()
         )
 
-    def test_every_not_identity_reason_is_substantive(self) -> None:
-        reasons = [disposition.reason for _count, disposition in PINNED.values() if isinstance(disposition, NotIdentity)]
-        assert reasons
-        assert all(len(reason.split()) >= 4 for reason in reasons), reasons
-
 
 class TestSeededSites:
     """The detector and the holder check on synthetic sources, so they cannot rot unseen."""
+
+    def test_a_not_identity_reason_too_short_to_say_why_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="'scratch graph'"):
+            NotIdentity('scratch graph')
 
     def test_a_new_raw_write_is_an_undispositioned_site(self, tmp_path: pathlib.Path) -> None:
         path = _write(tmp_path, 'seeded.py', """\
