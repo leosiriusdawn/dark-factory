@@ -83,6 +83,25 @@ async def test_run_task_verify_on_a_fresh_worktree_persists_logs_and_strips_path
         await git_ops.cleanup_merge_worktree(wt)
 
 
+@pytest.mark.defect('review:12335:3c4264628ad3')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@pytest.mark.asyncio
+async def test_a_runners_task_verify_whose_test_command_writes_no_junit_ships_no_legs(
+    tmp_path: Path,
+) -> None:
+    repo, head_sha = seed_verify_repo(tmp_path)
+    config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command='')
+    git_ops = GitOps(config.git, repo)
+    wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
+    try:
+        result = await run_task_verify_on_worktree(wt, config, task_verify_spec(head_sha, 'true'))
+
+        assert result.passed, result.summary
+        assert result.leg_outcomes == ()
+    finally:
+        await git_ops.cleanup_merge_worktree(wt)
+
+
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.asyncio
 async def test_a_runners_task_verify_consults_no_registry(tmp_path: Path) -> None:

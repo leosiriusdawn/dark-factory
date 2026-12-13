@@ -29,7 +29,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef
 from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
-from orchestrator.verify import VerifyResult, unconsumed_replay_result
+from orchestrator.verify import VerifyResult, leg_outcomes_of, unconsumed_replay_result
 from orchestrator.verify_outcome_store import (
     NodeExecution,
     NonPassingExecution,
@@ -126,6 +126,58 @@ async def test_a_runners_merge_verify_whose_reports_none_parsed_ships_none(tmp_p
     report.write_text('not a junit report', encoding='utf-8')
 
     assert await _shipped_merge_outcomes(worktree, (JunitReportRef(report, _MERGE_MODULE, None),)) is None
+
+
+_NOTHING_WRITTEN_DEFECT = 'review:12335:3c4264628ad3'
+
+
+class TestAReportThatWasNeverWrittenIsNoReport:
+    """A leg lists its planned junit path whether or not anything wrote it."""
+
+    @pytest.mark.defect(_NOTHING_WRITTEN_DEFECT)
+    def test_a_lone_unwritten_report_ships_no_legs_quietly(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        worktree, _report = _merge_worktree(tmp_path)
+
+        with caplog.at_level(logging.WARNING):
+            shipped = leg_outcomes_of(
+                (JunitReportRef(tmp_path / 'never-written.xml', _MERGE_MODULE, None),), worktree=worktree,
+            )
+
+        assert shipped == ()
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    @pytest.mark.defect(_NOTHING_WRITTEN_DEFECT)
+    def test_an_unwritten_report_beside_a_parsed_one_ships_only_the_parsed_leg(self, tmp_path: Path) -> None:
+        worktree, report = _merge_worktree(tmp_path)
+
+        shipped = leg_outcomes_of(
+            (
+                JunitReportRef(tmp_path / 'never-written.xml', _MERGE_MODULE, None),
+                JunitReportRef(report, _MERGE_MODULE, None),
+            ),
+            worktree=worktree,
+        )
+
+        assert shipped == leg_outcomes_of((JunitReportRef(report, _MERGE_MODULE, None),), worktree=worktree)
+        assert shipped is not None
+        assert len(shipped) == 1
+
+    @pytest.mark.defect(_NOTHING_WRITTEN_DEFECT)
+    def test_an_unwritten_report_beside_an_unparseable_one_ships_none(self, tmp_path: Path) -> None:
+        worktree, report = _merge_worktree(tmp_path)
+        report.write_text('not a junit report', encoding='utf-8')
+
+        shipped = leg_outcomes_of(
+            (
+                JunitReportRef(tmp_path / 'never-written.xml', _MERGE_MODULE, None),
+                JunitReportRef(report, _MERGE_MODULE, None),
+            ),
+            worktree=worktree,
+        )
+
+        assert shipped is None
 
 
 _TIP = 'a' * 40
@@ -440,3 +492,26 @@ class TestThroughTheInProcessRemote:
             [local_key] = [key for key, runner, _reason, _sha in runs if runner == 'local']
             assert result.run_key == local_key
             assert scene.sidecar()['reason'] == 'cross_check'
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+class TestARemoteLegThatWroteNoJunitThroughTheInProcessRemote:
+    """The rig's default module runs opaque leg commands, as reify's verify.sh is, so no leg writes a junit."""
+
+    @pytest.mark.defect(_NOTHING_WRITTEN_DEFECT)
+    async def test_its_green_records_nothing_and_warns_of_no_missing_outcomes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        async with open_scene(tmp_path, monkeypatch, **_REMOTE_MINE) as scene:
+            with caplog.at_level(logging.WARNING):
+                result = await scene.call([scene.module(MODULE)])
+
+            assert result.passed, result.summary
+            assert result.run_key is not None
+            assert run_identity(verify_outcomes_db(scene.config.project_root), result.run_key) is None
+            assert [
+                r.getMessage() for r in caplog.records
+                if r.levelno >= logging.WARNING and 'no per-test outcomes' in r.getMessage()
+            ] == []
