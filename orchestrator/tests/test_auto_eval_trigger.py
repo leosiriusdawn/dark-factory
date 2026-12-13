@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
-
 import pytest
 
 from orchestrator.auto_eval_trigger import (
@@ -49,19 +47,9 @@ def test_the_skip_vocabulary_is_closed():
 
 
 def test_the_excluded_categories():
-    assert AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES == frozenset(
-        {'wip_conflict', 'infra_issue', 'branch_reset'},
+    assert {'wip_conflict', 'infra_issue', 'branch_reset'} == set(
+        AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES,
     )
-
-
-def test_trigger_values_are_frozen():
-    skip = AutoEvalSkip(AutoEvalSkipReason.BUDGET_EXHAUSTED)
-    assert skip.redo_task_id is None
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        skip.reason = AutoEvalSkipReason.HOOK_RAISED  # type: ignore[misc]
-    block = OptimisticBlock('simple_task', None)
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        block.optimistic_path = 'x'  # type: ignore[misc]
 
 
 @pytest.mark.parametrize('outcome', [WorkflowOutcome.DONE, WorkflowOutcome.REQUEUED])

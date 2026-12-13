@@ -116,6 +116,7 @@ from orchestrator.auto_eval_pair import (
     commit_committed_at,
 )
 from orchestrator.auto_eval_redo import redo_submit_text
+from orchestrator.auto_eval_trigger import AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES
 from orchestrator.background_service import (
     DEFAULT_BACKOFF_SECS,
     BackgroundService,
@@ -586,16 +587,6 @@ _STRANDED_MERGE_RESUBMIT_GRACE_S: float = MERGE_REQUEST_RESUBMIT_GRACE_S
 # candidate that completed/was cancelled on its own in the interim is simply
 # excluded by that re-check and left alone).
 _AUTO_EVAL_SUPERSEDE_SAFE_STATUSES: frozenset[str] = frozenset({'pending'})
-
-# Block categories that never trigger an auto-eval redo whatever their phase:
-# they report the worktree, the host or the run's wall clock, not the plan, so
-# a full-path redo would meet the same failure. The WorktreeConflictError,
-# BranchResetError and VerifyInfraError rows of
-# orchestrator/src/orchestrator/workflow_types.py::_disposition_table route to
-# three of them; see _maybe_auto_eval.
-_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES: frozenset[str] = frozenset(
-    {'wip_conflict', 'infra_issue', 'branch_reset'},
-)
 
 # Grace period added to the watcher rotation timeout on top of
 # watcher_rotation_hours*3600.  Gives the agent time to emit its digest and
@@ -11511,7 +11502,7 @@ class Harness:
         - The original task is NOT itself an auto-eval redo.
         - ``report.block_phase`` is in ``config.auto_eval_phases``.
         - ``report.block_category`` is not in
-          ``_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES``. ``auto_eval_phases``
+          ``AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES``. ``auto_eval_phases``
           excludes merge/infra failures as "unlikely to differ on the full
           path", but a worktree conflict, a verify-infra failure or a branch
           reset blocks from a working phase (a setup-time conflict reads as
@@ -11542,7 +11533,7 @@ class Harness:
             return
         if report.block_phase not in self.config.auto_eval_phases:
             return
-        if report.block_category in _AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES:
+        if report.block_category in AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES:
             return
 
         task_metadata = (assignment.task.get('metadata') or {})
