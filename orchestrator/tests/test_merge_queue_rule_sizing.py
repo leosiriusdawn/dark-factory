@@ -12,6 +12,7 @@ through request futures, ``snapshot()`` and the events db.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +133,29 @@ class TestTheRuleSizesTheBatch:
         assert row['rule_plan'] is None
         assert chain_depth_reasons(scene, 'S') == [None]
 
+    async def test_a_rule_that_raises_sends_each_dispatch_alone(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """B4: caps the rule rejects make every plan raise, yet each request verifies and
+        lands alone, with no plan and no reason recorded, and the fault is logged."""
+        scene = deep_scene(tmp_path, chain_cap=4)
+        scene.config.merge_evidence.max_fresh = 0
+        reqs = await _requests(scene, 'S', 'B1')
+        with caplog.at_level(logging.ERROR, logger='orchestrator.merge_lane'):
+            async with running(scene, _all_pass()) as run:
+                run.put(*reqs.values())
+                statuses = await _statuses(run, reqs)
+
+        assert statuses == {'S': 'done', 'B1': 'done'}
+        assert chain_items(scene, 'S') == [1]
+        [row] = observations(scene, 'S')
+        assert row['rule_plan'] is None
+        assert chain_depth_reasons(scene, 'S') == [None]
+        assert any(
+            record.levelno == logging.ERROR and 'plan for S raised' in record.getMessage()
+            for record in caplog.records
+        )
+
     async def test_the_snapshot_shows_the_rates(self, tmp_path: Path) -> None:
         scene = deep_scene(tmp_path, merge_evidence=_SETTINGS)
         async with running(scene, _all_pass()) as run:
@@ -157,7 +181,8 @@ class TestTheRuleSizesTheBatch:
         [row] = observations(scene, 'C')
         rates = recorded_rates(row['rule_plan']['rates'])
         assert rates.n.defect_rate == 4
-        assert rates.defect_rate == pytest.approx((0 + 20 * 0.14) / (4 + 20))
+        weight = _SETTINGS.rate_prior_weight
+        assert rates.defect_rate == pytest.approx(weight * _START.defect_rate / (4 + weight))
         new, cleared = _size(Kind.NEW, [Kind.NEW] * 6, rates=rates)
         assert (cleared, new < len(second)) == (0, True)
         assert chain_items(scene, 'C') == [new]

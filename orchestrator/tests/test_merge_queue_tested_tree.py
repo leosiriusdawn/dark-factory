@@ -23,6 +23,7 @@ from _merge_lane_fakes import (
     lane_entry,
     lane_scene_config,
     make_lane,
+    pinned_batch_size,
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
@@ -94,7 +95,7 @@ async def test_each_in_flight_entry_shows_the_tree_it_verifies(tmp_path: Path) -
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         git_ops, queue, verifier=FakeVerifier(), clock=healthy_verify_clock(),
-        speculation_depth=3,
+        speculation_depth=3, merge_evidence=pinned_batch_size(_DEEP.chain_cap),
         remote_runners=[head_host.runner, s_host.runner, spare.runner],
         event_store=EventStore(db_path=tmp_path / 'events.db', run_id='tested-tree'),
     )

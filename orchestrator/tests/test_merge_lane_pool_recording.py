@@ -31,6 +31,7 @@ from _merge_lane_fakes import (
     hangs_until,
     lane_scene_config,
     passes,
+    pinned_batch_size,
     running_lane,
 )
 from _merge_pool_fixtures import PriorityTable
@@ -101,6 +102,7 @@ class _Scene:
         return MergeLane(
             self.git_ops, self.queue, event_store=self.store, verifier=verifier,
             task_priority=task_priority, merge_pool=merge_pool,
+            merge_evidence=pinned_batch_size(max(self.config.merge_deep.chain_cap, 1)),
         )
 
     async def request(

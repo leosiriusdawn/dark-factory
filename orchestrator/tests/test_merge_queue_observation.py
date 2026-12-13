@@ -30,6 +30,7 @@ from _merge_lane_fakes import (
     lane_scene_config,
     make_lane,
     merge_through_lane,
+    pinned_batch_size,
     raises,
     running_lane,
     times_out,
@@ -120,7 +121,7 @@ async def test_each_entrys_verdict_writes_one_row_with_its_tree(tmp_path: Path) 
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         git_ops, queue, verifier=FakeVerifier(), clock=healthy_verify_clock(),
-        speculation_depth=3,
+        speculation_depth=3, merge_evidence=pinned_batch_size(_DEEP.chain_cap),
         remote_runners=[head_host.runner, s_host.runner, spare.runner],
         event_store=store,
     )
