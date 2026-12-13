@@ -1,8 +1,10 @@
 """A workflow slot's lease, and the report on a slot that outlived its hard-cancel (task 6660).
 
 A slot owns two things it must give back exactly once when it ends: its module
-locks in the scheduler and its permit on the concurrency semaphore.
-:class:`SlotLease` makes the release idempotent, so the two parties that may
+locks in the scheduler and its permit on the concurrency semaphore. It gives
+its locks back by a release or, when the slot was never used, by a put-back;
+both go through the same exactly-once path. :class:`SlotLease` makes the
+release idempotent, so the two parties that may
 release a slot cannot release it twice: ``Harness._run_slot``'s ``finally`` (the
 normal path), and the terminal-status watcher's force-release of a slot whose
 task row is already terminal but whose coroutine never ended after its
@@ -21,12 +23,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol
 
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
+
+from orchestrator.restored_hold import RestoredHold
 
 __all__ = [
     'SlotLease',
@@ -41,6 +46,7 @@ __all__ = [
 
 class _LockReleaser(Protocol):
     def release(self, task_id: str, *, requeued: bool = ...) -> None: ...
+    def put_back(self, task_id: str, restored_hold: RestoredHold | None, /) -> None: ...
 
 
 class SlotLease:
@@ -85,11 +91,18 @@ class SlotLease:
         ``scheduler.py::Scheduler.release`` documents. Each step runs even if
         the one before raises.
         """
+        return self._end(lambda: self._scheduler.release(self._task_id, requeued=requeued))
+
+    def put_back(self, restored_hold: RestoredHold | None) -> bool:
+        """Give the slot back unused: ``Scheduler.put_back`` undoes the dispatch, keeping a restored hold it took over; then the permit returns. False on a repeat or after a release."""
+        return self._end(lambda: self._scheduler.put_back(self._task_id, restored_hold))
+
+    def _end(self, give_back_locks: Callable[[], None]) -> bool:
         if self._released:
             return False
         self._released = True
         try:
-            self._scheduler.release(self._task_id, requeued=requeued)
+            give_back_locks()
         finally:
             try:
                 self._sem.release()
