@@ -83,6 +83,7 @@ def make_service(
     members=None,
     canonical_peers=(),
     read_errors=None,
+    tag_read_errors=None,
     update_errors=None,
     update_raises=None,
     scroll_error=None,
@@ -116,6 +117,9 @@ def make_service(
     *peer_topics* maps an id to the `topic` its payload carries instead of
     the default TOPIC; `None` means the key is absent.
 
+    *tag_read_errors* raise only once the canonical is written: the peer's
+    tag-time check failing, after its pre-mint link read answered.
+
     *member_meta* maps an id to extra payload keys `get_memory_by_id`
     returns for it (a declared link, say); an id in *missing* reads as
     `None`, a record that no longer exists.
@@ -128,6 +132,7 @@ def make_service(
     members = [M1, M2] if members is None else members
     canonical_peers = set(canonical_peers)
     read_errors = read_errors or {}
+    tag_read_errors = tag_read_errors or {}
     update_errors = update_errors or {}
     update_raises = update_raises or {}
     peer_topics = peer_topics or {}
@@ -160,6 +165,8 @@ def make_service(
         assert isinstance(memory_id, str), 'the arm must name the id it reads'
         if memory_id in read_errors:
             raise read_errors[memory_id]
+        if memory_id in tag_read_errors and svc.add_memory.await_count:
+            raise tag_read_errors[memory_id]
         if memory_id in missing:
             return None
         canonical = {'canonical': True} if memory_id in canonical_peers else {}
@@ -227,6 +234,7 @@ def _arm_args(**overrides):
         'topic': TOPIC,
         'canonical_content': CONTENT,
         'retain_ids': [M1, M2],
+        'group_ids': [M1, M2],
         'category': CATEGORY,
         'agent_id': AGENT,
         'run_id': RUN_ID,
@@ -500,7 +508,7 @@ class TestAPeerThatCannotBeTaggedIsNamed:
         canonical". Refusing costs one peer's tag, which a caller can
         retry; tagging on an unproven check mints a duplicate canonical
         that nothing downstream will catch."""
-        svc = make_service(read_errors={M1: TimeoutError('qdrant timeout')})
+        svc = make_service(tag_read_errors={M1: TimeoutError('qdrant timeout')})
 
         result = await call_execute(svc)
 

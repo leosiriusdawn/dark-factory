@@ -6937,6 +6937,7 @@ def create_mcp_server(
             topic=topic,
             canonical_content=canonical_content,
             retain_ids=retain_ids,
+            group_ids=[*supersedes_ids, *retain_ids],
             category=category,
             agent_id=agent_id,
             run_id=run_id,

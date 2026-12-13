@@ -47,16 +47,22 @@ and are imported BY the tool rather than the other way round.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from fused_memory.memory_metadata import EXPERIMENTAL_KEY_PREFIX, is_canonical
+from fused_memory.memory_metadata import (
+    EXPERIMENTAL_KEY_PREFIX,
+    SUPERSEDED_BY_METADATA_KEY,
+    declaration,
+    is_canonical,
+)
 from fused_memory.models.memory import Mem0WriteState
 from fused_memory.server.consolidation import build_consolidation_result
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
 from fused_memory.services.topic_anchor import select_canonical_payload
 from fused_memory.topic_marker import is_stamped_with_other_topic
+from fused_memory.utils.referent_resolution import MAX_FILE_LINKS, Declaration, union_links
 
 if TYPE_CHECKING:
     from fused_memory.services.memory_service import MemoryService
@@ -71,6 +77,7 @@ __all__ = [
     'TopicClosure',
     'apply_retain_arm',
     'execute_retain_consolidation',
+    'group_declaration',
     'patch_memory_metadata',
     'read_topic_closure',
 ]
@@ -285,6 +292,40 @@ async def _resolve_incumbent_canonical(
     return incumbent_id if isinstance(incumbent_id, str) and incumbent_id else None
 
 
+async def group_declaration(
+    memory_service: MemoryService, *, project_id: str, member_ids: Sequence[str],
+) -> Declaration:
+    """The union of the links a group's live members declared, for its canonical.
+
+    A member that no longer exists, or that carries
+    ``SUPERSEDED_BY_METADATA_KEY``, contributes nothing. Task links merge by
+    :func:`~fused_memory.utils.referent_resolution.union_links`; file paths
+    keep member order, de-duplicated, up to ``MAX_FILE_LINKS``, and any
+    dropped beyond it are logged at WARNING. A read that raises propagates.
+    """
+    task_links = []
+    file_paths: dict[str, None] = {}
+    for member_id in member_ids:
+        record = await memory_service.get_memory_by_id(
+            project_id=project_id, memory_id=member_id,
+        )
+        metadata = (record or {}).get('metadata') or {}
+        if record is None or SUPERSEDED_BY_METADATA_KEY in metadata:
+            continue
+        stored = declaration(metadata)
+        task_links.extend(stored.task_links)
+        file_paths.update(dict.fromkeys(stored.file_paths))
+    paths = list(file_paths)
+    if dropped := paths[MAX_FILE_LINKS:]:
+        logger.warning(
+            'consolidation canonical keeps %d file links; dropping %r',
+            MAX_FILE_LINKS, dropped, extra={'project_id': project_id},
+        )
+    return Declaration(
+        task_links=union_links(task_links), file_paths=tuple(paths[:MAX_FILE_LINKS]),
+    )
+
+
 async def execute_retain_consolidation(
     memory_service: MemoryService,
     *,
@@ -292,6 +333,7 @@ async def execute_retain_consolidation(
     topic: str,
     canonical_content: str | None,
     retain_ids: list[str],
+    group_ids: Sequence[str],
     category: str | None,
     agent_id: str | None,
     run_id: str | None,
@@ -314,6 +356,7 @@ async def execute_retain_consolidation(
         topic=topic,
         canonical_content=canonical_content,
         retain_ids=retain_ids,
+        group_ids=group_ids,
         category=category,
         agent_id=agent_id,
         run_id=run_id,
@@ -356,6 +399,7 @@ async def apply_retain_arm(
     topic: str,
     canonical_content: str | None,
     retain_ids: list[str],
+    group_ids: Sequence[str],
     category: str | None,
     agent_id: str | None,
     run_id: str | None,
@@ -372,9 +416,14 @@ async def apply_retain_arm(
     of this function rather than a sibling, so the peer-tag loop below has
     exactly one home and cannot drift between the two.
 
-    Every refusal — authorization, ``CanonicalWriteFailed``,
-    ``TagOnlyIncumbentNotFound`` — comes back as :class:`RetainArmRefused`
-    before any peer is read or patched.
+    Every refusal — authorization, ``CanonicalLinksUnreadable``,
+    ``CanonicalWriteFailed``, ``TagOnlyIncumbentNotFound`` — comes back as
+    :class:`RetainArmRefused` before any peer is read or patched.
+
+    *group_ids* is every member of the group being consolidated, whatever
+    subset *retain_ids* tags. A minted canonical declares the union of their
+    links (:func:`group_declaration`), so folding a group never loses what it
+    was about. Tag-only reads none of them.
 
     *extra_peer_meta* rides each peer's topic patch, in the same write. Its
     keys must carry the ``x_`` experimental prefix, which excludes every
@@ -434,6 +483,25 @@ async def apply_retain_arm(
         # are left to propagate to `@mcp_tool_errors`: the op refused before
         # touching anything, so there is no partial state to describe and
         # the flattened {'error', 'error_type'} envelope is the whole truth.
+        try:
+            links = await group_declaration(
+                memory_service, project_id=project_id, member_ids=group_ids,
+            )
+        except Exception as exc:
+            logger.warning(
+                'consolidate_memories: a member of %r could not be read for its '
+                'links; refusing before anything is written',
+                topic, exc_info=True, extra={'project_id': project_id, 'run_id': run_id},
+            )
+            return RetainArmRefused({
+                'error': (
+                    f'consolidate_memories: a member of {topic!r} could not be read '
+                    f'({exc}), so the canonical cannot carry the links the group '
+                    'declared. Nothing was written; re-run once the store answers.'
+                ),
+                'error_type': 'CanonicalLinksUnreadable',
+                'topic': topic,
+            })
         canonical_meta = dict(extra_canonical_meta or {})
         canonical_meta.update({'topic': topic, 'canonical': True})
         written = await memory_service.add_memory(
@@ -446,6 +514,7 @@ async def apply_retain_arm(
             causation_id=causation_id,
             _source=source,
             defer_transient_mem0_failure=False,
+            declared_referents=links.to_entities() or None,
         )
         # Landed or not is AddMemoryResponse.mem0_write_state's call, never a read of memory_ids.
         if written.mem0_write_state is not Mem0WriteState.LANDED:

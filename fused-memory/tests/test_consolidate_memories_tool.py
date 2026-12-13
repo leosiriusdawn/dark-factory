@@ -224,11 +224,14 @@ def make_service(
 
     svc.delete_memory = AsyncMock(side_effect=_delete)
 
-    # The op reads each supersede TWICE: once before its delete, to capture
-    # the metadata/created_at a tombstone needs while they still exist, and
-    # once after the delete loop to corroborate closure. `gone` describes
-    # the SECOND answer — the record was there, then it was not — so a
-    # first read always resolves and later reads apply `gone`.
+    # The op reads each supersede TWICE once the canonical is written: once
+    # before its delete, to capture the metadata/created_at a tombstone needs
+    # while they still exist, and once after the delete loop to corroborate
+    # closure. `gone` describes the SECOND answer — the record was there,
+    # then it was not — so a first read always resolves and later reads
+    # apply `gone`. The retain arm's group-link reads come BEFORE the
+    # canonical write (services/consolidation_ops.py::group_declaration);
+    # they always answer and count toward neither phase.
     reads_seen: dict[str, int] = {}
 
     async def _get(project_id=None, memory_id=None, **_):
@@ -237,6 +240,11 @@ def make_service(
         # `None` and quietly answer a question about the wrong record.
         assert isinstance(memory_id, str), 'the op must name the id it reads'
         log.append(('read', memory_id))
+        if not svc.add_memory.await_count:
+            return _point_row(
+                memory_id, content=contents.get(memory_id),
+                **({'canonical': True} if memory_id in canonical_peers else {}),
+            )
         seen = reads_seen.get(memory_id, 0)
         reads_seen[memory_id] = seen + 1
         # A timeout PROPAGATES out of this primitive by documented contract,
