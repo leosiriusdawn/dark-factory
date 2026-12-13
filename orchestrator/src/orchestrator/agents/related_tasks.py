@@ -25,6 +25,9 @@ REASON_LIMIT = 200
 """The most characters of a could-not-be-read reason a block prints."""
 
 DEPENDENCIES_LABEL = '**Dependencies:**'
+RELATED_TASKS_HEADING = '# Related tasks'
+SIMILAR_TASKS_LABEL = '**Most similar other tasks**'
+SIMILAR_TASKS_LIMIT = 5
 _ITEM_JOIN = ' · '
 
 _T = TypeVar('_T')
@@ -86,6 +89,17 @@ class DependencyFacts:
     facts: tuple[DependencyFact, ...]
 
 
+SimilarHit = tuple[TaskRef, str | None, str | None]
+"""A task like the dispatched one: its ref, title, and status (None when the task no longer exists)."""
+
+
+@dataclass(frozen=True)
+class _SimilarTasks:
+    read_at: datetime
+    """When the reply arrived, by the orchestrator's clock: a search_tasks reply carries no read_at."""
+    hits: tuple[SimilarHit, ...]
+
+
 def dependency_refs(task: Mapping[str, Any]) -> tuple[str, ...]:
     """The task's dependencies as refs, in order: each a bare id or a 'project:id'."""
     return tuple(
@@ -118,6 +132,27 @@ class RelatedTaskReads:
         arguments = {'refs': list(refs), 'project_id': self._project_id, **caller.arguments()}
         reply = await self._call_tool('get_task_facts', arguments, f'Task-store read of dependencies {list(refs)}')
         return _parsed('get_task_facts', reply, _dependency_facts)
+
+    async def related_section(
+        self, task_id: str | None, landed_paths: Sequence[str], caller: Caller,
+    ) -> str:
+        """The '# Related tasks' section for the dispatched task *task_id*; '' when there is no task."""
+        if task_id is None:
+            return ''
+        blocks = [_render_similar_tasks(await self._similar_tasks(task_id, caller))]
+        return '\n\n'.join([RELATED_TASKS_HEADING, *blocks])
+
+    async def _similar_tasks(self, task_id: str, caller: Caller) -> _SimilarTasks | ReadFailed:
+        arguments = {
+            'project_root': self._project_root,
+            'similar_to': task_id,
+            'limit': SIMILAR_TASKS_LIMIT,
+            **caller.arguments(),
+        }
+        reply = await self._call_tool('search_tasks', arguments, f'Task-store search for tasks similar to {task_id}')
+        read_at = self._clock()
+        project = normalize_project_id(self._project_id)
+        return _parsed('search_tasks', reply, lambda payload: _similar_tasks(payload, read_at, project))
 
 
 def _parsed(tool_name: str, reply: str | MemoryFailure, parse: Callable[[Mapping[str, Any]], _T]) -> _T | ReadFailed:
@@ -164,6 +199,32 @@ def _dependency_fact(value: object, where: str) -> DependencyFact:
         title=_optional_text(entry, 'title', where),
         reason=_optional_text(entry, 'reason', where),
     )
+
+
+def _similar_tasks(payload: Mapping[str, Any], read_at: datetime, project: str) -> _SimilarTasks | ReadFailed:
+    if payload.get('degraded'):
+        return ReadFailed(f'the task corpus could not be searched: {payload!r}')
+    return _SimilarTasks(
+        read_at=read_at,
+        hits=tuple(_similar_hit(hit, f'results[{i}]', project) for i, hit in enumerate(_list(payload, 'results'))),
+    )
+
+
+def _similar_hit(value: object, where: str, project: str) -> SimilarHit:
+    hit = _mapping(value, where)
+    return (
+        TaskRef(project, _task_id(hit.get('task_id'), f'{where}.task_id')),
+        _optional_text(hit, 'title', where),
+        _optional_text(hit, 'status', where),
+    )
+
+
+def _task_id(value: object, where: str) -> str:
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str) or not value:
+        raise TypeError(f'{where} is not a task id: {value!r}')
+    return value
 
 
 def _task_ref(value: object, where: str) -> TaskRef:
@@ -230,3 +291,20 @@ def _dependency_item(fact: DependencyFact, project: str) -> str:
     if fact.lookup is Lookup.NO_SUCH_TASK:
         return f'{label} (no such task)'
     return f'{label} (could not check: {fact.reason})'
+
+
+def _render_similar_tasks(similar: _SimilarTasks | ReadFailed) -> str:
+    if isinstance(similar, ReadFailed):
+        return f'{SIMILAR_TASKS_LABEL} could not be read: {similar.reason}'
+    if not similar.hits:
+        return f'{SIMILAR_TASKS_LABEL}: none found'
+    header = (
+        f'{SIMILAR_TASKS_LABEL} (by task text; status read from the task store at '
+        f'{similar.read_at.astimezone(UTC):%H:%M}Z)'
+    )
+    return '\n'.join([header, *(_similar_item(hit) for hit in similar.hits)])
+
+
+def _similar_item(hit: SimilarHit) -> str:
+    ref, title, status = hit
+    return f'- {titled_label(ref, title, ref.project_id)} ({"no such task" if status is None else status})'
