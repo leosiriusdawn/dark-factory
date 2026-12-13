@@ -158,6 +158,15 @@ test('a negative or fractional index is refused', () => {
   }
 });
 
+test('a row with no lock_ix, on a wire whose row_defaults has none, is refused naming the row', () => {
+  const wire = compactWire({ row_defaults: ROW_DEFAULTS_BUT_LOCK_IX });
+
+  assert.throws(() => expandSchedulerWire(wire), (err) => (
+    err instanceof Error && err.message.includes('lock_ix') && err.message.includes('beta')
+      && err.message.includes('"2"')
+  ));
+});
+
 test('a row whose project has no root is refused naming the project', () => {
   const wire = compactWire();
   wire.rows[0].project = 'gamma';
@@ -206,5 +215,5 @@ test('mutating one entry\'s default array never reaches another entry', () => {
   assert.deepEqual(modules[2].holders, []);
   assert.deepEqual(modules[2].park_stack, []);
   assert.deepEqual(rows[3].lock_set, []);
-  assert.deepEqual(expandSchedulerWire(compactWire()).modules[1].holders, []);
+  assert.deepEqual(expandSchedulerWire(wire).modules[1].holders, []);
 });

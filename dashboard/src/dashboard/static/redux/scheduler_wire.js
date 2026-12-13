@@ -34,7 +34,7 @@ function schedulerWireFrozenCopy(value) {
 function expandSchedulerWire(wire) {
   const paths = schedulerWireList(wire, 'paths')
   const projectRoots = schedulerWireTable(wire, 'project_roots')
-  const rowDefaults = schedulerWireFrozenCopy(schedulerWireTable(wire, 'row_defaults'))
+  const { lock_ix: defaultLockIx, ...rowDefaults } = schedulerWireFrozenCopy(schedulerWireTable(wire, 'row_defaults'))
   const moduleDefaults = schedulerWireFrozenCopy(schedulerWireTable(wire, 'module_defaults'))
 
   const pathAt = (index) => {
@@ -49,13 +49,22 @@ function expandSchedulerWire(wire) {
     }
     return projectRoots[project]
   }
+  const lockSetOf = (row, lockIx) => {
+    if (!Array.isArray(lockIx)) {
+      throw new Error(
+        `scheduler wire: row ${JSON.stringify(row.project)}/${JSON.stringify(row.task_id)}`
+        + ` has lock_ix ${JSON.stringify(lockIx)}, not an array`,
+      )
+    }
+    return lockIx.map(pathAt)
+  }
 
   const modules = schedulerWireList(wire, 'modules').map(({ path_ix: pathIx, ...own }) => ({
     ...moduleDefaults, ...own, path: pathAt(pathIx),
   }))
   const rows = schedulerWireList(wire, 'rows').map((row) => {
-    const { lock_ix: lockIx, ...own } = { ...rowDefaults, ...row }
-    return { ...own, lock_set: lockIx.map(pathAt), project_root: rootOf(row.project) }
+    const { lock_ix: lockIx = defaultLockIx, ...own } = row
+    return { ...rowDefaults, ...own, lock_set: lockSetOf(row, lockIx), project_root: rootOf(row.project) }
   })
   const pinQueue = schedulerWireList(wire, 'pin_queue').map((pin) => ({
     ...pin, project_root: rootOf(pin.project),
