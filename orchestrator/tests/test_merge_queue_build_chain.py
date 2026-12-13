@@ -36,7 +36,6 @@ import asyncio
 import logging
 import re
 from pathlib import Path
-from typing import Literal
 
 import pytest
 from _interrupt_points import expire_deadline_once
@@ -46,6 +45,7 @@ from _merge_deep_scene import (
     _create_branch_editing,
     _make_config,
     _make_git_ops,
+    _make_group_req,
     _make_req,
     _rev_parse,
     _shared_txt_with,
@@ -55,11 +55,9 @@ from _merge_deep_scene import git_repo as git_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _seed_script_stubs import BLOCKING_TARGET_MODE_SEED_SCRIPT, arm_seed_block
 
-from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.liveness import release_chain_build_lane
-from orchestrator.merge_lane.types import GroupMergeRequest, QueuedBranch
 from orchestrator.merge_lane.worker import (
     ItemLifecycleState,
     SpeculativeMergeWorker,
@@ -88,43 +86,6 @@ def _registry_states(worker: SpeculativeMergeWorker) -> dict[str, ItemLifecycleS
     key that disappears from the mapping.
     """
     return worker._lifecycle.non_terminal_items()
-
-
-def _make_group_req(
-    task_id: str,
-    branch: str,
-    config: OrchestratorConfig,
-    git_repo: Path,
-    *,
-    member_task_ids: list[str] | None = None,
-    lane: Literal['normal', 'high'] = 'normal',
-) -> GroupMergeRequest:
-    """Build a minimal GroupMergeRequest (train) for the truncation test."""
-    qb = QueuedBranch.parse(branch, config.git.branch_prefix)
-
-    async def _status_check(_ids: list[str]) -> dict[str, str]:
-        return {}
-
-    async def _mark_member_done(_tid: str, _sha: str) -> None:
-        return None
-
-    return GroupMergeRequest(
-        task_id=task_id,
-        branch=qb,
-        worktree=git_repo,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-        lane=lane,
-        train_id=f'train-{task_id}',
-        member_task_ids=member_task_ids or [task_id],
-        tip_branch=qb,
-        tip_task_id=task_id,
-        status_check=_status_check,
-        mark_member_done=_mark_member_done,
-    )
 
 
 def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
@@ -777,6 +738,22 @@ class TestChainSnapshot:
         assert worker.is_lane_halted('high')
 
         assert [r.task_id for r in worker.chain_snapshot()] == ['101']
+
+    async def test_a_train_is_not_a_candidate(self, git_repo: Path):
+        """A train lands through its own path, so the pool the rule sees skips it (PRD 6.5 Not candidates).
+
+        The plain requests on both sides stay, in pool order.
+        """
+        git_ops = _make_git_ops(git_repo)
+        config = _make_config(git_repo)
+        worker = _make_worker(git_ops)
+        worker._intake.replace_lane('normal', [
+            _make_req('101', '101', config, git_repo),
+            _make_group_req('199', '199', config, git_repo, member_task_ids=['198', '199']),
+            _make_req('103', '103', config, git_repo),
+        ])
+
+        assert [r.task_id for r in worker.chain_snapshot()] == ['101', '103']
 
 
 class TestChainSnapshotIsSync:

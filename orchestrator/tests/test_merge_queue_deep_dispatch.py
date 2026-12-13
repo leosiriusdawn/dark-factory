@@ -54,6 +54,7 @@ from _merge_deep_scene import (
     _local_lease,
     _make_config,
     _make_git_ops,
+    _make_group_req,
     _make_item,
     _make_req,
     _merge_commit_off_main,
@@ -431,6 +432,27 @@ class TestDeepChainPlacementGate:
         assert reason.queue_depth == 6, 'the dispatcher is chain item #1'
         assert reason == ChainDepthReason.cost_rule(pass_estimate=1.0, queue_depth=6)
         assert (built[0]['cap'], built[0]['target_depth']) == (5, 5)
+
+    async def test_a_waiting_train_does_not_cut_the_batch_short(self, git_repo, monkeypatch):
+        """Plain, train, plain waiting under a size-three pin plan the two plain requests.
+
+        The train is not a candidate (PRD 6.5 Not candidates): it neither
+        takes a member's place nor stops the batch where it waits.
+        """
+        git_ops = _make_git_ops(git_repo)
+        config = _make_config(git_repo, chain_cap=6)
+        worker = _make_worker(git_ops, merge_evidence=pinned_batch_size(3))
+        worker._intake.replace_lane('normal', [
+            _make_req('201', '201', config, git_repo),
+            _make_group_req('299', '299', config, git_repo, member_task_ids=['298', '299']),
+            _make_req('202', '202', config, git_repo),
+        ])
+        item = _make_item(_make_req('101', '101', config, git_repo), 'beef' * 10, git_repo)
+
+        plan = worker._deep_chain_placement(item).plan
+
+        assert plan is not None
+        assert [link.task_id for link in plan.links] == ['201', '202']
 
     async def test_cap_is_read_live_off_the_item_config(self, git_repo, monkeypatch):
         """PRD decision 7: flipping the knob flips the gate with no worker rebuild.

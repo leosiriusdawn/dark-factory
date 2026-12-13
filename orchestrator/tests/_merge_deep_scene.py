@@ -57,6 +57,7 @@ from orchestrator.merge_lane.types import (
     CapPermit,
     ChainResult,
     DeepPlacement,
+    GroupMergeRequest,
     InflightEntry,
     InflightEntrySlot,
     ItemLifecycleState,
@@ -212,6 +213,43 @@ def _make_req(
         config=config,
         result=asyncio.get_running_loop().create_future(),
         lane=lane,
+    )
+
+
+def _make_group_req(
+    task_id: str,
+    branch: str,
+    config: OrchestratorConfig,
+    git_repo: Path,
+    *,
+    member_task_ids: list[str] | None = None,
+    lane: Literal['normal', 'high'] = 'normal',
+) -> GroupMergeRequest:
+    """Build a minimal GroupMergeRequest (train); call it only from an async test, as ``_make_req``."""
+    qb = QueuedBranch.parse(branch, config.git.branch_prefix)
+
+    async def _status_check(_ids: list[str]) -> dict[str, str]:
+        return {}
+
+    async def _mark_member_done(_tid: str, _sha: str) -> None:
+        return None
+
+    return GroupMergeRequest(
+        task_id=task_id,
+        branch=qb,
+        worktree=git_repo,
+        pre_rebased=False,
+        task_files=None,
+        module_configs=[],
+        config=config,
+        result=asyncio.get_running_loop().create_future(),
+        lane=lane,
+        train_id=f'train-{task_id}',
+        member_task_ids=member_task_ids or [task_id],
+        tip_branch=qb,
+        tip_task_id=task_id,
+        status_check=_status_check,
+        mark_member_done=_mark_member_done,
     )
 
 
