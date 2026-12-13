@@ -14,6 +14,7 @@ from types import MappingProxyType
 
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, Row
 from df_observation_file import (
+    COLLECTION,
     FORMAT,
     ChildAccess,
     ChildObservation,
@@ -123,7 +124,7 @@ def observed_test(
 
 def observed_load(
     owner: ModuleOwner | PackageOwner,
-    triggered_in: str = 'collection',
+    triggered_in: str = COLLECTION,
     *,
     worker: str = WORKER,
     functions: Iterable[FunctionId] = (),

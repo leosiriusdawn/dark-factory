@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from df_observation_file import (
+    COLLECTION,
     ChildObservation,
     LoadObservation,
     ModuleOwner,
@@ -35,8 +36,6 @@ from orchestrator.verify_cache.observation_store import (
     observation_dir,
     usability,
 )
-
-COLLECTION = 'collection'
 
 
 @dataclass(frozen=True)
