@@ -456,11 +456,15 @@ class _Hooks:
         return [(name, exc.kind) for name, exc in self.unavailable]
 
 
+_NOT_HANDED = object()
+"""What ``_LocalRun.reasons`` holds for a call handed no ``dispatch_reason``."""
+
+
 class _LocalRun:
     """A recording stand-in for run_scoped_verification; *body*, when set, is
     awaited with the call's admission plan before the verdict. Each call's
-    ``verify_cache`` and ``admission_plan`` are kept apart in *caches* and
-    *plans*, so *calls* compares as before."""
+    ``verify_cache``, ``admission_plan`` and ``dispatch_reason`` are kept apart
+    in *caches*, *plans* and *reasons*, so *calls* compares as before."""
 
     def __init__(self, observe: Callable[[], object]) -> None:
         self.result = _result(True, summary='local verdict')
@@ -470,10 +474,12 @@ class _LocalRun:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.caches: list[CacheAccess | None] = []
         self.plans: list[AdmissionPlan | None] = []
+        self.reasons: list[object] = []
         self.observed: list[object] = []
 
     async def __call__(self, *args: Any, **kwargs: Any) -> VerifyResult:
         self.caches.append(kwargs.pop('verify_cache', None))
+        self.reasons.append(kwargs.pop('dispatch_reason', _NOT_HANDED))
         plan = kwargs.pop('admission_plan', None)
         self.plans.append(plan)
         self.calls.append((args, kwargs))
@@ -664,6 +670,7 @@ class TestLocalArmsJoinTheTaskCache:
         await h.call()
 
         assert h.only_sidecar()['reason'] == reason
+        assert h.local.reasons == [reason]
         [cache] = h.local.caches
         assert cache is access
 
@@ -685,6 +692,7 @@ class TestLocalArmsJoinTheTaskCache:
         await h.call()
 
         assert h.only_sidecar()['reason'] == reason
+        assert h.local.reasons == [reason]
         assert h.local.caches == [None]
 
     async def test_a_dispatcher_given_no_access_verifies_outside_the_cache(self, tmp_path: Path) -> None:
@@ -1046,6 +1054,7 @@ class TestRemoteLeg:
         assert result is h.local.result
         h.only_local_call_with_a_plan()
         assert h.only_sidecar()['reason'] == 'runner_unavailable'
+        assert h.local.reasons == ['runner_unavailable']
         assert h.hooks.unavailable_kinds() == [('laptop', 'transport')]
         assert h.transport.log.count('verify_task') == 1
         _assert_turn_left(h)
@@ -2063,6 +2072,7 @@ class TestStaleDecisionAfterRollback:
 
         assert result is h.local.result
         assert h.local.calls == [h.expected_call(), h.expected_call()]
+        assert h.local.reasons == ['no_host', _NOT_HANDED]
         assert len(h.sidecars()) == 1
         assert h.dispatcher.decision_for('7', 1) is None
 
