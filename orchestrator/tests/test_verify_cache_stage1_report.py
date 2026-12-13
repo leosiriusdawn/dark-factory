@@ -5,7 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -526,8 +526,42 @@ class TestFiling:
         assert filing['lookup_failure']
 
 
+def _an_empty_store(layout: Layout) -> str:
+    """Leave the store empty; the report's body then ends at Table 4's heading, which this returns."""
+    return HEADINGS[-1]
+
+
+def _a_malformed_pass(layout: Layout) -> str:
+    """Write a pass whose pass.json is of another format; the report's body then names that file, which this returns."""
+    run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+    pass_json = run_dir / 'pass.json'
+    pass_json.write_text('{"format": 2}')
+    return str(pass_json)
+
+
 @pytest.mark.asyncio
 class TestRunRecord:
+    @pytest.mark.parametrize(
+        ('arrange', 'expected'),
+        [(_an_empty_store, 0), (_a_malformed_pass, EXIT_COULD_NOT_READ)],
+        ids=['read', 'could-not-read'],
+    )
+    async def test_a_run_record_that_cannot_be_written_is_printed_and_the_exit_is_unchanged(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+        arrange: Callable[[Layout], str], expected: int,
+    ) -> None:
+        body = arrange(layout)
+        blocked = report_record_path(layout.checkout).parent
+        blocked.parent.mkdir(parents=True, exist_ok=True)
+        blocked.write_text('')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == expected
+        [warning] = [index for index, line in enumerate(lines) if line.startswith('# the run record was not written:')]
+        assert all(line.startswith('# ') and '::' not in line for line in lines)
+        assert any(body in line for line in lines[:warning])
+        assert blocked.is_file()
+        assert not report_record_path(layout.checkout).exists()
+
     async def test_the_run_record_holds_what_was_read_each_section_and_the_filing(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
