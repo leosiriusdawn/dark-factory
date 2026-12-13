@@ -3,7 +3,8 @@
 Contract: plans/live-shadow-eval-prd.md C5. A settled cell's verdict is C4's,
 from ``shadow_scoring.implementer_verdict``; an unreviewed cell is counted on
 its own and never paired. A line also carries the landed-test shares of its
-paired cells' records (``landed_test_report.line_shares``).
+paired cells' records (``landed_test_report.line_shares``), and an all-settled
+line: usable over every readable settled cell, referenced or not.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from orchestrator.shadow_storm_policy import PRODUCTION_COST_BASIS
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 __all__ = [
+    'AllSettled',
     'CostPerUsable',
     'LineKey',
     'LineTag',
@@ -58,6 +60,11 @@ _COLUMNS = (
     'stuck', 'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
     'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
 )
+_ALL_SETTLED_TITLE = (
+    'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
+    '(the paired table above is the headline)'
+)
+_ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
 # On a pair production landed, so production's side of the difference is usable.
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
 _LEG_ONE_PREFIX = 'leg1_'
@@ -199,6 +206,41 @@ class _ScoredCell:
 
 
 _Reading = _ScoredCell | MissingResult
+
+
+@dataclass(frozen=True)
+class AllSettled:
+    """A line's readable settled cells, referenced or not, by C4's verdict; unreviewed ones are neither usable nor not."""
+
+    settled: int
+    unreviewed: int
+    usable: int
+
+    def __post_init__(self) -> None:
+        if self.usable < 0 or self.unreviewed < 0 or self.usable + self.unreviewed > self.settled:
+            raise ValueError(
+                f'AllSettled: need 0 <= usable, 0 <= unreviewed and usable + unreviewed <= settled '
+                f'(got settled={self.settled}, unreviewed={self.unreviewed}, usable={self.usable})'
+            )
+
+    @classmethod
+    def of(cls, scored: Sequence[_ScoredCell]) -> AllSettled:
+        return cls(len(scored), sum(r.unreviewed for r in scored), sum(r.usable for r in scored))
+
+    @property
+    def decided(self) -> int:
+        return self.settled - self.unreviewed
+
+    @property
+    def rate(self) -> float | None:
+        return self.usable / self.decided if self.decided else None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'settled': self.settled, 'unreviewed': self.unreviewed, 'usable': self.usable,
+            'usable_rate': self.rate,
+        }
+
 _FindCells = Callable[[ShadowShape], Sequence[ShadowCell]]
 
 
@@ -240,6 +282,7 @@ class ReportLine:
     result_missing: tuple[MissingResult, ...]
     landed_tests: LandedTestShares | None
     landed_tests_unreadable: tuple[UnreadableRecord, ...]
+    all_settled: AllSettled
     n_min: int
 
     @property
@@ -283,6 +326,7 @@ class ReportLine:
             'result_missing': [gap.to_dict() for gap in self.result_missing],
             'landed_tests': None if self.landed_tests is None else self.landed_tests.to_dict(),
             'landed_tests_unreadable': [gap.to_dict() for gap in self.landed_tests_unreadable],
+            'all_settled': self.all_settled.to_dict(),
         }
 
 
@@ -551,7 +595,8 @@ def _summarise_line(
     read = [readings[cell.cell_id] for cell in cells if cell.cell_id in readings]
     scored = [r for r in read if isinstance(r, _ScoredCell)]
     pairs = [r for r in scored if r.paired]
-    unreviewed = sum(r.unreviewed for r in scored)
+    all_settled = AllSettled.of(scored)
+    unreviewed = all_settled.unreviewed
     ends = Counter(end for cell in cells if (end := _unsettled_end(cell)) is not None)
     landed = read_arm_records(pair.cell for pair in pairs)
     return ReportLine(
@@ -572,6 +617,7 @@ def _summarise_line(
         result_missing=(*(r for r in read if isinstance(r, MissingResult)), *split.missing),
         landed_tests=line_shares(landed.records) if landed.records and not landed.unreadable else None,
         landed_tests_unreadable=landed.unreadable,
+        all_settled=all_settled,
         n_min=n_min,
     )
 
@@ -604,6 +650,7 @@ def render_text(report: ShadowReport) -> str:
     sections = [_preamble(report)]
     if report.lines:
         sections.append(_aligned([_COLUMNS, *(_row_cells(line) for line in report.lines)]))
+        sections.append(_all_settled_section(report.lines))
     else:
         sections.append('no shadow cells match')
     trailer = [*_missing_trailer(report), *_unreadable_landed_trailer(report)]
@@ -648,6 +695,19 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         )),
         _landed_figure(line),
         _joined(tag.value for tag in line.tags),
+    )
+
+
+def _all_settled_section(lines: Sequence[ReportLine]) -> str:
+    return '\n'.join((_ALL_SETTLED_TITLE, _aligned([_ALL_SETTLED_COLUMNS, *map(_all_settled_cells, lines)])))
+
+
+def _all_settled_cells(line: ReportLine) -> tuple[str, ...]:
+    everything = line.all_settled
+    rate = _NO_FIGURE if everything.rate is None else f'{everything.rate:.2f}'
+    return (
+        line.key.candidate, line.key.incumbent,
+        str(everything.settled), str(everything.unreviewed), str(everything.usable), rate,
     )
 
 
