@@ -34,7 +34,9 @@ report for every distinct derived sidecar that exists under the root
 searched, in rel-path order, so a batch spanning several PRDs stamps all of
 their sidecars in one call. The envelope's ``errors`` holds what belongs to
 no single sidecar: derived paths refused for escaping the root, or the
-never-raise backstop's message. A derived sidecar absent from the root
+never-raise backstop's message. A failure inside one sidecar's steps,
+anticipated or not, is that sidecar's report's error alone, so the batch's
+other sidecars still stamp and report. A derived sidecar absent from the root
 searched is named under the envelope's conditional ``sidecar_not_found`` key
 as ``{root, paths}``, so a caller can tell "this PRD has no manifest" from
 "the wrong tree was searched". That key is informational: it never blocks the
@@ -255,11 +257,12 @@ async def stamp_capability_manifests(
         substitute}``: a declared-filename grep copied as the
         ``kind='path'`` check it prescribes) when non-empty. The
         envelope's ``errors`` names derived paths refused for escaping the
-        root; see the module docstring.
+        root, or carries the backstop's message below; see the module
+        docstring.
 
     This is a thin never-raising wrapper around
-    :func:`_stamp_capability_manifests_impl`. The implementation's steps
-    3/4/5 already convert their own anticipated failure modes into a
+    :func:`_stamp_capability_manifests_impl`. The implementation already
+    converts every failure inside one sidecar's steps 3/4/5 into that
     sidecar report's ``errors`` without raising, but ``commit_planning`` (the sole
     caller) has no try/except of its own around this call — it relies
     entirely on this function never raising. This top-level try/except is
@@ -304,8 +307,8 @@ async def _stamp_capability_manifests_impl(
     Steps 3 (load/validate), 4 (stamp/write), and 5 (mechanical
     delivered_checks copy) each additionally guard their own unit of work
     per sidecar, so anticipated failures are attributed precisely in that
-    sidecar report's ``errors`` rather than falling through to the generic
-    backstop message.
+    sidecar report's ``errors``; :func:`_stamp_sidecar_isolated` keeps any
+    other failure inside one sidecar to that sidecar's report too.
     """
     # 1. Classify every PRD-bound batch task (non-empty prd_path; one
     #    without cannot derive a sidecar and stays out of the report) as
@@ -336,7 +339,7 @@ async def _stamp_capability_manifests_impl(
         agent_id=agent_id,
     )
     sidecar_reports = [
-        await _stamp_sidecar(
+        await _stamp_sidecar_isolated(
             partition.root,
             sidecar_rel,
             [task for task in prd_bound if task.sidecar_rel == sidecar_rel],
@@ -365,6 +368,29 @@ def _batch_report(
             'root': str(partition.root), 'paths': list(partition.not_found),
         }
     return report
+
+
+async def _stamp_sidecar_isolated(
+    root: Path, sidecar_rel: str, tasks: Sequence[_PrdBoundTask], batch: _BatchContext,
+) -> dict[str, Any]:
+    """:func:`_stamp_sidecar`, with a failure it did not anticipate kept to this sidecar.
+
+    That failure becomes this sidecar's own report, so it neither erases the
+    reports of sidecars already stamped and copied nor stops the batch's
+    later sidecars from stamping.
+    """
+    try:
+        return await _stamp_sidecar(root, sidecar_rel, tasks, batch)
+    except Exception as exc:
+        logger.warning(
+            'stamp_capability_manifests: unexpected error stamping %s', sidecar_rel, exc_info=True,
+        )
+        return {
+            'path': sidecar_rel,
+            'stamped': [],
+            'missing_labels': [],
+            'errors': [f'{sidecar_rel}: unexpected error — {exc}'],
+        }
 
 
 async def _stamp_sidecar(
