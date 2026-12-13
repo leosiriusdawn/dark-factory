@@ -58,9 +58,10 @@ canonical_labels whose shape it copies.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Literal, TypeGuard, get_args
 
 from fused_memory.utils.canonical_labels import (
@@ -82,10 +83,19 @@ from fused_memory.utils.validation import (
 class Relation(StrEnum):
     """How a memory leans on a task it declares. The only spelling of the four words in fused-memory."""
 
-    BLOCKER = 'blocker'  # what this memory says holds only until the task finishes
-    CAUSE = 'cause'  # the task introduced what this memory describes
-    FIX = 'fix'  # the task is meant to remove the problem this memory describes
-    RELEVANT = 'relevant'  # related; nothing in the memory leans on the task
+    BLOCKER = 'blocker'
+    CAUSE = 'cause'
+    FIX = 'fix'
+    RELEVANT = 'relevant'
+
+
+#: When a writer declares each relation word; the one home of their meanings.
+RELATION_MEANINGS: Mapping[Relation, str] = MappingProxyType({
+    Relation.BLOCKER: 'what the memory says holds only until the task finishes',
+    Relation.CAUSE: 'the task introduced what the memory describes',
+    Relation.FIX: 'the task is meant to remove the problem the memory describes',
+    Relation.RELEVANT: 'related only: nothing in the memory leans on the task',
+})
 
 
 #: The most file entries one declaration may carry.
@@ -136,10 +146,20 @@ def render_referent_declaration_guidance() -> str:
         'The gate rejects only a declaration your own content contradicts: a '
         'near-miss typo of a declared task number, or that number under another '
         'project. If the id is wrong, fix it; if it is right, write `task NNN` in '
-        'the content so the scan can corroborate it. For example:\n'
-        '`add_memory(content="On 2026-11-20 task 3127\'s retry loop swallowed the timeout", '
-        "category=..., project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`"
+        'the content so the scan can corroborate it.\n'
+        'Give a task entry a `relation` saying how the memory leans on the task: '
+        f'{_relation_guidance()}. '
+        'Declare a file entry when the memory describes that file as it stands and '
+        'should be looked at again when the file changes. File entries are kept on '
+        'notes only, so a graph-only write refuses them. For example:\n'
+        '`add_memory(content="On 2026-11-20 the retry loop swallowed the timeout; task '
+        '3127 is to remove it", category=..., project_id=..., agent_id=..., '
+        "entities=[{'kind': 'task', 'id': 3127, 'relation': 'fix'}])`"
     )
+
+
+def _relation_guidance() -> str:
+    return '; '.join(f"'{word.value}' when {RELATION_MEANINGS[word]}" for word in Relation)
 
 #: The complete set of keys a declared TASK entry may carry. Closed
 #: deliberately: an unrecognized key ('projectId') would otherwise be silently
