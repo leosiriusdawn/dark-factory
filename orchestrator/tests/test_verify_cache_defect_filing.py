@@ -20,6 +20,7 @@ from orchestrator.verify_cache.defect_filing import (
     DefectTable,
     Filed,
     FilingInProgress,
+    FilingLockUnavailable,
     FilingRun,
     FilingState,
     Instrument,
@@ -437,6 +438,21 @@ class TestRefusedBeforeAnyCall:
         with fake.serve() as server, pytest.raises(ValueError, match=_key(twin)):
             await _attempt(server.url, [_row(seconds=1.0), twin], _run(tmp_path, T0))
 
+        assert fake.calls() == ()
+
+    @pytest.mark.asyncio
+    async def test_a_record_directory_that_is_a_file_raises_filing_lock_unavailable_before_any_call(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        record_dir = run_record_path(tmp_path, Instrument.REPORT).parent
+        record_dir.parent.mkdir(parents=True)
+        record_dir.write_text('')
+
+        with fake.serve() as server, pytest.raises(FilingLockUnavailable) as unavailable:
+            await _attempt(server.url, _numbered_rows(2), _run(tmp_path, T0))
+
+        assert str(record_dir) in str(unavailable.value)
         assert fake.calls() == ()
 
     @pytest.mark.parametrize(('rows', 'cap', 'hours', 'match'), [
