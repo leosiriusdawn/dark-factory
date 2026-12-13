@@ -617,3 +617,56 @@ class TestForeignHold:
 
         with holding(hold_name(default_namespace(), 'know_live')):
             assert backend.foreign_hold(asked_as) is True
+
+
+_FOREIGN_WAIT_PREFIX = 'identity_hold_foreign_wait: '
+
+
+def _foreign_wait_records(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
+    return [
+        json.loads(record.getMessage().removeprefix(_FOREIGN_WAIT_PREFIX))
+        for record in caplog.records
+        if record.getMessage().startswith(_FOREIGN_WAIT_PREFIX)
+    ]
+
+
+class TestForeignWaitLog:
+    """An acquisition that finds a name held elsewhere logs it once, whatever its poll count."""
+
+    @virtual_clock_test
+    async def test_a_contended_wait_logs_one_foreign_wait(
+        self, mock_config, make_backend, caplog,
+    ):
+        backend = make_backend(mock_config)
+        name = hold_name(default_namespace(), 'g')
+        elsewhere = try_hold(name)
+        assert elsewhere is not None
+
+        async def take() -> None:
+            async with backend.identity_lock('g', timeout=None):
+                pass
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.backends.identity_lock'):
+            async with asyncio.timeout(_HANG_GUARD_S):
+                waiter = asyncio.create_task(take())
+                for _ in range(3):
+                    await asyncio.sleep(1)
+                elsewhere.release()
+                await waiter
+
+        assert _foreign_wait_records(caplog) == [{
+            'group': 'g', 'name': name, 'namespace': default_namespace(), 'pid': os.getpid(),
+        }]
+
+    @virtual_clock_test
+    async def test_an_uncontended_acquisition_logs_none(
+        self, mock_config, make_backend, caplog,
+    ):
+        backend = make_backend(mock_config)
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.backends.identity_lock'):
+            async with asyncio.timeout(_HANG_GUARD_S):
+                async with backend.identity_lock('g', timeout=None):
+                    pass
+
+        assert _foreign_wait_records(caplog) == []
