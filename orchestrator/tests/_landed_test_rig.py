@@ -17,6 +17,9 @@ The repo is built in a directory the caller names, conventionally
   implements ``multiply`` instead, carries its own ``test_calc.py``, and its
   commit message names a model. Each tip is kept under its cell's ref, as
   ``evals/shadow_cell.py::keep_cell_tip`` keeps it.
+
+It also holds the LLM doubles the driver's tests inject: :class:`ScriptedAdapter`
+answers each adapter round from a script and records what it was asked.
 """
 
 from __future__ import annotations
@@ -28,6 +31,13 @@ from pathlib import Path
 
 from _orch_helpers import git_env_with_ceiling
 
+from orchestrator.evals.landed_test_llm import (
+    AdapterAnswer,
+    AdaptRequest,
+    AuditAnswer,
+    AuditRequest,
+)
+from orchestrator.evals.measurement import Scored, Unmeasured
 from orchestrator.evals.shadow_cell import CELL_TIP_REF_NAMESPACE
 
 RIG_DIR = 'landed-rig'
@@ -156,3 +166,32 @@ def build_landed_rig(
         CANDIDATE_MESSAGE,
     )
     return LandedRig(root, base_sha, reference_sha, control_tip, candidate_tip)
+
+
+ADAPTER_ROUND_COST_USD = 0.25
+
+
+class ScriptedAdapter:
+    """A ``TestAdapter`` double: answers round N with ``script[N]`` and records every request.
+
+    A scripted :class:`AdapterAnswer` is returned scored at
+    :data:`ADAPTER_ROUND_COST_USD`; a scripted ``Unmeasured`` is returned as is.
+    """
+
+    def __init__(self, script: Mapping[int, AdapterAnswer | Unmeasured] | None = None) -> None:
+        self.script = dict(script or {})
+        self.requests: list[AdaptRequest] = []
+
+    async def adapt(self, request: AdaptRequest) -> Scored[AdapterAnswer] | Unmeasured:
+        self.requests.append(request)
+        answer = self.script[request.round]
+        if isinstance(answer, Unmeasured):
+            return answer
+        return Scored(answer, ADAPTER_ROUND_COST_USD)
+
+
+class UnusedAuditor:
+    """A ``TestAuditor`` double for a step that must not audit."""
+
+    async def audit(self, request: AuditRequest) -> Scored[AuditAnswer] | Unmeasured:
+        raise AssertionError(f'the auditor was not expected to be called (got {request!r})')
