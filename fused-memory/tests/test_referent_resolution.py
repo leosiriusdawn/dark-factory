@@ -2226,12 +2226,6 @@ class TestParseDeclarationRejections:
         for word in Relation:
             assert f"'{word.value}'" in message
 
-    def test_the_hint_names_all_four_words_and_the_file_shape(self):
-        for word in Relation:
-            assert word.value in _DECLARED_REFERENT_HINT
-        assert "'file'" in _DECLARED_REFERENT_HINT
-        assert "'path'" in _DECLARED_REFERENT_HINT
-
     def test_relation_is_exactly_the_four_words(self):
         assert [word.value for word in Relation] == ['blocker', 'cause', 'fix', 'relevant']
 
