@@ -27,10 +27,17 @@ import pytest
 
 from fused_memory.utils.canonical_labels import LabelScan, Referent
 from fused_memory.utils.referent_resolution import (
+    _DECLARED_REFERENT_HINT,
+    MAX_FILE_LINKS,
     REFERENT_SOURCES,
+    Declaration,
+    DeclaredLink,
     ReferentResolution,
+    Relation,
     _conflicting_referents,
+    parse_declaration,
     resolve_referents,
+    union_links,
 )
 from fused_memory.utils.validation import InputValidationError
 
@@ -2046,3 +2053,249 @@ class TestDerivedPathReadsTheScanFixes:
     def test_without_a_registry_the_mention_stays_local(self):
         resolution = self._derive('Reify task 3674 was cancelled', known_project_ids=None)
         assert resolution.referents == (Referent(number='3674'),)
+
+
+# ---------------------------------------------------------------------------
+# Declarations: relation words and file entries (fused-recall plan 2 α, C1)
+# ---------------------------------------------------------------------------
+
+_TASK_3127 = Referent(number='3127')
+_TASK_2500 = Referent(number='2500')
+_REIFY_132 = Referent(number='132', project_id='reify')
+
+
+class TestParseDeclaration:
+    """``parse_declaration`` is the one parser of both entry shapes."""
+
+    @pytest.mark.parametrize('word', ['blocker', 'cause', 'fix', 'relevant'])
+    def test_a_relation_word_rides_on_its_link(self, word):
+        declaration = parse_declaration([{'id': 3127, 'relation': word}], group_id=GROUP)
+        assert declaration.task_links == (DeclaredLink(_TASK_3127, Relation(word)),)
+
+    def test_an_omitted_relation_is_none(self):
+        declaration = parse_declaration([{'kind': 'task', 'id': 3127}], group_id=GROUP)
+        assert declaration.task_links == (DeclaredLink(_TASK_3127, None),)
+        assert declaration.file_paths == ()
+
+    def test_a_file_entry_lands_in_file_paths(self):
+        declaration = parse_declaration(
+            [{'kind': 'file', 'path': 'orchestrator/src/orchestrator/verify.py'}],
+            group_id=GROUP,
+        )
+        assert declaration.task_links == ()
+        assert declaration.file_paths == ('orchestrator/src/orchestrator/verify.py',)
+
+    def test_a_mixed_list_keeps_first_seen_order(self):
+        declaration = parse_declaration(
+            [
+                {'kind': 'file', 'path': 'b.py'},
+                {'id': 2500},
+                {'kind': 'file', 'path': 'a.py'},
+                {'id': 132, 'project_id': 'reify', 'relation': 'cause'},
+                {'id': 3127},
+            ],
+            group_id=GROUP,
+        )
+        assert declaration.task_links == (
+            DeclaredLink(_TASK_2500),
+            DeclaredLink(_REIFY_132, Relation.CAUSE),
+            DeclaredLink(_TASK_3127),
+        )
+        assert declaration.file_paths == ('b.py', 'a.py')
+
+    def test_a_self_qualified_project_id_is_reclassified_local(self):
+        declaration = parse_declaration(
+            [{'id': 3127, 'project_id': 'Dark-Factory', 'relation': 'fix'}], group_id=GROUP
+        )
+        assert declaration.task_links == (DeclaredLink(_TASK_3127, Relation.FIX),)
+
+    def test_the_same_task_and_relation_twice_collapses(self):
+        declaration = parse_declaration(
+            [{'id': 3127, 'relation': 'fix'}, {'id': '3127', 'relation': 'fix'}],
+            group_id=GROUP,
+        )
+        assert declaration.task_links == (DeclaredLink(_TASK_3127, Relation.FIX),)
+
+    @pytest.mark.parametrize(
+        'entries',
+        [
+            [{'id': 3127}, {'id': 3127, 'relation': 'blocker'}],
+            [{'id': 3127, 'relation': 'blocker'}, {'id': 3127}],
+        ],
+        ids=['bare-first', 'related-first'],
+    )
+    def test_a_bare_and_a_related_entry_collapse_to_the_relation(self, entries):
+        declaration = parse_declaration(entries, group_id=GROUP)
+        assert declaration.task_links == (DeclaredLink(_TASK_3127, Relation.BLOCKER),)
+
+    def test_duplicate_paths_collapse(self):
+        declaration = parse_declaration(
+            [{'kind': 'file', 'path': 'a.py'}, {'kind': 'file', 'path': 'a.py'}],
+            group_id=GROUP,
+        )
+        assert declaration.file_paths == ('a.py',)
+
+    def test_a_filename_with_two_dots_is_accepted(self):
+        declaration = parse_declaration([{'kind': 'file', 'path': 'pkg/a..b.py'}], group_id=GROUP)
+        assert declaration.file_paths == ('pkg/a..b.py',)
+
+    def test_ten_file_entries_are_accepted(self):
+        entries = [{'kind': 'file', 'path': f'f{n}.py'} for n in range(MAX_FILE_LINKS)]
+        assert len(parse_declaration(entries, group_id=GROUP).file_paths) == MAX_FILE_LINKS
+
+    def test_max_file_links_is_ten(self):
+        assert MAX_FILE_LINKS == 10
+
+
+class TestParseDeclarationRejections:
+    """Every malformed declaration raises, and every message carries the hint."""
+
+    @pytest.mark.parametrize(
+        'declared',
+        [
+            [{'id': 3127, 'relation': 'depends'}],
+            [{'id': 3127, 'relation': 'Blocker'}],
+            [{'id': 3127, 'relation': 1}],
+            [{'id': 3127, 'relation': 'blocker'}, {'id': 3127, 'relation': 'fix'}],
+            [{'kind': 'file', 'path': ''}],
+            [{'kind': 'file', 'path': 7}],
+            [{'kind': 'file', 'path': None}],
+            [{'kind': 'file', 'path': '/etc/x'}],
+            [{'kind': 'file', 'path': '../x'}],
+            [{'kind': 'file', 'path': 'a/../x'}],
+            [{'kind': 'file', 'path': 'a/..'}],
+            [{'kind': 'file', 'path': f'f{n}.py'} for n in range(MAX_FILE_LINKS + 1)],
+            [{'kind': 'file', 'path': 'a.py', 'id': 3127}],
+            [{'kind': 'file', 'path': 'a.py', 'relation': 'fix'}],
+            [{'kind': 'file'}],
+        ],
+        ids=[
+            'unknown-word',
+            'capitalised-word',
+            'non-str-word',
+            'two-words-one-task',
+            'empty-path',
+            'int-path',
+            'none-path',
+            'absolute-path',
+            'leading-dotdot',
+            'inner-dotdot',
+            'trailing-dotdot',
+            'eleven-files',
+            'file-with-id',
+            'file-with-relation',
+            'file-without-path',
+        ],
+    )
+    def test_is_rejected_with_the_hint(self, declared):
+        with pytest.raises(InputValidationError) as excinfo:
+            parse_declaration(declared, group_id=GROUP)
+        assert _DECLARED_REFERENT_HINT in str(excinfo.value)
+
+    def test_an_unknown_word_message_names_all_four(self):
+        with pytest.raises(InputValidationError) as excinfo:
+            parse_declaration([{'id': 3127, 'relation': 'depends'}], group_id=GROUP)
+        message = str(excinfo.value)
+        for word in Relation:
+            assert f"'{word.value}'" in message
+
+    def test_the_hint_names_all_four_words_and_the_file_shape(self):
+        for word in Relation:
+            assert word.value in _DECLARED_REFERENT_HINT
+        assert "'file'" in _DECLARED_REFERENT_HINT
+        assert "'path'" in _DECLARED_REFERENT_HINT
+
+    def test_relation_is_exactly_the_four_words(self):
+        assert [word.value for word in Relation] == ['blocker', 'cause', 'fix', 'relevant']
+
+
+class TestResolverStaysRelationAndFileFree:
+    """Referents never carry relations or files."""
+
+    def test_resolve_referents_ignores_relations_and_files(self):
+        resolution = resolve_referents(
+            declared=[{'id': 5, 'relation': 'fix'}, {'kind': 'file', 'path': 'a.py'}],
+            metadata={},
+            content='',
+            group_id=GROUP,
+        )
+        assert resolution.referents == (Referent('5'),)
+        assert resolution.source == 'declared'
+
+    def test_a_files_only_declaration_resolves_to_no_referent(self):
+        resolution = resolve_referents(
+            declared=[{'kind': 'file', 'path': 'a.py'}], metadata={}, content='', group_id=GROUP
+        )
+        assert resolution.referents == ()
+        assert resolution.source == 'declared'
+
+
+class TestUnionLinks:
+    """``union_links`` merges links to one task; two distinct words drop to bare."""
+
+    def test_links_to_one_task_merge_keeping_the_single_word(self):
+        assert union_links(
+            [DeclaredLink(_TASK_3127), DeclaredLink(_TASK_3127, Relation.FIX)]
+        ) == (DeclaredLink(_TASK_3127, Relation.FIX),)
+
+    def test_two_distinct_words_drop_to_a_bare_link(self):
+        assert union_links(
+            [
+                DeclaredLink(_TASK_3127, Relation.FIX),
+                DeclaredLink(_TASK_3127, None),
+                DeclaredLink(_TASK_3127, Relation.CAUSE),
+            ]
+        ) == (DeclaredLink(_TASK_3127, None),)
+
+    def test_a_repeated_word_is_kept(self):
+        assert union_links(
+            [DeclaredLink(_TASK_3127, Relation.FIX), DeclaredLink(_TASK_3127, Relation.FIX)]
+        ) == (DeclaredLink(_TASK_3127, Relation.FIX),)
+
+    def test_distinct_tasks_keep_first_seen_order(self):
+        assert union_links(
+            [
+                DeclaredLink(_REIFY_132, Relation.BLOCKER),
+                DeclaredLink(_TASK_3127),
+                DeclaredLink(_REIFY_132),
+            ]
+        ) == (DeclaredLink(_REIFY_132, Relation.BLOCKER), DeclaredLink(_TASK_3127))
+
+    def test_an_empty_union_is_empty(self):
+        assert union_links([]) == ()
+
+
+class TestDeclarationToEntities:
+    """``Declaration.to_entities()`` renders the C1 wire shape and round-trips."""
+
+    @pytest.mark.parametrize(
+        'declaration',
+        [
+            Declaration(),
+            Declaration(task_links=(DeclaredLink(_TASK_3127),)),
+            Declaration(task_links=(DeclaredLink(Referent('0132'), Relation.RELEVANT),)),
+            Declaration(
+                task_links=(
+                    DeclaredLink(_TASK_3127, Relation.BLOCKER),
+                    DeclaredLink(_REIFY_132, Relation.CAUSE),
+                    DeclaredLink(Referent('7', project_id='reify')),
+                ),
+                file_paths=('orchestrator/src/orchestrator/verify.py', 'a..b.py'),
+            ),
+            Declaration(file_paths=('a.py',)),
+        ],
+        ids=['empty', 'own-bare', 'padded-digits', 'mixed', 'files-only'],
+    )
+    def test_round_trips_through_parse_declaration(self, declaration):
+        assert parse_declaration(declaration.to_entities(), group_id=GROUP) == declaration
+
+    def test_project_id_is_explicit_only_for_a_foreign_link(self):
+        entities = Declaration(
+            task_links=(DeclaredLink(_TASK_3127, Relation.FIX), DeclaredLink(_REIFY_132)),
+            file_paths=('a.py',),
+        ).to_entities()
+        assert entities == [
+            {'kind': 'task', 'id': '3127', 'relation': 'fix'},
+            {'kind': 'task', 'id': '132', 'project_id': 'reify'},
+            {'kind': 'file', 'path': 'a.py'},
+        ]
