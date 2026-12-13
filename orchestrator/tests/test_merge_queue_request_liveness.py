@@ -76,7 +76,7 @@ from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 if TYPE_CHECKING:
     from orchestrator.merge_lane import MergeLane
-    from orchestrator.merge_lane.types import RealMergeItem
+    from orchestrator.merge_lane.types import DiskGuardOutcome, RealMergeItem
     from orchestrator.verify import VerifyResult
     from orchestrator.verify_runner import HostLease
 
@@ -746,6 +746,33 @@ class _FirstPollCountingClock(_ProbeSuspendingClock):
         if self.content_probes_at_first_poll is None:
             self.content_probes_at_first_poll = len(self.content_probes)
         return await super().wait_for_any(aws, timeout)
+
+
+class _PollCountingClock(FakeClock):
+    """A ``FakeClock`` that counts the abort poll's completed waits: each
+    ``wait_for_any`` return is one, for the reason ``_FirstPollCountingClock``
+    gives.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.polls_returned = 0
+        self.poll_bell = asyncio.Event()
+
+    async def wait_for_any(
+        self, aws: Collection[asyncio.Future[Any]], timeout: float,
+    ) -> set[asyncio.Future[Any]]:
+        done = await super().wait_for_any(aws, timeout)
+        self.polls_returned += 1
+        self.poll_bell.set()
+        return done
+
+    async def await_polls(self, n: int) -> None:
+        """Wait until *n* more abort polls have completed, counting rather than one-shot."""
+        target = self.polls_returned + n
+        while self.polls_returned < target:
+            self.poll_bell.clear()
+            await self.poll_bell.wait()
 
 
 class _SeedWalkHoldingClock(FakeClock):
@@ -2350,34 +2377,6 @@ async def _strike_dead_verifies(
     assert dispatcher.dead_verify_aborts(task_id) == strikes
 
 
-class _PollCountingClock(FakeClock):
-    """A ``FakeClock`` that counts the abort poll's completed waits.
-
-    ``wait_for_any`` is the abort poll's cadence and nothing else in the lane
-    calls it, so each return is one completed poll.
-    """
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.polls_returned = 0
-        self.poll_bell = asyncio.Event()
-
-    async def wait_for_any(
-        self, aws: Collection[asyncio.Future[Any]], timeout: float,
-    ) -> set[asyncio.Future[Any]]:
-        done = await super().wait_for_any(aws, timeout)
-        self.polls_returned += 1
-        self.poll_bell.set()
-        return done
-
-    async def await_polls(self, n: int) -> None:
-        """Wait until *n* more abort polls have completed, counting rather than one-shot."""
-        target = self.polls_returned + n
-        while self.polls_returned < target:
-            self.poll_bell.clear()
-            await self.poll_bell.wait()
-
-
 class _SlowToStartVerifier(FakeVerifier):
     """A ``FakeVerifier`` whose verifies are slow to start, measured in abort polls.
 
@@ -2392,10 +2391,19 @@ class _SlowToStartVerifier(FakeVerifier):
         self.polls = polls
         self.held = 0
 
-    async def ensure_disk_space(self, *args: Any, **kwargs: Any) -> Any:
+    async def ensure_disk_space(
+        self,
+        git_ops: Any,
+        merge_wt: Path,
+        min_free_bytes: int,
+        task_id: str,
+        keep_worktrees: Collection[Path] | None = None,
+    ) -> DiskGuardOutcome:
         self.held += 1
         await self.clock.await_polls(self.polls)
-        return await super().ensure_disk_space(*args, **kwargs)
+        return await super().ensure_disk_space(
+            git_ops, merge_wt, min_free_bytes, task_id, keep_worktrees,
+        )
 
 
 @pytest.mark.asyncio
