@@ -38,7 +38,7 @@ from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import CellRunOutcome, RunEnd, phase_edges, run_end_change
+from orchestrator.shadow_eval import CellRunOutcome, RunEnd, run_end_change
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape, ShadowStormCause
 from orchestrator.workflow_types import WorkflowState
 
@@ -74,23 +74,6 @@ def _skip_reasons(rig: CoordinatorRig) -> list[str]:
 async def _planning_done(rig: CoordinatorRig, task_id: str = _TASK) -> None:
     rig.coordinator.notify_transition(task_id, _W.PLAN, _W.EXECUTE)
     await rig.coordinator.join()
-
-
-class TestPhaseEdges:
-    def test_re_entering_planning_starts_it_again_and_ends_nothing(self):
-        assert phase_edges(_W.PLAN, _W.PLAN) == ((_W.PLAN, True),)
-
-    def test_moving_on_to_work_ends_planning_and_enters_execute(self):
-        assert phase_edges(_W.PLAN, _W.EXECUTE) == ((_W.PLAN, False), (_W.EXECUTE, True))
-
-    @pytest.mark.parametrize('stop', [_W.BLOCKED, _W.CANCELLED, _W.ESCALATED, _W.DONE])
-    def test_leaving_planning_for_a_stop_is_no_completion(self, stop):
-        assert phase_edges(_W.PLAN, stop) == ((stop, True),)
-
-    @pytest.mark.parametrize('settled', [_W.DONE, _W.BLOCKED])
-    @pytest.mark.parametrize('new', [_W.PLAN, _W.EXECUTE, _W.MERGE])
-    def test_a_move_out_of_done_or_blocked_exits_nothing(self, settled, new):
-        assert phase_edges(settled, new) == ((new, True),)
 
 
 @pytest.mark.asyncio

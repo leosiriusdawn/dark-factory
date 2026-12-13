@@ -41,7 +41,7 @@ from shared.cost_store import CostStore
 from orchestrator.config import PsiAdmissionConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
-from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
+from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import (
@@ -55,7 +55,6 @@ from orchestrator.shadow_eval import (
     cost_basis_of,
     run_end_change,
     sample_point,
-    shape_admits,
 )
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
@@ -1060,24 +1059,6 @@ async def test_an_unlisted_end_to_end_candidate_is_refused_before_the_isolation_
         (row['data']['reason'], row['data']['candidate'])
         for row in rig.events_of(EventType.shadow_cell_skipped)
     ] == [('shape_disabled', unlisted)]
-
-
-_ADMITTED_ROLES = {
-    ShadowShape.IMPLEMENTER: {RoleUnderTest.IMPLEMENTER},
-    ShadowShape.ARCHITECT: {RoleUnderTest.ARCHITECT},
-    ShadowShape.ARCHITECT_CONSEQUENCE: {RoleUnderTest.ARCHITECT},
-    ShadowShape.END_TO_END: {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT},
-    ShadowShape.STEWARD: {RoleUnderTest.STEWARD},
-}
-
-
-_CANDIDATE_ROLES = sorted(CANDIDATE_ROLES, key=lambda role: role.value)
-
-
-@pytest.mark.parametrize('shape', list(ShadowShape), ids=[shape.value for shape in ShadowShape])
-@pytest.mark.parametrize('role', _CANDIDATE_ROLES, ids=[role.value for role in _CANDIDATE_ROLES])
-def test_every_shape_admits_exactly_its_candidate_roles(shape: ShadowShape, role: RoleUnderTest):
-    assert shape_admits(shape, role) is (role in _ADMITTED_ROLES[shape])
 
 
 @pytest.mark.asyncio

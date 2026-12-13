@@ -1,4 +1,7 @@
-"""The pure open policy of the shadow coordinator (plans/live-shadow-eval-prd.md C2).
+"""The pure open policy, ``shadow_open_policy.py`` (plans/live-shadow-eval-prd.md C2).
+
+Which phase moves open which shadow shapes, which candidate roles a shape
+admits, and whether one cell opens.
 
 Sampling is a pure function of (task_id, candidate, shape, stratum, seed, rate),
 so both projects' coordinators cut identically (PRD decision 8); the gate walk
@@ -15,8 +18,9 @@ from shared.psi import PsiSample
 
 from orchestrator.config import PsiAdmissionConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
 from orchestrator.event_store import ShadowSkipReason
-from orchestrator.shadow_eval import (
+from orchestrator.shadow_open_policy import (
     HostVerdict,
     OpenDecision,
     OpenInputs,
@@ -25,8 +29,10 @@ from orchestrator.shadow_eval import (
     cost_basis_of,
     decide_open,
     host_verdict,
+    phase_edges,
     sample_point,
     sampled_in,
+    shape_admits,
     shapes_triggered_by,
 )
 from orchestrator.shadow_types import CostBasis, ShadowShape
@@ -34,6 +40,7 @@ from orchestrator.workflow_types import WorkflowState
 
 _STRATUM = ('df', 'feature', 'full')
 _R = ShadowSkipReason
+_W = WorkflowState
 
 
 def _open_inputs(**overrides) -> OpenInputs:
@@ -430,3 +437,38 @@ class TestCandidateFacts:
         config = get_config_by_name(name)
         assert config is not None
         assert cost_basis_of(config) is CostBasis.METERED
+
+
+class TestPhaseEdges:
+    def test_re_entering_planning_starts_it_again_and_ends_nothing(self):
+        assert phase_edges(_W.PLAN, _W.PLAN) == ((_W.PLAN, True),)
+
+    def test_moving_on_to_work_ends_planning_and_enters_execute(self):
+        assert phase_edges(_W.PLAN, _W.EXECUTE) == ((_W.PLAN, False), (_W.EXECUTE, True))
+
+    @pytest.mark.parametrize('stop', [_W.BLOCKED, _W.CANCELLED, _W.ESCALATED, _W.DONE])
+    def test_leaving_planning_for_a_stop_is_no_completion(self, stop):
+        assert phase_edges(_W.PLAN, stop) == ((stop, True),)
+
+    @pytest.mark.parametrize('settled', [_W.DONE, _W.BLOCKED])
+    @pytest.mark.parametrize('new', [_W.PLAN, _W.EXECUTE, _W.MERGE])
+    def test_a_move_out_of_done_or_blocked_exits_nothing(self, settled, new):
+        assert phase_edges(settled, new) == ((new, True),)
+
+
+_ADMITTED_ROLES = {
+    ShadowShape.IMPLEMENTER: {RoleUnderTest.IMPLEMENTER},
+    ShadowShape.ARCHITECT: {RoleUnderTest.ARCHITECT},
+    ShadowShape.ARCHITECT_CONSEQUENCE: {RoleUnderTest.ARCHITECT},
+    ShadowShape.END_TO_END: {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT},
+    ShadowShape.STEWARD: {RoleUnderTest.STEWARD},
+}
+
+
+_CANDIDATE_ROLES = sorted(CANDIDATE_ROLES, key=lambda role: role.value)
+
+
+@pytest.mark.parametrize('shape', list(ShadowShape), ids=[shape.value for shape in ShadowShape])
+@pytest.mark.parametrize('role', _CANDIDATE_ROLES, ids=[role.value for role in _CANDIDATE_ROLES])
+def test_every_shape_admits_exactly_its_candidate_roles(shape: ShadowShape, role: RoleUnderTest):
+    assert shape_admits(shape, role) is (role in _ADMITTED_ROLES[shape])
