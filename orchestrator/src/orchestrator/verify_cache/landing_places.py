@@ -140,7 +140,8 @@ def _models(oids: set[str], git: LandingGit, parts: PartCache, now: datetime) ->
 
 @dataclass(frozen=True)
 class LandingsRecord:
-    """Every landing computed so far, by the commit it landed."""
+    """The landings computed on the current first-parent line, keyed by the commit each landed. Its order means
+    nothing: the line gives the order."""
 
     landings: Mapping[str, LandingPlaces | UnreadableLanding]
 
@@ -234,15 +235,18 @@ def advance_landings(
     git: LandingGit, parts: PartCache, main_checkout: Path, from_head: str, to_commit: str, *, limit: int,
     now: datetime,
 ) -> LandingsProgress:
-    """Compute and store at most *limit* landings after *from_head* up to *to_commit* not stored yet, oldest first."""
+    """Compute and store at most *limit* landings after *from_head* up to *to_commit* not stored yet, oldest first;
+    the record keeps only the landings on that line."""
     line = landings(git, from_head, to_commit)
     if isinstance(line, NotOnLine):
         return LandingsProgress(0, 0, line)
     stored = read_landings(main_checkout)
-    known = dict(stored.landings) if isinstance(stored, LandingsRecord) else {}
+    held = stored.landings if isinstance(stored, LandingsRecord) else {}
+    on_line = {landing.commit for landing in line.landings}
+    known = {commit: landing for commit, landing in held.items() if commit in on_line}
     due = [landing for landing in line.landings if landing.commit not in known]
     for landing in due[:limit]:
         known[landing.commit] = places_changed(git, parts, landing.parent, landing.commit, now=now)
-    if due:
+    if due or len(known) != len(held):
         write_landings(main_checkout, LandingsRecord(known))
     return LandingsProgress(min(limit, len(due)), max(0, len(due) - limit), line)

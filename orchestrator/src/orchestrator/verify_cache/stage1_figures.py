@@ -35,8 +35,11 @@ from orchestrator.verify_cache.keyed_pairs import (
     windows,
 )
 from orchestrator.verify_cache.landing_places import (
+    Landing,
     LandingPlaces,
+    Landings,
     LandingsRecord,
+    NotOnLine,
     UnreadableLanding,
     read_landings,
 )
@@ -495,19 +498,27 @@ class LandingRow:
 
 @dataclass(frozen=True)
 class LandingsFigure:
-    """Each first-parent landing on main since the oldest usable observed pass's head, oldest first; a landings
-    record is read only at the current rule version."""
+    """The computed landings on main's first-parent line since the oldest usable observed pass's head, oldest
+    first, and how many landings on that line are not computed yet; a landings record is read only at the current
+    rule version."""
 
     rows: tuple[LandingRow, ...]
+    not_yet_keyed: int
     rule_version: int = RULE_VERSION
 
 
 def places_per_landing(
-    landings: Sequence[LandingPlaces | UnreadableLanding], records: Sequence[KeyedWindow],
+    line: Sequence[Landing],
+    stored: Mapping[str, LandingPlaces | UnreadableLanding],
+    records: Sequence[KeyedWindow],
 ) -> LandingsFigure | FigureState:
-    if not landings:
+    """The rows of *line*'s landings found in *stored*, in the line's order; the line sets order and scope."""
+    if not line:
         return Unproduced("a landing on main since the oldest usable observed pass's head")
-    return LandingsFigure(tuple(_landing_row(landing, records) for landing in landings))
+    computed = [stored[landing.commit] for landing in line if landing.commit in stored]
+    if not computed:
+        return NotYetKeyed()
+    return LandingsFigure(tuple(_landing_row(landing, records) for landing in computed), len(line) - len(computed))
 
 
 def _landing_row(landing: LandingPlaces | UnreadableLanding, records: Sequence[KeyedWindow]) -> LandingRow:
@@ -647,14 +658,16 @@ def _merge_verify_figure(
 def _landings_figure(
     progress: KeyingProgress, main_checkout: Path, records: Sequence[KeyedWindow],
 ) -> LandingsFigure | FigureState:
-    if progress.landings_not_on_line is not None:
-        return InputUnreadable('the first-parent line of main', progress.landings_not_on_line)
-    stored = read_landings(main_checkout)
-    if isinstance(stored, LandingsRecord):
-        return places_per_landing(tuple(stored.landings.values()), records)
-    if stored.kind is RecordAbsentKind.MALFORMED:
-        return InputUnreadable(stored.reason, 'the landings record does not decode')
-    return NotYetKeyed() if progress.landings_remaining else places_per_landing((), records)
+    match progress.landings_line:
+        case NotOnLine(reason=reason):
+            return InputUnreadable('the first-parent line of main', reason)
+        case Landings(landings=line):
+            stored = read_landings(main_checkout)
+            if isinstance(stored, LandingsRecord):
+                return places_per_landing(line, stored.landings, records)
+            if stored.kind is RecordAbsentKind.MALFORMED:
+                return InputUnreadable(stored.reason, 'the landings record does not decode')
+            return places_per_landing(line, {}, records)
 
 
 
@@ -810,6 +823,8 @@ def _landings_lines(figure: LandingsFigure) -> Iterator[str]:
             )
             yield f'    added {_place_text(added.place)}: {reaching}'
         yield from (f'    removed {_place_text(place)}' for place in landing.removed)
+    if figure.not_yet_keyed:
+        yield f'  {STATE_TEXT[SectionState.NOT_YET_KEYED]}: {figure.not_yet_keyed} landings'
 
 
 def _place_text(place: Place) -> str:

@@ -39,7 +39,12 @@ from orchestrator.verify_cache.keyed_pairs import (
     windows,
     write_record,
 )
-from orchestrator.verify_cache.landing_places import LandingGit, NotOnLine, advance_landings
+from orchestrator.verify_cache.landing_places import (
+    LandingGit,
+    Landings,
+    NotOnLine,
+    advance_landings,
+)
 from orchestrator.verify_cache.merge_verified_trees import (
     MergeVerifies,
     MergeVerifyRead,
@@ -87,17 +92,17 @@ class NothingToKey:
 @dataclass(frozen=True)
 class KeyingProgress:
     """One run: the units keyed and still due, the landings computed and still due, what the merge verifies read
-    gave, each record found malformed and rebuilt, each observation file that could not be read, and why the
-    landings could not be walked when they could not."""
+    gave, the first-parent line the landings were read from (or why it could not be walked), each record found
+    malformed and rebuilt, and each observation file that could not be read."""
 
     pairs_keyed: int
     pairs_remaining: int
     landings_computed: int
     landings_remaining: int
     events: MergeVerifyRead
+    landings_line: Landings | NotOnLine
     rebuilt: tuple[str, ...] = ()
     unreadable_observations: tuple[str, ...] = ()
-    landings_not_on_line: str | None = None
 
 
 KeyingRun = KeyingProgress | NothingToKey
@@ -162,9 +167,9 @@ def advance(
         landings_computed=landings.computed,
         landings_remaining=landings.remaining,
         events=events,
+        landings_line=landings.line,
         rebuilt=rebuilt,
         unreadable_observations=tuple(run.unreadable),
-        landings_not_on_line=landings.line.reason if isinstance(landings.line, NotOnLine) else None,
     )
 
 
