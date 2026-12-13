@@ -18,9 +18,11 @@ from _reembed_fixtures import resolved_registry, seeded_qdrant
 from fused_memory.backends.paged_read import RESULTSET_SIZE
 from fused_memory.config.embedder_scope import EmbedderScopeConfig
 from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.maintenance.reembed.cache import EmbeddingCache
+from fused_memory.embedder.width import ContainerFamily
+from fused_memory.maintenance.reembed.cache import CacheKey, EmbeddingCache
 from fused_memory.maintenance.reembed.census import Census, CensusRow, run_census
 from fused_memory.maintenance.reembed.context import EngineStores, open_engine_stores
+from fused_memory.maintenance.reembed.derivation import graph_record_text
 from fused_memory.maintenance.reembed.graph_vectors import ENTITY_NAME, RELATES_TO_FACT
 from fused_memory.maintenance.reembed.prepare import run_prepare
 from fused_memory.maintenance.reembed.spec import EmbedderSpec, SpecClient
@@ -35,10 +37,17 @@ NODES = 2_000
 OUT_DEGREE = 5
 PARALLEL = 200
 EDGES = NODES * OUT_DEGREE + PARALLEL
+TEXT_RUN = 100
 W = 4
 MODEL = 'granite-test'
 _OP = 'test.reembed_paging'
 _BATCH = 2_000
+_UUID_DIGITS = 5
+assert NODES <= 10**_UUID_DIGITS
+
+
+def _node_uuid(ordinal: int) -> str:
+    return f'n{ordinal:0{_UUID_DIGITS}d}'
 
 
 async def _write_graph(stores: EngineStores, name: str) -> None:
@@ -47,23 +56,21 @@ async def _write_graph(stores: EngineStores, name: str) -> None:
         await graph.query(
             'UNWIND $rows AS row CREATE (:Entity {uuid: row.uuid, name: row.name, name_embedding: vecf32(row.v)})',
             {'rows': [
-                {'uuid': f'n{i:05d}', 'name': f'entity {i}', 'v': [float(i % 7 + 1)] * W}
+                {'uuid': _node_uuid(i), 'name': f'entity {i // TEXT_RUN}', 'v': [float(i % 7 + 1)] * W}
                 for i in range(start, min(start + _BATCH, NODES))
             ]},
             op=_OP,
         )
-    listed = await graph.ro_query('MATCH (n:Entity) RETURN n.uuid, id(n)', op=_OP)
-    node_id = {uuid: internal for uuid, internal in listed.result_set}
     edges = [
-        (node_id[f'n{i:05d}'], node_id[f'n{(i + step) % NODES:05d}'])
-        for i in range(NODES) for step in range(1, OUT_DEGREE + 1)
-    ] + [(node_id[f'n{i:05d}'], node_id[f'n{(i + 1) % NODES:05d}']) for i in range(PARALLEL)]
+        (i, (i + step) % NODES) for i in range(NODES) for step in range(1, OUT_DEGREE + 1)
+    ] + [(i, (i + 1) % NODES) for i in range(PARALLEL)]
     for start in range(0, len(edges), _BATCH):
         await graph.query(
-            'UNWIND $rows AS row MATCH (a) WHERE id(a) = row.a MATCH (b) WHERE id(b) = row.b '
+            'MATCH (n:Entity) WITH n ORDER BY n.uuid WITH collect(n) AS nodes '
+            'UNWIND $rows AS row WITH nodes[row.a] AS a, nodes[row.b] AS b, row '
             'CREATE (a)-[:RELATES_TO {uuid: row.uuid, fact: row.fact, fact_embedding: vecf32(row.v)}]->(b)',
             {'rows': [
-                {'a': a, 'b': b, 'uuid': f'e{k:06d}', 'fact': f'fact {k}', 'v': [float(k % 5 + 1)] * W}
+                {'a': a, 'b': b, 'uuid': f'e{k:06d}', 'fact': f'fact {k // TEXT_RUN}', 'v': [float(k % 5 + 1)] * W}
                 for k, (a, b) in enumerate(edges[start:start + _BATCH], start=start)
             ]},
             op=_OP,
@@ -107,6 +114,10 @@ async def test_census_counts_every_node_and_edge(live, tmp_path: Path):
 @pytest.mark.asyncio
 async def test_prepare_reads_every_record_and_caches_each_distinct_text(live, tmp_path: Path):
     config, stores, name = live
+    last_fact_run = EDGES // TEXT_RUN - 1
+    assert last_fact_run * TEXT_RUN >= RESULTSET_SIZE
+    last_fact_text = graph_record_text(f'fact {last_fact_run}')
+    assert last_fact_text is not None
     with mock_openai_server() as server, EmbeddingCache.open(tmp_path / 'c.sqlite', model=MODEL, dims=W) as cache:
         server.served_models = [MODEL]
         server.embedding_len = W
@@ -114,10 +125,16 @@ async def test_prepare_reads_every_record_and_caches_each_distinct_text(live, tm
         async with SpecClient(spec, api_key='k', batch_size=256) as client:
             report = await run_prepare(config, resolved_registry(tmp_path / 'none'), stores, client=client, cache=cache)
 
-        assert len(cache) == NODES + EDGES
+        assert len(cache) == NODES // TEXT_RUN + EDGES // TEXT_RUN
+        assert cache.get(CacheKey.of(MODEL, ContainerFamily.GRAPH, last_fact_text)) is not None
     rows = {row.vector_property: row for row in report.rows if row.container == name}
-    assert (rows[ENTITY_NAME].records, rows[ENTITY_NAME].complete) == (NODES, True)
-    assert (rows[RELATES_TO_FACT].records, rows[RELATES_TO_FACT].complete) == (EDGES, True)
+    entities, facts = rows[ENTITY_NAME], rows[RELATES_TO_FACT]
+    assert (entities.records, entities.textless, entities.distinct_keys, entities.complete) == (
+        NODES, 0, NODES // TEXT_RUN, True,
+    )
+    assert (facts.records, facts.textless, facts.distinct_keys, facts.complete) == (
+        EDGES, 0, EDGES // TEXT_RUN, True,
+    )
 
 
 @pytest.mark.asyncio
