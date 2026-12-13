@@ -1,0 +1,24 @@
+{
+  "task_id": "11055",
+  "reason": "Two new tests pin that a train is not a batch candidate (plans/merge-pool-batches-prd.md 6.5 Not candidates). They populate the pool and ask the placement through the same seams as their neighbouring chain_snapshot and placement-gate tests (worker._intake.replace_lane, worker._deep_chain_placement). These are net-additive test reads, not a refactor that failed.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_build_chain.py",
+      "baseline": 20,
+      "current": 21
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_deep_dispatch.py",
+      "baseline": 35,
+      "current": 37
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6073,
+      "current": 6076
+    }
+  ]
+}

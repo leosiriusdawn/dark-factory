@@ -7057,6 +7057,10 @@ class SpeculativeMergeWorker:
         twin invariant's second caveat: it holds item for item only while none
         of these is live. The docs lane is never chained: a docs-lane request
         lands alone on the main tip (task 10996), the twin invariant's third caveat.
+        Nor is a train (:class:`GroupMergeRequest`): it lands through its own
+        path with its member bookkeeping, never as a link, so it is not a
+        batch candidate (``plans/merge-pool-batches-prd.md`` 6.5, task 11055),
+        the twin invariant's fourth caveat.
 
         Returns the UNFROZEN suffix only (the lane buffers) — never
         frozen/in-flight items.  The frozen prefix is the immutable head that
@@ -7069,9 +7073,10 @@ class SpeculativeMergeWorker:
         )
 
     def _chainable(self, req: MergeRequest) -> bool:
-        """No other round owns *req*, its outcome is undecided, and it may verify chained."""
+        """*req* is no train, no other round owns it, its outcome is undecided, and it may verify chained."""
         return (
-            not self._chain_reservations.holds(req.request_id)
+            not isinstance(req, GroupMergeRequest)
+            and not self._chain_reservations.holds(req.request_id)
             and req.request_id not in self._coalescing_ids
             and not req.result.done()
             and not self._batch_state.alone(req.request_id)
