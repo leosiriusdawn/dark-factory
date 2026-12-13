@@ -31,6 +31,19 @@ Use when you have a specific, distilled piece of knowledge. Always include `proj
 
 Declare what the write is about with `entities`. List the tasks the content names, as in `[{'kind': 'task', 'id': 3127}]`, or pass `[]` when you considered it and none apply. Omitting `entities` always succeeds, and the referents are then inferred. A declaration that your own content contradicts is rejected, and the rejection's hint states the accepted shape.
 
+A task entry may also say how the memory leans on the task, with one `relation` word: `blocker` when what the memory says holds only until the task finishes, `fix` when the task is meant to remove the problem it describes, `cause` when the task introduced it, and `relevant` when it is related only. Declare a file, `{'kind': 'file', 'path': <repo-relative path>}`, when the memory describes that file as it stands and should be looked at again when the file changes. File entries are kept on notes (the Mem0-primary categories, or `dual_write=True`) and at most ten per write; a graph-only write refuses them.
+
+**A note tied to a task and a file** (→ Mem0):
+```
+add_memory(
+  content="On 2026-12-13 scripts/locate_session_transcript.py missed in-flight sessions; task 3127 is to fix it",
+  project_id="dark_factory",
+  category="observations_and_summaries",
+  agent_id="claude-interactive",
+  entities=[{'kind': 'task', 'id': 3127, 'relation': 'fix'}, {'kind': 'file', 'path': 'scripts/locate_session_transcript.py'}]
+)
+```
+
 **Decisions & Rationale** (→ Graphiti):
 ```
 add_memory(

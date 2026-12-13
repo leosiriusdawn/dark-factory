@@ -161,6 +161,7 @@ def render_referent_declaration_guidance() -> str:
 def _relation_guidance() -> str:
     return '; '.join(f"'{word.value}' when {RELATION_MEANINGS[word]}" for word in Relation)
 
+
 #: The complete set of keys a declared TASK entry may carry. Closed
 #: deliberately: an unrecognized key ('projectId') would otherwise be silently
 #: ignored and resolve to an OWN-project referent — a confidently wrong answer
