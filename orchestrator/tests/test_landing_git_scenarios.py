@@ -1,6 +1,8 @@
 """Contract tests for ``_landing_git_scenarios``: the repository it creates commits on its own."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from _landing_git_scenarios import LandingRepo
 
@@ -15,7 +17,9 @@ _OUTSIDE_IDENTITY_VARS = (
 )
 
 
-def test_a_fresh_repo_commits_with_no_identity_from_outside_it(tmp_path, monkeypatch):
+def test_a_fresh_repo_commits_with_no_identity_from_outside_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     refuse_guessed_identity = tmp_path / 'gitconfig'
     refuse_guessed_identity.write_text('[user]\n\tuseConfigOnly = true\n')
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(refuse_guessed_identity))
