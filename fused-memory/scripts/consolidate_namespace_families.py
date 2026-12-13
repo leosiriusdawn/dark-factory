@@ -106,6 +106,7 @@ from fused_memory.backends.mem0_client import (
 )
 from fused_memory.maintenance._utils import MaintenanceStores, open_qdrant_client
 from fused_memory.maintenance.cross_graph_move import (
+    SourceRelationshipsAppeared,
     SubgraphEdgeResult,
     create_moved_episode,
     create_moved_node,
@@ -441,7 +442,10 @@ async def merge_graph_family(
     Phase-A episode failures to check, likewise short-circuited on a
     systemic Phase-B abort). In every case, deleting a source whose
     edge/mention was never successfully recreated elsewhere would destroy
-    the only remaining copy.
+    the only remaining copy. Finally, ``delete_source_node`` itself refuses
+    an entity that gained a relationship after Phase B recorded its
+    relationships (``SourceRelationshipsAppeared``); that entity is counted
+    blocked and the rest of the family is still deleted.
 
     Returns:
         A summary dict: ``nodes_moved``, ``episodes_moved``,
@@ -582,7 +586,15 @@ async def merge_graph_family(
         if phase_b_error is not None or uuid in create_failed or uuid in blocked_node_uuids:
             nodes_blocked += 1
             continue
-        await delete_source_node(graphiti, uuid, sibling)
+        try:
+            await delete_source_node(
+                graphiti, uuid, sibling,
+                relationships_seen=edge_result.seen_relationships(uuid),
+            )
+        except SourceRelationshipsAppeared as refusal:
+            logger.warning('consolidate_namespace_families: %s', refusal)
+            nodes_blocked += 1
+            continue
         nodes_moved += 1
 
     episodes_moved = 0

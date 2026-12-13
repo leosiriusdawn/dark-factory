@@ -1534,7 +1534,7 @@ class TestRunApplyPhaseBarrier:
             call_log.append(('recreate', tuple(sorted(spec['uuid'] for spec in specs))))
             return SubgraphEdgeResult()
 
-        async def _fake_delete(graphiti, uuid, source_graph):
+        async def _fake_delete(graphiti, uuid, source_graph, *, relationships_seen):
             call_log.append(('delete', uuid))
 
         monkeypatch.setattr(_mod, 'create_moved_node', AsyncMock(side_effect=_fake_create))

@@ -761,7 +761,10 @@ async def run(args: Any, graphiti: GraphitiBackend) -> dict:
             })
             continue
         try:
-            await delete_source_node(graphiti, uuid, spec['source_graph'])
+            await delete_source_node(
+                graphiti, uuid, spec['source_graph'],
+                relationships_seen=edge_result.seen_relationships(uuid),
+            )
         except Exception as exc:
             apply_results.append({
                 'uuid': uuid, 'disposition': MOVE, 'applied': False, 'blocked': True,
@@ -792,7 +795,10 @@ async def run(args: Any, graphiti: GraphitiBackend) -> dict:
             })
             continue
         try:
-            await delete_source_node(graphiti, uuid, spec['source_graph'])
+            await delete_source_node(
+                graphiti, uuid, spec['source_graph'],
+                relationships_seen=edge_result.seen_relationships(uuid),
+            )
         except Exception as exc:
             apply_results.append({
                 'uuid': uuid, 'disposition': MERGE, 'applied': False, 'blocked': True,

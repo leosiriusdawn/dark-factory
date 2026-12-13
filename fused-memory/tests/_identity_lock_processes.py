@@ -198,7 +198,7 @@ async def _move(ns: str, group: str, events_path: str, label: str, bound: str) -
         ns, events_path, label, [group], maintenance_acquire_timeout_seconds=float(bound),
     )
     try:
-        await delete_source_node(backend, 'n1', group)
+        await delete_source_node(backend, 'n1', group, relationships_seen=frozenset())
     except IdentityLockBusy as busy:
         _emit(_busy_outcome(busy))
         return

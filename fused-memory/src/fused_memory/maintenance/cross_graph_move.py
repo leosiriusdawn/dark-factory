@@ -44,7 +44,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from fused_memory.backends.graph_access import GraphHandle
+from fused_memory.backends.graph_access import GraphHandle, paged_ro_query
 from fused_memory.backends.graphiti_client import IdentityCaller, NodeNotFoundError
 from fused_memory.backends.relates_to_schema import (
     CROSS_GRAPH_REASSERTED_PROPERTIES,
@@ -1087,6 +1087,10 @@ class SubgraphEdgeResult:
             episodes -- see ``merge_mentions_dropped_uuids``. Always 0 for a
             batch with no MERGE specs, and for a MERGE spec whose wrong copy
             carries no MENTIONS.
+        relationships_seen: Per spec uuid, the uuids of every relationship
+            (any type, either direction) incident to that spec's source copy
+            when Phase B read it, under Phase B's hold. Read it through
+            ``seen_relationships``, and hand it to ``delete_source_node``.
         merge_mentions_dropped_uuids: The DISTINCT mentioning-Episodic uuids
             behind ``merge_mentions_dropped``, in first-seen order, deduped
             across the WHOLE batch (same cross-spec dedup convention as
@@ -1116,6 +1120,52 @@ class SubgraphEdgeResult:
     embedding_omitted: int = 0
     merge_mentions_dropped: int = 0
     merge_mentions_dropped_uuids: list = field(default_factory=list)
+    relationships_seen: dict[str, frozenset[str]] = field(default_factory=dict)
+
+    def seen_relationships(self, uuid: str) -> frozenset[str]:
+        """The relationship uuids Phase B recorded on *uuid*'s source copy; empty when it recorded none."""
+        return self.relationships_seen.get(uuid, frozenset())
+
+
+# A node's incident relationships: any type, either direction. The one
+# definition both the Phase B snapshot and the Phase C re-check read.
+_INCIDENT_RELATIONSHIPS = 'MATCH (n:Entity {uuid: $uuid})-[r]-()'
+_APPEARED_REPORT_LIMIT = 100
+
+
+async def _read_incident_relationship_uuids(
+    graph: GraphHandle, uuid: str, *, op: str,
+) -> frozenset[str]:
+    """Every relationship uuid incident to Entity *uuid*, paged past the server's row cap.
+
+    A short read only shrinks the snapshot, which makes Phase C refuse: it fails safe.
+    """
+    read = await paged_ro_query(
+        graph,
+        f'{_INCIDENT_RELATIONSHIPS} WITH DISTINCT r RETURN r.uuid ORDER BY r.uuid '
+        'SKIP {skip} LIMIT {limit}',
+        f'{_INCIDENT_RELATIONSHIPS} RETURN count(DISTINCT r)',
+        op=op,
+        params={'uuid': uuid},
+    )
+    return frozenset(row[0] for row in read.rows)
+
+
+async def _relationships_appeared_since(
+    graph: GraphHandle, uuid: str, seen: frozenset[str], *, op: str,
+) -> tuple[str, ...]:
+    """Relationship uuids incident to Entity *uuid* that are not in *seen*, sorted.
+
+    The difference is taken on the server, so the reply is bounded by what
+    appeared rather than by the node's degree.
+    """
+    result = await graph.ro_query(
+        f'{_INCIDENT_RELATIONSHIPS} WHERE NOT r.uuid IN $seen '
+        f'RETURN DISTINCT r.uuid LIMIT {_APPEARED_REPORT_LIMIT}',
+        {'uuid': uuid, 'seen': sorted(seen)},
+        op=op,
+    )
+    return tuple(sorted(row[0] for row in result.result_set or []))
 
 
 async def _entity_present_in_graph(graph: GraphHandle, uuid: str, *, op: str) -> bool:
@@ -1184,124 +1234,42 @@ async def _mentions_link_already_in_target(
 
 
 async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> SubgraphEdgeResult:
-    """Phase B of the three-phase barrier-ordered apply (CGL-η follow-up,
-    task 2415): recreate every RELATES_TO edge and Episodic MENTIONS link
-    incident to *specs*, deduped by uuid across the WHOLE batch.
+        """Phase B of the three-phase apply: recreate in each spec's target every
+    RELATES_TO edge and Episodic MENTIONS link incident to *specs*, and record
+    each source copy's relationships for Phase C.
 
-    *specs* is a list of manifest-node-shaped dicts (``uuid``,
-    ``disposition``, ``source_graph``, ``target_graph``) -- the same shape
-    ``run()``'s apply loop partitions manifest nodes into (move_specs +
-    merge_specs, task 2415 step-12). Called ONLY after ``create_moved_node``
-    (Phase A) has run for every MOVE spec in the batch, so every migrating
-    node already exists in its target graph before any edge is read here --
-    this is what lets a co-moving neighbour's shared RELATES_TO edge survive
-    (the old single-call ``move_entity_across_graphs`` loop would have
-    DETACH DELETEd the source before the second endpoint was ever
-    processed; see this module's "Residual hazard" note and
-    ``scripts/migrate_cross_graph_leak.py``'s ``run()``).
+    *specs* are manifest-node-shaped dicts (``uuid``, ``disposition``,
+    ``source_graph``, ``target_graph``). Call it only after Phase A
+    (``create_moved_node``) has run for every MOVE spec, so both endpoints of
+    an edge between two migrating nodes already exist in their targets.
 
-    MOVE edges: for every non-MERGE spec, every incident RELATES_TO edge
-    (``_read_incident_edges``, as ``move_entity_across_graphs`` reads it)
-    and every incident Episodic MENTIONS link is read from the spec's
-    ``source_graph``. Edges are accumulated
-    into a single dict keyed by edge uuid -- so a co-moving edge incident to
-    TWO specs in this batch (read once per incident spec) is recreated only
-    ONCE, not twice. For each distinct edge, both endpoints' target graphs
-    are looked up via a ``target_of`` map built from every spec's own
-    ``uuid``/``target_graph``; when an endpoint has no spec of its own (a
-    non-migrating home-resident), its deliverability is decided by a
-    presence probe (``_entity_present_in_graph``) against the OTHER,
-    migrating endpoint's resolved target. When both endpoints resolve to the
-    SAME target graph T, the edge is recreated in T (byte-exact
-    ``fact_embedding`` via the raw ``--compact`` transport, ``group_id``
-    rewritten to T -- mirroring ``create_moved_node``'s
-    ``rewrite_group_id=target_graph`` convention for Phase A), skipped as a
-    genuine idempotent no-op if an edge with that uuid already exists in T
-    (``_relates_to_edge_already_in_target``), or counted in
-    ``edges_skipped`` if the target CREATE's own ``relationships_created``
-    stat reports the other endpoint was silently unmatched. When the two
-    endpoints do NOT resolve to one shared target graph (differing targets,
-    or an endpoint that is neither migrating nor already present in the
-    other's target) -- cross-graph RELATES_TO edges are unsupported -- the
-    edge is recreated in NEITHER graph and a dropped-with-reason record
-    (edge uuid, both endpoint uuids, both resolved targets, a reason) is
-    appended to ``dropped_cross_target`` instead, so it is surfaced for
-    human review rather than silently lost the way a bare ``edges_skipped``
-    count would be. MENTIONS are recreated the same way
-    ``move_entity_across_graphs`` does (MATCH the episode + entity in the
-    entity's resolved target, ``relationships_created`` distinguishes
-    recreate from silent skip), skipped as a genuine idempotent no-op if
-    already present in target (``_mentions_link_already_in_target`` -- the
-    same re-run-safety guard as RELATES_TO's
-    ``_relates_to_edge_already_in_target``, since FalkorDB enforces no
-    uniqueness constraint on a MENTIONS relationship's uuid either).
+    MOVE specs: each incident RELATES_TO edge and MENTIONS link is recreated
+    once per batch, however many specs it is incident to. An edge goes to the
+    one graph both endpoints resolve to: a spec's own ``target_graph``, or, for
+    an endpoint with no spec, the other endpoint's target when the node is
+    already there. Its ``group_id`` is rewritten to that graph and its
+    ``fact_embedding`` carried byte-exact. An edge whose endpoints resolve to
+    no single graph is recreated nowhere and reported in
+    ``dropped_cross_target``. A MENTIONS link goes to its entity's target.
 
-    MERGE fold: run AFTER the MOVE-edge/mentions passes above have fully
-    completed for the batch. For every MERGE spec, every RELATES_TO edge
-    incident to its wrong-copy (``source_graph``) is read (same
-    ``_read_incident_edges`` as above) and compared -- via
-    ``classify_unique_wrong_edges`` over uuid sets -- against the home
-    copy's (``target_graph``) OWN current incident edge-uuid set (``_read_
-    relates_to_edge_uuids``, S6's uuid-only reader). Only the edges unique
-    to the wrong copy (absent from home) are recreated on the home copy,
-    preserving the wrong copy's OWN ``group_id`` verbatim (no rewrite -- S6
-    has no ``rewrite_group_id`` analogue, mirroring
-    ``merge_foreign_duplicate``); an edge already shared with home is left
-    untouched. Because this pass re-reads home's edge-uuid set fresh for
-    EACH merge spec, an edge the MOVE-edge pass (or an earlier merge spec in
-    this same batch) already landed on that home graph is correctly
-    excluded here too -- no double-create for a MOVE<->MERGE or
-    MERGE<->MERGE shared edge. MERGE still has no MENTIONS-fold analogue --
-    no MENTIONS link is ever recreated onto the home copy (mirrors
-    ``merge_foreign_duplicate``, which never touches MENTIONS either) -- but
-    those links are no longer lost invisibly: before folding a spec's edges,
-    the wrong copy's INCOMING MENTIONS are censused into
-    ``merge_mentions_dropped`` (link count) and
-    ``merge_mentions_dropped_uuids`` (distinct mentioning-episode uuids),
-    with one ``logger.warning`` per spec, so the loss the caller's Phase-C
-    ``DETACH DELETE`` would inflict on them is counted, uuid-listed and
-    reviewable (task 4183). Being a Phase-B census it is an UPPER BOUND: a
-    censused link survives whenever the caller withholds that node's
-    deletion. The census is read-only and informational -- it changes
-    neither this fold nor Phase C.
+    MERGE specs, after every MOVE spec: each RELATES_TO edge on the wrong copy
+    (``source_graph``) that the home copy (``target_graph``) lacks is recreated
+    on the home copy with its own ``group_id``. MENTIONS links are not
+    carried; the wrong copy's incoming ones are censused into
+    ``merge_mentions_dropped`` and ``merge_mentions_dropped_uuids``.
 
-    Issues NO ``DETACH DELETE`` anywhere -- that is ``delete_source_node``'s
-    job (Phase C), which callers must run only after this function has
-    completed for the WHOLE batch (every edge recreated before any source is
-    deleted is the barrier ordering that closes the edge-loss bug).
-
-    Args:
-        graphiti: An initialized GraphitiBackend (or compatible object
-            exposing ``graph_access``).
-        specs: Manifest-node-shaped dicts for every MOVE/MERGE node in this
-            apply batch (``uuid``, ``disposition``, ``source_graph``,
-            ``target_graph``).
-
-    Returns:
-        SubgraphEdgeResult tallying edges/mentions recreated vs. skipped
-        (plus, from step-8 onward, any cross-target-dropped edges, and from
-        the CGL-η follow-up onward, any per-item ``blocked`` failures).
+    Every write is guarded by a presence probe in its target graph, so a
+    re-run recreates nothing twice. Each spec's source-copy relationship uuids
+    (any type, either direction) are recorded in ``relationships_seen`` under
+    the same hold as its reads; ``delete_source_node`` refuses a copy that
+    gained a relationship since. No DETACH DELETE is issued here.
 
     Raises:
-        A single edge/mention's embedding read or CREATE raising (e.g. a
-        transient FalkorDB error) is per-item isolated (CGL-η follow-up,
-        task 2451): it does NOT raise out of this function -- it is instead
-        recorded on the returned result's ``blocked`` list and the batch
-        continues, so one bad item costs one item, not the whole census.
-        What DOES still raise out of this function is a systemic/batch-level
-        failure -- a per-spec gather ``ro_query`` (reading a spec's incident
-        edges/mentions, or a MERGE spec's wrong-copy/home edge sets) or a
-        lost falkor-client acquisition -- since that is not a single item's
-        problem. This primitive mutates target graphs incrementally as it
-        walks the batch, so a mid-batch systemic failure can still leave
-        real, non-zero edges/mentions counts (and blocked entries) recorded
-        before the raise -- that partial tally is attached to the exception
-        as ``exc.partial_result`` (a ``SubgraphEdgeResult``) instead of
-        being discarded, so a caller (e.g.
-        ``scripts/migrate_cross_graph_leak.py``'s ``run()``) can surface
-        accurate partial-progress counts instead of reporting an all-zero
-        default for a batch that was actually partway mutated (task 2415
-        amendment round 2).
+        A single edge's or link's embedding read or CREATE failing is
+        recorded on ``blocked`` and the batch continues. A per-spec read
+        failing (the snapshot, the incident reads, a MERGE spec's census or
+        edge sets) is systemic and raises, with the tally so far, writes
+        included, attached as ``exc.partial_result``.
     """
     result = SubgraphEdgeResult()
     touched = [spec[end] for spec in specs for end in ('source_graph', 'target_graph')]
@@ -1341,6 +1309,9 @@ async def _recreate_subgraph_relationships_batch(
     mentions_by_uuid: dict[str, tuple[list, str, str]] = {}
     for spec in move_specs:
         source = graphiti.graph_access.graph(spec['source_graph'])
+        result.relationships_seen[spec['uuid']] = await _read_incident_relationship_uuids(
+            source, spec['uuid'], op=op,
+        )
 
         for edge in await _read_incident_edges(source, spec['uuid'], op=op):
             edges_by_uuid.setdefault(edge.uuid, (edge, spec['source_graph']))
@@ -1542,6 +1513,9 @@ async def _recreate_subgraph_relationships_batch(
         home_graph = spec['target_graph']
         wrong = graphiti.graph_access.graph(wrong_graph)
         home = graphiti.graph_access.graph(home_graph)
+        result.relationships_seen[uuid] = await _read_incident_relationship_uuids(
+            wrong, uuid, op=op,
+        )
 
         # Dropped-MENTIONS census (task 4183) -- the FIRST read for this
         # spec, deliberately ahead of the edge fold so a mid-batch systemic
@@ -1670,39 +1644,48 @@ async def _recreate_subgraph_relationships_batch(
                 )
 
 
-async def delete_source_node(graphiti: Any, uuid: str, source_graph: str) -> None:
-    """Phase C of the three-phase barrier-ordered apply (CGL-η follow-up,
-    task 2415): ``DETACH DELETE`` *uuid*'s Entity node from *source_graph* --
-    and ONLY that.
+class SourceRelationshipsAppeared(RuntimeError):
+    """Phase C refused to delete a source copy: relationships appeared on it after Phase B recorded them."""
 
-    Reuses the exact DETACH DELETE Cypher ``move_entity_across_graphs``
-    issues as its final mutation. Callers driving the three-phase apply must
-    call this ONLY after every ``create_moved_node`` (Phase A) and
-    ``recreate_subgraph_relationships`` (Phase B) call for the WHOLE batch
-    has completed -- deleting a source before its edges are recreated
-    elsewhere is exactly the bug this task fixes (a co-moving neighbour's
-    shared edge silently skipped by the OTHER endpoint's target CREATE, then
-    destroyed here before it is ever recreated).
+    def __init__(self, *, uuid: str, source_graph: str, appeared: Sequence[str]) -> None:
+        self.uuid = uuid
+        self.source_graph = source_graph
+        self.appeared = tuple(sorted(appeared))
+        super().__init__(
+            'Phase C deletes a source copy only if no relationship appeared after Phase B '
+            f'recorded them; Entity {uuid!r} in {source_graph!r} gained '
+            f'{", ".join(self.appeared)}. Nothing was deleted.'
+        )
 
-    Touches ONLY source_graph -- never resolves or queries target_graph.
-    Idempotent: FalkorDB's ``MATCH ... DETACH DELETE`` matches (and deletes)
-    nothing when the node is already gone, so a re-run after a completed
-    apply -- or a retry after Phase C partially completed -- is a safe
-    no-op; this function performs no existence pre-check of its own.
 
-    Args:
-        graphiti: An initialized GraphitiBackend (or compatible object
-            exposing ``graph_access``).
-        uuid: UUID of the Entity node to delete from source_graph.
-        source_graph: Graph to delete the node from.
+async def delete_source_node(
+    graphiti: Any, uuid: str, source_graph: str, *, relationships_seen: frozenset[str],
+) -> None:
+    """Phase C: DETACH DELETE Entity *uuid* from *source_graph* -- and only that --
+    unless a relationship appeared on it after Phase B recorded *relationships_seen*.
 
-    Returns:
-        None.
+    Under the source graph's MAINTENANCE hold, the node's incident
+    relationships (any type, either direction) are compared with
+    *relationships_seen*. One outside it raises SourceRelationshipsAppeared and
+    nothing is deleted, so a relationship written between the phases is never
+    destroyed with the source copy. A recorded relationship removed since does
+    not refuse.
+
+    Call it after Phase B has run for the whole batch, with
+    ``SubgraphEdgeResult.seen_relationships(uuid)``. Idempotent: an absent node
+    matches nothing and deletes nothing.
     """
     async with graphiti.bounded_identity_locks(
         (source_graph,), caller=IdentityCaller.MAINTENANCE,
     ):
         source = graphiti.graph_access.graph(source_graph)
+        appeared = await _relationships_appeared_since(
+            source, uuid, relationships_seen, op='delete_source_node',
+        )
+        if appeared:
+            raise SourceRelationshipsAppeared(
+                uuid=uuid, source_graph=source_graph, appeared=appeared,
+            )
         await source.query(
             'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
             {'uuid': uuid},
