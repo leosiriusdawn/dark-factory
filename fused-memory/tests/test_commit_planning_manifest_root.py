@@ -15,6 +15,7 @@ import pytest
 import yaml
 from _fm_git_repos import _init_git_repo, git_stdout
 from _hermetic_task_stack import HermeticTaskStack, hermetic_task_stack
+from _manifest_stamping_envelope import sole_sidecar_report
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.asyncio, pytest.mark.medium]
 
@@ -282,14 +283,14 @@ async def test_absent_sidecar_beside_a_found_one_is_reported(
             'project_root': str(main), 'task_ids': f'{alpha},{beta}', 'manifest_root': str(wt),
         })
 
-        report = result['manifest_stamping']
-        (sidecar_report,) = report['sidecars']
+        sidecar_report = sole_sidecar_report(
+            result['manifest_stamping'],
+            sidecar_not_found={
+                'root': str(wt.resolve()), 'paths': ['plans/bar-prd.capability-manifest.yaml'],
+            },
+        )
         assert sidecar_report['path'] == _SIDECAR_REL, result
         assert sidecar_report['stamped'] == ['alpha']
-        assert report['errors'] == []
-        assert report['sidecar_not_found'] == {
-            'root': str(wt.resolve()), 'paths': ['plans/bar-prd.capability-manifest.yaml'],
-        }
 
 
 async def test_two_prd_families_in_one_batch_both_stamp(

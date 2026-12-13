@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 import yaml
+from _manifest_stamping_envelope import sole_sidecar_report
 from reconciliation.harness_fixtures import open_harness
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 
@@ -3337,7 +3338,7 @@ async def test_commit_planning_surfaces_unlabeled_task_without_blocking_flip(
         'get_task', {'id': task_id, 'project_root': root},
     )
     assert task['status'] == 'pending'
-    (sidecar_report,) = result['manifest_stamping']['sidecars']
+    sidecar_report = sole_sidecar_report(result['manifest_stamping'])
     assert sidecar_report['near_miss_keys'] == [
         {'task_id': task_id, 'key': 'prd_label', 'value': 'alpha', 'sidecar_label': 'alpha'},
     ]
@@ -3353,7 +3354,7 @@ async def test_commit_planning_surfaces_unlabeled_task_without_blocking_flip(
         'commit_planning', {'project_root': root, 'task_ids': task_id},
     )
 
-    (rerun_sidecar_report,) = rerun['manifest_stamping']['sidecars']
+    rerun_sidecar_report = sole_sidecar_report(rerun['manifest_stamping'])
     assert rerun_sidecar_report['stamped'] == ['alpha']
     assert 'manifest_stamping_action_required' not in rerun
     reloaded = yaml.safe_load(sidecar_path.read_text(encoding='utf-8'))
@@ -3441,11 +3442,10 @@ tasks:
         {'project_root': root, 'task_ids': gamma_id},
     )
 
-    (sidecar_report,) = result['manifest_stamping']['sidecars']
+    sidecar_report = sole_sidecar_report(result['manifest_stamping'])
     assert sidecar_report['path'] == 'plans/bad-prd.capability-manifest.yaml'
     assert sidecar_report['stamped'] == []
     assert len(sidecar_report['errors']) == 1
-    assert result['manifest_stamping']['errors'] == []
 
     gamma_task = await server._tool_manager.call_tool(
         'get_task', {'id': gamma_id, 'project_root': root},
