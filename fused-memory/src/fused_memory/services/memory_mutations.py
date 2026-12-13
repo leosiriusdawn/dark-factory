@@ -16,6 +16,7 @@ from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     split_managed_metadata,
 )
+from fused_memory.content_amend_contract import parent_content_amend_refused
 from fused_memory.memory_metadata import DECLARED_LINK_KEYS, ParentHasChildrenError
 from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.models.enums import SourceStore
@@ -770,6 +771,13 @@ class MemoryMutations:
                 label, project_id, storm['count'],
             )
 
+    async def _content_amend_refusal(self, memory_id: str, *, project_id: str) -> dict | None:
+        """The refusal a content amend of *memory_id* earns, or None when its text may change."""
+        scan = await self.list_child_ids(memory_id, project_id=project_id)
+        if scan.ids or scan.truncated:
+            return parent_content_amend_refused(memory_id, scan.ids, truncated=scan.truncated)
+        return None
+
     async def update_memory(
         self,
         memory_id: str,
@@ -848,6 +856,13 @@ class MemoryMutations:
         reads them, and named under ``ignored_metadata_keys`` in the result. A
         call left with nothing to write returns ``status='unchanged'`` without
         a backend write.
+
+        A PARENT'S TEXT IS FROZEN (task 7163). A content amend of a record
+        that has children is refused before validation and journaling, and the
+        refusal is RETURNED as ``ParentContentAmendRefused`` naming the
+        children and the supersede remedy, like ``MemoryNotFound``. Metadata-only
+        updates are unaffected. Rationale: the "a parent's text is frozen"
+        addendum in ``plans/mem0-in-place-update-decision.md``.
         """
         metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
             metadata_patch, metadata_delete_keys,
@@ -888,6 +903,10 @@ class MemoryMutations:
                 'content_amended': False,
                 'metadata_patched': False,
             }, ignored_keys)
+        if content is not None:
+            refusal = await self._content_amend_refusal(memory_id, project_id=project_id)
+            if refusal is not None:
+                return refusal
 
         # The FULL raw Qdrant payload — mem0-owned keys and custom provenance
         # keys alike. Copied so the arms below can compute a delta against it
