@@ -1519,7 +1519,7 @@ class TrainLanding:
 
 
 _TRAIN_LANDING_SELECT = (
-    "SELECT run_id, data, timestamp FROM events WHERE event_type = 'train_merged' {run_scope}"
+    f"SELECT run_id, data, timestamp FROM events WHERE event_type = '{EventType.train_merged.value}' {{run_scope}}"
     "AND ((json_extract(data, '$.verdict') = 'attributed' AND task_id = ?) "
     "OR EXISTS (SELECT 1 FROM json_each(events.data, '$.member_task_ids') "
     "WHERE CAST(json_each.value AS TEXT) = ?)) "
@@ -1840,9 +1840,10 @@ class EventStore:
         """Return the newest ``train_merged`` row that landed *task_id*, or None.
 
         Matches both emitters' shapes: a union member listed in
-        ``member_task_ids`` (orchestrator/merge_lane/worker.py::_emit_train_event)
+        ``member_task_ids``
+        (orchestrator/src/orchestrator/merge_lane/worker.py::_emit_train_event)
         and an attributed solo passer
-        (orchestrator/workflow.py::TaskWorkflow._attribute_train_failure).
+        (orchestrator/src/orchestrator/workflow.py::TaskWorkflow._attribute_train_failure).
         Run scope and read-failure policy are latest_merge_finalized's.
         """
         run_scope = '' if cross_run else 'AND run_id = ? '

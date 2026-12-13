@@ -20,7 +20,7 @@ def emit_coalesced_train_landing(
     sha: str,
     train_id: str = 'coalesce-train-0001',
 ) -> None:
-    """The union landing row orchestrator/merge_lane/worker.py::_emit_train_event writes after a train advances main."""
+    """The union landing row orchestrator/src/orchestrator/merge_lane/worker.py::_emit_train_event writes after a train advances main."""
     events.emit(
         EventType.train_merged,
         task_id=tip,
@@ -41,7 +41,7 @@ def emit_attributed_train_landing(
     sha: str,
     train_id: str = 'train-attributed-0001',
 ) -> None:
-    """The solo-passer row orchestrator/workflow.py::TaskWorkflow._attribute_train_failure writes."""
+    """The solo-passer row orchestrator/src/orchestrator/workflow.py::TaskWorkflow._attribute_train_failure writes."""
     events.emit(
         EventType.train_merged,
         task_id=task_id,

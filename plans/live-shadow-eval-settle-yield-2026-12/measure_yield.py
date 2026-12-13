@@ -17,7 +17,7 @@ constructor writes indexes. ``temp_store=memory`` keeps SQLite's sort scratch of
 Usage::
 
     .venv/bin/python -I plans/live-shadow-eval-settle-yield-2026-12/measure_yield.py \\
-        --window-start 2026-10-18 --window-end 2026-11-17
+        --window-start 2026-11-06 --window-end 2026-12-06
 """
 
 from __future__ import annotations
