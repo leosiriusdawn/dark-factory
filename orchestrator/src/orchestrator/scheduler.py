@@ -1158,6 +1158,8 @@ class TaskAssignment:
     task_id: str
     task: dict
     modules: list[str]
+    restored_hold: RestoredHold | None = None
+    """The restored hold this dispatch took over, as its claim left it (the keys from before the claim in ``under_claim``); None when it took over none. A put-back hands it to :meth:`Scheduler.put_back`."""
 
 
 @dataclass(frozen=True)
@@ -1363,10 +1365,11 @@ class _PinCandidate:
 
 @dataclass(frozen=True)
 class _ConfirmedClaim:
-    """A claimed winner the store confirmed: its current row and its dispatch-cooldown signal."""
+    """A claimed winner the store confirmed: its current row, its dispatch-cooldown signal, and the restored hold its claim ended."""
 
     task: dict
     signal: str | None
+    restored_hold: RestoredHold | None = None
 
 
 class _DispatchRefusal(enum.Enum):
@@ -7839,7 +7842,7 @@ class Scheduler:
                             pin.task_id, modules, tier=pin.tier, signal=winner.signal,
                         )
                         return await self._finish_dispatch(
-                            pin.task_id, winner.task, modules, tier=pin.tier,
+                            pin.task_id, winner, modules, tier=pin.tier,
                         )
             if outcome is not _ClaimOutcome.LOCKS_REFUSED:
                 if self._holds_pin_reservation(pin.task_id):
@@ -7931,7 +7934,7 @@ class Scheduler:
                 case _ConfirmedClaim() as winner:
                     tier = ctx.tier_of(tid, task)
                     await self._settle_dispatch(tid, modules, tier=tier, signal=winner.signal)
-                    return await self._finish_dispatch(tid, winner.task, modules, tier=tier)
+                    return await self._finish_dispatch(tid, winner, modules, tier=tier)
         return _CONTINUE
 
     def _note_pin_blocked(
@@ -8143,7 +8146,7 @@ class Scheduler:
         self._queued_work_refusals.pop(task_id, None)
 
     async def _finish_dispatch(
-        self, task_id: str, task: dict, modules: list[str], *, tier: str,
+        self, task_id: str, winner: _ConfirmedClaim, modules: list[str], *, tier: str,
     ) -> TickOutcome:
         """Second half of every dispatch: announce it, snapshot, and end the tick."""
         self._emit_lock_event(
@@ -8153,7 +8156,9 @@ class Scheduler:
             priority=tier,
         )
         await self._write_snapshot_best_effort()
-        return TickOutcome(TaskAssignment(task_id=task_id, task=task, modules=modules))
+        return TickOutcome(TaskAssignment(
+            task_id=task_id, task=winner.task, modules=modules, restored_hold=winner.restored_hold,
+        ))
 
     def _note_anchor_coverage(self, task_ids: list[str], readings: list[AnchorReading]) -> bool:
         """Run the tick's arming gate and deliver its verdict: the event, then any L1."""
@@ -8339,7 +8344,7 @@ class Scheduler:
                             )
                         if grant is not None:
                             self._record_backfill_grant(grant)
-                        return await self._finish_dispatch(task_id, winner.task, modules, tier=pri)
+                        return await self._finish_dispatch(task_id, winner, modules, tier=pri)
         finally:
             self._backfill_scan_cache = None
 
@@ -8551,8 +8556,8 @@ class Scheduler:
             retry_at=None if retry_after_secs is None else self._time_source() + retry_after_secs,
         )
 
-    def _unclaim(self, task_id: str) -> None:
-        """Undo a :meth:`_claim` that never became a dispatch: free its keys and its started mark.
+    def _unclaim(self, task_id: str) -> list[str]:
+        """Undo a :meth:`_claim` that never became a dispatch: free its keys and its started mark; returns the keys withdrawn.
 
         Emits no lock event, since no ``lock_acquired`` was emitted for the
         claim, and arms no cooldown.  The keys go through
@@ -8565,11 +8570,31 @@ class Scheduler:
         """
         restored_hold = self._restored_holds.get(task_id)
         under_claim = restored_hold.under_claim if restored_hold is not None else None
-        self.lock_table.withdraw_acquire(task_id, keep=under_claim or frozenset())
+        withdrawn = self.lock_table.withdraw_acquire(task_id, keep=under_claim or frozenset())
         if restored_hold is not None:
             self._restored_holds[task_id] = restored_hold.unclaimed()
         self._dispatched.discard(task_id)
         self._end_live_attempt(task_id)
+        return withdrawn
+
+    def put_back(self, task_id: str, restored_hold: RestoredHold | None) -> None:
+        """Undo the dispatch of *task_id*, whose run slot was not kept.
+
+        A dispatch over a restored hold gives back only the keys it added and
+        leaves the hold as it was before the claim, as a refused claim does
+        (:meth:`_unclaim`); any other dispatch is released with no requeue cooldown.
+        """
+        if restored_hold is None:
+            self.release(task_id)
+            return
+        self._restored_holds[task_id] = restored_hold
+        withdrawn = self._unclaim(task_id)
+        self._dispatched_priority.pop(task_id, None)
+        if withdrawn:
+            self._emit_lock_event(
+                EventType.lock_released, task_id=task_id, modules=withdrawn, reason='put_back',
+            )
+        self._settle_backfill_grant(task_id)
 
     async def _confirm_claim(
         self, ctx: TickContext, task_id: str, snapshot_row: dict,
@@ -8595,8 +8620,7 @@ class Scheduler:
         finally:
             self._unconfirmed_claims.discard(task_id)
         if isinstance(outcome, _ConfirmedClaim):
-            self._restored_holds.pop(task_id, None)
-            return outcome
+            return replace(outcome, restored_hold=self._restored_holds.pop(task_id, None))
         self._unclaim(task_id)
         if outcome is _DispatchRefusal.NO_LONGER_DISPATCHABLE:
             ctx.dropped_at_confirmation.add(task_id)
@@ -9288,8 +9312,8 @@ class Scheduler:
         set cached there would under-lock a later dispatch), status or park.
         Synchronous, so a caller's check and this acquire cannot interleave.
         The hold stays restored, owned as *kind* says, until a release of the
-        task or a confirmed dispatch of it ends that for good
-        (:meth:`restored_hold`); the dispatch's acquire is a union with it, and
+        task or a confirmed dispatch of it ends that (:meth:`restored_hold`); a
+        put-back of that dispatch (:meth:`put_back`) restores it. The dispatch's acquire is a union with it, and
         a claim refused before its dispatch leaves it as it was. The caller is
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
         A *kind* that waits for a start needs *waiting_since*, any other kind
@@ -9308,7 +9332,7 @@ class Scheduler:
         return result
 
     def restored_hold(self, tid: str) -> RestoredHold | None:
-        """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it."""
+        """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it; a put-back of that dispatch restores it."""
         return self._restored_holds.get(tid)
 
     def mark_restored_hold_waiting(self, task_id: str, since: datetime) -> bool:
