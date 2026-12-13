@@ -1683,6 +1683,7 @@ class TestReferentSourceDatum:
 
         assert datum.state is DatumState.UNKNOWN
         assert datum.value is None
+        assert datum.reason is not None
         assert 'writes' in datum.reason
 
     def test_an_empty_projects_list_is_still_a_fresh_measurement(self):
