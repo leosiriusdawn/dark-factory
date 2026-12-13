@@ -837,7 +837,10 @@ def _keying_lines(figures: Figures) -> Iterator[str]:
         case NothingToKey():
             yield f'  {STATE_TEXT[SectionState.NO_PRODUCER]}: a usable observed pass to key'
         case KeyingProgress() as progress:
-            yield f'  pairs keyed this run: {progress.pairs_keyed}; pairs remaining: {progress.pairs_remaining}'
+            yield (
+                f'  units keyed this run: {progress.units_keyed}; units remaining: {progress.units_remaining} '
+                '(a unit keys one pair or makes one comparison)'
+            )
             yield (
                 f'  landings computed this run: {progress.landings_computed}; '
                 f'landings remaining: {progress.landings_remaining}'

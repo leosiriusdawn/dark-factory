@@ -8,6 +8,6 @@ Pinned by orchestrator/tests/test_verify_cache_stage1_cli_layering.py::test_impo
 
 FILING_CAP = 10
 FILE_EVERY_HOURS_DEFAULT = 24.0
-KEY_PAIRS_PER_RUN_DEFAULT = 8
+KEY_UNITS_PER_RUN_DEFAULT = 8
 LANDINGS_PER_RUN_DEFAULT = 50
 KEY_FILES_PER_MODULE_DEFAULT = 8

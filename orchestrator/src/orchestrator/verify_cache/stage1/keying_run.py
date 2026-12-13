@@ -80,7 +80,7 @@ class KeyingGit(TreeReader, LandingGit, Protocol):
 class KeyingLimits:
     """One run's budgets: units keyed, landings computed, and test files sampled per module."""
 
-    pairs_per_run: int
+    units_per_run: int
     landings_per_run: int
     files_per_module: int
 
@@ -96,8 +96,8 @@ class KeyingProgress:
     gave, the first-parent line the landings were read from (or why it could not be walked), each record found
     malformed and rebuilt, and each observation file that could not be read."""
 
-    pairs_keyed: int
-    pairs_remaining: int
+    units_keyed: int
+    units_remaining: int
     landings_computed: int
     landings_remaining: int
     events: MergeVerifyRead
@@ -139,7 +139,7 @@ def advance(
     now: datetime,
     main_ref: str,
 ) -> KeyingRun:
-    """Key at most ``limits.pairs_per_run`` due units of *store_passes*' usable observed passes, observed in *tree*,
+    """Key at most ``limits.units_per_run`` due units of *store_passes*' usable observed passes, observed in *tree*,
     and compute at most ``limits.landings_per_run`` landings up to *main_ref*; records live under *main_checkout*."""
     _delete_records_of_passes_gone(main_checkout, store_passes)
     usable = sorted(
@@ -165,15 +165,15 @@ def advance(
         reader=SyncTreeReader(main_checkout),
     )
     due = _due(found, records, run.passes)
-    for unit in due[:limits.pairs_per_run]:
+    for unit in due[:limits.units_per_run]:
         run.key(unit)
     landings = advance_landings(
         git, parts, main_checkout, usable[0].record.head, main_ref, limit=limits.landings_per_run, now=now,
     )
-    keyed = min(limits.pairs_per_run, len(due))
+    keyed = min(limits.units_per_run, len(due))
     return KeyingProgress(
-        pairs_keyed=keyed,
-        pairs_remaining=len(due) - keyed,
+        units_keyed=keyed,
+        units_remaining=len(due) - keyed,
         landings_computed=landings.computed,
         landings_remaining=landings.remaining,
         events=events,

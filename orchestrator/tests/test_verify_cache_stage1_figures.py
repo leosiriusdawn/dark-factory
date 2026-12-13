@@ -1,7 +1,7 @@
 """The stage-1 report's key figures (task 13330, PRD A7 leaf R2).
 
-Part 1: the bounded incremental keying run. Each run keys at most a budget of (usable observed pass, commit)
-pairs, newest pass's head first, stores them in the pass's record, and leaves the rest for the next run.
+Part 1: the bounded incremental keying run. Each run keys at most a budget of units, each a (usable observed
+pass, commit) pair or a comparison of two observations, newest pass's head first, stores them in the pass's record, and leaves the rest for the next run.
 
 Part 2: the figures as pure functions over KeyedPass and landing records built in memory, and the state each
 figure takes when there is nothing to measure.
@@ -141,8 +141,8 @@ _SEED = {
 }
 
 
-def _limits(pairs: int = 100, landings: int = 50) -> KeyingLimits:
-    return KeyingLimits(pairs_per_run=pairs, landings_per_run=landings, files_per_module=FILES_PER_MODULE)
+def _limits(units: int = 100, landings: int = 50) -> KeyingLimits:
+    return KeyingLimits(units_per_run=units, landings_per_run=landings, files_per_module=FILES_PER_MODULE)
 
 
 def _spec(*functions: FunctionId, loads: Sequence[Record] = (), incomplete: bool = False) -> PassSpec:
@@ -238,9 +238,9 @@ class TestBoundedRuns:
     def test_a_run_keys_at_most_its_budget_and_reports_what_remains(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
 
-        progress = two.scene.progress(_limits(pairs=2))
+        progress = two.scene.progress(_limits(units=2))
 
-        assert (progress.pairs_keyed, progress.pairs_remaining) == (2, 4)
+        assert (progress.units_keyed, progress.units_remaining) == (2, 4)
         assert len(two.scene.keyed()) == 2
 
     def test_each_run_keys_only_pairs_the_runs_before_it_did_not(self, tmp_path: Path) -> None:
@@ -248,7 +248,7 @@ class TestBoundedRuns:
         seen: set[tuple[str, str]] = set()
         added: list[set[tuple[str, str]]] = []
         for _ in range(3):
-            two.scene.progress(_limits(pairs=2))
+            two.scene.progress(_limits(units=2))
             now_held = two.scene.keyed()
             added.append(now_held - seen)
             seen = now_held
@@ -262,12 +262,12 @@ class TestBoundedRuns:
     def test_once_none_remain_a_run_keys_none_and_rewrites_no_record(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
         for _ in range(3):
-            two.scene.progress(_limits(pairs=2))
+            two.scene.progress(_limits(units=2))
         before = two.scene.stamps()
 
-        last = two.scene.progress(_limits(pairs=2))
+        last = two.scene.progress(_limits(units=2))
 
-        assert (last.pairs_keyed, last.pairs_remaining) == (0, 0)
+        assert (last.units_keyed, last.units_remaining) == (0, 0)
         assert (last.landings_computed, last.landings_remaining) == (0, 0)
         assert two.scene.stamps() == before
         assert record_path(two.scene.repo.checkout, two.p1) in before
@@ -275,8 +275,8 @@ class TestBoundedRuns:
     def test_landings_from_the_oldest_head_to_main_are_computed_within_their_budget(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
 
-        first = two.scene.progress(_limits(pairs=1, landings=3))
-        second = two.scene.progress(_limits(pairs=1, landings=3))
+        first = two.scene.progress(_limits(units=1, landings=3))
+        second = two.scene.progress(_limits(units=1, landings=3))
 
         assert (first.landings_computed, first.landings_remaining) == (3, 1)
         assert (second.landings_computed, second.landings_remaining) == (1, 0)
@@ -284,7 +284,7 @@ class TestBoundedRuns:
     def test_the_merge_verifies_read_are_reported(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
 
-        progress = two.scene.progress(_limits(pairs=1))
+        progress = two.scene.progress(_limits(units=1))
 
         assert isinstance(progress.events, MergeVerifies)
         assert [verify.merge_sha for verify in progress.events.verifies] == [two.a, two.b, two.c]
@@ -306,7 +306,7 @@ class TestRecordsKept:
 
         progress = two.scene.progress(_limits())
 
-        assert progress.pairs_keyed == 4
+        assert progress.units_keyed == 4
         assert set(two.scene.record(two.p1).trees) == {two.h0, two.a, two.b, two.h1}
         assert current.stat().st_mtime_ns == current_stamp
 
@@ -318,7 +318,7 @@ class TestRecordsKept:
 
         progress = two.scene.progress(_limits())
 
-        assert progress.pairs_keyed == 2
+        assert progress.units_keyed == 2
         assert any(str(broken) in reason for reason in progress.rebuilt)
         assert set(two.scene.record(two.p2).trees) == {two.h1, two.c}
 
@@ -330,9 +330,9 @@ class TestRecordsKept:
         first = two.scene.progress(_limits())
         again = two.scene.progress(_limits())
 
-        assert first.pairs_keyed == 7
+        assert first.units_keyed == 7
         assert isinstance(two.scene.record(two.p1).trees[NOT_IN_REPO], UnreadableTree)
-        assert (again.pairs_keyed, again.pairs_remaining) == (0, 0)
+        assert (again.units_keyed, again.units_remaining) == (0, 0)
 
     def test_the_record_of_a_pass_the_store_no_longer_holds_is_deleted(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
@@ -350,7 +350,7 @@ class TestWhatAKeyedPassHolds:
     def test_the_newest_passes_head_is_keyed_first_with_its_load_summaries(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
 
-        two.scene.progress(_limits(pairs=1))
+        two.scene.progress(_limits(units=1))
 
         assert two.scene.keyed() == {(two.p2.name, two.h1)}
         record = two.scene.record(two.p2)
@@ -361,7 +361,7 @@ class TestWhatAKeyedPassHolds:
     def test_the_sample_carries_the_spec_the_population_and_each_sampled_test_s_seconds(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
 
-        two.scene.progress(_limits(pairs=1))
+        two.scene.progress(_limits(units=1))
 
         sample = two.scene.record(two.p2).sample
         assert sample.spec == SPEC
@@ -394,7 +394,7 @@ class TestWhatAKeyedPassHolds:
         last = scene.progress(_limits())
 
         assert scene.record(p1).next_pass_differs == {REF_T: ('executed', 'worker_loaded')}
-        assert (first.pairs_keyed, last.pairs_keyed, last.pairs_remaining) == (2, 0, 0)
+        assert (first.units_keyed, last.units_keyed, last.units_remaining) == (2, 0, 0)
 
     def test_a_pass_with_a_second_run_stores_what_differs_from_it_at_one_unit_of_the_budget(
         self, tmp_path: Path,
@@ -407,12 +407,12 @@ class TestWhatAKeyedPassHolds:
         )
         write_merge_verifies(scene.runs_db, [])
 
-        first = scene.progress(_limits(pairs=1))
-        assert (first.pairs_keyed, first.pairs_remaining) == (1, 1)
+        first = scene.progress(_limits(units=1))
+        assert (first.units_keyed, first.units_remaining) == (1, 1)
         assert scene.record(p1).second_run_differs is None
 
-        second = scene.progress(_limits(pairs=1))
-        assert (second.pairs_keyed, second.pairs_remaining) == (1, 0)
+        second = scene.progress(_limits(units=1))
+        assert (second.units_keyed, second.units_remaining) == (1, 0)
         assert scene.record(p1).second_run_differs == {REF_T: ('executed',)}
 
 
@@ -486,7 +486,7 @@ def test_one_module_is_resident_at_a_time(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(keying_run, 'read_run', watched)
     progress = scene.progress(_limits())
 
-    assert progress.pairs_keyed == 1
+    assert progress.units_keyed == 1
     assert len(live_when_read) >= 2
     assert live_when_read == [0] * len(live_when_read)
 
@@ -498,10 +498,10 @@ class TestMeasureFigures:
         read = read_store(two.scene.store, lambda module: None)
         assert isinstance(read, ReadPasses)
 
-        figures = measure_figures(_inputs(two.scene, _limits(pairs=2)), read)
+        figures = measure_figures(_inputs(two.scene, _limits(units=2)), read)
 
         assert isinstance(figures.progress, KeyingProgress)
-        assert (figures.progress.pairs_keyed, figures.progress.pairs_remaining) == (2, 4)
+        assert (figures.progress.units_keyed, figures.progress.units_remaining) == (2, 4)
 
     def test_with_no_producer_the_figures_key_nothing(self, tmp_path: Path) -> None:
         scene = Scene.create(tmp_path)
@@ -1082,7 +1082,7 @@ class TestStateLines:
     def test_a_figure_whose_work_remains_prints_not_yet_keyed(self, tmp_path: Path) -> None:
         two = _two_passes(tmp_path)
 
-        figures = _figures(two.scene, _limits(pairs=1))
+        figures = _figures(two.scene, _limits(units=1))
 
         assert isinstance(figures.key_held[KeyVariant.NARROW], NotYetKeyed)
         body = _figure_sections(figures)[f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key']
@@ -1120,11 +1120,11 @@ class TestFigureLines:
             if not _carries(body, STATE_TEXT[SectionState.NO_PRODUCER]):
                 assert _carries(body, f'rule version {RULE_VERSION}'), heading
 
-    def test_the_keying_block_prints_the_sample_the_pairs_the_landings_and_the_unreadable_trees(
+    def test_the_keying_block_prints_the_sample_the_units_the_landings_and_the_unreadable_trees(
         self, tmp_path: Path,
     ) -> None:
         two = _two_passes(tmp_path, extra_verifies=[MergeVerifyRow(T0 + 3 * HOUR, NOT_IN_REPO)])
-        figures = _figures(two.scene, _limits(pairs=7, landings=1))
+        figures = _figures(two.scene, _limits(units=7, landings=1))
         progress = figures.progress
         assert isinstance(progress, KeyingProgress)
         assert progress.landings_remaining > 0
@@ -1132,8 +1132,8 @@ class TestFigureLines:
         body = _sections(list(figure_lines(figures)))[KEYING_HEADING]
 
         assert _carries(body, f'every test of {FILES_PER_MODULE} files per module')
-        assert _carries(body, f'pairs keyed this run: {progress.pairs_keyed}')
-        assert _carries(body, f'pairs remaining: {progress.pairs_remaining}')
+        assert _carries(body, f'units keyed this run: {progress.units_keyed}')
+        assert _carries(body, f'units remaining: {progress.units_remaining}')
         assert _carries(body, f'landings remaining: {progress.landings_remaining}')
         assert _carries(body, 'could not be read')
         assert _carries(body, NOT_IN_REPO)

@@ -126,7 +126,7 @@ from orchestrator.verify_cache.stage1_report import (
 from orchestrator.verify_cache.stage1_report_limits import (
     FILING_CAP,
     KEY_FILES_PER_MODULE_DEFAULT,
-    KEY_PAIRS_PER_RUN_DEFAULT,
+    KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
 )
 from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
@@ -925,8 +925,8 @@ class TestRunRecord:
         assert record.keying == KeyingRecord(
             state=SectionState.MEASURED,
             rule_version=RULE_VERSION,
-            pairs_keyed=progress.pairs_keyed,
-            pairs_remaining=progress.pairs_remaining,
+            units_keyed=progress.units_keyed,
+            units_remaining=progress.units_remaining,
             landings_remaining=progress.landings_remaining,
             events=SectionState.NO_PRODUCER,
         )
@@ -936,8 +936,8 @@ class TestRunRecord:
         assert record.to_json()['keying'] == {
             'state': 'measured',
             'rule_version': RULE_VERSION,
-            'pairs_keyed': progress.pairs_keyed,
-            'pairs_remaining': progress.pairs_remaining,
+            'units_keyed': progress.units_keyed,
+            'units_remaining': progress.units_remaining,
             'landings_remaining': progress.landings_remaining,
             'events': 'no_producer',
             'failure': None,
@@ -1147,8 +1147,8 @@ class TestFigures:
         assert record['keying'] == {
             'state': 'measured',
             'rule_version': RULE_VERSION,
-            'pairs_keyed': 2,
-            'pairs_remaining': 0,
+            'units_keyed': 2,
+            'units_remaining': 0,
             'landings_remaining': 0,
             'events': 'measured',
             'failure': None,
@@ -1276,26 +1276,26 @@ class TestCli:
         _a_malformed_pass(layout)
         assert self._invoke(config_path).exit_code == EXIT_COULD_NOT_READ
 
-    def test_the_pairs_budget_reaches_the_keying_run(
+    def test_the_units_budget_reaches_the_keying_run(
         self, layout: Layout, config_path: Path,
     ) -> None:
         _keyed_scene(layout)
         result = self._invoke(
-            config_path, '--key-pairs-per-run', '1', '--landings-per-run', '1', '--key-files-per-module', '1',
+            config_path, '--key-units-per-run', '1', '--landings-per-run', '1', '--key-files-per-module', '1',
         )
         assert result.exit_code == 0, result.output
-        assert any('pairs keyed this run: 1; pairs remaining: 1' in line for line in result.output.splitlines())
+        assert any('units keyed this run: 1; units remaining: 1' in line for line in result.output.splitlines())
         keying = _last_run(layout)['keying']
-        assert (keying['pairs_keyed'], keying['pairs_remaining']) == (1, 1)
+        assert (keying['units_keyed'], keying['units_remaining']) == (1, 1)
 
     @pytest.mark.parametrize(
         ('options', 'limits'),
         [
             (
-                ('--key-pairs-per-run', '3', '--landings-per-run', '4', '--key-files-per-module', '5'),
+                ('--key-units-per-run', '3', '--landings-per-run', '4', '--key-files-per-module', '5'),
                 KeyingLimits(3, 4, 5),
             ),
-            ((), KeyingLimits(KEY_PAIRS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)),
+            ((), KeyingLimits(KEY_UNITS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)),
         ],
         ids=['given', 'default'],
     )
@@ -1317,7 +1317,7 @@ class TestCli:
         assert inputs.runs_db == runs_db_of(layout.checkout)
         assert inputs.main_ref == _main_ref(layout)
 
-    @pytest.mark.parametrize('option', ['--key-pairs-per-run', '--landings-per-run', '--key-files-per-module'])
+    @pytest.mark.parametrize('option', ['--key-units-per-run', '--landings-per-run', '--key-files-per-module'])
     def test_a_zero_keying_budget_is_refused(self, config_path: Path, option: str) -> None:
         result = self._invoke(config_path, option, '0')
         assert result.exit_code == 2

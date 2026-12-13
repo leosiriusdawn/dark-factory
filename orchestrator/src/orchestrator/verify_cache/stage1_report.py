@@ -98,7 +98,7 @@ from orchestrator.verify_cache.stage1_figures import (
 from orchestrator.verify_cache.stage1_report_limits import (
     FILING_CAP,
     KEY_FILES_PER_MODULE_DEFAULT,
-    KEY_PAIRS_PER_RUN_DEFAULT,
+    KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
 )
 from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
@@ -114,7 +114,7 @@ def report_record_path(main_checkout: Path) -> Path:
     return main_checkout / 'data' / 'verify_cache' / 'report' / 'last-run.json'
 
 
-DEFAULT_KEYING = KeyingLimits(KEY_PAIRS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)
+DEFAULT_KEYING = KeyingLimits(KEY_UNITS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)
 
 
 @dataclass(frozen=True)
@@ -537,13 +537,13 @@ class ReadSummary:
 
 @dataclass(frozen=True)
 class KeyingRecord:
-    """The figures' keying in one run: its state, the rule version its records are keyed at, the pairs keyed and
+    """The figures' keying in one run: its state, the rule version its records are keyed at, the units keyed and
     still due, the landings still due, the state of the merge verifies read, and why the figures failed if they did."""
 
     state: SectionState
     rule_version: int
-    pairs_keyed: int = 0
-    pairs_remaining: int = 0
+    units_keyed: int = 0
+    units_remaining: int = 0
     landings_remaining: int = 0
     events: SectionState = SectionState.NO_PRODUCER
     failure: str | None = None
@@ -556,7 +556,7 @@ class KeyingRecord:
         if not isinstance(progress, KeyingProgress):
             return cls(SectionState.NO_PRODUCER, RULE_VERSION)
         return cls(
-            SectionState.MEASURED, RULE_VERSION, progress.pairs_keyed, progress.pairs_remaining,
+            SectionState.MEASURED, RULE_VERSION, progress.units_keyed, progress.units_remaining,
             progress.landings_remaining, _events_state(progress.events),
         )
 
@@ -564,8 +564,8 @@ class KeyingRecord:
         return {
             'state': self.state.value,
             'rule_version': self.rule_version,
-            'pairs_keyed': self.pairs_keyed,
-            'pairs_remaining': self.pairs_remaining,
+            'units_keyed': self.units_keyed,
+            'units_remaining': self.units_remaining,
             'landings_remaining': self.landings_remaining,
             'events': self.events.value,
             'failure': self.failure,
