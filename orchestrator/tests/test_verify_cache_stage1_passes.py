@@ -93,6 +93,11 @@ def _alpha_file(run_dir: Path) -> Path:
     return path
 
 
+def _as_format_1(path: Path) -> None:
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text(lines[0].replace('"format": 2', '"format": 1') + ''.join(lines[1:]))
+
+
 class TestNoProducer:
     def test_a_store_whose_root_does_not_exist_has_no_producer(self, store: ObservationStore) -> None:
         assert read_store(store, _drop) == NoProducer()
@@ -241,6 +246,7 @@ class TestStreaming:
         read = read_store(store, each_module)
         assert isinstance(read, ReadPasses), read
         assert read.flagged_seconds == {ref: 3.0}
+        assert read.unknown_seconds == ()
 
 
 class TestObservedPasses:
@@ -367,6 +373,7 @@ class TestFlaggedSeconds:
         older_file.write_text('not json\n')
         read, _ = _read(store)
         assert read.flagged_seconds == {TestRef('alpha', 'tests/test_a.py::test_one'): 1.0}
+        assert read.unknown_seconds == ()
 
 
     def test_a_test_the_tables_pass_observed_but_did_not_flag_takes_its_seconds_from_the_pass_that_flagged_it(
@@ -379,6 +386,56 @@ class TestFlaggedSeconds:
         observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=1), observations=newer))
         read, _ = _read(store)
         assert read.flagged_seconds == {ref: 4.0}
+
+
+    def test_an_older_pass_s_unreadable_flagged_module_leaves_its_test_s_seconds_unknown_and_the_read_succeeds(
+        self, store: ObservationStore,
+    ) -> None:
+        ref = TestRef('alpha', 'tests/test_a.py::test_one')
+        older = observed_pass(store, _one_test_pass(flags=Flags(failed_only_observed=frozenset({ref}))))
+        _as_format_1(_alpha_file(older))
+        observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=1)))
+        read, _ = _read(store)
+        assert ref not in read.flagged_seconds
+        [unknown] = read.unknown_seconds
+        assert unknown.tests == frozenset({ref})
+        assert str(_alpha_file(older)) in unknown.reason
+        assert 'format 1' in unknown.reason
+
+    def test_a_newer_unusable_pass_s_unreadable_flagged_module_leaves_its_test_s_seconds_unknown(
+        self, store: ObservationStore,
+    ) -> None:
+        ref = TestRef('alpha', 'tests/test_a.py::test_one')
+        observed_pass(store, _one_test_pass())
+        newer = observed_pass(store, _one_test_pass(
+            started_at=STARTED + timedelta(hours=1), incomplete=frozenset({'beta'}),
+            flags=Flags(failed_only_observed=frozenset({ref})),
+        ))
+        with _alpha_file(newer).open('a') as stream:
+            stream.write('not json\n')
+        read, _ = _read(store)
+        assert ref not in read.flagged_seconds
+        [unknown] = read.unknown_seconds
+        assert unknown.tests == frozenset({ref})
+        assert str(_alpha_file(newer)) in unknown.reason
+
+    def test_an_unreadable_newest_flagging_pass_leaves_seconds_unknown_rather_than_an_older_pass_s_figure(
+        self, store: ObservationStore,
+    ) -> None:
+        ref = TestRef('alpha', 'tests/test_a.py::test_one')
+        flagged = Flags(failed_only_observed=frozenset({ref}))
+        for hour, spent in ((0, 1.0), (1, 4.0)):
+            observations = {'alpha': (observed_test(ref.test, seconds=spent),), 'beta': ()}
+            middle = observed_pass(store, _one_test_pass(
+                started_at=STARTED + timedelta(hours=hour), observations=observations, flags=flagged,
+            ))
+        _alpha_file(middle).write_text('not json\n')
+        observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=2)))
+        read, _ = _read(store)
+        assert ref not in read.flagged_seconds
+        [unknown] = read.unknown_seconds
+        assert unknown.tests == frozenset({ref})
+        assert str(_alpha_file(middle)) in unknown.reason
 
 
 def test_flags_are_not_needed_to_read_a_pass(store: ObservationStore) -> None:
