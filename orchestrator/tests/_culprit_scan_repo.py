@@ -17,10 +17,18 @@ session to that absolute path, outside every tree:
 ``<tree dir name> start <ns>``, ``<tree dir name> files <a.txt,b.txt>`` (the
 tree's root-level ``*.txt`` names) and ``<tree dir name> end <ns>``, with
 ``time.monotonic_ns()``, which every process on the host shares.
+
+Each module's lint leg fails iff ``<module>/bad_lint.txt`` is in the tree and
+its type-check leg iff ``<module>/bad_type.txt`` is, in :func:`module_configs`
+and :func:`write_project_config` alike.
+
+:func:`run_repo_tree` and :func:`run_repo_scan` run the engine on such a repo;
+:func:`scan_on_main` and :func:`scan_stacked` build the scan of a batch.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -31,9 +39,12 @@ import yaml
 from _git_fixtures import RepoSeed, build_repo
 from _orch_helpers import env_resolving_running_interpreter, git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
+from shared.merge_evidence import Check
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane import culprit_scan
+from orchestrator.merge_lane.culprit_scan import ScanInput, ScanMember, TreeRun
 
 __all__ = [
     'Batch',
@@ -43,6 +54,11 @@ __all__ = [
     'make_config',
     'module_configs',
     'probe_id',
+    'run_repo_scan',
+    'run_repo_tree',
+    'scan_members',
+    'scan_on_main',
+    'scan_stacked',
     'scan_worktrees',
     'sessions',
     'write_project_config',
@@ -229,14 +245,22 @@ def init_scan_repo(
     return ScanRepo(dest)
 
 
+def _prefixes(lib: bool) -> tuple[str, ...]:
+    return ('pkg', 'lib') if lib else ('pkg',)
+
+
+def _module_commands(prefix: str) -> dict[str, str]:
+    """The ``orchestrator.yaml`` commands of module *prefix*; each leg reads the tree it runs in."""
+    return {
+        'test_command': 'pytest',
+        'lint_command': f'test ! -e {prefix}/bad_lint.txt',
+        'type_check_command': f'test ! -e {prefix}/bad_type.txt',
+    }
+
+
 def module_configs(*, lib: bool = False) -> dict[str, ModuleConfig]:
     """The repo's modules, as ``OrchestratorConfig.module_configs_or_empty`` gives them."""
-    return {
-        prefix: ModuleConfig(
-            prefix=prefix, test_command='pytest', lint_command=None, type_check_command=None,
-        )
-        for prefix in (('pkg', 'lib') if lib else ('pkg',))
-    }
+    return {prefix: ModuleConfig(prefix=prefix, **_module_commands(prefix)) for prefix in _prefixes(lib)}
 
 
 def make_config(repo: Path, *, preprovision_command: str = '') -> OrchestratorConfig:
@@ -260,9 +284,9 @@ def write_project_config(root: Path, *, lib: bool = False) -> Path:
     Written into the checkout, untracked, so ``load_config`` discovers the
     modules; write it after the last commit, since a commit adds every file.
     """
-    for prefix in ('pkg', 'lib') if lib else ('pkg',):
+    for prefix in _prefixes(lib):
         (root / prefix).mkdir(parents=True, exist_ok=True)
-        (root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump({'test_command': 'pytest'}), encoding='utf-8')
+        (root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump(_module_commands(prefix)), encoding='utf-8')
     path = root / 'dark-factory-orchestrator.yaml'
     path.write_text(yaml.safe_dump({
         'project_root': str(root),
@@ -274,6 +298,78 @@ def write_project_config(root: Path, *, lib: bool = False) -> Path:
         'escalate_preexisting_main_break': False,
     }), encoding='utf-8')
     return path
+
+
+def scan_members(batch: Batch, *, owner_own_tree: bool) -> tuple[ScanMember, ...]:
+    """``r1``..``rN`` in land order; the owner's own tree is its merge commit on a batch built on main."""
+    return tuple(
+        ScanMember(
+            request_id=f'r{position}',
+            tip=tip,
+            own_tree=merge if owner_own_tree and position == 1 else None,
+        )
+        for position, (tip, merge) in enumerate(zip(batch.member_tips, batch.merge_commits, strict=True), start=1)
+    )
+
+
+def scan_on_main(
+    root: str, batch: Batch, checks: Sequence[Check], *, red_test_modules: frozenset[str] = frozenset(),
+) -> ScanInput:
+    """The scan of *batch* built on main at *root*: the root is the base."""
+    return ScanInput(
+        observation_id='obs-1', root_commit=root, base_commit=root, tip_commit=batch.tip,
+        members=scan_members(batch, owner_own_tree=True), checks=tuple(checks), complete=True,
+        red_test_modules=red_test_modules,
+    )
+
+
+def scan_stacked(root: str, batch: Batch, checks: Sequence[Check]) -> ScanInput:
+    """The scan of *batch* built on unlanded work ahead of *root*."""
+    return ScanInput(
+        observation_id='obs-1', root_commit=root, base_commit=batch.base, tip_commit=batch.tip,
+        members=scan_members(batch, owner_own_tree=False), checks=tuple(checks), complete=True,
+    )
+
+
+def run_repo_tree(
+    repo: ScanRepo,
+    commit: str,
+    checks: Sequence[Check],
+    *,
+    budget_secs: float = 240.0,
+    preprovision_command: str = '',
+    modules: Mapping[str, ModuleConfig] | None = None,
+) -> tuple[TreeRun, GitOps]:
+    """``culprit_scan.run_tree`` of *checks* on *commit*, with *modules* (default :func:`module_configs`)."""
+    config = make_config(repo.path, preprovision_command=preprovision_command)
+    git_ops = GitOps(config.git, repo.path)
+    run = asyncio.run(culprit_scan.run_tree(
+        git_ops, config, module_configs() if modules is None else modules, commit, checks,
+        budget_secs=budget_secs,
+    ))
+    return run, git_ops
+
+
+def run_repo_scan(
+    repo: ScanRepo,
+    scan: ScanInput,
+    *,
+    lib: bool = False,
+    tree_budget_secs: float = 240.0,
+    concurrency: int = 4,
+    modules: Mapping[str, ModuleConfig] | None = None,
+) -> tuple[dict[str, TreeRun], tuple[str, ...], GitOps]:
+    """The scan's runs by tree, the trees in the order run_scan returned them, and its GitOps.
+
+    *modules* defaults to :func:`module_configs` of *lib*.
+    """
+    config = make_config(repo.path)
+    git_ops = GitOps(config.git, repo.path)
+    runs = asyncio.run(culprit_scan.run_scan(
+        git_ops, config, module_configs(lib=lib) if modules is None else modules, scan,
+        tree_budget_secs=tree_budget_secs, concurrency=concurrency,
+    ))
+    return {run.tree: run for run in runs}, tuple(run.tree for run in runs), git_ops
 
 
 def scan_worktrees(git_ops: GitOps) -> tuple[str, ...]:

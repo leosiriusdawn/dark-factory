@@ -11,7 +11,6 @@ import contextlib
 import re
 import socket
 import sqlite3
-from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,6 +23,11 @@ from _culprit_scan_repo import (
     make_config,
     module_configs,
     probe_id,
+    run_repo_scan,
+    run_repo_tree,
+    scan_members,
+    scan_on_main,
+    scan_stacked,
     scan_worktrees,
     sessions,
     write_project_config,
@@ -45,7 +49,6 @@ from orchestrator.merge_lane import culprit_scan, tested_tree
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
     MemberVerdict,
-    ScanInput,
     ScanMember,
     ScanOutcome,
     TreeProblem,
@@ -80,22 +83,6 @@ BROKEN = _check('pkg/tests/test_broken.py::test_x')
 NO_MODULE = _check('tests/test_nowhere.py::test_x')
 
 
-def _run_tree(
-    repo: ScanRepo,
-    commit: str,
-    checks: Sequence[Check],
-    *,
-    budget_secs: float = 240.0,
-    preprovision_command: str = '',
-) -> tuple[TreeRun, GitOps]:
-    config = make_config(repo.path, preprovision_command=preprovision_command)
-    git_ops = GitOps(config.git, repo.path)
-    run = asyncio.run(culprit_scan.run_tree(
-        git_ops, config, module_configs(), commit, checks, budget_secs=budget_secs,
-    ))
-    return run, git_ops
-
-
 @pytest.mark.large
 class TestRunTree:
     """One tree, mapped on itself, run twice for what fails; it returns rather than raises."""
@@ -104,7 +91,7 @@ class TestRunTree:
         repo = init_scan_repo(tmp_path / 'repo')
         commit = repo.commit_root({'bad_t.txt': 'breaks test_t\n'})
 
-        run, git_ops = _run_tree(repo, commit, [T, FLAKY, OK, ABSENT_FILE, MISSING_TEST])
+        run, git_ops = run_repo_tree(repo, commit, [T, FLAKY, OK, ABSENT_FILE, MISSING_TEST])
 
         assert run.tree == 'control'
         assert run.problem is None
@@ -124,7 +111,7 @@ class TestRunTree:
             'pkg/tests/test_broken.py': 'import not_a_module_anywhere\n\n\ndef test_x():\n    pass\n',
         })
 
-        run, git_ops = _run_tree(repo, commit, [BROKEN, OK])
+        run, git_ops = run_repo_tree(repo, commit, [BROKEN, OK])
 
         assert dict(run.statuses) == {BROKEN: ERROR, OK: PASS}
         assert run.problem is None
@@ -134,7 +121,7 @@ class TestRunTree:
         repo = init_scan_repo(tmp_path / 'repo')
         commit = repo.git('rev-parse', 'HEAD')
 
-        run, git_ops = _run_tree(repo, commit, [NO_MODULE, OK])
+        run, git_ops = run_repo_tree(repo, commit, [NO_MODULE, OK])
 
         assert dict(run.statuses) == {NO_MODULE: ERROR, OK: PASS}
         assert scan_worktrees(git_ops) == ()
@@ -144,7 +131,7 @@ class TestRunTree:
         repo = init_scan_repo(tmp_path / 'repo')
         commit = repo.git('rev-parse', 'HEAD')
 
-        run, git_ops = _run_tree(repo, commit, [HANG], budget_secs=8.0)
+        run, git_ops = run_repo_tree(repo, commit, [HANG], budget_secs=8.0)
 
         assert run.problem is TreeProblem.OVER_BUDGET
         assert run.secs > 0
@@ -153,7 +140,7 @@ class TestRunTree:
     def test_a_commit_that_does_not_exist_cannot_be_provisioned(self, tmp_path: Path) -> None:
         repo = init_scan_repo(tmp_path / 'repo')
 
-        run, git_ops = _run_tree(repo, 'f' * 40, [T])
+        run, git_ops = run_repo_tree(repo, 'f' * 40, [T])
 
         assert run.problem is TreeProblem.PROVISION_FAILED
         assert dict(run.statuses) == {}
@@ -163,7 +150,7 @@ class TestRunTree:
         repo = init_scan_repo(tmp_path / 'repo')
         commit = repo.git('rev-parse', 'HEAD')
 
-        run, git_ops = _run_tree(repo, commit, [T], preprovision_command='false')
+        run, git_ops = run_repo_tree(repo, commit, [T], preprovision_command='false')
 
         assert run.problem is TreeProblem.PROVISION_FAILED
         assert run.secs > 0
@@ -199,53 +186,6 @@ def test_c():
 '''
 
 
-def _members(batch: Batch, *, owner_own_tree: bool) -> tuple[ScanMember, ...]:
-    """``r1``..``rN`` in land order; the owner's own tree is its merge commit on a batch built on main."""
-    return tuple(
-        ScanMember(
-            request_id=f'r{position}',
-            tip=tip,
-            own_tree=merge if owner_own_tree and position == 1 else None,
-        )
-        for position, (tip, merge) in enumerate(zip(batch.member_tips, batch.merge_commits, strict=True), start=1)
-    )
-
-
-def _on_main(
-    root: str, batch: Batch, checks: Sequence[Check], *, red_test_modules: frozenset[str] = frozenset(),
-) -> ScanInput:
-    return ScanInput(
-        observation_id='obs-1', root_commit=root, base_commit=root, tip_commit=batch.tip,
-        members=_members(batch, owner_own_tree=True), checks=tuple(checks), complete=True,
-        red_test_modules=red_test_modules,
-    )
-
-
-def _stacked(root: str, batch: Batch, checks: Sequence[Check]) -> ScanInput:
-    return ScanInput(
-        observation_id='obs-1', root_commit=root, base_commit=batch.base, tip_commit=batch.tip,
-        members=_members(batch, owner_own_tree=False), checks=tuple(checks), complete=True,
-    )
-
-
-def _run_scan(
-    repo: ScanRepo,
-    scan: ScanInput,
-    *,
-    lib: bool = False,
-    tree_budget_secs: float = 240.0,
-    concurrency: int = 4,
-) -> tuple[dict[str, TreeRun], tuple[str, ...], GitOps]:
-    """The scan's runs by tree, the trees in the order run_scan returned them, and its GitOps."""
-    config = make_config(repo.path)
-    git_ops = GitOps(config.git, repo.path)
-    runs = asyncio.run(culprit_scan.run_scan(
-        git_ops, config, module_configs(lib=lib), scan,
-        tree_budget_secs=tree_budget_secs, concurrency=concurrency,
-    ))
-    return {run.tree: run for run in runs}, tuple(run.tree for run in runs), git_ops
-
-
 def _first_runs(runs: dict[str, TreeRun]) -> dict[str, dict[Check, CheckStatus]]:
     return {name: dict(run.statuses) for name, run in runs.items()}
 
@@ -264,9 +204,9 @@ class TestRunScan:
         root = repo.git('rev-parse', 'HEAD')
         files = [{'m1.txt': '1\n'}, {'m2.txt': '2\n'}, {'bad_t.txt': 'breaks test_t\n'}, {'m4.txt': '4\n'}]
         tips = [repo.member_branch(f'm{i}', root, f) for i, f in enumerate(files, start=1)]
-        scan = _on_main(root, repo.build_batch(root, tips), [T])
+        scan = scan_on_main(root, repo.build_batch(root, tips), [T])
 
-        runs, order, git_ops = _run_scan(repo, scan)
+        runs, order, git_ops = run_repo_scan(repo, scan)
 
         assert order == ('root', 'tip', 'r1', 'r2', 'r3', 'r4')
         assert _first_runs(runs) == {
@@ -289,9 +229,9 @@ class TestRunScan:
             repo.member_branch('m2', root, brought),
             repo.member_branch('m3', root, {'m3.txt': '3\n'}),
         ]
-        scan = _on_main(root, repo.build_batch(root, tips), [check])
+        scan = scan_on_main(root, repo.build_batch(root, tips), [check])
 
-        runs, _order, git_ops = _run_scan(repo, scan)
+        runs, _order, git_ops = run_repo_scan(repo, scan)
 
         assert _first_runs(runs) == {
             'root': {check: ABSENT}, 'tip': {check: FAIL},
@@ -316,9 +256,9 @@ class TestRunScan:
         root = repo.git('rev-parse', 'HEAD')
         base = _ahead_of(repo, root, {'bad_t.txt': 'the work ahead breaks test_t\n'})
         tips = [repo.member_branch(f'm{i}', root, {f'm{i}.txt': f'{i}\n'}) for i in (1, 2)]
-        scan = _stacked(root, repo.build_batch(base, tips), [T])
+        scan = scan_stacked(root, repo.build_batch(base, tips), [T])
 
-        runs, order, git_ops = _run_scan(repo, scan)
+        runs, order, git_ops = run_repo_scan(repo, scan)
 
         assert order == ('root', 'base', 'tip')
         assert _first_runs(runs) == {'root': {T: PASS}, 'base': {T: FAIL}, 'tip': {T: FAIL}}
@@ -337,9 +277,9 @@ class TestRunScan:
             repo.member_branch('m1', root, {'m1.txt': '1\n'}),
             repo.member_branch('m2', root, {'bad_t.txt': 'breaks test_t\n'}),
         ]
-        scan = _stacked(root, repo.build_batch(base, tips), [T])
+        scan = scan_stacked(root, repo.build_batch(base, tips), [T])
 
-        runs, order, git_ops = _run_scan(repo, scan, concurrency=1)
+        runs, order, git_ops = run_repo_scan(repo, scan, concurrency=1)
 
         assert order == ('root', 'base', 'tip', 'r1', 'r2')
         assert _first_runs(runs) == {
@@ -358,9 +298,9 @@ class TestRunScan:
         repo = init_scan_repo(tmp_path / 'repo')
         root = repo.git('rev-parse', 'HEAD')
         tips = [repo.member_branch(f'm{i}', root, {f'm{i}.txt': f'{i}\n'}) for i in (1, 2)]
-        scan = _on_main(root, repo.build_batch(root, tips), [T])
+        scan = scan_on_main(root, repo.build_batch(root, tips), [T])
 
-        runs, order, git_ops = _run_scan(repo, scan)
+        runs, order, git_ops = run_repo_scan(repo, scan)
 
         assert order == ('root', 'tip')
         assert _first_runs(runs) == {'root': {T: PASS}, 'tip': {T: PASS}}
@@ -380,11 +320,11 @@ class TestRunScan:
             }),
             repo.member_branch('m3', root, {'m3.txt': '3\n'}),
         ]
-        scan = _on_main(
+        scan = scan_on_main(
             root, repo.build_batch(root, tips), [NOWHERE, A_EITHER_MODULE], red_test_modules=frozenset({'lib'}),
         )
 
-        runs, order, git_ops = _run_scan(repo, scan, lib=True)
+        runs, order, git_ops = run_repo_scan(repo, scan, lib=True)
 
         assert order == ('root', 'tip', 'r1', 'r2', 'r3')
         assert _first_runs(runs) == {
@@ -409,9 +349,9 @@ class TestRunScan:
             conflicting,
             repo.member_branch('m3', root, {'bad_t.txt': 'breaks test_t\n'}),
         ]
-        scan = _on_main(root, repo.build_batch(root, tips, take_theirs=True), [T])
+        scan = scan_on_main(root, repo.build_batch(root, tips, take_theirs=True), [T])
 
-        runs, _order, git_ops = _run_scan(repo, scan)
+        runs, _order, git_ops = run_repo_scan(repo, scan)
 
         assert runs['r2'].problem is TreeProblem.MERGE_FAILED
         assert dict(runs['r3'].statuses) == {T: FAIL}
@@ -424,11 +364,11 @@ class TestRunScan:
         root = repo.git('rev-parse', 'HEAD')
         batch = repo.build_batch(root, [repo.member_branch('m1', root, {'bad_t.txt': 'breaks test_t\n'})])
         scan = replace(
-            _on_main(root, batch, [T]),
-            members=(*_members(batch, owner_own_tree=True), ScanMember('r2', tip=None, own_tree=None)),
+            scan_on_main(root, batch, [T]),
+            members=(*scan_members(batch, owner_own_tree=True), ScanMember('r2', tip=None, own_tree=None)),
         )
 
-        runs, order, git_ops = _run_scan(repo, scan)
+        runs, order, git_ops = run_repo_scan(repo, scan)
 
         assert order == ('root', 'tip', 'r1', 'r2')
         assert runs['r2'].problem is TreeProblem.NO_TREE
@@ -444,9 +384,9 @@ class TestRunScan:
             repo.member_branch('m1', root, {'pkg/tests/test_probe.py': _HANGING_T}),
             repo.member_branch('m2', root, {'m2.txt': '2\n'}),
         ]
-        scan = _on_main(root, repo.build_batch(root, tips), [T])
+        scan = scan_on_main(root, repo.build_batch(root, tips), [T])
 
-        runs, order, git_ops = _run_scan(repo, scan, tree_budget_secs=30.0)
+        runs, order, git_ops = run_repo_scan(repo, scan, tree_budget_secs=30.0)
 
         assert order == ('root', 'tip')
         assert runs['tip'].problem is TreeProblem.OVER_BUDGET
@@ -464,7 +404,7 @@ class TestRunScan:
             repo.member_branch('m1', root, {'hang.txt': 'hang\n', 'bad_c.txt': 'breaks test_c\n'}),
             repo.member_branch('m2', root, {'fast.txt': 'fast\n'}),
         ]
-        scan = _on_main(root, repo.build_batch(root, tips), [CANCEL])
+        scan = scan_on_main(root, repo.build_batch(root, tips), [CANCEL])
         config = make_config(repo.path)
         git_ops = GitOps(config.git, repo.path)
 
@@ -535,9 +475,9 @@ class TestSideBySide:
             })
             for i in range(1, 9)
         ]
-        scan = _on_main(root, repo.build_batch(root, tips), [T])
+        scan = scan_on_main(root, repo.build_batch(root, tips), [T])
 
-        runs, _order, git_ops = _run_scan(repo, scan, concurrency=4)
+        runs, _order, git_ops = run_repo_scan(repo, scan, concurrency=4)
 
         assert {name for name, run in runs.items() if run.confirm} == {'tip', 'r2', 'r7'}
         named = _sessions_by_name(log)
