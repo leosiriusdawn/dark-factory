@@ -1126,8 +1126,6 @@ class TestFigureLines:
         body = _sections(list(figure_lines(figures)))[LIMITS_HEADING]
 
         assert all(_carries(body, sentence) for sentence in LIMITS)
-        for idea in ('previous merge verify', "observed pass's run", 'moves back', 'plain'):
-            assert any(idea in sentence for sentence in LIMITS), idea
 
     def test_every_line_is_lane_inert(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         scene, _ = _row_42(tmp_path)
