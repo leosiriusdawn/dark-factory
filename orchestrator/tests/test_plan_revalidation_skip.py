@@ -603,6 +603,11 @@ def _drift_events(f: _Fixture) -> list[dict]:
     return _events(f, EventType.plan_text_drift)
 
 
+def _drift_event_phases(f: _Fixture) -> list[str]:
+    return [c.kwargs['phase'] for c in f.event_emit.call_args_list
+            if c.args and c.args[0] == EventType.plan_text_drift]
+
+
 def _mirror_writes(f: _Fixture) -> list:
     return [c for c in f.update_task.call_args_list
             if len(c.args) >= 2 and isinstance(c.args[1], dict)
@@ -660,11 +665,13 @@ async def test_amended_description_declines_skip_6820(tmp_path: Path):
     assert not [d for d in _events(f, EventType.phase_skipped)
                 if d.get('reason') == 'revalidation_skipped_no_overlap']
     assert _drift_events(f) == [{
+        'site': 'revalidation',
         'drift': 'amended',
         'plan_text_fp': task_text_fingerprint(original, None),
         'task_text_fp': task_text_fingerprint(amended, None),
         'plan_session_id': 'prior-session-aaa',
     }]
+    assert _drift_event_phases(f) == ['plan']
 
 
 @pytest.mark.asyncio
