@@ -348,22 +348,12 @@ class Pair:
     tree: TreeRef
 
 
-@dataclass(frozen=True)
-class Remaining:
-    """The pairs not yet stored, in the order to key them, and the records of passes no longer in the store."""
-
-    pairs: tuple[Pair, ...]
-    removals: tuple[str, ...]
-
-
-def remaining(windows: Sequence[PassWindow], records: Mapping[str, KeyedPass]) -> Remaining:
+def remaining(windows: Sequence[PassWindow], records: Mapping[str, KeyedPass]) -> tuple[Pair, ...]:
     """The pairs of *windows* that *records* (by pass directory name) do not hold: the newest window's head first,
     then each window's in order, oldest window first; a commit is one pair per window."""
     due = [_due(window, records.get(window.pass_directory.name)) for window in windows]
     newest_head = [pair for pair in due[-1] if pair.tree.role is TreeRole.HEAD] if due else []
-    ordered = [*newest_head, *(pair for pairs in due for pair in pairs if pair not in newest_head)]
-    present = {window.pass_directory.name for window in windows}
-    return Remaining(tuple(ordered), tuple(sorted(name for name in records if name not in present)))
+    return (*newest_head, *(pair for pairs in due for pair in pairs if pair not in newest_head))
 
 
 def _due(window: PassWindow, record: KeyedPass | None) -> list[Pair]:

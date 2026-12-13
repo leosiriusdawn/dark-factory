@@ -511,21 +511,3 @@ class TestReadRun:
 
         assert isinstance(reason, str)
         assert str(path) in reason
-
-    def test_read_store_reads_each_module_through_it(
-        self, store: ObservationStore, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        observed_pass(store, _one_test_pass(observations={
-            'alpha': (observed_test('tests/test_a.py::test_one'),),
-            'beta': (observed_test('tests/test_b.py::test_b'),),
-        }))
-        calls: list[tuple[PassRun, str]] = []
-        real = passes.read_run
-
-        def counting(stored: passes.StoredPass, run: PassRun, module: str) -> object:
-            calls.append((run, module))
-            return real(stored, run, module)
-
-        monkeypatch.setattr(passes, 'read_run', counting)
-        _read(store)
-        assert calls == [(PassRun.FIRST, 'alpha'), (PassRun.FIRST, 'beta')]

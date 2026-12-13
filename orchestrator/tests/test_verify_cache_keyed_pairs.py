@@ -429,21 +429,20 @@ class TestRemaining:
 
         found = remaining(two_windows, {})
 
-        assert [(pair.window.pass_directory.name, pair.tree.commit) for pair in found.pairs] == [
+        assert [(pair.window.pass_directory.name, pair.tree.commit) for pair in found] == [
             (second.pass_directory.name, H1),
             (first.pass_directory.name, H0),
             (first.pass_directory.name, SHA_A),
             (first.pass_directory.name, H1),
             (second.pass_directory.name, SHA_B),
         ]
-        assert found.removals == ()
 
     def test_pairs_a_record_already_holds_are_not_listed(self, two_windows: tuple[PassWindow, PassWindow]) -> None:
         first, second = two_windows
 
         found = remaining(two_windows, {first.pass_directory.name: _keyed_at(H0, SHA_A)})
 
-        assert [(pair.window.pass_directory.name, pair.tree.commit) for pair in found.pairs] == [
+        assert [(pair.window.pass_directory.name, pair.tree.commit) for pair in found] == [
             (second.pass_directory.name, H1),
             (first.pass_directory.name, H1),
             (second.pass_directory.name, SHA_B),
@@ -455,14 +454,7 @@ class TestRemaining:
 
         found = remaining(two_windows, {second.pass_directory.name: stored})
 
-        assert [pair.window for pair in found.pairs] == [first, first, first]
-
-    def test_a_record_of_a_pass_no_longer_in_the_store_is_listed_for_removal(
-        self, two_windows: tuple[PassWindow, PassWindow],
-    ) -> None:
-        found = remaining(two_windows, {'pass-gone': _keyed_at(H0)})
-
-        assert found.removals == ('pass-gone',)
+        assert [pair.window for pair in found] == [first, first, first]
 
 
 @pytest.mark.medium

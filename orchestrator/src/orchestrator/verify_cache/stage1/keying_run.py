@@ -220,7 +220,7 @@ def _due(found: Sequence[PassWindow], records: Mapping[str, KeyedPass], passes: 
         _NextPass(window, following) for window, following in zip(found, found[1:], strict=False)
         if _next_pass_missing(records.get(window.pass_directory.name), following.head)
     ]
-    return [*remaining(found, records).pairs, *next_passes, *second_runs]
+    return [*remaining(found, records), *next_passes, *second_runs]
 
 
 def _second_run_missing(record: KeyedPass | None) -> bool:
