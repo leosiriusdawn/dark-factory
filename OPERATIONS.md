@@ -2716,9 +2716,48 @@ deliberately absent from project yaml until every orchestrator has restarted
 on this code.
 
 **What you do with that L1.** Find out why the task is not dispatching: its
-dependencies, a pin, run-slot pressure, or a status that is no longer
-`pending`. If the work should not land, cancel the task; that releases the
-hold. If it should, clear what blocks the dispatch and close the L1.
+dependencies, run-slot pressure, the host-load hold, the allowance reserve
+hold, or a status that is no longer `pending`. A pin does not hold it back:
+it starts ahead of pins (§"Start-first step"). If the work should not land,
+cancel the task; that releases the hold. If it should, clear what blocks the
+dispatch and close the L1.
+
+### Start-first step: a waiting rejoin task starts ahead of everything (task 13821)
+
+Leo's ruling of 2026-12-13, shared with
+`plans/resume-interrupted-tasks-prd.md` §5.3 and §6 choice 2: a task that
+waits to be started again is started before any other task, pins and
+critical tasks included.
+
+**Where it sits.** Phase `select_start_first` in
+`orchestrator/src/orchestrator/scheduler.py::Scheduler._TICK_PHASE_ORDER`,
+after the host-load hold is computed (`psi_gate`) and before every pin
+(operator, watchdog, main-health fix), and so before critical tasks.
+
+**Members.** The pass's candidates whose restored hold waits for a start;
+today that is a hold a rejoin stamp owns. Order: oldest wait first (the
+stamp's `stamped_at`), then task id. One function decides both:
+`orchestrator/src/orchestrator/restored_hold.py::start_first_order`.
+
+**What it obeys.** Pause; the host-load hold, with no exemption of its own (a
+main-health fix is exempt by its own predicate); the allowance reserve hold;
+dependency and delivered-check verdicts; lock admission; the store re-read
+at claim confirmation; the run-slot limit; and the dispatch scope (a pass
+scoped to the main-health-fix reserve skips it). A member that cannot start
+is passed over, and the step itself records nothing against it: no run slot,
+park, reservation or skip count. It keeps its files, and the next member is
+tried. When no member starts, pins and the rest of the pass run as before,
+and the scored phase later in that pass treats a member as an ordinary
+candidate, so a member can show a skip count or a park from that phase.
+
+**How to read it.**
+
+- A `scheduler_tick` event with `terminal_phase: select_start_first` names a
+  start this step made.
+- `get_scheduler_state` field `start_first_queue` lists the waiting members
+  in start order, each with `task_id`, `kind` and `waiting_since`. A member
+  the next pass's gates would refuse is still listed.
+- A host-load deferral of a member shows as `dispatch_deferred` naming it.
 
 ### A merge phase stranded before enqueue (`merge_phase_stranded`, task 4589)
 

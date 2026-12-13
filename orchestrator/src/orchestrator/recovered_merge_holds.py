@@ -59,6 +59,7 @@ class _RequestOwner:
     request_id: str
 
     kind = RestoredHoldKind.RECOVERED_REQUEST
+    waiting_since = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,10 @@ class _StampOwner:
     @property
     def request_id(self) -> str:
         return self.stamp.request_id
+
+    @property
+    def waiting_since(self) -> datetime:
+        return datetime.fromisoformat(self.stamp.stamped_at)
 
 
 _Owner = _RequestOwner | _StampOwner
@@ -107,9 +112,10 @@ class HoldTasks(Protocol):
     ) -> tuple[dict[str, str], Exception | None]: ...
     def restore_hold(
         self, task_id: str, modules: list[str], /, *, reason: str, kind: RestoredHoldKind,
+        waiting_since: datetime | None = ...,
     ) -> UncontestedAcquisition: ...
     def restored_hold(self, tid: str, /) -> RestoredHold | None: ...
-    def mark_restored_hold_waiting(self, task_id: str, /) -> bool: ...
+    def mark_restored_hold_waiting(self, task_id: str, since: datetime, /) -> bool: ...
     def release_restored_hold(self, task_id: str, /) -> bool: ...
     async def flush_state_snapshot(self) -> None: ...
 
@@ -142,8 +148,9 @@ class RecoveredMergeHolds:
         """Make *stamp* the owner of this request's restored hold, which it keeps until the task is dispatched."""
         if self._owners.get(task_id) != _RequestOwner(request_id):
             return
-        self._owners[task_id] = _StampOwner(stamp)
-        self._tasks.mark_restored_hold_waiting(task_id)
+        owner = _StampOwner(stamp)
+        self._owners[task_id] = owner
+        self._tasks.mark_restored_hold_waiting(task_id, owner.waiting_since)
 
     def stamp_owned(self, task_id: str) -> RejoinStamp | None:
         """The stamp that owns *task_id*'s still-undispatched hold, if one does."""
@@ -161,7 +168,7 @@ class RecoveredMergeHolds:
         for tid, owner in self._owners.items():
             if not isinstance(owner, _StampOwner) or not self._waits_unclaimed(tid):
                 continue
-            age = (now - datetime.fromisoformat(owner.stamp.stamped_at)).total_seconds()
+            age = (now - owner.waiting_since).total_seconds()
             if age > max_wait_secs:
                 overdue.append(OverdueRejoin(tid, owner.stamp, age))
         return overdue
@@ -196,7 +203,7 @@ class RecoveredMergeHolds:
         restored = self._tasks.restored_hold(tid)
         return (
             restored is not None
-            and restored.kind is RestoredHoldKind.WAITING_FOR_START
+            and restored.kind.waits_for_start
             and restored.under_claim is None
         )
 
@@ -333,7 +340,9 @@ class RecoveredMergeHolds:
             return False
 
     def _take(self, tid: str, owner: _Owner, keys: list[str], reason: LockRestoreReason) -> bool:
-        acquisition = self._tasks.restore_hold(tid, keys, reason=reason, kind=owner.kind)
+        acquisition = self._tasks.restore_hold(
+            tid, keys, reason=reason, kind=owner.kind, waiting_since=owner.waiting_since,
+        )
         if acquisition.acquired:
             self._owners[tid] = owner
             logger.info(

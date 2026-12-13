@@ -553,7 +553,7 @@ _SNAPSHOT_KEYS = frozenset({
     'pin_queue', 'overrides', 'current_holders', 'lock_depth', 'snapshot_at',
     'is_paused', 'pause_reason', 'pause_class', 'requeue_cooldowns',
     'pin_reservations', 'held_by_task', 'holder_limits', 'successor_of',
-    'holder_roles', 'built_on',
+    'holder_roles', 'built_on', 'start_first_queue',
 })
 
 
@@ -584,6 +584,7 @@ class TestGetStateSnapshotShape:
         assert snap.park_stacks == {}
         assert snap.effective_priorities == {}
         assert snap.pin_queue == ()
+        assert snap.start_first_queue == ()
         assert snap.overrides == {}
         assert snap.current_holders == {}
         assert snap.held_by_task == {}
