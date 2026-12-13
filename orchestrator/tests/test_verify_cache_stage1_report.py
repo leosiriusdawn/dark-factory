@@ -245,6 +245,21 @@ class TestStates:
         assert any(str(path) in line for line in lines)
         assert fake.calls() == ()
 
+    async def test_an_older_pass_s_unreadable_flagged_module_prints_its_seconds_unknown_exits_0_and_files(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, T2)}))
+        older = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T2),)}, flags=flags))
+        [path] = observation_dir(older, PassRun.FIRST, MODULE).iterdir()
+        path.write_text(path.read_text().replace('"format": 2', '"format": 1', 1))
+        newer = PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)})
+        observed_pass(layout.store, newer)
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert any('unknown' in line and str(path) in line for line in _section(lines, 'Table 3')), lines
+        assert _site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout) in fake.submitted_keys()
+        assert _last_run(layout)['read']['failure'] is None
+
 
 def _measured_pass(layout: Layout) -> None:
     flagged = TestRef(MODULE, T2)
