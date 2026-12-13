@@ -1999,3 +1999,4 @@ async def test_the_workers_command_runner_reaps_a_stamped_dir_when_canon_is_unse
     assert returncode == 0
     assert canon_calls(wt) is None
     assert not (wt / 'target').exists()
+    assert list(wt.parent.glob('.canon-reap-*')) == []

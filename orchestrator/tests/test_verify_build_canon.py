@@ -34,6 +34,13 @@ def _overrides(root: str) -> dict[str, Any]:
     }
 
 
+def _own_worktree(tmp_path: Path) -> Path:
+    """A worktree below a directory the test owns, so what a reap leaves beside it is visible."""
+    worktree = tmp_path / 'wt'
+    worktree.mkdir()
+    return worktree
+
+
 def _stamp_target(worktree: Path) -> Path:
     target = worktree / 'target'
     target.mkdir()
@@ -95,13 +102,15 @@ async def test_each_segment_of_a_chained_test_leg_goes_through_the_primitive(tmp
 async def test_root_without_primitive_reaps_the_stamped_dir_before_the_leg(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    target = _stamp_target(tmp_path)
-    write_leg(tmp_path, 'test_leg.sh', LEG_BODY)
+    wt = _own_worktree(tmp_path)
+    target = _stamp_target(wt)
+    write_leg(wt, 'test_leg.sh', LEG_BODY)
     caplog.set_level(logging.WARNING, logger='orchestrator.build_canon')
-    result = await verify(tmp_path, **_overrides(CANON))
+    result = await verify(wt, **_overrides(CANON))
     assert result.passed, result.summary
-    assert canon_calls(tmp_path) is None
-    assert (tmp_path / 'stamp_seen').read_text().strip() == 'no'
+    assert canon_calls(wt) is None
+    assert (wt / 'stamp_seen').read_text().strip() == 'no'
+    assert list(tmp_path.iterdir()) == [wt]
     assert any(
         r.name == 'orchestrator.build_canon' and str(target) in r.getMessage()
         for r in caplog.records
@@ -110,13 +119,15 @@ async def test_root_without_primitive_reaps_the_stamped_dir_before_the_leg(
 
 @pytest.mark.asyncio
 async def test_unset_root_ignores_the_primitive_and_reaps_the_stamped_dir(tmp_path: Path) -> None:
-    write_canon_stub(tmp_path)
-    _stamp_target(tmp_path)
-    write_leg(tmp_path, 'test_leg.sh', LEG_BODY)
-    result = await verify(tmp_path, **_overrides(''))
+    wt = _own_worktree(tmp_path)
+    write_canon_stub(wt)
+    _stamp_target(wt)
+    write_leg(wt, 'test_leg.sh', LEG_BODY)
+    result = await verify(wt, **_overrides(''))
     assert result.passed, result.summary
-    assert canon_calls(tmp_path) is None
-    assert (tmp_path / 'stamp_seen').read_text().strip() == 'no'
+    assert canon_calls(wt) is None
+    assert (wt / 'stamp_seen').read_text().strip() == 'no'
+    assert list(tmp_path.iterdir()) == [wt]
 
 
 @pytest.mark.asyncio

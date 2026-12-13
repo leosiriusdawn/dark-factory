@@ -120,6 +120,7 @@ class TestReap:
         assert await leg_launcher(BuildCanonConfig(), wt, ['target']) == UNPREFIXED
         assert not target.exists()
         assert list(wt.iterdir()) == []
+        assert list(wt.parent.iterdir()) == [wt]
         warnings = [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.WARNING]
         assert len(warnings) == 1
         message = warnings[0].getMessage()
@@ -158,6 +159,7 @@ class TestReap:
         assert results == [UNPREFIXED, UNPREFIXED]
         assert not target.exists()
         assert list(wt.iterdir()) == []
+        assert list(wt.parent.iterdir()) == [wt]
         warnings = [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.WARNING]
         assert len(warnings) == 1
 
