@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -14,6 +15,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any, TypedDict, TypeVar
 
 import httpx
@@ -649,6 +651,18 @@ class AmbiguousEntityError(Exception):
         self.name = name
         self.group_id = group_id
         self.uuids = tuple(uuids)
+
+
+class IdentityCaller(StrEnum):
+    """Who is taking identity locks, which selects the bound on the wait (contract C2).
+
+    QUEUE_WORKER is the one unbounded holder and never goes through
+    :meth:`GraphitiBackend.bounded_identity_locks`.
+    """
+
+    QUEUE_WORKER = 'queue_worker'
+    INTERACTIVE = 'interactive'
+    MAINTENANCE = 'maintenance'
 
 
 class IncompleteEnumerationError(Exception):
@@ -1615,6 +1629,55 @@ class GraphitiBackend:
         return hold_groups(
             self._hold_namespace, groups, lock_for=self._identity_lock_for, timeout=timeout,
         )
+
+    @contextlib.asynccontextmanager
+    async def bounded_identity_locks(
+        self, group_ids: Iterable[str], *, caller: IdentityCaller,
+    ) -> AsyncIterator[None]:
+        """:meth:`identity_locks` under the caller class's bound, read live from ``config.identity_lock``.
+
+        INTERACTIVE (MCP tools, reconciliation) waits ``acquire_timeout_seconds``;
+        MAINTENANCE (cross-graph moves, raw maintenance sites) waits
+        ``maintenance_acquire_timeout_seconds`` and, when its hold outlasts
+        ``maintenance_max_hold_seconds`` on the loop clock, logs
+        ``identity_hold_overrun`` on release.  The overrun is reported, not enforced.
+        """
+        if caller is IdentityCaller.QUEUE_WORKER:
+            raise ValueError(
+                'bounded_identity_locks refuses caller queue_worker: the durable-queue '
+                'worker holds identity_lock(group_id, timeout=None) at its one call site '
+                '(MemoryService._execute_graphiti_write), and γ of '
+                'plans/fm-cross-process-identity-exclusion-prd.md bounds its host-wide wait'
+            )
+        groups = sorted(set(group_ids))
+        bounds = self.config.identity_lock
+        timeout = (
+            bounds.acquire_timeout_seconds
+            if caller is IdentityCaller.INTERACTIVE
+            else bounds.maintenance_acquire_timeout_seconds
+        )
+        async with self.identity_locks(groups, timeout=timeout):
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            try:
+                yield
+            finally:
+                if caller is IdentityCaller.MAINTENANCE:
+                    self._report_hold_overrun(groups, loop.time() - started, caller)
+
+    def _report_hold_overrun(
+        self, groups: list[str], held_s: float, caller: IdentityCaller,
+    ) -> None:
+        max_hold_s = self.config.identity_lock.maintenance_max_hold_seconds
+        if held_s <= max_hold_s:
+            return
+        logger.warning('identity_hold_overrun: %s', json.dumps({
+            'caller': caller.value,
+            'groups': groups,
+            'held_s': held_s,
+            'max_hold_s': max_hold_s,
+            'pid': os.getpid(),
+        }, sort_keys=True))
 
     def _index_provision_lock_for(self, group_id: str) -> asyncio.Lock:
         """Return the per-graph index-provisioning lock, creating it lazily.

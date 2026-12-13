@@ -49,6 +49,7 @@ from fused_memory.backends.graphiti_client import (
     ReadCompleteness,
 )
 from fused_memory.backends.llm_token_usage import measure_llm_tokens
+from fused_memory.config.schema import FusedMemoryConfig, IdentityLockConfig
 from fused_memory.services.durable_queue import WORKER_TASK_NAME_PREFIX, DurableWriteQueue
 
 if TYPE_CHECKING:
@@ -203,7 +204,9 @@ class MockAddEpisodeResult:
             self.edges = list(self.entity_edges)
 
 
-def install_identity_mocks(mock_graphiti: MagicMock) -> None:
+def install_identity_mocks(
+    mock_graphiti: MagicMock, config: FusedMemoryConfig | None = None,
+) -> None:
     """Stub GraphitiBackend's write-time-identity primitives (task 2198/α) onto a mock.
 
     MemoryService's identity mutators hold its graphiti backend's ``identity_lock(...)``.
@@ -215,9 +218,13 @@ def install_identity_mocks(mock_graphiti: MagicMock) -> None:
         registry (same group_id -> same Lock instance across calls), mirroring
         ``GraphitiBackend._identity_lock_for``, so a test can probe
         ``mock_graphiti._identity_lock_for(gid).locked()``.
-      - ``identity_lock``, ``identity_lock_held`` and ``identity_locks``: the
-        REAL GraphitiBackend methods bound over that registry, so the mock
+      - ``identity_lock``, ``identity_lock_held``, ``identity_locks`` and
+        ``bounded_identity_locks``: the REAL GraphitiBackend methods bound over
+        that registry and the current test's hold namespace, so the mock
         serializes, refuses re-entry and times out exactly as production does.
+      - ``config``: *config* when given, so the double shares its service's
+        config as production does (pass ``svc.config`` when a test tunes
+        ``identity_lock.*``); otherwise the schema-default identity-lock bounds.
       - ``_resolve_or_create_entity``: an ``AsyncMock(return_value=None)`` —
         the no-op default (0 exact-name matches), since most callers only
         need the awaited call to not raise. Tests that care about
@@ -226,6 +233,7 @@ def install_identity_mocks(mock_graphiti: MagicMock) -> None:
     Args:
         mock_graphiti: The ``MagicMock()`` a test injects as the service's ``graphiti=``.
             Mutated in place; nothing is returned.
+        config: The config the double's bounded accessor reads, or None.
     """
     locks: dict[str, asyncio.Lock] = {}
 
@@ -243,6 +251,13 @@ def install_identity_mocks(mock_graphiti: MagicMock) -> None:
         GraphitiBackend.identity_lock_held, mock_graphiti,
     )
     mock_graphiti.identity_locks = functools.partial(GraphitiBackend.identity_locks, mock_graphiti)
+    mock_graphiti.bounded_identity_locks = functools.partial(
+        GraphitiBackend.bounded_identity_locks, mock_graphiti,
+    )
+    if config is not None:
+        mock_graphiti.config = config
+    else:
+        mock_graphiti.config.identity_lock = IdentityLockConfig()
     mock_graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
 
 
