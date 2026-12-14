@@ -63,6 +63,7 @@ from _lock_chip_matrix import (
     heatmap_module,
     heatmap_row,
 )
+from _scheduler_wire_node import expand_scheduler_wire
 from shared.task_statuses import TaskStatus
 
 from dashboard.asset_build import ASSET_BUILD_ON_DISK_HEADER, ASSET_BUILD_STARTED_HEADER
@@ -400,7 +401,7 @@ def test_sketch_12_an_offline_scheduler_is_named_while_its_tasks_are_still_serve
 
 @pytest.mark.large
 def test_sketch_12_a_served_parked_and_held_lock_is_one_class_in_the_cell_and_the_chip(served_bodies):
-    scheduler = served_bodies['scheduler_offline']['SCHEDULER']
+    scheduler = expand_scheduler_wire(served_bodies['scheduler_offline']['SCHEDULER'])
     (module,) = (m for m in scheduler['modules'] if (m['project'], m['path']) == (HELD, LOCKED_MODULE))
     (row,) = (r for r in scheduler['rows'] if (r['project'], r['task_id']) == (HELD, '2'))
     assert (module['holder'], module['parked_by'], module['parked_owner_live']) == ('1', '2', True), module

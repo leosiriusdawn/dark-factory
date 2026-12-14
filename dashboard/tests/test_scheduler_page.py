@@ -21,6 +21,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _scheduler_shapes import scheduler_module, scheduler_pin, scheduler_row
 from _task_units import measured_unit, units_by_label
 from shared.scheduler_state import SchedulerStateSnapshot
 
@@ -749,13 +750,27 @@ async def test_collect_scheduler_state_all_urls_fail_marks_project_offline(
 # ---------------------------------------------------------------------------
 
 
+def _locking_row(task_id, path='src/a.py'):
+    """proj-a's task *task_id*, wanting *path*."""
+    return scheduler_row(task_id, lock_set=[path])
+
+
+def _held_module(path, *, holder, contention):
+    """proj-a's *path*, held to its limit by a live *holder*."""
+    return scheduler_module(
+        path, holders=[holder], holder=holder, at_holder_limit=True, contention=contention,
+        holder_project='proj-a', holder_live=True,
+    )
+
+
 def test_shape_scheduler_envelope():
     """shape_scheduler wraps inputs in SCHEDULER key with offline and paused flags."""
     from dashboard.data.redux_api import shape_scheduler
+    from dashboard.data.scheduler_wire import compact_scheduler
 
-    rows = [{'task_id': '1', 'title': 'T1'}]
-    modules = [{'path': 'src/a.py', 'holder': '1', 'contention': 1}]
-    pin_queue = [{'task_id': '1', 'order': 0}]
+    rows = [_locking_row('1')]
+    modules = [_held_module('src/a.py', holder='1', contention=1)]
+    pin_queue = [scheduler_pin('1', 0)]
     events_by_task = {'1': {'labels': [], 'values': []}}
     snapshot_at = '2026-01-01T00:00:00+00:00'
     paused_entry = {'project': 'proj-a', 'reason': 'park-stop: 3 tasks'}
@@ -780,14 +795,16 @@ def test_shape_scheduler_envelope():
         'degraded', 'degraded_projects',
         'paused', 'paused_projects',
         'recovery_events', 'recovery_event_counts',
+        'paths', 'project_roots', 'row_defaults', 'module_defaults',
     }
     assert inner['offline'] is True
     assert inner['offline_projects'] == ['proj-a']
     assert inner['paused'] is True
     assert inner['paused_projects'] == [paused_entry]
-    assert inner['rows'] == rows
-    assert inner['modules'] == modules
-    assert inner['pin_queue'] == pin_queue
+    compact = compact_scheduler(rows=rows, modules=modules, pin_queue=pin_queue)
+    for key in ('rows', 'modules', 'pin_queue', 'paths', 'project_roots', 'row_defaults', 'module_defaults'):
+        assert inner[key] == compact[key], key
+    assert not [row for row in inner['rows'] if 'lock_set' in row or 'project_root' in row]
     assert inner['events_by_task'] == events_by_task
     assert inner['snapshot_at'] == snapshot_at
 
@@ -853,16 +870,16 @@ def test_shape_scheduler_projects_degraded_separately_from_offline():
 def test_shape_scheduler_top_level_lists_are_shallow_copies():
     """shape_scheduler shallow-copies top-level containers so callers can mutate.
 
-    Pins the docstring claim that `list(rows)` / `dict(events_by_task)` are
-    fresh containers — appending to the result must not affect the caller's
-    inputs.  Inner dicts and sparkline lists remain aliased (caveat in the
+    Pins the docstring claim that the served lists and ``dict(events_by_task)``
+    are fresh containers — appending to the result must not affect the
+    caller's inputs.  Sparkline lists remain aliased (caveat in the
     docstring), but that's by design and not under test here.
     """
     from dashboard.data.redux_api import shape_scheduler
 
-    rows = [{'task_id': '1'}]
-    modules = [{'path': 'src/a.py'}]
-    pin_queue = [{'task_id': '1', 'order': 0}]
+    rows = [_locking_row('1')]
+    modules = [scheduler_module('src/a.py')]
+    pin_queue = [scheduler_pin('1', 0)]
     events_by_task = {'1': {'labels': [], 'values': []}}
 
     paused_projects = [{'project': 'p1', 'reason': 'park-stop: x'}]
@@ -888,11 +905,33 @@ def test_shape_scheduler_top_level_lists_are_shallow_copies():
     inner['offline_projects'].append('sentinel')
     inner['paused_projects'].append({'project': 'sentinel', 'reason': None})
 
-    assert rows == [{'task_id': '1'}], 'rows must not be mutated by caller'
-    assert modules == [{'path': 'src/a.py'}], 'modules must not be mutated'
-    assert pin_queue == [{'task_id': '1', 'order': 0}], 'pin_queue must not be mutated'
+    assert rows == [_locking_row('1')], 'rows must not be mutated by caller'
+    assert modules == [scheduler_module('src/a.py')], 'modules must not be mutated'
+    assert pin_queue == [scheduler_pin('1', 0)], 'pin_queue must not be mutated'
     assert 'sentinel' not in events_by_task, 'events_by_task must be a copy'
     assert len(paused_projects) == 1, 'paused_projects must not be mutated by caller'
+
+
+def test_shape_scheduler_compacts_one_snapshots_lists_once():
+    """Every poll inside one snapshot-cache fill gets the same lists, and is served one compaction."""
+    from dashboard.data.redux_api import shape_scheduler
+
+    rows = [_locking_row('1'), _locking_row('2', 'src/b.py')]
+    modules = [scheduler_module('src/a.py')]
+    pin_queue = [scheduler_pin('1', 0)]
+
+    def served():
+        return shape_scheduler(
+            rows=rows, modules=modules, pin_queue=pin_queue, events_by_task={},
+            offline_projects=[], degraded_projects=[], paused_projects=[],
+            recovery_events={}, snapshot_at=None,
+        )['SCHEDULER']
+
+    first, second = served(), served()
+
+    assert first == second
+    assert all(a is b for a, b in zip(first['rows'], second['rows'], strict=True))
+    assert first['rows'] is not second['rows']
 
 
 # ---------------------------------------------------------------------------
@@ -957,6 +996,28 @@ def test_scheduler_endpoint_keeps_offline_and_degraded_apart(client):
     assert inner['degraded_projects'] == ['slow']
     assert inner['offline'] is True
     assert inner['degraded'] is True
+
+
+def test_scheduler_endpoint_serves_each_path_and_root_once(client):
+    """The route serves the compact wire: a shared lock path and a project root cross once."""
+    from unittest.mock import AsyncMock, patch
+
+    rows = [_locking_row('1'), _locking_row('2')]
+    state = (
+        rows, [_held_module('src/a.py', holder='1', contention=2)], [scheduler_pin('2', 0)],
+        {}, [], [], {}, [],
+    )
+    with patch(
+        'dashboard.app.get_scheduler_snapshot',
+        new=AsyncMock(return_value=(state, None)),
+    ):
+        inner = client.get('/api/v2/dashboard/scheduler').json()['SCHEDULER']
+
+    assert inner['paths'] == ['src/a.py']
+    assert [row['lock_ix'] for row in inner['rows']] == [[0], [0]]
+    assert not [row for row in inner['rows'] if 'lock_set' in row or 'project_root' in row]
+    assert 'project_root' not in inner['pin_queue'][0]
+    assert inner['project_roots'] == {'proj-a': '/srv/proj-a'}
 
 
 # ---------------------------------------------------------------------------

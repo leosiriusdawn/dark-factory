@@ -35,6 +35,9 @@ import {
   tasksSnapshotEntry,
   wireDatum,
 } from './wire_fixtures.mjs';
+import schedulerWire from '../../src/dashboard/static/redux/scheduler_wire.js';
+
+const { expandSchedulerWire } = schedulerWire;
 
 function isRecord(x) {
   return typeof x === 'object' && x !== null;
@@ -132,8 +135,8 @@ test('a PERFORMANCE entry is built with exactly the keys /performance serves for
   }
 });
 
-test('a SCHEDULER snapshot, a lock row and a module included, is built only with keys /scheduler serves', () => {
-  const served = payload('scheduler_offline').SCHEDULER;
+test('a SCHEDULER snapshot, a lock row and a module included, is built only with keys DF_DATA holds once /scheduler is expanded', () => {
+  const served = expandSchedulerWire(payload('scheduler_offline').SCHEDULER);
   const built = schedulerSnapshot({
     offlineProjects: ['P'],
     rows: [schedulerLockRow({ project: 'H', taskId: '1', lockSet: ['src/m'] })],

@@ -42,6 +42,7 @@ from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
 from dashboard.data.outcome_colors import assign_outcome_colors
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
+from dashboard.data.scheduler_wire import CompactionMemo
 from dashboard.data.stats_utils import percentile
 from dashboard.data.utils import resolve_now
 from dashboard.data.write_journal import MemoryOps
@@ -1460,6 +1461,8 @@ def shape_curator(
 # SCHEDULER
 # ---------------------------------------------------------------------------
 
+_SCHEDULER_WIRE = CompactionMemo()
+
 
 def shape_scheduler(
     *,
@@ -1473,13 +1476,26 @@ def shape_scheduler(
     recovery_events: dict,
     snapshot_at: str | None,
 ) -> dict:
-    """Return ``{SCHEDULER: {rows, modules, pin_queue, events_by_task, snapshot_at, offline, offline_projects, degraded, degraded_projects, paused, paused_projects, recovery_events, recovery_event_counts}}``.
+    """Return ``{SCHEDULER: {rows, modules, pin_queue, paths, project_roots, row_defaults, module_defaults, events_by_task, snapshot_at, offline, offline_projects, degraded, degraded_projects, paused, paused_projects, recovery_events, recovery_event_counts}}``.
 
-    Pure, I/O-free — mirrors ``shape_curator`` style.  Shallow-copies top-level
-    containers only (``list(rows)``, ``dict(events_by_task)``); inner dicts and
-    sparkline lists are still aliased to the caller's objects.  This is benign
-    because the collector builds fresh dicts, but callers must not mutate the
-    inner objects if they need the originals to remain unchanged.
+    I/O-free — mirrors ``shape_curator`` style.  ``rows``, ``modules`` and
+    ``pin_queue`` and their four companion tables (``paths``,
+    ``project_roots``, ``row_defaults``, ``module_defaults``) are the compact
+    wire form of
+    ``dashboard/src/dashboard/data/scheduler_wire.py::compact_scheduler``;
+    ``dashboard/src/dashboard/static/redux/scheduler_wire.js::expandSchedulerWire``
+    is its inverse, which data.js applies on arrival.  An entry that breaks
+    ``compact_scheduler``'s invariants raises ``ValueError``.
+
+    The compaction is the one cost here that grows with the fleet, so it runs
+    once per snapshot: ``scheduler_wire.py::CompactionMemo`` reuses it for as
+    long as the same three lists come back, which they do for every poll
+    inside one ``get_scheduler_snapshot`` cache fill.  Each call gets its own
+    top-level lists and tables, but their entries are shared between calls on
+    the same lists, and each entry is a shallow copy of the caller's, so its
+    inner containers (``holders``, ``park_stack``, ``park_state``) are the
+    caller's own objects.  ``events_by_task`` is likewise shallow-copied, so
+    its sparkline lists are aliased too.  Nothing may mutate any of them.
 
     ``recovery_events`` arrives from the collector keyed by project label
     (see the shape contract in ``dashboard.data.scheduler``) and is projected
@@ -1506,9 +1522,7 @@ def shape_scheduler(
     """
     return {
         'SCHEDULER': {
-            'rows': list(rows),
-            'modules': list(modules),
-            'pin_queue': list(pin_queue),
+            **_SCHEDULER_WIRE.compact(rows=rows, modules=modules, pin_queue=pin_queue),
             'events_by_task': dict(events_by_task),
             'snapshot_at': snapshot_at,
             'offline': bool(offline_projects),
