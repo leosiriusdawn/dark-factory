@@ -8,6 +8,7 @@ import fcntl
 import functools
 import gc
 import json
+import os
 import shutil
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -418,6 +419,20 @@ class TestRows:
         listed = _section(lines, 'Failed unobserved too')
         assert lines.index(listed[0]) > table_3
         assert any(MODULE in line and 'tests/test_x.py:test_t' in line and 'test_t2' not in line for line in listed[1:])
+
+    async def test_a_child_command_holding_an_undecodable_byte_prints_escaped_and_the_run_completes(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        command = ('git', 'add', '--', os.fsdecode(b'caf\xe9.py'))
+        gap = observed_test(T, children=(child(OTHER_READ, trace=ChildTrace.NOT_FINAL, command=command),))
+        observed_pass(layout.store, PassSpec(observations={MODULE: (gap,)}))
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert len([line for line in _section(lines, 'Table 2') if 'git add -- caf\\udce9.py' in line]) == 1
+        for line in lines:
+            assert line.startswith('# ')
+            assert '::' not in line
+        assert _last_run(layout)['sections']['table_2']['rows'] == 1
 
 
     async def test_the_tables_keep_no_module_once_it_has_been_added_to_them(
