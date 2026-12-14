@@ -386,6 +386,30 @@ async def test_a_restarted_process_resolves_the_unreachable_l1s_its_predecessor_
 
 
 @pytest.mark.asyncio
+async def test_a_queue_error_on_one_host_leaves_the_restart_sweep_of_the_others_and_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    hosts = ('desktop', _HOST)
+    before = _Scene(tmp_path, hosts=hosts)
+    for host in hosts:
+        for _ in range(3):
+            before.bench('transport', host=host)
+
+    restarted = _Scene(tmp_path, hosts=hosts)
+    get_by_task = restarted.escalations.get_by_task
+
+    def failing_for_desktop(task_id: str, *args: Any, **kwargs: Any) -> Any:
+        if task_id.endswith('__desktop'):
+            raise OSError('escalation store unreadable')
+        return get_by_task(task_id, *args, **kwargs)
+
+    monkeypatch.setattr(restarted.escalations, 'get_by_task', failing_for_desktop)
+    await _start_and_stop(restarted.worker)
+
+    assert [esc.task_id for esc in restarted.open_l1s()] == ['__verify_host_unreachable__desktop']
+
+
+@pytest.mark.asyncio
 async def test_two_skew_failures_in_one_episode_are_not_sticky(scene: _Scene):
     """No passing probe came between them, so the cause has not survived one."""
     scene.bench('gate')
