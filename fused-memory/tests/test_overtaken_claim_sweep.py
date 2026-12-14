@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,6 +23,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from _fm_git_repos import git_stdout
 from _overtaken_claims_harness import (
     JUDGE_SENTENCE,
     OTHER_PROJECT,
@@ -484,7 +484,7 @@ class TestIncompleteRuns:
     async def test_a_root_with_no_main_leaves_its_file_claims_unread(self, harness, sweeper, tmp_path):
         trunk_only = tmp_path / 'trunk-only'
         trunk_only.mkdir()
-        subprocess.run(['git', 'init', '-q', '-b', 'trunk', str(trunk_only)], check=True)
+        git_stdout(trunk_only, 'init', '-q', '-b', 'trunk')
         commit_file(trunk_only, PATH, 'v2 header\n', T0 + timedelta(days=3))
         harness.seed_note(FILE_TEXT, [{'kind': 'file', 'path': PATH}], created_at=T0)
         asker = ScriptedAsker()
