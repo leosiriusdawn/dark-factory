@@ -55,6 +55,7 @@ __all__ = [
     'LapseReason',
     'MemberTip',
     'RowChange',
+    'check_from_wire',
     'read_change_row',
     'red_batch_route',
     'scan_verdict_from_wire',
@@ -262,7 +263,8 @@ def _constructed(at: str, build: Callable[[], Any]) -> Any:
         raise MergeEvidenceDecodeError(at or '<row>', None, str(exc)) from None
 
 
-def _check_from_wire(data: object, at: str) -> Check:
+def check_from_wire(data: object, at: str) -> Check:
+    """The check ``Check.to_event_data`` wrote, read at *at*; ``MergeEvidenceDecodeError`` names a bad field by its path."""
     try:
         return _constructed(at, lambda: Check.from_event_data(data))
     except MergeEvidenceDecodeError as exc:
@@ -275,7 +277,7 @@ def _checks_to_wire(checks: Iterable[Check]) -> list[dict[str, Any]]:
 
 def _checks_from_wire(row: Mapping[str, Any], at: str, key: str) -> tuple[Check, ...]:
     where = wire.path(at, key)
-    return tuple(_check_from_wire(raw, f'{where}[{i}]') for i, raw in enumerate(wire.field(row, at, key, list)))
+    return tuple(check_from_wire(raw, f'{where}[{i}]') for i, raw in enumerate(wire.field(row, at, key, list)))
 
 
 def _evidence_to_wire(evidence: FailureEvidence) -> dict[str, Any]:

@@ -22,6 +22,7 @@ import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Protocol
 
 from shared.merge_evidence import Check, Evidence, VerdictFacts
@@ -35,6 +36,7 @@ from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.batch_state import (
     BatchState,
     MemberTip,
+    check_from_wire,
     scan_verdict_from_wire,
     scan_verdict_to_wire,
 )
@@ -45,6 +47,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanInput,
     ScanInputViolation,
     ScanVerdict,
+    TreeProblem,
     TreeRun,
     attribute,
     run_scan,
@@ -69,6 +72,7 @@ __all__ = [
     'ScanProbe',
     'ScanQueue',
     'ScanRunner',
+    'ScanTreeRecord',
     'UNSETTLED_STREAK',
     'merge_scan_data',
     'read_merge_scan',
@@ -228,27 +232,83 @@ def merge_scan_data(
 
 
 @dataclasses.dataclass(frozen=True)
+class ScanTreeRecord:
+    """One scanned tree as its ``merge_scan`` row records it: a ``TreeRun`` less its failure evidence."""
+
+    tree: str
+    statuses: Mapping[Check, CheckStatus]
+    confirm: Mapping[Check, CheckStatus]
+    secs: float
+    problem: TreeProblem | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'statuses', MappingProxyType(dict(self.statuses)))
+        object.__setattr__(self, 'confirm', MappingProxyType(dict(self.confirm)))
+
+
+@dataclasses.dataclass(frozen=True)
 class MergeScanRecord:
-    """A ``merge_scan`` row read back: the scan it records, how it ended, its verdict and each tree's seconds."""
+    """A ``merge_scan`` row read back: the scan it records, how it ended and why, its verdict and each tree."""
 
     observation_id: str
+    request_ids: tuple[str, ...]
     outcome: ScanEnd
+    reason: AbandonReason | None
     verdict: ScanVerdict | None
-    tree_secs: tuple[float, ...]
+    trees: tuple[ScanTreeRecord, ...]
+    waited_secs: float | None
+    probe: bool
+
+    @property
+    def tree_secs(self) -> tuple[float, ...]:
+        return tuple(tree.secs for tree in self.trees)
+
+
+def _statuses_from_wire(row: Mapping[str, Any], at: str, key: str) -> dict[Check, CheckStatus]:
+    where = wire.path(at, key)
+    statuses: dict[Check, CheckStatus] = {}
+    for i, raw in enumerate(wire.field(row, at, key, list)):
+        entry_at = f'{where}[{i}]'
+        entry = wire.mapping(raw, entry_at)
+        check = check_from_wire(wire.field(entry, entry_at, 'check', dict), wire.path(entry_at, 'check'))
+        statuses[check] = wire.member(CheckStatus, entry, entry_at, 'status')
+    return statuses
+
+
+def _run_from_wire(data: object, at: str) -> ScanTreeRecord:
+    """The tree ``_run_to_wire`` wrote, read at *at*."""
+    row = wire.mapping(data, at)
+    problem = wire.field(row, at, 'problem', str, optional=True)
+    return ScanTreeRecord(
+        tree=wire.field(row, at, 'tree', str),
+        statuses=_statuses_from_wire(row, at, 'statuses'),
+        confirm=_statuses_from_wire(row, at, 'confirm'),
+        secs=wire.seconds(row, at, 'secs'),
+        problem=None if problem is None else wire.member(TreeProblem, row, at, 'problem'),
+    )
+
+
+def _optional_seconds(row: Mapping[str, Any], at: str, key: str) -> float | None:
+    """*row*'s *key* as seconds, or None when it is null."""
+    if key in row and row[key] is None:
+        return None
+    return wire.seconds(row, at, key)
 
 
 def read_merge_scan(data: object) -> MergeScanRecord:
-    """The row ``merge_scan_data`` wrote, each tree read for its seconds; ``MergeEvidenceDecodeError`` names a bad field."""
+    """The row ``merge_scan_data`` wrote; ``MergeEvidenceDecodeError`` names a bad field."""
     row = wire.mapping(data, '')
     verdict = wire.field(row, '', 'verdict', dict, optional=True)
-    trees = wire.field(row, '', 'trees', list)
+    reason = wire.field(row, '', 'reason', str, optional=True)
     return MergeScanRecord(
         observation_id=wire.field(row, '', 'observation_id', str),
+        request_ids=tuple(wire.strings(row, '', 'request_ids')),
         outcome=wire.member(ScanEnd, row, '', 'outcome'),
+        reason=None if reason is None else wire.member(AbandonReason, row, '', 'reason'),
         verdict=None if verdict is None else scan_verdict_from_wire(verdict, 'verdict'),
-        tree_secs=tuple(
-            wire.seconds(wire.mapping(tree, f'trees[{i}]'), f'trees[{i}]', 'secs') for i, tree in enumerate(trees)
-        ),
+        trees=tuple(_run_from_wire(tree, f'trees[{i}]') for i, tree in enumerate(wire.field(row, '', 'trees', list))),
+        waited_secs=_optional_seconds(row, '', 'waited_secs'),
+        probe=wire.field(row, '', 'probe', bool),
     )
 
 
