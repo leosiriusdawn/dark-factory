@@ -2212,6 +2212,10 @@ async def _make_gate_scene(
 
 _DEEP16_REMOTE_ROUND = pytest.mark.xdist_group('deep16-remote-round')
 
+#: build_chain's git spawns per link: the depth-16 remote build measured 78 for
+#: 15 links (5.2 each), so 10 lets a linear build pass and a quadratic one fail.
+_CHAIN_BUILD_SPAWNS_PER_LINK = 10
+
 
 @dataclasses.dataclass(frozen=True)
 class _Deep16RemoteRound:
@@ -2502,16 +2506,14 @@ class TestRow11TimeoutMargin:
     async def test_the_sixteen_item_build_finishes_far_inside_its_deadline(
         self, deep16_remote_round: _Deep16RemoteRound,
     ) -> None:
-        """(b) A real 15-link build costs milliseconds against the 1800 s deadline.
+        """(b) A real 15-link build does work linear in its depth, far inside the 1800 s deadline.
 
         ``merge_deep.chain_build_timeout_secs`` bounds the WHOLE build, and the build is a
         synchronous stall on the dispatch path — no other item can dispatch
-        while it runs — so the margin is the claim, not the wall clock.  The
-        assertion is deliberately an ORDER-OF-MAGNITUDE one (30 s against a
-        1800 s deadline, for a build the replay study measured at ~1–2 s per
-        6-chain): a tight bound here would be a flake generator on a loaded
-        box, while a loose one still catches the regression that matters — a
-        build that went superlinear in depth and started eating the deadline.
+        while it runs — so the margin is the claim.  The regression that eats
+        it is a build that went superlinear in depth, and that is pinned by
+        COUNTING the build's git spawns per link rather than by timing it:
+        wall clock on a loaded box measures the box, not the build.
 
         ``build_ms`` is stamped by the builder itself, so this is also the
         assertion that the stamp EXISTS on a real deep build rather than being
@@ -2527,11 +2529,11 @@ class TestRow11TimeoutMargin:
             f'a real build must stamp a positive integer build_ms, got '
             f'{round_.build_ms!r}'
         )
-        print('MEASURE build_spawns', round_.build_spawns, len(round_.links))
-        assert round_.build_ms < 30_000, (
-            f'a 15-link build took {round_.build_ms} ms against a '
-            f'{deadline} s deadline — the margin '
-            f'this row asserts is gone'
+        bound = len(round_.links) * _CHAIN_BUILD_SPAWNS_PER_LINK
+        assert round_.build_spawns <= bound, (
+            f'a 15-link build made {round_.build_spawns} git spawns, over the linear '
+            f'bound {bound} ({_CHAIN_BUILD_SPAWNS_PER_LINK} per link) — the build '
+            f'went superlinear in depth and the margin this row asserts is going'
         )
 
     @_DEEP16_REMOTE_ROUND
