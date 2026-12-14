@@ -14156,7 +14156,7 @@ def _psi_load_components(read: Callable[[], 'PsiSample']) -> dict:
         )
         return {'cpu_some10': None, 'cpu_some60': None, 'runqueue_ratio': None}
     return {
-        'cpu_some10': sample.cpu_some10 if sample.read_ok else None,
+        'cpu_some10': cpu_some10_or_none(sample),
         'cpu_some60': sample.cpu_some60 if sample.read_ok else None,
         'runqueue_ratio': (
             sample.runqueue_ratio if sample.runqueue_read_ok else None
