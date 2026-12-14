@@ -183,10 +183,11 @@ def file_claims(note: DeclaringNote) -> tuple[FileClaim, ...]:
 def task_link_due(
     *, status: str, prior: PriorJudgment | None, last_unfinished_at: datetime | None,
 ) -> bool:
-    """Judged once per finish: again only if the task was seen unfinished since the verdict."""
+    """Judged once per finish: again only if the task was seen unfinished since the
+    verdict, or the verdict's write saw stale input."""
     if status not in TERMINAL:
         return False
-    if prior is None:
+    if prior is None or prior.unlanded is UnlandedWrite.REJUDGE:
         return True
     return last_unfinished_at is not None and last_unfinished_at > prior.judged_at
 
@@ -194,12 +195,13 @@ def task_link_due(
 def file_marker_may_be_due(
     *, prior: PriorJudgment | None, now: datetime, rejudge_after_days: int,
 ) -> bool:
-    """Whether some commit could make the marker due: never after ``overtaken``, and
-    after ``holds`` or ``unclear`` only once *rejudge_after_days* have passed."""
+    """Whether some commit could make the marker due: after ``overtaken`` only if its
+    write saw stale input, and after ``holds`` or ``unclear`` only once
+    *rejudge_after_days* have passed."""
     if prior is None:
         return True
     if prior.verdict is ClaimVerdict.OVERTAKEN:
-        return False
+        return prior.unlanded is UnlandedWrite.REJUDGE
     return now - prior.judged_at >= timedelta(days=rejudge_after_days)
 
 
@@ -210,7 +212,8 @@ def file_marker_due(
     now: datetime,
     rejudge_after_days: int,
 ) -> bool:
-    """Due on the first commit after the note; an overtaken marker never again.
+    """Due on the first commit after the note; an overtaken marker never again,
+    unless its write saw stale input.
 
     After ``holds`` or ``unclear`` it waits for a further commit and for
     *rejudge_after_days* since the verdict.
@@ -219,7 +222,17 @@ def file_marker_due(
         return False
     if not file_marker_may_be_due(prior=prior, now=now, rejudge_after_days=rejudge_after_days):
         return False
-    return prior is None or newest.sha != prior.seen
+    return prior is None or prior.unlanded is UnlandedWrite.REJUDGE or newest.sha != prior.seen
+
+
+def write_retry_due(*, prior: PriorJudgment | None, max_write_attempts: int) -> bool:
+    """The verdict's amendment is to be written again: its write did not land and has
+    failed fewer than *max_write_attempts* times."""
+    return (
+        prior is not None
+        and prior.unlanded is UnlandedWrite.RETRY
+        and prior.failed_writes < max_write_attempts
+    )
 
 
 @dataclass(frozen=True)
