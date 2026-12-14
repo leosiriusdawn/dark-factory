@@ -182,7 +182,6 @@ from orchestrator.verify_cmd import (
     cargo_scope,
     carries_defect_plugin,
     govern_cpu,
-    override_ini_literal_worker_count,
     parse_config_command,
     positive_worker_count,
     render,
@@ -212,6 +211,7 @@ from orchestrator.verify_scope_systemd import (
     classify_is_active,
 )
 from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
+from orchestrator.verify_worker_pin import pin_ini_literal_worker_count
 
 logger = logging.getLogger(__name__)
 
@@ -2918,20 +2918,10 @@ def _auto_worker_count(verify_env: 'Mapping[str, str] | None') -> str | None:
 def _with_ini_worker_override_str(
     cmd: str | None, n: str, *, invocation_dir: Path | None,
 ) -> str | None:
-    """Pin ``-n <n>`` over an ini-literal worker count in *cmd*, via VerifyCmd.
-
-    ``verify_cmd.py::override_ini_literal_worker_count`` under the addopts
-    governing *invocation_dir* (read as ``_apply_serial_form`` reads them).
-    A no-op hands back *cmd* itself, byte-identical.
-    """
+    """``verify_worker_pin.py::pin_ini_literal_worker_count`` over *invocation_dir*, None for None."""
     if cmd is None:
         return None
-    parsed = parse_config_command(cmd)
-    ini_addopts = verify_plan.governing_addopts(parsed, _worktree_reader(invocation_dir))
-    rewritten = override_ini_literal_worker_count(parsed, ini_addopts, n)
-    if rewritten is parsed:
-        return cmd
-    return render(rewritten)
+    return pin_ini_literal_worker_count(cmd, n, _worktree_reader(invocation_dir))
 
 
 def _with_junitxml_str(cmd: str | None, junit_path: str) -> str | None:
