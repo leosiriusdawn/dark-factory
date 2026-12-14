@@ -2234,6 +2234,7 @@ class TestTheJudgeRouteProbe:
                 await judge_module.probe_judge_route(
                     self._service(server, 'sk-probe').config, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
                 )
+            assert len(server.requests_to('/responses')) == 1
 
     @pytest.mark.asyncio
     @pytest.mark.timing(reason="the caller's probe deadline expiring is the behaviour under test")
@@ -2303,7 +2304,7 @@ class TestTheVerdictCarriesTheCallsUsage:
                 content='c', project_id='p',
                 decision=_decision('m1'), candidates=[_result('m1', 0.80)],
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm1')
+        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm1', attempts=1)
         assert verdict.usage is None
 
     @pytest.mark.asyncio
@@ -2326,6 +2327,7 @@ class TestTheVerdictCarriesTheCallsUsage:
             decision=decision, candidates=candidates,
         )
         assert verdict.usage is None
+        assert verdict.attempts is None
 
 
 class TestJudgeWriteDisclosesTheSlateTrim:
