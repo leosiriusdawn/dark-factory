@@ -3,6 +3,7 @@ compares it with the previous one and files notable growth."""
 from __future__ import annotations
 
 import asyncio
+import shlex
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -10,6 +11,7 @@ from types import MappingProxyType
 import cost_class_baseline as ccb
 import cost_class_cadence as cadence
 import pytest
+import yaml
 from cost_class_baseline import Baseline, CellTotal, ClassCell, PassCost
 from orchestrator.verify_cache.defect_filing import (
     CodeSite,
@@ -24,6 +26,7 @@ from suite_census_outcomes import SourceWindow
 
 from df_pytest_cost_class import CostClass
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SMALL, MEDIUM, LARGE, HOST = CostClass.SMALL, CostClass.MEDIUM, CostClass.LARGE, CostClass.HOST
 TODAY = date(2026, 12, 14)
 NOW = datetime(2026, 12, 14, 6, 0, tzinfo=UTC)
@@ -280,3 +283,24 @@ class TestOutput:
         assert lines
         assert all(line.startswith('# ') for line in lines)
         assert not any('::' in line for line in lines)
+
+
+class TestLaneEntry:
+    SCRIPT = 'scripts/cost_class_cadence.py'
+
+    @pytest.fixture
+    def entry(self) -> dict:
+        config = yaml.safe_load((REPO_ROOT / 'dark-factory-orchestrator.yaml').read_text(encoding='utf-8'))
+        [entry] = [lane for lane in config['git']['offline_lane_commands'] if lane['name'] == 'cost-class-cadence']
+        return entry
+
+    def test_the_entry_is_enabled_and_runs_the_cadence_from_the_tree_root(self, entry):
+        assert entry.get('enabled', True) is True
+        assert entry['cwd'] == '.'
+        assert self.SCRIPT in shlex.split(entry['command'])
+
+    def test_the_entrys_arguments_parse_with_the_cadences_own_parser(self, entry):
+        words = shlex.split(entry['command'])
+        args = cadence.argument_parser().parse_args(words[words.index(self.SCRIPT) + 1:])
+        assert args.every_days == 7
+        assert (REPO_ROOT / entry['cwd'] / args.config).is_file()
