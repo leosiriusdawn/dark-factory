@@ -1021,7 +1021,12 @@ its own connection with `secure_delete` on, so the freed bytes are zeroed rather
 file's free space (`fused-memory/src/fused_memory/backends/mem0_history.py::erase_history_text`).
 The rows themselves stay, with their events and timestamps, but the record's earlier texts are no
 longer recoverable from history. An in-memory history (`persist_history` off) never reaches disk
-and is left alone. If the erase fails, it raises `HistoryEraseFailed` after the live record is
+and is left alone. A failed or timed-out erase (`HistoryEraseFailed`, or a `TimeoutError` naming
+`erase_history_text`, after which the worker thread may still complete it) leaves the live record
 already redacted; the erase is idempotent, so repeating the same redaction finishes it. Out of
-scope: Qdrant's own storage residue, and history rows of other records that may copy the same
-secret.
+scope, so the removed text may still be on disk in: Qdrant's own storage residue; history rows of
+other records that may copy the same secret; the write journal
+(`data/reconciliation/write_journal.db`), whose `add_memory` row keeps the first 200 characters of
+the original `content` and whose earlier non-redaction `update_memory` rows keep `content` and
+`content_before`; and the unlinked blocks of `history.db`'s rollback journal (it runs in DELETE
+journal mode), which held the erased pages' pre-images.
