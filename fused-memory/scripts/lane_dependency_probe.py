@@ -13,6 +13,9 @@ with no proxy client file passes it: those tests skip there, so they cannot be f
 that refuses the probe's own request as malformed (a 4xx other than auth, timeout or rate limit) is a broken
 probe, not an outage.
 
+The write-triage judge is checked with one judge-shaped call on the route the config gives it: the ChatGPT-plan
+proxy when OPENAI_PLAN_PROXY_URL/KEY are set. A 4xx other than auth, timeout or rate limit is a broken probe.
+
 Usage: ``python scripts/lane_dependency_probe.py [dependency ...]`` from ``fused-memory/``; naming
 dependencies checks only those, always in canonical order.
 """
@@ -28,12 +31,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import asyncio
 import contextlib
 import os
+import types
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from urllib.parse import urlparse
 
 import httpx
+import openai
 from cleanup_test_collections import PREFIX, hold_lease
 from falkordb.asyncio import FalkorDB
 from qdrant_client import AsyncQdrantClient
@@ -51,12 +56,13 @@ from fused_memory.config.falkordb_endpoints import (
     with_falkordb,
 )
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.server.write_triage_judge import probe_judge_route
 from fused_memory.utils.store_mutation_preflight import (
     StoreMutationUnavailable,
     assert_store_mutation_allowed,
 )
 
-DEPENDENCIES = ('qdrant', 'falkordb', 'embedder', 'chat-model', 'claude-proxy')
+DEPENDENCIES = ('qdrant', 'falkordb', 'embedder', 'chat-model', 'claude-proxy', 'write-triage-judge')
 CHECK_TIMEOUT_SECS = 30
 CLEANUP_TIMEOUT_SECS = 5
 LEASE_OWNER = 'lane-dependency-probe'
@@ -64,7 +70,7 @@ PROBE_VALUE = 'lane dependency probe'
 SCRATCH_PAYLOAD = {'probe': 'lane-dependency'}
 BROKEN_CONFIG_EXIT_STATUS = 1
 PROXY_PROBE_MODEL = 'claude-sonnet-5-5'
-PROXY_UNAVAILABLE_4XX = frozenset({401, 403, 408, 429})
+UNAVAILABLE_4XX = frozenset({401, 403, 408, 429})
 
 
 class NotConfiguredReason(StrEnum):
@@ -221,9 +227,20 @@ async def check_claude_proxy(_cfg: FusedMemoryConfig, progress: Progress) -> Non
             json={'model': PROXY_PROBE_MODEL, 'max_tokens': 1, 'messages': [{'role': 'user', 'content': 'ok'}]},
         )
     status = response.status_code
-    if 400 <= status < 500 and status not in PROXY_UNAVAILABLE_4XX:
+    if 400 <= status < 500 and status not in UNAVAILABLE_4XX:
         raise BrokenProbe(f'claude-proxy refused the probe request: HTTP {status}')
     response.raise_for_status()
+
+
+async def check_write_triage_judge(cfg: FusedMemoryConfig, progress: Progress) -> None:
+    progress.step = 'complete'
+    try:
+        await probe_judge_route(types.SimpleNamespace(config=cfg), timeout=CHECK_TIMEOUT_SECS)
+    except openai.APIStatusError as error:
+        status = error.status_code
+        if 400 <= status < 500 and status not in UNAVAILABLE_4XX:
+            raise BrokenProbe(f'write-triage-judge refused the probe request: HTTP {status}') from error
+        raise
 
 
 CHECKS: dict[str, Check] = {
@@ -232,6 +249,7 @@ CHECKS: dict[str, Check] = {
     'embedder': check_embedder,
     'chat-model': check_chat_model,
     'claude-proxy': check_claude_proxy,
+    'write-triage-judge': check_write_triage_judge,
 }
 
 
