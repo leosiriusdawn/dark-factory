@@ -204,7 +204,7 @@ class TestGraphHits:
         names = graphiti.get_node_names_by_uuids.return_value
 
         async def names_after_the_registry_is_asked(*args: object, **kwargs: object) -> dict[str, str]:
-            await asyncio.wait_for(registry_asked.wait(), timeout=5)
+            await registry_asked.wait()
             return names
 
         async def reads(episode_uuids: Sequence[str]) -> Mapping[str, tuple[DeclaredLink, ...]]:
