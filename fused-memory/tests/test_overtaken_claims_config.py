@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from fused_memory.config.reload import RELOADABLE_FIELDS, _iter_leaves, diff_config
+from fused_memory.config.reload import RELOADABLE_FIELDS, diff_config
 from fused_memory.config.schema import (
     FusedMemoryConfig,
     OvertakenClaimsConfig,
@@ -121,12 +121,15 @@ class TestEveryLeafIsGreenTier:
         missing = {f'overtaken_claims.{leaf}' for leaf in LEAVES} - RELOADABLE_FIELDS
         assert not missing, f'unregistered overtaken_claims leaves: {sorted(missing)}'
 
-    def test_the_reload_walker_yields_the_write_switches_as_one_leaf(self):
-        walked = {
-            path for path, _ in _iter_leaves(FusedMemoryConfig())
-            if path.startswith('overtaken_claims.')
-        }
-        assert walked == {f'overtaken_claims.{leaf}' for leaf in LEAVES}
+    def test_the_reload_diff_takes_the_write_switches_as_one_leaf(self):
+        fresh = FusedMemoryConfig()
+        for leaf, new_value in self.CHANGED.items():
+            object.__setattr__(fresh.overtaken_claims, leaf, new_value)
+
+        d = diff_config(FusedMemoryConfig(), fresh)
+
+        assert set(d.applied_candidates) == {f'overtaken_claims.{leaf}' for leaf in LEAVES}
+        assert d.restart_required == {}
 
     def test_the_changed_value_table_covers_every_leaf(self):
         assert set(self.CHANGED) == set(LEAVES)
