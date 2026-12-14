@@ -91,6 +91,8 @@ pytestmark = pytest.mark.medium
 
 _STOP_TIMEOUT = 30.0
 _SETTLE_TIMEOUT = 30.0
+#: A VERIFY_ABANDON_POLL_SECS slice far inside _SETTLE_TIMEOUT, so no test waits out the 10 s default.
+_FAST_POLL_SECS = 0.05
 
 
 @pytest.fixture
@@ -712,6 +714,7 @@ class TestRebasedHeadWaitsFirstForAHost:
         async with _running_lane(
             git_ops, verifier=verifier, event_store=store, speculation_depth=speculation_depth,
         ) as (lane, queue):
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             remote = _gated_runner(remote_release, name='remote-wh')
             allocator = _inject_two_host_allocator(
                 lane, remote, allocator_cls=_LocalSlotTakenOnceFreed,
@@ -1090,6 +1093,7 @@ async def _docs_scene(
     remote = _red_first_or_gated_remote(b_release, b_entered, red_first=b_red_first)
     async with _running_lane(git_ops, verifier=verifier, event_store=store) as (lane, queue):
         try:
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             _inject_two_host_allocator(lane, remote)
             req_a = await _submitted(git_ops, config, 'dd-a')
             req_b = await _submitted(git_ops, config, 'dd-b')

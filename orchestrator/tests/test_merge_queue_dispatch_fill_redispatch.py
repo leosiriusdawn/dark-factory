@@ -712,6 +712,7 @@ class TestHostFreedWhileHeadVerifies:
         # stop-first waits for a host, so stop-second would never park.
         config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
         async with _running_lane(git_ops, config) as lane:
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await lane.allocator.quarantine_and_release(_remote_lease(lane))
             drift_check_lease = lane.allocator.acquire_local(lambda: lane.remote)
             assert drift_check_lease is not None
