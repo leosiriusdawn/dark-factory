@@ -7,6 +7,7 @@ prints is checked against the rows the scene wrote.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import dataclasses
 import sqlite3
 import uuid
@@ -18,11 +19,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _batch_state_scene import deep_scene, first_call, first_verdict, task_request
+from _batch_state_scene import (
+    deep_scene,
+    first_call,
+    first_verdict,
+    red_with,
+    running,
+    task_request,
+)
 from _merge_lane_fakes import (
     TreeKeyedRemote,
     TreeKeyedVerifier,
     TreeScanRunner,
+    branch_merge_request,
     passes,
     pinned_batch_size,
 )
@@ -30,6 +39,8 @@ from _scan_scene import T, absent_on_root, fails_where, red_on, scan_on, scan_ru
 from _scripts_loader import load_script
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.observation import read_merge_observation
 
 readout = load_script('merge_evidence_readout.py', '_merge_evidence_readout_under_test')
 mlt = load_script('merge_lane_throughput.py', '_merge_lane_throughput_beside_the_readout')
@@ -453,3 +464,69 @@ class TestCulpritsAndClearedLater:
             f'  1 of {len(cleared)} cleared: {requests["B1"].request_id}',
         ]
         assert out['culprits returned unchanged and passed'] == ['  0 of 2 culprits']
+
+
+def predicted_pass_lines(observations: list[Row]) -> list[str]:
+    """The ten bins and the plan-differs count, computed from the observation rows' own wire fields."""
+    bins: list[list[tuple[float, bool]]] = [[] for _ in range(10)]
+    differs = 0
+    for row in observations:
+        data = row['data']
+        if data['rule_plan'] is None or data['facts']['evidence'] == 'none':
+            continue
+        planned = {member['request_id'] for member in data['rule_plan']['members']}
+        if planned != {member['request_id'] for member in data['tree']['members'] if member['own']}:
+            differs += 1
+            continue
+        chance = data['rule_plan']['pass_chance']
+        bins[bisect.bisect_right([edge / 10 for edge in range(1, 10)], chance)].append(
+            (chance, data['facts']['evidence'] == 'pass'),
+        )
+    lines = []
+    for i, rows in enumerate(bins):
+        label = f'[{i / 10:.1f}, {(i + 1) / 10:.1f}{"]" if i == 9 else ")"}'
+        figures = (
+            f'  mean predicted {sum(c for c, _ in rows) / len(rows):.2f}  '
+            f'observed pass {sum(1 for _, passed in rows if passed) / len(rows):.2f}'
+        ) if rows else ''
+        lines.append(f'  {label}  n {len(rows)}{figures}')
+    return [*lines, f'  plan differs from the verified batch: {differs}']
+
+
+@pytest.mark.asyncio
+class TestRulePlanFigures:
+    async def test_the_rates_and_the_predicted_pass_bins_are_the_recorded_plans(self, tmp_path, capsys):
+        """At the start rates the rule sizes each batch. A, B, C is cut short where C conflicts with B; D, E, F
+        passes; G, H, I is red through H."""
+        scene = deep_scene(tmp_path, chain_cap=6, merge_evidence=MergeEvidenceConfig(fit_rates=False))
+        cut_short = [
+            await task_request(scene, 'A'),
+            await branch_merge_request(scene.git_ops, scene.config, 'B', filename='shared.txt'),
+            await branch_merge_request(scene.git_ops, scene.config, 'C', filename='shared.txt'),
+        ]
+        passing = [await task_request(scene, name) for name in ('D', 'E', 'F')]
+        red = [await task_request(scene, name) for name in ('G', 'H', 'I')]
+        async with running(scene, TreeKeyedVerifier(red_with('H'))) as run:
+            for wave in (cut_short, passing, red):
+                run.put(*wave)
+                for request in wave:
+                    await run.run.outcome(request)
+
+        out = await readout_of_scene(scene, capsys)
+
+        now = last_row_at(scene.events_db) + timedelta(minutes=1)
+        observations = scene_rows(scene.events_db, EventType.merge_observation, now)
+        planned = [row['data'] for row in observations if row['data']['rule_plan'] is not None]
+        assert len(planned) >= 3
+        rates = read_merge_observation(planned[-1]).rule_plan.rates
+        assert out['rates'] == [
+            f'  defect_rate {rates.defect_rate:.3f} (n {rates.n.defect_rate})',
+            f'  cleared_defect_rate {rates.cleared_defect_rate:.3f} (n {rates.n.cleared_defect_rate})',
+            f'  unscannable_share {rates.unscannable_share:.3f} (n {rates.n.unscannable_share})',
+            f'  scan_tree_cost {rates.scan_tree_cost:.3f} (n {rates.n.scan_tree_cost})',
+            f'  from {len(planned)} plans',
+        ]
+        expected = predicted_pass_lines(observations)
+        assert expected[-1] == '  plan differs from the verified batch: 1'
+        assert sum(int(line.split('  n ')[1].split()[0]) for line in expected[:-1]) >= 2
+        assert out['predicted pass against verdict'] == expected
