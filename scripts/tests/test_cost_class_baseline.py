@@ -347,6 +347,70 @@ class TestRenderJson:
         assert once.endswith('\n')
 
 
+def _corrupted(baseline: ccb.Baseline, corrupt) -> str:
+    document = _document(baseline)
+    corrupt(document)
+    return json.dumps(document)
+
+
+class TestReadSnapshot:
+    def test_the_evidence_reads_back(self, root, baseline):
+        snapshot = ccb.read_snapshot(ccb.render_json(baseline, measured_on=MEASURED_ON))
+        assert (snapshot.measured_on, snapshot.measured_tree_sha) == (MEASURED_ON, _head(root))
+        assert (snapshot.first, snapshot.last) == ('2026-12-01T00:00:00Z', '2026-12-05T00:00:00Z')
+
+    def test_every_module_x_class_cell_reads_back(self, baseline):
+        snapshot = ccb.read_snapshot(ccb.render_json(baseline, measured_on=MEASURED_ON))
+        assert tuple(snapshot.cells) == MODULES
+        assert all(tuple(classes) == tuple(CostClass) for classes in snapshot.cells.values())
+        assert {
+            module: {cost_class: ccb.CellTotal(cell.tests, round(cell.case_seconds, 3), cell.top)
+                     for cost_class, cell in classes.items()}
+            for module, classes in baseline.cells.items()
+        } == snapshot.cells
+
+    def test_seconds_read_back_rounded_as_rendered(self, baseline):
+        cell = ccb.ClassCell(
+            tests=1, case_seconds=1.23456, p50_s=1.23456, p90_s=1.23456,
+            top=(ccb.PassCost(test='t', case_seconds=1.23456, runs=2, total_s=2.46912),),
+        )
+        rendered = ccb.render_json(_with_cell(baseline, 'scripts', SMALL, cell), measured_on=MEASURED_ON)
+        assert ccb.read_snapshot(rendered).cells['scripts'][SMALL] == ccb.CellTotal(
+            tests=1, case_seconds=1.235, top=(ccb.PassCost(test='t', case_seconds=1.235, runs=2, total_s=2.469),),
+        )
+
+    def test_another_schema_version_is_refused_naming_both(self, baseline):
+        text = _corrupted(baseline, lambda document: document.update(schema_version=7))
+        with pytest.raises(ValueError, match='schema_version') as refused:
+            ccb.read_snapshot(text)
+        assert '7' in str(refused.value) and str(ccb.SCHEMA_VERSION) in str(refused.value)
+
+    def test_a_missing_cell_field_is_refused_naming_module_and_field(self, baseline):
+        text = _corrupted(baseline, lambda document: document['modules']['tests/scripts']['medium'].pop('case_seconds'))
+        with pytest.raises(ValueError) as refused:
+            ccb.read_snapshot(text)
+        assert 'tests/scripts' in str(refused.value) and 'case_seconds' in str(refused.value)
+
+    def test_an_unknown_class_label_is_refused_naming_module_and_label(self, baseline):
+        def relabel(document: dict) -> None:
+            document['modules']['scripts']['huge'] = document['modules']['scripts'].pop('large')
+        with pytest.raises(ValueError) as refused:
+            ccb.read_snapshot(_corrupted(baseline, relabel))
+        assert 'scripts' in str(refused.value) and 'huge' in str(refused.value)
+
+    def test_a_wrongly_typed_field_is_refused_naming_it(self, baseline):
+        text = _corrupted(baseline, lambda document: document['modules']['orchestrator']['host'].update(tests='2'))
+        with pytest.raises(ValueError) as refused:
+            ccb.read_snapshot(text)
+        assert 'orchestrator' in str(refused.value) and 'tests' in str(refused.value)
+
+    def test_the_committed_baseline_parses(self):
+        committed = Path(__file__).resolve().parents[2] / ccb.BASELINE_RELPATH
+        snapshot = ccb.read_snapshot(committed.read_text(encoding='utf-8'))
+        assert snapshot.measured_on == json.loads(committed.read_text(encoding='utf-8'))['evidence']['measured_on']
+        assert all(tuple(classes) == tuple(CostClass) for classes in snapshot.cells.values())
+
+
 COMMAND = 'python scripts/cost_class_baseline.py --root R --tree T --date 2026-12-05'
 
 
