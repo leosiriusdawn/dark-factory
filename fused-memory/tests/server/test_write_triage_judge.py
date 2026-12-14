@@ -45,9 +45,11 @@ from _mock_openai_server import mock_openai_server, responses_body
 from _real_openai_sdk import connect_error, connect_timeout, read_timeout, real_sdk_over
 from _sdk_client_stubs import sdk_client_double
 from _unreached_provider import FailOpenCauses, skip_if_provider_unreached
+from pydantic import ValidationError
 
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import (
+    JUDGE_MAX_ATTEMPTS_CEILING,
     FusedMemoryConfig,
     LLMConfig,
     LLMProvidersConfig,
@@ -1341,6 +1343,16 @@ class TestResolveJudgeMaxAttempts:
     def test_a_non_positive_or_non_int_count_falls_back(self, value: object) -> None:
         service = _svc(judge_max_attempts=value)
         assert resolve_judge_max_attempts(service) == self._DEFAULT
+
+    def test_the_ceiling_is_honoured_and_a_count_past_it_falls_back(self) -> None:
+        ceiling = JUDGE_MAX_ATTEMPTS_CEILING
+        assert resolve_judge_max_attempts(_svc(judge_max_attempts=ceiling)) == ceiling
+        over = _svc(judge_max_attempts=ceiling + 1)
+        assert resolve_judge_max_attempts(over) == self._DEFAULT
+
+    def test_the_schema_refuses_a_count_past_the_ceiling(self) -> None:
+        with pytest.raises(ValidationError):
+            WriteTriageConfig(judge_max_attempts=JUDGE_MAX_ATTEMPTS_CEILING + 1)
 
 
 class TestResolveJudgeRetryBaseDelay:

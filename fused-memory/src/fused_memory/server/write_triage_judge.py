@@ -49,6 +49,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
 from fused_memory.config.schema import (
+    JUDGE_MAX_ATTEMPTS_CEILING,
     FusedMemoryConfig,
     JudgeReasoningEffort,
     WriteTriageConfig,
@@ -786,13 +787,18 @@ def resolve_judge_timeout(memory_service: Any) -> float:
 
 
 def resolve_judge_max_attempts(memory_service: Any) -> int:
-    """Provider calls one judged write may make. Positive ``int`` only.
+    """Provider calls one judged write may make. An ``int`` from 1 to the ceiling.
 
     A zero count would make no call at all, and ``True`` would read as one
-    attempt with nothing to explain it.
+    attempt with nothing to explain it. A count past
+    ``JUDGE_MAX_ATTEMPTS_CEILING`` is the retry storm the schema bound exists
+    to refuse.
     """
     value = _judge_attr(memory_service, 'judge_max_attempts')
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+    if (
+        isinstance(value, int) and not isinstance(value, bool)
+        and 1 <= value <= JUDGE_MAX_ATTEMPTS_CEILING
+    ):
         return value
     return _DEFAULT_JUDGE_MAX_ATTEMPTS
 

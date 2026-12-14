@@ -3195,6 +3195,12 @@ def _require_cutoffs_in_unit_range(
     return value
 
 
+#: The most provider calls one judged write may make. Every concurrent judged
+#: write retries on the same schedule against an upstream that has just said it
+#: is overloaded, so a hot-reloaded count must not turn into a retry storm.
+JUDGE_MAX_ATTEMPTS_CEILING = 10
+
+
 class WriteTriageConfig(BaseModel):
     """Server-owned band thresholds for add_memory write triage (task 3130).
 
@@ -3414,6 +3420,7 @@ class WriteTriageConfig(BaseModel):
     judge_max_attempts: int = Field(
         default=3,
         ge=1,
+        le=JUDGE_MAX_ATTEMPTS_CEILING,
         description=(
             'Provider calls one judged write may make, the first included. Only '
             'a transient upstream answer is retried: a 5xx, or a 429 naming its '

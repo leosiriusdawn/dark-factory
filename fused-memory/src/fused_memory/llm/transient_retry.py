@@ -1,8 +1,10 @@
 """Call an awaitable again after a transient failure, counting every attempt.
 
-The caller owns the policy: which failures are transient and how long to wait
-before the next attempt. This module owns the counting, and on give-up it
-re-raises the last failure itself, annotated with the attempt history.
+Two parts. :func:`call_with_retries` is the counted loop: its caller supplies
+the policy as ``retry_delay`` (which failures are transient, and how long to
+wait), and on give-up it re-raises the last failure itself, annotated with the
+attempt history. :func:`transient_upstream_delay` is one such policy, for an
+SDK's upstream HTTP answers: their status, Retry-After and billing exhaustion.
 """
 
 from __future__ import annotations
