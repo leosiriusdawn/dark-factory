@@ -205,5 +205,13 @@ def test_the_recorded_failure_is_frozen_and_its_fields_default_empty() -> None:
             setattr(empty, field, 'x')
 
 
-def test_the_rejoin_kinds_stay_content_conflict_and_red_verify() -> None:
-    assert {kind.value for kind in RejoinKind} == {'content_conflict', 'red_verify'}
+@pytest.mark.parametrize('kind', list(RejoinKind))
+def test_a_stamp_of_every_kind_passes_the_enforced_write_boundary(kind: RejoinKind) -> None:
+    verify_failure = RecordedVerifyFailure(**_RECORDED) if kind is RejoinKind.RED_VERIFY else None
+    stamp = RejoinStamp(**{**_STAMP_SLICE, 'outcome_kind': kind}, verify_failure=verify_failure)
+    blob = {MERGE_REJOIN_METADATA_KEY: MergeRejoinRecord(count=1, stamp=stamp).to_metadata()}
+
+    model, warnings = parse_metadata(blob, direction='write', enforce=True)
+
+    assert warnings == []
+    assert model.model_dump()[MERGE_REJOIN_METADATA_KEY] == blob[MERGE_REJOIN_METADATA_KEY]
