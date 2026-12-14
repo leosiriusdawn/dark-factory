@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -168,13 +168,13 @@ class Running:
 @contextlib.asynccontextmanager
 async def running(
     scene: RestartScene, verifier: TreeKeyedVerifier, *, run_id: str = 'first',
-    speculation_depth: int = 1, **lane_kwargs: Any,
+    speculation_depth: int = 1, remote_runners: Sequence[Any] = (), **lane_kwargs: Any,
 ) -> AsyncIterator[Running]:
-    """A first-process lane over *scene*, local host only, run for the block."""
+    """A first-process lane over *scene*, run for the block: local host only unless given *remote_runners*."""
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = scene.lane(
         queue, run_id=run_id, verifier=verifier, speculation_depth=speculation_depth,
-        remote_runners=[], **lane_kwargs,
+        remote_runners=list(remote_runners), **lane_kwargs,
     )
     async with running_lane(lane) as run:
         yield Running(lane, queue, run)

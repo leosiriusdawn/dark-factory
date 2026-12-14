@@ -6,6 +6,7 @@ prints is checked against the rows the scene wrote.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -16,8 +17,8 @@ from typing import Any
 
 import pytest
 from _batch_state_scene import deep_scene, task_request
-from _merge_lane_fakes import TreeKeyedVerifier
-from _scan_scene import T, red_on, scan_runner, scanning
+from _merge_lane_fakes import TreeKeyedRemote, TreeKeyedVerifier, TreeScanRunner, pinned_batch_size
+from _scan_scene import T, absent_on_root, red_on, scan_on, scan_runner, scanning
 from _scripts_loader import load_script
 
 from orchestrator.event_store import EventStore, EventType
@@ -278,3 +279,93 @@ class TestAScannedRedBatch:
         assert out['queue wait by day'] == [
             f'  {day}  {readout.figures(lead["wait"], "min")}' for day, lead in leads.items()
         ]
+
+
+SCAN_SECTIONS = (
+    'seconds per scanned tree', 'scan queue waits', 'scans that settled nothing',
+    'absent on root, present on base', 'culprits returned unchanged and passed',
+)
+
+
+async def readout_of_scene(scene: Any, capsys: pytest.CaptureFixture[str]) -> dict[str, list[str]]:
+    """The readout's sections over *scene*'s events db, for the day up to a minute after its last row."""
+    now = last_row_at(scene.events_db) + timedelta(minutes=1)
+    return sections(run_readout(scene.events_db, capsys, window='1d', now=now))
+
+
+@pytest.mark.asyncio
+class TestBatchesThatSettleNothing:
+    async def test_with_scanning_off_a_red_batch_is_counted_on_its_fallback(self, tmp_path, capsys):
+        scene = deep_scene(tmp_path)
+        requests = [await task_request(scene, name) for name in ('S', 'B1', 'B2')]
+        verifier = TreeKeyedVerifier(red_on(T, 'B2'))
+        off = pinned_batch_size(3, scan='off')
+        async with scanning(scene, verifier, scan_runner(scene, 'B2'), merge_evidence=off) as run:
+            run.put(*requests)
+            statuses = [(await run.run.outcome(request)).status for request in requests]
+        assert statuses == ['done', 'done', 'blocked']
+
+        out = await readout_of_scene(scene, capsys)
+
+        assert out['red batches'] == [
+            '  by scan outcome:', '    fallback: unscannable: 1',
+            '  by blocker:', '    none (scannable): 1',
+        ]
+        for title in SCAN_SECTIONS:
+            assert out[title] == [no_rows_line('merge_scan')], title
+
+    async def test_a_scan_where_nothing_reproduces_is_counted_by_its_verify_host(self, tmp_path, capsys):
+        scene = deep_scene(tmp_path)
+        requests = [await task_request(scene, name) for name in ('S', 'B1', 'B2', 'B3')]
+        verifier = TreeKeyedVerifier(red_on(T, 'B2'))
+        async with scanning(scene, verifier, scan_runner(scene)) as run:
+            run.put(*requests)
+            for request in requests:
+                await run.run.outcome(request)
+
+        out = await readout_of_scene(scene, capsys)
+
+        now = last_row_at(scene.events_db) + timedelta(minutes=1)
+        (scan,) = scene_rows(scene.events_db, EventType.merge_scan, now)
+        (scanned,) = [
+            row['data'] for row in scene_rows(scene.events_db, EventType.merge_observation, now)
+            if row['data']['observation_id'] == scan['data']['observation_id']
+        ]
+        assert (scan['data']['verdict']['outcome'], scanned['facts']['host']) == ('not_reproduced', 'local')
+        assert out['scans that settled nothing'] == [
+            '  1 of 1 scans',
+            '  by outcome:', '    not_reproduced: 1',
+            '  not reproduced, by verify host:', '    local: 1',
+        ]
+
+    async def test_a_stacked_scan_lists_the_check_absent_on_its_root_and_present_on_its_base(self, tmp_path, capsys):
+        """The head A1, A2 verifies on a remote, held, while B1, B2 is built on it and verifies red locally."""
+        scene = deep_scene(tmp_path, chain_cap=2)
+        requests = [await task_request(scene, name) for name in ('A1', 'A2', 'B1', 'B2')]
+        verifier = TreeKeyedVerifier(red_on(T, 'B2'))
+        head_entered, release_head = asyncio.Event(), asyncio.Event()
+        remote = TreeKeyedRemote(
+            'ahead-host', scene.config.project_root, verdict=red_on(T, 'B2'),
+            hold=lambda files: {'A1.txt', 'A2.txt'} <= files and 'B1.txt' not in files,
+            release=release_head, entered=head_entered,
+        )
+        runner = TreeScanRunner(absent_on_root('B2'), repo=scene.config.project_root)
+        async with scanning(
+            scene, verifier, runner, merge_evidence=scan_on(2), speculation_depth=2, remote_runners=[remote],
+        ) as run:
+            run.put(*requests)
+            await run.run.reaches(head_entered, label="the head's verify held on the remote")
+            await run.run.until(
+                lambda: any('B2.txt' in files for _owner, files, _seen in verifier.calls),
+                label='the stacked batch verified locally',
+            )
+            release_head.set()
+            statuses = [(await run.run.outcome(request)).status for request in requests]
+        assert statuses == ['done', 'done', 'done', 'blocked']
+
+        out = await readout_of_scene(scene, capsys)
+
+        now = last_row_at(scene.events_db) + timedelta(minutes=1)
+        (scan,) = scene_rows(scene.events_db, EventType.merge_scan, now)
+        assert [tree['tree'] for tree in scan['data']['trees']][:3] == ['root', 'base', 'tip']
+        assert out['absent on root, present on base'] == ['  1 of 1 scans had a base tree', f'    {T}: 1']

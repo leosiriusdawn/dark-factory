@@ -39,6 +39,7 @@ from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit,
 
 __all__ = [
     'T',
+    'absent_on_root',
     'fails_where',
     'observations',
     'recorded_rates',
@@ -114,6 +115,17 @@ def fails_where(*names: str, check: Check = _T_CHECK) -> ScanAnswer:
     def answer(tree: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeAnswer:
         red = files is not None and bool(files & red_files)
         return TreeAnswer(statuses={check: CheckStatus.FAIL} if red and check in checks else {})
+    return answer
+
+
+def absent_on_root(*names: str, check: Check = _T_CHECK) -> ScanAnswer:
+    """*check* absent on the root tree; every other tree answers as ``fails_where(*names)`` does."""
+    elsewhere = fails_where(*names, check=check)
+
+    def answer(tree: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeAnswer:
+        if tree == 'root':
+            return TreeAnswer(statuses={check: CheckStatus.ABSENT} if check in checks else {})
+        return elsewhere(tree, files, checks)
     return answer
 
 
