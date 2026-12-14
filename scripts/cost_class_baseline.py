@@ -9,7 +9,10 @@ The JSON lives at orchestrator/tests/cost_class_baseline.json, beside
 merge_lane_ratchet_baseline.json, the repo's committed ratchet baseline, whose
 guards a future cost-class ratchet would extend. It is not under
 plans/quality-metrics/, because the dashboard reads every *.json there as a
-quality snapshot; only the dated markdown summary goes there.
+quality snapshot; only the dated markdown summary goes there. That committed
+pair is task 8404's hand-run snapshot. scripts/cost_class_cadence.py runs the
+measurement weekly from the offline lane and keeps each week's pair, uncommitted,
+under the main checkout's data/cost_class_baseline/.
 
 No test compares the committed file with a fresh measurement: the archive
 exists only in the main checkout's data/verify-logs and rotates in about six
@@ -49,11 +52,14 @@ TOP = 10
 SCHEMA_VERSION = 1
 
 BASELINE_README = (
-    'This is a committed REPORT, not a gate: what each test cost class costs per verify module, '
+    'This is a REPORT, not a gate: what each test cost class costs per verify module, '
     'priced from the retained verify junit archive. Nothing reads it to refuse a landing. Leo\'s '
     'ruling of 2026-11-04 (the test-selection follow-up of the 2026-11-01 portfolio review, '
     '§7.2 enforcement item 3 and §9 option 4) adopted the cost-class taxonomy and its '
-    'runtime raiser and DEFERRED refusal power, so a rise here blocks nothing.\n'
+    'runtime raiser and DEFERRED refusal power, so a rise here blocks nothing. Leo\'s ruling of '
+    '2026-12-13 on gate 8399 kept it report-only: scripts/cost_class_cadence.py regenerates it weekly '
+    'under the main checkout\'s data/cost_class_baseline/ and files notable growth as findings '
+    '(docs/test-cost-classes.md, "The weekly cadence").\n'
     'HOW IT IS MEASURED: a test FUNCTION\'s per-run cost is the sum of its parametrized cases\' junit '
     'seconds in that run. Its per-pass cost, case_seconds, is the median of that over the archived '
     'runs that timed it; total_s is the window-wide sum. It counts once, under the verify module '
@@ -78,9 +84,10 @@ BASELINE_README = (
     '<task-id> --reason "<why>", which writes ONE append-only file per authorization into a sibling '
     'raises directory, as orchestrator/tests/merge_lane_ratchet_raises/_README.json describes. None '
     'of it is built: there is no --authorize-raise flag and no check mode.\n'
-    'OPEN QUESTIONS such a ratchet needs ruled first. (1) scripts/merge_lane_ratchet.py ratchets '
-    'integer counts, but case-seconds are noisy floats that move with host load and parallelism, so '
-    'a refusal needs a tolerance, and choosing it is a decision. (2) large and host run off the gate '
+    'OPEN QUESTIONS such a ratchet needs ruled first. (1) What it freezes: Leo ruled on 2026-12-06 '
+    'that any refusal ratchets test COUNTS, never seconds, because case-seconds are noisy floats that '
+    'move with host load and parallelism; a count ratchet would freeze each cell\'s tests, not the '
+    'seconds the ratchet block carries. (2) large and host run off the gate '
     'since task 8398, so once this window rotates out their cells are priced only if the offline '
     'lane\'s junits, written under each pass\'s own directory, are read too.\n'
     'Written by scripts/cost_class_baseline.py (docs/test-cost-classes.md, "Measuring what each '
@@ -401,10 +408,10 @@ def read_snapshot(text: str) -> Snapshot:
 # ---------------------------------------------------------------------------
 # The one-page summary.
 
-_REPORT_ONLY = (
-    'A report, not a gate: the design note below says why. The committed numbers are '
-    'orchestrator/tests/cost_class_baseline.json.'
-)
+def _report_only(json_path: str) -> str:
+    return f'A report, not a gate: the design note below says why. Its numbers are `{json_path}`.'
+
+
 _CAVEATS = (
     "Function granularity: a parametrized function's cases fold into one per-run sum, so a cell "
     'counts functions, not junit cases.',
@@ -487,11 +494,11 @@ def _top_table(baseline: Baseline) -> str:
     )
 
 
-def render_summary(baseline: Baseline, *, measured_on: str, command: str) -> str:
-    """The one-page markdown summary of *baseline*, for the deferred refusal decision."""
+def render_summary(baseline: Baseline, *, measured_on: str, command: str, json_path: str) -> str:
+    """The one-page markdown summary of *baseline*, accompanying the JSON at *json_path*."""
     sections = (
         _header(baseline, measured_on, command),
-        _REPORT_ONLY,
+        _report_only(json_path),
         _module_table(baseline),
         _class_table(baseline),
         _top_table(baseline),
@@ -529,13 +536,18 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _refusal(baseline: Baseline, root: Path, tree: Path) -> str | None:
+def refusal(baseline: Baseline, root: Path, tree: Path) -> str | None:
     """Why *baseline* must not be written: an empty measurement would read as "nothing costs anything"."""
     if not baseline.window.present:
         return f'no archived junit under {root} matches {ARCHIVED_JUNIT}'
     if not any(cell.tests for cell in baseline.classes.values()):
         return f'no test the archived junit under {root} ({ARCHIVED_JUNIT}) times resolves into {tree}'
     return None
+
+
+def _named(path: Path, tree: Path) -> str:
+    """*path* as a summary names it: relative to *tree* when under it, else as given."""
+    return str(path.relative_to(tree)) if path.is_relative_to(tree) else str(path)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -551,17 +563,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (MetricsError, ValueError) as exc:
         print(f'cost_class_baseline: {exc}', file=sys.stderr)
         return 2
-    refusal = _refusal(baseline, args.root, tree)
-    if refusal is not None:
-        print(f'cost_class_baseline: {refusal}; nothing written', file=sys.stderr)
+    refused = refusal(baseline, args.root, tree)
+    if refused is not None:
+        print(f'cost_class_baseline: {refused}; nothing written', file=sys.stderr)
         return 2
     json_path: Path = args.json or tree / BASELINE_RELPATH
     summary_path: Path = args.summary or tree / SUMMARY_DIR / f'cost-class-baseline-{args.date}.md'
     command = shlex.join([*_INVOCATION, *argv])
     safe_io.atomic_write_text(json_path, render_json(baseline, measured_on=args.date), mkdir=True)
-    safe_io.atomic_write_text(
-        summary_path, render_summary(baseline, measured_on=args.date, command=command), mkdir=True,
-    )
+    summary = render_summary(baseline, measured_on=args.date, command=command, json_path=_named(json_path, tree))
+    safe_io.atomic_write_text(summary_path, summary, mkdir=True)
     print(json_path)
     print(summary_path)
     return 0
