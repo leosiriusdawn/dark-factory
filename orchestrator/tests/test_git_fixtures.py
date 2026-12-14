@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -614,24 +615,60 @@ def _counting_scene(counter: Path) -> GitScene[TipFacts]:
     return GitScene(name=f'counted-{uuid.uuid4().hex}', build=build, facts=TipFacts)
 
 
-def test_two_workers_sharing_a_scene_root_build_it_once(tmp_path: Path) -> None:
-    counter = tmp_path / 'builds.log'
-    scene = _counting_scene(counter)
-    shared = tmp_path / 'run-scenes'
-    workers = [
+def _workers(tmp_path: Path, shared: Path, count: int) -> list[RepoTemplates]:
+    return [
         RepoTemplates(tmp_path / f'gw{n}', scene_root=shared, build_root=tmp_path / f'gw{n}-builds')
-        for n in range(2)
+        for n in range(count)
     ]
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        copies = list(pool.map(
-            lambda n: workers[n].scene(tmp_path / f'copy{n}', scene), range(2),
-        ))
+
+def test_a_worker_copies_a_scene_another_worker_published(tmp_path: Path) -> None:
+    counter = tmp_path / 'builds.log'
+    scene = _counting_scene(counter)
+    first, second = _workers(tmp_path, tmp_path / 'run-scenes', 2)
+
+    copies = [first.scene(tmp_path / 'copy0', scene), second.scene(tmp_path / 'copy1', scene)]
 
     assert counter.read_text().splitlines() == ['built']
     assert copies[0].facts == copies[1].facts
     assert _out(copies[0].root, 'rev-parse', 'HEAD') == _out(copies[1].root, 'rev-parse', 'HEAD')
     assert _out(copies[0].root, 'rev-parse', 'HEAD') == copies[0].facts.tip
+
+
+def test_a_worker_never_waits_on_a_build_in_flight(tmp_path: Path) -> None:
+    shared = tmp_path / 'run-scenes'
+    publisher_building = threading.Event()
+    release_publisher = threading.Event()
+    builders: list[str] = []
+
+    async def build(root: Path) -> TipFacts:
+        builders.append(threading.current_thread().name)
+        if len(builders) == 1:
+            publisher_building.set()
+            assert release_publisher.wait(timeout=120)
+        return await _build_one_commit(root)
+
+    scene = GitScene(name=f'in-flight-{uuid.uuid4().hex}', build=build, facts=TipFacts)
+    publisher, waiter, latecomer = _workers(tmp_path, shared, 3)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        published = pool.submit(publisher.scene, tmp_path / 'published', scene)
+        try:
+            assert publisher_building.wait(timeout=60)
+            private = pool.submit(waiter.scene, tmp_path / 'private', scene).result(timeout=60)
+            assert not (shared / scene.name).exists()
+        finally:
+            release_publisher.set()
+        copies = [published.result(timeout=120), private]
+    copies.append(latecomer.scene(tmp_path / 'late', scene))
+
+    assert len(builders) == 2
+    assert private.root == tmp_path / 'private'
+    for copy in copies:
+        assert type(copy.facts) is TipFacts
+        assert _out(copy.root, 'rev-parse', 'HEAD') == copy.facts.tip
+        assert _git(copy.root, 'diff-index', '--quiet', 'HEAD').returncode == 0
+    assert copies[2].facts == copies[0].facts
 
 
 def test_a_failed_build_publishes_nothing(tmp_path: Path) -> None:

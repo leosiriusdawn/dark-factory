@@ -4,7 +4,9 @@ A :class:`RepoSeed` (one initial commit) is built once per process into a
 template; a :class:`GitScene` (any committed state: branches, linked
 worktrees, custom refs, typed facts) is built once per RUN, published into a
 directory every xdist worker shares, and copied with its recorded absolute
-paths rewritten to the copy.  Every copy is refreshed with
+paths rewritten to the copy.  A worker never waits on another's build in
+flight: it builds its own private instance straight into the destination.
+Every copy is refreshed with
 ``git update-index --refresh`` once per checkout: a copied index is stat-dirty
 to plumbing (inode and ctime differ) until it is, and porcelain hides that by
 refreshing silently.  The session instance is installed by
@@ -226,11 +228,16 @@ def _run_builder(scene: GitScene[F], root: Path) -> F:
 
 
 @contextlib.contextmanager
-def _exclusive(lock_path: Path) -> Iterator[None]:
+def _exclusive_unless_held(lock_path: Path) -> Iterator[bool]:
+    """Hold *lock_path* exclusively and yield True, or yield False at once if another holds it."""
     with lock_path.open('a') as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
         try:
-            yield
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
@@ -369,6 +376,14 @@ def _copy_published(
     return SceneCopy(root=dest, facts=_facts_from_json(facts_type, published.facts))
 
 
+def _build_privately(scene: GitScene[F], dest: Path) -> SceneCopy[F]:
+    """Build *scene* in *dest* itself, held to the same refusals a published build is."""
+    root = dest.absolute()
+    root.mkdir(parents=True, exist_ok=True)
+    record = _validated_record(scene, root, _run_builder(scene, root))
+    return SceneCopy(root=root, facts=_facts_from_json(scene.facts, record['facts']))
+
+
 class RepoTemplates:
     """Seed templates under *root*, built on first use by this process.
 
@@ -405,16 +420,21 @@ class RepoTemplates:
             raise RuntimeError(
                 f'scene {scene.name!r} requested while building scene {building!r}'
             )
-        if scene.name not in self._scenes:
-            self._scenes[scene.name] = self._published(scene)
-        return _copy_published(self._scenes[scene.name], dest, scene.facts)
+        published = self._scenes.get(scene.name) or self._published(scene)
+        if published is None:
+            return _build_privately(scene, dest)
+        self._scenes[scene.name] = published
+        return _copy_published(published, dest, scene.facts)
 
-    def _published(self, scene: GitScene[F]) -> _PublishedScene:
+    def _published(self, scene: GitScene[F]) -> _PublishedScene | None:
+        """The run's published *scene*, publishing it here first; None while another process builds it."""
         home = self._scene_root / scene.name
         if not home.exists():
             self._scene_root.mkdir(parents=True, exist_ok=True)
-            with _exclusive(self._scene_root / f'{scene.name}.lock'):
+            with _exclusive_unless_held(self._scene_root / f'{scene.name}.lock') as held:
                 if not home.exists():
+                    if not held:
+                        return None
                     self._publish(scene, home)
         return _PublishedScene.read(home)
 

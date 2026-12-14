@@ -287,7 +287,8 @@ def pristine_repo_templates(
 
     Scene templates are the exception to per-worker: loadgroup hands a class's
     tests to many workers, so scenes publish into the controller's per-run
-    basetemp (an xdist worker's basetemp parent) and build once per RUN.
+    basetemp (an xdist worker's basetemp parent) and publish once per RUN; a
+    worker that finds the build in flight builds its own instead of waiting.
     """
     if hasattr(request.config, 'workerinput'):
         scene_root = tmp_path_factory.getbasetemp().parent / 'git-scenes'
