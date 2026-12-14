@@ -11,6 +11,7 @@ from df_pytest_cost_class import CostClass
 
 GROWTH_FLOOR_S = 60.0
 GROWTH_SHARE = 0.10
+GROWTH_TITLE = '## Since the previous baseline'
 
 _ZERO = CellTotal(tests=0, case_seconds=0.0, top=())
 
@@ -84,7 +85,9 @@ def _mark(cell: CellGrowth) -> str:
     return 'notable' if cell.notable else ''
 
 
-def render_growth(previous: Snapshot, current: Snapshot, growths: Iterable[CellGrowth]) -> str:
+def render_growth(
+    previous: Snapshot, current: Snapshot, growths: Iterable[CellGrowth], *, title: str = GROWTH_TITLE,
+) -> str:
     """The markdown section comparing *current* with *previous*, one row per module x class."""
     intro = (
         f'Previous baseline: {previous.measured_on}, tree `{previous.measured_tree_sha}`. '
@@ -97,4 +100,4 @@ def render_growth(previous: Snapshot, current: Snapshot, growths: Iterable[CellG
         [cell.module, cell.cost_class.label, _tests(cell), _seconds(cell), _mark(cell)] for cell in growths
     )
     table = _table(['module', 'class', 'tests', 'case s per pass', 'growth'], rows)
-    return f'## Since the previous baseline\n\n{intro}\n\n{table}'
+    return f'{title}\n\n{intro}\n\n{table}'

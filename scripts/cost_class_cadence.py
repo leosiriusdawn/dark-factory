@@ -46,7 +46,7 @@ from cost_class_baseline import (
     render_json,
     render_summary,
 )
-from cost_class_growth import CellGrowth, growth, render_growth
+from cost_class_growth import GROWTH_TITLE, CellGrowth, growth, render_growth
 from orchestrator.config import PROJECT_CONFIG_FILENAME, load_config
 from orchestrator.verify_cache.audit_run import unlinked
 from orchestrator.verify_cache.defect_filing import (
@@ -75,7 +75,6 @@ FILING_CAP = 3
 FILING_INTERVAL_HOURS = 144
 COULD_NOT_RUN = 2
 COULD_NOT_FILE = 3
-_GROWTH_TITLE = '## Since the previous baseline'
 
 
 @dataclass(frozen=True)
@@ -342,7 +341,7 @@ async def _due_run(
     rows = offer.rows
     if isinstance(previous, _NoPrevious):
         say(f'no comparison: {previous.why}')
-    week = _Week(inputs, every_days, baseline, document, current, previous)
+    week = _Week(inputs, every_days, baseline, document, current, previous, carried)
     try:
         if newest is None and isinstance(previous, _Record):
             atomic_write_text(record_path(inputs.main_checkout, previous.measured_on, '.json'), previous.text, mkdir=True)
@@ -375,6 +374,7 @@ class _Week:
     document: str
     current: Snapshot
     previous: _Record | _NoPrevious
+    carried: Mapping[str, _Record]
 
     def write(self) -> None:
         json_path, md_path = (record_path(self.inputs.main_checkout, self.inputs.today, suffix) for suffix in ('.json', '.md'))
@@ -383,14 +383,31 @@ class _Week:
             json_path=str(json_path.relative_to(self.inputs.main_checkout)),
         )
         atomic_write_text(json_path, self.document, mkdir=True)
-        atomic_write_text(md_path, f'{summary}\n{self._growth_section()}\n', mkdir=True)
+        sections = '\n\n'.join([self._growth_section(), *self._unsettled_sections()])
+        atomic_write_text(md_path, f'{summary}\n{sections}\n', mkdir=True)
         say(f'wrote {json_path} and {md_path}')
 
     def _growth_section(self) -> str:
         if isinstance(self.previous, _NoPrevious):
-            return f'{_GROWTH_TITLE}\n\nNo comparison: {self.previous.why}'
+            return f'{GROWTH_TITLE}\n\nNo comparison: {self.previous.why}'
         previous = self.previous.snapshot
         return render_growth(previous, self.current, growth(previous, self.current))
+
+    def _unsettled_sections(self) -> list[str]:
+        """One section per base of the growth carried unsettled into this run, oldest first."""
+        bases = {record.measured_on: record.snapshot for record in self.carried.values()}
+        return [
+            render_growth(
+                base, self.current,
+                [cell for cell in growth(base, self.current) if self._carried_from(cell.module, day)],
+                title=f'## Growth not yet settled, since {day}',
+            )
+            for day, base in sorted(bases.items())
+        ]
+
+    def _carried_from(self, module: str, day: date) -> bool:
+        record = self.carried.get(module)
+        return record is not None and record.measured_on == day
 
 
 def _command(every_days: int) -> str:
