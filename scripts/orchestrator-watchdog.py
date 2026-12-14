@@ -2928,6 +2928,18 @@ def _render_code_sha(deployed_sha: object) -> str:
     return f"{deployed_sha['sha'][:12]}{flags}"
 
 
+def _unit_heartbeat(unit: str) -> dict | None:
+    """*unit*'s fleet heartbeat; None when the file is missing, unreadable, not JSON or not an object.
+
+    Raises when drain_check cannot be imported or the fleet dir cannot be
+    resolved; each caller degrades its own column or line for that.
+    """
+    drain_check = _import_drain_check()
+    return drain_check._read_heartbeat(
+        drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
+    )
+
+
 def _unit_code_sha(unit: str) -> str:
     """CODE-SHA for *unit*, read from its fleet heartbeat; 'unknown' on any read error.
 
@@ -2936,10 +2948,7 @@ def _unit_code_sha(unit: str) -> str:
     _classify_unit_heartbeat: an error degrades this one column, logged.
     """
     try:
-        drain_check = _import_drain_check()
-        heartbeat = drain_check._read_heartbeat(
-            drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
-        )
+        heartbeat = _unit_heartbeat(unit)
     except Exception as exc:
         logger.warning(f"_unit_code_sha({unit!r}): swallowed {exc!r}; returning 'unknown'")
         return "unknown"
@@ -2947,18 +2956,16 @@ def _unit_code_sha(unit: str) -> str:
 
 
 def _unit_verify_host_benches(unit: str) -> list[dict]:
-    """The benched verify hosts *unit*'s fleet heartbeat reports (task 9050); [] on any read error.
+    """The benched verify hosts *unit*'s fleet heartbeat reports (task 9050); [] when unknown.
 
-    Fail-soft like _unit_code_sha: a read error, or a field that is not a
-    list, degrades this one unit, logged. A heartbeat without the field (a
-    pre-9050 unit) or no heartbeat at all reports no benches, as CODE-SHA
-    reads 'none' for a pre-6565 unit.
+    A heartbeat without the field (a pre-9050 unit), and a heartbeat file
+    that is missing, unreadable or corrupt (:func:`_unit_heartbeat` reads
+    all three as None), report no benches, unlogged, as CODE-SHA reads
+    'none' for them.  An error resolving the heartbeat, or a field that is
+    not a list, degrades this one unit, logged.
     """
     try:
-        drain_check = _import_drain_check()
-        heartbeat = drain_check._read_heartbeat(
-            drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
-        )
+        heartbeat = _unit_heartbeat(unit)
     except Exception as exc:
         logger.warning(f"_unit_verify_host_benches({unit!r}): swallowed {exc!r}; returning []")
         return []
