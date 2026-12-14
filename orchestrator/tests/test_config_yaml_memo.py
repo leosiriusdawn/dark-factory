@@ -14,7 +14,7 @@ from orchestrator.config import OrchestratorConfig
 @pytest.fixture
 def project_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / 'project.yaml'
-    path.write_text('max_per_module: 1\nmodule_overrides:\n  orchestrator: 2\n')
+    path.write_text('max_per_module: 3\nmodule_overrides:\n  orchestrator: 2\n')
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(path))
     monkeypatch.delenv('ORCH_MAX_PER_MODULE', raising=False)
     monkeypatch.delenv('ORCH_MODULE_OVERRIDES', raising=False)
@@ -33,14 +33,14 @@ def test_a_second_construction_serves_both_yaml_layers_from_the_memo(project_yam
 def test_a_same_length_rewrite_with_the_old_timestamps_reaches_the_next_construction(
     project_yaml,
 ):
-    assert OrchestratorConfig().max_per_module == 1
+    assert OrchestratorConfig().max_per_module == 3
     stamp = os.stat(project_yaml)
 
-    project_yaml.write_text(project_yaml.read_text().replace('max_per_module: 1', 'max_per_module: 2'))
+    project_yaml.write_text(project_yaml.read_text().replace('max_per_module: 3', 'max_per_module: 4'))
     os.utime(project_yaml, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
 
     assert os.stat(project_yaml).st_size == stamp.st_size
-    assert OrchestratorConfig().max_per_module == 2
+    assert OrchestratorConfig().max_per_module == 4
 
 
 def test_mutating_one_config_does_not_leak_into_the_next(project_yaml):
