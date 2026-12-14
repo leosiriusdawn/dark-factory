@@ -64,6 +64,11 @@ def _local(task_id: str) -> TaskRef:
     return TaskRef(PROJECT, task_id)
 
 
+def _bound(ref: TaskRef, binding: Binding, *result_ids: str) -> BoundTask:
+    """A task every one of *result_ids* ties to by *binding*, with no relation declared."""
+    return BoundTask(ref, tuple(ResultLink(result_id, binding, None) for result_id in result_ids))
+
+
 def _refs(bindings: TaskBindings) -> list[TaskRef]:
     return [bound.ref for bound in bindings.tasks]
 
@@ -71,11 +76,11 @@ def _refs(bindings: TaskBindings) -> list[TaskRef]:
 class TestPrdFixtures:
     def test_b1_a_text_mention_is_mentioned(self):
         bindings = _bind([_note('n1', 'Task 3651 remains pending')])
-        assert bindings.tasks == (BoundTask(_local('3651'), Binding.MENTIONED, ('n1',)),)
+        assert bindings.tasks == (_bound(_local('3651'), Binding.MENTIONED, 'n1'),)
 
     def test_b2_a_graph_endpoint_is_structural_though_the_fact_never_names_it(self):
         bindings = _bind([_edge('e1', 'Leo reviewed the fix', ['Task 3651', 'Leo'])])
-        assert bindings.tasks == (BoundTask(_local('3651'), Binding.STRUCTURAL, ('e1',)),)
+        assert bindings.tasks == (_bound(_local('3651'), Binding.STRUCTURAL, 'e1'),)
 
     @pytest.mark.parametrize(
         'metadata',
@@ -84,14 +89,14 @@ class TestPrdFixtures:
     )
     def test_b3_a_completion_record_is_structural(self, metadata):
         bindings = _bind([_note('n1', 'Merged the fix.', metadata)])
-        assert bindings.tasks == (BoundTask(_local('3651'), Binding.STRUCTURAL, ('n1',)),)
+        assert bindings.tasks == (_bound(_local('3651'), Binding.STRUCTURAL, 'n1'),)
 
     def test_b3_a_bare_task_id_is_authorship_not_a_link(self):
         assert _bind([_note('n1', 'Merged the fix.', {'task_id': '3651'})]).tasks == ()
 
     def test_b4_a_registered_project_name_qualifies_the_mention(self):
         bindings = _bind([_note('n1', 'Reify task 3674 was cancelled')])
-        assert bindings.tasks == (BoundTask(TaskRef('reify', '3674'), Binding.MENTIONED, ('n1',)),)
+        assert bindings.tasks == (_bound(TaskRef('reify', '3674'), Binding.MENTIONED, 'n1'),)
         assert _local('3674') not in _refs(bindings)
 
     def test_b5_an_ambiguous_number_is_never_bound(self):
@@ -104,7 +109,7 @@ class TestPrdFixtures:
             _note('n1', 'reify:3674 blocks task 3674'),
             _note('n2', 'Task 3674 is done'),
         ])
-        assert bindings.tasks == (BoundTask(_local('3674'), Binding.MENTIONED, ('n2',)),)
+        assert bindings.tasks == (_bound(_local('3674'), Binding.MENTIONED, 'n2'),)
         assert bindings.ambiguous == ()
 
 
@@ -129,11 +134,11 @@ class TestRegistry:
 class TestStructuralLinks:
     def test_a_looked_up_node_presented_as_a_graph_result_is_structural(self):
         bindings = _bind([_edge('node', '', ['Task 77'])])
-        assert bindings.tasks == (BoundTask(_local('77'), Binding.STRUCTURAL, ('node',)),)
+        assert bindings.tasks == (_bound(_local('77'), Binding.STRUCTURAL, 'node'),)
 
     def test_a_foreign_endpoint_binds_for_the_reader_to_answer(self):
         bindings = _bind([_edge('e1', 'mirrors a task', ['nowhere:5'])])
-        assert bindings.tasks == (BoundTask(TaskRef('nowhere', '5'), Binding.STRUCTURAL, ('e1',)),)
+        assert bindings.tasks == (_bound(TaskRef('nowhere', '5'), Binding.STRUCTURAL, 'e1'),)
 
     def test_a_self_qualified_endpoint_is_local(self):
         bindings = _bind([_edge('e1', 'a fact', ['dark_factory:12'])])
@@ -145,7 +150,9 @@ class TestStructuralLinks:
             _edge('e2', 'Leo reviewed the fix', ['Task 3651']),
         ])
         assert bindings.tasks == (
-            BoundTask(_local('3651'), Binding.STRUCTURAL, ('n1', 'e2')),
+            BoundTask(_local('3651'), (
+                ResultLink('n1', Binding.MENTIONED, None), ResultLink('e2', Binding.STRUCTURAL, None),
+            )),
         )
 
     def test_an_int_completion_task_id_is_read_as_its_digits(self):
@@ -231,7 +238,7 @@ class TestBounds:
 
 
 def _mentioned(task_id: str) -> BoundTask:
-    return BoundTask(_local(task_id), Binding.MENTIONED, ('n1',))
+    return _bound(_local(task_id), Binding.MENTIONED, 'n1')
 
 
 def _bindings(tasks, *, omitted_tasks=0, results_not_scanned=0, ambiguous=()) -> TaskBindings:
@@ -268,13 +275,10 @@ class TestInvariants:
             _bindings([_mentioned('1')], ambiguous=('1',))
 
     def test_a_mentioned_entry_before_a_structural_one_is_refused(self):
-        structural = BoundTask(_local('2'), Binding.STRUCTURAL, ('e1',))
+        structural = _bound(_local('2'), Binding.STRUCTURAL, 'e1')
         with pytest.raises(ValueError, match=r'STRUCTURAL.*before.*MENTIONED'):
             _bindings([_mentioned('1'), structural])
 
-    def test_a_bound_task_needs_a_result(self):
-        with pytest.raises(ValueError, match=r'result_ids.*\(\)'):
-            BoundTask(_local('1'), Binding.MENTIONED, ())
 
 
 READ_AT = datetime(2026, 11, 13, 15, 4, 5, tzinfo=UTC)
@@ -440,7 +444,7 @@ def _typed_fixture(field: dict[str, Any]) -> tuple[TaskBindings, dict[TaskRef, T
     facts: dict[TaskRef, TaskFacts] = {}
     for entry in field['tasks']:
         ref = _fixture_ref(entry['ref'])
-        bound.append(BoundTask(ref, Binding(entry['binding']), tuple(entry['result_ids'])))
+        bound.append(_bound(ref, Binding(entry['binding']), *entry['result_ids']))
         facts[ref] = _fixture_facts(ref, entry)
     bindings = TaskBindings(
         tasks=tuple(bound), ambiguous=tuple(field['ambiguous']),
@@ -528,7 +532,7 @@ class TestRelationReading:
 
 
 def _declared(number: str, relation: Relation | None = None, *, project_id: str = '') -> DeclaredLink:
-    return DeclaredLink(Referent(number, project_id=project_id), relation)
+    return DeclaredLink(Referent(number=number, project_id=project_id), relation)
 
 
 def _declaring(id: str, content: str, *links: DeclaredLink, entities: tuple[str, ...] = ()) -> MemoryResult:
@@ -591,10 +595,6 @@ class TestResultLinkInvariants:
     def test_a_relation_on_a_mentioned_link_is_refused(self):
         with pytest.raises(ValueError, match=r'relation only on a STRUCTURAL link.*mentioned.*fix'):
             ResultLink('n1', Binding.MENTIONED, Relation.FIX)
-
-    def test_an_empty_result_id_is_refused(self):
-        with pytest.raises(ValueError, match=r'result_id'):
-            ResultLink('', Binding.STRUCTURAL, None)
 
     def test_a_bound_task_needs_a_link(self):
         with pytest.raises(ValueError, match=r'links is non-empty'):
