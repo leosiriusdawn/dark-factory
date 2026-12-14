@@ -584,8 +584,9 @@ class TestRetargetablePytestParse:
         assert retargetable_pytest_parse(raw) is None
 
     @pytest.mark.parametrize('flag', [
-        '-c pyproject.toml', '--config-file=pyproject.toml', '--rootdir=.', '--confcutdir=.',
-        '--ignore=tests/slow', '--ignore-glob=*slow*', '--basetemp=tmp', '--junitxml=out.xml', '--log-file=log.txt',
+        '-c pyproject.toml', '-cpyproject.toml', '--config-file=pyproject.toml', '--rootdir=.', '--rootdir .',
+        '--confcutdir=.', '--ignore=tests/slow', '--ignore-glob=*slow*', '--basetemp=tmp', '--junitxml=out.xml',
+        '--log-file=log.txt', '--cov=src', '--cov-config=.coveragerc', '--cov-report=xml:cov.xml', '--html=r.html',
     ])
     def test_a_cwd_shifted_command_with_a_path_valued_flag_is_refused(self, flag: str):
         assert retargetable_pytest_parse(f'uv run --directory mymod pytest tests/ {flag}') is None

@@ -221,12 +221,15 @@ assert _EMITTED_VALUE_FLAGS <= _PYTEST_VALUE_FLAGS, (
     f'targets'
 )
 
-# The pytest options whose value pytest resolves against the INVOCATION
-# directory. Scoping strips a command's cwd shift and re-roots only its targets,
-# so a cwd-shifted command keeping one of these would point it elsewhere.
+# The pytest options whose value is resolved against the INVOCATION directory:
+# pytest core's, then pytest-cov's and pytest-html's. A module config that adds
+# another plugin's path option must add it here. Scoping strips a command's cwd
+# shift and re-roots only its targets, so a cwd-shifted command keeping one of
+# these would point it elsewhere.
 _PYTEST_CWD_RELATIVE_PATH_FLAGS = frozenset({
     '-c', '--config-file', '--rootdir', '--confcutdir', '--basetemp',
     '--ignore', '--ignore-glob', '--junitxml', '--junit-xml', '--log-file',
+    '--cov', '--cov-config', '--cov-report', '--html',
 })
 
 
