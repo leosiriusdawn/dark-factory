@@ -11,9 +11,8 @@ import asyncio
 import dataclasses
 import logging
 import re
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1930,13 +1929,6 @@ class CommitPairFacts:
     sha_b: str
 
 
-class ReuseRepo(NamedTuple):
-    repo: Path
-    sha_a: str
-    sha_main: str
-    seed_marker: Path
-
-
 async def _reset_commits(root: Path) -> CommitPairFacts:
     """wl_git_repo, the logging seed + debug-port scripts, then file_a.txt at A and at B."""
     build_warm_base(root)
@@ -1949,8 +1941,13 @@ async def _reset_commits(root: Path) -> CommitPairFacts:
 
 
 async def _reuse_commits(root: Path) -> CommitPairFacts:
-    """wl_git_repo, a target/ .gitignore, the logging scripts, task_work.txt at A, then main advanced."""
+    """wl_git_repo, then :func:`_reuse_history`."""
     build_warm_base(root)
+    return await _reuse_history(root)
+
+
+async def _reuse_history(root: Path) -> CommitPairFacts:
+    """A target/ .gitignore, the logging scripts, task_work.txt at A, then main advanced."""
     (root / '.gitignore').write_text('target/\n')
     await commit_all(root, 'add .gitignore')
     write_warm_lane_scripts(root, LOGGING_SEED_STUB)
@@ -1982,7 +1979,6 @@ RELEASED_A_SCENE = GitScene(
 SCRIPTS_HELD_A_SCENE = GitScene(
     name='warm-lane-scripts-held-a', build=_build_scripts_held_a, facts=HeldLaneFacts,
 )
-REUSE_SCENE = GitScene(name='warm-lane-reuse', build=_reuse_commits, facts=CommitPairFacts)
 REUSE_HELD_A_SCENE = GitScene(
     name='warm-lane-reuse-held-a', build=_build_reuse_held_a, facts=HeldLaneFacts,
 )
@@ -2004,12 +2000,6 @@ def reuse_held_lane(tmp_path: Path) -> HeldLane:
 def scripts_held_lane(tmp_path: Path) -> HeldLane:
     """wl_scripts_repo with _lane-0 held by task-A at main's tip."""
     return copy_held_lane(tmp_path / 'repo', SCRIPTS_HELD_A_SCENE)
-
-
-@pytest.fixture
-def reuse_repo(tmp_path: Path) -> ReuseRepo:
-    copy = copy_scene(tmp_path / 'repo', REUSE_SCENE)
-    return ReuseRepo(copy.root, copy.facts.sha_a, copy.facts.sha_b, copy.root / SEED_CALLS_LOG)
 
 
 # ===========================================================================
@@ -2853,10 +2843,10 @@ class TestReclaimWipCommitSubject:
     """
 
     async def test_subject_names_victim_and_is_not_a_landing_citation(
-        self, reuse_repo: ReuseRepo, wl_git_config_on: GitConfig,
+        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
     ):
-        repo, sha_a, _sha_main, _marker = reuse_repo
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        sha_a = (await _reuse_history(wl_git_repo)).sha_a
+        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
 
         victim = await git_ops.acquire_warm_lane('3105', sha_a)
         assert isinstance(victim, WorktreeInfo)
@@ -2873,7 +2863,7 @@ class TestReclaimWipCommitSubject:
 
         _, subjects_out, _ = await _run(
             ['git', 'log', '--format=%s', 'task/3105', f'^{sha_a}'],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         subjects = [s for s in subjects_out.splitlines() if 'warm-lane reclaim' in s]
         assert len(subjects) == 1, f'expected one reclaim WIP commit: {subjects_out}'
@@ -4544,48 +4534,16 @@ class TestReleaseLaneForTerminalTask:
 # ===========================================================================
 
 
-@dataclasses.dataclass(frozen=True)
-class StartRefFacts:
-    start_ref: str
-
-
-StartRepo = Callable[[GitScene[StartRefFacts]], tuple[Path, str]]
-
-
-async def _logging_scripts(root: Path) -> StartRefFacts:
-    """wl_git_repo with the logging seed + debug-port scripts committed; start_ref is HEAD."""
-    build_warm_base(root)
-    write_warm_lane_scripts(root, LOGGING_SEED_STUB)
-    return StartRefFacts(start_ref=await commit_all(root, 'add warm-lane scripts'))
-
-
-async def _seed_lane_released(root: Path) -> StartRefFacts:
-    """_logging_scripts, then _lane-0 registered by acquire('seed') and freed by pool.release."""
-    facts = await _logging_scripts(root)
-    await hold_lane(root, 'seed', facts.start_ref, facts.start_ref, release=True)
-    return facts
-
-
-LOGGING_SCRIPTS_SCENE = GitScene(
-    name='warm-lane-logging-scripts', build=_logging_scripts, facts=StartRefFacts,
-)
-SEED_RELEASED_SCENE = GitScene(
-    name='warm-lane-seed-released', build=_seed_lane_released, facts=StartRefFacts,
-)
-
-
 @pytest.mark.asyncio
 class TestAcquireWarmLaneReattach:
     """acquire_warm_lane detects an orphan task/<id> with commits beyond main
     and reattaches to it (reset-in-place + create-once paths) rather than
     resetting/colliding.  Fresh ids still reset/create as before (byte-identical)."""
 
-    @pytest.fixture
-    def start_repo(self, tmp_path: Path) -> StartRepo:
-        def copy(scene: GitScene[StartRefFacts]) -> tuple[Path, str]:
-            copied = copy_scene(tmp_path / 'repo', scene)
-            return copied.root, copied.facts.start_ref
-        return copy
+    async def _make_repo_with_scripts(self, repo: Path) -> str:
+        """Commit the logging seed + debug-port scripts to *repo*; return start_ref (HEAD SHA)."""
+        write_warm_lane_scripts(repo, LOGGING_SEED_STUB)
+        return await commit_all(repo, 'add warm-lane scripts')
 
     async def _create_orphan_branch_with_commits(
         self,
@@ -4621,7 +4579,7 @@ class TestAcquireWarmLaneReattach:
         return tip_sha.strip(), int(count_out.strip())
 
     async def test_reset_in_place_reattaches_orphan_with_commits(
-        self, start_repo: StartRepo, wl_git_config_on: GitConfig, tmp_path: Path,
+        self, wl_git_repo: Path, wl_git_config_on: GitConfig, tmp_path: Path,
     ):
         """Reset-in-place path REATTACHES to task/A that carries commits beyond main.
 
@@ -4632,14 +4590,22 @@ class TestAcquireWarmLaneReattach:
         resetting commit count→0 and destroying the orphan's work.
         GREEN after step-2 adds the reattach guard before _reset_warm_lane.
         """
-        repo, start_ref = start_repo(SEED_RELEASED_SCENE)
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        start_ref = await self._make_repo_with_scripts(wl_git_repo)
+        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
         assert git_ops.warm_lane_pool is not None
+
+        # Register+free _lane-0 to make it a registered worktree on task/seed.
+        # After pool.release, _lane-0 is FREE but still a registered worktree.
+        info_seed = await git_ops.acquire_warm_lane('seed', start_ref)
+        assert isinstance(info_seed, WorktreeInfo), (
+            f'Initial acquire for seed failed: {info_seed!r}'
+        )
+        await git_ops.warm_lane_pool.release(info_seed.path)
 
         # Create orphan task/A with 2 commits via a temp worktree, then remove it.
         # task/A exists in the repo but is not checked out anywhere.
         tip_a, count_a = await self._create_orphan_branch_with_commits(
-            repo, 'task/A', start_ref, tmp_path / 'tmp_wt_A', n=2,
+            wl_git_repo, 'task/A', start_ref, tmp_path / 'tmp_wt_A', n=2,
         )
         assert count_a == 2, f'Expected 2 commits for task/A pre-test, got {count_a}'
 
@@ -4655,7 +4621,7 @@ class TestAcquireWarmLaneReattach:
         # so count_after may be > count_a.  The invariant is ">= n, not 0".
         _, count_out, _ = await _run(
             ['git', 'rev-list', '--count', 'main..task/A'],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         count_after = int(count_out.strip())
         assert count_after >= count_a, (
@@ -4666,7 +4632,7 @@ class TestAcquireWarmLaneReattach:
         # Lane HEAD must equal the current task/A branch tip.
         # (_reuse_warm_lane may add a WIP commit, so the branch tip may differ
         # from the pre-reattach tip_a — use rev-parse task/A for the live tip.)
-        _, current_tip, _ = await _run(['git', 'rev-parse', 'task/A'], cwd=repo)
+        _, current_tip, _ = await _run(['git', 'rev-parse', 'task/A'], cwd=wl_git_repo)
         _, lane_head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=info_a.path)
         assert lane_head.strip() == current_tip.strip(), (
             f'Lane HEAD must equal current task/A tip after reattach: '
@@ -4683,7 +4649,7 @@ class TestAcquireWarmLaneReattach:
         # the pre-reattach work is preserved in the commit chain.
         anc_rc, _, _ = await _run(
             ['git', 'merge-base', '--is-ancestor', tip_a, lane_head.strip()],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         assert anc_rc == 0, (
             f'Original task/A tip ({tip_a[:12]}) must be an ancestor of '
@@ -4691,7 +4657,7 @@ class TestAcquireWarmLaneReattach:
         )
 
     async def test_reset_in_place_fresh_id_resets_to_start_ref(
-        self, start_repo: StartRepo, wl_git_config_on: GitConfig,
+        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
     ):
         """Reset-in-place path RESETS to start_ref for a fresh id with no orphan branch.
 
@@ -4701,14 +4667,21 @@ class TestAcquireWarmLaneReattach:
 
         Must stay GREEN both before and after the step-2 impl.
         """
-        repo, start_ref = start_repo(SEED_RELEASED_SCENE)
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        start_ref = await self._make_repo_with_scripts(wl_git_repo)
+        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
         assert git_ops.warm_lane_pool is not None
+
+        # Register+free _lane-0
+        info_seed = await git_ops.acquire_warm_lane('seed', start_ref)
+        assert isinstance(info_seed, WorktreeInfo), (
+            f'Initial acquire for seed failed: {info_seed!r}'
+        )
+        await git_ops.warm_lane_pool.release(info_seed.path)
 
         # Assert task/FRESH does not exist yet
         rc, _, _ = await _run(
             ['git', 'rev-parse', '--verify', '--quiet', 'task/FRESH'],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         assert rc != 0, 'task/FRESH must not exist before the test'
 
@@ -4729,7 +4702,7 @@ class TestAcquireWarmLaneReattach:
         # Commit count must be 0 (branch at main tip)
         _, count_out, _ = await _run(
             ['git', 'rev-list', '--count', 'main..task/FRESH'],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         assert int(count_out.strip()) == 0, (
             'task/FRESH must have 0 commits beyond main after reset-in-place'
@@ -4737,14 +4710,14 @@ class TestAcquireWarmLaneReattach:
 
         # Branch must exist
         rc_b, _, _ = await _run(
-            ['git', 'rev-parse', '--verify', 'task/FRESH'], cwd=repo,
+            ['git', 'rev-parse', '--verify', 'task/FRESH'], cwd=wl_git_repo,
         )
         assert rc_b == 0, 'task/FRESH must exist after acquire'
 
     # ── step-3: create-once reattach ────────────────────────────────────────
 
     async def test_create_once_reattaches_existing_leftover_with_commits(
-        self, start_repo: StartRepo, wl_git_config_on: GitConfig, tmp_path: Path,
+        self, wl_git_repo: Path, wl_git_config_on: GitConfig, tmp_path: Path,
     ):
         """Create-once path REATTACHES to task/A that carries commits beyond main.
 
@@ -4755,15 +4728,15 @@ class TestAcquireWarmLaneReattach:
         which collides ('A branch named task/A already exists') → FAULT.
         GREEN after step-4 adds the reattach guard before the -b worktree add.
         """
-        repo, start_ref = start_repo(LOGGING_SCRIPTS_SCENE)
+        start_ref = await self._make_repo_with_scripts(wl_git_repo)
         # FRESH pool — _lane-0 is unregistered (never acquired)
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
         assert git_ops.warm_lane_pool is not None
 
         # Create orphan task/A with 2 commits, then remove the temp worktree.
         # task/A exists in the repo but is not checked out anywhere.
         tip_a, count_a = await self._create_orphan_branch_with_commits(
-            repo, 'task/A', start_ref, tmp_path / 'tmp_wt_co_A', n=2,
+            wl_git_repo, 'task/A', start_ref, tmp_path / 'tmp_wt_co_A', n=2,
         )
         assert count_a == 2, f'Expected 2 commits for task/A pre-test, got {count_a}'
 
@@ -4785,7 +4758,7 @@ class TestAcquireWarmLaneReattach:
         # task/A commit count MUST be preserved (>=2, not 0)
         _, count_out, _ = await _run(
             ['git', 'rev-list', '--count', 'main..task/A'],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         count_after = int(count_out.strip())
         assert count_after >= count_a, (
@@ -4803,7 +4776,7 @@ class TestAcquireWarmLaneReattach:
         # Original tip_a must be an ancestor of current HEAD (commits preserved)
         anc_rc, _, _ = await _run(
             ['git', 'merge-base', '--is-ancestor', tip_a, lane_head.strip()],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         assert anc_rc == 0, (
             f'Original task/A tip ({tip_a[:12]}) must be an ancestor of '
@@ -4811,7 +4784,7 @@ class TestAcquireWarmLaneReattach:
         )
 
     async def test_create_once_fresh_id_creates_branch(
-        self, start_repo: StartRepo, wl_git_config_on: GitConfig,
+        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
     ):
         """Create-once path CREATES task/FRESH at start_ref for a fresh id with no orphan.
 
@@ -4821,15 +4794,15 @@ class TestAcquireWarmLaneReattach:
 
         Must stay GREEN both before and after the step-4 impl.
         """
-        repo, start_ref = start_repo(LOGGING_SCRIPTS_SCENE)
+        start_ref = await self._make_repo_with_scripts(wl_git_repo)
         # FRESH pool — _lane-0 is unregistered
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
         assert git_ops.warm_lane_pool is not None
 
         # Assert task/FRESH does not exist yet
         rc, _, _ = await _run(
             ['git', 'rev-parse', '--verify', '--quiet', 'task/FRESH'],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         assert rc != 0, 'task/FRESH must not exist before the test'
 
@@ -4850,7 +4823,7 @@ class TestAcquireWarmLaneReattach:
         # Commit count must be 0 (branch at main tip)
         _, count_out, _ = await _run(
             ['git', 'rev-list', '--count', 'main..task/FRESH'],
-            cwd=repo,
+            cwd=wl_git_repo,
         )
         assert int(count_out.strip()) == 0, (
             'task/FRESH must have 0 commits beyond main after fresh create'
@@ -4858,7 +4831,7 @@ class TestAcquireWarmLaneReattach:
 
         # Branch must exist
         rc_b, _, _ = await _run(
-            ['git', 'rev-parse', '--verify', 'task/FRESH'], cwd=repo,
+            ['git', 'rev-parse', '--verify', 'task/FRESH'], cwd=wl_git_repo,
         )
         assert rc_b == 0, 'task/FRESH must exist after acquire'
 
