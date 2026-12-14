@@ -1,10 +1,7 @@
 """A note's declared links are found by the lookup tool (task 12464, PRD C2 rows B1, B5, B7).
 
 Through ``create_mcp_server`` tool calls on a real ``MemoryService`` whose Mem0
-double keeps its points and answers ``scroll_by_metadata`` with Qdrant's
-MatchValue semantics: a filter value matches an equal scalar or a member of a
-list payload (pinned against real Qdrant by
-``tests/test_mem0_client.py::TestScrollByMetadataMatchesAListMember``).
+double is ``server/notes_store_harness.py::NotesStore``.
 """
 
 from __future__ import annotations
@@ -20,6 +17,7 @@ import pytest_asyncio
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
+from server.notes_store_harness import NotesStore
 from server.write_triage_harness import T_HIGH, search_candidate
 
 _PROJECT_ID = 'dark_factory'
@@ -28,45 +26,6 @@ _REF = f'{_PROJECT_ID}:{_TASK}'
 _PATH = 'orchestrator/src/orchestrator/verify.py'
 _CONTENT = f'On 2026-12-13 task {_TASK} kept the merge lane parked behind verify.'
 _DECLARED = [{'id': _TASK, 'relation': 'blocker'}, {'kind': 'file', 'path': _PATH}]
-
-
-def _matches(payload_value: Any, wanted: Any) -> bool:
-    return payload_value == wanted or (isinstance(payload_value, list) and wanted in payload_value)
-
-
-class NotesStore:
-    """Mem0 at the backend seam: keeps points and serves a MatchValue payload-filter scroll."""
-
-    def __init__(self) -> None:
-        self.points: dict[str, dict[str, Any]] = {}
-
-    def put(self, memory_id: str, payload: dict[str, Any]) -> None:
-        self.points[memory_id] = payload
-
-    async def add(self, content: str, scope: Any, metadata: dict[str, Any] | None = None) -> dict:
-        memory_id = str(uuid.uuid4())
-        self.put(memory_id, {
-            **(metadata or {}),
-            'project_id': scope.project_id,
-            'data': content,
-            'created_at': datetime.now(UTC).isoformat(),
-        })
-        return {'results': [{'id': memory_id, 'memory': content, 'event': 'ADD'}]}
-
-    async def get_point_by_id(self, memory_id: str, scope: Any) -> dict | None:
-        payload = self.points.get(memory_id)
-        return None if payload is None else dict(payload)
-
-    async def scroll_by_metadata(
-        self, scope: Any, filters: dict[str, Any], limit: int = 1000, *, with_vectors: bool = False,
-    ) -> list[dict[str, Any]]:
-        rows = [
-            {'id': memory_id, 'created_at': payload['created_at'], 'metadata': dict(payload)}
-            for memory_id, payload in self.points.items()
-            if payload['project_id'] == scope.project_id
-            and all(_matches(payload.get(key), value) for key, value in filters.items())
-        ]
-        return rows[:limit]
 
 
 @pytest_asyncio.fixture
