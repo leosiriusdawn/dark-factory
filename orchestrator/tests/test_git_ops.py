@@ -11,15 +11,15 @@ import shutil
 import subprocess
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
 from _backdated_index_lock import REIFY_LOCK_AGE_S, index_lock_written_ago
 from _blocked_commit_fixture import commit_blocked_in_pre_commit_hook
 from _constructed_proc_table import add_git_process, empty_proc_table
-from _git_fixtures import _git, seed_repo
+from _git_fixtures import README_SEED, GitScene, _git, build_repo, copy_scene, seed_repo
 from _orch_helpers import (
     NonIsolatedGitRepoError,
     assert_isolated_git_repo,
@@ -46,7 +46,6 @@ from orchestrator.git_ops import (
     MergeParkContentionError,
     MergeParkError,
     MergeParkLockContentionError,
-    MergeResult,
     TrainStackResult,
     WorktreeConflictError,
     WorktreeInfo,
@@ -131,8 +130,7 @@ async def _inject_uu_state(cwd: Path, path: str, tag: str = '') -> None:
     _run_sync(['git', 'update-index', '--index-info'], input=index_info.encode())
 
 
-@pytest.fixture
-def git_config() -> GitConfig:
+def _default_git_config() -> GitConfig:
     return GitConfig(
         main_branch='main',
         branch_prefix='task/',
@@ -144,8 +142,188 @@ def git_config() -> GitConfig:
 
 
 @pytest.fixture
+def git_config() -> GitConfig:
+    return _default_git_config()
+
+
+@pytest.fixture
 def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
     return GitOps(git_config, git_repo)
+
+
+@dataclass(frozen=True)
+class MergedFacts:
+    """A task branch committed in its worktree and merged by merge_to_main, not yet advanced."""
+
+    branch: str
+    file: str
+    content: str
+    merge_commit: str
+    merge_worktree: str
+
+
+@dataclass(frozen=True)
+class Merged:
+    """A private copy of a merged-not-advanced scene, with a fresh GitOps on it."""
+
+    git_ops: GitOps
+    facts: MergedFacts
+
+    @property
+    def merge_commit(self) -> str:
+        return self.facts.merge_commit
+
+    @property
+    def merge_worktree(self) -> Path:
+        return self.git_ops.project_root / self.facts.merge_worktree
+
+
+def _merged_scene(branch: str, writes: tuple[tuple[str, str], ...]) -> GitScene[MergedFacts]:
+    """README_SEED, then task/*branch* via create_worktree writing *writes*, committed and merged."""
+    async def build(root: Path) -> MergedFacts:
+        build_repo(root, README_SEED)
+        git_ops = GitOps(_default_git_config(), root)
+        worktree_info = await git_ops.create_worktree(branch)
+        for relpath, text in writes:
+            (worktree_info.path / relpath).write_text(text)
+        await git_ops.commit(worktree_info.path, f'Add {writes[0][0]}')
+        result = await git_ops.merge_to_main(worktree_info.path, branch)
+        assert result.success and result.merge_commit and result.merge_worktree
+        return MergedFacts(
+            branch=branch,
+            file=writes[0][0],
+            content=writes[0][1],
+            merge_commit=result.merge_commit,
+            merge_worktree=str(result.merge_worktree.relative_to(root)),
+        )
+
+    return GitScene(name=f'git-ops-merged-{branch}', build=build, facts=MergedFacts)
+
+
+MERGED_SCENE = _merged_scene('new-file', (('merged_file.py', 'merged = True\n'),))
+MERGED_README_EDIT_SCENE = _merged_scene(
+    'readme-edit', (('README.md', '# Merged from branch\n'), ('new_file.py', 'x = 1\n')),
+)
+
+CopyMerged = Callable[..., Merged]
+
+
+@pytest.fixture
+def copy_merged(tmp_path: Path, git_config: GitConfig) -> CopyMerged:
+    """Make tmp_path/'repo' a private copy of a merged scene, with a GitOps (*config*, default git_config) on it."""
+    def copy(scene: GitScene[MergedFacts] = MERGED_SCENE, config: GitConfig | None = None) -> Merged:
+        copied = copy_scene(tmp_path / 'repo', scene)
+        return Merged(GitOps(config or git_config, copied.root), copied.facts)
+
+    return copy
+
+
+@pytest.fixture
+def merged(copy_merged: CopyMerged) -> Merged:
+    return copy_merged()
+
+
+@dataclass(frozen=True)
+class RemergeFacts:
+    """A landed; B's merge built on the ORIGINAL main, so not a descendant of main."""
+
+    branch_b: str
+    original_main: str
+    merge_commit: str
+    merge_worktree: str
+    verified_tip: str
+    branch_b_worktree: str
+
+
+@dataclass(frozen=True)
+class Remerge:
+    """A private copy of the re-merge scene, with a fresh GitOps on it."""
+
+    git_ops: GitOps
+    facts: RemergeFacts
+
+    @property
+    def merge_commit(self) -> str:
+        return self.facts.merge_commit
+
+    @property
+    def merge_worktree(self) -> Path:
+        return self.git_ops.project_root / self.facts.merge_worktree
+
+    @property
+    def branch_b_worktree(self) -> Path:
+        return self.git_ops.project_root / self.facts.branch_b_worktree
+
+
+async def _build_remerge_scenario(root: Path) -> RemergeFacts:
+    """Set up the 'A lands, B not a descendant' re-merge fallback scenario.
+
+    Creates two non-conflicting branches (a.py / b.py), builds B's merge
+    worktree against the ORIGINAL main (so B is not a descendant of main
+    after A lands), captures verified_tip = M^2, and lands A.  A test may add
+    a post-verify commit to B's worktree before calling advance_main to
+    simulate a moved branch ref.
+    """
+    build_repo(root, README_SEED)
+    git_ops = GitOps(_default_git_config(), root)
+    branch_a, branch_b = 'remerge-a', 'remerge-b'
+    _, original_main_sha, _ = await _run(
+        ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
+    )
+    original_main_sha = original_main_sha.strip()
+
+    wt_a = await git_ops.create_worktree(branch_a)
+    (wt_a.path / 'a.py').write_text('a = 1\n')
+    await git_ops.commit(wt_a.path, 'Add a')
+
+    wt_b = await git_ops.create_worktree(branch_b)
+    (wt_b.path / 'b.py').write_text('b = 1\n')
+    await git_ops.commit(wt_b.path, 'Add b')
+
+    merge_b = await git_ops.merge_to_main(
+        wt_b.path, branch_b, base_sha=original_main_sha,
+    )
+    assert merge_b.success and merge_b.merge_commit and merge_b.merge_worktree
+
+    _, verified_tip_raw, _ = await _run(
+        ['git', 'rev-parse', f'{merge_b.merge_commit}^2'],
+        cwd=merge_b.merge_worktree,
+    )
+    verified_tip = verified_tip_raw.strip()
+    assert verified_tip, 'M^2 must be resolvable from the merge worktree'
+
+    merge_a = await git_ops.merge_to_main(wt_a.path, branch_a)
+    assert merge_a.success and merge_a.merge_commit and merge_a.merge_worktree
+    assert (await git_ops.advance_main(merge_a.merge_commit)).result == 'advanced'
+    await git_ops.cleanup_merge_worktree(merge_a.merge_worktree)
+
+    return RemergeFacts(
+        branch_b=branch_b,
+        original_main=original_main_sha,
+        merge_commit=merge_b.merge_commit,
+        merge_worktree=str(merge_b.merge_worktree.relative_to(root)),
+        verified_tip=verified_tip,
+        branch_b_worktree=str(wt_b.path.relative_to(root)),
+    )
+
+
+REMERGE_SCENE = GitScene(
+    name='git-ops-a-landed-b-merged-on-original-main',
+    build=_build_remerge_scenario,
+    facts=RemergeFacts,
+)
+
+CopyRemerge = Callable[[], Remerge]
+
+
+@pytest.fixture
+def copy_remerge(tmp_path: Path, git_config: GitConfig) -> CopyRemerge:
+    """Make tmp_path/'repo' a private copy of REMERGE_SCENE, with a GitOps on it."""
+    def copy() -> Remerge:
+        copied = copy_scene(tmp_path / 'repo', REMERGE_SCENE)
+        return Remerge(GitOps(git_config, copied.root), copied.facts)
+
+    return copy
 
 
 async def _setup_repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
@@ -1575,7 +1753,7 @@ class TestAdvanceMainCasRetrySha:
     """Regression: advance_main must expose the post-rebase SHA when CAS retry rebases."""
 
     async def test_advanced_sha_is_post_rebase_after_cas_retry(
-        self, git_ops: GitOps,
+        self, copy_remerge: CopyRemerge,
     ):
         """When advance_main rebases the merge worktree onto a moved main,
         ``outcome.advanced_sha`` must hold the post-rebase SHA (the one
@@ -1588,42 +1766,19 @@ class TestAdvanceMainCasRetrySha:
         exists in the now-discarded merge worktree, not on main. Result was
         56+ tasks stuck in-progress in reify on 2026-04-27.
         """
-        # Pin the initial main SHA — B's merge worktree will be based here,
-        # simulating a speculative-merge stack where N+1's merge was prepared
-        # before N landed.
-        _, original_main_sha, _ = await _run(
-            ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
-        )
-        original_main_sha = original_main_sha.strip()
-
-        # Two branches that touch different files (no conflict on rebase).
-        wt_a = await git_ops.create_worktree('cas-a')
-        (wt_a.path / 'a.py').write_text('a = 1\n')
-        await git_ops.commit(wt_a.path, 'Add a')
-
-        wt_b = await git_ops.create_worktree('cas-b')
-        (wt_b.path / 'b.py').write_text('b = 1\n')
-        await git_ops.commit(wt_b.path, 'Add b')
-
-        # Land A first — main now has A's merge commit.
-        merge_a = await git_ops.merge_to_main(wt_a.path, 'cas-a')
-        assert merge_a.success and merge_a.merge_commit and merge_a.merge_worktree
-        assert (await git_ops.advance_main(merge_a.merge_commit)).result == 'advanced'
-        await git_ops.cleanup_merge_worktree(merge_a.merge_worktree)
-
-        # Merge B with merge worktree pinned to the ORIGINAL main — so B's
-        # merge commit will not be a descendant of current main and
-        # advance_main must rebase to land it.
-        merge_b = await git_ops.merge_to_main(
-            wt_b.path, 'cas-b', base_sha=original_main_sha,
-        )
-        assert merge_b.success and merge_b.merge_commit and merge_b.merge_worktree
+        # The scene's two branches touch different files (no conflict on
+        # rebase).  A landed; B's merge worktree is pinned to the ORIGINAL
+        # main — a speculative-merge stack where N+1's merge was prepared
+        # before N landed — so B's merge commit is not a descendant of
+        # current main and advance_main must rebase to land it.
+        merge_b = copy_remerge()
+        git_ops = merge_b.git_ops
         pre_rebase_sha = merge_b.merge_commit
 
         outcome = await git_ops.advance_main(
             pre_rebase_sha,
             merge_worktree=merge_b.merge_worktree,
-            branch='cas-b',
+            branch=merge_b.facts.branch_b,
         )
         assert outcome.result == 'advanced'
 
@@ -1658,16 +1813,12 @@ class TestAdvanceMainCasRetrySha:
         await git_ops.cleanup_merge_worktree(merge_b.merge_worktree)
 
     async def test_advanced_sha_equals_input_when_no_rebase_needed(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """When no CAS retry is needed, ``outcome.advanced_sha`` matches the
         input merge_sha — fast-forward case, both SHAs are on main.
         """
-        wt = await git_ops.create_worktree('ff-only')
-        (wt.path / 'x.py').write_text('x = 1\n')
-        await git_ops.commit(wt.path, 'Add x')
-        merge = await git_ops.merge_to_main(wt.path, 'ff-only')
-        assert merge.success and merge.merge_commit
+        git_ops, merge = merged.git_ops, merged
         outcome = await git_ops.advance_main(merge.merge_commit)
         assert outcome.result == 'advanced'
         assert outcome.advanced_sha == merge.merge_commit
@@ -1687,45 +1838,8 @@ class TestAdvanceMainCasRetrySha:
     # reverify_on_rebase path — not exercised by either of those — gets a
     # dedicated test here.
 
-    async def _prepare_cas_retry_landing(
-        self, git_ops: GitOps,
-    ) -> tuple[MergeResult, str]:
-        """Land branch A, then prepare branch B's merge worktree pinned to
-        the ORIGINAL (pre-A) main so a subsequent ``advance_main(merge_b...)``
-        call must rebase B to land it (the CAS-retry path). Mirrors the setup
-        in ``test_advanced_sha_is_post_rebase_after_cas_retry`` above.
-
-        Returns ``(merge_b, original_main_sha)``; the caller drives the
-        actual ``advance_main`` call and its assertions (the
-        reverify_on_rebase scenario below exercises this with
-        ``reverify_on_rebase=True``).
-        """
-        _, original_main_sha, _ = await _run(
-            ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
-        )
-        original_main_sha = original_main_sha.strip()
-
-        wt_a = await git_ops.create_worktree('cas-a-outcome')
-        (wt_a.path / 'a.py').write_text('a = 1\n')
-        await git_ops.commit(wt_a.path, 'Add a')
-
-        wt_b = await git_ops.create_worktree('cas-b-outcome')
-        (wt_b.path / 'b.py').write_text('b = 1\n')
-        await git_ops.commit(wt_b.path, 'Add b')
-
-        merge_a = await git_ops.merge_to_main(wt_a.path, 'cas-a-outcome')
-        assert merge_a.success and merge_a.merge_commit and merge_a.merge_worktree
-        assert (await git_ops.advance_main(merge_a.merge_commit)).result == 'advanced'
-        await git_ops.cleanup_merge_worktree(merge_a.merge_worktree)
-
-        merge_b = await git_ops.merge_to_main(
-            wt_b.path, 'cas-b-outcome', base_sha=original_main_sha,
-        )
-        assert merge_b.success and merge_b.merge_commit and merge_b.merge_worktree
-        return merge_b, original_main_sha
-
     async def test_advance_main_returns_outcome_object_with_reverify_on_rebase(
-        self, git_ops: GitOps,
+        self, copy_remerge: CopyRemerge,
     ):
         """With reverify_on_rebase=True, a CAS-retry rebase returns
         'rebased_pending_reverify' with advanced_sha (post-rebase),
@@ -1734,10 +1848,11 @@ class TestAdvanceMainCasRetrySha:
         """
         from orchestrator.git_ops import AdvanceOutcome
 
-        merge_b, original_main_sha = await self._prepare_cas_retry_landing(git_ops)
+        # The scene landed A, then pinned B's merge worktree to the ORIGINAL
+        # (pre-A) main, so advance_main must rebase B to land it.
+        merge_b = copy_remerge()
+        git_ops, original_main_sha = merge_b.git_ops, merge_b.facts.original_main
         pre_rebase_sha = merge_b.merge_commit
-        assert pre_rebase_sha is not None
-        assert merge_b.merge_worktree is not None
 
         _, moved_main_sha, _ = await _run(
             ['git', 'rev-parse', git_ops.config.main_branch],
@@ -1748,7 +1863,7 @@ class TestAdvanceMainCasRetrySha:
         outcome = await git_ops.advance_main(
             pre_rebase_sha,
             merge_worktree=merge_b.merge_worktree,
-            branch='cas-b-outcome',
+            branch=merge_b.facts.branch_b,
             expected_main=original_main_sha,
             reverify_on_rebase=True,
         )
@@ -1778,52 +1893,6 @@ class TestAdvanceMainCasRetrySha:
 # -- Shared helpers for re-merge-fallback tests --------------------------------
 
 
-async def _build_remerge_scenario(
-    git_ops: GitOps,
-    branch_a: str,
-    branch_b: str,
-):
-    """Set up the 'A lands, B not a descendant' re-merge fallback scenario.
-
-    Creates two non-conflicting branches (a.py / b.py), builds B's merge
-    worktree against the ORIGINAL main (so B is not a descendant of main
-    after A lands), captures verified_tip = M^2, lands A, and returns
-    (merge_b, verified_tip, wt_b).  The caller may add a post-verify commit
-    to wt_b.path before calling advance_main to simulate a moved branch ref.
-    """
-    _, original_main_sha, _ = await _run(
-        ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
-    )
-    original_main_sha = original_main_sha.strip()
-
-    wt_a = await git_ops.create_worktree(branch_a)
-    (wt_a.path / 'a.py').write_text('a = 1\n')
-    await git_ops.commit(wt_a.path, 'Add a')
-
-    wt_b = await git_ops.create_worktree(branch_b)
-    (wt_b.path / 'b.py').write_text('b = 1\n')
-    await git_ops.commit(wt_b.path, 'Add b')
-
-    merge_b = await git_ops.merge_to_main(
-        wt_b.path, branch_b, base_sha=original_main_sha,
-    )
-    assert merge_b.success and merge_b.merge_commit and merge_b.merge_worktree
-
-    _, verified_tip_raw, _ = await _run(
-        ['git', 'rev-parse', f'{merge_b.merge_commit}^2'],
-        cwd=merge_b.merge_worktree,
-    )
-    verified_tip = verified_tip_raw.strip()
-    assert verified_tip, 'M^2 must be resolvable from the merge worktree'
-
-    merge_a = await git_ops.merge_to_main(wt_a.path, branch_a)
-    assert merge_a.success and merge_a.merge_commit and merge_a.merge_worktree
-    assert (await git_ops.advance_main(merge_a.merge_commit)).result == 'advanced'
-    await git_ops.cleanup_merge_worktree(merge_a.merge_worktree)
-
-    return merge_b, verified_tip, wt_b
-
-
 async def _failing_rebase_run(cmd, cwd=None):
     """Selective _run wrapper: forces 'git rebase main' to return rc=1.
 
@@ -1845,7 +1914,7 @@ class TestAdvanceMainRemergePin:
     """
 
     async def test_advance_main_remerge_pins_to_verified_branch_tip(
-        self, git_ops: GitOps,
+        self, copy_remerge: CopyRemerge,
     ):
         """When the rebase fallback runs, the landed tree must match M^2 (the
         verified branch tip), not the current live branch ref.
@@ -1856,20 +1925,18 @@ class TestAdvanceMainRemergePin:
         Assert: result == 'advanced' AND stale.py is absent from main
         (the advance must pin to M^2, not pick up the moved live ref).
         """
-        merge_b, verified_tip, wt_b = await _build_remerge_scenario(
-            git_ops, 'pin-a', 'pin-b',
-        )
-        assert merge_b.merge_commit is not None and merge_b.merge_worktree is not None
+        merge_b = copy_remerge()
+        git_ops, verified_tip = merge_b.git_ops, merge_b.facts.verified_tip
 
-        # Post-verify commit: moves live ref (task/pin-b) past M^2.
-        (wt_b.path / 'stale.py').write_text('stale = True\n')
-        await git_ops.commit(wt_b.path, 'Post-verify stale commit')
+        # Post-verify commit: moves live ref (task/<branch_b>) past M^2.
+        (merge_b.branch_b_worktree / 'stale.py').write_text('stale = True\n')
+        await git_ops.commit(merge_b.branch_b_worktree, 'Post-verify stale commit')
 
         with patch('orchestrator.git_ops._run', side_effect=_failing_rebase_run):
             result = await git_ops.advance_main(
                 merge_b.merge_commit,
                 merge_worktree=merge_b.merge_worktree,
-                branch='pin-b',
+                branch=merge_b.facts.branch_b,
             )
 
         assert result.result == 'advanced', f'Expected advanced, got {result!r}'
@@ -1899,23 +1966,21 @@ class TestAdvanceMainDivergenceWarning:
     """
 
     async def test_advance_main_warns_on_stale_branch_ref_divergence(
-        self, git_ops: GitOps, caplog,
+        self, copy_remerge: CopyRemerge, caplog,
     ):
         """When the live branch ref has advanced past verified M^2, a WARNING
         is emitted recording both verified_branch_tip and the live ref tip.
         """
-        merge_b, verified_tip, wt_b = await _build_remerge_scenario(
-            git_ops, 'div-a', 'div-b',
-        )
-        assert merge_b.merge_commit is not None and merge_b.merge_worktree is not None
+        merge_b = copy_remerge()
+        git_ops, verified_tip = merge_b.git_ops, merge_b.facts.verified_tip
 
         # Post-verify commit advances live ref past M^2 — triggers divergence.
-        (wt_b.path / 'stale.py').write_text('stale = True\n')
-        await git_ops.commit(wt_b.path, 'Post-verify stale commit')
+        (merge_b.branch_b_worktree / 'stale.py').write_text('stale = True\n')
+        await git_ops.commit(merge_b.branch_b_worktree, 'Post-verify stale commit')
 
         # Resolve the live ref tip for assertion.
         _, live_tip_raw, _ = await _run(
-            ['git', 'rev-parse', 'task/div-b'],
+            ['git', 'rev-parse', f'task/{merge_b.facts.branch_b}'],
             cwd=git_ops.project_root,
         )
         live_tip = live_tip_raw.strip()
@@ -1926,7 +1991,7 @@ class TestAdvanceMainDivergenceWarning:
             result = await git_ops.advance_main(
                 merge_b.merge_commit,
                 merge_worktree=merge_b.merge_worktree,
-                branch='div-b',
+                branch=merge_b.facts.branch_b,
             )
 
         assert result.result == 'advanced'
@@ -1950,15 +2015,13 @@ class TestAdvanceMainDivergenceWarning:
         await git_ops.cleanup_merge_worktree(merge_b.merge_worktree)
 
     async def test_no_divergence_warning_when_branch_did_not_move(
-        self, git_ops: GitOps, caplog,
+        self, copy_remerge: CopyRemerge, caplog,
     ):
         """When the live branch ref matches M^2 (no post-verify commits),
         no divergence WARNING is emitted.
         """
-        merge_b, *_ = await _build_remerge_scenario(
-            git_ops, 'nodiv-a', 'nodiv-b',
-        )
-        assert merge_b.merge_commit is not None and merge_b.merge_worktree is not None
+        merge_b = copy_remerge()
+        git_ops = merge_b.git_ops
         # Deliberately omit the post-verify commit — live ref == M^2.
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'), \
@@ -1966,8 +2029,9 @@ class TestAdvanceMainDivergenceWarning:
             result = await git_ops.advance_main(
                 merge_b.merge_commit,
                 merge_worktree=merge_b.merge_worktree,
-                branch='nodiv-b',
+                branch=merge_b.facts.branch_b,
             )
+
 
         assert result.result == 'advanced'
 
@@ -2101,56 +2165,46 @@ class TestStructuralContamination:
 class TestWorkingTreeSync:
     """Tests for the stash/read-tree/pop working-tree protection in advance_main."""
 
-    async def _merge_and_advance(self, git_ops: GitOps, branch: str, filename: str, content: str):
-        """Helper: create a file on a branch, merge it, advance main."""
-        worktree_info = await git_ops.create_worktree(branch)
-        (worktree_info.path / filename).write_text(content)
-        await git_ops.commit(worktree_info.path, f'Add {filename}')
-        result = await git_ops.merge_to_main(worktree_info.path, branch)
-        assert result.success
-        assert result.merge_commit is not None
-        assert result.merge_worktree is not None
-        advance = await git_ops.advance_main(result.merge_commit)
-        await git_ops.cleanup_merge_worktree(result.merge_worktree)
+    @staticmethod
+    async def _advance(merged: Merged):
+        """Helper: advance main to the scene's merge, then clean up its merge worktree."""
+        advance = await merged.git_ops.advance_main(merged.merge_commit)
+        await merged.git_ops.cleanup_merge_worktree(merged.merge_worktree)
         return advance
 
-    async def test_advance_syncs_working_tree(self, git_ops: GitOps):
+    async def test_advance_syncs_working_tree(self, merged: Merged):
         """Merged file appears in the working tree after advance_main."""
-        result = await self._merge_and_advance(git_ops, 'sync-basic', 'synced.py', 'synced = True\n')
+        git_ops = merged.git_ops
+        result = await self._advance(merged)
         assert result.result == 'advanced'
-        assert (git_ops.project_root / 'synced.py').exists()
-        assert 'synced = True' in (git_ops.project_root / 'synced.py').read_text()
+        assert (git_ops.project_root / merged.facts.file).exists()
+        assert merged.facts.content in (git_ops.project_root / merged.facts.file).read_text()
 
-    async def test_advance_stashes_and_restores_dirty_work(self, git_ops: GitOps):
+    async def test_advance_stashes_and_restores_dirty_work(self, merged: Merged):
         """Uncommitted tracked changes survive the merge advance."""
+        git_ops = merged.git_ops
         # Modify a TRACKED file in project_root (uncommitted) — triggers stash/pop
         (git_ops.project_root / 'README.md').write_text('# work in progress\n')
 
-        result = await self._merge_and_advance(git_ops, 'stash-restore', 'merged.py', 'merged = True\n')
+        result = await self._advance(merged)
         assert result.result == 'advanced'
 
         # Merged file should be in working tree
-        assert (git_ops.project_root / 'merged.py').exists()
+        assert (git_ops.project_root / merged.facts.file).exists()
         # User's dirty tracked change should survive (stash/pop restored it)
         assert '# work in progress' in (git_ops.project_root / 'README.md').read_text()
 
-    async def test_wip_overlap_blocks_advance(self, git_ops: GitOps):
+    async def test_wip_overlap_blocks_advance(self, copy_merged: CopyMerged):
         """Dirty file overlapping merge diff returns 'wip_overlap' without moving ref."""
+        # The scene merged a change to README.md
+        merge_result = copy_merged(MERGED_README_EDIT_SCENE)
+        git_ops = merge_result.git_ops
         _, main_before, _ = await _run(
             ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
         )
 
         # Create dirty change to README.md in project_root (don't commit)
         (git_ops.project_root / 'README.md').write_text('# Local WIP edit\n')
-
-        # Merge a conflicting change to README.md
-        worktree_info = await git_ops.create_worktree('overlap-readme')
-        (worktree_info.path / 'README.md').write_text('# Merged from branch\n')
-        await git_ops.commit(worktree_info.path, 'Change README on branch')
-        merge_result = await git_ops.merge_to_main(worktree_info.path, 'overlap-readme')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
 
         result = await git_ops.advance_main(merge_result.merge_commit)
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -2169,21 +2223,14 @@ class TestWorkingTreeSync:
         assert hasattr(git_ops, '_last_overlap_files')
         assert 'README.md' in git_ops._last_overlap_files
 
-    async def test_wip_overlap_with_staged_file(self, git_ops: GitOps):
+    async def test_wip_overlap_with_staged_file(self, copy_merged: CopyMerged):
         """Staged change overlapping merge diff returns 'wip_overlap'."""
+        # The scene merged a branch that also modifies README.md
+        merge_result = copy_merged(MERGED_README_EDIT_SCENE)
+        git_ops = merge_result.git_ops
         # Stage a change to README.md
         (git_ops.project_root / 'README.md').write_text('# Local WIP edit\n')
         await _run(['git', 'add', 'README.md'], cwd=git_ops.project_root)
-
-        # Merge a branch that also modifies README.md
-        worktree_info = await git_ops.create_worktree('pop-recovery')
-        (worktree_info.path / 'new_file.py').write_text('x = 1\n')
-        (worktree_info.path / 'README.md').write_text('# Merged from branch\n')
-        await git_ops.commit(worktree_info.path, 'Change files on branch')
-        merge_result = await git_ops.merge_to_main(worktree_info.path, 'pop-recovery')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
 
         result = await git_ops.advance_main(merge_result.merge_commit)
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -2191,16 +2238,9 @@ class TestWorkingTreeSync:
         # Overlap detected before stash — staged README.md overlaps merge diff
         assert result.result == 'wip_overlap'
 
-    async def test_pop_conflict_recovery_via_mock(self, git_ops: GitOps):
+    async def test_pop_conflict_recovery_via_mock(self, merged: Merged):
         """When stash apply fails, advance_main creates recovery branch and returns 'pop_conflict'."""
-        # Create a merge commit
-        worktree_info = await git_ops.create_worktree('pop-mock')
-        (worktree_info.path / 'pop_file.py').write_text('x = 1\n')
-        await git_ops.commit(worktree_info.path, 'Add pop file')
-        merge_result = await git_ops.merge_to_main(worktree_info.path, 'pop-mock')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
+        git_ops, merge_result = merged.git_ops, merged
 
         # Modify a tracked file (not overlapping merge diff) to trigger stash
         (git_ops.project_root / 'README.md').write_text('# WIP edit\n')
@@ -2225,16 +2265,10 @@ class TestWorkingTreeSync:
         assert recovery is not None
         assert recovery.startswith('wip/recovery-')
 
-    async def test_consecutive_advance_after_pop_conflict(self, git_ops: GitOps):
+    async def test_consecutive_advance_after_pop_conflict(self, merged: Merged):
         """After pop_conflict recovery, a subsequent advance_main succeeds normally."""
-        # Merge first file
-        wt1_info = await git_ops.create_worktree('consec-1')
-        (wt1_info.path / 'first.py').write_text('first = True\n')
-        await git_ops.commit(wt1_info.path, 'Add first')
-        merge1 = await git_ops.merge_to_main(wt1_info.path, 'consec-1')
-        assert merge1.success
-        assert merge1.merge_commit is not None
-        assert merge1.merge_worktree is not None
+        # The scene merged the first file
+        git_ops, merge1 = merged.git_ops, merged
 
         # Modify a tracked file so a park is triggered, mock stash apply failure
         (git_ops.project_root / 'README.md').write_text('# WIP edit\n')
@@ -2275,27 +2309,20 @@ class TestWorkingTreeSync:
 
         # Both files should be on main
         _, content, _ = await _run(
-            ['git', 'show', 'main:first.py'], cwd=git_ops.project_root,
+            ['git', 'show', f'main:{merged.facts.file}'], cwd=git_ops.project_root,
         )
-        assert 'first = True' in content
+        assert merged.facts.content.strip() in content
         _, content2, _ = await _run(
             ['git', 'show', 'main:second.py'], cwd=git_ops.project_root,
         )
         assert 'second = True' in content2
 
-    async def test_wip_overlap_disjoint_files_proceeds(self, git_ops: GitOps):
+    async def test_wip_overlap_disjoint_files_proceeds(self, merged: Merged):
         """Dirty file NOT overlapping merge diff proceeds normally."""
-        # Create dirty file in a different path than what will be merged
+        # The scene merged a different file
+        git_ops, merge_result = merged.git_ops, merged
+        # Create dirty file in a different path than what was merged
         (git_ops.project_root / 'wip_unrelated.py').write_text('wip = True\n')
-
-        # Merge a different file
-        worktree_info = await git_ops.create_worktree('disjoint')
-        (worktree_info.path / 'merged_file.py').write_text('merged = True\n')
-        await git_ops.commit(worktree_info.path, 'Add merged file')
-        merge_result = await git_ops.merge_to_main(worktree_info.path, 'disjoint')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
 
         result = await git_ops.advance_main(merge_result.merge_commit)
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -2303,19 +2330,20 @@ class TestWorkingTreeSync:
 
         # Merged file appears on main
         _, content, _ = await _run(
-            ['git', 'show', 'main:merged_file.py'], cwd=git_ops.project_root,
+            ['git', 'show', f'main:{merged.facts.file}'], cwd=git_ops.project_root,
         )
-        assert 'merged = True' in content
+        assert merged.facts.content.strip() in content
 
         # User's dirty file should survive
         assert (git_ops.project_root / 'wip_unrelated.py').exists()
         assert 'wip = True' in (git_ops.project_root / 'wip_unrelated.py').read_text()
 
-    async def test_advance_no_stash_when_clean(self, git_ops: GitOps):
+    async def test_advance_no_stash_when_clean(self, merged: Merged):
         """Clean working tree: no stash, but read-tree still syncs files."""
-        result = await self._merge_and_advance(git_ops, 'clean-sync', 'clean.py', 'clean = True\n')
+        git_ops = merged.git_ops
+        result = await self._advance(merged)
         assert result.result == 'advanced'
-        assert (git_ops.project_root / 'clean.py').exists()
+        assert (git_ops.project_root / merged.facts.file).exists()
 
         # No stash entries should exist
         _, stash_list, _ = await _run(
@@ -2323,8 +2351,10 @@ class TestWorkingTreeSync:
         )
         assert stash_list.strip() == ''
 
-    async def test_advance_skips_sync_when_not_on_main(self, git_ops: GitOps):
+    async def test_advance_skips_sync_when_not_on_main(self, merged: Merged):
         """When project_root is on another branch, working tree is untouched."""
+        # The scene merged a file to main via a worktree from main
+        git_ops, merge_result = merged.git_ops, merged
         # Switch project_root to a different branch
         await _run(['git', 'checkout', '-b', 'other-branch'], cwd=git_ops.project_root)
 
@@ -2334,40 +2364,23 @@ class TestWorkingTreeSync:
         await _run(['git', 'add', '-A'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Mark README'], cwd=git_ops.project_root)
 
-        # Merge a file to main (via worktree from main)
-        # Need to create worktree from main for the merge to work
-        worktree_info = await git_ops.create_worktree('not-on-main')
-        (worktree_info.path / 'should_not_appear.py').write_text('x = 1\n')
-        await git_ops.commit(worktree_info.path, 'Add file')
-        merge_result = await git_ops.merge_to_main(worktree_info.path, 'not-on-main')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
-
         result = await git_ops.advance_main(merge_result.merge_commit)
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
         assert result.result == 'advanced'
 
         # File should NOT appear in working tree (we're on other-branch)
-        assert not (git_ops.project_root / 'should_not_appear.py').exists()
+        assert not (git_ops.project_root / merged.facts.file).exists()
         # README should be unchanged
         assert (git_ops.project_root / 'README.md').read_text() == marker_content
 
-    async def test_stash_failure_returns_stash_failed(self, git_ops: GitOps):
+    async def test_stash_failure_returns_stash_failed(self, merged: Merged):
         """If git stash create fails, advance_main returns 'stash_failed' without moving the ref."""
+        # The scene holds a merge commit that could be advanced
+        git_ops, merge_result = merged.git_ops, merged
         # Get current main SHA before the attempt
         _, main_before, _ = await _run(
             ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
         )
-
-        # Create a merge commit that could be advanced
-        worktree_info = await git_ops.create_worktree('stash-fail')
-        (worktree_info.path / 'stash_fail.py').write_text('x = 1\n')
-        await git_ops.commit(worktree_info.path, 'Add file')
-        merge_result = await git_ops.merge_to_main(worktree_info.path, 'stash-fail')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
 
         # Make working tree dirty with a TRACKED file (untracked files no longer
         # trigger stash — only tracked modifications do)
@@ -2396,17 +2409,10 @@ class TestWorkingTreeSync:
         )
         assert main_before.strip() == main_after.strip()
 
-    async def test_stash_restored_on_cas_failure(self, git_ops: GitOps):
+    async def test_stash_restored_on_cas_failure(self, merged: Merged):
         """On CAS failure, stash is popped to restore the original working tree."""
-        # Create and merge a file
-        worktree_info = await git_ops.create_worktree('cas-stash')
-        worktree = worktree_info.path
-        (worktree / 'cas_file.py').write_text('cas = True\n')
-        await git_ops.commit(worktree, 'Add file')
-        merge_result = await git_ops.merge_to_main(worktree, 'cas-stash')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
+        # The scene created and merged a file
+        git_ops, merge_result = merged.git_ops, merged
 
         # Make working tree dirty with a TRACKED file modification
         (git_ops.project_root / 'README.md').write_text('# WIP edit\n')
@@ -2415,7 +2421,7 @@ class TestWorkingTreeSync:
         result = await git_ops.advance_main(
             merge_result.merge_commit,
             merge_result.merge_worktree,
-            branch='cas-stash',
+            branch=merged.facts.branch,
             expected_main='0000000000000000000000000000000000000000',
         )
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -2431,7 +2437,7 @@ class TestWorkingTreeSync:
         assert stash_list.strip() == ''
 
     async def test_sync_path_pop_conflict_still_uses_safe_helper(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """After refactor, sync-path pop still returns 'pop_conflict' and leaves tree clean.
 
@@ -2439,14 +2445,8 @@ class TestWorkingTreeSync:
         (merge DID advance), and _detect_unmerged_paths must return [] after
         recovery (proving the helper cleaned the tree).
         """
-        # Create a merge commit
-        wt = await git_ops.create_worktree('sync-safe-helper')
-        (wt.path / 'sync_file.py').write_text('x = 1\n')
-        await git_ops.commit(wt.path, 'Add sync_file')
-        merge_result = await git_ops.merge_to_main(wt.path, 'sync-safe-helper')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
+        # The scene holds a merge commit
+        git_ops, merge_result = merged.git_ops, merged
 
         # Dirty tracked file so a park is created
         (git_ops.project_root / 'README.md').write_text('# WIP sync guard\n')
@@ -2471,21 +2471,15 @@ class TestWorkingTreeSync:
         assert unmerged == [], f'Expected clean tree after recovery, got: {unmerged}'
 
     async def test_cas_failure_pop_conflict_returns_pop_conflict_no_advance(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """When CAS fails AND stash pop conflicts, advance_main returns 'pop_conflict_no_advance'.
 
         Main ref must not move, _last_recovery_branch must be set, and no
         unmerged paths may remain in project_root after the call.
         """
-        # Create a merge commit (adds cas_pop.py — no overlap with README.md)
-        wt = await git_ops.create_worktree('cas-pop-conflict')
-        (wt.path / 'cas_pop.py').write_text('x = 1\n')
-        await git_ops.commit(wt.path, 'Add cas_pop')
-        merge_result = await git_ops.merge_to_main(wt.path, 'cas-pop-conflict')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
+        # The scene's merge commit adds one new file — no overlap with README.md
+        git_ops, merge_result = merged.git_ops, merged
 
         # Dirty tracked file (no overlap with merge diff) so stash is created
         (git_ops.project_root / 'README.md').write_text('# WIP for CAS pop conflict\n')
@@ -2506,8 +2500,9 @@ class TestWorkingTreeSync:
             result = await git_ops.advance_main(
                 merge_result.merge_commit,
                 merge_result.merge_worktree,
-                branch='cas-pop-conflict',
+                branch=merged.facts.branch,
                 expected_main='0' * 40,  # force CAS failure
+
             )
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
@@ -2529,20 +2524,14 @@ class TestWorkingTreeSync:
         assert unmerged == []
 
     async def test_advance_main_halts_on_preexisting_unmerged_state(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """advance_main returns 'unmerged_state' immediately when project_root has UU markers.
 
         No stash must be created and main ref must not advance.
         """
-        # Step 1: prepare a valid merge commit via a clean worktree
-        wt = await git_ops.create_worktree('uu-guard-advance')
-        (wt.path / 'new_feature.py').write_text('feature = True\n')
-        await git_ops.commit(wt.path, 'Add new_feature')
-        merge_result = await git_ops.merge_to_main(wt.path, 'uu-guard-advance')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
+        # Step 1: the scene prepared a valid merge commit via a clean worktree
+        git_ops, merge_result = merged.git_ops, merged
 
         # Record state before injecting UU markers
         _, main_before, _ = await _run(
@@ -2578,7 +2567,7 @@ class TestWorkingTreeSync:
         assert stash_before.strip() == stash_after.strip()
 
     async def test_advance_main_halts_on_preexisting_unmerged_state_speculative_shape(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """advance_main with full speculative-worker call shape returns 'unmerged_state' without stash.
 
@@ -2595,14 +2584,8 @@ class TestWorkingTreeSync:
                 branch=req.branch, max_attempts=..., expected_main=main_sha,
             )
         """
-        # Step 1: prepare a valid merge commit via a clean worktree
-        wt = await git_ops.create_worktree('uu-guard-spec')
-        (wt.path / 'new_spec_feature.py').write_text('spec_feature = True\n')
-        await git_ops.commit(wt.path, 'Add new_spec_feature')
-        merge_result = await git_ops.merge_to_main(wt.path, 'uu-guard-spec')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
+        # Step 1: the scene prepared a valid merge commit via a clean worktree
+        git_ops, merge_result = merged.git_ops, merged
 
         # Record state before injecting UU markers and dirtying the tree
         _, main_before, _ = await _run(
@@ -2645,7 +2628,7 @@ class TestWorkingTreeSync:
             result = await git_ops.advance_main(
                 merge_result.merge_commit,
                 merge_result.merge_worktree,
-                branch='uu-guard-spec',
+                branch=merged.facts.branch,
                 expected_main=main_before.strip(),
             )
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -2684,7 +2667,7 @@ class TestWorkingTreeSync:
         assert stash_before.strip() == stash_after.strip()
 
     async def test_cas_failure_pop_conflict_does_not_cascade_to_stash_failed(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """Full cascade regression guard: after pop_conflict_no_advance the tree is clean.
 
@@ -2694,14 +2677,8 @@ class TestWorkingTreeSync:
            'stash_failed' or 'unmerged_state' — it must succeed normally.
         This proves _safe_restore_park_with_recovery fully cleans the tree.
         """
-        # Setup: create a merge commit
-        wt = await git_ops.create_worktree('cascade-regr')
-        (wt.path / 'cascade.py').write_text('x = 1\n')
-        await git_ops.commit(wt.path, 'Add cascade file')
-        merge_result = await git_ops.merge_to_main(wt.path, 'cascade-regr')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
+        # Setup: the scene holds a merge commit
+        git_ops, merge_result = merged.git_ops, merged
 
         # Dirty a tracked file so advance_main creates a stash
         (git_ops.project_root / 'README.md').write_text('# WIP cascade regression\n')
@@ -2718,7 +2695,7 @@ class TestWorkingTreeSync:
             result1 = await git_ops.advance_main(
                 merge_result.merge_commit,
                 merge_result.merge_worktree,
-                branch='cascade-regr',
+                branch=merged.facts.branch,
                 expected_main='0' * 40,  # force CAS failure
             )
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
@@ -2751,26 +2728,19 @@ class TestWorkingTreeSync:
             f'no mocks, no dirty WIP \u2014 cas_failed indicates an environmental regression)'
         )
 
-    async def test_advance_main_mark_before_update_ref(self, git_repo: Path):
+    async def test_advance_main_mark_before_update_ref(self, copy_merged: CopyMerged):
         """main_gate_mark_command fires immediately before the update-ref CAS call."""
         mark_cmd = 'echo mark-test'
-        mark_ops = GitOps(
-            GitConfig(
+        # The scene holds a merge commit to advance
+        merge_result = copy_merged(
+            config=GitConfig(
                 main_branch='main',
                 branch_prefix='task/',
                 push_after_advance=False,
                 main_gate_mark_command=mark_cmd,
             ),
-            git_repo,
         )
-
-        # Create a merge commit to advance
-        wt = await mark_ops.create_worktree('mark-test-a')
-        (wt.path / 'mark_a.py').write_text('a = 1\n')
-        await mark_ops.commit(wt.path, 'Add mark_a')
-        merge_result = await mark_ops.merge_to_main(wt.path, 'mark-test-a')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
+        mark_ops = merge_result.git_ops
 
         original_run = _run
         recorded: list[tuple[list[str], object]] = []
@@ -2814,14 +2784,9 @@ class TestWorkingTreeSync:
         # Mark runs with cwd=project_root
         assert recorded[mark_idx][1] == mark_ops.project_root
 
-    async def test_advance_main_no_mark_when_unset(self, git_ops: GitOps):
+    async def test_advance_main_no_mark_when_unset(self, merged: Merged):
         """With default git_config (main_gate_mark_command=None), no sh -c call is recorded."""
-        wt = await git_ops.create_worktree('no-mark-test')
-        (wt.path / 'no_mark.py').write_text('x = 0\n')
-        await git_ops.commit(wt.path, 'Add no_mark')
-        merge_result = await git_ops.merge_to_main(wt.path, 'no-mark-test')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
+        git_ops, merge_result = merged.git_ops, merged
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -2841,25 +2806,19 @@ class TestWorkingTreeSync:
             f'Unexpected sh -c call with feature off; recorded: {recorded}'
         )
 
-    async def test_advance_main_mark_runs_per_attempt(self, git_repo: Path):
+    async def test_advance_main_mark_runs_per_attempt(self, copy_merged: CopyMerged):
         """mark command fires once per advance_main invocation (re-runs each attempt)."""
         mark_cmd = 'echo mark-per-attempt'
-        mark_ops = GitOps(
-            GitConfig(
+        # The scene holds the first merge; it is advanced below
+        merge1 = copy_merged(
+            config=GitConfig(
                 main_branch='main',
                 branch_prefix='task/',
                 push_after_advance=False,
                 main_gate_mark_command=mark_cmd,
             ),
-            git_repo,
         )
-
-        # First merge + advance
-        wt1 = await mark_ops.create_worktree('mark-attempt-1')
-        (wt1.path / 'attempt1.py').write_text('a = 1\n')
-        await mark_ops.commit(wt1.path, 'Add attempt1')
-        merge1 = await mark_ops.merge_to_main(wt1.path, 'mark-attempt-1')
-        assert merge1.success and merge1.merge_commit is not None
+        mark_ops = merge1.git_ops
 
         original_run = _run
         all_recorded: list[list[str]] = []
@@ -2898,7 +2857,7 @@ class TestWorkingTreeSync:
         assert marks_first == 1, f'Expected 1 mark in first advance, got {marks_first}'
         assert marks_second == 1, f'Expected 1 mark in second advance, got {marks_second}'
 
-    async def test_advance_main_unmarks_on_cas_failure(self, git_repo: Path):
+    async def test_advance_main_unmarks_on_cas_failure(self, copy_merged: CopyMerged):
         """main_gate_unmark_command fires after a failed update-ref, clearing the sentinel.
 
         Setup:
@@ -2912,24 +2871,17 @@ class TestWorkingTreeSync:
         """
         mark_cmd = 'echo mark-unmark'
         unmark_cmd = 'echo unmark-cleanup'
-        mark_ops = GitOps(
-            GitConfig(
+        # The scene holds a merge commit
+        merge_result = copy_merged(
+            config=GitConfig(
                 main_branch='main',
                 branch_prefix='task/',
                 push_after_advance=False,
                 main_gate_mark_command=mark_cmd,
                 main_gate_unmark_command=unmark_cmd,
             ),
-            git_repo,
         )
-
-        # Create a merge commit
-        wt = await mark_ops.create_worktree('unmark-cas-fail')
-        (wt.path / 'unmark_test.py').write_text('u = 1\n')
-        await mark_ops.commit(wt.path, 'Add unmark_test')
-        merge_result = await mark_ops.merge_to_main(wt.path, 'unmark-cas-fail')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
+        mark_ops = merge_result.git_ops
 
         original_run = _run
         recorded: list[tuple[list[str], object]] = []
@@ -2973,7 +2925,7 @@ class TestWorkingTreeSync:
             f'commands: {commands}'
         )
 
-    async def test_advance_main_no_unmark_on_success(self, git_repo: Path):
+    async def test_advance_main_no_unmark_on_success(self, copy_merged: CopyMerged):
         """unmark command is NOT invoked when update-ref succeeds.
 
         With both mark and unmark configured, a successful advance must fire
@@ -2984,23 +2936,16 @@ class TestWorkingTreeSync:
         """
         mark_cmd = 'echo mark-success-path'
         unmark_cmd = 'echo unmark-should-not-fire'
-        mark_ops = GitOps(
-            GitConfig(
+        merge_result = copy_merged(
+            config=GitConfig(
                 main_branch='main',
                 branch_prefix='task/',
                 push_after_advance=False,
                 main_gate_mark_command=mark_cmd,
                 main_gate_unmark_command=unmark_cmd,
             ),
-            git_repo,
         )
-
-        wt = await mark_ops.create_worktree('no-unmark-success')
-        (wt.path / 'success_test.py').write_text('s = 1\n')
-        await mark_ops.commit(wt.path, 'Add success_test')
-        merge_result = await mark_ops.merge_to_main(wt.path, 'no-unmark-success')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
+        mark_ops = merge_result.git_ops
 
         original_run = _run
         recorded: list[tuple[list[str], object]] = []
@@ -3026,7 +2971,7 @@ class TestWorkingTreeSync:
             f'Unexpected unmark call on success path; commands: {commands}'
         )
 
-    async def test_advance_main_mark_failure_still_advances(self, git_repo: Path):
+    async def test_advance_main_mark_failure_still_advances(self, copy_merged: CopyMerged):
         """A non-zero mark command is best-effort: advance_main continues to
         update-ref and returns 'advanced' even when the mark exits non-zero.
 
@@ -3034,22 +2979,15 @@ class TestWorkingTreeSync:
         the exact failure mode this task was written to prevent (bricking the
         merge queue because the sentinel write failed).
         """
-        mark_ops = GitOps(
-            GitConfig(
+        merge_result = copy_merged(
+            config=GitConfig(
                 main_branch='main',
                 branch_prefix='task/',
                 push_after_advance=False,
                 main_gate_mark_command='exit 1',  # always fails non-zero
             ),
-            git_repo,
         )
-
-        wt = await mark_ops.create_worktree('mark-fail-advance')
-        (wt.path / 'mark_fail.py').write_text('f = 1\n')
-        await mark_ops.commit(wt.path, 'Add mark_fail')
-        merge_result = await mark_ops.merge_to_main(wt.path, 'mark-fail-advance')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
+        mark_ops = merge_result.git_ops
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -3100,10 +3038,17 @@ class TestWorkingTreeSync:
         # file (README.md) — this is the WIP the worker will park.
         (git_ops.project_root / 'README.md').write_text('# worker WIP\n')
 
-        result = await self._merge_and_advance(
-            git_ops, 'human-stash-survives', 'disjoint_merge_file.py', 'merged = True\n',
-        )
+        worktree_info = await git_ops.create_worktree('human-stash-survives')
+        (worktree_info.path / 'disjoint_merge_file.py').write_text('merged = True\n')
+        await git_ops.commit(worktree_info.path, 'Add disjoint_merge_file.py')
+        merge_result = await git_ops.merge_to_main(worktree_info.path, 'human-stash-survives')
+        assert merge_result.success
+        assert merge_result.merge_commit is not None
+        assert merge_result.merge_worktree is not None
+        result = await git_ops.advance_main(merge_result.merge_commit)
+        await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
         assert result.result == 'advanced'
+
 
         # Merged file landed on main
         assert (git_ops.project_root / 'disjoint_merge_file.py').exists()
@@ -3150,14 +3095,13 @@ class TestWorkingTreeSync:
         )
         assert rc != 0, 'MERGE_PARK_REF must not outlive the advances'
 
-    async def test_worker_wip_roundtrips_via_private_ref(self, git_ops: GitOps):
+    async def test_worker_wip_roundtrips_via_private_ref(self, merged: Merged):
         """Worker WIP round-trips exactly via MERGE_PARK_REF, cleaned up afterward."""
+        git_ops = merged.git_ops
         wip_content = '# exact roundtrip content\n'
         (git_ops.project_root / 'README.md').write_text(wip_content)
 
-        result = await self._merge_and_advance(
-            git_ops, 'wip-roundtrip', 'roundtrip_file.py', 'roundtrip = True\n',
-        )
+        result = await self._advance(merged)
         assert result.result == 'advanced'
 
         # WIP content restored EXACTLY
@@ -3177,9 +3121,11 @@ class TestWorkingTreeSync:
         assert stash_list.strip() == ''
 
     async def test_advance_stale_merge_park_ref_halts_without_overwrite(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """A stale MERGE_PARK_REF halts advance_main ('stash_failed') without being overwritten."""
+        # The scene holds a valid merge commit that could be advanced.
+        git_ops, merge_result = merged.git_ops, merged
         _, head_sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_ops.project_root)
         head_sha = head_sha.strip()
 
@@ -3191,15 +3137,6 @@ class TestWorkingTreeSync:
         )
 
         _, main_before, _ = await _run(['git', 'rev-parse', 'main'], cwd=git_ops.project_root)
-
-        # Create a valid merge commit that could be advanced.
-        wt = await git_ops.create_worktree('stale-park-halt')
-        (wt.path / 'stale_park.py').write_text('x = 1\n')
-        await git_ops.commit(wt.path, 'Add stale_park')
-        merge_result = await git_ops.merge_to_main(wt.path, 'stale-park-halt')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
 
         # Dirty a tracked file so the working-tree protection block (and
         # thus the park attempt) is armed.
@@ -3220,7 +3157,7 @@ class TestWorkingTreeSync:
         _, main_after, _ = await _run(['git', 'rev-parse', 'main'], cwd=git_ops.project_root)
         assert main_before.strip() == main_after.strip()
 
-    async def test_stash_failed_captures_dirty_tracked_files(self, git_ops: GitOps):
+    async def test_stash_failed_captures_dirty_tracked_files(self, merged: Merged):
         """When park fails (MergeParkError from a sabotaged `git stash create`),
         advance_main returns 'stash_failed' AND records the dirty TRACKED
         file(s) on the git_ops._last_stash_dirty_files side channel — so
@@ -3229,13 +3166,7 @@ class TestWorkingTreeSync:
         Mirrors the established _last_overlap_files side-channel pattern.
         RED: the attribute is never set today, so the equality check errors.
         """
-        worktree_info = await git_ops.create_worktree('stash-fail-capture')
-        (worktree_info.path / 'stash_fail_capture.py').write_text('x = 1\n')
-        await git_ops.commit(worktree_info.path, 'Add file')
-        merge_result = await git_ops.merge_to_main(worktree_info.path, 'stash-fail-capture')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
+        git_ops, merge_result = merged.git_ops, merged
 
         # Dirty a TRACKED file so the park attempt is armed.
         (git_ops.project_root / 'README.md').write_text('# dirty tracked edit\n')
@@ -3260,13 +3191,14 @@ class TestWorkingTreeSync:
             f'{getattr(git_ops, "_last_stash_dirty_files", "<unset>")!r}'
         )
 
-    async def test_stash_failed_contention_captures_dirty_tracked_files(self, git_ops: GitOps):
+    async def test_stash_failed_contention_captures_dirty_tracked_files(self, merged: Merged):
         """The MergeParkContentionError park-failure path (a stale
         MERGE_PARK_REF) also records the dirty TRACKED file(s) on the
         git_ops._last_stash_dirty_files side channel (task 2758).
 
         RED: the attribute is never set today, so the equality check errors.
         """
+        git_ops, merge_result = merged.git_ops, merged
         _, head_sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_ops.project_root)
         head_sha = head_sha.strip()
 
@@ -3276,13 +3208,6 @@ class TestWorkingTreeSync:
             cwd=git_ops.project_root,
         )
 
-        wt = await git_ops.create_worktree('stale-park-capture')
-        (wt.path / 'stale_park_capture.py').write_text('x = 1\n')
-        await git_ops.commit(wt.path, 'Add stale_park_capture')
-        merge_result = await git_ops.merge_to_main(wt.path, 'stale-park-capture')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
 
         # Dirty a tracked file to arm the park attempt.
         (git_ops.project_root / 'README.md').write_text('# WIP racing a stale park ref\n')
@@ -14871,20 +14796,6 @@ async def _park_lock_reason(git_ops: GitOps, merge_commit: str) -> str:
     return outcome.reason
 
 
-class _MergedNotAdvanced(NamedTuple):
-    """The two already-narrowed fields the stand-off tests need off a merge.
-
-    ``MergeResult.merge_commit``/``merge_worktree`` are declared ``| None``,
-    and pyright does NOT carry a helper's internal ``assert ... is not None``
-    across the return boundary — every caller would see ``str | None`` again.
-    Handing back this pair narrows once, in the helper, instead of making all
-    six call sites re-assert.
-    """
-
-    merge_commit: str
-    merge_worktree: Path
-
-
 @pytest.mark.asyncio
 class TestAdvanceMainIndexLockStandoff:
     """A concurrent `git commit --only <path>` in project_root holds
@@ -14905,25 +14816,8 @@ class TestAdvanceMainIndexLockStandoff:
     write, no park, and the foreign lock left strictly alone.
     """
 
-    @staticmethod
-    async def _make_merge(
-        git_ops: GitOps, branch: str, filename: str,
-    ) -> _MergedNotAdvanced:
-        """Create a mergeable commit on *branch* and merge it, returning its
-        (merge_commit, merge_worktree) pair — merged, but not yet advanced."""
-        worktree_info = await git_ops.create_worktree(branch)
-        (worktree_info.path / filename).write_text('x = 1\n')
-        await git_ops.commit(worktree_info.path, f'Add {filename}')
-        merge_result = await git_ops.merge_to_main(worktree_info.path, branch)
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
-        assert merge_result.merge_worktree is not None
-        return _MergedNotAdvanced(
-            merge_result.merge_commit, merge_result.merge_worktree,
-        )
-
     async def test_held_index_lock_returns_park_lock_contended_not_stash_failed(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """The headline regression: a held foreign index.lock must produce the
         transient `park_lock_contended`, NOT the queue-halting `stash_failed`.
@@ -14933,13 +14827,12 @@ class TestAdvanceMainIndexLockStandoff:
         rc=1/empty-stderr `git stash create` failure is what the gate is
         protecting against.
         """
+        git_ops = merged.git_ops
         _, main_before, _ = await _run(
             ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
         )
 
-        merge_result = await self._make_merge(
-            git_ops, 'lock-standoff', 'lock_standoff.py',
-        )
+        merge_result = merged
 
         # Dirty a TRACKED file so the park would be armed.
         dirty = '# dirty tracked edit racing a concurrent commit --only\n'
@@ -14975,7 +14868,7 @@ class TestAdvanceMainIndexLockStandoff:
         # commit's staged/working state.
         assert (git_ops.project_root / 'README.md').read_text() == dirty
 
-    async def test_foreign_lock_file_is_never_deleted(self, git_ops: GitOps):
+    async def test_foreign_lock_file_is_never_deleted(self, merged: Merged):
         """We stand off; we never break another process's lock.
 
         Deleting a live `git commit --only`'s index.lock would corrupt the
@@ -14983,9 +14876,8 @@ class TestAdvanceMainIndexLockStandoff:
         foreign process owns the index, the only safe action is to touch
         nothing and come back later.
         """
-        merge_result = await self._make_merge(
-            git_ops, 'lock-untouched', 'lock_untouched.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         (git_ops.project_root / 'README.md').write_text('# dirty\n')
         git_ops.config.merge_park_lock_grace_seconds = 0
 
@@ -15006,7 +14898,7 @@ class TestAdvanceMainIndexLockStandoff:
             await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
     async def test_lock_clearing_during_grace_lets_the_merge_land(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """The transient case must LAND, not merely be classified.
 
@@ -15027,9 +14919,8 @@ class TestAdvanceMainIndexLockStandoff:
         is the real on-disk state; only the moment of the (real) unlink is
         made deterministic.
         """
-        merge_result = await self._make_merge(
-            git_ops, 'lock-clears', 'lock_clears.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
 
         wip = '# WIP that must survive the stand-off\n'
         (git_ops.project_root / 'README.md').write_text(wip)
@@ -15089,7 +14980,7 @@ class TestAdvanceMainIndexLockStandoff:
         )
         assert rc != 0, f'expected {MERGE_PARK_REF} to be absent after advance'
 
-    async def test_clean_tree_race_is_gated_too(self, git_ops: GitOps):
+    async def test_clean_tree_race_is_gated_too(self, merged: Merged):
         """The stand-off must key on `is_on_main`, NOT on `dirty_tracked`.
 
         With a CLEAN project_root tree the code skips the park entirely,
@@ -15103,13 +14994,12 @@ class TestAdvanceMainIndexLockStandoff:
         A gate placed inside `if dirty_tracked:` would leave that hole wide
         open, because no park is attempted on this path at all.
         """
+        git_ops = merged.git_ops
         _, main_before, _ = await _run(
             ['git', 'rev-parse', 'main'], cwd=git_ops.project_root,
         )
 
-        merge_result = await self._make_merge(
-            git_ops, 'clean-tree-race', 'clean_tree_race.py',
-        )
+        merge_result = merged
 
         # Deliberately leave project_root free of TRACKED modifications, so
         # advance_main's `dirty_tracked` set is empty and no park is ever
@@ -15152,7 +15042,7 @@ class TestAdvanceMainIndexLockStandoff:
         assert main_before.strip() == main_after.strip()
 
     async def test_lock_appearing_after_the_gate_is_still_transient(
-        self, git_ops: GitOps, tmp_path: Path,
+        self, merged: Merged, tmp_path: Path,
     ):
         """TOCTOU: a lock that appears BETWEEN the gate and `git stash create`
         must still be classified as transient, not halt the queue.
@@ -15162,9 +15052,8 @@ class TestAdvanceMainIndexLockStandoff:
         itself must therefore re-probe on failure and raise
         MergeParkLockContentionError rather than the generic MergeParkError.
         """
-        merge_result = await self._make_merge(
-            git_ops, 'lock-toctou', 'lock_toctou.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         (git_ops.project_root / 'README.md').write_text('# dirty during toctou\n')
         git_ops.config.merge_park_lock_grace_seconds = 0
         git_ops.proc_root = empty_proc_table(tmp_path)
@@ -15291,16 +15180,15 @@ class TestAdvanceMainIndexLockStandoff:
             cwd=git_ops.project_root,
         )
 
-    async def test_stash_failure_without_a_lock_still_halts(self, git_ops: GitOps):
+    async def test_stash_failure_without_a_lock_still_halts(self, merged: Merged):
         """NON-REGRESSION: a genuine park failure with NO index.lock present
         keeps its existing loud queue-halt semantics.
 
         The fix must narrow `stash_failed` to exactly the shared-hygiene
         fault it was meant to report — not weaken it.
         """
-        merge_result = await self._make_merge(
-            git_ops, 'stash-fail-nolock', 'stash_fail_nolock.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         (git_ops.project_root / 'README.md').write_text('# dirty tracked edit\n')
 
         lock_path = git_ops.project_root / '.git' / 'index.lock'
@@ -15328,7 +15216,7 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
     async def test_side_channel_carries_the_age_seen_BEFORE_the_standoff(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """The side channel must report the age observed at the FIRST probe.
 
@@ -15345,9 +15233,8 @@ class TestAdvanceMainIndexLockStandoff:
         LIVE-COMMIT SHAPE: a lock created moments ago, whose holder simply
         outlives the grace.  Its reported age must exclude the stand-off.
         """
-        merge_result = await self._make_merge(
-            git_ops, 'lock-initial-age', 'lock_initial_age.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         (git_ops.project_root / 'README.md').write_text('# dirty for initial age\n')
 
         # A short-but-real grace so the stand-off genuinely runs and the two
@@ -15401,7 +15288,7 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
     async def test_side_channel_reports_a_crashed_leftover_as_old(
-        self, git_ops: GitOps, tmp_path: Path,
+        self, merged: Merged, tmp_path: Path,
     ):
         """CRASHED-LEFTOVER SHAPE: a lock already ancient at the first probe,
         and a complete holder scan that found no git process.
@@ -15413,9 +15300,8 @@ class TestAdvanceMainIndexLockStandoff:
         no holder: whether the host's /proc yields a CONFIRMED scan depends on
         every other process on it (see test_index_lock_liveness.py).
         """
-        merge_result = await self._make_merge(
-            git_ops, 'lock-stale-age', 'lock_stale_age.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         (git_ops.project_root / 'README.md').write_text('# dirty for stale age\n')
 
         git_ops.config.merge_park_lock_grace_seconds = 0
@@ -15447,7 +15333,7 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
     async def test_a_live_commit_in_its_hook_is_named_not_called_a_leftover(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """THE REIFY INCIDENT (task 5229), end to end through the reason.
 
@@ -15457,9 +15343,8 @@ class TestAdvanceMainIndexLockStandoff:
         the lock, and backdating fakes the opposite.  The hour-old shape is
         pinned on a constructed process table below.
         """
-        merge_result = await self._make_merge(
-            git_ops, 'lock-live-holder', 'lock_live_holder.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         (git_ops.project_root / 'README.md').write_text('# a commit in its hook\n')
         git_ops.config.merge_park_lock_grace_seconds = 0
         try:
@@ -15519,14 +15404,13 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
     async def test_an_hour_old_lock_whose_holder_predates_it_is_named_not_called_a_leftover(
-        self, git_ops: GitOps, tmp_path: Path,
+        self, merged: Merged, tmp_path: Path,
     ):
         """THE REIFY SHAPE with an OLD lock: a commit 55 minutes into its
         pre-commit hook.  Its git started before it wrote the lock, so the
         lock's age, however great, never earns `rm -f`."""
-        merge_result = await self._make_merge(
-            git_ops, 'lock-old-holder', 'lock_old_holder.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         git_ops.config.merge_park_lock_grace_seconds = 0
         lock_path = index_lock_written_ago(git_ops.project_root, REIFY_LOCK_AGE_S)
         git_ops.proc_root = _table_holding_one_git_process(
@@ -15548,15 +15432,14 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
     async def test_a_git_process_started_after_an_old_lock_does_not_mask_a_crashed_leftover(
-        self, git_ops: GitOps, tmp_path: Path,
+        self, merged: Merged, tmp_path: Path,
     ):
         """The merge worker's own read-only `git cherry` / `git log` children
         sit in project_root about half the time.  One that started after the
         lock was written cannot have created it, so an hour-old lock nobody
         else holds is still a crashed leftover."""
-        merge_result = await self._make_merge(
-            git_ops, 'lock-later-reader', 'lock_later_reader.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         git_ops.config.merge_park_lock_grace_seconds = 0
         lock_path = index_lock_written_ago(git_ops.project_root, REIFY_LOCK_AGE_S)
         git_ops.proc_root = _table_holding_one_git_process(
@@ -15650,14 +15533,13 @@ class TestAdvanceMainIndexLockStandoff:
         assert unheld.holder_scan is None
 
     async def test_a_short_circuited_deferral_keeps_the_rm_f_advice_when_a_git_process_appears_later(
-        self, git_ops: GitOps, tmp_path: Path,
+        self, merged: Merged, tmp_path: Path,
     ):
         """The stand-off and the reason must judge the SAME scan.  A git
         process that shows up after the scan that skipped the wait would
         otherwise pair "waited 0s" with "wait for that process to exit"."""
-        merge_result = await self._make_merge(
-            git_ops, 'lock-one-scan', 'lock_one_scan.py',
-        )
+        git_ops = merged.git_ops
+        merge_result = merged
         git_ops.config.merge_park_lock_grace_seconds = 0
         git_ops.proc_root = empty_proc_table(tmp_path)
         lock_path = index_lock_written_ago(git_ops.project_root, REIFY_LOCK_AGE_S)
@@ -15715,7 +15597,7 @@ class TestAdvanceMainIndexLockStandoff:
         )
 
     async def test_post_advance_sync_failure_under_a_lock_is_retried(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """The RESIDUAL TOCTOU window at the post-advance tree sync.
 
@@ -15732,10 +15614,9 @@ class TestAdvanceMainIndexLockStandoff:
         already run), so the contract is a bounded stand-off and a RETRY of
         the sync in place.
         """
-        merge_result = await self._make_merge(
-            git_ops, 'sync-retry', 'sync_retry.py',
-        )
-        synced_file = git_ops.project_root / 'sync_retry.py'
+        git_ops = merged.git_ops
+        merge_result = merged
+        synced_file = git_ops.project_root / merged.facts.file
         assert not synced_file.exists(), (
             'the merge commit is not in project_root\'s tree until the '
             'post-advance sync runs — that is what this test measures'
