@@ -642,8 +642,10 @@ def keyword_truncation_end(head: str, end: int) -> int:
     Task 3931 / esc-3805-1. The scoper —
     ``verify_plan.py::scope_prefix_to_keyword``, which
     ``verify._scope_to_keyword`` renders — truncates its matched segment
-    to everything up to and including the first occurrence of the keyword,
-    historically with the BYTE-OFFSET slice ``head[: idx + len(keyword)]``.
+    to everything up to and including the first occurrence of the keyword
+    whenever it does not scope the whole command (it scopes whole only a
+    pytest command ``retargetable_pytest_parse`` accepts), historically with
+    the BYTE-OFFSET slice ``head[: idx + len(keyword)]``.
     That slice cuts mid-token at the ``@`` of a pinned npx package spec, so
     ``npx pyright@1.1.408`` was truncated to ``npx pyright`` BEFORE being
     re-parsed: the pin was destroyed by the truncation, independently of
@@ -1185,6 +1187,14 @@ def parse_config_command(raw: str) -> VerifyCmd:
     if not tokens:
         return VerifyCmd(tool=ToolKind.OPAQUE, raw=raw)
     return _parse_single_segment(raw, tokens)
+
+
+def retargetable_pytest_parse(raw: str) -> VerifyCmd | None:
+    """*raw*'s parse when it is one structured pytest invocation whose targets can be replaced with every flag kept, else None."""
+    parsed = parse_config_command(raw)
+    if parsed.tool is not ToolKind.PYTEST or parsed.raw is not None:
+        return None
+    return parsed
 
 
 _CHAIN_IDENTIFIABLE_TOOLS: tuple[tuple[str, ToolKind], ...] = (

@@ -43,6 +43,7 @@ from orchestrator.verify_cmd import (
     parse_config_command,
     promote_cwd_to_project,
     render,
+    retargetable_pytest_parse,
     scope_to,
     split_chain_tail,
     strip_cwd,
@@ -482,14 +483,17 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     commands; ``verify._scope_to_keyword`` is this function rendered to a
     string.
 
-    Within the matched segment, *raw* is ALWAYS truncated to everything up to
-    and including the first occurrence of *keyword* before being (re-)parsed,
-    regardless of whether the untruncated segment would itself have parsed as
-    one structured command. Any flags trailing the target are therefore
-    dropped: a value-taking flag after the target (e.g. ``'ruff check src/
+    A pytest command that ``verify_cmd.py::retargetable_pytest_parse``
+    accepts is scoped WHOLE: its targets are replaced and every flag is kept,
+    so a module's ``-n auto --dist loadgroup`` reaches each of its scoped runs
+    (task 14032), and every pytest consumer of this function inherits that.
+    Everything else — the ruff and pyright slots, chains, OPAQUE commands and
+    the pytest commands that function refuses — is truncated within the
+    matched segment to everything up to and including the first occurrence of
+    *keyword* before being (re-)parsed, dropping any flags trailing the
+    target: a value-taking flag after the target (e.g. ``'ruff check src/
     --select E'``) would otherwise have its value misread as an extra target
-    by ``scope_to``, so truncating first — not scoping the whole parsed
-    command — is what keeps this safe as well as byte-identical.
+    by ``scope_to``.
 
     A trailing ``&&``-chained clause is decided by the gate, not by that
     truncation. A SIBLING CHECKER (a different tool, no ``cd`` sequencing —
@@ -539,6 +543,9 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     argv-equivalent, not guaranteed byte-identical, to the original string
     (e.g. a ``--directory`` flag renders back as a leading ``cd``).
     """
+    whole = retargetable_pytest_parse(raw) if keyword == 'pytest' else None
+    if whole is not None:
+        return strip_cwd(promote_cwd_to_project(scope_to(whole, files)))
     parsed = parse_config_command(raw)
     unscoped = parsed if parsed.raw is not None else VerifyCmd(tool=parsed.tool, raw=raw)
 

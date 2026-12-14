@@ -3432,7 +3432,7 @@ class TestVersionPinSurvivesPrefixScoping:
     ``test_verify.py::TestVersionPinSurvivesScoping``, which pins the same
     property on ``verify._scope_to_keyword``, this function's rendering.
 
-    Its own docstring states that *raw* "is ALWAYS truncated to everything up
+    Its docstring then stated that *raw* "is ALWAYS truncated to everything up
     to and including the first occurrence of *keyword* before being
     (re-)parsed", and that truncation was the byte-offset slice
     ``retained = head[: idx + len(keyword)]``, so it stripped a version pin.
