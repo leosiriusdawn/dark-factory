@@ -7,6 +7,7 @@ shifts every consumer at once.  Every read here is a public git read.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,11 @@ async def _git(repo: Path, *args: str) -> str:
     rc, out, err = await _run(['git', *args], cwd=repo)
     assert rc == 0, (args, err)
     return out.strip()
+
+
+def _blob_id(content: str) -> str:
+    data = content.encode()
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
 
 
 async def _branches(repo: Path) -> set[str]:
@@ -50,8 +56,8 @@ class TestCreateBranches:
             assert await _git(git_repo, 'rev-parse', f'{branch}^1') == main
             changed = await _git(git_repo, 'diff', '--name-only', main, branch)
             assert changed.splitlines() == [edit.filename], branch
-            _, content, _ = await _run(['git', 'show', f'{branch}:{edit.filename}'], cwd=git_repo)
-            assert content == edit.content, branch
+            blob = await _git(git_repo, 'rev-parse', f'{branch}:{edit.filename}')
+            assert blob == _blob_id(edit.content), branch
             assert await _git(git_repo, 'log', '-1', '--format=%B', branch) == edit.message
 
     async def test_a_named_base_is_the_parent(self, git_repo: Path) -> None:
@@ -111,8 +117,7 @@ class TestCreateBranchEditing:
         assert sha == await _git(git_repo, 'rev-parse', 'task/7')
         assert await _git(git_repo, 'rev-parse', f'{sha}^1') == side
         assert await _git(git_repo, 'log', '-1', '--format=%B', sha) == 'Edit seven.txt in task/7'
-        _, content, _ = await _run(['git', 'show', f'{sha}:seven.txt'], cwd=git_repo)
-        assert content == 'seven\n'
+        assert await _git(git_repo, 'rev-parse', f'{sha}:seven.txt') == _blob_id('seven\n')
         assert await _git(git_repo, 'symbolic-ref', 'HEAD') == 'refs/heads/main'
         assert await _git(git_repo, 'status', '--porcelain') == ''
         assert cost <= 3, f'_create_branch_editing made {cost} git spawns'

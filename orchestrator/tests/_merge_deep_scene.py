@@ -37,7 +37,9 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Sequence
+import tempfile
+import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -320,6 +322,50 @@ class _CapturingEventStore(EventStore):
 # ── git helpers ──────────────────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class BranchEdit:
+    """One branch's single commit: *filename* set to *content*, with *message*."""
+
+    filename: str
+    content: str
+    message: str
+
+
+async def create_branches(
+    repo: Path, edits: Mapping[str, BranchEdit], *, base: str = 'main',
+) -> dict[str, str]:
+    """Create each FULL branch name in *edits* as one commit on *base*; return their SHAs.
+
+    Two git spawns for the whole batch, and HEAD, the index and the working
+    tree are left alone.  The ``for-each-ref`` check comes first because
+    ``fast-import`` silently fast-forwards an existing branch whose tip *base*
+    contains; any existing branch raises before anything is written.
+    """
+    refs = [f'refs/heads/{branch}' for branch in edits]
+    _, listed, _ = await _run(['git', 'for-each-ref', '--format=%(refname)', *refs], cwd=repo)
+    existing = sorted(set(listed.split()) & set(refs))
+    if existing:
+        raise RuntimeError(f'create_branches: branches already exist: {existing}')
+    stamp = f'Test <test@test.com> {int(time.time())} +0000'
+    stream = ''.join(
+        f'commit refs/heads/{branch}\nmark :{mark}\ncommitter {stamp}\n'
+        f'data {len(edit.message.encode())}\n{edit.message}\nfrom {base}\n'
+        f'M 100644 inline {edit.filename}\n'
+        f'data {len(edit.content.encode())}\n{edit.content}\n\n'
+        for mark, (branch, edit) in enumerate(edits.items(), start=1)
+    )
+    with tempfile.TemporaryDirectory() as scratch:
+        marks_file = Path(scratch) / 'marks'
+        rc, _, err = await _run(
+            ['git', 'fast-import', '--quiet', f'--export-marks={marks_file}'],
+            cwd=repo, input_text=stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f'create_branches({list(edits)}): fast-import rc={rc}: {err}')
+        marks = dict(line.split() for line in marks_file.read_text().splitlines())
+    return {branch: marks[f':{mark}'] for mark, branch in enumerate(edits, start=1)}
+
+
 async def _create_branch_editing(
     repo: Path,
     branch_name: str,
@@ -327,18 +373,16 @@ async def _create_branch_editing(
     content: str,
     base_branch: str = 'main',
 ) -> str:
-    """Create a branch that edits *filename* with *content*; return its SHA.
+    """Create a branch off HEAD that edits *filename* with *content*; return its SHA.
 
     Callers pass the FULL prefixed branch name (``'task/101'``), while
-    ``_make_req`` takes the bare suffix (``'101'``).
+    ``_make_req`` takes the bare suffix (``'101'``).  Ends with *base_branch*
+    checked out.
     """
-    await _run(['git', 'checkout', '-b', branch_name], cwd=repo)
-    (repo / filename).write_text(content)
-    await _run(['git', 'add', filename], cwd=repo)
-    await _run(['git', 'commit', '-m', f'Edit {filename} in {branch_name}'], cwd=repo)
-    _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
+    edit = BranchEdit(filename, content, f'Edit {filename} in {branch_name}')
+    shas = await create_branches(repo, {branch_name: edit}, base='HEAD')
     await _run(['git', 'checkout', base_branch], cwd=repo)
-    return sha.strip()
+    return shas[branch_name]
 
 
 async def _rev_parse(cwd: Path, rev: str = 'HEAD') -> str:
