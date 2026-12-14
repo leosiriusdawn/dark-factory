@@ -765,12 +765,14 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     - the range measured the task's own work (the auto-watcher's range checks, not a
       `plan_delivery_unmeasured` record);
     - the plan names the file only as something to run, read or measure, never as something to
-      edit (read every step that mentions it), or the next bullet applies;
-    - a file the plan asks to edit ONLY CONDITIONALLY (for example "adjust a pin only if step N
-      moves the text it greps") qualifies when you show at the branch tip that the condition did
-      not arise: the file's own tests pass unchanged and the file has no diff from main
-      (`git diff --quiet main...task/<id> -- <file>`); precedent esc-13886-3, task 13886,
-      `dashboard/tests/test_tab_escalations.py`, 20 passed at the tip (Leo, 2026-12-14);
+      edit (read every step that mentions it). A file the plan asks to edit ONLY CONDITIONALLY
+      (for example "adjust a pin only if step N moves the text it greps") also qualifies when you
+      show at the branch tip that the condition did not arise (precedent esc-13886-3, task 13886,
+      `dashboard/tests/test_tab_escalations.py`, 20 passed at the tip; Leo, 2026-12-14):
+      - the tests that read or exercise the file (for a test file, the file itself) pass
+        unchanged at the branch tip; this is the evidence that the condition did not arise;
+      - the branch still has not touched the file (`git diff --quiet main...task/<id> -- <file>`),
+        which only re-confirms the block reason and proves nothing on its own;
     - the evidence that no edit was needed is checkable now, for example the lint or suite it
       measures passes at the branch tip.
 
