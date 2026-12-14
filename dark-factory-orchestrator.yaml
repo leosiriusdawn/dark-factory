@@ -1952,6 +1952,16 @@ git:
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "high"
+    # Stage 1's report (plans/verify-result-cache-prd-a7-per-test.md A7.4, A7.21, task 13335):
+    # the defect tables, key figures and observing cost read from the observation store,
+    # run after the observed pass so a lane pass that observed also reports on it. It runs
+    # no test, so it is cheap on every lane pass; it files defect tasks itself, at most
+    # once per 24 hours (--file-every-hours). It is red only when it could not read what
+    # the passes wrote. Removing this entry switches it off.
+    - name: verify-cache-report
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache report --config dark-factory-orchestrator.yaml --file-every-hours 24'
+      cwd: "."
+      fix_task_priority: "medium"
     # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
     # command, writing each green module's recordings to the main checkout's registry.
     # SWITCHED OFF 2026-12-07 by Leo's ruling (task 13119): the recorder records one
