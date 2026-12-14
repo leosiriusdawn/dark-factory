@@ -368,7 +368,7 @@ fire-and-forget follow-up tasks via `submit_task` as they work.
 
 ### 3.3 Scheduler tick
 
-`Scheduler.acquire_next()` runs a **27-phase pipeline** every tick
+`Scheduler.acquire_next()` runs a **28-phase pipeline** every tick
 (`orchestrator/src/orchestrator/scheduler.py`, `_TICK_PHASE_ORDER`):
 
 ```
@@ -378,14 +378,15 @@ delivered_check_gate → queued_work_reads → drain_park_eviction → park_gc �
 stamp_milestone → override_snapshot_gc → compute_priorities → reserve_now →
 override_diff → build_candidates → landed_outbox_gate → already_landed_gate →
 auto_eval_pair_gate → starvation → empty_candidate_gate → psi_gate →
-select_start_first → select_pins → select_timed_gates → select_scored
+select_main_health_fix → select_start_first → select_pins →
+select_timed_gates → select_scored
 ```
 
 The first phase that short-circuits ends the tick early; otherwise
-`select_start_first`/`select_pins`/`select_timed_gates`/`select_scored`
-produce the next `TaskAssignment`. A task whose restored hold waits for a
-start (a rejoin) is started ahead of every pin (OPERATIONS.md §"Start-first
-step"). A deterministic predicate or pure gate whose milestone has
+`select_main_health_fix`/`select_start_first`/`select_pins`/`select_timed_gates`/`select_scored`
+produce the next `TaskAssignment`. The main-health-fix pin is started first,
+then a task whose restored hold waits for a start (a rejoin), ahead of every
+other pin (OPERATIONS.md §"Start-first step"). A deterministic predicate or pure gate whose milestone has
 opened dispatches ahead of the tier-scored candidates
 (`orchestrator/src/orchestrator/timed_gates.py`). A task
 becomes dispatch-eligible only once every dependency gate is satisfied:
