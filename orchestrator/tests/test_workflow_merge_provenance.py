@@ -894,11 +894,11 @@ class TestFinaliseMergedDoneConsumesLandedRow:
             outbox, f.wf.git_ops, f.wf.scheduler,
         )
 
-        assert report['already_done_pruned'] == 0, (
+        assert report.counts['already_done_pruned'] == 0, (
             f'Expected zero RC-3 prunes for a happy-path-completed task; '
             f'got {report!r}'
         )
-        assert report['marked_done'] == 0
+        assert report.counts['marked_done'] == 0
 
     async def test_rejected_done_write_leaves_row_for_reconciler(
         self, tmp_path: Path,
