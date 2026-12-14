@@ -22,6 +22,7 @@ from shared.project_layout import (
     MARKUP_GUARD_JOURNAL_RELPATH,
     USAGE_ACCOUNTS_FILE_ENV,
     USAGE_ACCOUNTS_RELPATH,
+    VERIFY_LOGS_RELPATH,
     CheckoutRootError,
     agent_transcripts_dir,
     default_project_root,
@@ -83,6 +84,15 @@ class TestStoreLocators:
 
     def test_verify_logs_dir(self, root: str | Path) -> None:
         assert verify_logs_dir(root) == Path(root) / 'data' / 'verify-logs'
+        assert verify_logs_dir(root) == Path(root) / VERIFY_LOGS_RELPATH
+        assert VERIFY_LOGS_RELPATH == 'data/verify-logs'
+        assert 'VERIFY_LOGS_RELPATH' in shared.project_layout.__all__
+
+    def test_verify_logs_dir_reads_its_relpath_at_call_time(
+        self, root: str | Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(shared.project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
+        assert verify_logs_dir(root) == Path(root) / 'data' / 'relocated-verify-logs'
 
     @pytest.mark.parametrize(('locator', 'name'), _ORCHESTRATOR_STORES)
     def test_orchestrator_store(self, root: str | Path, locator, name: str) -> None:
