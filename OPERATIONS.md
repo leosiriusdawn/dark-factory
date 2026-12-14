@@ -3017,6 +3017,11 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
 - **`ru`**: unreachable (`kind` `transport`): the ssh client itself failed
   (rc 255), or a push could not connect to the host or lost it mid-push (a
   laptop going to sleep). Re-probed by `ssh <host> true`; a pass re-admits it.
+  Its L1 is category `verify_host_unreachable`, sentinel
+  `__verify_host_unreachable__<host>`, filed once the host has benched 3
+  consecutive times or stayed out for 600 s
+  (`verify_host_unreachable_escalate_after_n` / `_secs`), and resolved on
+  re-admission.
 - **`skew`**: reached, but it could not run this dispatcher's gate, or a
   verify there produced no usable verdict (`kind` is `gate`, `unparseable`,
   `no_verdict` or `wire_shape`); a push the host refused, a push still
@@ -3028,11 +3033,7 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   identities (`code_sha` and wire fingerprint, local and remote) in
   `identity`. Its L1 is category `verify_host_skew`, sentinel
   `__verify_host_skew__<host>` (the deployed commit is in its detail), and is
-  resolved on re-admission. When a restarted orchestrator's merge worker
-  starts, it resolves the skew L1s its predecessor left open for every host
-  in its `verify_runners` config. A host no longer in this project's runner
-  list is not covered, whether the host was dropped from the roster or only
-  this project's entry under it was removed.
+  resolved on re-admission.
 - **`power`** (task 9050): reached, but its battery (BAT* only, never AC
   online) reads Discharging below `verify_host_battery.floor_percent`
   (default 40), checked on every reprobe sweep. It takes no new task or merge
@@ -3054,6 +3055,16 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
 - **`divergence`**: held after the land-time cross-check found a local/remote
   verdict divergence (the drift check never benches a host). It has no stored
   reason today and is cleared only by an operator.
+
+A restart clears every bench. So when a restarted orchestrator's merge worker
+starts, it resolves the unreachability and skew L1s, and any L2 promoted from
+them, that its predecessor left open for every host in its `verify_runners`
+config (task 7275). The resolution names the restart, and no
+`verify_host_recovered` event is emitted, since nothing observed the host
+recover. If the host is still unreachable or skewed, this process benches it
+again and files a fresh L1 on the usual ladder. A host no longer in this
+project's runner list is not covered, whether the host was dropped from the
+roster or only this project's entry under it was removed.
 
 A skew bench is **sticky** once a host benches a second time on the same
 deployed commit after a passing probe: it is then never re-probed or
