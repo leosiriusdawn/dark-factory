@@ -6377,9 +6377,8 @@ class SpeculativeMergeWorker:
 
         The harness calls it before the first merge (task 6670) so a task-path
         bench lands on a managed host, with the unreachability thresholds read
-        from *config*, and ``task_held_by`` shows in the snapshot.  The train
-        and docs-landing hosts and test scenes call it too.  Idempotent; it
-        forwards to :meth:`_ensure_host_allocator`.
+        from *config*, and ``task_held_by`` shows in the snapshot.  Idempotent;
+        it forwards to :meth:`_ensure_host_allocator`.
         """
         return self._ensure_host_allocator(config)
 
