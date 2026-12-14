@@ -448,6 +448,87 @@ class TestIdentityChanged:
         assert report.document['standing']['task_link'] == 'identity_unmatched'
 
 
+def _outcomes(sweeper: Sweeper, key: ClaimKey) -> list[WriteOutcome]:
+    return [row.outcome for row in sweeper.ledger.write_rows(key)]
+
+
+class TestUnlandedOvertakenWrite:
+    """An overtaken verdict a writing run tried to write, and whose amendment did not land, stays pending."""
+
+    @pytest.mark.defect('followup:12466:failed-write-retry')
+    @pytest.mark.asyncio
+    async def test_a_failed_write_is_written_on_the_next_run(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        calibration = sweeper.matching_record(WRITING)
+
+        first = await sweeper.run(config=WRITING, calibration=calibration, failing_tool='add_memory')
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED]
+        assert not first.complete
+
+        asker = ScriptedAsker()
+        second = await sweeper.run(
+            config=WRITING, asker=asker, calibration=calibration, now=NOW + timedelta(days=1),
+        )
+
+        assert asker.shards == []
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.WRITTEN]
+        [amendment] = harness.mem0.added
+        assert harness.payload(amendment)['data'] == SENTENCE
+        assert second.complete
+        [retried] = second.document['retried']
+        assert (retried['note_id'], retried['kind'], retried['subject']) == (
+            key.note_id, 'task_link', key.subject,
+        )
+        assert retried['write']['outcome'] == 'written'
+
+    @pytest.mark.defect('followup:12466:failed-write-retry')
+    @pytest.mark.asyncio
+    async def test_a_withheld_write_is_written_once_its_identity_is_calibrated(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        await sweeper.run(config=WRITING, calibration=sweeper.foreign_record())
+        assert _outcomes(sweeper, key) == [WriteOutcome.WITHHELD]
+
+        await sweeper.run(config=WRITING, calibration=sweeper.foreign_record(), now=NOW + timedelta(days=1))
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.WITHHELD]
+        assert harness.mem0.added == []
+
+        asker = ScriptedAsker()
+        await sweeper.run(
+            config=WRITING, asker=asker, calibration=sweeper.matching_record(WRITING),
+            now=NOW + timedelta(days=2),
+        )
+
+        assert asker.shards == []
+        assert _outcomes(sweeper, key) == [WriteOutcome.WITHHELD, WriteOutcome.WRITTEN]
+        assert len(harness.mem0.added) == 1
+
+    @pytest.mark.defect('followup:12466:failed-write-retry')
+    @pytest.mark.asyncio
+    async def test_a_stale_input_write_is_judged_again(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        calibration = sweeper.matching_record(WRITING)
+        rewriting = ScriptedAsker(
+            during=lambda: harness.rewrite_note(key.note_id, 'The merge lane waits on a new blocker.'),
+        )
+
+        await sweeper.run(config=WRITING, asker=rewriting, calibration=calibration)
+
+        [row] = sweeper.ledger.write_rows(key)
+        assert row.outcome is WriteOutcome.STALE_INPUT
+        assert 'note_sha256' in row.detail
+
+        asker = ScriptedAsker()
+        second = await sweeper.run(
+            config=WRITING, asker=asker, calibration=calibration, now=NOW + timedelta(days=1),
+        )
+
+        assert len(asker.items) == 1
+        assert [judgment.key for judgment in sweeper.ledger.run_judgments(second.run_id)] == [key]
+        assert _outcomes(sweeper, key) == [WriteOutcome.STALE_INPUT, WriteOutcome.WRITTEN]
+
+
 class TestRunRecord:
     @pytest.mark.asyncio
     async def test_the_report_records_when_the_run_finished(self, harness, sweeper):
