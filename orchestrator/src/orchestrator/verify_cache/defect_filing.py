@@ -809,25 +809,65 @@ class _Lookup:
 
 
 async def _look_up(server: _TaskServer, keys: Sequence[str]) -> _Lookup:
-    """The tasks carrying each key, from one find_tasks_by_metadata per key (a probe when none)."""
-    queries: list[tuple[str | None, dict[str, Any]]] = (
-        [(key, {'key': KEY_FIELD, 'value': key}) for key in keys]
-        or [(None, {'key': KEY_FIELD, 'limit': 1})]
-    )
-    answers = await server.call_each('find_tasks_by_metadata', [query for _key, query in queries])
-    found: dict[str, tuple[_Carrier, ...]] = {}
-    failures: list[str] = []
-    for (key, _query), answer in zip(queries, answers, strict=True):
+    """The tasks carrying each key, from every page of its find_tasks_by_metadata (one unpaged probe when none)."""
+    if not keys:
+        answer = await server.call('find_tasks_by_metadata', {'key': KEY_FIELD, 'limit': 1})
+        _carriers, failure = _found_carriers(answer)
+        return _Lookup({}, int(answer.delivered), _unanswered_lookups([failure] if failure else [], 1))
+    reads, calls = await _read_every_page(server, keys)
+    found = {read.key: read.carriers for read in reads if read.carriers and read.failure is None}
+    failures = [read.failure for read in reads if read.failure is not None]
+    return _Lookup(found, calls, _unanswered_lookups(failures, len(keys)))
+
+
+def _unanswered_lookups(failures: Sequence[str], asked: int) -> str | None:
+    if not failures:
+        return None
+    return f'{asked - len(failures)} of {asked} lookups answered; first unanswered: {failures[0]}'
+
+
+class _KeyPages(NamedTuple):
+    """One key's lookup so far: its carriers in page order, whether the server has more, and why it failed."""
+
+    key: str
+    carriers: tuple[_Carrier, ...] = ()
+    more: bool = True
+    failure: str | None = None
+
+    def next_query(self) -> dict[str, Any]:
+        return {'key': KEY_FIELD, 'value': self.key, 'offset': len(self.carriers)}
+
+    def after(self, answer: _Answer) -> _KeyPages:
         carriers, failure = _found_carriers(answer)
         if failure is not None:
-            failures.append(failure)
-        elif carriers and key is not None:
-            found[key] = carriers
-    calls = sum(answer.delivered for answer in answers)
-    if failures:
-        answered = len(queries) - len(failures)
-        return _Lookup(found, calls, f'{answered} of {len(queries)} lookups answered; first unanswered: {failures[0]}')
-    return _Lookup(found, calls, None)
+            return self._replace(more=False, failure=failure)
+        more = _has_more(answer.reply)
+        if more and not carriers:
+            return self._replace(more=False, failure=(
+                f'find_tasks_by_metadata for {self.key} said has_more at offset {len(self.carriers)} '
+                'but returned no task'
+            ))
+        return self._replace(carriers=self.carriers + carriers, more=more)
+
+
+async def _read_every_page(server: _TaskServer, keys: Sequence[str]) -> tuple[tuple[_KeyPages, ...], int]:
+    """Each key's lookup read to its last page, in the order of *keys*, and how many answers were delivered."""
+    reads = {key: _KeyPages(key) for key in keys}
+    calls = 0
+    unread = list(keys)
+    while unread:
+        answers = await server.call_each('find_tasks_by_metadata', [reads[key].next_query() for key in unread])
+        calls += sum(answer.delivered for answer in answers)
+        for key, answer in zip(unread, answers, strict=True):
+            reads[key] = reads[key].after(answer)
+        unread = [key for key in unread if reads[key].more]
+    return tuple(reads.values()), calls
+
+
+def _has_more(reply: dict | None) -> bool:
+    """Whether a lookup reply's pagination says more carriers follow; a malformed pagination says not."""
+    pagination = None if reply is None else reply.get('pagination')
+    return isinstance(pagination, dict) and pagination.get('has_more') is True
 
 
 def _found_carriers(answer: _Answer) -> tuple[tuple[_Carrier, ...], str | None]:
@@ -859,7 +899,8 @@ def _keeper(carriers: Sequence[_Carrier], refiles_done: bool) -> str | None:
 
 
 def _superseded(carriers: Sequence[_Carrier]) -> str | None:
-    """The newest done task a re-filed key supersedes: the lookup lists carriers by ascending task id."""
+    """The newest done task a re-filed key supersedes: the lookup's pages, read in full, list carriers by
+    ascending task id."""
     done = [carrier.task_id for carrier in carriers if carrier.status is TaskStatus.DONE]
     return done[-1] if done else None
 
