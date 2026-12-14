@@ -172,6 +172,7 @@ class StubInvoke:
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
+        pytest_record_dir: Path | None = None,
     ) -> AgentResult:
         self.calls.append({'model': model})
         return AgentResult(success=True, output='OK')

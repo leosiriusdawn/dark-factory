@@ -60,6 +60,7 @@ from shared.dependency_ref import DependencyRef
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
+from shared.project_layout import verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
 from shared.task_claimant import compose_claimant_run_id
@@ -82,6 +83,7 @@ from shared.usage_gate import SessionBudgetExhausted as _SessionBudgetExhausted
 from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
 from orchestrator import premise_correction
+from orchestrator.agent_pytest_runs import ingest_record_dir, open_record_dir
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
 from orchestrator.agents.invocation_scope import invocation_scope
@@ -16332,6 +16334,7 @@ class TaskWorkflow:
 
         started_at = datetime.now(UTC).isoformat()
         cancelled = False
+        pytest_record_dir = open_record_dir(cwd) if self.config.record_agent_pytest_runs else None
         try:
             async with self.git_ops.lane_in_use(cwd):
                 system_prompt = self._resolve_role_system_prompt(role, model)
@@ -16395,6 +16398,7 @@ class TaskWorkflow:
                     # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
                     spawn_env=self._build_spawn_env(role),
+                    pytest_record_dir=pytest_record_dir,
                     work_class=task_work_class(
                         project_id=self.config.fused_memory.project_id,
                         task_id=str(self.task_id),
@@ -16477,6 +16481,12 @@ class TaskWorkflow:
                             'session_id': archived_session_id,
                         },
                     )
+            if pytest_record_dir is not None:
+                await asyncio.to_thread(
+                    ingest_record_dir, pytest_record_dir, worktree=cwd, task_id=str(self.task_id),
+                    agent_session_id=archived_session_id, agent_role=role.name,
+                    db_path=verify_outcomes_db(self.config.project_root),
+                )
         completed_at = datetime.now(UTC).isoformat()
         if sandbox_modules is not None:
             # The marker its sandboxed git could not delete; see stale_pick_markers.py.
