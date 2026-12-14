@@ -15,12 +15,14 @@ config there.  Field classification (the task-5295 audit pattern):
   dispatcher's ``verify_task_tests_only_selection``, docs/tests-only-task-selection.md),
   ``merge_screen_manifest`` (the dispatcher's ``merge_screen.manifest``, None
   being its kill switch; replaces the host's either way, task 13954).
+  Each carried config read is a SPEC_CARRIED row, proved by a probe, in
+  ``orchestrator/tests/test_task_verify_config_fidelity.py::TASK_PATH_CONFIG_READS``.
 - IDENTITY: ``attempt_id``, ``task_id``, ``tip_sha`` (the pushed ref's target).
-- HOST-SHAPED, deliberately absent: role (the type is the role), pytest_n /
-  verify_admission_pytest_n, base_sha, every timeout, verify_timeout_retries,
-  concurrent_verify, the nice/cgroup knobs and clock-stop, and the merge-lane
-  only ``merge_screen`` leaves (timeout_secs, chain_timeout_secs,
-  error_streak_alarm).
+- HOST-SHAPED, deliberately absent: role (the type is the role) and base_sha.
+  Every OrchestratorConfig read on the remote task leg that the spec does not
+  carry is classified TASK_NEUTRAL or HOST_DECIDING in
+  ``orchestrator/tests/test_task_verify_config_fidelity.py::TASK_PATH_CONFIG_READS``,
+  the census-guarded single home.
 - COLLAPSED: a per-module ``verify_env`` (``verify.py::_resolve_verify_env``
   merges it per module) or per-module ``scope_cargo`` cannot ride one
   spec-level value, so ``collapsed_module_overrides`` names them and the
