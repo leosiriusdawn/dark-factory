@@ -74,6 +74,7 @@ from orchestrator.verify_cmd import (
     promote_cwd_to_project,
     render,
     reproject,
+    retargetable_pytest_parse,
     scope_to,
     serial_pytest,
     split_and_chain_segments,
@@ -554,6 +555,50 @@ class TestScopeTo:
         cmd = parse_config_command('uv run --project fused-memory pyright fused-memory/')
         scoped = scope_to(cmd, ['fused-memory/tests/test_pyright_gate_probe.py'])
         assert render(scoped) == 'uv run --project fused-memory pyright fused-memory/tests/test_pyright_gate_probe.py'
+
+
+class TestRetargetablePytestParse:
+    """retargetable_pytest_parse(raw): the parse the scoper may retarget with every flag kept, else None (task 14032)."""
+
+    @pytest.mark.parametrize('flag_and_value', [
+        '-r A', '--basetemp tmp', '--color yes', '--durations 10', '--import-mode importlib', '--log-level INFO',
+        '--capture fd',
+    ])
+    def test_a_target_after_an_unbound_flag_is_refused(self, flag_and_value: str):
+        assert retargetable_pytest_parse(f'uv run --project shared pytest tests/ {flag_and_value}') is None
+
+    @pytest.mark.parametrize('raw', [
+        'pytest -n auto tests/',
+        'pytest tests/ --durations=10 --import-mode=importlib',
+        'pytest tests/ -q',
+        'pytest tests/',
+    ])
+    def test_an_unambiguous_command_returns_its_parse(self, raw: str):
+        assert retargetable_pytest_parse(raw) == parse_config_command(raw)
+
+    @pytest.mark.parametrize('raw', [
+        'cd a && uv run pytest tests/ && cd ../b && uv run pytest tests/',
+        'mypy src/',
+    ], ids=['raw-retained-chain', 'opaque'])
+    def test_a_command_with_no_structured_pytest_parse_is_refused(self, raw: str):
+        assert retargetable_pytest_parse(raw) is None
+
+    @pytest.mark.parametrize('flag', [
+        '-c pyproject.toml', '-cpyproject.toml', '--config-file=pyproject.toml', '--rootdir=.', '--rootdir .',
+        '--confcutdir=.', '--ignore=tests/slow', '--ignore-glob=*slow*', '--basetemp=tmp', '--junitxml=out.xml',
+        '--log-file=log.txt', '--cov=src', '--cov-config=.coveragerc', '--cov-report=xml:cov.xml', '--html=r.html',
+    ])
+    def test_a_cwd_shifted_command_with_a_path_valued_flag_is_refused(self, flag: str):
+        assert retargetable_pytest_parse(f'uv run --directory mymod pytest tests/ {flag}') is None
+
+    def test_a_leading_cd_is_a_cwd_shift_too(self):
+        assert retargetable_pytest_parse('cd mymod && uv run pytest tests/ -c pyproject.toml') is None
+
+    def test_a_path_valued_flag_is_kept_with_no_cwd_shift(self):
+        raw = 'uv run --project shared pytest tests/scripts/ --ignore=tests/scripts/slow'
+        parsed = retargetable_pytest_parse(raw)
+        assert parsed == parse_config_command(raw)
+        assert parsed is not None and parsed.base_flags == ('--ignore=tests/scripts/slow',)
 
 
 class TestStripCwd:
