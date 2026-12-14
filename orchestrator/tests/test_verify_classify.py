@@ -3197,6 +3197,43 @@ class TestUvIndexFetchFailureNegatives:
 
     @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
     @pytest.mark.parametrize(
+        ('fetch_link', 'cause_link'),
+        [
+            pytest.param(
+                '├─▶ Failed to fetch: `https://pypi.org/simple/x/`\n',
+                '  ╰─▶ operation timed out\n',
+                id='miette',
+            ),
+            pytest.param(
+                'Caused by: Failed to fetch: `https://pypi.org/simple/x/`\n',
+                '  Caused by: operation timed out\n',
+                id='anyhow',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ('fetch_line_prefix', 'expected_env_transient'),
+        [
+            pytest.param('  ', True, id='uv_indent_control'),
+            pytest.param('INFO uv: ', False, id='text_before_the_fetch_link'),
+        ],
+    )
+    def test_fetch_link_must_start_its_physical_line(
+        self,
+        tool: ToolKind,
+        fetch_link: str,
+        cause_link: str,
+        fetch_line_prefix: str,
+        expected_env_transient: bool,
+    ):
+        """Constructed: a fetch link after other text on its own line is a
+        quote, even when genuine chain links follow it."""
+        output = fetch_line_prefix + fetch_link + cause_link
+        category = _classify(tool, output, 1, False)
+        assert (category == FailureCategory.ENV_TRANSIENT) is expected_env_transient
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
         'text',
         [
             pytest.param(
@@ -3279,6 +3316,30 @@ class TestUvIndexFetchFailureNegatives:
     def test_cargo_failed_verdict_after_the_chain_is_test_failure(self):
         output = INCIDENT_TYPE_LEG_OUTPUT + 'test tests::foo ... FAILED\n'
         assert _classify(ToolKind.CARGO_TEST, output, 1, False) == FailureCategory.TEST_FAILURE
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        ('passed_block_interior', 'expected_env_transient'),
+        [
+            pytest.param([], True, id='no_verdict_control'),
+            pytest.param(
+                [_FAILED_PYTEST_LINE.rstrip('\n')], False, id='failed_line_in_passed_block',
+            ),
+        ],
+    )
+    def test_verdict_veto_reads_the_full_unscoped_output(
+        self, tool: ToolKind, passed_block_interior: list[str], expected_env_transient: bool,
+    ):
+        """The veto reads the FULL output, not guard 3's scoped text: the
+        asymmetry the task-4492 note in `_classify_environmental` calls the
+        safety property. Scoping blanks the PASSED block's FAILED line, so a
+        veto reading `scoped` would let the chain after the block fire."""
+        output = (
+            '\n'.join([_OPEN, *passed_block_interior, _PASS_CLOSE]) + '\n'
+            + INCIDENT_TYPE_LEG_OUTPUT
+        )
+        category = _classify(tool, output, 1, False)
+        assert (category == FailureCategory.ENV_TRANSIENT) is expected_env_transient
 
 
 # ---------------------------------------------------------------------------
