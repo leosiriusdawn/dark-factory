@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _xdist_crash_fixtures import XDIST_Q_TRUNCATED_OUTPUT
@@ -18,6 +19,7 @@ from shared.merge_evidence import (
     CheckKind,
     Evidence,
     FailingChecks,
+    MergeEvidenceDecodeError,
     NoEvidence,
     ScanBlocker,
     VerdictFacts,
@@ -27,11 +29,15 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import tested_tree
-from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, plan_members
+from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
 from orchestrator.merge_lane.observation import (
+    ChainBuild,
+    ChainBuildViolation,
+    MergeObservationRecord,
     VerdictCapture,
     VerdictDeliveredTwice,
     merge_observation_data,
+    read_merge_observation,
     skipped_facts,
     verdict_facts,
 )
@@ -489,3 +495,85 @@ class TestObservationData:
         )
 
         assert data['tree'] is None
+
+
+def _built_on_tree() -> tested_tree.TestedTree:
+    """A tree of one built-on member, then two own members in land order."""
+    return tested_tree.TestedTree('base0', 'root0', (
+        tested_tree.TreeMember('req-0', '10', 'm0', 'tip0', False),
+        tested_tree.TreeMember('req-1', '11', 'm1', 'tip1', True),
+        tested_tree.TreeMember('req-2', '12', 'm2', 'tip2', True),
+    ))
+
+
+def _plan() -> RulePlan:
+    return plan_members(
+        Candidate('req-1', Kind.NEW), [Candidate('req-2', Kind.NEW), Candidate('req-3', Kind.CLEARED)],
+        start_rates(MergeEvidenceConfig()), caps=Caps(max_fresh=12, max_total=24), scanning=True,
+    )
+
+
+class TestReadMergeObservation:
+    _FACTS = VerdictFacts(
+        Evidence.RED, None, FailingChecks(_test_checks(ID_X), complete=True, blocker=None), 12.5, 'local',
+    )
+
+    def _data(self, *, with_tree_and_plan: bool = True) -> dict[str, Any]:
+        return merge_observation_data(
+            observation_id='obs-1', request_id='req-1', merge_commit='m2',
+            tree=_built_on_tree() if with_tree_and_plan else None, facts=self._FACTS,
+            rule_plan=_plan() if with_tree_and_plan else None,
+            chain_build=ChainBuild(reserved=3, built=2, truncated_reason='conflict'),
+        )
+
+    def test_a_row_reads_back_whole(self) -> None:
+        assert read_merge_observation(self._data()) == MergeObservationRecord(
+            observation_id='obs-1', request_id='req-1', merge_commit='m2', tree=_built_on_tree(),
+            facts=self._FACTS, rule_plan=_plan(),
+            chain_build=ChainBuild(reserved=3, built=2, truncated_reason='conflict'),
+        )
+
+    def test_a_row_written_before_the_chain_build_was_recorded_reads_with_none(self) -> None:
+        data = self._data()
+        del data['chain_build']
+
+        assert read_merge_observation(data).chain_build is None
+
+    def test_a_row_without_a_tree_or_a_plan(self) -> None:
+        record = read_merge_observation(self._data(with_tree_and_plan=False))
+
+        assert (record.tree, record.rule_plan) == (None, None)
+
+    def test_a_bad_evidence_is_refused_by_its_path_in_the_row(self) -> None:
+        data = self._data()
+        data['facts'] = {**self._FACTS.to_event_data(), 'evidence': 'maybe'}
+
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_merge_observation(data)
+        assert raised.value.field == 'facts.evidence'
+
+    def test_an_unknown_truncation_reason_is_refused_by_its_path(self) -> None:
+        data = self._data()
+        data['chain_build'] = {'reserved': 3, 'built': 2, 'truncated_reason': 'gremlins'}
+
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_merge_observation(data)
+        assert raised.value.field == 'chain_build.truncated_reason'
+
+
+class TestChainBuild:
+    @pytest.mark.parametrize(('reserved', 'built'), [(2, 3), (1, 0), (0, 0)])
+    def test_refuses_a_build_outside_what_was_reserved(self, reserved: int, built: int) -> None:
+        with pytest.raises(ChainBuildViolation, match=f'reserved={reserved}'):
+            ChainBuild(reserved=reserved, built=built, truncated_reason=None)
+
+    def test_wire_form(self) -> None:
+        build = ChainBuild(reserved=3, built=2, truncated_reason='conflict')
+
+        assert build.to_wire() == {'reserved': 3, 'built': 2, 'truncated_reason': 'conflict'}
+        assert ChainBuild.from_wire(build.to_wire(), 'chain_build') == build
+
+
+class TestOwnMembers:
+    def test_the_own_members_in_land_order_without_the_built_on_ones(self) -> None:
+        assert [m.request_id for m in _built_on_tree().own_members] == ['req-1', 'req-2']
