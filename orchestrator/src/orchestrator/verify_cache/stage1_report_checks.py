@@ -1,7 +1,7 @@
 """The report's two check modes (plans/verify-result-cache-prd-a7-per-test.md A7.10, A7.20).
 
-πR: the newest report run measured every section, the sections awaiting their producer aside; its filing was
-attempted, or an earlier attempt is on record; and F1's last attempt was answered, stayed within its cap and got a
+πR: (1) the newest report run measured every section, the sections awaiting their producer aside; (2) the most
+recent filing attempt's lookup was answered by the task server; and (3) that attempt stayed within its cap and got a
 ticket for every row it submitted. πC: fourteen days have passed since the capstone's anchor and ten usable observed
 passes started since it. Each reads its records and runs nothing: its reasons are lane-inert comments and its last
 line is compact JSON; it exits 0 on pass, os.EX_TEMPFAIL on not yet, 1 when a record cannot be read.
@@ -67,10 +67,11 @@ CHECK_EXITS: Mapping[CheckAnswer, int] = MappingProxyType({
 
 
 class ReportCondition(StrEnum):
-    """πR's three conditions."""
+    """πR's three conditions, in the task's numbering: (1) every section measured, (2) the most recent filing
+    attempt's lookup was answered, (3) that attempt stayed within its cap with every submission ticketed."""
 
     SECTIONS_MEASURED = 'sections measured'
-    FILING_ATTEMPTED = 'filing attempted'
+    LOOKUP_ANSWERED = 'lookup answered'
     ROWS_TICKETED = 'rows ticketed'
 
 
@@ -135,7 +136,7 @@ def report_check(main_checkout: Path) -> CheckFinding:
     unmeasured = () if isinstance(newest, ReportRecordAbsent) else _unmeasured(newest.sections)
     missing = {
         ReportCondition.SECTIONS_MEASURED: _sections_reasons(newest, unmeasured),
-        ReportCondition.FILING_ATTEMPTED: _filing_reasons(newest, attempt),
+        ReportCondition.LOOKUP_ANSWERED: _lookup_reasons(newest, attempt),
         ReportCondition.ROWS_TICKETED: _ticketed_reasons(attempt),
     }
     reasons = tuple(reason for found in missing.values() for reason in found)
@@ -165,11 +166,13 @@ def _sections_reasons(newest: NewestReport | ReportRecordAbsent, unmeasured: Seq
     return tuple(f'section {name} is {newest.sections[name].value}' for name in unmeasured)
 
 
-def _filing_reasons(newest: NewestReport | ReportRecordAbsent, attempt: AttemptRecord | None) -> tuple[str, ...]:
+def _lookup_reasons(newest: NewestReport | ReportRecordAbsent, attempt: AttemptRecord | None) -> tuple[str, ...]:
     if isinstance(newest, NewestReport) and newest.filing.kind is FilingKind.INTERRUPTED:
         return (f'the newest report run {newest.run_id} was interrupted while filing',)
     if attempt is None:
         return ('F1 has no filing attempt by the report on record',)
+    if not attempt.server_answered:
+        return (f'the task server did not answer the last attempt {attempt.run_id}: {attempt.failure}',)
     return ()
 
 
@@ -177,8 +180,6 @@ def _ticketed_reasons(attempt: AttemptRecord | None) -> tuple[str, ...]:
     if attempt is None:
         return ()
     reasons = []
-    if not attempt.server_answered:
-        reasons.append(f'the task server did not answer the last attempt {attempt.run_id}: {attempt.failure}')
     if attempt.submitted > attempt.cap:
         reasons.append(f'the last attempt submitted {attempt.submitted}, over its cap of {attempt.cap}')
     if attempt.unticketed is None:
