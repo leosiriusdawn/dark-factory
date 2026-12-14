@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from _git_fixtures import README_SEED, GitScene, build_repo, copy_scene
+from _git_fixtures import README_SEED, GitScene, copy_scene, seed_repo
 from _seed_script_stubs import seed_default_warm_base
 
 from orchestrator.config import GitConfig
@@ -63,7 +63,7 @@ def write_warm_lane_scripts(root: Path, seed_stub: str = SEED_STUB) -> None:
 
 def build_warm_base(root: Path) -> None:
     """``README_SEED`` committed, plus the default warm base and ``.pool-root`` sentinel."""
-    build_repo(root, README_SEED)
+    seed_repo(root, README_SEED)
     seed_default_warm_base(root)
 
 
