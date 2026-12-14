@@ -44,6 +44,7 @@ import asyncio
 import functools
 import json
 import logging
+import math
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
@@ -665,6 +666,12 @@ _DEFAULT_MODEL_BY_PROVIDER = {
 _DEFAULT_JUDGE_TIMEOUT_SECONDS: float = (
     WriteTriageConfig.model_fields['judge_timeout_seconds'].default
 )
+_DEFAULT_JUDGE_MAX_ATTEMPTS: int = (
+    WriteTriageConfig.model_fields['judge_max_attempts'].default
+)
+_DEFAULT_JUDGE_RETRY_BASE_DELAY_SECONDS: float = (
+    WriteTriageConfig.model_fields['judge_retry_base_delay_seconds'].default
+)
 
 
 def _judge_attr(memory_service: Any, attr: str) -> Any:
@@ -771,6 +778,29 @@ def resolve_judge_timeout(memory_service: Any) -> float:
     if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
         return float(value)
     return _DEFAULT_JUDGE_TIMEOUT_SECONDS
+
+
+def resolve_judge_max_attempts(memory_service: Any) -> int:
+    """Provider calls one judged write may make. Positive ``int`` only.
+
+    A zero count would make no call at all, and ``True`` would read as one
+    attempt with nothing to explain it.
+    """
+    value = _judge_attr(memory_service, 'judge_max_attempts')
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return _DEFAULT_JUDGE_MAX_ATTEMPTS
+
+
+def resolve_judge_retry_base_delay(memory_service: Any) -> float:
+    """The first retry's wait when the upstream names none. Finite and ``>= 0``."""
+    value = _judge_attr(memory_service, 'judge_retry_base_delay_seconds')
+    if (
+        isinstance(value, int | float) and not isinstance(value, bool)
+        and math.isfinite(value) and value >= 0
+    ):
+        return float(value)
+    return _DEFAULT_JUDGE_RETRY_BASE_DELAY_SECONDS
 
 
 def resolve_judge_candidate_count(memory_service: Any) -> int:

@@ -3409,6 +3409,27 @@ class WriteTriageConfig(BaseModel):
             'Task 8521.'
         ),
     )
+    judge_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Provider calls one judged write may make, the first included. Only '
+            'a transient upstream answer is retried: a 5xx, or a 429 naming its '
+            'Retry-After; billing exhaustion never is '
+            '(fused_memory/llm/transient_retry.py::transient_upstream_delay). '
+            '1 restores single-attempt behaviour. Green-tier, read live per '
+            'judged write. Task 13952.'
+        ),
+    )
+    judge_retry_base_delay_seconds: float = Field(
+        default=0.5,
+        ge=0,
+        description=(
+            'The wait before judge retry n is base * 2 ** (n - 1) seconds, '
+            'unless the upstream names its own Retry-After. 0 retries at once. '
+            'Green-tier, read live per judged write. Task 13952.'
+        ),
+    )
     judge_reasoning_effort: JudgeReasoningEffort | None = Field(
         default=None,
         description=(

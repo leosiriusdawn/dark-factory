@@ -170,6 +170,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'write_triage.judge_api_url',
     'write_triage.judge_api_key',
     'write_triage.judge_timeout_seconds',
+    'write_triage.judge_max_attempts',
+    'write_triage.judge_retry_base_delay_seconds',
     'write_triage.judge_candidate_count',
     'write_triage.judge_reasoning_effort',
     'write_triage.judge_field_chars',
