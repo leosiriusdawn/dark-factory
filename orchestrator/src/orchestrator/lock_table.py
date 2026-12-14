@@ -1161,7 +1161,9 @@ class ModuleLockTable:
 
         ``None`` removes the entry (no write when there is none); an empty set
         keeps a keyless entry.  The observer hears every write, including one
-        that leaves the keys as they were.
+        that leaves the keys as they were.  Each mutator settles the task's
+        edges before calling here, so the observer reads the table as the
+        mutator leaves it.
         """
         if keys is None:
             if self._held.pop(task_id, None) is None:
@@ -1230,9 +1232,9 @@ class ModuleLockTable:
         ):
             return False
 
-        self._write_held(task_id, self._held.get(task_id, set()) | set(normalized))
         if named:
             self._edges[task_id] = named
+        self._write_held(task_id, self._held.get(task_id, set()) | set(normalized))
         logger.info(f'Task {task_id} acquired locks: {normalized}')
         return True
 
@@ -1386,9 +1388,9 @@ class ModuleLockTable:
         """
         held = self._held.get(task_id, set())
         kept = held & set(keep)
+        self._edges.pop(task_id, None)
         self._write_held(task_id, kept or None)
         withdrawn = sorted(held - kept)
-        self._edges.pop(task_id, None)
         logger.info(f'Task {task_id} withdrew its acquire: {withdrawn}')
         return withdrawn
 

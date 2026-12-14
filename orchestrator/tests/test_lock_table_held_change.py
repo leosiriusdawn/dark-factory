@@ -7,8 +7,13 @@ keys unchanged too, and never for a call that writes nothing.
 
 from __future__ import annotations
 
-from orchestrator.config import OrchestratorConfig
-from orchestrator.lock_table import ModuleLockTable
+from typing import NamedTuple
+
+import pytest
+
+from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
+from orchestrator.config import EarlyStartConfig, OrchestratorConfig
+from orchestrator.lock_table import Edge, EdgeKind, ModuleLockTable
 
 
 class _Recorder:
@@ -159,6 +164,47 @@ class TestAcquireUncontested:
 
         assert acquisition.acquired == ('b.py',)
         assert recorder.calls == [('t1', frozenset({'a.py', 'b.py'}))]
+
+
+class _EdgeRig(NamedTuple):
+    table: ModuleLockTable
+    seen: list[tuple[str, tuple[Edge, ...]]]
+    edges: tuple[Edge, ...]
+
+
+class TestTheObserverSeesTheTableAfterTheChange:
+    """An observer reading the table hears it settled: a start's edges with its keys, none once they go."""
+
+    @pytest.fixture
+    def rig(self, code_default_config: None) -> _EdgeRig:
+        attempts = AttemptRegister()
+        seen: list[tuple[str, tuple[Edge, ...]]] = []
+        table = ModuleLockTable(
+            OrchestratorConfig(
+                max_per_module=1, lock_depth=12, early_start=EarlyStartConfig(enabled=True),
+            ),
+            attempts=attempts,
+            on_held_change=lambda task_id, _keys: seen.append((task_id, table.built_on_of(task_id))),
+        )
+        sealed = attempts.create('S', AttemptOrigin.CLAIM)
+        assert table.try_acquire('S', ['s.py'])
+        attempts.seal(sealed)
+        edges = (Edge(attempts.create('N', AttemptOrigin.CLAIM), sealed, EdgeKind.LOCK),)
+        assert table.try_acquire('N', ['n.py'], edges=edges)
+        return _EdgeRig(table, seen, edges)
+
+    def test_an_acquire_built_on_a_start_is_heard_with_its_edges(self, rig: _EdgeRig) -> None:
+        assert rig.seen[-1] == ('N', rig.edges)
+
+    def test_a_withdrawn_acquire_is_heard_without_them(self, rig: _EdgeRig) -> None:
+        assert rig.table.withdraw_acquire('N') == ['n.py']
+
+        assert rig.seen[-1] == ('N', ())
+
+    def test_a_release_is_heard_without_them(self, rig: _EdgeRig) -> None:
+        assert rig.table.release('N') == ['n.py']
+
+        assert rig.seen[-1] == ('N', ())
 
 
 def test_a_table_built_without_an_observer_behaves_as_before() -> None:
