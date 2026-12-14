@@ -4,14 +4,17 @@ Section 1 drives the pure transform ``verify_cmd.override_ini_literal_worker_cou
 and its predicate ``verify_cmd.positive_worker_count`` through verify_cmd's
 public seam only. Section 2 drives the wiring through ``run_verification``
 with ``_run_cmd`` spied, against a fixture worktree whose ``pyproject.toml``
-addopts each case chooses, at both the unsegmented and the segmented test-leg
-site. Assertions read argv TOKENS (``_verify_leg_argv.inner_pytest_argv``),
-never substrings.
+addopts each case chooses: at the unsegmented and the segmented test-leg
+site, and through ``merge_lane.history_leg.HistoryLegRunner`` for the
+history leg, an unsegmented ``&&`` chain re-pinned per segment. Assertions
+read argv TOKENS (``_verify_leg_argv``), never substrings.
 """
 
 from __future__ import annotations
 
 import shlex
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import patch
@@ -19,9 +22,10 @@ from unittest.mock import patch
 import pytest
 from _orch_helpers import admission_leg_for_cmd, admission_module_config
 from _serial_recovery_helpers import pyproject_with_addopts
-from _verify_leg_argv import inner_pytest_argv
+from _verify_leg_argv import inner_command, inner_pytest_argv
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.merge_lane.history_leg import HistoryLegRunner
 from orchestrator.verify import run_verification
 from orchestrator.verify_cmd import (
     applied_worker_count,
@@ -29,8 +33,10 @@ from orchestrator.verify_cmd import (
     parse_config_command,
     positive_worker_count,
     render,
+    split_and_chain_segments,
     worker_count_values,
 )
+from orchestrator.verify_runner import build_merge_verify_spec
 
 pytestmark = pytest.mark.medium
 
@@ -64,9 +70,6 @@ class TestOverrideIniLiteralWorkerCount:
             pytest.param('pytest --numprocesses=4 tests/', LITERAL_INI, '16', id='argv-numprocesses-eq'),
             pytest.param('pytest -n4 tests/', LITERAL_INI, '16', id='argv-n-attached'),
             pytest.param('pytest -p no:xdist tests/', LITERAL_INI, '16', id='argv-forced-serial'),
-            pytest.param(
-                'cd a && pytest tests/ && cd b && pytest tests/', LITERAL_INI, '16', id='raw-chain'
-            ),
             pytest.param('ruff check .', LITERAL_INI, '16', id='not-pytest'),
             pytest.param('pytest tests/', LITERAL_INI, '', id='n-empty'),
             pytest.param('pytest tests/', LITERAL_INI, 'auto', id='n-auto'),
@@ -79,6 +82,12 @@ class TestOverrideIniLiteralWorkerCount:
         cmd = parse_config_command(command)
 
         assert override_ini_literal_worker_count(cmd, ini_addopts, n) is cmd
+
+    def test_a_chain_is_never_blanket_pinned(self):
+        """One addopts set cannot describe a chain, and a blanket append would parallelise its ruled-serial segments; chains are re-pinned per segment by orchestrator/src/orchestrator/verify_worker_pin.py::pin_ini_literal_worker_count."""
+        cmd = parse_config_command('cd a && pytest tests/ && cd b && pytest tests/')
+
+        assert override_ini_literal_worker_count(cmd, LITERAL_INI, '16') is cmd
 
 
 class TestPositiveWorkerCount:
@@ -99,6 +108,30 @@ _SERIAL_ADDOPTS = ('-m', 'not slow')
 _SEGMENTED_CHAIN = 'cd a && pytest tests/ && cd ../b && pytest tests/'
 
 
+def _admission_config(worktree: Path, verify_env: dict[str, str]) -> OrchestratorConfig:
+    return OrchestratorConfig(
+        verify_admission_enabled=True,
+        verify_admission_slots_dir=str(worktree.parent / 'slots'),
+        verify_admission_task_slots=1,
+        verify_admission_pytest_n='8',
+        verify_env=verify_env,
+    )
+
+
+@contextmanager
+def _spawned_test_legs() -> Iterator[list[tuple[str, Path]]]:
+    """Each test-leg subprocess verify spawns inside the block: its whole command and cwd."""
+    spawned: list[tuple[str, Path]] = []
+
+    async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+        if admission_leg_for_cmd(cmd) == 'test':
+            spawned.append((cmd, Path(cwd)))
+        return 0, '', False
+
+    with patch('orchestrator.verify._run_cmd', side_effect=spy_run_cmd):
+        yield spawned
+
+
 async def _captured_test_legs(
     worktree: Path,
     *,
@@ -108,35 +141,17 @@ async def _captured_test_legs(
     **run_kwargs: Any,
 ) -> list[tuple[Path, list[str]]]:
     """Each test-leg subprocess ``run_verification`` spawns: its cwd and inner pytest argv."""
-    config = OrchestratorConfig(
-        verify_admission_enabled=True,
-        verify_admission_slots_dir=str(worktree.parent / 'slots'),
-        verify_admission_task_slots=1,
-        verify_admission_pytest_n='8',
-        verify_env=verify_env,
-    )
-    captured: list[tuple[str, Path]] = []
-
-    async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
-        captured.append((cmd, Path(cwd)))
-        return 0, '', False
-
-    with patch('orchestrator.verify._run_cmd', side_effect=spy_run_cmd):
+    with _spawned_test_legs() as spawned:
         await run_verification(
             worktree=worktree,
-            config=config,
+            config=_admission_config(worktree, verify_env),
             module_config=module_config,
             role=role,
             attempt_id=None,
             **run_kwargs,
         )
-    legs = [
-        (cwd, inner_pytest_argv(cmd))
-        for cmd, cwd in captured
-        if admission_leg_for_cmd(cmd) == 'test'
-    ]
-    assert legs, f'no test leg captured for role={role!r}: {captured!r}'
-    return legs
+    assert spawned, f'no test leg captured for role={role!r}'
+    return [(cwd, inner_pytest_argv(cmd)) for cmd, cwd in spawned]
 
 
 async def _test_leg_argv(
@@ -232,3 +247,33 @@ class TestMergeReEnforcesTheKnobOverAnIniLiteral:
         assert sorted(cwd.name for cwd, _ in legs) == ['a', 'b'], legs
         for cwd, tokens in legs:
             assert applied_worker_count(tokens) == '16', (cwd, tokens)
+
+    @pytest.mark.defect('review:3589:f1ca18d5b478')
+    async def test_merge_history_leg_re_pins_each_ini_literal_segment(self, tmp_path):
+        worktree = tmp_path / 'wt'
+        members = {'lit': _LITERAL_ADDOPTS, 'auto': _AUTO_ADDOPTS, 'serial': _SERIAL_ADDOPTS}
+        for member, addopts in members.items():
+            (worktree / member).mkdir(parents=True)
+            (worktree / member / 'pyproject.toml').write_text(pyproject_with_addopts(addopts))
+        chain = ' && '.join(
+            f"uv run --directory {member} pytest tests/ -m 'reads_git_history and not large' "
+            '--tb=short -q --timeout=300'
+            for member in members
+        )
+        config = _admission_config(worktree, _MERGE_KNOB)
+        runner = HistoryLegRunner(
+            worktree, config, chain, task_id='t-3589', archive_root=tmp_path / 'logs',
+        )
+
+        with _spawned_test_legs() as spawned:
+            await runner.run_merge_verify('a' * 40, build_merge_verify_spec(config, [], None))
+
+        [(spawned_cmd, _)] = spawned
+        segments = split_and_chain_segments(inner_command(spawned_cmd))
+        original = split_and_chain_segments(chain)
+        assert segments is not None and original is not None, spawned_cmd
+        assert len(segments) == 3, segments
+        lit, auto, serial = segments
+        assert applied_worker_count(shlex.split(lit.command)) == '16', lit.command
+        assert auto.command == original[1].command, auto.command
+        assert serial.command == original[2].command, serial.command

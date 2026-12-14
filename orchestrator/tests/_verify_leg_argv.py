@@ -10,7 +10,7 @@ the wrapper's own ``nice -n 15`` even if no worker count reached pytest, and
 fails spuriously off ``nice -n 5`` for a leg that carries none.
 
 ``shlex.split(...)[-1]`` recovers one layer: the quoted inner command is the
-final token of the wrapped form. ``inner_pytest_argv`` LOOPS rather than
+final token of the wrapped form. ``inner_command`` LOOPS rather than
 unwrapping once, because verify.py can nest two layers — ``_govern_cpu_str``
 wraps as ``<governed exec> -- /bin/bash -c '<cmd>'`` and the nice tier then
 wraps THAT again. (``_resolve_governed_exec_path`` returns None for a tmp
@@ -33,12 +33,8 @@ import shlex
 MAX_UNWRAP_DEPTH = 8
 
 
-def inner_pytest_argv(cmd: str) -> list[str]:
-    """pytest's own argv inside verify's ``<wrapper> /bin/bash -c '<cmd>'`` layers.
-
-    Asserts the result names ``pytest`` and ``tests/``: without that positive
-    control, a negative ``-n`` assertion passes vacuously against a wrapper.
-    """
+def inner_command(cmd: str) -> str:
+    """The command string inside verify's ``<wrapper> /bin/bash -c '<cmd>'`` layers."""
     inner = cmd
     for _ in range(MAX_UNWRAP_DEPTH):
         if '/bin/bash -c ' not in inner:
@@ -47,7 +43,16 @@ def inner_pytest_argv(cmd: str) -> list[str]:
         if unwrapped == inner:
             break
         inner = unwrapped
-    tokens = shlex.split(inner)
+    return inner
+
+
+def inner_pytest_argv(cmd: str) -> list[str]:
+    """pytest's own argv inside verify's ``<wrapper> /bin/bash -c '<cmd>'`` layers.
+
+    Asserts the result names ``pytest`` and ``tests/``: without that positive
+    control, a negative ``-n`` assertion passes vacuously against a wrapper.
+    """
+    tokens = shlex.split(inner_command(cmd))
     assert 'pytest' in tokens and 'tests/' in tokens, (
         f'unwrap did not recover the pytest argv: got {tokens!r} from {cmd!r}. '
         'Without this positive control a "no -n" assertion passes vacuously '
