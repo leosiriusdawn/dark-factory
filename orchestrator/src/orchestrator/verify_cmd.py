@@ -43,7 +43,7 @@ import bisect
 import posixpath
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
@@ -1014,9 +1014,25 @@ def split_and_chain_segments(raw: str) -> list[ChainSegment] | None:
     root; and any chain yielding fewer than 2 runnable clauses — there is no
     short-circuit to fix in a single command.
     """
-    segments: list[ChainSegment] = []
+    folded = _fold_chain_clauses(raw)
+    if folded is None:
+        return None
+    return [segment for _, segment in folded if segment is not None]
+
+
+def _fold_chain_clauses(raw: str) -> list[tuple[str, ChainSegment | None]] | None:
+    """Every clause of *raw*'s strict `&&` scan, VERBATIM, with its segment.
+
+    A folded literal ``cd`` clause pairs with ``None``. ``'&&'.join`` of the
+    clauses is *raw*. The refusals are ``split_and_chain_segments``'.
+    """
+    clauses = _scan_and_chain(raw, strict=True)
+    if clauses is None:
+        return None
+    folded: list[tuple[str, ChainSegment | None]] = []
+    segment_count = 0
     cwd_rel = '.'
-    for clause in _scan_and_chain(raw, strict=True) or []:
+    for clause in clauses:
         stripped = clause.strip()
         if not stripped:
             return None
@@ -1039,15 +1055,17 @@ def split_and_chain_segments(raw: str) -> list[ChainSegment] | None:
                 # A chain whose accumulated cwd escapes the worktree root is
                 # not something this helper can run safely under `worktree / X`.
                 return None
+            folded.append((clause, None))
             continue
-        segments.append(
-            ChainSegment(cwd_rel=cwd_rel, command=stripped, label=_label_for(cwd_rel, len(segments) + 1)),
+        segment_count += 1
+        folded.append(
+            (clause, ChainSegment(cwd_rel=cwd_rel, command=stripped, label=_label_for(cwd_rel, segment_count))),
         )
-    if len(segments) < 2:
+    if segment_count < 2:
         # Nothing is gained by "segmenting" a single command, and the whole
         # point is running LATER clauses that a red earlier one would skip.
         return None
-    return segments
+    return folded
 
 
 # Leading words that mutate SHELL STATE for every clause AFTER them —
@@ -2216,10 +2234,25 @@ def apply_pytest_numprocesses(cmd: VerifyCmd, n: str) -> VerifyCmd:
     return _append_value_flag(cmd, '-n', n)
 
 
+def ini_literal_governs_worker_count(cmd: VerifyCmd, ini_addopts: Sequence[str]) -> bool:
+    """True when the worker count pytest applies to *cmd* is a positive literal from *ini_addopts*.
+
+    *cmd* must be one structured pytest invocation whose argv names no worker
+    count and is not forced serial.
+    """
+    return (
+        cmd.tool is ToolKind.PYTEST
+        and cmd.raw is None
+        and applied_worker_count(cmd.base_flags) is None
+        and not _is_serial_forced(cmd)
+        and positive_worker_count(applied_worker_count(ini_addopts)) is not None
+    )
+
+
 def override_ini_literal_worker_count(
     cmd: VerifyCmd, ini_addopts: Sequence[str], n: str
 ) -> VerifyCmd:
-    """Pin ``-n <n>`` on argv where the worker count pytest would apply comes from a literal in *ini_addopts*.
+    """Pin ``-n <n>`` on argv where ``ini_literal_governs_worker_count`` holds.
 
     An ini literal beats ``PYTEST_XDIST_AUTO_NUM_WORKERS``, which only feeds
     ``-n auto``, so only a CLI ``-n`` can override it. The role policy lives
@@ -2227,16 +2260,36 @@ def override_ini_literal_worker_count(
     comes back as *cmd* ITSELF, for the caller's ``is`` guard; *n*'s own
     no-ops are ``apply_pytest_numprocesses``'s.
     """
-    if (
-        cmd.tool is not ToolKind.PYTEST
-        or cmd.raw is not None
-        or applied_worker_count(cmd.base_flags) is not None
-        or _is_serial_forced(cmd)
-    ):
-        return cmd
-    if positive_worker_count(applied_worker_count(ini_addopts)) is None:
+    if not ini_literal_governs_worker_count(cmd, ini_addopts):
         return cmd
     return apply_pytest_numprocesses(cmd, n)
+
+
+def apply_pytest_numprocesses_to_segments(
+    raw: str, n: str, selects: Callable[[ChainSegment], bool]
+) -> str:
+    """*raw* with ``-n <n>`` appended to each `&&` segment *selects* picks.
+
+    *raw* comes back unchanged when *n* is ``''`` or ``'auto'``, or when
+    ``split_and_chain_segments`` would refuse it; *selects* is then never
+    called, and it is never offered a folded ``cd`` clause.
+
+    The flag is appended in place and every other byte is kept, so no clause's
+    effect on the clauses after it changes. ``render`` would canonicalise
+    ``uv run --directory X pytest`` to ``cd X && uv run pytest``, which inside
+    a chain moves every later clause's cwd.
+    """
+    if n in {'', 'auto'}:
+        return raw
+    folded = _fold_chain_clauses(raw)
+    if folded is None:
+        return raw
+    return '&&'.join(
+        _append_to_raw_pytest_invocations(clause, f' -n {n}')
+        if segment is not None and selects(segment)
+        else clause
+        for clause, segment in folded
+    )
 
 
 def with_junitxml(cmd: VerifyCmd, junit_path: str) -> VerifyCmd:
