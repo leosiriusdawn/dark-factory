@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from _task_verify_red_scene import (
     FAILING_TEST_FILE,
+    FIXTURE_FILE,
     OTHER_TEST_FILE,
     SOURCE_FILE,
     TASK_ID,
@@ -18,6 +19,7 @@ from _task_verify_red_scene import (
     fix,
     green,
     infra_red,
+    rebase_then_fix,
     red,
 )
 
@@ -139,4 +141,120 @@ class TestTheRedRecord:
         assert done.debugger_invocations == 1
         assert scene.reds() == []
         assert len(scene.greens()) == 1
+        assert _warnings_of_the_refused_emit(caplog)
+
+
+def _split(failing: list[str], other: list[str], non_test: list[str]) -> dict[str, list[str]]:
+    return {'failing_test_files': failing, 'other_test_files': other, 'non_test_files': non_test}
+
+
+class TestTheGreenLink:
+    @pytest.mark.asyncio
+    async def test_the_green_names_the_red_it_followed_and_splits_the_fix(self, scene: TaskVerifyRedScene) -> None:
+        done = await scene.dispatch(
+            [red([f'{FAILING_TEST_FILE}::test_app']), green()],
+            [fix({
+                FAILING_TEST_FILE: 'def test_app():\n    assert 1\n',
+                OTHER_TEST_FILE: 'def test_other():\n    assert 1\n',
+                FIXTURE_FILE: '{"fixed": true}\n',
+                SOURCE_FILE: 'def app():\n    return 2\n',
+            })],
+        )
+
+        assert done.outcome is WorkflowOutcome.DONE
+        [red_row] = scene.reds()
+        [green_row] = scene.greens()
+        [link] = scene.links()
+        assert link.data == {
+            'green_event_id': green_row.id,
+            'red_event_id': red_row.id,
+            'red_sha': done.verify_calls[0].sha,
+            'green_sha': done.verify_calls[1].sha,
+            'changed_files': _split([FAILING_TEST_FILE], [FIXTURE_FILE, OTHER_TEST_FILE], [SOURCE_FILE]),
+        }
+
+    @pytest.mark.asyncio
+    async def test_after_two_reds_the_green_names_the_latest(self, scene: TaskVerifyRedScene) -> None:
+        await scene.dispatch(
+            [red(_FAILING[:1]), red(_FAILING[1:]), green()],
+            [fix({SOURCE_FILE: 'try 1\n'}), fix({SOURCE_FILE: 'try 2\n'})],
+        )
+
+        [_first, latest] = scene.reds()
+        [link] = scene.links()
+        assert link.data['red_event_id'] == latest.id
+
+    @pytest.mark.asyncio
+    async def test_a_green_after_an_infrastructure_red_at_the_same_tip_changed_nothing(
+        self, scene: TaskVerifyRedScene,
+    ) -> None:
+        done = await scene.dispatch([infra_red('semaphore_timeout'), green()])
+
+        [red_row] = scene.reds()
+        [link] = scene.links()
+        assert link.data['red_event_id'] == red_row.id
+        assert link.data['red_sha'] == link.data['green_sha'] == done.verify_calls[0].sha
+        assert link.data['changed_files'] == _split([], [], [])
+
+    @pytest.mark.asyncio
+    async def test_a_green_with_no_red_links_nothing(self, scene: TaskVerifyRedScene) -> None:
+        await scene.dispatch([green()])
+
+        assert scene.links() == []
+
+    @pytest.mark.asyncio
+    async def test_files_a_rebase_brought_from_main_are_not_counted_as_changed(
+        self, scene: TaskVerifyRedScene,
+    ) -> None:
+        scene.advance_main({'docs/main_only.md': 'main moved on\n'})
+
+        done = await scene.dispatch(
+            [red([f'{FAILING_TEST_FILE}::test_app']), green()],
+            [rebase_then_fix({SOURCE_FILE: 'def app():\n    return 2\n'})],
+        )
+
+        assert done.outcome is WorkflowOutcome.DONE
+        [link] = scene.links()
+        assert link.data['changed_files'] == _split([], [], [SOURCE_FILE])
+
+    @pytest.mark.asyncio
+    async def test_a_green_in_a_later_dispatch_names_the_red_of_an_earlier_one(
+        self, scene: TaskVerifyRedScene,
+    ) -> None:
+        blocked = await scene.dispatch([red(_FAILING)], max_verify_attempts=1)
+        assert blocked.outcome is WorkflowOutcome.BLOCKED
+        scene.commit({SOURCE_FILE: 'def app():\n    return 2\n'}, 'fixed between dispatches')
+
+        done = await scene.dispatch([green()])
+
+        assert done.outcome is WorkflowOutcome.DONE
+        [red_row] = scene.reds()
+        [link] = scene.links()
+        assert link.data['red_event_id'] == red_row.id
+        assert link.run_id != red_row.run_id
+
+    @pytest.mark.asyncio
+    async def test_a_red_already_linked_is_not_linked_again(self, scene: TaskVerifyRedScene) -> None:
+        await scene.dispatch([red(_FAILING), green()], [fix({SOURCE_FILE: 'fixed\n'})])
+        scene.commit({SOURCE_FILE: 'more work\n'}, 'more work after the green')
+
+        done = await scene.dispatch([green()])
+
+        assert done.outcome is WorkflowOutcome.DONE
+        assert len(scene.greens()) == 2
+        assert len(scene.links()) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_store_refusing_the_link_row_leaves_the_verify_loop_standing(
+        self, scene: TaskVerifyRedScene, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            done = await scene.dispatch(
+                [red(_FAILING), green()], [fix({SOURCE_FILE: 'fixed\n'})],
+                refuse_emit=EventType.task_verify_green_after_red,
+            )
+
+        assert done.outcome is WorkflowOutcome.DONE
+        assert len(scene.reds()) == 1
+        assert scene.links() == []
         assert _warnings_of_the_refused_emit(caplog)
