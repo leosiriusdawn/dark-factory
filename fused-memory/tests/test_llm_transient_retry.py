@@ -7,9 +7,16 @@ from __future__ import annotations
 
 import asyncio
 
+import anthropic
+import httpx
+import openai
 import pytest
 
-from fused_memory.llm.transient_retry import Attempted, call_with_retries
+from fused_memory.llm.transient_retry import (
+    Attempted,
+    call_with_retries,
+    transient_upstream_delay,
+)
 
 
 class _Scripted:
@@ -139,3 +146,96 @@ class TestCallWithRetries:
             )
 
         assert attempt.calls == 0
+
+
+_REQUEST = httpx.Request('POST', 'http://h/v1/responses')
+
+
+def _response(
+    status: int, headers: dict[str, str] | None = None, body: object = None,
+) -> httpx.Response:
+    return httpx.Response(
+        status, headers=headers or {}, json=body if body is not None else {}, request=_REQUEST,
+    )
+
+
+def _openai(
+    status: int, headers: dict[str, str] | None = None, body: object = None,
+) -> openai.APIStatusError:
+    error_class = {
+        429: openai.RateLimitError, 500: openai.InternalServerError,
+        502: openai.InternalServerError, 503: openai.InternalServerError,
+    }.get(status, openai.APIStatusError)
+    return error_class(
+        f'status {status}', response=_response(status, headers, body), body=body,
+    )
+
+
+def _anthropic(status: int, headers: dict[str, str] | None = None) -> anthropic.APIStatusError:
+    error_class = (
+        anthropic.InternalServerError if status == 500 else anthropic.APIStatusError
+    )
+    return error_class(f'status {status}', response=_response(status, headers), body=None)
+
+
+def _delay(exc: BaseException, failed_attempts: int = 1) -> float | None:
+    return transient_upstream_delay(exc, failed_attempts, base_delay_seconds=0.5)
+
+
+class TestTransientUpstreamDelay:
+    @pytest.mark.parametrize(('failed', 'expected'), [(1, 0.5), (2, 1.0), (3, 2.0)])
+    def test_a_bare_503_backs_off_exponentially(self, failed: int, expected: float) -> None:
+        assert _delay(_openai(503), failed) == expected
+
+    @pytest.mark.parametrize(
+        'exc', [_anthropic(529), _anthropic(500), _openai(502)],
+        ids=['anthropic-529-overloaded', 'anthropic-500', 'openai-502'],
+    )
+    def test_every_5xx_backs_off_the_same_way(self, exc: BaseException) -> None:
+        assert [_delay(exc, n) for n in (1, 2, 3)] == [0.5, 1.0, 2.0]
+
+    def test_a_5xx_waits_as_long_as_its_retry_after_names(self) -> None:
+        assert _delay(_openai(502, {'retry-after': '1.5'}), 3) == 1.5
+
+    def test_retry_after_ms_is_read_in_milliseconds_and_wins(self) -> None:
+        assert _delay(_openai(503, {'retry-after-ms': '250'})) == 0.25
+        both = {'retry-after-ms': '250', 'retry-after': '9'}
+        assert _delay(_openai(503, both)) == 0.25
+
+    def test_a_429_without_retry_after_is_not_retried(self) -> None:
+        assert _delay(_openai(429)) is None
+
+    def test_a_429_naming_its_retry_after_is_retried_after_it(self) -> None:
+        assert _delay(_openai(429, {'retry-after': '2'})) == 2.0
+
+    @pytest.mark.parametrize('code', ['insufficient_quota', 'usage_limit_reached'])
+    def test_billing_exhaustion_is_never_retried(self, code: str) -> None:
+        body = {'error': {'code': code, 'message': 'used up'}}
+        assert _delay(_openai(429, {'retry-after': '1'}, body)) is None
+
+    def test_an_upstream_that_says_do_not_retry_is_not_retried(self) -> None:
+        assert _delay(_openai(503, {'x-should-retry': 'false'})) is None
+
+    @pytest.mark.parametrize('status', [400, 401, 404, 422])
+    def test_other_4xx_are_not_retried(self, status: int) -> None:
+        assert _delay(_openai(status, {'retry-after': '1'})) is None
+
+    @pytest.mark.parametrize(
+        'exc',
+        [
+            TimeoutError(),
+            openai.APITimeoutError(request=_REQUEST),
+            openai.APIConnectionError(request=_REQUEST),
+            ValueError('not an upstream answer'),
+        ],
+        ids=['TimeoutError', 'APITimeoutError', 'APIConnectionError', 'ValueError'],
+    )
+    def test_anything_but_an_upstream_answer_is_not_retried(self, exc: BaseException) -> None:
+        assert _delay(exc) is None
+
+    @pytest.mark.parametrize(
+        'value', ['Wed, 21 Oct 2026 07:28:00 GMT', 'soon', '-3', 'nan', 'inf'],
+    )
+    def test_an_unusable_retry_after_is_treated_as_absent(self, value: str) -> None:
+        assert _delay(_openai(503, {'retry-after': value}), 2) == 1.0
+        assert _delay(_openai(429, {'retry-after': value})) is None
