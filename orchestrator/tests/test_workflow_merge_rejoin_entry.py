@@ -165,6 +165,8 @@ class TestAStampWithoutItsWorkFallsThroughToTheFullPipeline:
         pytest.param({'tip': NO_TIP}, FallThroughCause.TIP_UNRECORDED, id='no_tip'),
         pytest.param({'tip': 'orphaned'}, FallThroughCause.WORK_MISSING,
                      id='tip_not_in_head'),
+        pytest.param({'tip': 'f' * 40}, FallThroughCause.WORK_UNREADABLE,
+                     id='tip_unreadable'),
     ])
     async def test_it_plans_and_names_the_cause(
         self, scene: _Scene, stamp_args: dict, cause: FallThroughCause,

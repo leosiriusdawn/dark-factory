@@ -62,6 +62,7 @@ class FallThroughCause(enum.StrEnum):
     PLAN_HAS_NO_FILES = 'plan_has_no_files'
     TIP_UNRECORDED = 'tip_unrecorded'
     WORK_MISSING = 'work_missing'
+    WORK_UNREADABLE = 'work_unreadable'
 
 
 @dataclass(frozen=True)

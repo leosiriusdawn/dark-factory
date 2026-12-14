@@ -2695,8 +2695,10 @@ HEAD carries the stamped tip's changes, compared by patch content
 (`git cherry`), not by commit id. So the rebase onto main at the start does
 not hide the work when main has moved. An edit on main inside the context
 lines of one of the task's hunks changes the patch and reads as
-`work_missing`. That errs safe: the full pipeline runs review again. The plan
-is there when `plan.json` lists files. Without either, the full pipeline runs.
+`work_missing`. That errs safe: the full pipeline runs review again. When git
+cannot answer (an unknown tip commit, a missing worktree, a lock or I/O error)
+the cause is `work_unreadable`, and the full pipeline runs too. The plan is
+there when `plan.json` lists files. Without either, the full pipeline runs.
 
 With both, the stamp's kind picks the path:
 
@@ -2712,8 +2714,8 @@ With both, the stamp's kind picks the path:
 **The event.** Each step emits `task_rejoined_merge` with `step`:
 `stamped` (the owner wrote the stamp), `entered_merge_phase`,
 `repair_then_merge`, or `fell_through` with a `cause` of `no_plan`,
-`plan_has_no_files`, `tip_unrecorded` (the stamp carries no tip) or
-`work_missing`.
+`plan_has_no_files`, `tip_unrecorded` (the stamp carries no tip),
+`work_missing` or `work_unreadable`.
 
 To follow a `repair_then_merge`, look for the task's `post_merge_verify` L0
 and the steward's resolution of it, then for the one fresh merge request the

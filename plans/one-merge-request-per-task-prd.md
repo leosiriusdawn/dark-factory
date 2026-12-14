@@ -409,7 +409,8 @@ needed rebase (stored as `content_conflict`) enter the merge phase directly
 (`git_ops.py::GitOps.head_carries_changes_of`), so the start-time rebase onto a moved main no longer
 reads as missing work. That is safe because the stamp is consumed fail-closed before any path is
 chosen (task 10216), so a stamp a start reads has never been acted on. The fall-through causes as built
-are `no_plan`, `plan_has_no_files`, `tip_unrecorded` and `work_missing`. The event's steps are
+are `no_plan`, `plan_has_no_files`, `tip_unrecorded`, `work_missing` and `work_unreadable` (git could
+not answer whether HEAD carries the tip). The event's steps are
 `stamped`, `entered_merge_phase`, `repair_then_merge` and `fell_through`. A started task closes its
 rejoin-wait L1 (`rejoin_wait.py::close_wait_alarms`) once its stamp consume lands. For red verify
 only, this supersedes "No outcome is serialized into the stamp and no new failure-handling entry

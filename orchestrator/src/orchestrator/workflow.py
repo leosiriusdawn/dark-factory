@@ -4602,7 +4602,10 @@ class TaskWorkflow:
         assert self.worktree is not None
         if stamp.tip is None:
             return FallThroughCause.TIP_UNRECORDED
-        if not await self.git_ops.head_carries_changes_of(self.worktree, stamp.tip):
+        carried = await self.git_ops.head_carries_changes_of(self.worktree, stamp.tip)
+        if carried is None:
+            return FallThroughCause.WORK_UNREADABLE
+        if not carried:
             return FallThroughCause.WORK_MISSING
         if not plan:
             return FallThroughCause.NO_PLAN

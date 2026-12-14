@@ -93,21 +93,21 @@ async def test_a_head_carrying_another_branchs_work_does_not_carry_the_tip(git_o
     assert await git_ops.head_carries_changes_of(other, tip) is False
 
 
-async def test_an_unknown_tip_answers_false_and_warns(
+async def test_an_unknown_tip_is_unread_and_warns(
     git_ops: GitOps, caplog: pytest.LogCaptureFixture,
 ) -> None:
     worktree, _tip = await _task_worktree(git_ops)
     unknown = 'f' * 40
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
-        assert await git_ops.head_carries_changes_of(worktree, unknown) is False
+        assert await git_ops.head_carries_changes_of(worktree, unknown) is None
 
     [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert unknown in warning.getMessage()
     assert str(worktree) in warning.getMessage()
 
 
-async def test_a_missing_worktree_answers_false(git_ops: GitOps, tmp_path: Path) -> None:
+async def test_a_missing_worktree_is_unread(git_ops: GitOps, tmp_path: Path) -> None:
     _worktree, tip = await _task_worktree(git_ops)
 
-    assert await git_ops.head_carries_changes_of(tmp_path / 'gone', tip) is False
+    assert await git_ops.head_carries_changes_of(tmp_path / 'gone', tip) is None
