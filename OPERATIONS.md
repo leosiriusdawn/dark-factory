@@ -2920,7 +2920,7 @@ never waived. Re-read the reason when its `observed` value changes.
 
 ### Reading a verify-host bench (`quarantine_class`, task 6565)
 
-A remote verify host leaves the pool in one of three classes, shown per host
+A remote verify host leaves the pool in one of four classes, shown per host
 as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
 `sticky` and `identity`):
 
@@ -2943,6 +2943,19 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   in its `verify_runners` config. A host no longer in this project's runner
   list is not covered, whether the host was dropped from the roster or only
   this project's entry under it was removed.
+- **`power`** (task 9050): reached, but its battery (BAT* only, never AC
+  online) reads Discharging below `verify_host_battery.floor_percent`
+  (default 40), checked on every reprobe sweep. It takes no new task or merge
+  verify, and work falls back to local; a verify already running there is
+  not cancelled. It is readmitted at `readmit_percent` (default 60), or once
+  Charging/Full at the floor or above. Every automatic readmission, `ru` and
+  `skew` included, passes the same check, so a host back on ssh but still low
+  stays out as `power` with its current reading in `reason`. It files no L1.
+  It shows in `get_merge_queue()`'s hosts block, the merge heartbeat and
+  `--report`'s `VERIFY-HOST-BENCHES` line. A host with no battery, or one
+  whose battery cannot be read, is unaffected. `0`/`0` turns the gate off;
+  both knobs are restart-only. The hard floor is the laptop's own low-battery
+  guard (task 9051, below).
 - **`divergence`**: held after the land-time cross-check found a local/remote
   verdict divergence (the drift check never benches a host). It has no stored
   reason today and is cleared only by an operator.
@@ -5996,7 +6009,7 @@ scripts/orchestrator-watchdog.py --report
 
 Strictly read-only — zero mutating `systemctl` calls, no clock write, and it
 never creates or removes the in-flight lease either. Above the table it prints
-one fleet-wide line, and in addition to the unit / start-time /
+the fleet-wide lines below, and in addition to the unit / start-time /
 newest-watched-commit / verdict columns, per unit:
 
 - **`FLEET-LEASE:`** — whether a fleet sweep is in flight right now, in one of
@@ -6010,6 +6023,11 @@ newest-watched-commit / verdict columns, per unit:
   last two are deliberately distinct: both mean "not live", but only the
   second says a sweep is still running. `unreadable` means the file exists and
   could not be parsed.
+- **`VERIFY-HOST-BENCHES`** — a fleet line printed just below `FLEET-LEASE:`
+  (task 9050): one line per unit whose heartbeat reports benched verify
+  hosts, each as `host=class (reason)`, or `VERIFY-HOST-BENCHES: none`. A
+  `power` bench is a remote laptop draining its battery; see "Reading a
+  verify-host bench". A unit too old to report the field shows no benches.
 - **DEPLOY-AGE** — time since the last *verified* fleet deploy (the shared
   clock), fleet-wide, in hours; `unknown` if the clock has never been
   stamped.
