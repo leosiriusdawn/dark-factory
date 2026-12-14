@@ -7,17 +7,27 @@ prints is checked against the rows the scene wrote.
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
+from _batch_state_scene import deep_scene, task_request
+from _merge_lane_fakes import TreeKeyedVerifier
+from _scan_scene import T, red_on, scan_runner, scanning
 from _scripts_loader import load_script
 
 from orchestrator.event_store import EventStore, EventType
 
 readout = load_script('merge_evidence_readout.py', '_merge_evidence_readout_under_test')
+mlt = load_script('merge_lane_throughput.py', '_merge_lane_throughput_beside_the_readout')
 
 pytestmark = [pytest.mark.medium]
+
+Row = dict[str, Any]
 
 NO_ROWS_KIND_BY_SECTION = {
     'verifies per landing by day': 'merge_observation',
@@ -65,8 +75,10 @@ def no_rows_line(kind: str) -> str:
     return f'  no {kind} rows yet'
 
 
-def run_readout(db: Path, capsys: pytest.CaptureFixture[str], *extra: str, now: datetime | None = None) -> str:
-    code = readout.main(['--db', str(db), '--window', '7d', *extra], now=now or datetime.now(UTC))
+def run_readout(
+    db: Path, capsys: pytest.CaptureFixture[str], *, window: str = '7d', now: datetime | None = None,
+) -> str:
+    code = readout.main(['--db', str(db), '--window', window], now=now or datetime.now(UTC))
     captured = capsys.readouterr()
     assert code == 0, captured.err
     return captured.out
@@ -79,8 +91,34 @@ def empty_events_db(tmp_path: Path) -> Path:
 
 
 def ro_count(db: Path) -> int:
-    with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as conn:
+    with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
         return conn.execute('SELECT count(*) FROM events').fetchone()[0]
+
+
+def last_row_at(db: Path) -> datetime:
+    with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
+        return datetime.fromisoformat(conn.execute('SELECT max(timestamp) FROM events').fetchone()[0])
+
+
+def scene_rows(db: Path, event_type: EventType, now: datetime, days: int = 1) -> list[Row]:
+    """The *event_type* rows of the readout's window, read as merge_lane_throughput reads them."""
+    with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
+        return mlt.load_events(conn, event_type.value, now - timedelta(days=days), now)
+
+
+def day_of(row: Row) -> str:
+    return datetime.fromisoformat(row['timestamp']).astimezone(UTC).date().isoformat()
+
+
+def per_day(rows: list[Row], keep: Callable[[dict[str, Any]], bool] = lambda data: True) -> Counter[str]:
+    return Counter(day_of(row) for row in rows if keep(row['data']))
+
+
+def rows_by_day(rows: list[Row]) -> dict[str, list[Row]]:
+    days: dict[str, list[Row]] = defaultdict(list)
+    for row in rows:
+        days[day_of(row)].append(row)
+    return days
 
 
 class TestNoRows:
@@ -151,3 +189,92 @@ class TestRim:
         assert sections(out) == {
             title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
         }
+
+
+def own_count(observation: dict[str, Any]) -> int:
+    return sum(1 for member in observation['tree']['members'] if member['own'])
+
+
+def per_landing(verifies: int, landings: int) -> str:
+    return f'{verifies / landings:.2f}' if landings else '-'
+
+
+def utc_day_bounds(day: str) -> tuple[datetime, datetime]:
+    lo = datetime.fromisoformat(day).replace(tzinfo=UTC)
+    return lo, lo + timedelta(days=1)
+
+
+@pytest.mark.asyncio
+class TestAScannedRedBatch:
+    """A batch S, B1, B2, B3 is red on T through B2; the scan convicts B2 and the cleared members land."""
+
+    async def test_the_scan_and_queue_figures_are_the_scene_rows(self, tmp_path, capsys):
+        scene = deep_scene(tmp_path)
+        requests = [await task_request(scene, name) for name in ('S', 'B1', 'B2', 'B3')]
+        verifier = TreeKeyedVerifier(red_on(T, 'B2'))
+        async with scanning(scene, verifier, scan_runner(scene, 'B2')) as run:
+            await run.submit(scene.events('intake'), *requests)
+            statuses = [(await run.run.outcome(request)).status for request in requests]
+        assert statuses == ['done', 'done', 'blocked', 'done']
+
+        db = scene.events_db
+        now = last_row_at(db) + timedelta(minutes=1)
+        out = sections(run_readout(db, capsys, window='1d', now=now))
+
+        observations = scene_rows(db, EventType.merge_observation, now)
+        changes = scene_rows(db, EventType.merge_batch_state, now)
+        (scan,) = scene_rows(db, EventType.merge_scan, now)
+
+        verifies = per_day(observations, lambda data: data['facts']['no_evidence'] != 'skipped')
+        landings = per_day(changes, lambda data: data['change'] == 'landed')
+        assert sum(verifies.values()) >= 2
+        assert out['verifies per landing by day'] == [
+            f'  {day}  verifies {verifies[day]}  landings {landings[day]}  '
+            f'per landing {per_landing(verifies[day], landings[day])}'
+            for day in sorted(verifies | landings)
+        ]
+
+        sizes = Counter(own_count(row['data']) for row in observations)
+        assert sizes[4] == 1
+        assert out['batch sizes'] == [f'  {size} own members: {count}' for size, count in sorted(sizes.items())]
+
+        assert out['red batches'] == [
+            '  by scan outcome:', '    attributed: 1',
+            '  by blocker:', '    none (scannable): 1',
+        ]
+
+        trees = scan['data']['trees']
+        assert len(trees) == 6
+        assert out['seconds per scanned tree'] == [readout.series_line([tree['secs'] for tree in trees], 's')]
+        assert out['scan queue waits'] == [readout.series_line([scan['data']['waited_secs']], 's')]
+
+        (begun,) = [row for row in changes if row['data']['change'] == 'scan_begun']
+        (ended,) = [row for row in changes if row['data']['change'] in ('scan_applied', 'scan_abandoned')]
+        in_scan = (datetime.fromisoformat(ended['timestamp']) - datetime.fromisoformat(begun['timestamp'])).total_seconds()
+        assert out['time in scan'] == [readout.series_line([in_scan], 's'), '  open: 0']
+
+        assert out['scans that settled nothing'] == ['  0 of 1 scans']
+        assert out['absent on root, present on base'] == ['  0 of 1 scans had a base tree']
+
+        heartbeats = scene_rows(db, EventType.merge_heartbeat, now)
+        assert heartbeats, 'the lane wrote no merge_heartbeat row while requests were in its pipeline'
+        assert out['queue depth by day'] == [
+            f'  {day}  {readout.figures(mlt.compute_queue_depth(rows), "")}'
+            for day, rows in sorted(rows_by_day(heartbeats).items())
+        ]
+
+        queued, dequeued, verify_rows, finalized = (
+            scene_rows(db, event_type, now) for event_type in (
+                EventType.merge_queued, EventType.merge_dequeued, EventType.merge_verify, EventType.merge_finalized,
+            )
+        )
+        leads = {
+            day: mlt.compute_lead_time(queued, dequeued, verify_rows, rows, *utc_day_bounds(day))
+            for day, rows in sorted(rows_by_day(finalized).items())
+        }
+        matched = sum(lead['matched'] for lead in leads.values())
+        assert matched == sum(1 for row in finalized if row['data']['state'] == 'done')
+        assert 0 < sum(lead['wait']['n'] for lead in leads.values()) <= matched
+        assert out['queue wait by day'] == [
+            f'  {day}  {readout.figures(lead["wait"], "min")}' for day, lead in leads.items()
+        ]

@@ -35,9 +35,10 @@ from _merge_lane_fakes import (
 )
 
 from orchestrator.config import MergeDeepConfig
-from orchestrator.event_store import EventType
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane, MergeRequest
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.verify import VerifyResult
 
 __all__ = [
@@ -157,6 +158,11 @@ class Running:
     def put(self, *requests: MergeRequest) -> None:
         for request in requests:
             self.queue.put_nowait(request)
+
+    async def submit(self, events: EventStore, *requests: MergeRequest) -> None:
+        """Enqueue *requests* as the harness does: each writes its merge_queued row now, its merge_finalized row when it resolves."""
+        for request in requests:
+            await enqueue_merge_request(self.queue, request, events)
 
 
 @contextlib.asynccontextmanager
