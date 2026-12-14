@@ -56,14 +56,7 @@ class FixtureRepo:
 
     def commit_on_main(self, files: Mapping[str, str | None], message: str) -> str:
         """Commit each path's content on the checkout's branch, deleting a path whose content is None; the new sha."""
-        for rel, content in files.items():
-            target = self.checkout / rel
-            if content is None:
-                git(self.checkout, 'rm', '-q', '--', rel)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content)
-            git(self.checkout, 'add', '--', rel)
+        self._stage(files)
         git(self.checkout, *_IDENTITY, 'commit', '-q', '--allow-empty', '-m', message)
         return git(self.checkout, 'rev-parse', 'HEAD')
 
@@ -85,8 +78,12 @@ class FixtureRepo:
         _git_at(self.checkout, at, *_IDENTITY, 'merge', '-q', '--no-ff', '-m', message, branch)
         return git(self.checkout, 'rev-parse', 'HEAD')
 
-    def _stage(self, files: Mapping[str, str]) -> None:
+    def _stage(self, files: Mapping[str, str | None]) -> None:
+        """Write and add each path's content, or remove a path whose content is None."""
         for rel, content in files.items():
+            if content is None:
+                git(self.checkout, 'rm', '-q', '--', rel)
+                continue
             target = self.checkout / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content)
