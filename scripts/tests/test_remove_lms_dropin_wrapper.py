@@ -1424,6 +1424,46 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     assert blocker.is_file(), f"expected the planted blocker to survive.{detail}"
 
 
+def test_selftest_installs_its_fixture_under_the_runtime_unit_dir(tmp_path: Path) -> None:
+    """The .sh must install its fixture under $XDG_RUNTIME_DIR/systemd/user.
+
+    The systemd --user manager reads that dir from its own environment.  A
+    test's HOME/XDG_CONFIG_HOME may be a masked dir (DF_TEST_EMPTY_HOME) the
+    manager never reads, so a fixture installed there is invisible to it.
+    """
+    fake_bin = tmp_path / "bin"
+    _write_fake_systemctl(fake_bin, "exit 0\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    run = tmp_path / "run"
+    template = _unique_template()
+    blocker = run / "systemd" / "user" / f"{template}.service.d"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("")
+
+    result = _run_selftest(
+        template,
+        extra_env={
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(cfg),
+            "XDG_RUNTIME_DIR": str(run),
+            "PATH": os.pathsep.join([str(fake_bin), os.environ.get("PATH", "")]),
+        },
+        timeout=60,
+    )
+
+    detail = _selftest_detail(result, template)
+    assert template in result.stderr, (
+        f"{SELFTEST_SH.name} did not refuse its mkdir at {blocker}, so it did not "
+        "install its fixture under $XDG_RUNTIME_DIR/systemd/user." + detail
+    )
+    assert blocker.is_file(), f"expected the planted blocker to survive.{detail}"
+    assert list(home.iterdir()) == [], f"the .sh wrote into HOME.{detail}"
+    assert list(cfg.iterdir()) == [], f"the .sh wrote into XDG_CONFIG_HOME.{detail}"
+
+
 @pytest.mark.host
 def test_shell_selftest_passes() -> None:
     """THE assertion this task exists to create.  Expected GREEN on arrival.
