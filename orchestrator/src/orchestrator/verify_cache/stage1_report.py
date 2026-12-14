@@ -178,7 +178,6 @@ class FilingAttempted:
     def to_json(self) -> dict[str, object]:
         return {
             'kind': self.kind.value,
-            'attempted': True,
             'why_not': None,
             'interrupted': None,
             'server_answered': self.filed.server_answered,
@@ -196,7 +195,7 @@ class FilingNotAttempted:
 
     def to_json(self) -> dict[str, object]:
         return {
-            'kind': self.kind.value, 'attempted': False, 'why_not': self.why, 'interrupted': None,
+            'kind': self.kind.value, 'why_not': self.why, 'interrupted': None,
             'server_answered': None, 'lookup_failure': None, 'submitted': 0, 'unticketed': 0, 'counts': {},
         }
 
@@ -210,7 +209,7 @@ class FilingInterrupted:
 
     def to_json(self) -> dict[str, object]:
         return {
-            'kind': self.kind.value, 'attempted': True, 'why_not': None, 'interrupted': self.why,
+            'kind': self.kind.value, 'why_not': None, 'interrupted': self.why,
             'server_answered': None, 'lookup_failure': None, 'submitted': None, 'unticketed': None, 'counts': {},
         }
 

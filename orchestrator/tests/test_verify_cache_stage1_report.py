@@ -336,7 +336,7 @@ class TestStates:
             'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': None, 'not_yet_keyed': None,
         }
         filing = record['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert filing['why_not'] == 'could not read what the passes wrote'
         assert filing['submitted'] == 0
         assert filing['counts'] == {}
@@ -542,7 +542,7 @@ class TestFiling:
         assert fake.submitted_keys() == (
             _site_key('orchestrator/tests/test_x.py', DefectTable.FAILS_ONLY_UNDER_OBSERVATION, layout),
         )
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_a_table_3_row_not_yet_three_passes_running_is_held(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -629,7 +629,7 @@ class TestFiling:
         unfiled = _site_key(CONF_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout)
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
         assert unfiled not in fake.submitted_keys()
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_a_child_read_f1_cannot_write_is_printed_not_filed_beside_a_filed_row(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -639,7 +639,7 @@ class TestFiling:
         lines = await _report_beside_a_filed_row(layout, server_url, capsys, reader)
         assert any('my tool' in line and 'not filed:' in line and 'F1 cannot write' in line for line in lines)
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_a_code_site_f1_refuses_is_printed_not_filed_beside_a_filed_row(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -648,7 +648,7 @@ class TestFiling:
         lines = await _report_beside_a_filed_row(layout, server_url, capsys, refused)
         assert any('..' in line and 'not filed:' in line and 'F1 cannot write' in line for line in lines)
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_a_table_3_row_whose_file_the_tree_lacks_is_printed_not_filed_beside_a_filed_row(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -660,7 +660,7 @@ class TestFiling:
         assert status == 0
         assert any('test_t2' in line and 'not filed:' in line and 'no test file' in line for line in lines)
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_rows_f1_refuses_are_printed_and_recorded_as_not_filed_and_the_exit_is_0(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -677,7 +677,7 @@ class TestFiling:
         assert any(line.startswith('# Filing: not attempted:') and 'mint the finding key' in line for line in lines)
         assert fake.submitted_keys() == ()
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert 'mint the finding key' in filing['why_not']
 
     async def test_at_most_ten_are_submitted_and_a_second_run_in_the_window_submits_none(
@@ -707,7 +707,7 @@ class TestFiling:
         assert status == 0
         assert any('in progress' in line for line in lines)
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert 'in progress' in filing['why_not']
 
     async def test_an_unreadable_filing_run_record_is_printed_and_recorded_with_exit_0_and_no_call(
@@ -724,7 +724,7 @@ class TestFiling:
             line.startswith('# Filing: not attempted:') and 'unreadable' in line and str(record) in line for line in lines
         )
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert 'unreadable' in filing['why_not']
         assert str(record) in filing['why_not']
         assert filing['submitted'] == 0
@@ -752,7 +752,7 @@ class TestFiling:
             for line in lines
         )
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is True
+        assert filing['kind'] == 'interrupted'
         assert filing['why_not'] is None
         assert filing['submitted'] is None
         assert 'ValueError' in filing['interrupted']
@@ -769,7 +769,7 @@ class TestFiling:
         assert fake.calls() == ()
         assert any(line.startswith('# Filing: not attempted:') for line in lines)
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert str(record_dir) in filing['why_not']
 
     async def test_an_os_error_after_submissions_is_recorded_as_interrupted_not_as_not_attempted(
@@ -784,7 +784,7 @@ class TestFiling:
         assert not any(line.startswith('# Filing: not attempted') for line in lines)
         assert any(line.startswith('# Filing: interrupted') and str(record_dir) in line for line in lines)
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is True
+        assert filing['kind'] == 'interrupted'
         assert filing['submitted'] is None
         assert filing['interrupted'].startswith(('FileExistsError', 'NotADirectoryError'))
         assert str(record_dir) in filing['interrupted']
@@ -797,7 +797,7 @@ class TestFiling:
         assert status == 0
         assert any('did not answer' in line for line in lines)
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is True
+        assert filing['kind'] == 'attempted'
         assert filing['server_answered'] is False
         assert filing['lookup_failure']
 
@@ -878,7 +878,7 @@ class TestRunRecord:
         assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS, *R3_SECTIONS}
         assert record['sections']['table_4']['state'] == 'input_unreadable'
         filing = record['filing']
-        assert filing['attempted'] is True
+        assert filing['kind'] == 'attempted'
         assert filing['server_answered'] is True
         assert filing['lookup_failure'] is None
         assert filing['submitted'] == 1
@@ -1012,21 +1012,21 @@ class TestRunRecord:
             (
                 FilingNotAttempted('w'),
                 {
-                    'kind': 'not attempted', 'attempted': False, 'why_not': 'w', 'interrupted': None,
+                    'kind': 'not attempted', 'why_not': 'w', 'interrupted': None,
                     'server_answered': None, 'lookup_failure': None, 'submitted': 0, 'unticketed': 0, 'counts': {},
                 },
             ),
             (
                 FilingInterrupted('w'),
                 {
-                    'kind': 'interrupted', 'attempted': True, 'why_not': None, 'interrupted': 'w',
+                    'kind': 'interrupted', 'why_not': None, 'interrupted': 'w',
                     'server_answered': None, 'lookup_failure': None, 'submitted': None, 'unticketed': None, 'counts': {},
                 },
             ),
             (
                 FilingAttempted(_ONE_HELD),
                 {
-                    'kind': 'attempted', 'attempted': True, 'why_not': None, 'interrupted': None,
+                    'kind': 'attempted', 'why_not': None, 'interrupted': None,
                     'server_answered': False, 'lookup_failure': 'refused', 'submitted': 0, 'unticketed': 0,
                     'counts': {state.value: int(state is FilingState.HELD) for state in FilingState},
                 },
@@ -1507,6 +1507,7 @@ class TestRecordFormat4:
             assert record['sections'][name]['state'] in set(SectionState), name
         assert record['filing']['kind'] == 'attempted'
         assert record['filing']['unticketed'] == 0
+        assert 'attempted' not in record['filing']
 
     def test_the_sections_allowed_to_await_their_producer_are_the_r3_sections(self) -> None:
         assert set(AWAITING_PRODUCER_SECTIONS) == set(R3_SECTIONS)
