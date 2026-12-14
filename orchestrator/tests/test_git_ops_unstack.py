@@ -64,6 +64,12 @@ async def _git(cwd: Path, *args: str) -> str:
     return out
 
 
+async def _init_repo(path: Path) -> None:
+    await _git(path, 'init', '-b', 'main')
+    await _git(path, 'config', 'user.email', 'test@test.com')
+    await _git(path, 'config', 'user.name', 'Test')
+
+
 async def _commit_files(path: Path, writes: dict[str, str], msg: str) -> str:
     """Write and commit exactly *writes*; a bare ``git add -A`` in the main
     checkout would stage the nested ``.worktrees/*`` checkouts as gitlinks."""
