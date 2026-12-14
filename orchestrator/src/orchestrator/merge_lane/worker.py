@@ -115,6 +115,12 @@ from orchestrator.merge_lane.docs_landing import (
 )
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftStateStore
+from orchestrator.merge_lane.finalize_head_liveness import (
+    PhantomHeadEvidence,
+    PhantomHeadMonitor,
+    alarm_phantom_finalize_head,
+    assess_finalize_head,
+)
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
@@ -4848,6 +4854,8 @@ class SpeculativeMergeWorker:
     # the gate is ACTUAL narrowing, never the raw flag.
     # Kept as a class attribute so tests can monkeypatch it.
     MAX_POST_MERGE_VERIFY_NARROWED_RETRIES: int = 2
+    # Rationale: merge_lane/finalize_head_liveness.py::PhantomHeadMonitor.
+    PHANTOM_FINALIZE_HEAD_CONFIRM_SECS: float = 600.0
     # task 3003 amend (reviewer_comprehensive, robustness): what makes the
     # streak above CONTINUOUS.  MAX_CONTENDED_LEASE_DEFER_SECS measures elapsed
     # time from the streak's FIRST defer, which is only a contention budget if
@@ -5093,6 +5101,8 @@ class SpeculativeMergeWorker:
         self._verifier: VerifyPort = verifier
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
+        self._phantom_heads = PhantomHeadMonitor()
+        self._finalize_running: set[str] = set()
         # Alone, cleared, released and in scan, per request (task 11051,
         # plans/merge-pool-batches-prd.md 6.4); rebuilt from the events db in run().
         evidence_settings = MergeEvidenceConfig() if merge_evidence is None else merge_evidence
@@ -6288,17 +6298,47 @@ class SpeculativeMergeWorker:
         :meth:`_frozen_inflight_entries` (task 2435 step-6), so every reader
         shares one derivation instead of a second bespoke reconstruction.
 
-        The at-most-one ordering invariant above is NOT enforced elsewhere,
-        so this scans the full ``_live_items`` mapping rather than
-        short-circuiting on the first match: if more than one qualifying
-        ``InflightEntry`` is ever found, that invariant has been violated
-        (e.g. by a future change to registration ordering) and a WARNING is
-        logged so the regression is observable instead of silently
-        reporting an arbitrary entry as THE finalize head. The first entry
-        found (in ``_live_items`` iteration order) is still returned,
-        fail-safe.
+        The candidates come from :meth:`_finalize_head_candidates`. If it
+        finds more than one, a WARNING is logged so the regression is
+        observable instead of silently reporting an arbitrary entry as THE
+        finalize head. The first candidate (in ``_live_items`` iteration
+        order) is still returned, fail-safe.
 
         Returns ``None`` when nothing is mid-finalize (the common case).
+        """
+        candidates = self._finalize_head_candidates(inflight_ids)
+        if not candidates:
+            return None
+        found, *extras = candidates
+        if extras:
+            logger.warning(
+                'Invariant violation: %d extra InflightEntry object(s) in '
+                '_live_items absent from _inflight beyond the expected '
+                'single finalize head (chosen=%s, extra=%s) — the '
+                '"at most one mid-finalize" ordering invariant no longer '
+                'holds. Returning the first found, fail-safe.',
+                len(extras),
+                found.item.request.request_id,
+                [e.item.request.request_id for e in extras],
+            )
+        return found
+
+    def _finalize_head_candidates(
+        self, inflight_ids: set[str] | None = None,
+    ) -> list[InflightEntry]:
+        """Every ``InflightEntry`` in ``_live_items`` whose request_id is absent
+        from *inflight_ids* (derived from ``_inflight`` when ``None``) and whose
+        registry state is not TERMINAL, in ``_live_items`` iteration order.
+
+        The single derivation of a finalize-head candidate (task 3235), shared
+        by :meth:`_finalizing_head_entry` and
+        :meth:`_check_phantom_finalize_heads`.
+
+        The at-most-one ordering invariant documented on
+        :meth:`_finalizing_head_entry` is NOT enforced elsewhere, so this
+        scans the full ``_live_items`` mapping rather than short-circuiting on
+        the first match: more than one candidate means that invariant has been
+        violated (e.g. by a future change to registration ordering).
 
         A candidate is also skipped if its registry state has already
         advanced to TERMINAL — e.g. a terminal-but-not-yet-retired window a
@@ -6312,29 +6352,12 @@ class SpeculativeMergeWorker:
         """
         if inflight_ids is None:
             inflight_ids = {e.item.request.request_id for e in self._inflight}
-        found: InflightEntry | None = None
-        extra_rids: list[str] = []
-        for rid, obj in self._live_items.items():
-            if not isinstance(obj, InflightEntry) or rid in inflight_ids:
-                continue
-            if self._lifecycle.current(rid) == ItemLifecycleState.TERMINAL:
-                continue
-            if found is None:
-                found = obj
-            else:
-                extra_rids.append(rid)
-        if extra_rids:
-            logger.warning(
-                'Invariant violation: %d extra InflightEntry object(s) in '
-                '_live_items absent from _inflight beyond the expected '
-                'single finalize head (chosen=%s, extra=%s) — the '
-                '"at most one mid-finalize" ordering invariant no longer '
-                'holds. Returning the first found, fail-safe.',
-                len(extra_rids),
-                found.item.request.request_id if found is not None else None,
-                extra_rids,
-            )
-        return found
+        return [
+            obj for rid, obj in self._live_items.items()
+            if isinstance(obj, InflightEntry)
+            and rid not in inflight_ids
+            and self._lifecycle.current(rid) != ItemLifecycleState.TERMINAL
+        ]
 
     def _resolve_merging_requests(self, outcome: MergeOutcome) -> None:
         """Resolve the Future of every ``_live_items`` request still at
@@ -9828,6 +9851,45 @@ class SpeculativeMergeWorker:
                     event_store=self._event_store,
                 )
 
+    def _check_phantom_finalize_heads(self, now: float) -> None:
+        """Alarm once per episode on a confirmed phantom finalize head."""
+        git_dir = self._git_ops.project_root / '.git'
+        phantoms: dict[str, PhantomHeadEvidence] = {}
+        unassessed: set[str] = set()
+        for entry in self._finalize_head_candidates():
+            request_id = entry.item.request.request_id
+            try:
+                evidence = assess_finalize_head(
+                    entry,
+                    now=now,
+                    budget_secs=self._verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
+                    git_dir=git_dir,
+                    phase=self._entry_phase(entry),
+                    finalize_running=request_id in self._finalize_running,
+                )
+            except Exception:
+                logger.exception(
+                    'merge queue: phantom-finalize-head assessment failed '
+                    'request_id=%s', request_id,
+                )
+                unassessed.add(request_id)
+                continue
+            if evidence is not None:
+                phantoms[evidence.request_id] = evidence
+        sweep = self._phantom_heads.observe(
+            phantoms, now,
+            confirm_secs=self.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS, unknown=unassessed,
+        )
+        for evidence in sweep.confirmed:
+            alarm_phantom_finalize_head(
+                evidence, escalation=self._escalation, event_store=self._event_store,
+            )
+        for request_id in sweep.cleared:
+            logger.info(
+                'merge queue: phantom finalize head episode ended request_id=%s',
+                request_id,
+            )
+
     def _maybe_log_queue_heartbeat(self, now: float) -> bool:
         """Emit a queue-depth heartbeat log line and event if conditions are met.
 
@@ -9880,6 +9942,11 @@ class SpeculativeMergeWorker:
         wrapped in its own try/except so a resource-audit bug can never
         suppress the depth heartbeat below, and likewise never affects this
         method's own return value.
+
+        Task 3235: a third independent sweep,
+        :meth:`_check_phantom_finalize_heads`, also runs before the depth gate;
+        a phantom keeps depth above zero anyway, but its confirmation window
+        must not depend on the heartbeat rate limit.
         """
         try:
             self._check_request_liveness(now)
@@ -9890,6 +9957,11 @@ class SpeculativeMergeWorker:
             self._check_resource_audit(now)
         except Exception:
             logger.exception('merge queue heartbeat: resource-audit check failed')
+
+        try:
+            self._check_phantom_finalize_heads(now)
+        except Exception:
+            logger.exception('merge queue heartbeat: phantom-finalize-head check failed')
 
         snap = self.snapshot()
         if snap['depth'] == 0:
@@ -14894,6 +14966,12 @@ class SpeculativeMergeWorker:
         restoring the same-candidate warm-vs-cold shadow compare (PRD §10 invariant
         6b).  When verify_task is None (compat shim / pre-established pass) there is
         no vr, so warm_results defaults to {}, matching the pre-refactor behaviour.
+
+        FINALIZE RUNNING (task 3235): ``req.request_id`` sits in
+        ``_finalize_running`` from the ``try`` to the top of its ``finally``,
+        so a finalize in progress, its post-advance gates included, is never a
+        phantom finalize head
+        (``merge_lane/finalize_head_liveness.py::assess_finalize_head``).
         """
         item = entry.item
         req = item.request
@@ -14903,6 +14981,7 @@ class SpeculativeMergeWorker:
         _cancel_release = False   # True → cancel_and_release; False → release
         _n_failed_val = None      # None → defer to 'not advanced' in finally (PASS path)
 
+        self._finalize_running.add(req.request_id)
         try:
             # ── Resume a head parked on its gate re-verify (task 6155) ───────
             # The prelude below already ran when the head parked, so the
@@ -15429,6 +15508,7 @@ class SpeculativeMergeWorker:
             return advanced
 
         finally:
+            self._finalize_running.discard(req.request_id)
             # A head parked on its gate keeps its lease, permit, chain flag
             # and drift base until the call that resumes it ends.
             if entry.gate is None:
