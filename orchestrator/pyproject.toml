@@ -223,8 +223,11 @@ timeout_method = "signal"
 # interrupt. Why stderr, and why below the cap:
 # test_whole_tree_scan_timeout_guard.py::TestTimeoutConstants, which pins it.
 faulthandler_timeout = 240
-# Parallelise the 2183-test orchestrator suite. ``-n auto`` picks worker
-# count from CPUs; ``--dist loadgroup`` keeps tests tagged with the same
+# Parallelise the orchestrator suite. ``-n 8`` is task 3589's cap for every
+# pytest run of this suite; which layer governs verify's legs, and the merge
+# re-pin (verify.py::_with_ini_worker_override_str), are in the
+# verify_admission_pytest_n block of dark-factory-orchestrator.yaml.
+# ``--dist loadgroup`` keeps tests tagged with the same
 # xdist_group on a single worker (see test_cargo_scope.py /
 # test_stale_escalation_cleanup.py for the unsafe-to-share fixtures).
 # ``--max-worker-restart=0`` (task 1907) is kept under signal for the worker
@@ -246,7 +249,7 @@ faulthandler_timeout = 240
 # point covers merge-verify AND a bare local ``pytest`` with no risk of the two
 # spellings drifting apart. COUPLED to the lane entry — see the marker note
 # below and test_warm_lane_bash_bucket_placement.py.
-addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not warm_lane_bash and not large and not host'"
+addopts = "-n 8 --dist loadgroup --max-worker-restart=0 -m 'not warm_lane_bash and not large and not host'"
 # Every marker APPLIED under orchestrator/tests/ must appear in this list, or
 # be registered via `config.addinivalue_line('markers', ...)` in
 # tests/conftest.py (e.g. real_psi_reader) — pinned by

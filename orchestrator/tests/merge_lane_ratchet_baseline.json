@@ -2755,6 +2755,7 @@
     "orchestrator/tests/test_verify_events_units.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/test_verify_host_skew_bench.py": {"patch_targets": [], "private_reads": 2},
     "orchestrator/tests/test_verify_main_tip_sweep.py": {"patch_targets": [], "private_reads": 35},
+    "orchestrator/tests/test_verify_merge_worker_count.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_verify_mu_fork_flake_gate.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_verify_phase_rebase.py": {"patch_targets": [], "private_reads": 16},
     "orchestrator/tests/test_verify_plan_integration.py": {"patch_targets": ["main_health_probe.verify_failure_is_preexisting_on_main"], "private_reads": 0},
