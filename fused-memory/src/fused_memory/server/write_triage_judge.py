@@ -44,10 +44,11 @@ import asyncio
 import functools
 import json
 import logging
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
 from fused_memory.config.schema import (
+    FusedMemoryConfig,
     JudgeReasoningEffort,
     WriteTriageConfig,
     blank_means_inherit,
@@ -1317,11 +1318,13 @@ async def judge_write(
 ROUTE_PROBE_PROMPT = 'Route probe: answer with any JSON object.'
 
 
-async def probe_judge_route(memory_service: Any, *, timeout: float) -> None:
+async def probe_judge_route(config: FusedMemoryConfig, *, timeout: float) -> None:
     """One call on the judge's own route and request shape, for ``scripts/lane_dependency_probe.py``.
 
-    Bounded by *timeout* instead of the judge budget; raises whatever the call raised.
+    Reads only *config*, so the call is never plan-route gated. Bounded by *timeout* instead of the
+    judge budget; raises whatever the call raised.
     """
+    memory_service = SimpleNamespace(config=config)
     await _call_llm(
         provider=resolve_judge_provider(memory_service),
         model=resolve_judge_model(memory_service),

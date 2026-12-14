@@ -9,12 +9,13 @@ FalkorDB is checked on the scratch server the integration tests use (FALKOR_HOST
 production: the check writes a graph. A FALKOR_* aimed at production is a broken probe, not an outage.
 
 The Claude CLI proxy is the endpoint the live-CLI tests reach Claude through (``shared.cli_proxy``). A host
-with no proxy client file passes it: those tests skip there, so they cannot be failing for want of it. A proxy
-that refuses the probe's own request as malformed (a 4xx other than auth, timeout or rate limit) is a broken
-probe, not an outage.
+with no proxy client file passes it: those tests skip there, so they cannot be failing for want of it.
 
-The write-triage judge is checked with one judge-shaped call on the route the config gives it: the ChatGPT-plan
-proxy when OPENAI_PLAN_PROXY_URL/KEY are set. A 4xx other than auth, timeout or rate limit is a broken probe.
+The write-triage judge is checked with one judge-shaped call on the route the config gives it, whichever
+provider arm that is: the ChatGPT-plan proxy when OPENAI_PLAN_PROXY_URL/KEY are set.
+
+An HTTP-probed dependency that refuses the probe's own request as malformed (a 4xx other than auth, timeout
+or rate limit) is a broken probe, not an outage.
 
 Usage: ``python scripts/lane_dependency_probe.py [dependency ...]`` from ``fused-memory/``; naming
 dependencies checks only those, always in canonical order.
@@ -31,12 +32,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import asyncio
 import contextlib
 import os
-import types
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from urllib.parse import urlparse
 
+import anthropic
 import httpx
 import openai
 from cleanup_test_collections import PREFIX, hold_lease
@@ -71,6 +72,7 @@ SCRATCH_PAYLOAD = {'probe': 'lane-dependency'}
 BROKEN_CONFIG_EXIT_STATUS = 1
 PROXY_PROBE_MODEL = 'claude-sonnet-5-5'
 UNAVAILABLE_4XX = frozenset({401, 403, 408, 429})
+PROVIDER_STATUS_ERRORS = (openai.APIStatusError, anthropic.APIStatusError)
 
 
 class NotConfiguredReason(StrEnum):
@@ -109,6 +111,11 @@ class Failure:
 
 
 Check = Callable[[FusedMemoryConfig, Progress], Awaitable[None]]
+
+
+def refuses_the_probe(status: int) -> bool:
+    """Whether an HTTP *status* says the probe's own request is wrong, rather than the dependency down."""
+    return 400 <= status < 500 and status not in UNAVAILABLE_4XX
 
 
 def cause_of(error: BaseException) -> str:
@@ -227,7 +234,7 @@ async def check_claude_proxy(_cfg: FusedMemoryConfig, progress: Progress) -> Non
             json={'model': PROXY_PROBE_MODEL, 'max_tokens': 1, 'messages': [{'role': 'user', 'content': 'ok'}]},
         )
     status = response.status_code
-    if 400 <= status < 500 and status not in UNAVAILABLE_4XX:
+    if refuses_the_probe(status):
         raise BrokenProbe(f'claude-proxy refused the probe request: HTTP {status}')
     response.raise_for_status()
 
@@ -235,11 +242,10 @@ async def check_claude_proxy(_cfg: FusedMemoryConfig, progress: Progress) -> Non
 async def check_write_triage_judge(cfg: FusedMemoryConfig, progress: Progress) -> None:
     progress.step = 'complete'
     try:
-        await probe_judge_route(types.SimpleNamespace(config=cfg), timeout=CHECK_TIMEOUT_SECS)
-    except openai.APIStatusError as error:
-        status = error.status_code
-        if 400 <= status < 500 and status not in UNAVAILABLE_4XX:
-            raise BrokenProbe(f'write-triage-judge refused the probe request: HTTP {status}') from error
+        await probe_judge_route(cfg, timeout=CHECK_TIMEOUT_SECS)
+    except PROVIDER_STATUS_ERRORS as error:
+        if refuses_the_probe(error.status_code):
+            raise BrokenProbe(f'write-triage-judge refused the probe request: HTTP {error.status_code}') from error
         raise
 
 

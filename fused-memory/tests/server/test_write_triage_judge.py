@@ -2148,7 +2148,7 @@ class TestTheJudgeRouteProbe:
             service = self._service(server, key)
 
             assert await judge_module.probe_judge_route(
-                service, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+                service.config, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
             ) is None
 
             requests = server.requests
@@ -2167,7 +2167,7 @@ class TestTheJudgeRouteProbe:
             )
             with pytest.raises(openai.InternalServerError):
                 await judge_module.probe_judge_route(
-                    self._service(server, 'sk-probe'), timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+                    self._service(server, 'sk-probe').config, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
                 )
 
     @pytest.mark.asyncio
@@ -2177,7 +2177,7 @@ class TestTheJudgeRouteProbe:
             server.stall('/responses')
             with pytest.raises(TimeoutError):
                 await judge_module.probe_judge_route(
-                    self._service(server, 'sk-probe'), timeout=0.05,
+                    self._service(server, 'sk-probe').config, timeout=0.05,
                 )
             server.release_event.set()
 

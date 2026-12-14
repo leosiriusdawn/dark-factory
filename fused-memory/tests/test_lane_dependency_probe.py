@@ -5,6 +5,7 @@ FalkorDB is covered by its unreachable case only; a write-refusing FalkorDB woul
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -475,3 +476,33 @@ def test_a_judge_route_refusing_the_probes_own_request_is_a_broken_probe(lease_d
     assert result.returncode not in (0, OUTAGE_EXIT_STATUS), result.stderr
     assert result.stdout == ''
     assert f'HTTP {status}' in result.stderr
+
+
+def anthropic_judge_config(url: str) -> FusedMemoryConfig:
+    cfg = FusedMemoryConfig()
+    cfg.write_triage.judge_provider = 'anthropic'
+    cfg.write_triage.judge_model = 'claude-sonnet-5-5'
+    cfg.write_triage.judge_reasoning_effort = None
+    cfg.write_triage.judge_api_url = url
+    cfg.write_triage.judge_api_key = JUDGE_KEY
+    return cfg
+
+
+@pytest.mark.parametrize('status', [400, 404])
+def test_an_anthropic_judge_refusing_the_probes_own_request_is_a_broken_probe(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    monkeypatch.setenv('CONFIG_PATH', str(CONFIG_PATH))
+    probe = load_script_module(SCRIPT, 'lane_dependency_probe_under_test')
+    with fake_claude_proxy(status) as (url, _), pytest.raises(probe.BrokenProbe, match=f'HTTP {status}'):
+        asyncio.run(probe.run_check('write-triage-judge', anthropic_judge_config(url)))
+
+
+def test_an_anthropic_judge_that_cannot_serve_is_an_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('CONFIG_PATH', str(CONFIG_PATH))
+    probe = load_script_module(SCRIPT, 'lane_dependency_probe_under_test')
+    with fake_claude_proxy(503) as (url, _):
+        failure = asyncio.run(probe.run_check('write-triage-judge', anthropic_judge_config(url)))
+
+    assert failure is not None
+    assert failure.line == 'write-triage-judge: complete: InternalServerError'
