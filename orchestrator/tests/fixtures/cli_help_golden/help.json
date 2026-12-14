@@ -594,7 +594,7 @@
     "options": [
       [
         "--config PATH",
-        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the observed tree."
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the observed tree. Not needed with --check or --capstone-check."
       ],
       [
         "--file-every-hours FLOAT RANGE",
@@ -611,6 +611,14 @@
       [
         "--key-files-per-module INTEGER RANGE",
         "Every test of this many test files per module is sampled for the key figures.  [x>=1]"
+      ],
+      [
+        "--check",
+        "Run no report: answer whether the newest report run measured every section and its filing is done (predicate \u03c0R), reading the records of the current directory's main checkout."
+      ],
+      [
+        "--capstone-check",
+        "Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes since its anchor (predicate \u03c0C), reading the current directory's main checkout."
       ],
       [
         "--help",

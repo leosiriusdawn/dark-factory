@@ -13,7 +13,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -28,6 +28,7 @@ from _stage1_figures_fixtures import (
     FixtureRepo,
     MergeVerifyRow,
     observed_pass_at,
+    plain_pass_at,
     write_merge_verifies,
 )
 from _stage1_report_fixtures import (
@@ -73,6 +74,7 @@ from orchestrator.verify_cache.keyed_pairs import keyed_directory
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.landing_places import landings_path
 from orchestrator.verify_cache.observation_store import (
+    CpuTimes,
     ObservationStore,
     PassRun,
     TestRef,
@@ -82,8 +84,14 @@ from orchestrator.verify_cache.observation_store import (
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.source_model import RULE_VERSION
+from orchestrator.verify_cache.stage1.capstone_anchor import (
+    ANCHOR_AFTER_LIVE,
+    CONFIG_FILE,
+    NoAnchor,
+)
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
+from orchestrator.verify_cache.stage1.observing_cost import LOWER_BOUND, OBSERVING_COST_HEADING
 from orchestrator.verify_cache.stage1.passes import (
     ModuleObservations,
     NoProducer,
@@ -109,18 +117,27 @@ from orchestrator.verify_cache.stage1_figures import (
     measure_figures,
 )
 from orchestrator.verify_cache.stage1_report import (
+    AWAITING_PRODUCER_SECTIONS,
     EXIT_COULD_NOT_READ,
+    FIGURE_SECTION_NAMES,
+    REPORT_SECTION_NAMES,
     FilingAttempted,
     FilingInterrupted,
+    FilingKind,
     FilingNotAttempted,
     FilingOutcome,
+    FilingSummary,
     KeyingRecord,
+    NewestReport,
     PassSummary,
     ReadSummary,
     Report,
     ReportInputs,
+    ReportRecordAbsent,
+    ReportRecordUnreadable,
     ReportRunRecord,
     Tables,
+    read_report_record,
     report_record_path,
     run_report,
 )
@@ -130,7 +147,7 @@ from orchestrator.verify_cache.stage1_report_limits import (
     KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
 )
-from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState, Unproduced
 from orchestrator.verify_evidence import UnitTier
 
 pytestmark = pytest.mark.medium
@@ -165,6 +182,8 @@ FIGURE_SECTIONS = (
     'load_records',
     'landings',
 )
+BY_REASON_SECTIONS = tuple(f'key_held_by_reason_{variant}' for variant in KeyVariant)
+R3_SECTIONS = ('observing_cost', *BY_REASON_SECTIONS)
 
 
 @dataclass(frozen=True)
@@ -306,10 +325,10 @@ class TestStates:
         assert any(pass_json in reason for reason in record['read']['failure'])
         assert record['read']['passes'] == []
         assert record['read']['tables_pass'] is None
-        assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS}
+        assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS, *R3_SECTIONS}
         for name in ('table_1', 'table_2', 'table_3', 'table_4'):
             assert record['sections'][name] == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0, 'not_yet_keyed': None}
-        for name in FIGURE_SECTIONS:
+        for name in (*FIGURE_SECTIONS, *R3_SECTIONS):
             assert record['sections'][name]['state'] == 'could_not_read', name
         assert record['keying']['state'] == 'could_not_read'
         assert not keyed_directory(layout.checkout).exists()
@@ -317,7 +336,7 @@ class TestStates:
             'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': None, 'not_yet_keyed': None,
         }
         filing = record['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert filing['why_not'] == 'could not read what the passes wrote'
         assert filing['submitted'] == 0
         assert filing['counts'] == {}
@@ -523,7 +542,7 @@ class TestFiling:
         assert fake.submitted_keys() == (
             _site_key('orchestrator/tests/test_x.py', DefectTable.FAILS_ONLY_UNDER_OBSERVATION, layout),
         )
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_a_table_3_row_not_yet_three_passes_running_is_held(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -610,7 +629,7 @@ class TestFiling:
         unfiled = _site_key(CONF_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout)
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
         assert unfiled not in fake.submitted_keys()
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_a_child_read_f1_cannot_write_is_printed_not_filed_beside_a_filed_row(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -620,7 +639,7 @@ class TestFiling:
         lines = await _report_beside_a_filed_row(layout, server_url, capsys, reader)
         assert any('my tool' in line and 'not filed:' in line and 'F1 cannot write' in line for line in lines)
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_a_code_site_f1_refuses_is_printed_not_filed_beside_a_filed_row(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -629,7 +648,7 @@ class TestFiling:
         lines = await _report_beside_a_filed_row(layout, server_url, capsys, refused)
         assert any('..' in line and 'not filed:' in line and 'F1 cannot write' in line for line in lines)
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_a_table_3_row_whose_file_the_tree_lacks_is_printed_not_filed_beside_a_filed_row(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -641,7 +660,7 @@ class TestFiling:
         assert status == 0
         assert any('test_t2' in line and 'not filed:' in line and 'no test file' in line for line in lines)
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
-        assert _last_run(layout)['filing']['attempted'] is True
+        assert _last_run(layout)['filing']['kind'] == 'attempted'
 
     async def test_rows_f1_refuses_are_printed_and_recorded_as_not_filed_and_the_exit_is_0(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -658,7 +677,7 @@ class TestFiling:
         assert any(line.startswith('# Filing: not attempted:') and 'mint the finding key' in line for line in lines)
         assert fake.submitted_keys() == ()
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert 'mint the finding key' in filing['why_not']
 
     async def test_at_most_ten_are_submitted_and_a_second_run_in_the_window_submits_none(
@@ -688,7 +707,7 @@ class TestFiling:
         assert status == 0
         assert any('in progress' in line for line in lines)
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert 'in progress' in filing['why_not']
 
     async def test_an_unreadable_filing_run_record_is_printed_and_recorded_with_exit_0_and_no_call(
@@ -705,7 +724,7 @@ class TestFiling:
             line.startswith('# Filing: not attempted:') and 'unreadable' in line and str(record) in line for line in lines
         )
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert 'unreadable' in filing['why_not']
         assert str(record) in filing['why_not']
         assert filing['submitted'] == 0
@@ -733,7 +752,7 @@ class TestFiling:
             for line in lines
         )
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is True
+        assert filing['kind'] == 'interrupted'
         assert filing['why_not'] is None
         assert filing['submitted'] is None
         assert 'ValueError' in filing['interrupted']
@@ -750,7 +769,7 @@ class TestFiling:
         assert fake.calls() == ()
         assert any(line.startswith('# Filing: not attempted:') for line in lines)
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is False
+        assert filing['kind'] == 'not attempted'
         assert str(record_dir) in filing['why_not']
 
     async def test_an_os_error_after_submissions_is_recorded_as_interrupted_not_as_not_attempted(
@@ -765,7 +784,7 @@ class TestFiling:
         assert not any(line.startswith('# Filing: not attempted') for line in lines)
         assert any(line.startswith('# Filing: interrupted') and str(record_dir) in line for line in lines)
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is True
+        assert filing['kind'] == 'interrupted'
         assert filing['submitted'] is None
         assert filing['interrupted'].startswith(('FileExistsError', 'NotADirectoryError'))
         assert str(record_dir) in filing['interrupted']
@@ -778,7 +797,7 @@ class TestFiling:
         assert status == 0
         assert any('did not answer' in line for line in lines)
         filing = _last_run(layout)['filing']
-        assert filing['attempted'] is True
+        assert filing['kind'] == 'attempted'
         assert filing['server_answered'] is False
         assert filing['lookup_failure']
 
@@ -844,7 +863,7 @@ class TestRunRecord:
         usable = observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
         await _report(layout, server_url, capsys)
         record = _last_run(layout)
-        assert record['format'] == 3
+        assert record['format'] == 4
         assert record['at'] == NOW.isoformat()
         assert record['run_id']
         passes = record['read']['passes']
@@ -856,10 +875,10 @@ class TestRunRecord:
         assert record['read']['unknown_seconds'] == []
         table_1 = record['sections']['table_1']
         assert table_1 == {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': 2.0, 'not_yet_keyed': None}
-        assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS}
+        assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS, *R3_SECTIONS}
         assert record['sections']['table_4']['state'] == 'input_unreadable'
         filing = record['filing']
-        assert filing['attempted'] is True
+        assert filing['kind'] == 'attempted'
         assert filing['server_answered'] is True
         assert filing['lookup_failure'] is None
         assert filing['submitted'] == 1
@@ -918,7 +937,7 @@ class TestRunRecord:
             FigureInputs(layout.lane, layout.checkout, inputs.runs_db, inputs.keying, NOW, inputs.main_ref),
             read,
         )
-        report = Report(read, Tables(), FilingNotAttempted('why'), figures)
+        report = Report(read, Tables(), FilingNotAttempted('why'), figures, Unproduced('a plain pass'), NoAnchor('n'))
         record = ReportRunRecord.of(report, inputs)
         assert record.filing is report.filing
         progress = figures.progress
@@ -993,22 +1012,22 @@ class TestRunRecord:
             (
                 FilingNotAttempted('w'),
                 {
-                    'attempted': False, 'why_not': 'w', 'interrupted': None, 'server_answered': None,
-                    'lookup_failure': None, 'submitted': 0, 'counts': {},
+                    'kind': 'not attempted', 'why_not': 'w', 'interrupted': None,
+                    'server_answered': None, 'lookup_failure': None, 'submitted': 0, 'unticketed': 0, 'counts': {},
                 },
             ),
             (
                 FilingInterrupted('w'),
                 {
-                    'attempted': True, 'why_not': None, 'interrupted': 'w', 'server_answered': None,
-                    'lookup_failure': None, 'submitted': None, 'counts': {},
+                    'kind': 'interrupted', 'why_not': None, 'interrupted': 'w',
+                    'server_answered': None, 'lookup_failure': None, 'submitted': None, 'unticketed': None, 'counts': {},
                 },
             ),
             (
                 FilingAttempted(_ONE_HELD),
                 {
-                    'attempted': True, 'why_not': None, 'interrupted': None, 'server_answered': False,
-                    'lookup_failure': 'refused', 'submitted': 0,
+                    'kind': 'attempted', 'why_not': None, 'interrupted': None,
+                    'server_answered': False, 'lookup_failure': 'refused', 'submitted': 0, 'unticketed': 0,
                     'counts': {state.value: int(state is FilingState.HELD) for state in FilingState},
                 },
             ),
@@ -1143,9 +1162,9 @@ class TestFigures:
         _keyed_scene(layout)
         await _report(layout, server_url, capsys)
         record = _last_run(layout)
-        assert record['format'] == 3
+        assert record['format'] == 4
         sections = record['sections']
-        assert set(sections) == {*R1_SECTIONS, *FIGURE_SECTIONS}
+        assert set(sections) == {*R1_SECTIONS, *FIGURE_SECTIONS, *R3_SECTIONS}
         assert sections['table_4']['state'] == 'measured'
         assert sections['table_4']['rows'] == 1
         for variant in KeyVariant:
@@ -1246,7 +1265,7 @@ class TestFiguresI19:
         assert not any(STATE_TEXT[SectionState.INPUT_UNREADABLE] in line for line in table_4[1:]), table_4
         assert any('Table 1' in line for line in lines)
         record = _last_run(layout)
-        for name in ('table_4', *FIGURE_SECTIONS):
+        for name in ('table_4', *FIGURE_SECTIONS, *BY_REASON_SECTIONS):
             assert record['sections'][name]['state'] == 'figures_failed', name
         assert record['keying']['state'] == 'figures_failed'
         assert record['keying']['failure']
@@ -1367,3 +1386,230 @@ class TestCli:
         result = self._invoke(config_path, option, '0')
         assert result.exit_code == 2
         assert option in result.output
+
+
+# --- R3: the figures from other stores, the capstone anchor, and the record the checks read ---------
+
+LIVE_YAML = (
+    'git:\n  offline_lane_commands:\n'
+    '    - name: verify-cache-observe\n      command: orchestrator verify-cache observe-run\n'
+)
+LIVE_AT = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
+
+
+def _cost_section(lines: list[str]) -> list[str]:
+    start = _heading_index(lines, OBSERVING_COST_HEADING)
+    end = next(index for index, line in enumerate(lines) if line.startswith('# Capstone anchor:'))
+    assert start < end, lines
+    return lines[start:end]
+
+
+def _anchor_line(lines: list[str]) -> str:
+    [line] = [line for line in lines if line.startswith('# Capstone anchor:')]
+    return line
+
+
+@pytest.mark.asyncio
+class TestObservingCost:
+    async def test_before_any_plain_pass_the_cost_of_observing_reads_no_producer(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        section = _cost_section(lines)
+        assert STATE_TEXT[SectionState.NO_PRODUCER] in section[1], section
+        assert not any(LOWER_BOUND in line for line in section)
+        assert _last_run(layout)['sections']['observing_cost']['state'] == 'no_producer'
+
+    async def test_an_observed_and_a_plain_pass_print_each_module_s_figure_with_its_pairs_and_the_lower_bound(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(
+            layout.store, PassSpec(observations={MODULE: (observed_test(T),)}, cpu={MODULE: CpuTimes(3.0, 1.0)}),
+        )
+        plain_pass_at(layout.store, HEAD, STARTED + timedelta(hours=2), [MODULE], cpu={MODULE: CpuTimes(1.0, 1.0)})
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        section = _cost_section(lines)
+        assert any('1 pair ' in line for line in section), section
+        assert any(f'{MODULE}: 2.00 times' in line for line in section), section
+        assert any(LOWER_BOUND in line for line in section), section
+        assert _heading_index(lines, KEYING_HEADING) < _heading_index(lines, OBSERVING_COST_HEADING)
+        observing = _last_run(layout)['sections']['observing_cost']
+        assert observing['state'] == 'measured'
+        assert observing['rows'] == 1
+
+
+@pytest.mark.asyncio
+class TestCapstoneAnchorLine:
+    async def test_before_observation_goes_live_the_report_says_there_is_no_anchor_yet(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _, lines = await _report(layout, server_url, capsys)
+        assert 'no anchor yet' in _anchor_line(lines)
+
+    async def test_live_observation_alone_anchors_21_days_on_with_data_not_taken_with_both_switches(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        FixtureRepo(layout.checkout, layout.lane).commit_on_main_at({CONFIG_FILE: LIVE_YAML}, 'live', LIVE_AT)
+        _, lines = await _report(layout, server_url, capsys)
+        line = _anchor_line(lines)
+        assert str(LIVE_AT.date() + ANCHOR_AFTER_LIVE) in line, line
+        assert 'after observation went live' in line
+        assert 'not taken with both test-environment switches in' in line
+
+    async def test_the_home_switch_landing_first_anchors_on_its_day_with_both_switches_in(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        repo = FixtureRepo(layout.checkout, layout.lane)
+        repo.commit_on_main_at({CONFIG_FILE: LIVE_YAML}, 'live', LIVE_AT)
+        repo.commit_on_main_at(
+            {HOME_SWITCH_GUARD: 'def test_masked():\n    pass\n'}, 'home switch', LIVE_AT + timedelta(days=3),
+        )
+        _, lines = await _report(layout, server_url, capsys)
+        line = _anchor_line(lines)
+        assert str(LIVE_AT.date() + timedelta(days=3)) in line, line
+        assert 'home switch' in line
+        assert 'its data taken with both test-environment switches in' in line
+
+    async def test_a_store_read_failure_still_exits_1_and_the_new_sections_change_no_exit(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        FixtureRepo(layout.checkout, layout.lane).commit_on_main_at({CONFIG_FILE: LIVE_YAML}, 'live', LIVE_AT)
+        plain_pass_at(layout.store, HEAD, STARTED, [MODULE])
+        status, _ = await _report(layout, server_url, capsys)
+        assert status == 0
+        _a_malformed_pass(layout)
+        status, _ = await _report(layout, server_url, capsys)
+        assert status == EXIT_COULD_NOT_READ
+
+    async def test_an_unreadable_main_ref_prints_why_and_exits_0(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        inputs = replace(_inputs(layout, server_url), main_ref='no-such-ref')
+        status = await run_report(inputs)
+        line = _anchor_line(capsys.readouterr().out.splitlines())
+        assert status == 0
+        assert 'could not read main' in line
+
+
+class TestRecordFormat4:
+    @pytest.mark.asyncio
+    async def test_the_record_is_format_4_with_every_r3_section_and_the_filing_s_kind_and_unticketed(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        await _report(layout, server_url, capsys)
+        record = _last_run(layout)
+        assert record['format'] == 4
+        for name in R3_SECTIONS:
+            assert record['sections'][name]['state'] in set(SectionState), name
+        assert record['filing']['kind'] == 'attempted'
+        assert record['filing']['unticketed'] == 0
+        assert 'attempted' not in record['filing']
+
+    def test_the_sections_allowed_to_await_their_producer_are_the_r3_sections(self) -> None:
+        assert set(AWAITING_PRODUCER_SECTIONS) == set(R3_SECTIONS)
+
+    def test_the_figure_sections_name_every_figure_section_split_by_run_reason_included(self) -> None:
+        assert set(FIGURE_SECTION_NAMES) == {*FIGURE_SECTIONS, *BY_REASON_SECTIONS}
+
+    def test_the_record_s_section_names_are_every_section_each_once(self) -> None:
+        assert len(REPORT_SECTION_NAMES) == len(set(REPORT_SECTION_NAMES))
+        assert set(REPORT_SECTION_NAMES) == {*R1_SECTIONS, *FIGURE_SECTIONS, *R3_SECTIONS}
+
+    @pytest.mark.parametrize(
+        ('filing', 'kind'),
+        [
+            (FilingNotAttempted('w'), FilingKind.NOT_ATTEMPTED),
+            (FilingInterrupted('w'), FilingKind.INTERRUPTED),
+            (FilingAttempted(_ONE_HELD), FilingKind.ATTEMPTED),
+        ],
+        ids=['not-attempted', 'interrupted', 'attempted'],
+    )
+    def test_each_filing_outcome_names_its_kind(self, filing: FilingOutcome, kind: FilingKind) -> None:
+        assert filing.kind is kind
+
+
+class TestReadReportRecord:
+    @pytest.mark.asyncio
+    async def test_it_reads_back_the_newest_run_exactly_as_written(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        await _report(layout, server_url, capsys, now=NOW)
+        later = NOW + timedelta(hours=1)
+        await _report(layout, server_url, capsys, now=later)
+        written = _last_run(layout)
+
+        newest = read_report_record(layout.checkout)
+
+        assert isinstance(newest, NewestReport), newest
+        assert newest.at == later
+        assert newest.run_id == written['run_id']
+        assert dict(newest.sections) == {
+            name: SectionState(section['state']) for name, section in written['sections'].items()
+        }
+        assert newest.filing == FilingSummary(
+            FilingKind(written['filing']['kind']), written['filing']['server_answered'],
+            written['filing']['submitted'], written['filing']['unticketed'],
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_not_attempted_filing_reads_back_with_its_kind(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _a_malformed_pass(layout)
+        await _report(layout, server_url, capsys)
+        newest = read_report_record(layout.checkout)
+        assert isinstance(newest, NewestReport), newest
+        assert newest.filing == FilingSummary(FilingKind.NOT_ATTEMPTED, None, 0, 0)
+        assert newest.sections['observing_cost'] is SectionState.COULD_NOT_READ
+
+    def test_no_record_reads_as_absent(self, layout: Layout) -> None:
+        assert isinstance(read_report_record(layout.checkout), ReportRecordAbsent)
+
+    @pytest.mark.parametrize(
+        'body',
+        ['not json', '{"format": 3}', '[]', '{"format": 4}'],
+        ids=['not-json', 'format-3', 'not-an-object', 'missing-keys'],
+    )
+    def test_a_record_of_another_shape_reads_as_unreadable_naming_the_file(self, layout: Layout, body: str) -> None:
+        path = report_record_path(layout.checkout)
+        path.parent.mkdir(parents=True)
+        path.write_text(body)
+        unreadable = read_report_record(layout.checkout)
+        assert isinstance(unreadable, ReportRecordUnreadable), unreadable
+        assert unreadable.path == path
+        assert str(path) in unreadable.describe()
+
+    @pytest.mark.asyncio
+    async def test_a_section_in_a_state_no_writer_uses_reads_as_unreadable(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        await _report(layout, server_url, capsys)
+        path = report_record_path(layout.checkout)
+        record = json.loads(path.read_text())
+        record['sections']['table_1']['state'] = 'perhaps'
+        path.write_text(json.dumps(record))
+        assert isinstance(read_report_record(layout.checkout), ReportRecordUnreadable)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('edit', ['missing', 'unexpected'])
+    async def test_a_record_without_exactly_the_writer_s_sections_reads_as_unreadable_naming_them(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str], edit: str,
+    ) -> None:
+        await _report(layout, server_url, capsys)
+        path = report_record_path(layout.checkout)
+        record = json.loads(path.read_text())
+        if edit == 'missing':
+            name = BY_REASON_SECTIONS[0]
+            del record['sections'][name]
+        else:
+            name = 'table_9'
+            record['sections'][name] = record['sections']['table_1']
+        path.write_text(json.dumps(record))
+        unreadable = read_report_record(layout.checkout)
+        assert isinstance(unreadable, ReportRecordUnreadable), unreadable
+        assert name in unreadable.reason

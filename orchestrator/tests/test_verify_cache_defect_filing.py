@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -818,3 +819,78 @@ class TestLookupFact:
         assert str(path) in str(unreadable.value)
         assert isinstance(unreadable.value, FilingNotStarted)
         assert fake.calls() == ()
+
+
+class TestUnticketed:
+    """How many of an attempt's submissions came back with no ticket, on the outcome and in the run record."""
+
+    @pytest.mark.asyncio
+    async def test_an_attempt_whose_every_submission_got_a_ticket_records_none_unticketed(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, _numbered_rows(2), _run(tmp_path, T0))
+
+        attempt = read_run_record(tmp_path, Instrument.REPORT).last_attempt
+        assert attempt is not None
+        assert (filed.submitted, filed.unticketed) == (2, 0)
+        assert (attempt.submitted, attempt.unticketed) == (2, 0)
+
+    @pytest.mark.asyncio
+    async def test_a_submission_that_came_back_with_no_ticket_is_counted(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        fake.refuse_next('submit_task')
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, _numbered_rows(2), _run(tmp_path, T0))
+
+        attempt = read_run_record(tmp_path, Instrument.REPORT).last_attempt
+        assert attempt is not None
+        assert (filed.submitted, filed.unticketed) == (2, 1)
+        assert (attempt.submitted, attempt.unticketed) == (2, 1)
+
+    @pytest.mark.asyncio
+    async def test_an_unanswered_lookup_records_none_unticketed(self, tmp_path: Path) -> None:
+        with refused_port() as port:
+            filed = await _attempt(f'http://127.0.0.1:{port}', _numbered_rows(2), _run(tmp_path, T0))
+
+        attempt = read_run_record(tmp_path, Instrument.REPORT).last_attempt
+        assert attempt is not None
+        assert (filed.unticketed, attempt.unticketed, attempt.server_answered) == (0, 0, False)
+
+    @pytest.mark.asyncio
+    async def test_a_format_1_record_is_read_with_the_count_unknown_and_rewritten_as_format_2(
+        self, tmp_path: Path,
+    ) -> None:
+        path = run_record_path(tmp_path, Instrument.REPORT)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            'format': 1,
+            'last_filing_at': '2026-12-12T03:00:00+00:00',
+            'last_attempt': {
+                'at': '2026-12-12T03:00:00+00:00', 'run_id': 'census-1', 'lookup_calls': 3,
+                'server_answered': True, 'failure': None, 'submitted': 1, 'cap': 10,
+                'since_last_filing_hours': 24.0, 'counts': {state.value: 0 for state in FilingState},
+            },
+            'tickets': {'fk-aaaaaaaaaaaa': {'ticket': 'tkt_1', 'submits': 1}},
+            'dropped': {},
+        }))
+
+        record = read_run_record(tmp_path, Instrument.REPORT)
+
+        assert record.last_attempt is not None
+        assert record.last_attempt.unticketed is None
+        assert record.tickets['fk-aaaaaaaaaaaa'].ticket == 'tkt_1'
+        with FakeTaskServer().serve() as server:
+            await _attempt(server.url, [], _run(tmp_path, T0))
+        assert json.loads(path.read_text())['format'] == 2
+
+    @pytest.mark.parametrize('unticketed', [-1, 3])
+    def test_an_outcome_refuses_an_unticketed_count_outside_what_it_submitted(self, unticketed: int) -> None:
+        with pytest.raises(ValueError, match='unticketed') as raised:
+            Filed((), server_answered=True, lookup_failure=None, submitted=2, unticketed=unticketed)
+
+        assert str(unticketed) in str(raised.value)
+        assert 'submitted=2' in str(raised.value)

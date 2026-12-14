@@ -34,7 +34,9 @@ RESOLVE_WAIT_SECS = 5.0
 #: Lookups and resolves in flight at once, so an attempt's time grows slower than its rows.
 CONCURRENT_CALLS = 8
 _CALL_TIMEOUT_SECS = 10.0
-FORMAT = 1
+FORMAT = 2
+#: Format 1 did not count the unticketed submissions; it is still read, with the count unknown.
+_READ_FORMATS = (1, FORMAT)
 KEY_FIELD = 'x_finding_key'
 #: skills/_shared/ticket-failure-handling.md: these failures are resubmitted, at most MAX_SUBMITS in all.
 RETRYABLE_FAILURES = frozenset({'server_restart', 'unknown_ticket'})
@@ -270,14 +272,21 @@ class RowOutcome:
 
 @dataclass(frozen=True)
 class Filed:
-    """One attempt's outcome per row, and whether the task server answered its key lookup."""
+    """One attempt's outcome per row, whether the task server answered its key lookup, how many rows it submitted,
+    and how many of those submissions came back with no ticket."""
 
     outcomes: tuple[RowOutcome, ...]
     server_answered: bool
     lookup_failure: str | None
     submitted: int
+    unticketed: int = 0
 
     def __post_init__(self) -> None:
+        if not 0 <= self.unticketed <= self.submitted:
+            raise ValueError(
+                f'an attempt has at most its submissions unticketed: unticketed={self.unticketed} '
+                f'submitted={self.submitted}'
+            )
         keys = [outcome.key for outcome in self.outcomes]
         if len(set(keys)) != len(keys):
             raise ValueError(f'an attempt reports each finding key once: {sorted(keys)}')
@@ -324,6 +333,8 @@ class AttemptRecord:
     cap: int
     since_last_filing_hours: float
     counts: Mapping[FilingState, int]
+    unticketed: int | None
+    """None when read from a format-1 record, which did not count them."""
 
 
 @dataclass(frozen=True)
@@ -400,6 +411,7 @@ def _record_json(record: RunRecord) -> str:
             'cap': attempt.cap,
             'since_last_filing_hours': attempt.since_last_filing_hours,
             'counts': {state.value: count for state, count in attempt.counts.items()},
+            'unticketed': attempt.unticketed,
         },
         'tickets': {
             key: {'ticket': entry.ticket, 'submits': entry.submits}
@@ -415,12 +427,13 @@ def _record_json(record: RunRecord) -> str:
 
 def _parse_record(raw: object) -> RunRecord:
     document = _typed(raw, dict, 'the record')
-    if document.get('format') != FORMAT:
-        raise ValueError(f'unknown format {document.get("format")!r}; this code reads format {FORMAT}')
+    found = document.get('format')
+    if found not in _READ_FORMATS:
+        raise ValueError(f'unknown format {found!r}; this code reads formats {_READ_FORMATS}')
     attempt = document['last_attempt']
     return RunRecord(
         last_filing_at=_optional_time(document['last_filing_at'], 'last_filing_at'),
-        last_attempt=None if attempt is None else _parse_attempt(_typed(attempt, dict, 'last_attempt')),
+        last_attempt=None if attempt is None else _parse_attempt(_typed(attempt, dict, 'last_attempt'), found),
         tickets={
             _typed(key, str, 'a ticket key'): _parse_ticket(_typed(entry, dict, f'ticket {key}'))
             for key, entry in _typed(document['tickets'], dict, 'tickets').items()
@@ -432,7 +445,7 @@ def _parse_record(raw: object) -> RunRecord:
     )
 
 
-def _parse_attempt(attempt: dict) -> AttemptRecord:
+def _parse_attempt(attempt: dict, format_read: object) -> AttemptRecord:
     return AttemptRecord(
         at=_time(attempt['at'], 'last_attempt.at'),
         run_id=_typed(attempt['run_id'], str, 'last_attempt.run_id'),
@@ -446,6 +459,7 @@ def _parse_attempt(attempt: dict) -> AttemptRecord:
             FilingState(state): _count(count, f'last_attempt.counts.{state}')
             for state, count in _typed(attempt['counts'], dict, 'last_attempt.counts').items()
         },
+        unticketed=None if format_read == 1 else _count(attempt['unticketed'], 'last_attempt.unticketed'),
     )
 
 
@@ -593,7 +607,10 @@ async def _file(
         standing[key] or _after_selection(key, row, submitted, ledger, window)
         for key, row in keyed.items()
     )
-    filed = Filed(outcomes, server_answered=True, lookup_failure=None, submitted=len(selected))
+    filed = Filed(
+        outcomes, server_answered=True, lookup_failure=None, submitted=len(selected),
+        unticketed=len(submitted.failures),
+    )
     return filed, ledger.record(last_filing_at, record.last_attempt)
 
 
@@ -955,6 +972,7 @@ def _attempt_record(run: FilingRun, filed: Filed, lookup_calls: int, window: _Wi
         cap=window.cap,
         since_last_filing_hours=window.since_last_filing_hours,
         counts=filed.counts(),
+        unticketed=filed.unticketed,
     )
 
 

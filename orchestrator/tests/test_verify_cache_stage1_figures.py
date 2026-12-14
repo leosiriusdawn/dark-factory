@@ -37,6 +37,13 @@ from df_access_classes import Row
 from df_observation_file import FunctionId, ModuleOwner, ObservationFile, Record
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.model import RunReason
+from orchestrator.merge_test_schedule.plan import enumerate_test_files, enumeration_digest
+from orchestrator.merge_test_schedule.run_reason_code import (
+    RUN_REASONS_FIELD,
+    FileRunCode,
+    encode_run_reasons,
+)
 from orchestrator.verify_cache.keyed_pairs import (
     KeyedPass,
     KeyedTree,
@@ -64,7 +71,12 @@ from orchestrator.verify_cache.landing_places import (
     landings_path,
     read_landings,
 )
-from orchestrator.verify_cache.merge_verified_trees import EventsUnreadable, MergeVerifies, NoEvents
+from orchestrator.verify_cache.merge_verified_trees import (
+    EventsUnreadable,
+    MergeVerifies,
+    MergeVerify,
+    NoEvents,
+)
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
     PassRun,
@@ -82,7 +94,14 @@ from orchestrator.verify_cache.stage1.keying_run import (
     advance,
 )
 from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses, read_store
+from orchestrator.verify_cache.stage1.run_reasons import (
+    FileReasons,
+    MergeVerifyReasons,
+    NoBlock,
+    Undecodable,
+)
 from orchestrator.verify_cache.stage1_figures import (
+    KEY_HELD_BY_REASON_HEADING,
     KEY_HELD_HEADING,
     KEYING_HEADING,
     LANDINGS_HEADING,
@@ -93,31 +112,39 @@ from orchestrator.verify_cache.stage1_figures import (
     BlockedAtLoadFigure,
     FigureInputs,
     Figures,
-    InputUnreadable,
     KeyedWindow,
+    KeyHeldByReasonFigure,
     KeyHeldFigure,
     KeyVariant,
     LandingsFigure,
     LoadRecordsFigure,
     Measure,
     ModuleShares,
-    NotYetKeyed,
-    NoUsablePass,
     SameKeyFigure,
     SampleKind,
     Share,
-    Unproduced,
     WidestKeyTable,
     blocked_at_load,
+    compare_at_merge_verifies,
     differing_load_records,
     figure_lines,
     key_held,
+    key_held_by_reason,
     measure_figures,
     places_per_landing,
     same_key_different_inputs,
     widest_key_table,
 )
-from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+from orchestrator.verify_cache.stage1_states import (
+    STATE_TEXT,
+    FigureState,
+    InputUnreadable,
+    NotYetKeyed,
+    NoUsablePass,
+    SectionState,
+    Unproduced,
+    state_lines,
+)
 
 T0 = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -139,6 +166,16 @@ _SEED = {
     'pkg/m.py': 'def f():\n    return 1\n\n\ndef g():\n    return 2\n',
     'tests/test_t.py': 'from pkg.m import f\n\n\ndef test_t():\n    assert f() == 1\n',
 }
+
+
+def _key_held(windows: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigure | FigureState:
+    return key_held(compare_at_merge_verifies(windows), variant)
+
+
+def _key_held_by_reason(
+    windows: Sequence[KeyedWindow], variant: KeyVariant, reasons: dict[int, MergeVerifyReasons],
+) -> KeyHeldByReasonFigure | FigureState:
+    return key_held_by_reason(compare_at_merge_verifies(windows), variant, reasons)
 
 
 def _limits(units: int = 100, landings: int = 50) -> KeyingLimits:
@@ -573,7 +610,7 @@ class TestKeyHeld:
             {T1: 2.0, T2: 3.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 5.0)
         assert (figure.passes, figure.merge_verifies, figure.unreadable) == (1, 1, ())
@@ -583,7 +620,7 @@ class TestKeyHeld:
     def test_a_merge_verify_not_yet_keyed_beside_a_compared_one_is_counted_not_yet_keyed(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k0')}), A: KeyedTree({T1: _keys('k0')})}, {T1: 2.0})
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert (figure.merge_verifies, figure.not_yet_keyed) == (1, 1)
 
@@ -594,7 +631,7 @@ class TestKeyHeld:
         )
 
         figure = _measured(
-            key_held([KeyedWindow(_window('p1', H0, A, B, L1), record)], KeyVariant.NARROW), KeyHeldFigure,
+            _key_held([KeyedWindow(_window('p1', H0, A, B, L1), record)], KeyVariant.NARROW), KeyHeldFigure,
         )
 
         assert _tally(figure.held.modules[MODULE]) == (1, 1, 2.0, 2.0)
@@ -606,7 +643,7 @@ class TestKeyHeld:
             {T1: 2.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 4.0)
         assert figure.merge_verifies == 2
@@ -617,7 +654,7 @@ class TestKeyHeld:
             {T1: 2.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 1, 2.0, 2.0)
         assert (figure.merge_verifies, figure.unreadable) == (1, ('a: gone',))
@@ -633,7 +670,7 @@ class TestKeyHeld:
         windows = [KeyedWindow(_window('p1', H0, A), record)]
 
         held = {
-            variant: _measured(key_held(windows, variant), KeyHeldFigure).held.pooled.part.tests
+            variant: _measured(_key_held(windows, variant), KeyHeldFigure).held.pooled.part.tests
             for variant in KeyVariant
         }
 
@@ -647,7 +684,7 @@ class TestKeyHeld:
         )
 
         pooled = _measured(
-            key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure,
+            _key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure,
         ).held.pooled
 
         assert pooled.ratio(Measure.COUNT) == pytest.approx(10 / 40)
@@ -659,28 +696,143 @@ class TestKeyHeld:
             {T1: 2.0, T2: 3.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.WIDEST_WORKER), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.WIDEST_WORKER), KeyHeldFigure)
 
         assert _tally(figure.on_widest.modules[MODULE]) == (1, 2, 2.0, 5.0)
 
     def test_without_a_merge_verify_in_any_window_the_figure_is_unproduced(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
 
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0), record)], KeyVariant.NARROW), Unproduced)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0), record)], KeyVariant.NARROW), Unproduced)
 
     def test_a_merge_verify_not_yet_keyed_leaves_the_figure_not_yet_keyed(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
 
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), NotYetKeyed)
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0, A), None)], KeyVariant.NARROW), NotYetKeyed)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), NotYetKeyed)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0, A), None)], KeyVariant.NARROW), NotYetKeyed)
 
     def test_merge_verifies_whose_trees_could_not_be_read_leave_the_figure_unreadable(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')}), A: UnreadableTree('a: gone')}, {T1: 2.0})
 
-        found = key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW)
+        found = _key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW)
 
         assert isinstance(found, InputUnreadable)
         assert 'a: gone' in found.error
+
+
+CHANGED = FileRunCode(RunReason.CHANGED)
+VALUE = FileRunCode(RunReason.VALUE)
+VALUE_BOUND = FileRunCode(RunReason.VALUE, bound_due=True)
+VALUE_TURN = FileRunCode(RunReason.VALUE, rotation_turn=True)
+VALUE_BOTH = FileRunCode(RunReason.VALUE, bound_due=True, rotation_turn=True)
+F1, F2, F3 = (f'{MODULE}/tests/test_{n}.py' for n in (1, 2, 3))
+
+
+def _event_window(name: str, head: str, *verifies: tuple[str, int]) -> PassWindow:
+    """A window whose merge verify trees carry their events, so the split can find each one's run reasons."""
+    trees = (
+        TreeRef(TreeRole.HEAD, head),
+        *(TreeRef(TreeRole.MERGE_VERIFY, sha, MergeVerify(event_id, T0, None, sha)) for sha, event_id in verifies),
+    )
+    return PassWindow(Path('/store') / name, head, T0, trees)
+
+
+def _held_and_moved() -> list[KeyedWindow]:
+    """At A (event 1) T1 and T3 hold and T2 moves; at B (event 2) T2 and T3 hold and T1 moves."""
+    record = _record(
+        {
+            H0: KeyedTree({T1: _keys('k1'), T2: _keys('k2'), T3: _keys('k3')}),
+            A: KeyedTree({T1: _keys('k1'), T2: _keys('k2x'), T3: _keys('k3')}),
+            B: KeyedTree({T1: _keys('k1b'), T2: _keys('k2x'), T3: _keys('k3')}),
+        },
+        {T1: 2.0, T2: 3.0, T3: 4.0},
+    )
+    return [KeyedWindow(_event_window('p1', H0, (A, 1), (B, 2)), record)]
+
+
+def _split(
+    windows: Sequence[KeyedWindow], reasons: dict[int, MergeVerifyReasons], variant: KeyVariant = KeyVariant.NARROW,
+) -> KeyHeldByReasonFigure:
+    return _measured(_key_held_by_reason(windows, variant, reasons), KeyHeldByReasonFigure)
+
+
+class TestKeyHeldByReason:
+    def test_without_a_block_at_any_compared_merge_verify_the_split_has_no_producer(self) -> None:
+        split = _key_held_by_reason(_held_and_moved(), KeyVariant.NARROW, {1: NoBlock(), 2: NoBlock()})
+
+        assert isinstance(split, Unproduced)
+        (line,) = state_lines(split)
+        assert line.startswith(f'  {STATE_TEXT[SectionState.NO_PRODUCER]}')
+
+    def test_each_compared_test_counts_under_its_files_run_reason_at_that_merge_verify(self) -> None:
+        split = _split(_held_and_moved(), {
+            1: FileReasons({F1: CHANGED, F2: VALUE_BOUND, F3: VALUE_TURN}),
+            2: FileReasons({F1: VALUE, F2: VALUE_BOTH, F3: VALUE_TURN}),
+        })
+
+        assert {code: _tally(shares.modules[MODULE]) for code, shares in split.held.items()} == {
+            CHANGED: (1, 1, 2.0, 2.0),
+            VALUE_BOUND: (0, 1, 0.0, 3.0),
+            VALUE_TURN: (2, 2, 8.0, 8.0),
+            VALUE: (0, 1, 0.0, 2.0),
+            VALUE_BOTH: (1, 1, 3.0, 3.0),
+        }
+        assert (split.merge_verifies, split.compared_without_block, split.undecodable) == (2, 0, {})
+        assert split.rule_version == RULE_VERSION
+
+    @pytest.mark.parametrize('variant', list(KeyVariant))
+    def test_one_category_holds_the_share_key_held_gives_for_the_same_tests(self, variant: KeyVariant) -> None:
+        every_file = FileReasons({F1: CHANGED, F2: CHANGED, F3: CHANGED})
+
+        split = _split(_held_and_moved(), {1: every_file, 2: every_file}, variant)
+
+        assert split.held == {CHANGED: _measured(_key_held(_held_and_moved(), variant), KeyHeldFigure).held}
+
+    def test_an_undecodable_block_is_left_out_and_counted_with_its_reason(self) -> None:
+        split = _split(_held_and_moved(), {
+            1: FileReasons({F1: CHANGED, F2: CHANGED, F3: CHANGED}),
+            2: Undecodable('written over enumeration x, this enumeration is y'),
+        })
+
+        assert _tally(split.held[CHANGED].modules[MODULE]) == (2, 3, 6.0, 9.0)
+        assert split.undecodable == {'written over enumeration x, this enumeration is y': 1}
+        assert split.merge_verifies == 1
+
+    def test_when_every_block_is_undecodable_the_split_is_unreadable_naming_the_reasons(self) -> None:
+        split = _key_held_by_reason(
+            _held_and_moved(), KeyVariant.NARROW, {1: Undecodable('reason one'), 2: Undecodable('reason two')},
+        )
+
+        assert isinstance(split, InputUnreadable)
+        assert 'reason one' in split.error
+        assert 'reason two' in split.error
+
+    def test_comparisons_at_merge_verifies_without_a_block_are_counted_apart(self) -> None:
+        split = _split(_held_and_moved(), {1: FileReasons({F1: CHANGED, F2: CHANGED, F3: CHANGED}), 2: NoBlock()})
+
+        assert _tally(split.held[CHANGED].modules[MODULE]) == (2, 3, 6.0, 9.0)
+        assert split.compared_without_block == 3
+
+    def test_a_test_whose_file_its_block_does_not_name_is_counted_apart(self) -> None:
+        split = _split(_held_and_moved(), {1: FileReasons({F1: CHANGED, F2: CHANGED}), 2: NoBlock()})
+
+        assert _tally(split.held[CHANGED].modules[MODULE]) == (1, 2, 2.0, 5.0)
+        assert split.compared_without_file == 1
+
+    def test_a_key_held_figure_in_a_state_leaves_the_split_in_the_same_state(self) -> None:
+        record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
+        reasons: dict[int, MergeVerifyReasons] = {1: FileReasons({F1: CHANGED})}
+        cases = [
+            [KeyedWindow(_event_window('p1', H0, (A, 1)), record)],
+            [KeyedWindow(_event_window('p1', H0, (A, 1)), None)],
+            [KeyedWindow(_event_window('p1', H0), record)],
+        ]
+
+        for windows in cases:
+            assert _key_held_by_reason(windows, KeyVariant.NARROW, reasons) == _key_held(windows, KeyVariant.NARROW)
+        assert [type(_key_held(windows, KeyVariant.NARROW)) for windows in cases] == [
+            NotYetKeyed, NotYetKeyed, Unproduced,
+        ]
 
 
 class TestSameKeyDifferentInputs:
@@ -867,8 +1019,8 @@ class TestPlacesPerLanding:
 
 def _every_figure(figures: Figures) -> list[object]:
     return [
-        *figures.key_held.values(), *figures.same_key.values(), figures.blocked, figures.load_records,
-        figures.widest_key_table, figures.landings,
+        *figures.key_held.values(), *figures.key_held_by_reason.values(), *figures.same_key.values(),
+        figures.blocked, figures.load_records, figures.widest_key_table, figures.landings,
     ]
 
 
@@ -879,6 +1031,7 @@ class TestFigureStates:
 
         assert all(isinstance(figure, Unproduced) for figure in _every_figure(figures))
         assert set(figures.key_held) == set(KeyVariant)
+        assert set(figures.key_held_by_reason) == set(KeyVariant)
         assert set(figures.same_key) == {(variant, kind) for variant in KeyVariant for kind in SampleKind}
 
     def test_with_only_an_unusable_observed_pass_every_figure_names_its_reasons(self, tmp_path: Path) -> None:
@@ -1007,6 +1160,54 @@ class TestRow42:
         assert not [line for line in lines if _FILING.search(line)]
 
 
+def _block_at(scene: Scene, commit: str, code: FileRunCode) -> dict[str, object]:
+    """A schedule block giving every test file of *commit*'s tree *code*, over that tree's own enumeration."""
+    tree = GitCli(scene.repo.checkout).tree_entries(commit)
+    assert tree is not None
+    enumeration = enumerate_test_files(tree)
+    return {
+        'enumeration_digest': enumeration_digest(enumeration),
+        RUN_REASONS_FIELD: encode_run_reasons([code] * len(enumeration)),
+    }
+
+
+@pytest.mark.medium
+class TestKeyHeldByReasonEndToEnd:
+    def test_a_block_on_one_merge_verify_splits_its_comparisons_and_counts_the_other_apart(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = Scene.create(tmp_path)
+        h0 = scene.repo.commit_on_main(_SEED, 'seed')
+        a, b = scene.commit('a'), scene.commit('b')
+        observed_pass_at(scene.store, _spec(TEST_T, F), h0, T0)
+        write_merge_verifies(scene.runs_db, [
+            MergeVerifyRow(T0 + HOUR, a, schedule=_block_at(scene, a, CHANGED)),
+            MergeVerifyRow(T0 + 2 * HOUR, b),
+        ])
+
+        figures = _figures(scene)
+
+        assert set(figures.key_held_by_reason) == set(KeyVariant)
+        for split in figures.key_held_by_reason.values():
+            split = _measured(split, KeyHeldByReasonFigure)
+            assert _tally(split.held[CHANGED].modules[MODULE]) == (1, 1, 2.0, 2.0)
+            assert (split.merge_verifies, split.compared_without_block) == (1, 1)
+        sections = _figure_sections(figures)
+        for variant in KeyVariant:
+            body = sections[f'{KEY_HELD_BY_REASON_HEADING}, {variant} key']
+            assert _carries(body, 'held, changed')
+            assert _carries(body, 'compared at merge verifies with no schedule block: 1')
+
+    def test_without_a_block_each_split_section_says_no_producer(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+
+        sections = _figure_sections(_figures(two.scene))
+
+        for variant in KeyVariant:
+            body = sections[f'{KEY_HELD_BY_REASON_HEADING}, {variant} key']
+            assert _carries(body, STATE_TEXT[SectionState.NO_PRODUCER])
+
+
 @pytest.mark.medium
 class TestRow44:
     def test_a_test_whose_key_held_to_the_next_pass_is_counted_under_the_field_that_differed(
@@ -1104,7 +1305,7 @@ class TestStateLines:
         }
         assert carrying
         assert all(heading.startswith(KEY_HELD_HEADING) for heading in carrying), carrying
-        assert len(carrying) == len(KeyVariant)
+        assert len(carrying) == len(figures.key_held) + len(figures.key_held_by_reason)
 
     def test_with_only_an_unusable_observed_pass_every_figure_prints_its_reasons(self, tmp_path: Path) -> None:
         scene = Scene.create(tmp_path)

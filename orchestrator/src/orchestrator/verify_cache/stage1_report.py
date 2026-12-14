@@ -1,10 +1,11 @@
-"""The stage-1 report: four defect tables read from the observation store, filing the first and the third, and
-the key figures (plans/verify-result-cache-prd-a7-per-test.md A7.4, leaf R2, I19).
+"""The stage-1 report: four defect tables read from the observation store, filing the first and the third, the
+key figures, the cost of observing and the capstone's anchor (plans/verify-result-cache-prd-a7-per-test.md A7.4,
+leaves R2 and R3, I19).
 
 Rows are typed values and printing is the last step: every line goes through observed_pass.say, so the
 lane's failure parse reads no test id from it. The exit status is EXIT_COULD_NOT_READ only when the
 report could not read what the passes wrote; it then files and keys nothing. The figures never change the exit
-status and never feed the filing.
+status and never feed the filing. The run record's reader sits beside its writer, for the report's checks.
 """
 
 from __future__ import annotations
@@ -14,8 +15,10 @@ import json
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
+from typing import ClassVar, TypeVar
 
 from shared.finding_area import load_area_map
 from shared.safe_io import atomic_write_text
@@ -49,6 +52,11 @@ from orchestrator.verify_cache.observation_store import (
 )
 from orchestrator.verify_cache.observed_pass import say
 from orchestrator.verify_cache.source_model import RULE_VERSION
+from orchestrator.verify_cache.stage1.capstone_anchor import (
+    AnchorAnswer,
+    anchor_line,
+    find_capstone_anchor,
+)
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableBuilder,
     DefectsTableRow,
@@ -64,6 +72,12 @@ from orchestrator.verify_cache.stage1.gaps_table import (
 )
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
 from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
+from orchestrator.verify_cache.stage1.observing_cost import (
+    OBSERVING_COST_HEADING,
+    ObservingCostFigure,
+    observing_cost,
+    observing_cost_lines,
+)
 from orchestrator.verify_cache.stage1.passes import (
     ModuleObservations,
     NoProducer,
@@ -75,6 +89,7 @@ from orchestrator.verify_cache.stage1.passes import (
 )
 from orchestrator.verify_cache.stage1_figures import (
     BLOCKED_HEADING,
+    KEY_HELD_BY_REASON_HEADING,
     KEY_HELD_HEADING,
     KEYING_HEADING,
     LANDINGS_HEADING,
@@ -84,6 +99,7 @@ from orchestrator.verify_cache.stage1_figures import (
     BlockedAtLoadFigure,
     FigureInputs,
     Figures,
+    KeyHeldByReasonFigure,
     KeyHeldFigure,
     KeyVariant,
     LandingsFigure,
@@ -93,7 +109,6 @@ from orchestrator.verify_cache.stage1_figures import (
     WidestKeyTable,
     figure_lines,
     measure_figures,
-    section_state,
 )
 from orchestrator.verify_cache.stage1_report_limits import (
     FILING_CAP,
@@ -101,11 +116,17 @@ from orchestrator.verify_cache.stage1_report_limits import (
     KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
 )
-from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+from orchestrator.verify_cache.stage1_states import (
+    STATE_TEXT,
+    InputUnreadable,
+    SectionState,
+    Unproduced,
+    section_state,
+)
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
 EXIT_COULD_NOT_READ = 1
-REPORT_RECORD_FORMAT = 3
+REPORT_RECORD_FORMAT = 4
 _DETAILS_SHOWN = 3
 
 
@@ -143,18 +164,26 @@ class Tables:
     unobserved_too: tuple[TestRef, ...] = ()
 
 
+class FilingKind(StrEnum):
+    ATTEMPTED = 'attempted'
+    NOT_ATTEMPTED = 'not attempted'
+    INTERRUPTED = 'interrupted'
+
+
 @dataclass(frozen=True)
 class FilingAttempted:
     filed: Filed
+    kind: ClassVar[FilingKind] = FilingKind.ATTEMPTED
 
     def to_json(self) -> dict[str, object]:
         return {
-            'attempted': True,
+            'kind': self.kind.value,
             'why_not': None,
             'interrupted': None,
             'server_answered': self.filed.server_answered,
             'lookup_failure': self.filed.lookup_failure,
             'submitted': self.filed.submitted,
+            'unticketed': self.filed.unticketed,
             'counts': {state.value: count for state, count in self.filed.counts().items()},
         }
 
@@ -162,22 +191,26 @@ class FilingAttempted:
 @dataclass(frozen=True)
 class FilingNotAttempted:
     why: str
+    kind: ClassVar[FilingKind] = FilingKind.NOT_ATTEMPTED
 
     def to_json(self) -> dict[str, object]:
         return {
-            'attempted': False, 'why_not': self.why, 'interrupted': None, 'server_answered': None,
-            'lookup_failure': None, 'submitted': 0, 'counts': {},
+            'kind': self.kind.value, 'why_not': self.why, 'interrupted': None,
+            'server_answered': None, 'lookup_failure': None, 'submitted': 0, 'unticketed': 0, 'counts': {},
         }
 
 
 @dataclass(frozen=True)
 class FilingInterrupted:
+    """A filing that failed once it began: what it submitted, and how many came back unticketed, are unknown."""
+
     why: str
+    kind: ClassVar[FilingKind] = FilingKind.INTERRUPTED
 
     def to_json(self) -> dict[str, object]:
         return {
-            'attempted': True, 'why_not': None, 'interrupted': self.why, 'server_answered': None,
-            'lookup_failure': None, 'submitted': None, 'counts': {},
+            'kind': self.kind.value, 'why_not': None, 'interrupted': self.why,
+            'server_answered': None, 'lookup_failure': None, 'submitted': None, 'unticketed': None, 'counts': {},
         }
 
 
@@ -193,26 +226,33 @@ class FiguresNotMeasured:
     reason: str
 
 
+ObservingCost = ObservingCostFigure | Unproduced | InputUnreadable | FiguresNotMeasured
+
+
 @dataclass(frozen=True)
 class Report:
     read: StoreRead
     tables: Tables
     filing: FilingOutcome
     figures: Figures | FiguresNotMeasured
+    observing_cost: ObservingCost
+    anchor: AnchorAnswer
 
 
 async def run_report(inputs: ReportInputs) -> int:
-    """Read the store, build the tables, measure the figures, file tables 1 and 3, print, and write the run
-    record (I19)."""
+    """Read the store, build the tables, measure the figures and the cost of observing, find the capstone's
+    anchor, file tables 1 and 3, print, and write the run record (I19)."""
     read, tables = await asyncio.to_thread(_read_tables, inputs)
+    anchor = await find_capstone_anchor(inputs.main_checkout, inputs.main_ref)
     if isinstance(read, ReadFailure):
         could_not_read = STATE_TEXT[SectionState.COULD_NOT_READ]
-        figures = FiguresNotMeasured(SectionState.COULD_NOT_READ, could_not_read)
-        report = Report(read, tables, FilingNotAttempted(could_not_read), figures)
+        not_measured = FiguresNotMeasured(SectionState.COULD_NOT_READ, could_not_read)
+        report = Report(read, tables, FilingNotAttempted(could_not_read), not_measured, not_measured, anchor)
     else:
         figures = await _figures(inputs, read)
+        cost = await asyncio.to_thread(_observing_cost, inputs.store, read)
         home_hold = await _home_hold(read, tables, inputs.tree)
-        report = Report(read, tables, await _file(inputs, tables, home_hold), figures)
+        report = Report(read, tables, await _file(inputs, tables, home_hold), figures, cost, anchor)
     _print(report)
     record = ReportRunRecord.of(report, inputs)
     try:
@@ -255,6 +295,14 @@ async def _figures(inputs: ReportInputs, read: NoProducer | ReadPasses) -> Figur
         return FiguresNotMeasured(SectionState.INPUT_UNREADABLE, f'{type(exc).__name__}: {exc}')
     except (PartStoreError, OSError) as exc:
         return FiguresNotMeasured(SectionState.FIGURES_FAILED, f'{type(exc).__name__}: {exc}')
+
+
+def _observing_cost(
+    store: ObservationStore | StoreMissing, read: NoProducer | ReadPasses,
+) -> ObservingCostFigure | Unproduced | InputUnreadable:
+    assert isinstance(store, ObservationStore), 'read_store fails on a missing store'
+    observed = read.observed if isinstance(read, ReadPasses) else ()
+    return observing_cost(observed, store)
 
 
 async def _home_hold(read: StoreRead, tables: Tables, tree: Path) -> str | None:
@@ -317,6 +365,7 @@ def render(report: Report) -> Iterator[str]:
     if isinstance(read, ReadFailure):
         yield f'{STATE_TEXT[SectionState.COULD_NOT_READ]}:'
         yield from (f'  {reason}' for reason in read.reasons)
+        yield anchor_line(report.anchor)
         return
     yield from _section('Table 1: depends on what it should not', _tables_state(read), read, _from_tables_pass)
     yield from (_defects_line(row) for row in report.tables.defects)
@@ -331,11 +380,13 @@ def render(report: Report) -> Iterator[str]:
     )
     yield from (f'  {ref.module}: {ref.test}' for ref in report.tables.unobserved_too)
     yield from _figures_lines(report.figures)
+    yield from _observing_cost_lines(report.observing_cost)
+    yield anchor_line(report.anchor)
     yield from _filing_lines(report.filing)
 
 
 _FIGURE_HEADINGS = (
-    TABLE_4_HEADING, KEY_HELD_HEADING, SAME_KEY_HEADING, BLOCKED_HEADING, LOAD_RECORDS_HEADING, LANDINGS_HEADING,
+    TABLE_4_HEADING, KEY_HELD_HEADING, KEY_HELD_BY_REASON_HEADING, SAME_KEY_HEADING, BLOCKED_HEADING, LOAD_RECORDS_HEADING, LANDINGS_HEADING,
     KEYING_HEADING,
 )
 
@@ -347,6 +398,14 @@ def _figures_lines(figures: Figures | FiguresNotMeasured) -> Iterator[str]:
     for heading in _FIGURE_HEADINGS:
         yield heading
         yield f'  {STATE_TEXT[figures.state]}: the figures: {figures.reason}'
+
+
+def _observing_cost_lines(cost: ObservingCost) -> Iterator[str]:
+    if not isinstance(cost, FiguresNotMeasured):
+        yield from observing_cost_lines(cost)
+        return
+    yield OBSERVING_COST_HEADING
+    yield f'  {STATE_TEXT[cost.state]}: {cost.reason}'
 
 
 def _unknown_seconds_line(unknown: UnknownSeconds) -> str:
@@ -646,7 +705,10 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
             'table_3': failed,
             'failed_unobserved_too': _unobserved_too(SectionState.COULD_NOT_READ, 0),
             'table_4': failed,
-            **dict.fromkeys(FIGURE_SECTION_NAMES, SectionRecord(SectionState.COULD_NOT_READ, 0, None, None)),
+            **dict.fromkeys(
+                (*FIGURE_SECTION_NAMES, OBSERVING_COST_SECTION),
+                SectionRecord(SectionState.COULD_NOT_READ, 0, None, None),
+            ),
         }
     flagged = [test for row in tables.flags for test in row.tests]
     seconds = read.tables_seconds if isinstance(read, ReadPasses) else {}
@@ -656,11 +718,32 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         'table_3': SectionRecord(_flags_state(read), len(tables.flags), len(flagged), sum(test.seconds for test in flagged)),
         'failed_unobserved_too': _unobserved_too(_flags_state(read), len(tables.unobserved_too)),
         **_figure_sections(report.figures),
+        OBSERVING_COST_SECTION: _observing_cost_section(report.observing_cost),
     }
+
+
+def _observing_cost_section(cost: ObservingCost) -> SectionRecord:
+    if isinstance(cost, FiguresNotMeasured):
+        return SectionRecord(cost.state, 0, None, None)
+    rows = len(cost.modules) if isinstance(cost, ObservingCostFigure) else 0
+    return SectionRecord(section_state(cost), rows, None, None)
 
 
 def _key_held_name(variant: KeyVariant) -> str:
     return f'key_held_{variant}'
+
+
+def _key_held_by_reason_name(variant: KeyVariant) -> str:
+    return f'key_held_by_reason_{variant}'
+
+
+OBSERVING_COST_SECTION = 'observing_cost'
+AWAITING_PRODUCER_SECTIONS = (
+    OBSERVING_COST_SECTION,
+    *(_key_held_by_reason_name(variant) for variant in KeyVariant),
+)
+"""The sections whose producer may not have written yet: the report's check lets these, and only these, read
+'no producer has written here'. Any other state of them is not measured."""
 
 
 def _same_key_name(variant: KeyVariant, kind: SampleKind) -> str:
@@ -669,12 +752,24 @@ def _same_key_name(variant: KeyVariant, kind: SampleKind) -> str:
 
 FIGURE_SECTION_NAMES = (
     *(_key_held_name(variant) for variant in KeyVariant),
+    *(_key_held_by_reason_name(variant) for variant in KeyVariant),
     *(_same_key_name(variant, kind) for variant in KeyVariant for kind in SampleKind),
     'blocked_at_load',
     'load_records',
     'landings',
 )
 """The run record's figure sections besides table_4, by name."""
+
+REPORT_SECTION_NAMES = (
+    'table_1',
+    'table_2',
+    'table_3',
+    'failed_unobserved_too',
+    'table_4',
+    *FIGURE_SECTION_NAMES,
+    OBSERVING_COST_SECTION,
+)
+"""Every section a run record holds, whatever the run could read; the reader refuses a record with any other set."""
 
 
 def _figure_sections(figures: Figures | FiguresNotMeasured) -> dict[str, SectionRecord]:
@@ -684,6 +779,7 @@ def _figure_sections(figures: Figures | FiguresNotMeasured) -> dict[str, Section
     named: dict[str, object] = {
         'table_4': figures.widest_key_table,
         **{_key_held_name(variant): figure for variant, figure in figures.key_held.items()},
+        **{_key_held_by_reason_name(variant): figure for variant, figure in figures.key_held_by_reason.items()},
         **{_same_key_name(variant, kind): figure for (variant, kind), figure in figures.same_key.items()},
         'blocked_at_load': figures.blocked,
         'load_records': figures.load_records,
@@ -711,6 +807,8 @@ def _figure_rows(figure: object) -> int:
             return len(rows)
         case KeyHeldFigure(held=shares) | BlockedAtLoadFigure(blocked=shares):
             return len(shares.modules)
+        case KeyHeldByReasonFigure(held=by_code):
+            return len(by_code)
         case SameKeyFigure(by_field=fields):
             return len(fields)
         case LoadRecordsFigure(summary=summary):
@@ -732,3 +830,117 @@ def _counts(
     """A section's rows, its distinct tests and their seconds, each test counted once however many rows it reaches."""
     tests = {test for row in rows for test in row.tests}
     return SectionRecord(state, len(rows), len(tests), sum(seconds.get(test, 0.0) for test in tests))
+
+
+# --- reading the newest run record back -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FilingSummary:
+    """The newest run's filing as recorded: its kind, whether the lookup answered, what it submitted and how many
+    of those came back without a ticket; None where the kind leaves a value unknown."""
+
+    kind: FilingKind
+    server_answered: bool | None
+    submitted: int | None
+    unticketed: int | None
+
+
+@dataclass(frozen=True)
+class NewestReport:
+    """The newest report run: when it ran, its run id, each section's state and its filing."""
+
+    at: datetime
+    run_id: str
+    sections: Mapping[str, SectionState]
+    filing: FilingSummary
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'sections', MappingProxyType(dict(self.sections)))
+
+
+@dataclass(frozen=True)
+class ReportRecordAbsent:
+    path: Path
+
+
+@dataclass(frozen=True)
+class ReportRecordUnreadable:
+    path: Path
+    reason: str
+
+    def describe(self) -> str:
+        return f'the report run record {self.path} could not be read: {self.reason}'
+
+
+ReportRecordRead = NewestReport | ReportRecordAbsent | ReportRecordUnreadable
+_T = TypeVar('_T')
+
+
+def read_report_record(main_checkout: Path) -> ReportRecordRead:
+    """The newest report run, decoded strictly from what ReportRunRecord.to_json writes at this format."""
+    path = report_record_path(main_checkout)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return ReportRecordAbsent(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return ReportRecordUnreadable(path, f'{type(exc).__name__}: {exc}')
+    try:
+        return _decode_report_record(json.loads(text))
+    except (ValueError, KeyError, TypeError) as exc:
+        return ReportRecordUnreadable(path, f'{type(exc).__name__}: {exc}')
+
+
+def _decode_report_record(record: object) -> NewestReport:
+    if not isinstance(record, dict):
+        raise TypeError(f'the record is a {type(record).__name__}, not an object')
+    if record['format'] != REPORT_RECORD_FORMAT:
+        raise ValueError(f'format {record["format"]!r}; this code reads format {REPORT_RECORD_FORMAT}')
+    at = datetime.fromisoformat(_typed(record['at'], str, 'at'))
+    if at.tzinfo is None:
+        raise ValueError(f'at {record["at"]!r} carries no offset')
+    sections = _typed(record['sections'], dict, 'sections')
+    _check_section_names(sections)
+    return NewestReport(
+        at=at,
+        run_id=_typed(record['run_id'], str, 'run_id'),
+        sections={
+            _typed(name, str, 'a section name'): SectionState(_typed(section, dict, name)['state'])
+            for name, section in sections.items()
+        },
+        filing=_decode_filing(_typed(record['filing'], dict, 'filing')),
+    )
+
+
+def _check_section_names(sections: Mapping[object, object]) -> None:
+    missing = [name for name in REPORT_SECTION_NAMES if name not in sections]
+    unexpected = [name for name in sections if name not in REPORT_SECTION_NAMES]
+    if missing or unexpected:
+        raise ValueError(f'the sections lack {missing} and hold unexpected {unexpected}')
+
+
+def _decode_filing(filing: dict[str, object]) -> FilingSummary:
+    answered = filing['server_answered']
+    if answered is not None and not isinstance(answered, bool):
+        raise TypeError(f'filing.server_answered is {answered!r}, not a bool or null')
+    return FilingSummary(
+        kind=FilingKind(filing['kind']),
+        server_answered=answered,
+        submitted=_count_or_none(filing['submitted'], 'filing.submitted'),
+        unticketed=_count_or_none(filing['unticketed'], 'filing.unticketed'),
+    )
+
+
+def _typed(value: object, kind: type[_T], name: str) -> _T:
+    if not isinstance(value, kind):
+        raise TypeError(f'{name} is {value!r}, not a {kind.__name__}')
+    return value
+
+
+def _count_or_none(value: object, name: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ValueError(f'{name} is {value!r}, not a count or null')
+    return value

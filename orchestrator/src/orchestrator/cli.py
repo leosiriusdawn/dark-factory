@@ -20,8 +20,13 @@ import click
 from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
-from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, load_program_dotenv, pass_config
-from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
+from orchestrator.cli_config import (
+    CONFIG_OPTION_HELP_PREFIX,
+    load_program_dotenv,
+    pass_config,
+    pass_config_loader,
+)
+from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
@@ -632,7 +637,8 @@ def verify_cache_observed_pass_check_cmd():
 
 
 @verify_cache_group.command('report')
-@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree.')
+@pass_config_loader(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree. '
+                         'Not needed with --check or --capstone-check.')
 @click.option('--file-every-hours', type=click.FloatRange(min=0, min_open=True), default=FILE_EVERY_HOURS_DEFAULT,
               help=f'At most {FILING_CAP} defect tasks are filed per this many hours; '
                    f'the report\'s own window ({FILE_EVERY_HOURS_DEFAULT:g}) when omitted.')
@@ -643,19 +649,29 @@ def verify_cache_observed_pass_check_cmd():
               help='At most this many landings on main have their fall-back places computed per run.')
 @click.option('--key-files-per-module', type=click.IntRange(min=1), default=KEY_FILES_PER_MODULE_DEFAULT,
               help='Every test of this many test files per module is sampled for the key figures.')
+@click.option('--check', is_flag=True,
+              help='Run no report: answer whether the newest report run measured every section and its filing is '
+                   'done (predicate πR), reading the records of the current directory\'s main checkout.')
+@click.option('--capstone-check', is_flag=True,
+              help='Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes '
+                   'since its anchor (predicate πC), reading the current directory\'s main checkout.')
 def verify_cache_report_cmd(
-    config: OrchestratorConfig, file_every_hours: float, key_units_per_run: int, landings_per_run: int,
-    key_files_per_module: int,
+    config_loader: Callable[[], OrchestratorConfig], file_every_hours: float, key_units_per_run: int,
+    landings_per_run: int, key_files_per_module: int, check: bool, capstone_check: bool,
 ):
     """Print the stage-1 report's four defect tables from the observation store, filing the first and the third,
-    and its key figures.
+    its key figures, the cost of observing and the capstone's anchor.
 
-    plans/verify-result-cache-prd-a7-per-test.md A7.4 and leaf R2. Every line is a '# ' comment naming no test.
-    The key figures say how often a narrow key would have held at a merge verify, what differed between runs
+    plans/verify-result-cache-prd-a7-per-test.md A7.4 and leaves R2 and R3. Every line is a '# ' comment naming no
+    test. The key figures say how often a narrow key would have held at a merge verify, what differed between runs
     under the same key, and which fall-back places tests reach; they file nothing.
     The work per run is bounded: each run keys at most the given units and landings and keeps the rest for later.
     Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
     an unreachable task server or a filing already in progress is printed and exits 0.
+
+    --check and --capstone-check (A7.20's πR and πC) run no report and need no config: each reads the records of
+    the current directory's main checkout, writes nothing, ends with a compact JSON note, and exits 0 on pass,
+    75 on not yet and 1 when a record cannot be read or the directory is in no checkout.
     """
     from datetime import UTC, datetime
 
@@ -672,6 +688,25 @@ def verify_cache_report_cmd(
     )
     from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 
+    if check and capstone_check:
+        raise click.UsageError('give at most one of --check and --capstone-check')
+    if check or capstone_check:
+        from orchestrator.verify_cache.stage1_report_checks import (
+            run_capstone_check,
+            run_report_check,
+            run_unreadable,
+        )
+
+        try:
+            checkout = main_checkout_of(Path.cwd())
+        except CheckoutRootError as exc:
+            sys.exit(run_unreadable(f'no main checkout for {Path.cwd()}: {exc}'))
+        if check:
+            sys.exit(run_report_check(checkout))
+        main_ref = GitConfig.model_fields['main_branch'].default
+        sys.exit(asyncio.run(run_capstone_check(checkout, main_ref, datetime.now(UTC))))
+
+    config = config_loader()
     tree = Path(config.project_root)
     try:
         main_checkout = main_checkout_of(tree)
