@@ -7,7 +7,9 @@ prints is checked against the rows the scene wrote.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sqlite3
+import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import closing
@@ -16,9 +18,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _batch_state_scene import deep_scene, task_request
-from _merge_lane_fakes import TreeKeyedRemote, TreeKeyedVerifier, TreeScanRunner, pinned_batch_size
-from _scan_scene import T, absent_on_root, red_on, scan_on, scan_runner, scanning
+from _batch_state_scene import deep_scene, first_call, first_verdict, task_request
+from _merge_lane_fakes import (
+    TreeKeyedRemote,
+    TreeKeyedVerifier,
+    TreeScanRunner,
+    passes,
+    pinned_batch_size,
+)
+from _scan_scene import T, absent_on_root, fails_where, red_on, scan_on, scan_runner, scanning
 from _scripts_loader import load_script
 
 from orchestrator.event_store import EventStore, EventType
@@ -369,3 +377,79 @@ class TestBatchesThatSettleNothing:
         (scan,) = scene_rows(scene.events_db, EventType.merge_scan, now)
         assert [tree['tree'] for tree in scan['data']['trees']][:3] == ['root', 'base', 'tip']
         assert out['absent on root, present on base'] == ['  1 of 1 scans had a base tree', f'    {T}: 1']
+
+
+def tips_by_observation(rows: list[Row]) -> dict[str, dict[str, str | None]]:
+    """Each observation's members' tips, by request id, keyed on the observation id."""
+    return {
+        row['data']['observation_id']: {member['request_id']: member['tip'] for member in row['data']['tree']['members']}
+        for row in rows if row['data']['tree'] is not None
+    }
+
+
+def cleared_pairs(scene_db: Path, now: datetime) -> set[tuple[str, str | None]]:
+    """(request id, tip) of every cleared verdict of a merge_scan row and every 'cleared' change row."""
+    tips = tips_by_observation(scene_rows(scene_db, EventType.merge_observation, now))
+    scanned = {
+        (request_id, tips[row['data']['observation_id']][request_id])
+        for row in scene_rows(scene_db, EventType.merge_scan, now)
+        for request_id, verdict in row['data']['verdict']['members'].items() if verdict == 'cleared'
+    }
+    changed = {
+        (row['data']['request_id'], row['data']['tip'])
+        for row in scene_rows(scene_db, EventType.merge_batch_state, now) if row['data']['change'] == 'cleared'
+    }
+    return scanned | changed
+
+
+@pytest.mark.asyncio
+class TestCulpritsAndClearedLater:
+    async def test_a_culprit_that_returns_unchanged_and_passes_is_counted_by_its_task(self, tmp_path, capsys):
+        """B2 is convicted on the batch's red; its task submits the same branch tip again, which passes and lands."""
+        scene = deep_scene(tmp_path)
+        requests = {name: await task_request(scene, name) for name in ('S', 'B1', 'B2', 'B3')}
+        red_once = first_call(lambda files: 'B2.txt' in files)
+        verifier = TreeKeyedVerifier(lambda files: red_on(T, 'B2')(files) if red_once(files) else passes().result)
+        async with scanning(scene, verifier, scan_runner(scene, 'B2')) as run:
+            run.put(*requests.values())
+            statuses = {name: (await run.run.outcome(request)).status for name, request in requests.items()}
+            again = dataclasses.replace(
+                requests['B2'], request_id=f'mr-{uuid.uuid4().hex[:8]}',
+                result=asyncio.get_running_loop().create_future(),
+            )
+            run.put(again)
+            returned = await run.run.outcome(again)
+        assert statuses == {'S': 'done', 'B1': 'done', 'B2': 'blocked', 'B3': 'done'}
+        assert returned.status == 'done'
+
+        out = await readout_of_scene(scene, capsys)
+
+        assert out['culprits returned unchanged and passed'] == ['  1 of 1 culprits: B2']
+        now = last_row_at(scene.events_db) + timedelta(minutes=1)
+        assert out['cleared members later named culprit'] == [
+            f'  0 of {len(cleared_pairs(scene.events_db, now))} cleared',
+        ]
+
+    async def test_a_cleared_member_later_named_culprit_at_the_same_tip_is_counted(self, tmp_path, capsys):
+        """The first scan clears B1 and convicts B2; the batch B1 rides next is red, and its scan convicts B1."""
+        scene = deep_scene(tmp_path)
+        requests = {name: await task_request(scene, name) for name in ('S', 'B1', 'B2', 'B3')}
+        verifier = TreeKeyedVerifier(first_verdict(red_on(T, 'B2')(frozenset({'B2.txt'})), red_on(T, 'B1')))
+        runner = scan_runner(scene)
+        runner.answer = lambda tree, files, checks: fails_where('B2' if len(runner.runs) == 1 else 'B1')(
+            tree, files, checks,
+        )
+        async with scanning(scene, verifier, runner) as run:
+            run.put(*requests.values())
+            statuses = {name: (await run.run.outcome(request)).status for name, request in requests.items()}
+        assert statuses == {'S': 'done', 'B1': 'blocked', 'B2': 'blocked', 'B3': 'done'}
+
+        out = await readout_of_scene(scene, capsys)
+
+        now = last_row_at(scene.events_db) + timedelta(minutes=1)
+        cleared = cleared_pairs(scene.events_db, now)
+        assert requests['B1'].request_id in {request_id for request_id, _tip in cleared}
+        assert out['cleared members later named culprit'] == [
+            f'  1 of {len(cleared)} cleared: {requests["B1"].request_id}',
+        ]
+        assert out['culprits returned unchanged and passed'] == ['  0 of 2 culprits']
