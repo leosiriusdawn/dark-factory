@@ -7,13 +7,19 @@ as the laptop's own hard-floor guard, ``scripts/laptop_battery_guard.py::decide`
 """
 from __future__ import annotations
 
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Protocol
 
 from orchestrator.verify_host_battery_config import (
     VerifyHostBatteryConfig,
     check_battery_thresholds,
 )
+from orchestrator.verify_runner import RunnerUnavailable
+
+logger = logging.getLogger(__name__)
 
 POWER_SUPPLY_DIR = '/sys/class/power_supply'
 
@@ -114,3 +120,70 @@ class BatteryPolicy:
         if level is None or level >= self.readmit_percent:
             return True
         return power.charging_or_full and level >= self.floor_percent
+
+
+class PowerProbeRunner(Protocol):
+    async def env_probe_run(self) -> Callable[..., Awaitable[tuple[int, str, str]]]: ...
+
+
+async def read_host_power(runner: PowerProbeRunner) -> HostPower:
+    """The reached host's battery; RunnerUnavailable when it was not reached."""
+    run = await runner.env_probe_run()
+    rc, stdout, stderr = await run(power_supply_argv())
+    if rc != 0:
+        raise PowerReadError(f'power_supply read exited {rc}: {stderr.strip()}')
+    return parse_power_supply(stdout)
+
+
+class HostPowerGate:
+    """Whether a remote verify host's battery admits new work.
+
+    An unreached host re-raises RunnerUnavailable. A reached host whose battery
+    cannot be read fails open: it is admitted, with one WARNING per host until
+    a good read re-arms it, because the laptop's own guard owns the hard floor.
+    """
+
+    def __init__(self, policy: BatteryPolicy) -> None:
+        self._policy = policy
+        self._warned: set[str] = set()
+
+    async def admission_refusal(self, host: str, runner: PowerProbeRunner) -> str | None:
+        power = await self._read(host, runner)
+        if power is None or not self._policy.refuses(power):
+            return None
+        return self._reason(power, 'discharging below the floor')
+
+    async def readmission_refusal(self, host: str, runner: PowerProbeRunner) -> str | None:
+        power = await self._read(host, runner)
+        if power is None or self._policy.readmits(power):
+            return None
+        return self._reason(power, 'not yet recharged')
+
+    def _reason(self, power: HostPower, verdict: str) -> str:
+        return (
+            f'battery {power.describe()}: {verdict} (floor {self._policy.floor_percent}%, '
+            f'readmit at {self._policy.readmit_percent}%)'
+        )
+
+    async def _read(self, host: str, runner: PowerProbeRunner) -> HostPower | None:
+        try:
+            power = await read_host_power(runner)
+        except RunnerUnavailable:
+            raise
+        except PowerReadError as exc:
+            self._warn_once(host, f'{exc}', exc_info=False)
+            return None
+        except Exception as exc:
+            self._warn_once(host, f'{type(exc).__name__}: {exc}', exc_info=True)
+            return None
+        self._warned.discard(host)
+        return power
+
+    def _warn_once(self, host: str, detail: str, *, exc_info: bool) -> None:
+        if host in self._warned:
+            return
+        self._warned.add(host)
+        logger.warning(
+            'verify host %s: battery unreadable, admitting it regardless (%s)',
+            host, detail, exc_info=exc_info,
+        )
