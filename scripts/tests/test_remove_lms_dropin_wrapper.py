@@ -1370,7 +1370,7 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
 
     HOW, without systemd and without touching the real unit dir.  The seam is
     observable by making the .sh's very first write FAIL at a path only a
-    propagated template can name: XDG_CONFIG_HOME is redirected at tmp_path
+    propagated template can name: XDG_RUNTIME_DIR is redirected at tmp_path
     and a regular FILE is planted where install_fixture will `mkdir -p` its
     drop-in dir.  If the seam propagates, mkdir refuses and bash prints the
     blocked path -- which contains our unique template -- to stderr.  If the
@@ -1401,7 +1401,7 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     result = _run_selftest(
         template,
         extra_env={
-            "XDG_CONFIG_HOME": str(tmp_path),
+            "XDG_RUNTIME_DIR": str(tmp_path),
             "PATH": os.pathsep.join([str(fake_bin), os.environ.get("PATH", "")]),
         },
         # This run aborts at its first mkdir, so it needs none of
@@ -1543,7 +1543,7 @@ def _run_selftest_with_failing_script_reload(
     return _run_selftest(
         template,
         extra_env={
-            "XDG_CONFIG_HOME": str(tmp_path),
+            "XDG_RUNTIME_DIR": str(tmp_path),
             "PATH": os.pathsep.join([str(fake_bin), os.environ.get("PATH", "")]),
             "LMS_UNIT_TEMPLATE": "",  # only the .sh's own prefix may arm the fake
             "FAKE_SYSTEMCTL_ERROR": error_text,
