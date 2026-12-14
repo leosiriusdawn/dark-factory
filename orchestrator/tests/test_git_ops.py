@@ -35,6 +35,7 @@ from _orch_helpers import (
     assert_isolated_git_repo,
     git_env_with_ceiling,
 )
+from _scene_git import git_async
 from _seed_script_stubs import seed_default_warm_base
 from _warm_lane_scenes import (
     WARM_SCRIPTS_SCENE,
@@ -43,7 +44,6 @@ from _warm_lane_scenes import (
     build_warm_scripts,
     commit_all,
     copy_held_lane,
-    git_checked,
     hold_lane,
     holding,
 )
@@ -656,19 +656,19 @@ class RemoteFacts:
 async def _build_repo_with_remote(root: Path) -> RemoteFacts:
     origin = root / 'origin.git'
     origin.mkdir()
-    await _run(['git', 'init', '--bare', '-b', 'main'], cwd=origin)
+    _git(origin, 'init', '--bare', '-b', 'main')
 
     # Seed origin via a temp non-bare repo, dropped once pushed
     seed = build_repo(root / 'seed', README_SEED)
-    await _run(['git', 'remote', 'add', 'origin', str(origin)], cwd=seed)
-    await _run(['git', 'push', 'origin', 'main'], cwd=seed)
+    _git(seed, 'remote', 'add', 'origin', str(origin))
+    _git(seed, 'push', 'origin', 'main')
     shutil.rmtree(seed)
 
     # Clone origin to local
     local = root / 'local'
-    await _run(['git', 'clone', str(origin), str(local)])
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=local)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=local)
+    _git(root, 'clone', str(origin), str(local))
+    _git(local, 'config', 'user.email', 'test@test.com')
+    _git(local, 'config', 'user.name', 'Test')
 
     return RemoteFacts(origin='origin.git', local='local')
 
@@ -1391,7 +1391,7 @@ class TestWorktreeLifecycle:
         base_commit = change.base_commit
 
         # Advance main with a separate commit (simulating another task merging)
-        (git_ops.project_root / 'main_change.py').write_text('x = 1\n')
+        (git_ops.project_root / 'main_change.py').write_text('main = 1\n')
         await _run(['git', 'add', 'main_change.py'], cwd=git_ops.project_root)
         await _run(['git', 'commit', '-m', 'Advance main'], cwd=git_ops.project_root)
 
@@ -10687,7 +10687,7 @@ async def _build_x_wip(root: Path) -> XWipFacts:
     lane = root / (await hold_lane(root, 'X', head, head)).lane
     (lane / 'wip.txt').write_text('work\n')
     await commit_all(lane, 'wip')
-    x_sha = (await git_checked(root, 'rev-parse', 'refs/heads/task/X')).strip()
+    x_sha = await git_async(root, 'rev-parse', 'refs/heads/task/X')
     return XWipFacts(lane=str(lane.relative_to(root)), x_sha=x_sha)
 
 
@@ -10849,14 +10849,10 @@ class TestCreateWorktreeWarmLaneRouting:
 class TestCleanupWorktreePoolAware:
     """cleanup_worktree routes to release_warm_lane for lanes; cold path unchanged."""
 
-    @pytest.fixture(autouse=True)
-    def _warm_base(self, git_repo: Path) -> None:
-        seed_default_warm_base(git_repo)
-
     @pytest.fixture
     def held_a(self, tmp_path: Path) -> HeldLane:
         """task/A's lane, as the warm create_worktree('A') leaves it."""
-        return copy_held_lane(tmp_path / 'held', A_HELD_SCENE)
+        return copy_held_lane(tmp_path / 'repo', A_HELD_SCENE)
 
     async def test_cleanup_lane_not_removed(
         self, held_a: HeldLane,
@@ -10937,6 +10933,7 @@ class TestCleanupWorktreePoolAware:
         Pool exhaustion now raises rather than falling back to cold, so we create
         the cold worktree directly via 'git worktree add' to set up the precondition.
         """
+        seed_default_warm_base(git_repo)
         await _add_warm_lane_scripts(git_repo)
         config = GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',

@@ -76,12 +76,12 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
 
-Land = Callable[[GitScene[LandingFacts]], Scenario]
+CopyLanding = Callable[[GitScene[LandingFacts]], Scenario]
 
 
 @pytest.fixture
 def repo_root(tmp_path: Path) -> Path:
-    """Where this test's repository lives; ``git_repo`` or ``land`` creates it."""
+    """Where this test's repository lives; ``git_repo`` or ``copy_landing`` creates it."""
     return tmp_path / 'repo'
 
 
@@ -92,8 +92,8 @@ def git_repo(repo_root: Path) -> Path:
 
 
 @pytest.fixture
-def land(repo_root: Path) -> Land:
-    """Make the repository a copy of a landing scene: the initial commit, then its builder."""
+def copy_landing(repo_root: Path) -> CopyLanding:
+    """Copy a pre-built landing scene to ``repo_root``: the initial commit, then its builder."""
     return lambda scene: landing_scene(repo_root, scene)
 
 
@@ -110,6 +110,7 @@ def git_config() -> GitConfig:
 
 @pytest.fixture
 def git_ops(git_config: GitConfig, repo_root: Path) -> GitOps:
+    """A ``GitOps`` on ``repo_root``, which is empty until ``git_repo`` or ``copy_landing`` fills it."""
     return GitOps(git_config, repo_root)
 
 
@@ -146,15 +147,15 @@ class TestBoundaryFixtures:
     building the shape it claims.
     """
 
-    def test_merged_landing_has_a_citing_merge_commit(self, land: Land) -> None:
-        sc = land(MERGED_LANDING_SCENE)
+    def test_merged_landing_has_a_citing_merge_commit(self, copy_landing: CopyLanding) -> None:
+        sc = copy_landing(MERGED_LANDING_SCENE)
         repo = sc.repo
         assert len(repo.parents('main')) == 2, 'no-ff merge expected'
         assert f'Merge {BRANCH} into main' in repo.subjects('main')
         assert repo.git_rc('merge-base', '--is-ancestor', sc.branch_tip_sha, 'main')[0] == 0
 
-    def test_rebased_landing_rewrites_shas_and_drops_the_citation(self, land: Land) -> None:
-        sc = land(REBASED_LANDING_SCENE)
+    def test_rebased_landing_rewrites_shas_and_drops_the_citation(self, copy_landing: CopyLanding) -> None:
+        sc = copy_landing(REBASED_LANDING_SCENE)
         repo = sc.repo
         # The branch tip itself is NOT on main — only its content is.
         assert repo.git_rc('merge-base', '--is-ancestor', sc.branch_tip_sha, 'main')[0] != 0
@@ -164,22 +165,22 @@ class TestBoundaryFixtures:
         cherry = repo.git('cherry', 'main', sc.branch_tip_sha)
         assert not any(line.startswith('+') for line in cherry.splitlines()), cherry
 
-    def test_sync_merge_branch_tip_has_main_as_second_parent(self, land: Land) -> None:
-        sc = land(SYNC_MERGE_BRANCH_SCENE)
+    def test_sync_merge_branch_tip_has_main_as_second_parent(self, copy_landing: CopyLanding) -> None:
+        sc = copy_landing(SYNC_MERGE_BRANCH_SCENE)
         repo = sc.repo
         parents = repo.parents(sc.branch_tip_sha)
         assert len(parents) == 2
         assert repo.git_rc('merge-base', '--is-ancestor', parents[1], 'main')[0] == 0
 
-    def test_no_op_landing_merge_has_an_empty_net_branch_diff(self, land: Land) -> None:
-        sc = land(NO_OP_LANDING_SCENE)
+    def test_no_op_landing_merge_has_an_empty_net_branch_diff(self, copy_landing: CopyLanding) -> None:
+        sc = copy_landing(NO_OP_LANDING_SCENE)
         repo = sc.repo
         base = repo.git('merge-base', 'main', sc.branch_tip_sha)
         assert repo.git_rc('diff', '--quiet', base, sc.branch_tip_sha)[0] == 0
         assert len(repo.parents('main')) == 2, 'the merge marker is still genuine'
 
-    def test_degenerate_branch_tip_equals_its_recorded_base(self, land: Land) -> None:
-        sc = land(DEGENERATE_BRANCH_SCENE)
+    def test_degenerate_branch_tip_equals_its_recorded_base(self, copy_landing: CopyLanding) -> None:
+        sc = copy_landing(DEGENERATE_BRANCH_SCENE)
         repo = sc.repo
         assert sc.branch_tip_sha == sc.branch_base_sha
         assert sc.branch_tip_sha != sc.main_sha, 'main must have advanced past it'
@@ -187,16 +188,16 @@ class TestBoundaryFixtures:
         # exact trap the ordering rule exists to stop.
         assert repo.git('cherry', 'main', sc.branch_tip_sha) == ''
 
-    def test_unlanded_branch_commits_are_absent_from_main(self, land: Land) -> None:
-        sc = land(UNLANDED_BRANCH_SCENE)
+    def test_unlanded_branch_commits_are_absent_from_main(self, copy_landing: CopyLanding) -> None:
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         repo = sc.repo
         cherry = repo.git('cherry', 'main', sc.branch_tip_sha)
         assert [line for line in cherry.splitlines() if line.startswith('+')], cherry
 
     def test_same_path_churn_keeps_the_landing_but_decays_line_survival(
-        self, land: Land,
+        self, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         repo = sc.repo
         shas = advance_main_touching_same_paths(sc, 5, rewrite=True)
         assert len(shas) == 5
@@ -213,7 +214,7 @@ class TestBoundaryFixtures:
         pytest.param(MERGED_LANDING_SCENE, id='build_merged_landing'),
         pytest.param(REBASED_LANDING_SCENE, id='build_rebased_landing'),
     ])
-    def test_post_hoc_revert_does_not_remove_the_patch_ids(self, land: Land, build) -> None:
+    def test_post_hoc_revert_does_not_remove_the_patch_ids(self, copy_landing: CopyLanding, build) -> None:
         """The accepted residual, measured rather than assumed.
 
         A ``git revert`` ADDS an inverse commit; it does not take the original
@@ -221,7 +222,7 @@ class TestBoundaryFixtures:
         contained afterwards in BOTH landing shapes.  Pinned here so a future
         reader does not mistake the non-decay property for an oversight.
         """
-        sc = land(build)
+        sc = copy_landing(build)
         repo = sc.repo
         revert_landing(sc)
         cherry = repo.git('cherry', 'main', sc.branch_tip_sha)
@@ -261,8 +262,8 @@ class TestBoundaryFixtures:
         assert listed, 'the branch\'s own non-merge commits must still be listed'
         assert listed < walked
 
-    def test_rewind_removes_the_work_by_patch_id(self, land: Land) -> None:
-        sc = land(MERGED_LANDING_SCENE)
+    def test_rewind_removes_the_work_by_patch_id(self, copy_landing: CopyLanding) -> None:
+        sc = copy_landing(MERGED_LANDING_SCENE)
         repo = sc.repo
         rewind_landing(sc)
         cherry = repo.git('cherry', 'main', sc.branch_tip_sha)
@@ -322,9 +323,9 @@ class TestB3RebaseLanding:
     """
 
     async def test_rebase_landing_is_accepted_by_patch_id(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch, branch_tip_sha=sc.branch_tip_sha,
         )
@@ -334,7 +335,7 @@ class TestB3RebaseLanding:
         assert verdict.method is LandingMethod.patch_id
 
     async def test_evidence_sha_is_main_reachable_and_never_a_fallback(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Contract invariant 3, in its three separately-checkable halves.
 
@@ -344,7 +345,7 @@ class TestB3RebaseLanding:
         replay sitting at main's tip the two are the same sha and the
         invariant would be untestable.
         """
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         repo = sc.repo
         repo.git('checkout', 'main')
         repo.commit('chore: an unrelated follow-up', {'CHANGELOG.md': numbered_lines('log', 7)})
@@ -369,7 +370,7 @@ class TestB3RebaseLanding:
         )
 
     async def test_probe_carries_the_structured_facts(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """PRD correction 6bis / the manifest FAIL binding.
 
@@ -378,7 +379,7 @@ class TestB3RebaseLanding:
         the probe is asserted on the ACCEPT path too: what a call recorded is
         a property of the CALL, not of the outcome.
         """
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch, branch_tip_sha=sc.branch_tip_sha,
         )
@@ -390,9 +391,9 @@ class TestB3RebaseLanding:
         assert verdict.probe['reason'] == LandingReason.landed
 
     async def test_tip_is_resolved_from_the_ref_when_not_supplied(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch, branch_tip_sha=None,
         )
@@ -410,9 +411,9 @@ class TestB5GenuinelyUnlanded:
     """
 
     async def test_unlanded_branch_is_not_landed(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch, branch_tip_sha=sc.branch_tip_sha,
         )
@@ -423,9 +424,9 @@ class TestB5GenuinelyUnlanded:
         )
 
     async def test_probe_carries_the_structured_facts(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch, branch_tip_sha=sc.branch_tip_sha,
         )
@@ -435,7 +436,7 @@ class TestB5GenuinelyUnlanded:
         assert verdict.probe['reason'] == LandingReason.not_landed
 
     async def test_rejection_renders_without_an_unrecognized_reason(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """The G7 contracts-are-machine-checked half, at the RENDER boundary.
 
@@ -444,7 +445,7 @@ class TestB5GenuinelyUnlanded:
         is how a new vocabulary silently degrades the escalation it was added
         to improve.
         """
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch, branch_tip_sha=sc.branch_tip_sha,
         )
@@ -491,9 +492,9 @@ class TestB4NoOpLanding:
     """
 
     async def test_no_op_landing_is_rejected(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(NO_OP_LANDING_SCENE)
+        sc = copy_landing(NO_OP_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -503,7 +504,7 @@ class TestB4NoOpLanding:
         assert verdict.evidence_sha is None
 
     async def test_the_merge_marker_and_the_citation_are_both_genuine(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """What makes B4 hard: nothing about the LANDING is fake.
 
@@ -512,7 +513,7 @@ class TestB4NoOpLanding:
         landing.  Only the net-contribution question separates it from a real
         one.
         """
-        sc = land(NO_OP_LANDING_SCENE)
+        sc = copy_landing(NO_OP_LANDING_SCENE)
         repo = sc.repo
         assert f'Merge {sc.branch} into main' in repo.subjects('main')
         assert await git_ops.find_task_citation_commit(TASK_ID) is not None
@@ -523,9 +524,9 @@ class TestB4NoOpLanding:
         assert verdict.reason is LandingReason.no_op_landing
 
     async def test_rejection_renders_without_an_unrecognized_reason(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(NO_OP_LANDING_SCENE)
+        sc = copy_landing(NO_OP_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -554,10 +555,10 @@ class TestOrderingRule:
     """
 
     async def test_no_op_outranks_patch_id_acceptance(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """The adversarial case, with BOTH preconditions asserted first."""
-        sc = land(NO_OP_LANDING_SCENE)
+        sc = copy_landing(NO_OP_LANDING_SCENE)
 
         # Precondition 1: the patch-id arm WOULD accept — every branch commit
         # is present in main as an equivalent patch.
@@ -575,7 +576,7 @@ class TestOrderingRule:
         assert verdict.accepted is False
 
     async def test_degenerate_guard_runs_before_the_no_op_check_and_patch_id(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The degenerate arm is FIRST, asserted by what never runs.
 
@@ -583,7 +584,7 @@ class TestOrderingRule:
         construction, so both later arms would answer about main's history
         rather than about the task.
         """
-        sc = land(DEGENERATE_BRANCH_SCENE)
+        sc = copy_landing(DEGENERATE_BRANCH_SCENE)
         no_op_calls = _spy_on_method(monkeypatch, git_ops, 'net_diff_is_empty')
         # The patch-id arm, asked directly, accepts this branch -- so a verdict
         # of anything but degenerate_branch would be the later arm's answer.
@@ -602,9 +603,9 @@ class TestB6DegenerateBranch:
     """B6 — a provisioning-only branch that never advanced past its base (#1226)."""
 
     async def test_degenerate_branch_is_rejected_as_degenerate(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(DEGENERATE_BRANCH_SCENE)
+        sc = copy_landing(DEGENERATE_BRANCH_SCENE)
         assert sc.branch_tip_sha == sc.branch_base_sha
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
@@ -615,18 +616,18 @@ class TestB6DegenerateBranch:
         assert verdict.evidence_sha is None
 
     async def test_it_would_otherwise_read_as_a_confident_landing(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Why the row exists: containment says YES for a branch with no work."""
-        sc = land(DEGENERATE_BRANCH_SCENE)
+        sc = copy_landing(DEGENERATE_BRANCH_SCENE)
         assert await patch_content_contained(sc.branch_tip_sha, 'main', git_ops) is True, (
             'a parked branch is patch-id-contained in main by construction'
         )
 
     async def test_rejection_renders_without_an_unrecognized_reason(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(DEGENERATE_BRANCH_SCENE)
+        sc = copy_landing(DEGENERATE_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -648,9 +649,9 @@ class TestDegenerateArmBackwardCompatibility:
     """
 
     async def test_metadata_none_falls_through_to_the_normal_arms(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=None,
@@ -658,9 +659,9 @@ class TestDegenerateArmBackwardCompatibility:
         assert verdict.reason is LandingReason.not_landed
 
     async def test_malformed_branch_base_sha_falls_through(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         for bogus in ('', 'not-a-sha', 'ABCDEF' * 6 + 'abcd', 123, None):
             verdict = await _landed_under_default_pattern(
                 git_ops, TASK_ID, sc.branch,
@@ -670,7 +671,7 @@ class TestDegenerateArmBackwardCompatibility:
             assert verdict.reason is LandingReason.not_landed, bogus
 
     async def test_a_degenerate_branch_without_metadata_is_not_called_degenerate(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """The cost of the backward-compatible posture, pinned rather than hidden.
 
@@ -719,7 +720,7 @@ class TestDegenerateArmBackwardCompatibility:
         orchestrator-dispatched caller has one, and why the missing-metadata
         posture is backward compatibility rather than a supported mode.
         """
-        sc = land(DEGENERATE_BRANCH_SCENE)
+        sc = copy_landing(DEGENERATE_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=None,
@@ -757,7 +758,7 @@ class TestB1NonDecay:
     """
 
     async def test_landing_survives_five_same_path_churn_commits(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Re-run after EVERY commit, not only at the end.
 
@@ -765,7 +766,7 @@ class TestB1NonDecay:
         from "decayed and recovered", and monotonic decay is precisely a
         property you can only see by sampling the whole sequence.
         """
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         first = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -787,7 +788,7 @@ class TestB1NonDecay:
             assert verdict.evidence_sha is not None, i
 
     async def test_the_churn_really_would_decay_a_survival_predicate(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """The pin is only meaningful if the fixture is genuinely hostile.
 
@@ -800,7 +801,7 @@ class TestB1NonDecay:
             _EFFECT_SURVIVAL_PER_FILE_THRESHOLD,
         )
 
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         repo = sc.repo
         advance_main_touching_same_paths(sc, 5, rewrite=True)
         added = numbered_lines('feature', 40).splitlines()
@@ -816,10 +817,10 @@ class TestB1NonDecay:
         assert verdict.accepted is True, verdict.probe
 
     async def test_the_rebase_landing_also_does_not_decay(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Non-decay is a property of the POLICY, not of one landing shape."""
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         advance_main_touching_same_paths(sc, 5, rewrite=True)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
@@ -829,7 +830,7 @@ class TestB1NonDecay:
         assert verdict.reason is LandingReason.landed
 
     async def test_the_pin_is_not_vacuous_genuine_removal_flips_it(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """B1's PAIRED NEGATIVE — the invariant is conditional, not "always True".
 
@@ -845,7 +846,7 @@ class TestB1NonDecay:
         is the shape that does remove them, and it is used here instead.  The
         revert residual is pinned separately below as a priced tradeoff.
         """
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         assert (await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -861,7 +862,7 @@ class TestB1NonDecay:
         assert verdict.evidence_sha is None
 
     async def test_a_post_hoc_revert_is_the_priced_residual_not_a_flip(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """The direct, deliberate COST of non-decay, recorded rather than hidden.
 
@@ -873,7 +874,7 @@ class TestB1NonDecay:
         legacy effect-present producer remains available for callers that need
         the other tradeoff.
         """
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         revert_landing(sc)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
@@ -896,9 +897,9 @@ class TestB2SyncMergeTip:
     """
 
     async def test_sync_merge_tip_is_accepted(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(SYNC_MERGE_BRANCH_SCENE)
+        sc = copy_landing(SYNC_MERGE_BRANCH_SCENE)
         repo = sc.repo
         assert len(repo.parents(sc.branch_tip_sha)) == 2, 'the tip must be a merge'
         verdict = await _landed_under_default_pattern(
@@ -910,7 +911,7 @@ class TestB2SyncMergeTip:
         assert verdict.method is LandingMethod.patch_id
 
     async def test_the_sync_merge_tip_is_not_a_no_op(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Step-10(c): the no-op guard must let this shape through.
 
@@ -919,7 +920,7 @@ class TestB2SyncMergeTip:
         no-op arm answers False and the verdict is decided by patch-id, not by
         a guard that fired on the wrong question.
         """
-        sc = land(SYNC_MERGE_BRANCH_SCENE)
+        sc = copy_landing(SYNC_MERGE_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -964,7 +965,7 @@ class TestB2SyncMergeTip:
         assert verdict.reason is LandingReason.not_landed
 
     async def test_the_baseline_ladder_reports_which_rung_answered(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """The no-op baseline is a structured fact, not an implicit choice.
 
@@ -973,7 +974,7 @@ class TestB2SyncMergeTip:
         of the escalation see what the measurement was taken against instead of
         having to re-derive it from the shape of the repo.
         """
-        landed = land(MERGED_LANDING_SCENE)
+        landed = copy_landing(MERGED_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, landed.branch,
             branch_tip_sha=landed.branch_tip_sha, metadata=landed.metadata,
@@ -981,7 +982,7 @@ class TestB2SyncMergeTip:
         assert verdict.probe['no_op_baseline'] == 'recorded_branch_base'
 
     async def test_a_merged_landing_without_metadata_uses_the_landing_merge(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Rung 3 — and it is load-bearing, not a nicety.
 
@@ -994,7 +995,7 @@ class TestB2SyncMergeTip:
         metadata, or the task-1175 shape would be accepted whenever a caller
         has none.
         """
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         real = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch, branch_tip_sha=sc.branch_tip_sha, metadata=None,
         )
@@ -1003,7 +1004,7 @@ class TestB2SyncMergeTip:
         assert real.reason is LandingReason.landed
 
     async def test_a_no_op_landing_without_metadata_is_still_rejected(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Rung 3's other half — the guard must not go quiet when metadata is absent.
 
@@ -1011,7 +1012,7 @@ class TestB2SyncMergeTip:
         silently accept the task-1175 shape, and a false ACCEPT closes a task
         that never delivered — strictly worse here than any false negative.
         """
-        sc = land(NO_OP_LANDING_SCENE)
+        sc = copy_landing(NO_OP_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch, branch_tip_sha=sc.branch_tip_sha, metadata=None,
         )
@@ -1032,7 +1033,7 @@ class TestB2SyncMergeTip:
         ],
     )
     async def test_neither_decaying_predicate_is_ever_awaited(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch, build,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch, build,
     ) -> None:
         """The checkable form of "the ~300-file main-history diff is never computed".
 
@@ -1052,7 +1053,7 @@ class TestB2SyncMergeTip:
         effect_present = _spy_on_method(monkeypatch, git_ops, 'commit_effect_present_in_main')
         describe_effect = _spy_on_method(monkeypatch, git_ops, 'describe_commit_effect_in_main')
 
-        sc = land(build)
+        sc = copy_landing(build)
         await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -1072,9 +1073,9 @@ class TestEmptyContainmentIsRefused:
     """
 
     async def test_a_branch_holding_only_a_merge_of_main_is_not_landed(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(MAIN_MERGED_ONLY_BRANCH_SCENE)
+        sc = copy_landing(MAIN_MERGED_ONLY_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -1086,9 +1087,9 @@ class TestEmptyContainmentIsRefused:
         assert verdict.probe['containment_by_ancestry'] is False
 
     async def test_without_a_recorded_base_the_no_op_guard_still_answers_first(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(MAIN_MERGED_ONLY_BRANCH_SCENE)
+        sc = copy_landing(MAIN_MERGED_ONLY_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=None,
@@ -1096,10 +1097,10 @@ class TestEmptyContainmentIsRefused:
         assert verdict.reason is LandingReason.no_op_landing, verdict.probe
 
     async def test_a_landing_whose_branch_then_merged_main_back_is_not_landed(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Fail-closed by choice: an off-main tip with nothing to prove is refused, earlier landing or not."""
-        sc = land(LANDING_THEN_MAIN_MERGED_BACK_SCENE)
+        sc = copy_landing(LANDING_THEN_MAIN_MERGED_BACK_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -1109,14 +1110,14 @@ class TestEmptyContainmentIsRefused:
         assert verdict.probe['containment_by_ancestry'] is False
 
     async def test_a_tip_already_on_main_prints_nothing_and_is_contained_by_ancestry(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """Check (c)'s rule applies only off the ancestor arm.
 
         ``git cherry main <tip>`` lists nothing for any tip main already
         contains, so a genuine merged landing prints the same empty output.
         """
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         repo = sc.repo
         assert repo.git('cherry', 'main', sc.branch_tip_sha) == ''
         verdict = await _landed_under_default_pattern(
@@ -1128,9 +1129,9 @@ class TestEmptyContainmentIsRefused:
         assert verdict.probe['containment_by_ancestry'] is True
 
     async def test_an_unreadable_ancestry_answer_is_a_git_error(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         real = git_ops.is_ancestor_checked
 
         async def _unreadable_against_main(ancestor: str, descendant: str) -> bool | None:
@@ -1157,9 +1158,9 @@ class TestEmptyContainmentIsRefused:
         ],
     )
     async def test_containment_is_recorded_as_a_structured_fact(
-        self, git_ops: GitOps, land: Land, build, containment: str,
+        self, git_ops: GitOps, copy_landing: CopyLanding, build, containment: str,
     ) -> None:
-        sc = land(build)
+        sc = copy_landing(build)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -1177,9 +1178,9 @@ class TestReseededAncestorTipIsNotAttributedBySubject:
     """
 
     async def test_a_later_same_subject_commit_is_not_the_landing(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(RESEEDED_ANCESTOR_TIP_SCENE)
+        sc = copy_landing(RESEEDED_ANCESTOR_TIP_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -1219,18 +1220,18 @@ class TestCitationPatternIsHonoured:
             await branch_work_landed(git_ops, TASK_ID, BRANCH, **forgot_the_pattern)
 
     async def test_the_default_pattern_reads_a_squash_subject_as_a_citation(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         repo = sc.repo
         squash = repo.commit(self.SQUASH_SUBJECT, {'pkg/squash.py': numbered_lines('squash', 6)})
         verdict = await self._verdict(git_ops, sc, pattern_template=None)
         assert verdict.evidence_sha == squash, verdict.probe
 
     async def test_an_opted_out_project_attributes_by_patch_id_twin(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         repo = sc.repo
         twin = sc.landed_sha
         repo.commit(self.SQUASH_SUBJECT, {'pkg/squash.py': numbered_lines('squash', 6)})
@@ -1241,9 +1242,9 @@ class TestCitationPatternIsHonoured:
         assert verdict.probe['evidence_source'] is EvidenceSource.patch_id_equivalent
 
     async def test_an_override_that_does_not_match_falls_to_the_twin(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         repo = sc.repo
         twin = sc.landed_sha
         repo.commit(self.SQUASH_SUBJECT, {'pkg/squash.py': numbered_lines('squash', 6)})
@@ -1251,9 +1252,9 @@ class TestCitationPatternIsHonoured:
         assert verdict.evidence_sha == twin, verdict.probe
 
     async def test_an_override_that_matches_names_its_commit(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
         repo = sc.repo
         cited = repo.commit(f'[{TASK_ID}] release note', {'pkg/note.py': numbered_lines('note', 6)})
         verdict = await self._verdict(git_ops, sc, pattern_template=self.OVERRIDE)
@@ -1292,6 +1293,9 @@ def _fail_git_subcommand(
 def broken_main_git_ops(repo_root: Path) -> GitOps:
     """A ``GitOps`` whose configured main branch does not exist.
 
+    Like ``git_ops`` it sits on ``repo_root``, which ``git_repo`` or
+    ``copy_landing`` must fill before any git call.
+
     The cheapest REAL unhealthy-repo construction available to a test: every
     ref the producer resolves against ``config.main_branch`` genuinely fails,
     with no patching of the code under test, so what is measured is the
@@ -1328,9 +1332,9 @@ class TestGitErrorIsNeverNotLanded:
     """
 
     async def test_an_unresolvable_branch_ref_is_a_git_error(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, 'task/does-not-exist', branch_tip_sha=None,
         )
@@ -1339,10 +1343,10 @@ class TestGitErrorIsNeverNotLanded:
         assert verdict.probe['git_error_stage'] == 'resolve_branch_sha'
 
     async def test_an_unresolvable_tip_sha_is_a_git_error(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """A caller-supplied tip that is not in this repo at all."""
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha='0' * 39 + '1', metadata=sc.metadata,
@@ -1352,7 +1356,7 @@ class TestGitErrorIsNeverNotLanded:
 
     @pytest.mark.parametrize('with_metadata', [True, False])
     async def test_an_unresolvable_main_ref_is_a_git_error(
-        self, broken_main_git_ops: GitOps, land: Land, with_metadata: bool,
+        self, broken_main_git_ops: GitOps, copy_landing: CopyLanding, with_metadata: bool,
     ) -> None:
         """Parametrised because the two paths reach the failure DIFFERENTLY.
 
@@ -1361,7 +1365,7 @@ class TestGitErrorIsNeverNotLanded:
         without touching main at all, so the first thing to see the broken ref
         is ``git cherry``, whose failure must read as ``git_error``.
         """
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             broken_main_git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha,
@@ -1372,7 +1376,7 @@ class TestGitErrorIsNeverNotLanded:
         assert verdict.probe.get('git_error_stage'), 'the failing stage must be named'
 
     async def test_a_landed_branch_is_a_git_error_not_a_landing_when_main_is_broken(
-        self, broken_main_git_ops: GitOps, land: Land,
+        self, broken_main_git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """The direction that matters most: a REAL landing must not silently reject.
 
@@ -1382,7 +1386,7 @@ class TestGitErrorIsNeverNotLanded:
         — the exact stranding this PRD exists to fix, re-created by the
         recovery path itself.
         """
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             broken_main_git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -1391,7 +1395,7 @@ class TestGitErrorIsNeverNotLanded:
         assert verdict.reason is not LandingReason.not_landed
 
     async def test_a_failed_cherry_is_a_git_error_while_both_endpoints_resolve(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
         """``git cherry`` failing is git's own answer: the detector could not look.
@@ -1400,7 +1404,7 @@ class TestGitErrorIsNeverNotLanded:
         repo healthy and the failure a negative, rejecting a REAL landing as
         ``not_landed``.
         """
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         _fail_git_subcommand(monkeypatch, tmp_path / 'shim', 'cherry')
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
@@ -1412,10 +1416,10 @@ class TestGitErrorIsNeverNotLanded:
         assert 'containment_recheck' not in verdict.probe
 
     async def test_a_not_contained_answer_is_re_probed_before_it_is_believed(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The probe must SHOW the re-probe found an endpoint that stopped resolving."""
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         real = git_ops.is_ancestor
 
         async def _main_stopped_resolving(ancestor: str, descendant: str) -> bool:
@@ -1435,7 +1439,7 @@ class TestGitErrorIsNeverNotLanded:
         assert verdict.probe['git_error_stage'] == 'patch_id_containment'
 
     async def test_the_contrasting_positive_control_on_a_healthy_repo(
-        self, git_ops: GitOps, land: Land,
+        self, git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
         """The re-probe must not have relabelled every rejection.
 
@@ -1444,7 +1448,7 @@ class TestGitErrorIsNeverNotLanded:
         ``not_landed``.  Without this control, "always say git_error on
         not_contained" would pass every other case in this class.
         """
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
         verdict = await _landed_under_default_pattern(
             git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -1455,7 +1459,7 @@ class TestGitErrorIsNeverNotLanded:
         assert 'git_error_stage' not in verdict.probe
 
     async def test_an_indeterminate_no_op_answer_is_a_git_error(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The tri-state's third state must not be read as "not a no-op".
 
@@ -1464,7 +1468,7 @@ class TestGitErrorIsNeverNotLanded:
         continue to the patch-id arm on a repo that just proved it cannot
         answer questions.
         """
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
 
         async def _indeterminate(*_args: object, **_kwargs: object) -> None:
             return None
@@ -1479,9 +1483,9 @@ class TestGitErrorIsNeverNotLanded:
         assert verdict.probe['git_error_stage'] == 'net_diff_is_empty'
 
     async def test_an_unresolvable_baseline_is_a_git_error(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        sc = land(UNLANDED_BRANCH_SCENE)
+        sc = copy_landing(UNLANDED_BRANCH_SCENE)
 
         async def _no_merge_base(*_args: object, **_kwargs: object) -> None:
             return None
@@ -1518,9 +1522,9 @@ class TestBranchWorkLandedNeverRaises:
         ],
     )
     async def test_an_unexpected_exception_becomes_a_git_error_verdict(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch, method: str,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch, method: str,
     ) -> None:
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
 
         async def _boom(*_args: object, **_kwargs: object) -> object:
             raise RuntimeError(f'simulated {method} failure')
@@ -1537,7 +1541,7 @@ class TestBranchWorkLandedNeverRaises:
         assert verdict.evidence_sha is None
 
     async def test_the_exception_is_recorded_and_logged_not_swallowed(
-        self, git_ops: GitOps, land: Land, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops: GitOps, copy_landing: CopyLanding, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """CONTAINED but not SWALLOWED — the module's existing discipline.
@@ -1547,7 +1551,7 @@ class TestBranchWorkLandedNeverRaises:
         the escalation body) AND a warning with a traceback goes to the log
         (for whoever is reading logs rather than escalations).
         """
-        sc = land(REBASED_LANDING_SCENE)
+        sc = copy_landing(REBASED_LANDING_SCENE)
 
         async def _boom(*_args: object, **_kwargs: object) -> object:
             raise RuntimeError('simulated merge_base failure')
@@ -1564,9 +1568,9 @@ class TestBranchWorkLandedNeverRaises:
         assert any(r.exc_info for r in caplog.records), 'a traceback must be logged'
 
     async def test_the_verdict_still_renders_without_an_unrecognized_reason(
-        self, broken_main_git_ops: GitOps, land: Land,
+        self, broken_main_git_ops: GitOps, copy_landing: CopyLanding,
     ) -> None:
-        sc = land(MERGED_LANDING_SCENE)
+        sc = copy_landing(MERGED_LANDING_SCENE)
         verdict = await _landed_under_default_pattern(
             broken_main_git_ops, TASK_ID, sc.branch,
             branch_tip_sha=sc.branch_tip_sha, metadata=sc.metadata,
@@ -1813,9 +1817,9 @@ class TestTallyIsChargedByEveryVerdict:
     """``branch_work_landed`` charges the tally on EVERY verdict it returns."""
 
     async def test_an_accept_and_a_git_error_are_both_recorded(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
-        scenario = land(REBASED_LANDING_SCENE)
+        scenario = copy_landing(REBASED_LANDING_SCENE)
         accepted = await _landed_under_default_pattern(
             git_ops, TASK_ID, scenario.branch,
             branch_tip_sha=scenario.branch_tip_sha, metadata=scenario.metadata,
@@ -1829,9 +1833,9 @@ class TestTallyIsChargedByEveryVerdict:
         assert snapshot[LandingReason.git_error] == 1
 
     async def test_a_rejection_is_recorded_under_its_own_reason(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
-        scenario = land(UNLANDED_BRANCH_SCENE)
+        scenario = copy_landing(UNLANDED_BRANCH_SCENE)
         await _landed_under_default_pattern(
             git_ops, TASK_ID, scenario.branch,
             branch_tip_sha=scenario.branch_tip_sha, metadata=scenario.metadata,
@@ -1839,7 +1843,7 @@ class TestTallyIsChargedByEveryVerdict:
         assert tally.snapshot()[LandingReason.not_landed] == 1
 
     async def test_every_pass_logs_the_snapshot(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """An operator must be able to see the tally WITHOUT a dashboard.
@@ -1847,7 +1851,7 @@ class TestTallyIsChargedByEveryVerdict:
         A counter nobody can read is not an escape hatch; it is a second
         silence layered on the first.
         """
-        scenario = land(REBASED_LANDING_SCENE)
+        scenario = copy_landing(REBASED_LANDING_SCENE)
         with caplog.at_level('INFO', logger='orchestrator.merge_lane'):
             await _landed_under_default_pattern(
                 git_ops, TASK_ID, scenario.branch,
@@ -1863,7 +1867,7 @@ class TestGitErrorStormEscape:
     """The rate-gated L1: fires ONCE per storm, and only for ``git_error``."""
 
     async def test_no_queue_files_nothing_and_never_raises(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """``escalation_queue=None`` is a SUPPORTED shape, not a degraded one.
 
@@ -1872,7 +1876,7 @@ class TestGitErrorStormEscape:
         missing queue must cost the storm alarm and nothing else — the same
         best-effort guard ``file_unattributed_landing_escalation`` uses.
         """
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         verdicts = await _drive_git_errors(
             git_ops, 5, queue=None, recovery_emission=_storm_config(rate=1),
         )
@@ -1880,9 +1884,9 @@ class TestGitErrorStormEscape:
         assert tally.git_error_count_in_window() == 5
 
     async def test_more_than_the_rate_files_exactly_one_blocking_l1(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 4, queue=queue, recovery_emission=_storm_config(rate=3),
@@ -1895,10 +1899,10 @@ class TestGitErrorStormEscape:
         assert escalation.level == 1
 
     async def test_at_or_below_the_rate_files_none(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """The threshold is a strict EXCEEDANCE, so the rate itself is quiet."""
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 3, queue=queue, recovery_emission=_storm_config(rate=3),
@@ -1906,10 +1910,10 @@ class TestGitErrorStormEscape:
         assert queue.submitted == []
 
     async def test_other_reasons_never_file_however_many_there_are(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """A repo with genuinely nothing landed must never page anyone."""
-        scenario = land(UNLANDED_BRANCH_SCENE)
+        scenario = copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         for _ in range(6):
             verdict = await _landed_under_default_pattern(
@@ -1921,7 +1925,7 @@ class TestGitErrorStormEscape:
         assert queue.submitted == []
 
     async def test_the_kill_switch_suppresses_the_filing_not_the_tally(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """The narrow kill switch: silence the alarm, keep the telemetry.
 
@@ -1929,7 +1933,7 @@ class TestGitErrorStormEscape:
         mechanism that WRITES to the escalation queue gets its own switch, so a
         noisy alarm can be silenced without losing what explains it.
         """
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 4, queue=queue,
@@ -1939,7 +1943,7 @@ class TestGitErrorStormEscape:
         assert tally.snapshot()[LandingReason.git_error] == 4
 
     async def test_the_dedup_uses_its_own_category(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """NEVER ``provenance_unattributed``, and never a bare ``task_id``.
 
@@ -1949,7 +1953,7 @@ class TestGitErrorStormEscape:
         silently suppresses the filing.  Widening it back would let a broken
         DETECTOR hide behind whatever else happened to be open.
         """
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 4, queue=queue, recovery_emission=_storm_config(rate=3),
@@ -1962,9 +1966,9 @@ class TestGitErrorStormEscape:
         assert queue.submitted[0].category == LANDING_GIT_ERROR_STORM_CATEGORY
 
     async def test_a_second_storm_in_the_same_window_files_no_duplicate(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 4, queue=queue, recovery_emission=_storm_config(rate=3),
@@ -1976,10 +1980,10 @@ class TestGitErrorStormEscape:
         assert len(queue.submitted) == 1, 'has_open_l1 must suppress the re-file'
 
     async def test_an_open_l1_in_another_category_does_not_suppress_it(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """The other half of the 4105 lesson, asserted in the live direction."""
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue(
             preopen=[(LANDING_GIT_ERROR_STORM_SENTINEL, 'task_failure')],
         )
@@ -1989,7 +1993,7 @@ class TestGitErrorStormEscape:
         assert len(queue.submitted) == 1
 
     async def test_it_is_filed_against_a_synthetic_sentinel_not_a_task(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """A storm is a claim about the DETECTOR, so it names no task.
 
@@ -1999,7 +2003,7 @@ class TestGitErrorStormEscape:
         deepen the very strand it reports.  Same reasoning and same shape as
         ``recovery_emission.RECOVERY_VETO_STREAK_SENTINEL_PREFIX``.
         """
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 4, queue=queue, recovery_emission=_storm_config(rate=3),
@@ -2009,9 +2013,9 @@ class TestGitErrorStormEscape:
         assert escalation.task_id != TASK_ID
 
     async def test_the_detail_names_the_tally_the_window_and_the_threshold(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 4, queue=queue, recovery_emission=_storm_config(rate=3),
@@ -2026,7 +2030,7 @@ class TestGitErrorStormEscape:
             assert str(reason) in detail, f'{reason} missing from the tally block'
 
     async def test_the_detail_says_the_detector_is_broken(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """The one sentence that decides what the reader does next.
 
@@ -2034,7 +2038,7 @@ class TestGitErrorStormEscape:
         tasks never landed — which is precisely the inference this whole PRD
         exists to prevent, made by a person instead of by code.
         """
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 4, queue=queue, recovery_emission=_storm_config(rate=3),
@@ -2048,14 +2052,14 @@ class TestGitErrorStormEscape:
         assert escalation.suggested_action
 
     async def test_a_broken_queue_never_breaks_the_verdict(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """Best-effort, exactly as the sibling filer is: log and continue.
 
         A recovery sweep that dies because its own alarm could not be filed
         stops recovering every OTHER task in the same pass.
         """
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         queue = _FakeEscalationQueue(submit_raises=True)
         verdicts = await _drive_git_errors(
             git_ops, 4, queue=queue, recovery_emission=_storm_config(rate=3),
@@ -2064,7 +2068,7 @@ class TestGitErrorStormEscape:
         assert queue.submitted == []
 
     async def test_a_failed_submit_is_retried_on_the_next_git_error(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
         """The alarm's only dedup is the open L1 (``has_open_l1``), never a time
         rate-limit or latch — which is why ``LandingTally`` uses
@@ -2072,7 +2076,7 @@ class TestGitErrorStormEscape:
         ``record()`` would consume a fire on a failed submit and stop re-filing a
         resolved alarm mid-storm.
         """
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         broken = _FakeEscalationQueue(submit_raises=True)
         await _drive_git_errors(
             git_ops, 4, queue=broken, recovery_emission=_storm_config(rate=3),
@@ -2086,9 +2090,9 @@ class TestGitErrorStormEscape:
         assert len(healthy.submitted) == 1
 
     async def test_a_resolved_alarm_is_refiled_while_the_storm_persists(
-        self, git_ops: GitOps, land: Land, tally: LandingTally,
+        self, git_ops: GitOps, copy_landing: CopyLanding, tally: LandingTally,
     ) -> None:
-        land(UNLANDED_BRANCH_SCENE)
+        copy_landing(UNLANDED_BRANCH_SCENE)
         first = _FakeEscalationQueue()
         await _drive_git_errors(
             git_ops, 4, queue=first, recovery_emission=_storm_config(rate=3),

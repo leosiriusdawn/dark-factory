@@ -156,8 +156,8 @@ def _fail_git(
 @dataclass(frozen=True)
 class UnstackFacts:
     warm_lane_pool: bool
-    m_pre_stack_sha: str
-    m_stacked_sha: str
+    m_pre_stack_sha: str | None
+    m_stacked_sha: str | None
 
 
 @dataclass(frozen=True)
@@ -168,10 +168,10 @@ class Repo:
 
     def pre_stack_tip(self) -> PreStackTip:
         """The tip task/M had before its scene stacked it, and the one stacking gave it."""
-        assert self.facts is not None and self.facts.m_pre_stack_sha, 'this scene stacked no M'
-        return PreStackTip(
-            member_id='M', sha=self.facts.m_pre_stack_sha, stacked_sha=self.facts.m_stacked_sha,
-        )
+        facts = self.facts
+        assert facts is not None and facts.m_pre_stack_sha is not None, 'this scene stacked no M'
+        assert facts.m_stacked_sha is not None
+        return PreStackTip(member_id='M', sha=facts.m_pre_stack_sha, stacked_sha=facts.m_stacked_sha)
 
     @property
     def ledger(self) -> StackBaseLedger:
@@ -824,8 +824,8 @@ def _unstack_scene(
         tip = await prepare(Repo(root=root, git_ops=_make_git_ops(root, warm_lane_pool=warm)))
         return UnstackFacts(
             warm_lane_pool=warm,
-            m_pre_stack_sha=tip.sha if tip else '',
-            m_stacked_sha=tip.stacked_sha if tip else '',
+            m_pre_stack_sha=tip.sha if tip else None,
+            m_stacked_sha=tip.stacked_sha if tip else None,
         )
 
     return GitScene(name=f'unstack-{name}', build=build, facts=UnstackFacts)

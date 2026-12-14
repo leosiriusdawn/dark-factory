@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 from _git_fixtures import README_SEED, GitScene, copy_scene, seed_repo
+from _scene_git import git_async
 from _seed_script_stubs import seed_default_warm_base
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WorktreeInfo
 
 SEED_STUB = '#!/usr/bin/env bash\nmkdir -p "$2/target"\necho "seeded" > "$2/target/seeded.bin"\n'
 DEBUG_PORT = 39411
@@ -34,19 +35,11 @@ LOGGING_SEED_STUB = (
 )
 
 
-async def git_checked(cwd: Path, *args: str) -> str:
-    """``git *args`` in *cwd*, raising with its stderr on a nonzero exit."""
-    rc, out, err = await _run(['git', *args], cwd=cwd)
-    if rc != 0:
-        raise RuntimeError(f'git {" ".join(args)} failed in {cwd}: {err.strip()}')
-    return out
-
-
 async def commit_all(root: Path, message: str) -> str:
     """Commit everything under *root* (``git add -A``) and return the new HEAD."""
-    await git_checked(root, 'add', '-A')
-    await git_checked(root, 'commit', '-m', message)
-    return (await git_checked(root, 'rev-parse', 'HEAD')).strip()
+    await git_async(root, 'add', '-A')
+    await git_async(root, 'commit', '-m', message)
+    return await git_async(root, 'rev-parse', 'HEAD')
 
 
 def write_warm_lane_scripts(root: Path, seed_stub: str = SEED_STUB) -> None:
