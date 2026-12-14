@@ -1,9 +1,10 @@
-"""The stage-1 report: four defect tables read from the observation store, filing the first and the third
-(plans/verify-result-cache-prd-a7-per-test.md A7.4, I19).
+"""The stage-1 report: four defect tables read from the observation store, filing the first and the third, and
+the key figures (plans/verify-result-cache-prd-a7-per-test.md A7.4, leaf R2, I19).
 
 Rows are typed values and printing is the last step: every line goes through observed_pass.say, so the
 lane's failure parse reads no test id from it. The exit status is EXIT_COULD_NOT_READ only when the
-report could not read what the passes wrote; it then files nothing.
+report could not read what the passes wrote; it then files and keys nothing. The figures never change the exit
+status and never feed the filing.
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import json
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 
@@ -31,6 +31,14 @@ from orchestrator.verify_cache.defect_filing import (
     check_attempt,
     run_record_path,
 )
+from orchestrator.verify_cache.definition_graph import GraphBuildError
+from orchestrator.verify_cache.graph_parts import PartStoreError
+from orchestrator.verify_cache.merge_verified_trees import (
+    EventsUnreadable,
+    MergeVerifies,
+    MergeVerifyRead,
+    NoEvents,
+)
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
     StoredPass,
@@ -40,6 +48,7 @@ from orchestrator.verify_cache.observation_store import (
     usability,
 )
 from orchestrator.verify_cache.observed_pass import say
+from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableBuilder,
     DefectsTableRow,
@@ -54,6 +63,7 @@ from orchestrator.verify_cache.stage1.gaps_table import (
     GapsTableRow,
 )
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
+from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
 from orchestrator.verify_cache.stage1.passes import (
     ModuleObservations,
     NoProducer,
@@ -63,11 +73,39 @@ from orchestrator.verify_cache.stage1.passes import (
     UnknownSeconds,
     read_store,
 )
-from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
+from orchestrator.verify_cache.stage1_figures import (
+    BLOCKED_HEADING,
+    KEY_HELD_HEADING,
+    KEYING_HEADING,
+    LANDINGS_HEADING,
+    LOAD_RECORDS_HEADING,
+    SAME_KEY_HEADING,
+    TABLE_4_HEADING,
+    BlockedAtLoadFigure,
+    FigureInputs,
+    Figures,
+    KeyHeldFigure,
+    KeyVariant,
+    LandingsFigure,
+    LoadRecordsFigure,
+    SameKeyFigure,
+    SampleKind,
+    WidestKeyTable,
+    figure_lines,
+    measure_figures,
+    section_state,
+)
+from orchestrator.verify_cache.stage1_report_limits import (
+    FILING_CAP,
+    KEY_FILES_PER_MODULE_DEFAULT,
+    KEY_UNITS_PER_RUN_DEFAULT,
+    LANDINGS_PER_RUN_DEFAULT,
+)
+from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
 EXIT_COULD_NOT_READ = 1
-REPORT_RECORD_FORMAT = 2
+REPORT_RECORD_FORMAT = 3
 _DETAILS_SHOWN = 3
 
 
@@ -76,28 +114,14 @@ def report_record_path(main_checkout: Path) -> Path:
     return main_checkout / 'data' / 'verify_cache' / 'report' / 'last-run.json'
 
 
-class SectionState(StrEnum):
-    """A section's state as the run record holds it; STATE_TEXT is how the report prints it."""
-
-    NO_PRODUCER = 'no_producer'
-    NO_USABLE_PASS = 'no_usable_pass'
-    MEASURED = 'measured'
-    COULD_NOT_READ = 'could_not_read'
-
-
-STATE_TEXT: Mapping[SectionState, str] = MappingProxyType({
-    SectionState.NO_PRODUCER: 'no producer has written here',
-    SectionState.NO_USABLE_PASS: 'no observed pass is usable',
-    SectionState.MEASURED: 'measured',
-    SectionState.COULD_NOT_READ: 'could not read what the passes wrote',
-})
-_TABLE_4_STATE = SectionState.NO_PRODUCER
+DEFAULT_KEYING = KeyingLimits(KEY_UNITS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)
 
 
 @dataclass(frozen=True)
 class ReportInputs:
     """What one report run reads and where it files: the observed tree, its store and main checkout, the
-    filer, the filing window, the time it runs at, and the user's home for writing a child read's site."""
+    filer, the filing window, the time it runs at, the user's home for writing a child read's site, the runs.db
+    the merge verifies are read from, the ref of main the landings run up to, and the keying budgets."""
 
     tree: Path
     store: ObservationStore | StoreMissing
@@ -106,6 +130,9 @@ class ReportInputs:
     file_every_hours: float
     now: datetime
     home: Path
+    runs_db: Path
+    main_ref: str
+    keying: KeyingLimits = DEFAULT_KEYING
 
 
 @dataclass(frozen=True)
@@ -158,20 +185,34 @@ FilingOutcome = FilingAttempted | FilingNotAttempted | FilingInterrupted
 
 
 @dataclass(frozen=True)
+class FiguresNotMeasured:
+    """Why no figure was measured (*reason*): the passes could not be read, the figures' input could not be, or
+    the figures failed otherwise."""
+
+    state: SectionState
+    reason: str
+
+
+@dataclass(frozen=True)
 class Report:
     read: StoreRead
     tables: Tables
     filing: FilingOutcome
+    figures: Figures | FiguresNotMeasured
 
 
 async def run_report(inputs: ReportInputs) -> int:
-    """Read the store, build the tables, file tables 1 and 3, print, and write the run record (I19)."""
+    """Read the store, build the tables, measure the figures, file tables 1 and 3, print, and write the run
+    record (I19)."""
     read, tables = await asyncio.to_thread(_read_tables, inputs)
     if isinstance(read, ReadFailure):
-        report = Report(read, tables, FilingNotAttempted(STATE_TEXT[SectionState.COULD_NOT_READ]))
+        could_not_read = STATE_TEXT[SectionState.COULD_NOT_READ]
+        figures = FiguresNotMeasured(SectionState.COULD_NOT_READ, could_not_read)
+        report = Report(read, tables, FilingNotAttempted(could_not_read), figures)
     else:
+        figures = await _figures(inputs, read)
         home_hold = await _home_hold(read, tables, inputs.tree)
-        report = Report(read, tables, await _file(inputs, tables, home_hold))
+        report = Report(read, tables, await _file(inputs, tables, home_hold), figures)
     _print(report)
     record = ReportRunRecord.of(report, inputs)
     try:
@@ -199,6 +240,21 @@ def _read_tables(inputs: ReportInputs) -> tuple[StoreRead, Tables]:
         flags=flags_table(read, inputs.tree),
         unobserved_too=unobserved_too_list(read),
     )
+
+
+async def _figures(inputs: ReportInputs, read: NoProducer | ReadPasses) -> Figures | FiguresNotMeasured:
+    """The figures, measured off the event loop (INV-8); a failure is a state, never an exit. A git tree that
+    could not be read is INPUT_UNREADABLE. Every other read is a typed state inside the figures, so an OSError or
+    a graph part store error reaching here is not about reading input: writing what the figures keep, say."""
+    figure_inputs = FigureInputs(
+        inputs.tree, inputs.main_checkout, inputs.runs_db, inputs.keying, inputs.now, inputs.main_ref,
+    )
+    try:
+        return await asyncio.to_thread(measure_figures, figure_inputs, read)
+    except (GraphBuildError, TreeReadError) as exc:
+        return FiguresNotMeasured(SectionState.INPUT_UNREADABLE, f'{type(exc).__name__}: {exc}')
+    except (PartStoreError, OSError) as exc:
+        return FiguresNotMeasured(SectionState.FIGURES_FAILED, f'{type(exc).__name__}: {exc}')
 
 
 async def _home_hold(read: StoreRead, tables: Tables, tree: Path) -> str | None:
@@ -274,9 +330,23 @@ def render(report: Report) -> Iterator[str]:
         'Failed unobserved too, in the newest observed pass (not filed)', _flags_state(read), read, _from_newest_pass,
     )
     yield from (f'  {ref.module}: {ref.test}' for ref in report.tables.unobserved_too)
-    yield 'Table 4: On the widest key'
-    yield f'  {STATE_TEXT[_TABLE_4_STATE]}'
+    yield from _figures_lines(report.figures)
     yield from _filing_lines(report.filing)
+
+
+_FIGURE_HEADINGS = (
+    TABLE_4_HEADING, KEY_HELD_HEADING, SAME_KEY_HEADING, BLOCKED_HEADING, LOAD_RECORDS_HEADING, LANDINGS_HEADING,
+    KEYING_HEADING,
+)
+
+
+def _figures_lines(figures: Figures | FiguresNotMeasured) -> Iterator[str]:
+    if isinstance(figures, Figures):
+        yield from figure_lines(figures)
+        return
+    for heading in _FIGURE_HEADINGS:
+        yield heading
+        yield f'  {STATE_TEXT[figures.state]}: the figures: {figures.reason}'
 
 
 def _unknown_seconds_line(unknown: UnknownSeconds) -> str:
@@ -386,15 +456,23 @@ def _filed_lines(filed: Filed) -> Iterator[str]:
 
 @dataclass(frozen=True)
 class SectionRecord:
-    """A section's state, rows and distinct tests, and their seconds; None seconds were not measured."""
+    """A section's state, rows and distinct tests, and their seconds; None tests or seconds were not measured.
+    *not_yet_keyed* is a measured figure's work still remaining, None for a section that keys nothing."""
 
     state: SectionState
     rows: int
-    tests: int
+    tests: int | None
     seconds: float | None
+    not_yet_keyed: int | None = None
 
     def to_json(self) -> dict[str, object]:
-        return {'state': self.state.value, 'rows': self.rows, 'tests': self.tests, 'seconds': self.seconds}
+        return {
+            'state': self.state.value,
+            'rows': self.rows,
+            'tests': self.tests,
+            'seconds': self.seconds,
+            'not_yet_keyed': self.not_yet_keyed,
+        }
 
 
 @dataclass(frozen=True)
@@ -471,6 +549,53 @@ class ReadSummary:
 
 
 @dataclass(frozen=True)
+class KeyingRecord:
+    """The figures' keying in one run: its state, the rule version its records are keyed at, the units keyed and
+    still due, the landings still due, the state of the merge verifies read, and why the figures failed if they did."""
+
+    state: SectionState
+    rule_version: int
+    units_keyed: int = 0
+    units_remaining: int = 0
+    landings_remaining: int = 0
+    events: SectionState = SectionState.NO_PRODUCER
+    failure: str | None = None
+
+    @classmethod
+    def of(cls, figures: Figures | FiguresNotMeasured) -> KeyingRecord:
+        if isinstance(figures, FiguresNotMeasured):
+            return cls(figures.state, RULE_VERSION, events=figures.state, failure=figures.reason)
+        progress = figures.progress
+        if not isinstance(progress, KeyingProgress):
+            return cls(SectionState.NO_PRODUCER, RULE_VERSION)
+        return cls(
+            SectionState.MEASURED, RULE_VERSION, progress.units_keyed, progress.units_remaining,
+            progress.landings_remaining, _events_state(progress.events),
+        )
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'state': self.state.value,
+            'rule_version': self.rule_version,
+            'units_keyed': self.units_keyed,
+            'units_remaining': self.units_remaining,
+            'landings_remaining': self.landings_remaining,
+            'events': self.events.value,
+            'failure': self.failure,
+        }
+
+
+def _events_state(events: MergeVerifyRead) -> SectionState:
+    match events:
+        case MergeVerifies():
+            return SectionState.MEASURED
+        case NoEvents():
+            return SectionState.NO_PRODUCER
+        case EventsUnreadable():
+            return SectionState.INPUT_UNREADABLE
+
+
+@dataclass(frozen=True)
 class ReportRunRecord:
     """What one run read, each section's state and counts, and the filing outcome. The filing cap's
     stamp lives in F1's run record, which this names and does not copy."""
@@ -481,6 +606,7 @@ class ReportRunRecord:
     sections: Mapping[str, SectionRecord]
     filing: FilingOutcome
     filing_run_record: Path
+    keying: KeyingRecord
 
     @classmethod
     def of(cls, report: Report, inputs: ReportInputs) -> ReportRunRecord:
@@ -491,6 +617,7 @@ class ReportRunRecord:
             sections=MappingProxyType(_sections(report)),
             filing=report.filing,
             filing_run_record=run_record_path(inputs.main_checkout, Instrument.REPORT),
+            keying=KeyingRecord.of(report.figures),
         )
 
     def to_json(self) -> dict[str, object]:
@@ -502,6 +629,7 @@ class ReportRunRecord:
             'sections': {name: section.to_json() for name, section in self.sections.items()},
             'filing': self.filing.to_json(),
             'filing_run_record': str(self.filing_run_record),
+            'keying': self.keying.to_json(),
         }
 
     def write(self, path: Path) -> None:
@@ -518,6 +646,7 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
             'table_3': failed,
             'failed_unobserved_too': _unobserved_too(SectionState.COULD_NOT_READ, 0),
             'table_4': failed,
+            **dict.fromkeys(FIGURE_SECTION_NAMES, SectionRecord(SectionState.COULD_NOT_READ, 0, None, None)),
         }
     flagged = [test for row in tables.flags for test in row.tests]
     seconds = read.tables_seconds if isinstance(read, ReadPasses) else {}
@@ -526,8 +655,68 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         'table_2': _counts(_tables_state(read), tables.gaps, seconds),
         'table_3': SectionRecord(_flags_state(read), len(tables.flags), len(flagged), sum(test.seconds for test in flagged)),
         'failed_unobserved_too': _unobserved_too(_flags_state(read), len(tables.unobserved_too)),
-        'table_4': SectionRecord(_TABLE_4_STATE, 0, 0, 0.0),
+        **_figure_sections(report.figures),
     }
+
+
+def _key_held_name(variant: KeyVariant) -> str:
+    return f'key_held_{variant}'
+
+
+def _same_key_name(variant: KeyVariant, kind: SampleKind) -> str:
+    return f'same_key_{variant}_{kind}'
+
+
+FIGURE_SECTION_NAMES = (
+    *(_key_held_name(variant) for variant in KeyVariant),
+    *(_same_key_name(variant, kind) for variant in KeyVariant for kind in SampleKind),
+    'blocked_at_load',
+    'load_records',
+    'landings',
+)
+"""The run record's figure sections besides table_4, by name."""
+
+
+def _figure_sections(figures: Figures | FiguresNotMeasured) -> dict[str, SectionRecord]:
+    """Table 4 and each figure: its state and the rows it prints; the figures' own lines carry their measures."""
+    if isinstance(figures, FiguresNotMeasured):
+        return dict.fromkeys(('table_4', *FIGURE_SECTION_NAMES), SectionRecord(figures.state, 0, None, None))
+    named: dict[str, object] = {
+        'table_4': figures.widest_key_table,
+        **{_key_held_name(variant): figure for variant, figure in figures.key_held.items()},
+        **{_same_key_name(variant, kind): figure for (variant, kind), figure in figures.same_key.items()},
+        'blocked_at_load': figures.blocked,
+        'load_records': figures.load_records,
+        'landings': figures.landings,
+    }
+    return {
+        name: SectionRecord(section_state(figure), _figure_rows(figure), None, None, _not_yet_keyed(figure))
+        for name, figure in named.items()
+    }
+
+
+def _not_yet_keyed(figure: object) -> int | None:
+    """The work a measured figure still has to key; None for a figure that does not count it."""
+    match figure:
+        case KeyHeldFigure(not_yet_keyed=count) | SameKeyFigure(not_yet_keyed=count) | LandingsFigure(not_yet_keyed=count):
+            return count
+        case _:
+            return None
+
+
+def _figure_rows(figure: object) -> int:
+    """The rows a measured figure prints: places, landings, modules or fields; a figure in a state prints none."""
+    match figure:
+        case WidestKeyTable(rows=rows) | LandingsFigure(rows=rows):
+            return len(rows)
+        case KeyHeldFigure(held=shares) | BlockedAtLoadFigure(blocked=shares):
+            return len(shares.modules)
+        case SameKeyFigure(by_field=fields):
+            return len(fields)
+        case LoadRecordsFigure(summary=summary):
+            return len(summary.by_field)
+        case _:
+            return 0
 
 
 def _unobserved_too(state: SectionState, count: int) -> SectionRecord:

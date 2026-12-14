@@ -19,7 +19,7 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Protocol
 
-from orchestrator.verify_cache.graph_parts import PartStore
+from orchestrator.verify_cache.graph_parts import PartCache
 from orchestrator.verify_cache.source_model import (
     MODULE_QUALNAME,
     RULE_VERSION,
@@ -80,11 +80,21 @@ class DefinitionGraph:
     files: Mapping[str, GraphFile]
     import_roots: tuple[str, ...]
     _directories: frozenset[str] = field(init=False, compare=False, repr=False)
+    _loaded: dict[str, tuple[str, ...]] = field(init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'files', MappingProxyType(dict(sorted(self.files.items()))))
         directories = {parent for path in self.files for parent in _ancestors(path)}
         object.__setattr__(self, '_directories', frozenset(directories))
+        object.__setattr__(self, '_loaded', {})
+
+    def loaded_files(self, path: str) -> tuple[str, ...]:
+        """The graph files the runtime imports of the graph file at *path* load, resolved once per graph."""
+        found = self._loaded.get(path)
+        if found is None:
+            found = tuple(_loaded_files(self, path))
+            self._loaded[path] = found
+        return found
 
     def fallback_places(self) -> tuple[Place, ...]:
         return tuple(sorted(place for f in self.files.values() for place in fallback_places(f.model, f.path)))
@@ -185,7 +195,7 @@ def _join(*parts: str) -> str:
     return '/'.join(part for part in parts if part)
 
 
-def build_graph(tree: str, reader: TreeReader, store: PartStore, *, now: datetime) -> DefinitionGraph:
+def build_graph(tree: str, reader: TreeReader, store: PartCache, *, now: datetime) -> DefinitionGraph:
     """The graph of *tree*: every `.py` blob's model (from *store* where cached) and the declared import roots."""
     _refuse_on_loop_thread('build_graph')
     entries = reader.tree_entries(tree)
@@ -291,8 +301,54 @@ class StartSet:
 
 def closure(graph: DefinitionGraph, start: StartSet) -> Closure:
     """The least fixed point of PRD A7.5's closure rule from *start* on *graph*."""
+    return closure_base(graph, start).closure()
+
+
+@dataclass(frozen=True)
+class ClosureBase:
+    """A finished walk: what it was walked on, the tasks it did, and its items before the whole-file filter.
+
+    Every rule is task-local and monotone, so walking on from a base with more start tasks reaches the same
+    fixed point as walking the union of the start sets; `extend` does that.
+    """
+
+    tree: str
+    rule_version: int
+    ran_at_load: Mapping[str, frozenset[str]]
+    done: frozenset[_Task]
+    items: frozenset[ClosureItem]
+    places: frozenset[Place]
+
+    def closure(self) -> Closure:
+        """The closure, with every per-name item of a file keyed whole dropped."""
+        whole = {item.path for item in self.items if item.kind is ItemKind.WHOLE_FILE}
+        items = {item for item in self.items if not (item.path in whole and item.kind in _PER_NAME_KINDS)}
+        return Closure(rule_version=self.rule_version, items=frozenset(items), places=self.places)
+
+
+def closure_base(graph: DefinitionGraph, start: StartSet) -> ClosureBase:
+    """The finished walk from *start* on *graph*, for `extend` to walk on from."""
     _refuse_on_loop_thread('closure')
-    return _Walk(graph, start).run()
+    return _Walk(graph, start.ran_at_load).run(start)
+
+
+def extend(graph: DefinitionGraph, base: ClosureBase, more: StartSet) -> ClosureBase:
+    """The walk from *base* on with *more*'s start tasks: the base of the union of both start sets.
+
+    Refused with ValueError when *base* was walked on another tree or rule version, or with another ran_at_load.
+    """
+    _refuse_on_loop_thread('closure')
+    if (base.tree, base.rule_version) != (graph.tree, graph.rule_version):
+        raise ValueError(
+            f'a closure base of tree {base.tree} (rule {base.rule_version}) cannot be extended on tree {graph.tree} '
+            f'(rule {graph.rule_version})'
+        )
+    if base.ran_at_load != more.ran_at_load:
+        raise ValueError(
+            f'a closure base walked with ran_at_load {dict(base.ran_at_load)} cannot be extended with ran_at_load '
+            f'{dict(more.ran_at_load)}'
+        )
+    return _Walk(graph, base.ran_at_load, base).run(more)
 
 
 @dataclass(frozen=True)
@@ -337,28 +393,35 @@ _Task = _KeyFunction | _Define | _FollowName | _Follow | _Enter | _KeyWhole
 class _Walk:
     """A worklist over monotone rules: no rule blocks another, so the result does not depend on the order."""
 
-    def __init__(self, graph: DefinitionGraph, start: StartSet) -> None:
+    def __init__(
+        self, graph: DefinitionGraph, ran_at_load: Mapping[str, frozenset[str]], base: ClosureBase | None = None,
+    ) -> None:
         self._graph = graph
-        self._start = start
-        self._items: set[ClosureItem] = set()
-        self._places: set[Place] = set()
-        self._done: set[_Task] = set()
+        self._ran_at_load = ran_at_load
+        self._items: set[ClosureItem] = set() if base is None else set(base.items)
+        self._places: set[Place] = set() if base is None else set(base.places)
+        self._done: set[_Task] = set() if base is None else set(base.done)
         self._pending: list[_Task] = []
 
-    def run(self) -> Closure:
-        for path, qualnames in self._start.executed.items():
+    def run(self, start: StartSet) -> ClosureBase:
+        for path, qualnames in start.executed.items():
             self._pending.extend(_KeyFunction(path, qualname) for qualname in sorted(qualnames))
-        self._pending.extend(_KeyWhole(path) for path in sorted(self._start.whole))
-        for path in sorted(self._start.loads_started):
+        self._pending.extend(_KeyWhole(path) for path in sorted(start.whole))
+        for path in sorted(start.loads_started):
             self._load_started(path)
         while self._pending:
             task = self._pending.pop()
             if task not in self._done:
                 self._done.add(task)
                 self._apply(task)
-        whole = {item.path for item in self._items if item.kind is ItemKind.WHOLE_FILE}
-        items = {item for item in self._items if not (item.path in whole and item.kind in _PER_NAME_KINDS)}
-        return Closure(rule_version=RULE_VERSION, items=frozenset(items), places=frozenset(self._places))
+        return ClosureBase(
+            tree=self._graph.tree,
+            rule_version=self._graph.rule_version,
+            ran_at_load=self._ran_at_load,
+            done=frozenset(self._done),
+            items=frozenset(self._items),
+            places=frozenset(self._places),
+        )
 
     def _apply(self, task: _Task) -> None:
         match task:
@@ -412,7 +475,7 @@ class _Walk:
         digest = digest_of_values(*(binder.digest for binder in binders))
         self._items.add(ClosureItem(ItemKind.DEFINITION, path, name, digest))
         self._pending.append(_Enter(path))
-        ran_at_load = self._start.ran_at_load.get(path, frozenset())
+        ran_at_load = self._ran_at_load.get(path, frozenset())
         self._pending.extend(_KeyFunction(path, q) for q in sorted(ran_at_load) if q.split('.')[0] == name)
         for binder in binders:
             if isinstance(binder, Statement):
@@ -487,16 +550,16 @@ class _Walk:
         self._items.add(ClosureItem(ItemKind.WHOLE_FILE, path, '', graph_file.oid))
         self._pending.append(_Enter(path))
         self._follow_runtime_imports(path, graph_file.model)
-        self._pending.extend(_KeyFunction(path, q) for q in sorted(self._start.ran_at_load.get(path, frozenset())))
+        self._pending.extend(_KeyFunction(path, q) for q in sorted(self._ran_at_load.get(path, frozenset())))
 
     def _follow_runtime_imports(self, path: str, source: SourceModel) -> None:
-        for binding in _runtime_imports(source):
+        for binding in runtime_imports(source):
             if isinstance(binding, ImportBinding):
                 rests = sorted(source.uses.get(binding.name) or {()})
                 self._pending.extend(_import_follows(path, binding, rests))
 
 
-def _runtime_imports(source: SourceModel) -> Iterator[ImportBinding | StarImport]:
+def runtime_imports(source: SourceModel) -> Iterator[ImportBinding | StarImport]:
     """Top-level imports and side-statement imports outside a TYPE_CHECKING guard; never function-local ones."""
     for statement in source.statements:
         for found in (*statement.imports, *statement.stars):
@@ -509,7 +572,7 @@ def import_reach(graph: DefinitionGraph, roots: Iterable[str]) -> frozenset[str]
     reached = {root for root in roots if root in graph.files}
     pending = sorted(reached)
     while pending:
-        for loaded in _loaded_files(graph, pending.pop()):
+        for loaded in graph.loaded_files(pending.pop()):
             if loaded not in reached:
                 reached.add(loaded)
                 pending.append(loaded)
@@ -519,7 +582,7 @@ def import_reach(graph: DefinitionGraph, roots: Iterable[str]) -> frozenset[str]
 def _loaded_files(graph: DefinitionGraph, path: str) -> Iterator[str]:
     """The graph files the runtime imports of the file at *path* load: each package on the way, the module, and a
     from-imported submodule."""
-    for found in _runtime_imports(graph.files[path].model):
+    for found in runtime_imports(graph.files[path].model):
         parts = _parts(found.module)
         modules = ['.'.join(parts[:depth]) for depth in range(0 if found.level else 1, len(parts) + 1)]
         if isinstance(found, ImportBinding) and found.imported is not None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import fcntl
 import functools
 import gc
@@ -13,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -20,6 +23,13 @@ import yaml
 from _fake_task_server import FakeTaskServer
 from _git_checkouts import main_checkout_with_lane
 from _scene_git import git
+from _stage1_figures_fixtures import (
+    ROOT_PYPROJECT,
+    FixtureRepo,
+    MergeVerifyRow,
+    observed_pass_at,
+    write_merge_verifies,
+)
 from _stage1_report_fixtures import (
     HEAD,
     STARTED,
@@ -38,6 +48,7 @@ from df_access_classes import Row
 from df_observation_file import ChildTrace, FunctionId, ModuleOwner, PackageOwner, Record
 from shared.finding_area import load_area_map
 from shared.project_layout import main_checkout_of
+from shared.project_layout import runs_db as runs_db_of
 from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
 
@@ -57,7 +68,10 @@ from orchestrator.verify_cache.defect_filing import (
     row_key,
     run_record_path,
 )
+from orchestrator.verify_cache.graph_parts import graph_parts_db_path
+from orchestrator.verify_cache.keyed_pairs import keyed_directory
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
+from orchestrator.verify_cache.landing_places import landings_path
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
     PassRun,
@@ -67,33 +81,56 @@ from orchestrator.verify_cache.observation_store import (
 )
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
+from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
+from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
 from orchestrator.verify_cache.stage1.passes import (
     ModuleObservations,
     NoProducer,
     ReadFailure,
+    ReadPasses,
     StoreRead,
     UnknownSeconds,
     read_store,
 )
+from orchestrator.verify_cache.stage1_figures import (
+    BLOCKED_HEADING,
+    KEY_HELD_HEADING,
+    KEYING_HEADING,
+    LANDINGS_HEADING,
+    LIMITS,
+    LIMITS_HEADING,
+    LOAD_RECORDS_HEADING,
+    SAME_KEY_HEADING,
+    TABLE_4_HEADING,
+    FigureInputs,
+    KeyVariant,
+    SampleKind,
+    measure_figures,
+)
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
-    STATE_TEXT,
     FilingAttempted,
     FilingInterrupted,
     FilingNotAttempted,
     FilingOutcome,
+    KeyingRecord,
     PassSummary,
     ReadSummary,
     Report,
     ReportInputs,
     ReportRunRecord,
-    SectionState,
     Tables,
     report_record_path,
     run_report,
 )
-from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
+from orchestrator.verify_cache.stage1_report_limits import (
+    FILING_CAP,
+    KEY_FILES_PER_MODULE_DEFAULT,
+    KEY_UNITS_PER_RUN_DEFAULT,
+    LANDINGS_PER_RUN_DEFAULT,
+)
+from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 from orchestrator.verify_evidence import UnitTier
 
 pytestmark = pytest.mark.medium
@@ -104,12 +141,29 @@ THING_READ = FunctionId('orchestrator/src/orchestrator/x.py', 'Thing.read', 10)
 OTHER_READ = FunctionId('orchestrator/src/orchestrator/y.py', 'Other.read', 4)
 T = 'tests/test_x.py::test_t'
 T2 = 'tests/test_x.py::test_t2'
+FIGURE_HEADINGS = (
+    KEY_HELD_HEADING,
+    SAME_KEY_HEADING,
+    BLOCKED_HEADING,
+    LOAD_RECORDS_HEADING,
+    LANDINGS_HEADING,
+    KEYING_HEADING,
+)
 HEADINGS = (
     'Table 1',
     'Table 2',
     'Table 3',
     'Failed unobserved too',
-    'Table 4: On the widest key',
+    TABLE_4_HEADING,
+    *FIGURE_HEADINGS,
+)
+R1_SECTIONS = ('table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4')
+FIGURE_SECTIONS = (
+    *(f'key_held_{variant}' for variant in KeyVariant),
+    *(f'same_key_{variant}_{kind}' for variant in KeyVariant for kind in SampleKind),
+    'blocked_at_load',
+    'load_records',
+    'landings',
 )
 
 
@@ -145,6 +199,10 @@ def server_url(fake: FakeTaskServer) -> Iterator[str]:
         yield server.url
 
 
+def _main_ref(layout: Layout) -> str:
+    return git(layout.checkout, 'symbolic-ref', '--short', 'HEAD')
+
+
 def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
     return ReportInputs(
         tree=layout.lane,
@@ -154,6 +212,8 @@ def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
         file_every_hours=24.0,
         now=now,
         home=layout.home,
+        runs_db=runs_db_of(layout.checkout),
+        main_ref=_main_ref(layout),
     )
 
 
@@ -246,11 +306,15 @@ class TestStates:
         assert any(pass_json in reason for reason in record['read']['failure'])
         assert record['read']['passes'] == []
         assert record['read']['tables_pass'] is None
-        assert set(record['sections']) == {'table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'}
+        assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS}
         for name in ('table_1', 'table_2', 'table_3', 'table_4'):
-            assert record['sections'][name] == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0}
+            assert record['sections'][name] == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0, 'not_yet_keyed': None}
+        for name in FIGURE_SECTIONS:
+            assert record['sections'][name]['state'] == 'could_not_read', name
+        assert record['keying']['state'] == 'could_not_read'
+        assert not keyed_directory(layout.checkout).exists()
         assert record['sections']['failed_unobserved_too'] == {
-            'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': None,
+            'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': None, 'not_yet_keyed': None,
         }
         filing = record['filing']
         assert filing['attempted'] is False
@@ -323,7 +387,8 @@ class TestRows:
         assert '9.0' in table_1[large]
         table_3 = _section(lines, 'Table 3')
         assert any('orchestrator/tests/test_x.py:test_t2' in line for line in table_3)
-        assert any(STATE_TEXT[SectionState.NO_PRODUCER] in line for line in _section(lines, 'Table 4')[1:])
+        [table_4_state] = [line for line in _section(lines, TABLE_4_HEADING)[1:] if HEAD in line]
+        assert STATE_TEXT[SectionState.INPUT_UNREADABLE] in table_4_state
 
     async def test_the_failed_unobserved_too_list_follows_table_3_with_each_test_s_module(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
@@ -719,8 +784,8 @@ class TestFiling:
 
 
 def _an_empty_store(layout: Layout) -> str:
-    """Leave the store empty; the report's body then includes Table 4's heading, its last section heading, which this returns."""
-    return HEADINGS[-1]
+    """Leave the store empty; the report's body then includes Table 4's heading, which this returns."""
+    return TABLE_4_HEADING
 
 
 def _a_malformed_pass(layout: Layout) -> str:
@@ -779,7 +844,7 @@ class TestRunRecord:
         usable = observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
         await _report(layout, server_url, capsys)
         record = _last_run(layout)
-        assert record['format'] == 2
+        assert record['format'] == 3
         assert record['at'] == NOW.isoformat()
         assert record['run_id']
         passes = record['read']['passes']
@@ -790,8 +855,9 @@ class TestRunRecord:
         assert record['read']['tables_pass'] == str(usable)
         assert record['read']['unknown_seconds'] == []
         table_1 = record['sections']['table_1']
-        assert table_1 == {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': 2.0}
-        assert record['sections']['table_4']['state'] == 'no_producer'
+        assert table_1 == {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': 2.0, 'not_yet_keyed': None}
+        assert set(record['sections']) == {*R1_SECTIONS, *FIGURE_SECTIONS}
+        assert record['sections']['table_4']['state'] == 'input_unreadable'
         filing = record['filing']
         assert filing['attempted'] is True
         assert filing['server_answered'] is True
@@ -820,13 +886,13 @@ class TestRunRecord:
         )
         observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T, seconds=2.0, accesses=reads),)}))
         await _report(layout, server_url, capsys)
-        assert _last_run(layout)['sections']['table_1'] == {'state': 'measured', 'rows': 2, 'tests': 1, 'seconds': 2.0}
+        assert _last_run(layout)['sections']['table_1'] == {'state': 'measured', 'rows': 2, 'tests': 1, 'seconds': 2.0, 'not_yet_keyed': None}
 
     @pytest.mark.parametrize(
         ('arrange', 'expected'),
         [
-            (_measured_pass, {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': None}),
-            (_an_empty_store, {'state': 'no_producer', 'rows': 0, 'tests': 0, 'seconds': None}),
+            (_measured_pass, {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': None, 'not_yet_keyed': None}),
+            (_an_empty_store, {'state': 'no_producer', 'rows': 0, 'tests': 0, 'seconds': None, 'not_yet_keyed': None}),
         ],
         ids=['measured', 'no-producer'],
     )
@@ -844,9 +910,39 @@ class TestRunRecord:
             layout.store,
             PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: ()}, incomplete=frozenset({MODULE})),
         )
-        report = Report(read_store(layout.store, lambda module: None), Tables(), FilingNotAttempted('why'))
-        record = ReportRunRecord.of(report, _inputs(layout, 'http://127.0.0.1:1'))
+        inputs = _inputs(layout, 'http://127.0.0.1:1')
+        read = read_store(layout.store, lambda module: None)
+        assert isinstance(read, ReadPasses)
+        figures = await asyncio.to_thread(
+            measure_figures,
+            FigureInputs(layout.lane, layout.checkout, inputs.runs_db, inputs.keying, NOW, inputs.main_ref),
+            read,
+        )
+        report = Report(read, Tables(), FilingNotAttempted('why'), figures)
+        record = ReportRunRecord.of(report, inputs)
         assert record.filing is report.filing
+        progress = figures.progress
+        assert isinstance(progress, KeyingProgress)
+        assert record.keying == KeyingRecord(
+            state=SectionState.MEASURED,
+            rule_version=RULE_VERSION,
+            units_keyed=progress.units_keyed,
+            units_remaining=progress.units_remaining,
+            landings_remaining=progress.landings_remaining,
+            events=SectionState.NO_PRODUCER,
+        )
+        for field in dataclasses.fields(KeyingRecord):
+            with pytest.raises(dataclasses.FrozenInstanceError):
+                setattr(record.keying, field.name, None)
+        assert record.to_json()['keying'] == {
+            'state': 'measured',
+            'rule_version': RULE_VERSION,
+            'units_keyed': progress.units_keyed,
+            'units_remaining': progress.units_remaining,
+            'landings_remaining': progress.landings_remaining,
+            'events': 'no_producer',
+            'failure': None,
+        }
         assert record.read == ReadSummary(
             passes=(
                 PassSummary(usable, HEAD, STARTED, True),
@@ -958,11 +1054,213 @@ async def test_row_48_the_report_changes_no_registry_entry_and_writes_only_its_r
     assert await store_registry.summary() == summary_before
     assert await store_registry.test_recordings('alpha') == recordings_before
     f1_record = run_record_path(layout.checkout, Instrument.REPORT)
-    allowed = {report_record_path(layout.checkout), f1_record, f1_record.with_name(f'{f1_record.name}.lock')}
+    parts = graph_parts_db_path(layout.checkout)
+    allowed = {
+        report_record_path(layout.checkout), f1_record, f1_record.with_name(f'{f1_record.name}.lock'),
+        landings_path(layout.checkout), parts, parts.with_name(f'{parts.name}-wal'), parts.with_name(f'{parts.name}-shm'),
+    }
     files_after = _data_files(layout.checkout)
     changed = {path for path in files_before.keys() | files_after.keys() if files_before.get(path) != files_after.get(path)}
-    assert changed <= allowed
+    keyed = {path for path in changed if path.parent == keyed_directory(layout.checkout)}
+    assert changed - keyed <= allowed
     assert report_record_path(layout.checkout) in changed
+    assert keyed
+
+
+# --- R2's figures in the report -----------------------------------------------------------------
+
+ALPHA = 'alpha'
+NODE_A = 'tests/test_t.py::test_t'
+TEST_A = FunctionId('tests/test_t.py', 'test_t', 4)
+DYNAMIC_F = FunctionId('pkg/m.py', 'f', 1)
+_DYNAMIC_SEED = {
+    'pyproject.toml': ROOT_PYPROJECT,
+    'pkg/__init__.py': '',
+    'pkg/m.py': 'def f(x=None, name="real"):\n    return getattr(x, name)\n',
+    'tests/test_t.py': 'from pkg.m import f\n\n\ndef test_t():\n    assert f() is None\n',
+}
+_STATIC_SEED = {**_DYNAMIC_SEED, 'pkg/m.py': 'def f(x=None, name="real"):\n    return None\n'}
+
+
+@dataclass(frozen=True)
+class KeyedScene:
+    """An observed pass at a real head of the fixture repository, one commit landed after it, and a runs.db
+    holding that commit's merge verify inside the pass's window."""
+
+    head: str
+    landed: str
+    runs_db: Path
+
+
+def _keyed_scene(
+    layout: Layout,
+    *,
+    runs_db: bool = True,
+    seed: Mapping[str, str] = _DYNAMIC_SEED,
+    landing: Mapping[str, str | None] = MappingProxyType({'docs/l1.txt': 'l1\n'}),
+) -> KeyedScene:
+    repo = FixtureRepo(layout.checkout, layout.lane)
+    head = repo.commit_on_main(seed, 'seed')
+    landed = repo.commit_on_main(landing, 'L1')
+    spec = PassSpec(observations={ALPHA: (observed_test(NODE_A, seconds=2.0, functions=(TEST_A, DYNAMIC_F)),)})
+    observed_pass_at(layout.store, spec, head, STARTED)
+    db = runs_db_of(layout.checkout)
+    if runs_db:
+        db.parent.mkdir(parents=True, exist_ok=True)
+        write_merge_verifies(db, [MergeVerifyRow(STARTED + timedelta(hours=1), landed)])
+    return KeyedScene(head, landed, db)
+
+
+def _heading_index(lines: list[str], heading: str) -> int:
+    return next(index for index, line in enumerate(lines) if line.startswith(f'# {heading}'))
+
+
+@pytest.mark.asyncio
+class TestFigures:
+    async def test_a_keyed_pass_prints_table_4_s_rows_and_every_figure_after_the_tables_then_the_limits(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _keyed_scene(layout)
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        order = [
+            _heading_index(lines, heading)
+            for heading in ('Table 3', 'Failed unobserved too', TABLE_4_HEADING, *FIGURE_HEADINGS, LIMITS_HEADING)
+        ]
+        assert order == sorted(order), lines
+        table_4 = _section(lines, TABLE_4_HEADING)
+        assert any('pkg/m.py f' in line for line in table_4[1:]), table_4
+        for variant in KeyVariant:
+            held = _section(lines, f'{KEY_HELD_HEADING}, {variant} key')
+            assert not any(text in line for line in held[1:] for text in STATE_TEXT.values()), held
+        limits = lines[_heading_index(lines, LIMITS_HEADING):]
+        assert all(any(sentence in line for line in limits) for sentence in LIMITS)
+        assert all(line.startswith('# ') and '::' not in line for line in lines)
+
+    async def test_the_run_record_holds_each_figure_s_state_and_the_keying_block(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _keyed_scene(layout)
+        await _report(layout, server_url, capsys)
+        record = _last_run(layout)
+        assert record['format'] == 3
+        sections = record['sections']
+        assert set(sections) == {*R1_SECTIONS, *FIGURE_SECTIONS}
+        assert sections['table_4']['state'] == 'measured'
+        assert sections['table_4']['rows'] == 1
+        for variant in KeyVariant:
+            assert sections[f'key_held_{variant}']['state'] == 'measured'
+        assert sections['landings']['state'] == 'measured'
+        assert all(sections[name]['state'] in set(SectionState) for name in FIGURE_SECTIONS)
+        assert record['keying'] == {
+            'state': 'measured',
+            'rule_version': RULE_VERSION,
+            'units_keyed': 2,
+            'units_remaining': 0,
+            'landings_remaining': 0,
+            'events': 'measured',
+            'failure': None,
+        }
+
+    async def test_a_partly_keyed_figure_prints_and_records_how_many_merge_verifies_remain(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene = _keyed_scene(layout, runs_db=False)
+        later = FixtureRepo(layout.checkout, layout.lane).commit_on_main({'docs/l2.txt': 'l2\n'}, 'L2')
+        scene.runs_db.parent.mkdir(parents=True, exist_ok=True)
+        write_merge_verifies(scene.runs_db, [
+            MergeVerifyRow(STARTED + timedelta(hours=1), scene.landed),
+            MergeVerifyRow(STARTED + timedelta(hours=2), later),
+        ])
+        head_and_first_verify = KeyingLimits(2, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)
+
+        await run_report(replace(_inputs(layout, server_url), keying=head_and_first_verify))
+
+        held = _section(capsys.readouterr().out.splitlines(), f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key')
+        assert any(f'{STATE_TEXT[SectionState.NOT_YET_KEYED]}: 1 merge verifies' in line for line in held), held
+        sections = _last_run(layout)['sections']
+        assert sections[f'key_held_{KeyVariant.NARROW}']['state'] == 'measured'
+        assert sections[f'key_held_{KeyVariant.NARROW}']['not_yet_keyed'] == 1
+        assert sections['landings']['not_yet_keyed'] == 0
+        assert sections['table_1']['not_yet_keyed'] is None
+
+    async def test_a_landing_that_adds_a_fall_back_place_is_listed_and_files_nothing(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene = _keyed_scene(layout, seed=_STATIC_SEED, landing={'pkg/m.py': _DYNAMIC_SEED['pkg/m.py']})
+
+        status, lines = await _report(layout, server_url, capsys)
+
+        assert status == 0
+        landings = _section(lines, LANDINGS_HEADING)
+        assert any(scene.landed in line and '1 added, 0 removed' in line for line in landings), landings
+        assert any('added pkg/m.py f' in line and 'sampled s reach it' in line for line in landings), landings
+        assert _last_run(layout)['sections']['landings']['rows'] == 1
+        assert not fake.calls('submit_task')
+
+    async def test_the_figures_file_nothing(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _keyed_scene(layout)
+        await _report(layout, server_url, capsys)
+        assert not fake.calls('submit_task')
+
+
+@pytest.mark.asyncio
+class TestFiguresI19:
+    async def test_an_unreadable_runs_db_prints_input_unreadable_and_exits_0(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene = _keyed_scene(layout, runs_db=False)
+        scene.runs_db.parent.mkdir(parents=True, exist_ok=True)
+        scene.runs_db.write_bytes(b'this is not a database' * 100)
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        held = _section(lines, f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key')
+        assert any(STATE_TEXT[SectionState.INPUT_UNREADABLE] in line and str(scene.runs_db) in line for line in held)
+        record = _last_run(layout)
+        assert record['sections'][f'key_held_{KeyVariant.NARROW}']['state'] == 'input_unreadable'
+        assert record['keying']['events'] == 'input_unreadable'
+
+    async def test_a_pass_keyed_at_a_commit_git_cannot_read_prints_input_unreadable_and_exits_0(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        table_4 = _section(lines, TABLE_4_HEADING)
+        assert any(STATE_TEXT[SectionState.INPUT_UNREADABLE] in line and HEAD in line for line in table_4), table_4
+        assert _last_run(layout)['sections']['table_4']['state'] == 'input_unreadable'
+
+    async def test_a_keyed_record_that_cannot_be_written_prints_figures_failed_and_exits_0(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _keyed_scene(layout)
+        blocked = keyed_directory(layout.checkout)
+        blocked.parent.mkdir(parents=True, exist_ok=True)
+        blocked.write_text('')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        table_4 = _section(lines, TABLE_4_HEADING)
+        assert any(STATE_TEXT[SectionState.FIGURES_FAILED] in line for line in table_4[1:]), table_4
+        assert not any(STATE_TEXT[SectionState.INPUT_UNREADABLE] in line for line in table_4[1:]), table_4
+        assert any('Table 1' in line for line in lines)
+        record = _last_run(layout)
+        for name in ('table_4', *FIGURE_SECTIONS):
+            assert record['sections'][name]['state'] == 'figures_failed', name
+        assert record['keying']['state'] == 'figures_failed'
+        assert record['keying']['failure']
+        assert blocked.is_file()
+
+    async def test_a_malformed_pass_record_keys_nothing(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _keyed_scene(layout)
+        _a_malformed_pass(layout)
+        status, _ = await _report(layout, server_url, capsys)
+        assert status == EXIT_COULD_NOT_READ
+        assert not keyed_directory(layout.checkout).exists()
+        assert not landings_path(layout.checkout).exists()
 
 
 # --- the CLI ------------------------------------------------------------------------------------
@@ -973,7 +1271,9 @@ class TestCli:
     def config_path(self, layout: Layout, server_url: str, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(layout.lane))
         path = layout.lane / 'dark-factory-orchestrator.yaml'
-        path.write_text(yaml.safe_dump({'project_root': str(layout.lane), 'fused_memory': {'url': server_url}}))
+        path.write_text(yaml.safe_dump({
+            'project_root': str(layout.lane), 'fused_memory': {'url': server_url}, 'git': {'main_branch': _main_ref(layout)},
+        }))
         return path
 
     def _invoke(self, config_path: Path, *options: str) -> Result:
@@ -1020,3 +1320,50 @@ class TestCli:
     def test_a_malformed_pass_record_exits_1(self, layout: Layout, config_path: Path) -> None:
         _a_malformed_pass(layout)
         assert self._invoke(config_path).exit_code == EXIT_COULD_NOT_READ
+
+    def test_the_units_budget_reaches_the_keying_run(
+        self, layout: Layout, config_path: Path,
+    ) -> None:
+        _keyed_scene(layout)
+        result = self._invoke(
+            config_path, '--key-units-per-run', '1', '--landings-per-run', '1', '--key-files-per-module', '1',
+        )
+        assert result.exit_code == 0, result.output
+        assert any('units keyed this run: 1; units remaining: 1' in line for line in result.output.splitlines())
+        keying = _last_run(layout)['keying']
+        assert (keying['units_keyed'], keying['units_remaining']) == (1, 1)
+
+    @pytest.mark.parametrize(
+        ('options', 'limits'),
+        [
+            (
+                ('--key-units-per-run', '3', '--landings-per-run', '4', '--key-files-per-module', '5'),
+                KeyingLimits(3, 4, 5),
+            ),
+            ((), KeyingLimits(KEY_UNITS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)),
+        ],
+        ids=['given', 'default'],
+    )
+    def test_each_keying_option_reaches_the_report_inputs_or_takes_its_default(
+        self, layout: Layout, config_path: Path, monkeypatch: pytest.MonkeyPatch,
+        options: tuple[str, ...], limits: KeyingLimits,
+    ) -> None:
+        reached: list[ReportInputs] = []
+
+        async def capturing(inputs: ReportInputs) -> int:
+            reached.append(inputs)
+            return 0
+
+        monkeypatch.setattr(stage1_report, 'run_report', capturing)
+        result = self._invoke(config_path, *options)
+        assert result.exit_code == 0, result.output
+        [inputs] = reached
+        assert inputs.keying == limits
+        assert inputs.runs_db == runs_db_of(layout.checkout)
+        assert inputs.main_ref == _main_ref(layout)
+
+    @pytest.mark.parametrize('option', ['--key-units-per-run', '--landings-per-run', '--key-files-per-module'])
+    def test_a_zero_keying_budget_is_refused(self, config_path: Path, option: str) -> None:
+        result = self._invoke(config_path, option, '0')
+        assert result.exit_code == 2
+        assert option in result.output

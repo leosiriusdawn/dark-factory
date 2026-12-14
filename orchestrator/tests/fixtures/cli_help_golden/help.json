@@ -601,6 +601,18 @@
         "At most 10 defect tasks are filed per this many hours; the report's own window (24) when omitted.  [x>0]"
       ],
       [
+        "--key-units-per-run INTEGER RANGE",
+        "At most this many units are keyed per run; a unit keys one (observed pass, commit) pair or compares two observations of one pass's sampled tests.  [x>=1]"
+      ],
+      [
+        "--landings-per-run INTEGER RANGE",
+        "At most this many landings on main have their fall-back places computed per run.  [x>=1]"
+      ],
+      [
+        "--key-files-per-module INTEGER RANGE",
+        "Every test of this many test files per module is sampled for the key figures.  [x>=1]"
+      ],
+      [
         "--help",
         "Show this message and exit."
       ]

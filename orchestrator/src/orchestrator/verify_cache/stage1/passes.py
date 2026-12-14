@@ -161,7 +161,7 @@ def _stream(stored: StoredPass, each_module: Callable[[ModuleObservations], None
 def _deliver(
     stored: StoredPass, module: str, each_module: Callable[[ModuleObservations], None],
 ) -> Mapping[TestRef, float] | ReadFailure:
-    files = _read_first_run(stored, module)
+    files = read_run(stored, PassRun.FIRST, module)
     if isinstance(files, str):
         return ReadFailure((files,))
     observations = ModuleObservations.of(module, files)
@@ -200,14 +200,14 @@ def _flagged_seconds(
 
 
 def _read_seconds(stored: StoredPass, module: str, tests: frozenset[TestRef]) -> Mapping[TestRef, float] | UnknownSeconds:
-    files = _read_first_run(stored, module)
+    files = read_run(stored, PassRun.FIRST, module)
     return UnknownSeconds(tests, files) if isinstance(files, str) else _seconds(module, files)
 
 
-def _read_first_run(stored: StoredPass, module: str) -> tuple[ObservationFile, ...] | str:
-    """*module*'s first-run observation files in *stored*, or the reason, naming the file, that they could not be read."""
+def read_run(stored: StoredPass, run: PassRun, module: str) -> tuple[ObservationFile, ...] | str:
+    """*module*'s observation files of *run* in *stored*, or the reason, naming the file, that they could not be read."""
     try:
-        return read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module))
+        return read_observation_dir(observation_dir(stored.directory, run, module))
     except ObservationFileError as exc:
         return str(exc)
     except OSError as exc:

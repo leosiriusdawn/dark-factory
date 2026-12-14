@@ -8,19 +8,21 @@ reads every access at `graph.tree`, and never hashes a tree id.
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal, Protocol
+from typing import Literal, Protocol, TypeVar
 
 from orchestrator.verify_cache.definition_graph import (
     Closure,
+    ClosureBase,
     DefinitionGraph,
     StartSet,
-    closure,
+    closure_base,
+    extend,
     import_reach,
 )
-from orchestrator.verify_cache.source_model import ScopeKind, digest_of_values
+from orchestrator.verify_cache.source_model import Place, ScopeKind, digest_of_values
 from orchestrator.verify_cache.tree_objects import DirectoryEntry, Gitlink
 
 _CONFTEST = 'conftest.py'
@@ -101,6 +103,17 @@ class AccessReader(Protocol):
     def gitlinks(self, tree: str, paths: Iterable[str]) -> Mapping[str, Gitlink | None]: ...
 
 
+@dataclass(frozen=True)
+class ReportingKeys:
+    """One test's three reporting keys at one tree, from one closure, and that closure's fall-back places."""
+
+    rule_version: int
+    narrow: str
+    worker: str
+    imports: str
+    places: frozenset[Place]
+
+
 def reporting_key(
     observation: KeyObservation,
     graph: DefinitionGraph,
@@ -109,12 +122,65 @@ def reporting_key(
 ) -> str:
     """The reporting key of *observation* at `graph.tree`; *widest* None is the narrow key, and a test whose
     closure has no fall-back place keys the same under every *widest*."""
-    widest = None if widest is None else WidestKey(widest)
-    found = closure(graph, _start_set(observation, graph))
+    keys = reporting_keys(observation, graph, tree_reader)
+    match None if widest is None else WidestKey(widest):
+        case None:
+            return keys.narrow
+        case WidestKey.WORKER:
+            return keys.worker
+        case WidestKey.IMPORTS:
+            return keys.imports
+
+
+def reporting_keys(
+    observation: KeyObservation, graph: DefinitionGraph, tree_reader: AccessReader, *, bases: KeyBases | None = None,
+) -> ReportingKeys:
+    """The narrow key and both widest keys of *observation* at `graph.tree`, from one closure; *bases* shares
+    closure bases between tests of one graph."""
+    found = (KeyBases(graph) if bases is None else bases).closure(observation, graph)
     narrow = ('reporting-key', found.rule_version, _closure_values(found), _data(observation.accesses, graph.tree, tree_reader))
-    if widest is None or not found.places:
-        return digest_of_values(*narrow)
-    return digest_of_values(*narrow, _fallback_values(observation, graph, found, widest))
+    narrow_key = digest_of_values(*narrow)
+    if not found.places:
+        return ReportingKeys(found.rule_version, narrow_key, narrow_key, narrow_key, found.places)
+    worker, imports = (
+        digest_of_values(*narrow, _fallback_values(observation, graph, found, widest))
+        for widest in (WidestKey.WORKER, WidestKey.IMPORTS)
+    )
+    return ReportingKeys(found.rule_version, narrow_key, worker, imports, found.places)
+
+
+_RanAtLoad = tuple[tuple[str, frozenset[str]], ...]
+
+
+class KeyBases:
+    """Closure bases shared by the tests of one graph: the conftest slots, then those and the test file, each
+    walked once per (files keyed whole, ran_at_load) and extended by each test's own start tasks."""
+
+    def __init__(self, graph: DefinitionGraph) -> None:
+        self._tree = graph.tree
+        self._rule_version = graph.rule_version
+        self._bases: dict[tuple[frozenset[str], _RanAtLoad], ClosureBase] = {}
+
+    def closure(self, observation: KeyObservation, graph: DefinitionGraph) -> Closure:
+        """The closure of *observation*'s start set on *graph*, which must be the graph these bases were built on."""
+        if (graph.tree, graph.rule_version) != (self._tree, self._rule_version):
+            raise ValueError(
+                f'key bases of tree {self._tree} (rule {self._rule_version}) cannot key at tree {graph.tree} '
+                f'(rule {graph.rule_version})'
+            )
+        slots, test_file, rest = _start_parts(observation, graph)
+        ran_at_load = tuple(sorted(slots.ran_at_load.items()))
+        slots_base = self._memo((slots.whole, ran_at_load), lambda: closure_base(graph, slots))
+        file_base = self._memo(
+            (slots.whole | test_file.whole, ran_at_load), lambda: extend(graph, slots_base, test_file),
+        )
+        return extend(graph, file_base, rest).closure()
+
+    def _memo(self, key: tuple[frozenset[str], _RanAtLoad], walk: Callable[[], ClosureBase]) -> ClosureBase:
+        found = self._bases.get(key)
+        if found is None:
+            found = self._bases[key] = walk()
+        return found
 
 
 def _fallback_values(
@@ -134,19 +200,30 @@ def _widest_files(observation: KeyObservation, graph: DefinitionGraph, widest: W
         case WidestKey.WORKER:
             return observation.worker_loaded
         case WidestKey.IMPORTS:
-            return import_reach(graph, [observation.test_file, *_conftest_slots(observation.test_file)])
+            return import_files(observation.test_file, graph)
 
 
-def _start_set(observation: KeyObservation, graph: DefinitionGraph) -> StartSet:
-    """The test file and every ancestor conftest slot keyed whole; observed code mapped to function qualnames."""
+def import_files(test_file: str, graph: DefinitionGraph) -> frozenset[str]:
+    """The IMPORTS widest file set: *test_file*, its conftest slots in the graph, and what their runtime imports load."""
+    return import_reach(graph, [test_file, *_conftest_slots(test_file)])
+
+
+def _start_parts(observation: KeyObservation, graph: DefinitionGraph) -> tuple[StartSet, StartSet, StartSet]:
+    """The key's start set in three parts whose union it is: every ancestor conftest slot keyed whole, the test file
+    keyed whole, and the rest (observed code mapped to function qualnames, code in no function scope keying its file
+    whole, the modules whose loading started). All three carry the observation's load-time functions."""
     executed = [(code.path, _function_qualname(graph, code)) for code in observation.executed]
-    ran_at_load = [(code.path, _function_qualname(graph, code)) for code in observation.ran_at_load]
+    ran_at_load = _by_path((code.path, _function_qualname(graph, code)) for code in observation.ran_at_load)
     unscoped = {path for path, qualname in executed if qualname is None}
-    return StartSet(
-        executed=_by_path(executed),
-        whole=frozenset({observation.test_file, *_conftest_slots(observation.test_file), *unscoped}),
-        loads_started=observation.loads_started,
-        ran_at_load=_by_path(ran_at_load),
+    return (
+        StartSet(whole=frozenset(_conftest_slots(observation.test_file)), ran_at_load=ran_at_load),
+        StartSet(whole=frozenset({observation.test_file}), ran_at_load=ran_at_load),
+        StartSet(
+            executed=_by_path(executed),
+            whole=frozenset(unscoped),
+            loads_started=observation.loads_started,
+            ran_at_load=ran_at_load,
+        ),
     )
 
 
@@ -203,3 +280,57 @@ def _data(accesses: frozenset[Access], tree: str, reader: AccessReader) -> tuple
     )
     data.update(('content', path, ids[path]) for path in content)
     return tuple(sorted(data, key=repr))
+
+
+_V = TypeVar('_V')
+
+
+@dataclass
+class _TreeAnswers:
+    keyed_ids: dict[str, str | None] = field(default_factory=dict)
+    directory_entries: dict[str, tuple[DirectoryEntry, ...] | None] = field(default_factory=dict)
+    gitlinks: dict[str, Gitlink | None] = field(default_factory=dict)
+
+
+class CachingAccessReader:
+    """An AccessReader over *inner* that keeps every answer per tree and path, so the keys of many tests at one
+    tree read each path once; `prefetch` reads the paths of many accesses in one call of each read."""
+
+    def __init__(self, inner: AccessReader) -> None:
+        self._inner = inner
+        self._trees: dict[str, _TreeAnswers] = {}
+
+    def prefetch(self, tree: str, accesses: Iterable[Access]) -> None:
+        """Read what *tree* holds at every path of *accesses*, and its listing where one was listed."""
+        found = list(accesses)
+        paths = sorted({access.path for access in found})
+        if not paths:
+            return
+        self.gitlinks(tree, paths)
+        self.keyed_ids(tree, paths)
+        listed = sorted({access.path for access in found if access.kind is AccessKind.LISTING})
+        if listed:
+            self.directory_entries(tree, listed)
+
+    def keyed_ids(self, tree: str, paths: Iterable[str]) -> Mapping[str, str | None]:
+        return _answered(self._answers(tree).keyed_ids, self._inner.keyed_ids, tree, paths)
+
+    def directory_entries(self, tree: str, paths: Iterable[str]) -> Mapping[str, tuple[DirectoryEntry, ...] | None]:
+        return _answered(self._answers(tree).directory_entries, self._inner.directory_entries, tree, paths)
+
+    def gitlinks(self, tree: str, paths: Iterable[str]) -> Mapping[str, Gitlink | None]:
+        return _answered(self._answers(tree).gitlinks, self._inner.gitlinks, tree, paths)
+
+    def _answers(self, tree: str) -> _TreeAnswers:
+        return self._trees.setdefault(tree, _TreeAnswers())
+
+
+def _answered(
+    known: dict[str, _V], read: Callable[[str, Iterable[str]], Mapping[str, _V]], tree: str, paths: Iterable[str],
+) -> dict[str, _V]:
+    """*paths* answered from *known*, after one *read* of those it does not hold yet."""
+    wanted = list(paths)
+    unseen = sorted({path for path in wanted if path not in known})
+    if unseen:
+        known.update(read(tree, unseen))
+    return {path: known[path] for path in wanted}

@@ -17,6 +17,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 
 from shared.project_layout import main_checkout_of, orchestrator_data_dir
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
@@ -56,6 +57,16 @@ def parts_store_for(path: Path) -> PartStore:
 
 def _current_interpreter() -> str:
     return f'{sys.version_info.major}.{sys.version_info.minor}'
+
+
+class PartCache(Protocol):
+    """What the graph build needs of a part cache: the cached models among some oids, saving new ones, and pruning."""
+
+    def load(self, oids: Sequence[str], now: datetime) -> dict[str, SourceModel]: ...
+
+    def save(self, models: Mapping[str, SourceModel], now: datetime) -> None: ...
+
+    def prune(self, now: datetime) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -115,6 +126,29 @@ class PartStore:
 
     def _connection(self) -> AbstractContextManager[sqlite3.Connection]:
         return _transaction(self.db_path, self.busy_timeout_ms)
+
+
+class MemoizedParts:
+    """A part cache over *backing* that keeps every model it loaded or saved for its own life, so builds of many
+    trees in one process ask the backing store only for oids it has not seen."""
+
+    def __init__(self, backing: PartCache) -> None:
+        self._backing = backing
+        self._models: dict[str, SourceModel] = {}
+
+    def load(self, oids: Sequence[str], now: datetime) -> dict[str, SourceModel]:
+        wanted = sorted(set(oids))
+        unseen = [oid for oid in wanted if oid not in self._models]
+        if unseen:
+            self._models.update(self._backing.load(unseen, now))
+        return {oid: self._models[oid] for oid in wanted if oid in self._models}
+
+    def save(self, models: Mapping[str, SourceModel], now: datetime) -> None:
+        self._backing.save(models, now)
+        self._models.update(models)
+
+    def prune(self, now: datetime) -> int:
+        return self._backing.prune(now)
 
 
 @contextmanager

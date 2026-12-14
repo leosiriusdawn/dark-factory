@@ -1,0 +1,144 @@
+"""Builders for what the stage-1 report's figures read, each written through its real writer.
+
+A repository is a main checkout with one linked lane, so every commit made on main is readable
+from the lane tree. runs.db is created through the real EventStore schema and given merge_verify
+rows at chosen times. Observed passes, with or without a second run, and plain passes go into an
+ObservationStore through its own writers. Imports no test module.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from _git_checkouts import main_checkout_with_lane
+from _scene_git import git
+from _stage1_report_fixtures import PassSpec, header, observed_pass
+from df_observation_file import ObservationWriter, Record
+
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.offline_lane_records import EndedBy
+from orchestrator.verify_cache.observation_store import (
+    CpuTimes,
+    ModulePass,
+    ObservationStore,
+    Observed,
+    PassRecord,
+    PassRun,
+    SecondRun,
+    Writer,
+    observation_dir,
+)
+
+ROOT_PYPROJECT = '[tool.pyright]\nextraPaths = []\n'
+_IDENTITY = ('-c', 'user.email=t@t', '-c', 'user.name=t')
+
+
+@dataclass(frozen=True)
+class FixtureRepo:
+    """A main checkout whose root pyproject declares no extra import paths, and one linked lane tree."""
+
+    checkout: Path
+    lane: Path
+
+    @classmethod
+    def create(cls, root: Path) -> FixtureRepo:
+        checkout, lane = main_checkout_with_lane(root)
+        repo = cls(checkout, lane)
+        repo.commit_on_main({'pyproject.toml': ROOT_PYPROJECT}, 'root pyproject')
+        return repo
+
+    def commit_on_main(self, files: Mapping[str, str | None], message: str) -> str:
+        """Commit each path's content on the checkout's branch, deleting a path whose content is None; the new sha."""
+        for rel, content in files.items():
+            target = self.checkout / rel
+            if content is None:
+                git(self.checkout, 'rm', '-q', '--', rel)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+            git(self.checkout, 'add', '--', rel)
+        git(self.checkout, *_IDENTITY, 'commit', '-q', '--allow-empty', '-m', message)
+        return git(self.checkout, 'rev-parse', 'HEAD')
+
+
+@dataclass(frozen=True)
+class MergeVerifyRow:
+    """One merge_verify event as runs.db holds it: when, which merge commit, whether it passed, and its task."""
+
+    at: datetime
+    merge_sha: str | None
+    passed: bool = True
+    task_id: str | None = None
+
+
+def write_merge_verifies(runs_db: Path, rows: Sequence[MergeVerifyRow]) -> None:
+    """Create *runs_db* with the real schema and insert *rows* as merge_verify events, in order, at their own times."""
+    EventStore(runs_db, 'fixture')
+    connection = sqlite3.connect(str(runs_db))
+    try:
+        connection.executemany(
+            'INSERT INTO events (timestamp, run_id, task_id, event_type, data) VALUES (?, ?, ?, ?, ?)',
+            [
+                (
+                    row.at.astimezone(UTC).isoformat(),
+                    'fixture',
+                    row.task_id,
+                    EventType.merge_verify.value,
+                    json.dumps({'merge_sha': row.merge_sha, 'passed': row.passed}),
+                )
+                for row in rows
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def observed_pass_at(
+    store: ObservationStore,
+    spec: PassSpec,
+    head: str,
+    started_at: datetime,
+    second: Mapping[str, Sequence[Record]] | None = None,
+) -> Path:
+    """*spec* written as an observed pass at *head* started at *started_at*; its run directory.
+
+    When *second* is given, each of its modules ran and completed a second run that left its records
+    as one worker's file, and the pass's record says so.
+    """
+    run_dir = observed_pass(store, dataclasses.replace(spec, head=head, started_at=started_at))
+    if second is None:
+        return run_dir
+    for module, records in sorted(second.items()):
+        directory = observation_dir(run_dir, PassRun.SECOND, module)
+        directory.mkdir(parents=True, exist_ok=True)
+        ObservationWriter(directory, header()).append(records)
+    record = _record_in(store, run_dir)
+    assert record.observation is not None
+    second_run = SecondRun(tuple(_completed(module) for module in second), (), frozenset(second))
+    observation = dataclasses.replace(record.observation, second=second_run)
+    store.write_record(run_dir, dataclasses.replace(record, observation=observation))
+    return run_dir
+
+
+def plain_pass_at(store: ObservationStore, head: str, started_at: datetime, modules: Sequence[str]) -> Path:
+    """A usable plain pass of observe-run at *head*, every one of *modules* completed; its run directory."""
+    run_dir = store.start_pass(started_at, Observed.NO)
+    record = PassRecord(
+        head, Observed.NO, started_at, tuple(_completed(module) for module in modules), writer=Writer.OBSERVE_RUN,
+    )
+    store.write_record(run_dir, record)
+    return run_dir
+
+
+def _completed(module: str) -> ModulePass:
+    return ModulePass(module, CpuTimes(1.0, 0.0), EndedBy.EXIT, True)
+
+
+def _record_in(store: ObservationStore, run_dir: Path) -> PassRecord:
+    return next(stored.record for stored in store.passes() if stored.directory == run_dir)
