@@ -263,7 +263,12 @@ from orchestrator.merge_lane.unmeasured_delivery import (
     diagnose_unmeasured_branch,
     find_work_on_sibling_ref,
 )
-from orchestrator.merge_rejoin import FallThroughCause, RejoinStep, emit_task_rejoined_merge
+from orchestrator.merge_rejoin import (
+    FallThroughCause,
+    RejoinStep,
+    emit_task_rejoined_merge,
+    merge_entry,
+)
 from orchestrator.merger_failure import merger_failure_report
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.narrow_gate_delta import train_exclusions
@@ -4232,8 +4237,13 @@ class TaskWorkflow:
             )
         )
 
-    async def _merge_and_finalise(self, branch_name: str) -> WorkflowOutcome:
+    async def _merge_and_finalise(
+        self, branch_name: str, *, repair_first: MergeOutcome | None = None,
+    ) -> WorkflowOutcome:
         """Run the MERGE phase and, on success, the SUCCESS/finalise tail.
+
+        ``repair_first`` is a recorded blocked outcome the merge phase's first
+        attempt hands to the steward instead of submitting (a red-verify rejoin).
 
         The extracted ``_drive`` MERGE+SUCCESS tail (task 2795), shared by the
         normal pipeline tail and :meth:`_resume_merge_retry_if_pending`.
@@ -4254,7 +4264,7 @@ class TaskWorkflow:
         reviewed = await self._reviewed_tip()
         # MERGE (skip for eval mode — no merge into main)
         if not self._worktree_external:
-            _merge_result = await self._run_merge_phase(branch_name)
+            _merge_result = await self._run_merge_phase(branch_name, repair_first=repair_first)
             if _merge_result in _BRANCH_FINAL_MERGE_OUTCOMES:
                 await self._flush_deferred_suggestions(reviewed)
             if _merge_result is not None:
@@ -4536,9 +4546,10 @@ class TaskWorkflow:
         anything else runs. A consume the store does not land requeues the
         task (``RequeueCause.REJOIN_STAMP_UNCONSUMED``, cap-counted) with the
         stamp kept, so a stamp never outlives the rejoin it was read for.
-        After a landed consume the task enters the merge phase, or, without
-        its work or plan, runs the full pipeline (returns None); the
-        ``task_rejoined_merge`` event names which
+        After a landed consume the task enters the merge phase (a red verify's
+        recorded failure is repaired first, ``merge_rejoin.py::merge_entry``),
+        or, without its work or plan, runs the full pipeline (returns None);
+        the ``task_rejoined_merge`` event names which
         (plans/one-merge-request-per-task-prd.md D18).
         """
         record = self._merge_rejoin_record()
@@ -4555,19 +4566,22 @@ class TaskWorkflow:
                 api_error_status=None,
                 requeue_cause=RequeueCause.REJOIN_STAMP_UNCONSUMED,
             )
-        emit_task_rejoined_merge(
-            self.event_store, task_id=self.task_id, stamp=record.stamp,
-            step=RejoinStep.ENTERED_MERGE_PHASE if cause is None else RejoinStep.FELL_THROUGH,
-            cause=cause,
-        )
         if cause is not None:
+            emit_task_rejoined_merge(
+                self.event_store, task_id=self.task_id, stamp=record.stamp,
+                step=RejoinStep.FELL_THROUGH, cause=cause,
+            )
             logger.warning(
                 'Task %s: merge_rejoin stamp from %s consumed without its %s; '
                 'running the full pipeline', self.task_id, record.stamp.request_id, cause.value,
             )
             return None
+        entry = merge_entry(record.stamp)
+        emit_task_rejoined_merge(
+            self.event_store, task_id=self.task_id, stamp=record.stamp, step=entry.step,
+        )
         self.plan = plan
-        return await self._merge_and_finalise(branch_name)
+        return await self._merge_and_finalise(branch_name, repair_first=entry.repair_first)
 
     def _merge_rejoin_record(self) -> MergeRejoinRecord | None:
         try:
@@ -4709,8 +4723,15 @@ class TaskWorkflow:
                     )
         return verify.passed
 
-    async def _run_merge_phase(self, branch_name: str) -> WorkflowOutcome | None:
-        """Execute the MERGE phase. Returns None to fall through to SUCCESS."""
+    async def _run_merge_phase(
+        self, branch_name: str, *, repair_first: MergeOutcome | None = None,
+    ) -> WorkflowOutcome | None:
+        """Execute the MERGE phase. Returns None to fall through to SUCCESS.
+
+        With ``repair_first`` the first attempt replays that recorded outcome
+        instead of rebasing and submitting; it counts as one of
+        ``max_merge_retries``, standing for the failed attempt it records.
+        """
         assert self.worktree is not None  # guaranteed by _setup_worktree_and_artifacts
         # Train members hold at merge-deferred instead of merging;
         # the group-merge worker (δ₁) owns the eventual done
@@ -4801,56 +4822,10 @@ class TaskWorkflow:
         if _r is not None:
             return _r
 
-        for _merge_attempt in range(self.config.max_merge_retries):
-            # task 2753: re-stamp the in-memory pre-enqueue MERGE-phase stamp
-            # (first written at merge entry, task 4589) at the top of every
-            # attempt: each REQUEUED retry opens a new pre-enqueue window
-            # (Phase-1 rebase, the rollback-only `pre_merge_reverify`, Phase-2
-            # submit) after the enqueue boundary cleared it. Read by the
-            # self-redeploy coordinator and the merge-phase strand sweep.
-            # Cleared at the durable-enqueue boundary in _submit_to_merge_queue
-            # and defensively in the harness _run_slot finally.
-            self.scheduler.note_merge_phase_entered(self.task_id)
-            # task 2991 (review-fix R2-B): refresh the DURABLE liveness stamp
-            # alongside the in-memory one above, at the start of every
-            # pre-enqueue window: each REQUEUED retry runs after
-            # _submit_to_merge_queue discharged the stamp at the enqueue
-            # boundary. The merge-entry stamp above is KEPT — it must precede
-            # _check_scope_invariant, which reuses its returned metadata — so
-            # attempt 1 writes twice: an accepted cost (two cheap best-effort
-            # metadata writes, bounded by max_merge_retries+1 per merge entry)
-            # for the simple invariant "a fresh durable stamp exists at the
-            # start of every pre-enqueue window", which an
-            # `if _merge_attempt > 0` would make dependent on loop-index
-            # reasoning.
-            await self._stamp_merge_phase_entered()
-            # Phase 1: pre-merge rebase (no lock, no queue slot); see
-            # _rebase_before_enqueue.
-            pre_rebased = await self._rebase_before_enqueue()
-
-            # Phase 2: submit to merge queue (replaces _merge_lock)
-            self._last_merge_block_reason = None
-            self._last_merge_failure_category = ''
-            self._last_merge_failure_cause_hint = ''
-            # MERGE_PHASE_RATIONALE (task 3537, spec §8-E2 / INV-6): this is
-            # the ONLY literal merge_phase=True origin in this file — every
-            # other occurrence threads an existing value.  It exists so the
-            # REQUEUED arm below can retry the merge IN-PLACE: this coroutine
-            # keeps the slot and stays a LIVE claimant, so _mark_blocked's
-            # entry gate must NOT re-pend or park the row, and the durable
-            # obligation is carried by metadata.merge_retry_pending (stamped in
-            # _mark_blocked's _requeue) for reconstruction after a restart
-            # mid-retry.  The suppression extends no further than that: the
-            # non-DONE/non-REQUEUED arm a few lines below is a SLOT EXIT, and
-            # its park status is written by _mark_blocked's merge-aware
-            # _park_merge_phase_row target.  Any NEW literal merge_phase=True
-            # call site is only safe under the same condition: the caller keeps
-            # a LIVE claimant and retries in-slot.  Never add one on a path that
-            # EXITS the slot — that leaves an unclaimed in-progress row.
-            merge_outcome = await self._submit_to_merge_queue(
-                branch_name, pre_rebased=pre_rebased,
-                merge_phase=True,
-            )
+        replay = repair_first
+        for attempt in range(self.config.max_merge_retries):
+            merge_outcome = await self._merge_attempt(branch_name, replay)
+            replay = None
             if merge_outcome == WorkflowOutcome.DONE:
                 # Closed without a merge (found on main): nothing to finalise —
                 # same as _recover_before_merge's terminal DONE.
@@ -4913,7 +4888,7 @@ class TaskWorkflow:
             # Retry merge
             logger.info(
                 'Task %s: retrying merge (attempt %d/%d)',
-                self.task_id, _merge_attempt + 1,
+                self.task_id, attempt + 1,
                 self.config.max_merge_retries,
             )
         else:
@@ -4921,6 +4896,79 @@ class TaskWorkflow:
                 'Merge retries exhausted after steward resolutions'
             )
         return None
+
+    async def _merge_attempt(
+        self, branch_name: str, replay: MergeOutcome | None,
+    ) -> WorkflowOutcome:
+        """One attempt of the merge phase: replay a recorded blocked outcome, or rebase and submit."""
+        if replay is not None:
+            # A rejoin's recorded red verify (merge_rejoin.py::merge_entry): no
+            # rebase and no submit before the repair, and the merge-entry
+            # pre-enqueue stamps cleared as at the enqueue boundary, so a long
+            # steward repair does not age them into the merge-phase strand sweep.
+            await self._leave_pre_enqueue_window()
+            return await self._handle_blocked_merge_outcome(replay, merge_phase=True)
+        # task 2753: re-stamp the in-memory pre-enqueue MERGE-phase stamp
+        # (first written at merge entry, task 4589) at the top of every
+        # attempt: each REQUEUED retry opens a new pre-enqueue window
+        # (Phase-1 rebase, the rollback-only `pre_merge_reverify`, Phase-2
+        # submit) after the enqueue boundary cleared it. Read by the
+        # self-redeploy coordinator and the merge-phase strand sweep.
+        # Cleared at the durable-enqueue boundary in _submit_to_merge_queue
+        # and defensively in the harness _run_slot finally.
+        self.scheduler.note_merge_phase_entered(self.task_id)
+        # task 2991 (review-fix R2-B): refresh the DURABLE liveness stamp
+        # alongside the in-memory one above, at the start of every
+        # pre-enqueue window: each REQUEUED retry runs after
+        # _submit_to_merge_queue discharged the stamp at the enqueue
+        # boundary. _run_merge_phase's merge-entry stamp is KEPT — it must precede
+        # _check_scope_invariant, which reuses its returned metadata — so
+        # attempt 1 writes twice: an accepted cost (two cheap best-effort
+        # metadata writes, bounded by max_merge_retries+1 per merge entry)
+        # for the simple invariant "a fresh durable stamp exists at the
+        # start of every pre-enqueue window", which an
+        # `if attempt > 0` would make dependent on loop-index
+        # reasoning.
+        await self._stamp_merge_phase_entered()
+        # Phase 1: pre-merge rebase (no lock, no queue slot); see
+        # _rebase_before_enqueue.
+        pre_rebased = await self._rebase_before_enqueue()
+
+        # Phase 2: submit to merge queue (replaces _merge_lock)
+        self._last_merge_block_reason = None
+        self._last_merge_failure_category = ''
+        self._last_merge_failure_cause_hint = ''
+        # MERGE_PHASE_RATIONALE (task 3537, spec §8-E2 / INV-6): this method
+        # holds the ONLY literal merge_phase=True origins in this file (the
+        # replay above and this submit) — every other occurrence threads an
+        # existing value.  They exist so _run_merge_phase's REQUEUED arm can
+        # retry the merge IN-PLACE: this coroutine
+        # keeps the slot and stays a LIVE claimant, so _mark_blocked's
+        # entry gate must NOT re-pend or park the row, and the durable
+        # obligation is carried by metadata.merge_retry_pending (stamped in
+        # _mark_blocked's _requeue) for reconstruction after a restart
+        # mid-retry.  The suppression extends no further than that: the
+        # caller's non-DONE/non-REQUEUED arm is a SLOT EXIT, and
+        # its park status is written by _mark_blocked's merge-aware
+        # _park_merge_phase_row target.  Any NEW literal merge_phase=True
+        # call site is only safe under the same condition: the caller keeps
+        # a LIVE claimant and retries in-slot.  Never add one on a path that
+        # EXITS the slot — that leaves an unclaimed in-progress row.
+        return await self._submit_to_merge_queue(
+            branch_name, pre_rebased=pre_rebased,
+            merge_phase=True,
+        )
+
+    async def _leave_pre_enqueue_window(self) -> None:
+        """Clear the in-memory and durable pre-enqueue MERGE-phase stamps.
+
+        The grace they give protects ONLY the pre-enqueue window, so they stop
+        withholding a self-redeploy (task 2753) and stop aging into the
+        merge-phase strand sweep (task 2991) once the window ends. A defensive
+        clear in the harness ``_run_slot`` finally covers abnormal exits.
+        """
+        self.scheduler.clear_merge_phase(self.task_id)
+        await self._clear_merge_phase_entered()
 
     async def _honour_steward_terminal_decision(
         self, *, context: str,
@@ -8460,10 +8508,11 @@ class TaskWorkflow:
         """Remove the durable merge-phase-liveness stamp from task metadata.
 
         Task 2991 symmetric clear (mirrors :meth:`_clear_merge_retry_pending`):
-        called at the durable-enqueue boundary in
-        :meth:`_submit_to_merge_queue` (alongside ``scheduler.clear_merge_phase``)
-        and on merge SUCCESS in :meth:`_merge_and_finalise`, so a just-enqueued
-        / just-merged task does not carry a fresh stamp.
+        called by :meth:`_leave_pre_enqueue_window` (alongside
+        ``scheduler.clear_merge_phase``) at the durable-enqueue boundary and
+        before a rejoin's recorded red verify is repaired, and on merge
+        SUCCESS in :meth:`_merge_and_finalise`, so a just-enqueued /
+        just-merged task does not carry a fresh stamp.
 
         Deletion requires ``metadata_mode='replace'`` (review-fix R2-A). A plain
         ``scheduler.update_task(metadata=...)`` resolves to
@@ -13597,7 +13646,6 @@ class TaskWorkflow:
             OperatorMergeCancel,
             WaiterRecord,
         )
-        from orchestrator.merge_lane.disposition import MergeFailureDisposition
         from orchestrator.merge_lane.gates import (
             _check_plan_files_touched_in_branch,
             plan_files_not_touched_reason,
@@ -13757,7 +13805,7 @@ class TaskWorkflow:
                     #       — what must never happen is a SECOND task_failure
                     #       record, and that is what the test asserts.
                     #   (b) A StewardResolved verdict returns REQUEUED into
-                    #       _run_merge_phase's `for _merge_attempt in
+                    #       _run_merge_phase's `for attempt in
                     #       range(self.config.max_merge_retries)` loop, which
                     #       re-enters this arm on the same legitimately-empty
                     #       branch.  BOUNDED by max_merge_retries and then
@@ -13990,15 +14038,8 @@ class TaskWorkflow:
 
         # task 2753: the request is now on the durable, crash-safe merge journal
         # (merge_queued emitted) — whether attached as a peer or acquired as the
-        # sole waiter, a self-redeploy from here on is recovered on restart. Clear
-        # the pre-enqueue MERGE-phase grace stamp immediately so it stops
-        # withholding the redeploy; the grace protected ONLY the pre-enqueue
-        # window. (A defensive clear in the harness _run_slot finally covers
-        # abnormal exits before this point.)
-        self.scheduler.clear_merge_phase(self.task_id)
-        # Task 2991: discharge the DURABLE merge-phase-liveness stamp at the same
-        # boundary.
-        await self._clear_merge_phase_entered()
+        # sole waiter, a self-redeploy from here on is recovered on restart.
+        await self._leave_pre_enqueue_window()
 
         # Soft-cancel hook: detach the workflow waiter instead of cancelling
         # the future so the primary entry (and any remaining peers) stay alive.
@@ -14058,6 +14099,14 @@ class TaskWorkflow:
                 branch_name, result.conflict_details,
                 merge_phase=merge_phase,
             )
+        return await self._handle_blocked_merge_outcome(result, merge_phase=merge_phase)
+
+    async def _handle_blocked_merge_outcome(
+        self, result: MergeOutcome, *, merge_phase: bool,
+    ) -> WorkflowOutcome:
+        """Route a ``blocked`` merge outcome: the live submit's and a red-verify rejoin's one handling."""
+        from orchestrator.merge_lane.disposition import MergeFailureDisposition
+
         # ``blocked`` — but first check for the worktree-missing race: if a
         # human resolved the task out-of-band (``done`` OR ``cancelled``) and
         # removed the worktree while the merge was in flight, the merge worker
