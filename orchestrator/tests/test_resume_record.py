@@ -147,7 +147,7 @@ class TestRecordReleased:
         record.record_held('A', frozenset({'pkg/a'}))
         record.record_held('B', frozenset({'pkg/b'}))
 
-        record.record_released('A', shutting_down=False)
+        assert record.record_released('A', shutting_down=False) is True
 
         assert [row.task_id for row in _take(tmp_path)] == ['B']
 
@@ -155,7 +155,7 @@ class TestRecordReleased:
         record = _record(tmp_path)
         record.record_held('A', frozenset({'pkg/a'}))
 
-        record.record_released('A', shutting_down=True)
+        assert record.record_released('A', shutting_down=True) is False
 
         assert _take(tmp_path) == [_row('A', keys=frozenset({'pkg/a'}))]
 

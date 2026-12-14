@@ -326,3 +326,26 @@ async def test_a_record_that_keeps_failing_files_one_l1_until_a_write_lands(
 
     assert queue.get_by_task(RESUME_ROW_FAULT_SENTINEL, status='pending') == []
     assert rig.rows() == {}
+
+
+@pytest.mark.defect('review:13855:1e3454d32864')
+async def test_a_release_while_shutting_down_leaves_the_fault_l1_open(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, [_row('10')])
+    queue = EscalationQueue(tmp_path / 'esc')
+    rig.scheduler.escalation_queue = queue
+    rig.db.chmod(0o444)
+
+    assert await rig.start() == '10'
+    for n in range(RESUME_ROW_FAULT_STREAK_LIMIT - 1):
+        widened = rig.keys('10', [f'lib/m{n}.py'])
+        acquisition = await rig.scheduler.acquire_uncontested(
+            '10', sorted(widened), reason='implement_scope_expanded',
+        )
+        assert acquisition.acquired == tuple(sorted(widened))
+    [l1] = queue.get_by_task(RESUME_ROW_FAULT_SENTINEL, status='pending')
+
+    rig.scheduler.note_shutting_down()
+    rig.scheduler.release('10')
+
+    assert [e.id for e in queue.get_by_task(RESUME_ROW_FAULT_SENTINEL, status='pending')] == [l1.id]
+    assert not rig.scheduler.lock_table.is_held('10')
