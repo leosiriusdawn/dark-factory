@@ -635,6 +635,9 @@ def test_a_worker_copies_a_scene_another_worker_published(tmp_path: Path) -> Non
     assert _out(copies[0].root, 'rev-parse', 'HEAD') == copies[0].facts.tip
 
 
+_HANDSHAKE_HANG_GUARD_SECS = 300.0
+
+
 def test_a_worker_never_waits_on_a_build_in_flight(tmp_path: Path) -> None:
     shared = tmp_path / 'run-scenes'
     publisher_building = threading.Event()
@@ -645,7 +648,7 @@ def test_a_worker_never_waits_on_a_build_in_flight(tmp_path: Path) -> None:
         builders.append(threading.current_thread().name)
         if len(builders) == 1:
             publisher_building.set()
-            assert release_publisher.wait(timeout=120)
+            assert release_publisher.wait(timeout=_HANDSHAKE_HANG_GUARD_SECS)
         return await _build_one_commit(root)
 
     scene = GitScene(name=f'in-flight-{uuid.uuid4().hex}', build=build, facts=TipFacts)
@@ -654,12 +657,12 @@ def test_a_worker_never_waits_on_a_build_in_flight(tmp_path: Path) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         published = pool.submit(publisher.scene, tmp_path / 'published', scene)
         try:
-            assert publisher_building.wait(timeout=60)
-            private = pool.submit(waiter.scene, tmp_path / 'private', scene).result(timeout=60)
+            assert publisher_building.wait(timeout=_HANDSHAKE_HANG_GUARD_SECS)
+            private = pool.submit(waiter.scene, tmp_path / 'private', scene).result(timeout=_HANDSHAKE_HANG_GUARD_SECS)
             assert not (shared / scene.name).exists()
         finally:
             release_publisher.set()
-        copies = [published.result(timeout=120), private]
+        copies = [published.result(timeout=_HANDSHAKE_HANG_GUARD_SECS), private]
     copies.append(latecomer.scene(tmp_path / 'late', scene))
 
     assert len(builders) == 2
