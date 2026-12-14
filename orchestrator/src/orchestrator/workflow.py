@@ -280,6 +280,7 @@ from orchestrator.plan_descope import (
 )
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
+from orchestrator.rejoin_wait import close_wait_alarms
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.reserve_work_class import task_work_class
 from orchestrator.resume_resolution import (
@@ -4546,11 +4547,12 @@ class TaskWorkflow:
         anything else runs. A consume the store does not land requeues the
         task (``RequeueCause.REJOIN_STAMP_UNCONSUMED``, cap-counted) with the
         stamp kept, so a stamp never outlives the rejoin it was read for.
-        After a landed consume the task enters the merge phase (a red verify's
-        recorded failure is repaired first, ``merge_rejoin.py::merge_entry``),
-        or, without its work or plan, runs the full pipeline (returns None);
-        the ``task_rejoined_merge`` event names which
-        (plans/one-merge-request-per-task-prd.md D18).
+        A landed consume closes the task's rejoin-wait alarms
+        (``rejoin_wait.py::close_wait_alarms``), and the task enters the
+        merge phase (a red verify's recorded failure is repaired first,
+        ``merge_rejoin.py::merge_entry``), or, without its work or plan, runs
+        the full pipeline (returns None); the ``task_rejoined_merge`` event
+        names which (plans/one-merge-request-per-task-prd.md D18).
         """
         record = self._merge_rejoin_record()
         if record is None or record.stamp is None:
@@ -4566,6 +4568,7 @@ class TaskWorkflow:
                 api_error_status=None,
                 requeue_cause=RequeueCause.REJOIN_STAMP_UNCONSUMED,
             )
+        close_wait_alarms(self.escalation_queue, self.task_id, request_id=record.stamp.request_id)
         if cause is not None:
             emit_task_rejoined_merge(
                 self.event_store, task_id=self.task_id, stamp=record.stamp,

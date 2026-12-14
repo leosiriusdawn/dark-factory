@@ -20,7 +20,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['AGENT_ROLE', 'CATEGORY', 'RejoinWaitPass', 'RowFacts', 'RowUnread', 'TaskStatuses']
+__all__ = [
+    'AGENT_ROLE', 'CATEGORY', 'RejoinWaitPass', 'RowFacts', 'RowUnread', 'TaskStatuses',
+    'close_wait_alarms',
+]
 
 AGENT_ROLE = 'harness-rejoin-wait'
 CATEGORY = 'merge_request_stuck'
@@ -119,6 +122,31 @@ class RejoinWaitPass:
         if row is None:
             return RowUnread('the task store returned no row')
         return RowFacts(row.get('status'), row.get('claimant_run_id'), row.get('heartbeat_at'))
+
+
+def close_wait_alarms(
+    escalations: EscalationQueue | None, task_id: str, *, request_id: str,
+) -> list[str]:
+    """Resolve the pending L1s this pass filed for *task_id*, whose start consumed the stamp from *request_id*."""
+    if escalations is None:
+        return []
+    closed: list[str] = []
+    for esc in escalations.get_by_task(task_id, status='pending', agent_role=AGENT_ROLE):
+        if esc.category != CATEGORY:
+            continue
+        try:
+            escalations.resolve(
+                esc.id,
+                f'Task {task_id} was started and consumed its merge_rejoin stamp from '
+                f'recovered merge request {request_id}.',
+                resolved_by=AGENT_ROLE,
+            )
+        except Exception:
+            logger.warning('Rejoin wait: could not close alarm %s of task %s', esc.id, task_id, exc_info=True)
+            continue
+        logger.info('Closed rejoin-wait alarm %s: task %s started', esc.id, task_id)
+        closed.append(esc.id)
+    return closed
 
 
 def _row_lines(row: RowFacts | RowUnread) -> tuple[str, ...]:
