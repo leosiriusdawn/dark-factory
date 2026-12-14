@@ -90,6 +90,22 @@ def test_no_role_grants_record_defect_outcome() -> None:
     )
 
 
+def test_every_role_denies_record_defect_outcome() -> None:
+    assert ROLES
+    undenied = sorted(
+        name for name, role in ROLES.items()
+        if RECORD_DEFECT_OUTCOME not in role.disallowed_tools
+    )
+    assert not undenied, (
+        f'{RECORD_DEFECT_OUTCOME} is reserved for the orchestrator workflow, '
+        f'scripts/prove_defect.py and client-feed file-defects '
+        f'(plans/defect-tests-prd.md decision 7), but these roles do not carry it '
+        f'in disallowed_tools: {undenied}. allowed_tools is a permission allow '
+        f'list; under bypassPermissions only a disallowed_tools entry removes an '
+        f'MCP tool from the session.'
+    )
+
+
 def test_exactly_the_declaring_roles_grant_declare_defect() -> None:
     granting = {
         name for name, role in ROLES.items()
