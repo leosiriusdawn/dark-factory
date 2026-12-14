@@ -28,7 +28,12 @@ def _store_connection_reads(db_path: Path) -> tuple[str, int]:
 
 
 def test_an_unmarked_test_runs_under_the_scratch_triad(tmp_path: Path) -> None:
-    """Also proves a ``production_durability`` test's FULL selection ends with that test."""
+    """A ``production_durability`` test's FULL selection ends with it by ``use_durability``'s restore.
+
+    That restore, not test order, is the non-leak guard:
+    shared/tests/test_sqlite_durability.py::test_a_nested_selection_restores_the_enclosing_one
+    and ::test_a_raising_body_still_restores_the_selection.
+    """
     assert active_triad() == SCRATCH_TRIAD
     assert _store_connection_reads(tmp_path / 'store.db') == ('wal', 0)
 

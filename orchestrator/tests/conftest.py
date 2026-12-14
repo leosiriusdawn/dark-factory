@@ -780,10 +780,10 @@ def _hermetic_disk_usage(monkeypatch):
 
 @pytest.fixture(scope='session', autouse=True)
 def _scratch_sqlite_durability():
-    """The suite's stores live on throwaway tmp dirs, so they apply ``shared.sqlite_durability.SCRATCH_TRIAD``.
+    """The suite's throwaway tmp-dir stores apply ``shared.sqlite_durability.SCRATCH_TRIAD``: synchronous OFF only.
 
-    That is synchronous OFF with the rest of the triad unchanged. A test asserting the
-    production pragmas carries ``production_durability``. Guard: test_scratch_sqlite_durability.py.
+    A ``production_durability`` test sees FULL. Guard: test_scratch_sqlite_durability.py. The selection
+    lasts the whole session, so a package tested after this one in a shared session would inherit SCRATCH.
     """
     with use_durability(Durability.SCRATCH):
         yield
