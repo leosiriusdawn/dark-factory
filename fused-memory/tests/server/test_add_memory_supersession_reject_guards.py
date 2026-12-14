@@ -39,7 +39,7 @@ def _guarded_service(*, topic_clusters: list | None = None) -> AsyncMock:
 
 
 async def _add(service: AsyncMock, content: str, category: str, metadata: dict | None) -> dict:
-    arguments = {
+    arguments: dict[str, object] = {
         'content': content,
         'category': category,
         'agent_id': 'claude-interactive',
