@@ -133,9 +133,16 @@ class TestRenderGrowth:
         return ccg.render_growth(previous, current, ccg.growth(previous, current))
 
     def test_a_titled_section_naming_both_baselines(self, rendered):
-        assert rendered.startswith('## Since the previous baseline')
+        assert ccg.GROWTH_TITLE == '## Since the previous baseline'
+        assert rendered.startswith(ccg.GROWTH_TITLE)
         assert '2026-12-05' in rendered and PREVIOUS_SHA in rendered
         assert '2026-12-12' in rendered and CURRENT_SHA in rendered
+
+    def test_a_given_title_heads_the_section(self):
+        previous = _previous({'orchestrator': {SMALL: _cell(10, 100.0)}})
+        current = _current({'orchestrator': {SMALL: _cell(12, 160.0)}})
+        rendered = ccg.render_growth(previous, current, ccg.growth(previous, current), title='## X')
+        assert rendered.startswith('## X\n')
 
     def test_one_row_per_module_x_class(self, rendered):
         assert list(_rows(rendered)) == [

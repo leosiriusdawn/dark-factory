@@ -424,6 +424,25 @@ class TestUnsettledGrowth:
         row = self._orchestrator_row(filer.offered())
         assert '2026-12-05' in row.statement and TODAY.isoformat() not in row.statement
 
+    def test_the_next_due_run_reports_growth_not_yet_settled_in_a_section_of_its_own(self, tmp_path):
+        project = self._project(tmp_path)
+        measure = _Measure(_baseline(GROWN))
+        project.run(measure, _RecordingFiler(FilingState.NOT_YET_FILED))
+
+        self._next_week(project, measure, _RecordingFiler())
+
+        md = project.record(NEXT_WEEK, '.md').read_text()
+        [carried] = _headings_after_growth(md)
+        assert WEEK_AGO.isoformat() in carried
+        marks = _marks(md.split(carried, 1)[1])
+        assert {module for module, _class in marks} == {'orchestrator'}
+        assert {label for (_module, label), mark in marks.items() if mark == 'notable'} == {'small', 'medium'}
+
+    def test_a_due_run_with_nothing_carried_adds_no_such_section(self, tmp_path):
+        project = self._project(tmp_path)
+        project.run(_Measure(_baseline(GROWN)), _RecordingFiler(FilingState.NOT_YET_FILED))
+        assert _headings_after_growth(project.record(TODAY, '.md').read_text()) == []
+
     @pytest.mark.parametrize('text', [
         '{"format": 1', '{"format": 2, "modules": {}}', '{"format": 1}', '{"format": 1, "modules": []}',
         '{"format": 1, "modules": {"orchestrator": 7}}', '{"format": 1, "modules": {"orchestrator": "soon"}}',
@@ -512,3 +531,16 @@ class TestCouldNotFile:
         filer = _RecordingFiler(otherwise=answer)
         assert project.run(_Measure(_baseline(GROWN)), filer) == 0
         assert filer.offered()
+
+
+def _headings_after_growth(md: str) -> list[str]:
+    """The '## ' headings that follow the week's 'Since the previous baseline' section."""
+    after = md.split('## Since the previous baseline', 1)[1]
+    return [line for line in after.splitlines() if line.startswith('## ')]
+
+
+def _marks(section: str) -> dict[tuple[str, str], str]:
+    """The growth table's last column, keyed by (module, class)."""
+    lines = [line for line in section.splitlines() if line.startswith('|')][2:]
+    cells = [[cell.strip() for cell in line.strip().strip('|').split('|')] for line in lines]
+    return {(row[0], row[1]): row[-1] for row in cells}
