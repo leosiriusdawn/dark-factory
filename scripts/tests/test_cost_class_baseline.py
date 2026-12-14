@@ -412,6 +412,7 @@ class TestReadSnapshot:
 
 
 COMMAND = 'python scripts/cost_class_baseline.py --root R --tree T --date 2026-12-05'
+JSON_PATH = 'data/x/cost-class-baseline-2026-12-05.json'
 
 
 def _tables(text: str) -> dict[str, list[list[str]]]:
@@ -429,12 +430,12 @@ def _tables(text: str) -> dict[str, list[list[str]]]:
 
 @pytest.fixture(scope='module')
 def summary(baseline: ccb.Baseline) -> dict[str, list[list[str]]]:
-    return _tables(ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND))
+    return _tables(ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH))
 
 
 class TestRenderSummary:
     def test_the_header_names_the_date_command_tree_commit_and_window(self, root, baseline):
-        text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND)
+        text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH)
         assert MEASURED_ON in text and COMMAND in text and f'`{_head(root)}`' in text
         assert baseline.window.pattern in text and '2026-12-01T00:00:00Z' in text
 
@@ -462,7 +463,7 @@ class TestRenderSummary:
             project / 'data' / 'verify-logs' / 'T1' / 'attempt-1.orchestrator.junit-20261201T000000_1Z.xml.gz',
             junit_xml('2026-12-01T00:00:00+00:00', [('tests.test_one', 'test_one', 2.0, 'pass')]),
         )
-        text = ccb.render_summary(ccb.measure(project, project), measured_on=MEASURED_ON, command=COMMAND)
+        text = ccb.render_summary(ccb.measure(project, project), measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH)
         rows = {row[0]: row[1:] for row in _tables(text)['class']}
         assert rows['small'] == ['1', '2.000', '100.0%', '2.000', '2.000']
         assert rows['host'] == ['0', '0.000', '0.0%', '—', '—']
@@ -477,6 +478,22 @@ class TestRenderSummary:
             f'{MIX}::test_unmarked',
         ]
         assert rows[5][2:] == ['orchestrator', 'large', '6.000', '3', '18.000']
+
+    def test_the_summary_names_the_json_it_accompanies(self, baseline):
+        text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH)
+        assert f'`{JSON_PATH}`' in text
+        assert str(ccb.BASELINE_RELPATH) not in text
+
+
+class TestRefusal:
+    def test_an_archive_free_window_is_refused_naming_the_pattern(self, root, tmp_path):
+        empty = tmp_path / 'empty'
+        empty.mkdir()
+        reason = ccb.refusal(ccb.measure(empty, root), empty, root)
+        assert reason is not None and ARCHIVED_JUNIT in reason and str(empty) in reason
+
+    def test_a_priced_baseline_is_not_refused(self, root, baseline):
+        assert ccb.refusal(baseline, root, root) is None
 
 
 def _argv(root: Path, tree: Path, *extra: str) -> list[str]:
@@ -493,13 +510,21 @@ class TestMain:
         assert _tables(summary_md.read_text())['module']
         out = capsys.readouterr().out
         assert str(written) in out and str(summary_md) in out
+        assert f'`{ccb.BASELINE_RELPATH}`' in summary_md.read_text()
 
     def test_json_and_summary_override_the_paths(self, root, tmp_path):
         json_path, summary_path = tmp_path / 'b.json', tmp_path / 'deep' / 's.md'
         assert ccb.main(_argv(root, root, '--json', str(json_path), '--summary', str(summary_path))) == 0
         assert json.loads(json_path.read_text())['schema_version'] == 1
-        assert summary_path.is_file()
+        assert f'`{json_path}`' in summary_path.read_text()
         assert not (root / 'orchestrator' / 'tests' / 'cost_class_baseline.json').exists()
+
+    def test_a_json_override_inside_the_tree_is_named_relative_to_it(self, tmp_path):
+        project = baseline_project(tmp_path / 'project')
+        json_path, summary_path = project / 'data' / 'b.json', tmp_path / 's.md'
+        assert ccb.main(_argv(project, project, '--json', str(json_path), '--summary', str(summary_path))) == 0
+        text = summary_path.read_text()
+        assert '`data/b.json`' in text and f'`{json_path}`' not in text
 
     def test_an_archive_free_root_is_refused_naming_the_pattern(self, root, tmp_path, capsys):
         empty = tmp_path / 'empty'
