@@ -3195,6 +3195,12 @@ def _require_cutoffs_in_unit_range(
     return value
 
 
+#: The most provider calls one judged write may make. Every concurrent judged
+#: write retries on the same schedule against an upstream that has just said it
+#: is overloaded, so a hot-reloaded count must not turn into a retry storm.
+JUDGE_MAX_ATTEMPTS_CEILING = 10
+
+
 class WriteTriageConfig(BaseModel):
     """Server-owned band thresholds for add_memory write triage (task 3130).
 
@@ -3394,19 +3400,43 @@ class WriteTriageConfig(BaseModel):
             'and read as a total judge outage caused by nothing. 15 s rather '
             'than 10 s because the frontier judge arms measured p95 4.6-6.4 s '
             '(plans/write-triage-flip-readiness-prd.md §11.2 D15). This budget '
-            'is the judge call\'s overall bound, and nothing retries inside it: '
-            'every judge arm builds its SDK client with max_retries=0 '
-            '(server/write_triage_judge.py::_JUDGE_SDK_MAX_RETRIES), so a '
-            'provider 5xx, 429 or connection error is raised on its first '
-            'occurrence and the fail-open record names it, instead of being '
-            'retried with backoff inside this budget and logged as a bare '
-            'TimeoutError. The SDK\'s own per-attempt timeouts still apply '
-            'within the budget: the openai and anthropic connect timeout '
-            'defaults to 5 s, so a DNS or connect stall fails open at about 5 s '
-            'as APITimeoutError, and a budget below 5 s expires first. The '
-            'accepted cost: a transient error a retry would have rescued is a '
-            'counted fail-open, and the write is still stored (contract C1). '
-            'Task 8521.'
+            'is the judge call\'s overall bound, attempts and waits included: '
+            'each attempt gets what remains of it, and a retry is taken only '
+            'when its wait ends inside it. Retries are bounded by '
+            'judge_max_attempts and taken only for a transient upstream answer '
+            '(task 13952, superseding task 8521\'s no-retry stance for those). '
+            'The SDK client still makes one request per attempt '
+            '(server/write_triage_judge.py::_JUDGE_SDK_MAX_RETRIES), so every '
+            'attempt is counted and the fail-open record names the provider\'s '
+            'own error rather than a bare TimeoutError. The SDK\'s own '
+            'per-attempt timeouts still apply within the budget: the openai and '
+            'anthropic connect timeout defaults to 5 s, so a DNS or connect '
+            'stall fails open at about 5 s as APITimeoutError, and a budget '
+            'below 5 s expires first. A failure that is not retried, or the '
+            'last one, is a counted fail-open, and the write is still stored '
+            '(contract C1). Task 8521.'
+        ),
+    )
+    judge_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=JUDGE_MAX_ATTEMPTS_CEILING,
+        description=(
+            'Provider calls one judged write may make, the first included. Only '
+            'a transient upstream answer is retried: a 5xx, or a 429 naming its '
+            'Retry-After; billing exhaustion never is '
+            '(fused_memory/llm/transient_retry.py::transient_upstream_delay). '
+            '1 restores single-attempt behaviour. Green-tier, read live per '
+            'judged write. Task 13952.'
+        ),
+    )
+    judge_retry_base_delay_seconds: float = Field(
+        default=0.5,
+        ge=0,
+        description=(
+            'The wait before judge retry n is base * 2 ** (n - 1) seconds, '
+            'unless the upstream names its own Retry-After. 0 retries at once. '
+            'Green-tier, read live per judged write. Task 13952.'
         ),
     )
     judge_reasoning_effort: JudgeReasoningEffort | None = Field(

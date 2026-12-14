@@ -239,6 +239,9 @@ class TriageJudgeVerdict(NamedTuple):
     usage: JudgeUsage | None = None
     #: Comparable candidates the judge was not shown; ``()`` when it saw them all.
     truncation_facts: tuple[TruncationFact, ...] = ()
+    #: Provider calls that produced the verdict, the answering one included;
+    #: ``None`` when no call was made. Triage ignores it.
+    attempts: int | None = None
 
 
 def attach_write_landed(result: Any) -> bool:

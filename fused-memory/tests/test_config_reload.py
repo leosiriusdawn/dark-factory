@@ -771,6 +771,8 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
             ('judge_field_chars', 1_200),
             ('judge_api_url', 'http://localhost:8080/v1'),
             ('judge_api_key', 'sk-judge-test'),
+            ('judge_max_attempts', 1),
+            ('judge_retry_base_delay_seconds', 0.0),
         ],
     )
     def test_a_changed_judge_leaf_lands_in_applied_candidates(self, field, new_value):
@@ -799,6 +801,8 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
             ('judge_field_chars', 'resolve_judge_field_chars', 1_200),
             ('judge_api_url', 'resolve_judge_api_url', 'http://localhost:8080/v1'),
             ('judge_api_key', 'resolve_judge_api_key', 'sk-judge-test'),
+            ('judge_max_attempts', 'resolve_judge_max_attempts', 1),
+            ('judge_retry_base_delay_seconds', 'resolve_judge_retry_base_delay', 0.0),
         ],
     )
     def test_an_applied_reload_is_observed_by_the_live_resolver(

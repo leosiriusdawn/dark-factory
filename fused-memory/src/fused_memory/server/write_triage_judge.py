@@ -44,10 +44,12 @@ import asyncio
 import functools
 import json
 import logging
+import math
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
 from fused_memory.config.schema import (
+    JUDGE_MAX_ATTEMPTS_CEILING,
     FusedMemoryConfig,
     JudgeReasoningEffort,
     WriteTriageConfig,
@@ -58,6 +60,11 @@ from fused_memory.llm.openai_responses import (
     call_openai_responses,
     endpoint_host,
     read_token_usage,
+)
+from fused_memory.llm.transient_retry import (
+    Attempted,
+    call_with_retries,
+    transient_upstream_delay,
 )
 from fused_memory.routing.json_extract import extract_json
 from fused_memory.server.grouped_read import PARENT_ID_KEY
@@ -665,6 +672,12 @@ _DEFAULT_MODEL_BY_PROVIDER = {
 _DEFAULT_JUDGE_TIMEOUT_SECONDS: float = (
     WriteTriageConfig.model_fields['judge_timeout_seconds'].default
 )
+_DEFAULT_JUDGE_MAX_ATTEMPTS: int = (
+    WriteTriageConfig.model_fields['judge_max_attempts'].default
+)
+_DEFAULT_JUDGE_RETRY_BASE_DELAY_SECONDS: float = (
+    WriteTriageConfig.model_fields['judge_retry_base_delay_seconds'].default
+)
 
 
 def _judge_attr(memory_service: Any, attr: str) -> Any:
@@ -773,6 +786,34 @@ def resolve_judge_timeout(memory_service: Any) -> float:
     return _DEFAULT_JUDGE_TIMEOUT_SECONDS
 
 
+def resolve_judge_max_attempts(memory_service: Any) -> int:
+    """Provider calls one judged write may make. An ``int`` from 1 to the ceiling.
+
+    A zero count would make no call at all, and ``True`` would read as one
+    attempt with nothing to explain it. A count past
+    ``JUDGE_MAX_ATTEMPTS_CEILING`` is the retry storm the schema bound exists
+    to refuse.
+    """
+    value = _judge_attr(memory_service, 'judge_max_attempts')
+    if (
+        isinstance(value, int) and not isinstance(value, bool)
+        and 1 <= value <= JUDGE_MAX_ATTEMPTS_CEILING
+    ):
+        return value
+    return _DEFAULT_JUDGE_MAX_ATTEMPTS
+
+
+def resolve_judge_retry_base_delay(memory_service: Any) -> float:
+    """The first retry's wait when the upstream names none. Finite and ``>= 0``."""
+    value = _judge_attr(memory_service, 'judge_retry_base_delay_seconds')
+    if (
+        isinstance(value, int | float) and not isinstance(value, bool)
+        and math.isfinite(value) and value >= 0
+    ):
+        return float(value)
+    return _DEFAULT_JUDGE_RETRY_BASE_DELAY_SECONDS
+
+
 def resolve_judge_candidate_count(memory_service: Any) -> int:
     """How many candidates reach the prompt. Positive ``int`` only.
 
@@ -864,10 +905,10 @@ _JUDGE_MAX_TOKENS = 128
 #: plans/write-triage-flip-readiness-prd.md §11.
 _JUDGE_MAX_OUTPUT_TOKENS = 2_048
 
-#: Every arm's SDK client makes ONE attempt, so nothing retries inside
-#: ``write_triage.judge_timeout_seconds``; the SDK's per-attempt timeouts still
-#: apply within it. Why: that field's description in
-#: ``config/schema.py::WriteTriageConfig``.
+#: Each SDK request is one attempt, counted by the judge's own retry loop
+#: (:func:`_call_llm_with_retries`), so nothing retries invisibly inside the
+#: SDK and the fail-open record names the provider's own error. Why: the
+#: ``judge_timeout_seconds`` description in ``config/schema.py::WriteTriageConfig``.
 _JUDGE_SDK_MAX_RETRIES = 0
 
 
@@ -1226,8 +1267,9 @@ async def judge_write(
 
     Flow: resolve config LIVE → return ``stored`` early if disabled or if the
     slate selects to empty (the selector guarantees the band's winner is
-    shown) → build the prompt → call the provider under ``asyncio.wait_for``
-    → parse against the rendered slate, so the verdict can only name a
+    shown) → build the prompt → call the provider under ``asyncio.wait_for``,
+    retrying a transient upstream answer a counted, bounded number of times
+    inside the same budget (:func:`_call_llm_with_retries`) → parse against the rendered slate, so the verdict can only name a
     candidate the model was shown.
 
     RAISES on every failure — transport, timeout, unparseable output,
@@ -1298,20 +1340,68 @@ async def judge_write(
     if not selected:
         return TriageJudgeVerdict(OUTCOME_STORED)
 
-    reply = await _call_llm(
+    attempted = await _call_llm_with_retries(
+        memory_service,
         provider=resolve_judge_provider(memory_service),
         model=resolve_judge_model(memory_service),
         prompt=build_judge_prompt(
             content, selected, field_chars=resolve_judge_field_chars(memory_service),
         ),
-        memory_service=memory_service,
-        timeout=resolve_judge_timeout(memory_service),
         reasoning_effort=resolve_judge_reasoning_effort(memory_service),
     )
+    if attempted.attempts > 1:
+        logger.info(
+            'write_triage judge answered after %d attempts: project=%s failures=%s',
+            attempted.attempts, project_id, ', '.join(attempted.failures),
+        )
+    reply = attempted.value
     verdict = parse_judge_verdict(reply.text, [candidate.id for candidate in selected])
     return verdict._replace(
         usage=reply.usage,
         truncation_facts=_slate_trim_facts(candidates, selected, candidate_count),
+        attempts=attempted.attempts,
+    )
+
+
+async def _call_llm_with_retries(
+    memory_service: Any,
+    *,
+    provider: str,
+    model: str,
+    prompt: str,
+    reasoning_effort: str | None,
+) -> Attempted[_JudgeReply]:
+    """:func:`_call_llm`, retrying a transient upstream answer inside the judge budget.
+
+    ``judge_timeout_seconds`` bounds the whole call, attempts and waits
+    included: each attempt gets what remains, and a retry is taken only when
+    its wait ends inside the budget. ``judge_max_attempts`` bounds the count.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + resolve_judge_timeout(memory_service)
+    max_attempts = resolve_judge_max_attempts(memory_service)
+    base_delay_seconds = resolve_judge_retry_base_delay(memory_service)
+
+    async def attempt() -> _JudgeReply:
+        return await _call_llm(
+            provider=provider,
+            model=model,
+            prompt=prompt,
+            memory_service=memory_service,
+            timeout=deadline - loop.time(),
+            reasoning_effort=reasoning_effort,
+        )
+
+    def retry_delay(exc: BaseException, failed_attempts: int) -> float | None:
+        wait = transient_upstream_delay(
+            exc, failed_attempts, base_delay_seconds=base_delay_seconds,
+        )
+        if wait is None or loop.time() + wait >= deadline:
+            return None
+        return wait
+
+    return await call_with_retries(
+        attempt, max_attempts=max_attempts, retry_delay=retry_delay,
     )
 
 
