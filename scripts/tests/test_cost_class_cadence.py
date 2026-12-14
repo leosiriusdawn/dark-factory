@@ -146,6 +146,21 @@ def _outcome(row: DefectRow, state: FilingState, reason: str | None = None) -> R
     return RowOutcome(row=row, key=row.site.anchor, state=state, reason=reason)
 
 
+class _StateBlockingFiler(_RecordingFiler):
+    """A _RecordingFiler that, when called, puts a non-empty directory where the unsettled-growth state is
+    rewritten after filing, so that rewrite fails."""
+
+    def __init__(self, state: Path, *answers: _Answer, otherwise: _Answer = FilingState.FILED) -> None:
+        super().__init__(*answers, otherwise=otherwise)
+        self.state = state
+
+    async def __call__(self, rows, cap: int, since_last_filing_hours: float, run: FilingRun) -> Filed:
+        self.state.unlink(missing_ok=True)
+        self.state.mkdir(parents=True)
+        (self.state / 'blocker').write_text('')
+        return await super().__call__(rows, cap, since_last_filing_hours, run)
+
+
 class _Project:
     """A main checkout and a lane tree under *root*, the tree holding a committed baseline."""
 
@@ -405,6 +420,29 @@ class TestUnsettledGrowth:
         assert len(filer.calls) == 2
         self._next_week(project, measure, filer)
         assert filer.offered() == ()
+
+    def test_a_carried_module_that_no_longer_grew_leaves_the_state_and_is_not_offered_after(self, tmp_path):
+        project = self._project(tmp_path)
+        filer = _RecordingFiler(FilingState.NOT_YET_FILED)
+        project.run(_Measure(_baseline(GROWN)), filer)
+        assert dict(cadence.read_unsettled(project.main)) == {'orchestrator': WEEK_AGO}
+
+        assert self._next_week(project, _Measure(_baseline(STEADY)), filer) == 0
+        assert filer.offered() == ()
+        assert dict(cadence.read_unsettled(project.main)) == {}
+
+        later = project.run(
+            _Measure(_baseline(STEADY)), filer, today=NEXT_WEEK, now=NOW + timedelta(days=EVERY_DAYS, hours=1),
+        )
+        assert (later, len(filer.calls)) == (0, 2)
+
+    def test_a_state_that_cannot_be_rewritten_after_filing_is_named_and_could_not_run(self, tmp_path, capsys):
+        project = self._project(tmp_path)
+        filer = _StateBlockingFiler(project.unsettled())
+
+        assert project.run(_Measure(_baseline(GROWN)), filer) == cadence.COULD_NOT_RUN
+        assert filer.offered()
+        assert str(project.unsettled()) in capsys.readouterr().out
 
     @pytest.mark.defect(UNSETTLED_DEFECT)
     def test_the_first_due_run_copies_the_committed_baseline_into_the_history(self, project):
