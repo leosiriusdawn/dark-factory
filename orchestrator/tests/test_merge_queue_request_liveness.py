@@ -65,6 +65,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from _recording_event_store import _RecordingEventStore
+from _scene_git import task_branch_worktree
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -188,10 +189,14 @@ async def _make_branch_with_file(
     Duplicated from test_merge_queue_concurrent_verify.py / test_merge_queue_resolve_release.py
     (per-file duplication convention — see this file's module docstring).
     """
-    worktree = (await git_ops.create_worktree(branch_name)).path
-    (worktree / filename).write_text(content)
-    await git_ops.commit(worktree, f'Add {filename}')
-    return worktree
+    return await task_branch_worktree(
+        git_ops.project_root,
+        branch=f'{git_ops.config.branch_prefix}{branch_name}',
+        worktree=git_ops.worktree_base / branch_name,
+        files={filename: content},
+        message=f'Add {filename}',
+        base=git_ops.config.main_branch,
+    )
 
 
 # ---------------------------------------------------------------------------
