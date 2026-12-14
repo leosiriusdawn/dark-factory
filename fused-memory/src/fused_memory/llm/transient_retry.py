@@ -8,11 +8,19 @@ re-raises the last failure itself, annotated with the attempt history.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
+import httpx
+
+from fused_memory.services.provider_billing import classify_billing_exhaustion
+
 T = TypeVar('T')
+
+_RATE_LIMITED = 429
+_SERVER_ERROR_FLOOR = 500
 
 
 @dataclass(frozen=True)
@@ -62,3 +70,50 @@ def _give_up_note(failures: list[str]) -> str:
     count = len(failures)
     noun = 'attempt' if count == 1 else 'attempts'
     return f'gave up after {count} {noun}: {", ".join(failures)}'
+
+
+def transient_upstream_delay(
+    exc: BaseException, failed_attempts: int, *, base_delay_seconds: float,
+) -> float | None:
+    """The wait before retrying after *exc*, or None when it is not transient.
+
+    A transient answer is an upstream 5xx, or a 429 naming its Retry-After.
+    The upstream's own Retry-After wins; a 5xx without one backs off
+    ``base_delay_seconds * 2 ** (failed_attempts - 1)``. Billing exhaustion,
+    ``x-should-retry: false``, other statuses and non-HTTP failures (timeouts,
+    connection errors) are never retried.
+    """
+    if classify_billing_exhaustion(exc) is not None:
+        return None
+    response = getattr(exc, 'response', None)
+    if not isinstance(response, httpx.Response):
+        return None
+    if response.headers.get('x-should-retry', '').strip().lower() == 'false':
+        return None
+    named_wait = _retry_after_seconds(response.headers)
+    if response.status_code >= _SERVER_ERROR_FLOOR:
+        if named_wait is not None:
+            return named_wait
+        return base_delay_seconds * 2 ** (failed_attempts - 1)
+    if response.status_code == _RATE_LIMITED:
+        return named_wait
+    return None
+
+
+def _retry_after_seconds(headers: httpx.Headers) -> float | None:
+    """The upstream's own wait in seconds; an HTTP-date is not honoured."""
+    for name, scale in (('retry-after-ms', 1000.0), ('retry-after', 1.0)):
+        seconds = _non_negative_finite(headers.get(name))
+        if seconds is not None:
+            return seconds / scale
+    return None
+
+
+def _non_negative_finite(text: str | None) -> float | None:
+    if text is None:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
