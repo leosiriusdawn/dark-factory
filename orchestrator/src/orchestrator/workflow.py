@@ -60,6 +60,7 @@ from shared.dependency_ref import DependencyRef
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
+from shared.project_layout import verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
 from shared.task_claimant import compose_claimant_run_id
@@ -386,6 +387,7 @@ from orchestrator.task_status import (
     WORKFLOW_PRESERVE_STATUSES,
 )
 from orchestrator.task_verify_dispatch import LOCAL_RUNNER, TaskVerifyPort, verdict_runner
+from orchestrator.task_verify_reds import record_task_verify_red
 from orchestrator.triage_text import clip_cause, clip_document, clip_passage, clip_summary
 from orchestrator.unblock_types import BlockClass, classify_block_reason
 from orchestrator.verify import (
@@ -3128,6 +3130,20 @@ class TaskWorkflow:
             registry, result.cache_record,
             flake_suppressed=result.flake_suppression is not None,
             evidence=VerifyEvidenceRef(event_id, self.event_store.run_id, tip, result.passed),
+        )
+
+    async def _record_task_verify_red(self, result: VerifyResult, *, attempt_id: int) -> None:
+        """Record the red verdict *result* of verify attempt *attempt_id* as a task_verify_red row."""
+        if self.event_store is None:
+            return
+        await record_task_verify_red(
+            self.event_store, self.git_ops,
+            task_id=self.task_id,
+            attempt=attempt_id,
+            verdict=result,
+            sha=await self._head_commit_or_none('the red task verify'),
+            runner=verdict_runner(self._task_verify, self.task_id, attempt_id),
+            outcomes_db=verify_outcomes_db(self.config.project_root),
         )
 
     async def _restamp_branch_base_if_no_own_commits(self) -> bool:
@@ -12103,6 +12119,9 @@ class TaskWorkflow:
                 if infra_attempt < max_attempts - 1:
                     await asyncio.sleep(delay)
                 continue
+
+            if not result.passed:
+                await self._record_task_verify_red(result, attempt_id=verify_attempt + 1)
 
             # Task ν (verify-scope-inversion-prd.md): a RETURNED failing
             # VerifyResult classified as infra-transient (category in

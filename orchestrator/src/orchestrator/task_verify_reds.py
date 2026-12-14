@@ -6,11 +6,15 @@ the green that follows".
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import PurePosixPath
-from typing import Final
+from pathlib import Path, PurePosixPath
+from typing import Final, Protocol
 
+from orchestrator import verify_outcome_store
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify_plan import FileKind, classify_file
 
 __all__ = [
@@ -18,9 +22,14 @@ __all__ = [
     'ChangedFileSplit',
     'FailingTests',
     'GreenAfterRed',
+    'RedVerdict',
+    'TaskVerifyGit',
     'TaskVerifyRed',
     'is_test_path',
+    'record_task_verify_red',
 ]
+
+logger = logging.getLogger(__name__)
 
 FAILING_TEST_IDS_CAP: Final = 100
 
@@ -149,3 +158,56 @@ class GreenAfterRed:
             'green_sha': self.green_sha,
             'changed_files': None if self.changed_files is None else self.changed_files.to_dict(),
         }
+
+
+class RedVerdict(Protocol):
+    @property
+    def category(self) -> str: ...
+    @property
+    def duration_secs(self) -> float: ...
+    @property
+    def run_key(self) -> str | None: ...
+
+
+class TaskVerifyGit(Protocol):
+    async def merge_base_with_main(self, ref: str) -> str | None: ...
+    async def get_merge_diff_files(self, base_sha: str, head_sha: str) -> tuple[list[str], Exception | None]: ...
+
+
+async def record_task_verify_red(
+    store: EventStore,
+    git: TaskVerifyGit,
+    *,
+    task_id: str,
+    attempt: int,
+    verdict: RedVerdict,
+    sha: str | None,
+    runner: str,
+    outcomes_db: Path,
+) -> int | None:
+    """Emit the task_verify_red row for *verdict*; its id, or None when it could not be recorded."""
+    try:
+        red = TaskVerifyRed(
+            attempt=attempt,
+            sha=sha,
+            base_sha=None if sha is None else await git.merge_base_with_main(sha),
+            runner=runner,
+            duration_ms=round(verdict.duration_secs * 1000),
+            category=verdict.category,
+            run_key=verdict.run_key,
+            failing=await _failing_tests(outcomes_db, verdict.run_key),
+        )
+        return store.emit(EventType.task_verify_red, task_id=task_id, phase='verify', data=red.event_data())
+    except Exception:
+        logger.warning(
+            'Task %s: recording red task verify attempt %d failed; the verdict stands unrecorded',
+            task_id, attempt, exc_info=True,
+        )
+        return None
+
+
+async def _failing_tests(outcomes_db: Path, run_key: str | None) -> FailingTests | None:
+    if run_key is None:
+        return None
+    node_ids = await asyncio.to_thread(verify_outcome_store.failing_node_ids, outcomes_db, run_key)
+    return None if node_ids is None else FailingTests.of(node_ids)
