@@ -11,6 +11,7 @@ from mem0 import AsyncMemory
 from mem0.embeddings.openai import OpenAIEmbedding
 from qdrant_client import QdrantClient
 
+from fused_memory.backends.mem0_history import IN_MEMORY_HISTORY_DB, erase_history_text
 from fused_memory.backends.retiring_client import RetiringClient
 from fused_memory.backends.sdk_request_timeout import bounded_attempts
 from fused_memory.backends.timeout_budget import await_within, socket_timeout_outlasting
@@ -234,11 +235,6 @@ def split_managed_metadata(
     return managed, custom
 
 
-# mem0's MemoryConfig.history_db_path value for a private, per-instance SQLite
-# history DB (SQLiteManager's own default).
-_MEM0_IN_MEMORY_HISTORY_DB = ':memory:'
-
-
 def build_vector_store_client(qdrant_url: str, *, read_budget_s: float, write_budget_s: float) -> QdrantClient:
     """The sync Qdrant client mem0's vector stores run on, its socket timeout outlasting both the read and the write budget."""
     return QdrantClient(url=qdrant_url, timeout=socket_timeout_outlasting(read_budget_s, write_budget_s))
@@ -393,7 +389,7 @@ class Mem0Backend:
         # shipped config byte-identical, and mem0 resolves its own shared
         # $MEM0_DIR/history.db.
         if not cfg.mem0.persist_history:
-            config_dict['history_db_path'] = _MEM0_IN_MEMORY_HISTORY_DB
+            config_dict['history_db_path'] = IN_MEMORY_HISTORY_DB
 
         return config_dict
 
@@ -718,6 +714,25 @@ class Mem0Backend:
             instance.update(memory_id, data, metadata=metadata),
             'update',
         )
+
+    async def redact(
+        self,
+        memory_id: str,
+        data: str,
+        scope: Scope,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """:meth:`update` to the removal-only *data*, then erase every other text of the record
+        from mem0's history DB (backends/mem0_history.py::erase_history_text)."""
+        result = await self.update(memory_id, data, scope, metadata=metadata)
+        instance = await self._get_instance(scope)
+        history_db_path = instance.db.db_path
+        erased = await self._timed_write(
+            asyncio.to_thread(erase_history_text, history_db_path, memory_id, keep=data),
+            'erase_history_text',
+        )
+        logger.info(f'Mem0 redaction of {memory_id} erased the texts of {erased} history rows in {history_db_path}')
+        return result
 
     async def set_payload(
         self,

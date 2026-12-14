@@ -777,7 +777,13 @@ class _PayloadPoints(FakeMem0Points):
         return True
 
     async def update(self, memory_id: str, content: str, scope: Any, *, metadata: Any = None) -> dict:
-        self.writes.append('update')
+        return self._rewrite('update', memory_id, content, metadata)
+
+    async def redact(self, memory_id: str, content: str, scope: Any, *, metadata: Any = None) -> dict:
+        return self._rewrite('redact', memory_id, content, metadata)
+
+    def _rewrite(self, writer: str, memory_id: str, content: str, metadata: Any) -> dict:
+        self.writes.append(writer)
         managed, _ = split_managed_metadata(self.points[memory_id])
         self.points[memory_id] = {**dict(metadata or {}), **managed, 'data': content}
         return {'message': 'Memory updated successfully!'}
@@ -1076,6 +1082,27 @@ class TestRedactionEscape:
         assert write_row['params']['redaction_removed_chars'] == len(_SECRET_TEXT) - len('deploy uses token')
 
     @pytest.mark.asyncio
+    async def test_a_redaction_writes_through_the_history_erasing_writer(self, family_store):
+        family = await family_store(_secret_family())
+
+        await family.mutations.update_memory(
+            _DM_PARENT, project_id='proj', content='deploy uses token [REDACTED] for the api',
+            reason='remove leaked token', redaction=True,
+        )
+
+        assert family.points.writes == ['redact']
+
+    @pytest.mark.asyncio
+    async def test_a_plain_content_amend_writes_through_update(self, family_store):
+        family = await family_store()
+
+        await family.mutations.update_memory(
+            _DM_CHILD_A, project_id='proj', content='rewritten', reason='x',
+        )
+
+        assert family.points.writes == ['update']
+
+    @pytest.mark.asyncio
     async def test_a_redaction_of_a_parent_behind_a_truncated_scan_lands_as_at_least(
         self, children, caplog,
     ):
@@ -1087,7 +1114,8 @@ class TestRedactionEscape:
             )
 
         assert result['status'] == 'updated'
-        mem0.update.assert_awaited_once()
+        mem0.redact.assert_awaited_once()
+        mem0.update.assert_not_awaited()
         [warning] = _warnings_naming(caplog, _DM_PARENT)
         assert 'at least' in warning.getMessage()
 

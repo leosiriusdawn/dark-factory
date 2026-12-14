@@ -22,10 +22,12 @@ from mem0 import AsyncMemory
 from mem0.configs.base import MemoryConfig
 from mem0.configs.embeddings.base import BaseEmbedderConfig
 from mem0.embeddings.openai import OpenAIEmbedding
+from mem0.memory.storage import SQLiteManager
 from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from fused_memory.backends.mem0_client import Mem0Backend, is_missing_collection_error
+from fused_memory.backends.mem0_history import HistoryEraseFailed
 from fused_memory.config.schema import Mem0BackendConfig
 from fused_memory.models.scope import Scope
 
@@ -3380,6 +3382,82 @@ class TestMem0HistoryPersistence:
         await Mem0Backend(mock_config).add('x', Scope(project_id='p'))
 
         assert MemoryConfig(**mem0_built_from[0]).history_db_path == ':memory:'
+
+
+_SECRET = 'sk-FAKE-SECRET-0123456789'
+_SECRET_TEXT = f'deploy uses token {_SECRET} for the api'
+_REDACTED = 'deploy uses token [REDACTED: api token] for the api'
+
+
+class _RedactableInstance:
+    """A mem0 instance double whose history is a real file written by mem0's SQLiteManager.
+
+    ``update`` appends the UPDATE row mem0's AsyncMemory._update_memory writes.
+    """
+
+    def __init__(self, history_path) -> None:
+        self.embedding_model = OpenAIEmbedding(BaseEmbedderConfig(api_key='test-key'))
+        self.db = SQLiteManager(str(history_path))
+        self.db.add_history('m1', None, _SECRET_TEXT, 'ADD', created_at='2026-12-14T00:00:00+00:00')
+        self.texts = {'m1': _SECRET_TEXT}
+        self.update_calls: list[tuple] = []
+
+    async def update(self, memory_id, data, metadata=None):
+        self.update_calls.append((memory_id, data, metadata))
+        self.db.add_history(
+            memory_id, self.texts[memory_id], data, 'UPDATE',
+            created_at='2026-12-14T00:00:00+00:00', updated_at='2026-12-14T00:00:01+00:00',
+        )
+        self.texts[memory_id] = data
+        return {'message': 'Memory updated successfully!'}
+
+
+@pytest.fixture
+def redactable_instance(monkeypatch, tmp_path) -> Iterator[_RedactableInstance]:
+    """mem0 is built as one :class:`_RedactableInstance`, its history at tmp_path/history.db."""
+    instance = _RedactableInstance(tmp_path / 'history.db')
+    monkeypatch.setattr(AsyncMemory, 'from_config', classmethod(lambda cls, config_dict: instance))
+    yield instance
+    instance.db.close()
+
+
+class TestRedactErasesHistoryText:
+    """``Mem0Backend.redact`` is mem0's update followed by the history erase."""
+
+    @pytest.mark.asyncio
+    async def test_a_redaction_leaves_no_prior_text_in_history(
+        self, mock_config, stub_qdrant, redactable_instance,
+    ):
+        result = await Mem0Backend(mock_config).redact(
+            'm1', _REDACTED, Scope(project_id='p'), metadata={'topic': 't'},
+        )
+
+        assert result == {'message': 'Memory updated successfully!'}
+        assert redactable_instance.update_calls == [('m1', _REDACTED, {'topic': 't'})]
+        history = redactable_instance.db.get_history('m1')
+        for row in history:
+            assert _SECRET not in (row['old_memory'] or '')
+            assert _SECRET not in (row['new_memory'] or '')
+        assert history[-1]['new_memory'] == _REDACTED
+
+    @pytest.mark.asyncio
+    async def test_a_plain_update_keeps_the_prior_text_in_history(
+        self, mock_config, stub_qdrant, redactable_instance,
+    ):
+        await Mem0Backend(mock_config).update('m1', 'other text', Scope(project_id='p'))
+
+        assert redactable_instance.db.get_history('m1')[-1]['old_memory'] == _SECRET_TEXT
+
+    @pytest.mark.asyncio
+    async def test_an_erase_that_fails_after_the_update_raises(
+        self, mock_config, stub_qdrant, redactable_instance, tmp_path,
+    ):
+        redactable_instance.db.db_path = str(tmp_path / 'missing-dir' / 'history.db')
+
+        with pytest.raises(HistoryEraseFailed):
+            await Mem0Backend(mock_config).redact('m1', _REDACTED, Scope(project_id='p'))
+
+        assert redactable_instance.update_calls == [('m1', _REDACTED, None)]
 
 
 class TestNonDefaultDimsAgainstAnExistingCollection:
