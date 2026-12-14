@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -81,6 +81,9 @@ from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere, BranchHol
 from orchestrator.merge_lane.gates import _map_advance_failure
 from orchestrator.quarantine_provenance import NOT_RELOCATED
 from orchestrator.rebase_recovery import RECOVERY_GIT
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 pytestmark = pytest.mark.medium
 
@@ -257,7 +260,7 @@ THREE_MERGED_SCENE = GitScene(
 )
 
 
-SceneFacts = TypeVar('SceneFacts')
+SceneFacts = TypeVar('SceneFacts', bound='DataclassInstance')
 
 
 class SceneOps:

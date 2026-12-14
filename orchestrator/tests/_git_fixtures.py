@@ -31,10 +31,13 @@ from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 
 def _plain_text_of(path: Path) -> str:
@@ -135,7 +138,7 @@ def copy_repo(source: Path, dest: Path) -> Path:
     return dest
 
 
-F = TypeVar('F')
+F = TypeVar('F', bound='DataclassInstance')
 
 _SCENE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 _scene_registry: dict[str, GitScene[Any]] = {}
@@ -325,7 +328,7 @@ def _validated_record(
             raise ValueError(
                 f'scene {scene.name!r}: tracked files hold the build root: {leaked}'
             )
-    facts_json = dataclasses.asdict(typing.cast(Any, facts))
+    facts_json = dataclasses.asdict(facts)
     leaked_facts = sorted(
         field for field, value in facts_json.items()
         if any(spelling in json.dumps(value) for spelling in spellings)
