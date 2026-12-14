@@ -105,6 +105,7 @@ PINNED: dict[SiteKey, tuple[int, Disposition]] = {
         2, UnderMaintenanceLock(('move_entity_across_graphs',)),
     ),
     SiteKey(_CGM, '_recreate_mention', 'query'): (1, UnderMaintenanceLock((_PHASE_B,))),
+    SiteKey(_CGM, '_fold_mention', 'query'): (1, UnderMaintenanceLock((_PHASE_B,))),
     SiteKey(_CGM, 'delete_source_node', 'query'): (1, UnderMaintenanceLock(('delete_source_node',))),
     SiteKey(_CGM, 'rekey_node_in_place', 'query'): (3, UnderMaintenanceLock(('rekey_node_in_place',))),
     SiteKey(_CGM, 'create_moved_episode', 'query'): (1, UnderMaintenanceLock(('create_moved_episode',))),

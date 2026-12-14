@@ -1787,6 +1787,11 @@ class _OneNodeSourceGraph:
                 [{'uuid': u, 'group_id': SOURCE_GRAPH_FIXTURE}, self.node_uuid, OTHER_NODE_UUID_FIXTURE]
                 for u in self._incident('RELATES_TO')
             ]
+        elif 'properties(m)' in cypher:
+            rows = [
+                [{'uuid': u, 'group_id': SOURCE_GRAPH_FIXTURE}, EPISODE_UUID_FIXTURE]
+                for u in self._incident('MENTIONS')
+            ]
         elif 'MENTIONS' in cypher:
             rows = [
                 [u, SOURCE_GRAPH_FIXTURE, '2026-01-01T00:00:00+00:00', EPISODE_UUID_FIXTURE]
@@ -2285,6 +2290,16 @@ def _merge_spec(uuid: str, wrong_graph: str, home_graph: str) -> dict:
     }
 
 
+def _home_reads_without_episodes(*edge_uuids: str) -> AsyncMock:
+    """Home ``ro_query`` for a MERGE fold: no mentioning episode is in home, and its edges are *edge_uuids*."""
+    async def _ro_query(cypher, params=None):
+        if 'MENTIONS' in cypher:
+            return MagicMock(result_set=[])
+        return MagicMock(result_set=[[edge_uuid] for edge_uuid in edge_uuids])
+
+    return AsyncMock(side_effect=_ro_query)
+
+
 # A third graph, distinct from SOURCE_GRAPH_FIXTURE/TARGET_GRAPH_FIXTURE, used
 # only by the cross-target scenarios below (two migrating specs resolving to
 # two DIFFERENT destination graphs).
@@ -2724,11 +2739,11 @@ class TestRecreateSubgraphRelationships:
         self, mock_config, make_backend, make_graph_mock, monkeypatch,
     ):
         """A MERGE spec whose wrong copy carries incoming Episodic MENTIONS
-        links: the fold recreates RELATES_TO only, so Phase C's DETACH DELETE
-        of the wrong copy will destroy those links. They must be CENSUSED --
-        counted and uuid-listed on the result -- rather than silently lost
-        (task 4183, operator ruling 2026-08-12: visibility only, no
-        MENTIONS-recreation pass and no behaviour change to the fold).
+        links from episodes that are not in the home graph: the fold cannot
+        carry them, so Phase C's DETACH DELETE of the wrong copy will destroy
+        those links. They must be CENSUSED -- counted and uuid-listed on the
+        result -- rather than silently lost (task 4183, operator ruling
+        2026-08-12: visibility only).
 
         The count counts LINKS; the uuid list holds the DISTINCT mentioning
         Episodic uuids in first-seen order, so two links from two different
@@ -2743,18 +2758,17 @@ class TestRecreateSubgraphRelationships:
             if 'MENTIONS' in cypher:
                 # TWO incoming links, from two DISTINCT episodes.
                 return MagicMock(result_set=[
-                    [MENTION_UUID_FIXTURE, EPISODE_UUID_FIXTURE],
-                    ['mention-ffff-6666', 'episode-gggg-7777'],
+                    [{'uuid': MENTION_UUID_FIXTURE}, EPISODE_UUID_FIXTURE],
+                    [{'uuid': 'mention-ffff-6666'}, 'episode-gggg-7777'],
                 ])
             return MagicMock(result_set=[])
 
         wrong_mock.ro_query = AsyncMock(side_effect=_wrong_ro_query)
 
         home_mock = make_graph_mock()
-        # home's CURRENT incident edge-uuid set: only the shared edge.
-        home_mock.ro_query = AsyncMock(
-            return_value=MagicMock(result_set=[[SHARED_EDGE_UUID_FIXTURE]])
-        )
+        # home's CURRENT incident edge-uuid set: only the shared edge; and
+        # neither mentioning episode is in home.
+        home_mock.ro_query = _home_reads_without_episodes(SHARED_EDGE_UUID_FIXTURE)
         home_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
         backend = _backend_over(make_backend, mock_config, {
@@ -2779,8 +2793,8 @@ class TestRecreateSubgraphRelationships:
         # The census is READ-ONLY: nothing is mutated on the wrong copy in
         # this phase (no DETACH DELETE -- that is Phase C's job) ...
         wrong_mock.query.assert_not_awaited()
-        # ... and NO MENTIONS CREATE is issued anywhere: the fold stays
-        # RELATES_TO-only, so the sole home mutation is the unique wrong edge.
+        # ... and NO MENTIONS CREATE is issued anywhere: neither episode is
+        # in home, so the sole home mutation is the unique wrong edge.
         assert home_mock.query.await_count == 1
         assert not [
             call for call in home_mock.query.call_args_list
@@ -2875,12 +2889,12 @@ class TestRecreateSubgraphRelationships:
                 # appended a second time under spec two.
                 if params['uuid'] == NODE_UUID_FIXTURE:
                     return MagicMock(result_set=[
-                        ['mention-first-a', shared_episode],
-                        ['mention-first-b', first_only_episode],
+                        [{'uuid': 'mention-first-a'}, shared_episode],
+                        [{'uuid': 'mention-first-b'}, first_only_episode],
                     ])
                 return MagicMock(result_set=[
-                    ['mention-second-a', shared_episode],
-                    ['mention-second-b', second_only_episode],
+                    [{'uuid': 'mention-second-a'}, shared_episode],
+                    [{'uuid': 'mention-second-b'}, second_only_episode],
                 ])
             return MagicMock(result_set=[])
 
@@ -2961,17 +2975,15 @@ class TestRecreateSubgraphRelationships:
                 return answer_edge_read(cypher, SHARED_EDGE_FIXTURE, UNIQUE_WRONG_EDGE_FIXTURE)
             if 'MENTIONS' in cypher:
                 return MagicMock(result_set=[
-                    [MENTION_UUID_FIXTURE, EPISODE_UUID_FIXTURE],
-                    ['mention-null-ep', None],
+                    [{'uuid': MENTION_UUID_FIXTURE}, EPISODE_UUID_FIXTURE],
+                    [{'uuid': 'mention-null-ep'}, None],
                 ])
             return MagicMock(result_set=[])
 
         wrong_mock.ro_query = AsyncMock(side_effect=_wrong_ro_query)
 
         home_mock = make_graph_mock()
-        home_mock.ro_query = AsyncMock(
-            return_value=MagicMock(result_set=[[SHARED_EDGE_UUID_FIXTURE]])
-        )
+        home_mock.ro_query = _home_reads_without_episodes(SHARED_EDGE_UUID_FIXTURE)
         home_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
         backend = _backend_over(make_backend, mock_config, {

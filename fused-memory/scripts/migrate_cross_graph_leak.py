@@ -879,11 +879,13 @@ async def run(args: Any, graphiti: GraphitiBackend) -> dict:
     # informational -- deliberately NOT folded into exit_code, since a null
     # embedding is valid data, not a failure requiring human review.
     report['embedding_omitted'] = edge_result.embedding_omitted
-    # merge_mentions_dropped / _uuids (task 4183): the MERGE fold recreates
-    # RELATES_TO edges only, so an Episodic MENTIONS link pointing at a
-    # merged-away wrong copy is destroyed by that node's Phase-C DETACH
-    # DELETE. This link count plus the distinct mentioning-episode uuids
-    # convert that previously-silent loss into a reviewable report line.
+    # merge_mentions_dropped / _uuids (task 4183): the MERGE fold carries an
+    # Episodic MENTIONS link onto the home copy only when its episode is
+    # already in home, so a link whose episode stayed elsewhere (this script
+    # never relocates episodes: they are EPISODIC_SKIP) is destroyed by the
+    # wrong copy's Phase-C DETACH DELETE. This link count plus the distinct
+    # mentioning-episode uuids convert that previously-silent loss into a
+    # reviewable report line.
     # Read it as MENTIONS LINKS AT RISK IF PHASE C PROCEEDS -- an upper
     # bound, not a confirmed loss. The census is taken in Phase B and cannot
     # see the two paths above that withhold a source deletion: on

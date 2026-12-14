@@ -632,6 +632,29 @@ class _SourceEdge:
         )
 
 
+@dataclass(frozen=True)
+class _SourceMention:
+    """A MENTIONS link as read from its source graph: every stored property, plus
+    its episode's uuid, which a damaged graph can leave null."""
+
+    properties: Mapping[str, Any]
+    episode_uuid: str | None
+
+    @property
+    def uuid(self) -> str | None:
+        return self.properties.get('uuid')
+
+    @classmethod
+    def from_row(cls, row: Sequence[Any]) -> _SourceMention:
+        """Parse a ``properties(m), ep.uuid`` row."""
+        if len(row) != 2 or not isinstance(row[0], Mapping):
+            raise ValueError(
+                f'MENTIONS link read must return [properties(m), ep.uuid], got: {list(row)!r}'
+            )
+        properties, episode_uuid = row
+        return cls(properties=types.MappingProxyType(dict(properties)), episode_uuid=episode_uuid)
+
+
 async def _read_incident_edges(
     graph: GraphHandle, entity_uuid: str, *, op: str,
 ) -> list[_SourceEdge]:
@@ -1024,9 +1047,12 @@ class SubgraphEdgeResult:
             NOT include an edge that was skipped because it was already
             present in target (a genuine idempotent no-op, not a loss).
         mentions_recreated: Count of Episodic MENTIONS links actually
-            recreated (same ``relationships_created`` verification).
-        mentions_skipped: Count of MENTIONS links silently skipped because
-            the episode node was not present in the resolved target graph.
+            recreated (same ``relationships_created`` verification): a MOVE
+            spec's links in its target, and a MERGE spec's links carried onto
+            the home copy because their episode is already in home.
+        mentions_skipped: Count of MENTIONS links whose CREATE matched
+            nothing and was silently skipped, because the episode node was
+            not present in the resolved target graph when it ran.
         dropped_cross_target: Records for edges whose two endpoints resolve
             to two DIFFERENT target graphs (FalkorDB RELATES_TO edges are
             single-graph, so such an edge cannot be recreated in EITHER
@@ -1070,26 +1096,24 @@ class SubgraphEdgeResult:
             is valid data, not a failure. Always 0 for a batch where every
             recreated edge carried a real embedding.
         merge_mentions_dropped: CENSUS (task 4183) of the incoming Episodic
-            ``MENTIONS`` LINKS onto a MERGE spec's wrong copy that are AT
-            RISK from the caller's Phase C: deleting that wrong copy with
-            ``DETACH DELETE`` destroys them. AT RISK, not confirmed
-            destroyed -- this is a Phase-B census, taken before Phase C runs
-            and blind to whether it runs at all, so a link counted here
-            SURVIVES whenever the caller withholds that node's deletion
-            (e.g. ``migrate_cross_graph_leak.run()`` withholds every source
+            ``MENTIONS`` LINKS onto a MERGE spec's wrong copy that the fold
+            cannot carry, because their mentioning episode is not in the
+            home graph (or its uuid is null), and that are therefore AT RISK
+            from the caller's Phase C: deleting that wrong copy with
+            ``DETACH DELETE`` destroys them. A link whose episode IS in home
+            is carried onto the home copy instead (``mentions_recreated``),
+            or is already there. AT RISK, not confirmed destroyed -- this is
+            a Phase-B census, taken before Phase C runs and blind to whether
+            it runs at all, so a link counted here SURVIVES whenever the
+            caller withholds that node's deletion (e.g.
+            ``migrate_cross_graph_leak.run()`` withholds every source
             deletion on a Phase-B error, and any node named in ``blocked``).
             Read the number as an upper bound on the loss if Phase C
-            proceeds for every censused node. The MERGE fold recreates
-            RELATES_TO edges only -- it has no MENTIONS-fold analogue -- so
-            such a link is not carried over BY DESIGN: a wrong-graph
-            mentioning episode is classified
-            ``EPISODIC_SKIP`` (never actioned, see
-            ``scripts/migrate_cross_graph_leak.py``), so recreating the link
-            would nearly always be an undeliverable skip. Counted here so
-            the loss is reviewable rather than silent. Counts LINKS, not
-            episodes -- see ``merge_mentions_dropped_uuids``. Always 0 for a
-            batch with no MERGE specs, and for a MERGE spec whose wrong copy
-            carries no MENTIONS.
+            proceeds for every censused node. Counted here so the loss is
+            reviewable rather than silent. Counts LINKS, not episodes -- see
+            ``merge_mentions_dropped_uuids``. Always 0 for a batch with no
+            MERGE specs, and for a MERGE spec whose wrong copy carries no
+            MENTIONS from outside home.
         relationships_seen: Per spec uuid, the uuids of every relationship
             (any type, either direction) incident to that spec's source copy
             when Phase B read it, under Phase B's hold. Read it through
@@ -1267,9 +1291,12 @@ async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> S
 
     MERGE specs, after every MOVE spec: each RELATES_TO edge on the wrong copy
     (``source_graph``) that the home copy (``target_graph``) lacks is recreated
-    on the home copy with its own ``group_id``. MENTIONS links are not
-    carried; the wrong copy's incoming ones are censused into
-    ``merge_mentions_dropped`` and ``merge_mentions_dropped_uuids``.
+    on the home copy with its own ``group_id``. Each incoming MENTIONS link
+    whose episode is already in the home graph is recreated on the home copy
+    with its stored properties verbatim, once per episode, unless that
+    episode already mentions the home copy. The links whose episode is not in
+    home are censused into ``merge_mentions_dropped`` and
+    ``merge_mentions_dropped_uuids``.
 
     Each spec's source-copy relationship uuids (any type, either direction)
     are recorded in ``relationships_seen`` under the same hold as its reads.
@@ -1297,8 +1324,8 @@ async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> S
     Raises:
         A single edge's or link's embedding read or CREATE failing is
         recorded on ``blocked`` and the batch continues. A per-spec read
-        failing (the snapshot, the incident reads, a MERGE spec's census or
-        edge sets) is systemic and raises before that spec writes anything,
+        failing (the snapshot, the incident reads, a MERGE spec's link,
+        home-episode or edge sets) is systemic and raises before that spec writes anything,
         with the tally so far, earlier specs' writes included, attached as
         ``exc.partial_result``.
     """
@@ -1498,33 +1525,57 @@ async def _recreate_mention(
             },
             op=_PHASE_B_OP,
         )
-        if created.relationships_created:
-            result.mentions_recreated += 1
-        else:
-            result.mentions_skipped += 1
-            logger.warning(
-                'recreate_subgraph_relationships: MENTIONS link uuid=%s '
-                'silently skipped -- episode uuid=%s not present in '
-                'target_graph=%s (entity_uuid=%s)',
-                mention_uuid, episode_uuid, target_graph, entity_uuid,
-            )
-    except Exception as exc:
-        # Per-item isolation: one bad link costs only itself. The error log
-        # keeps a programming error's traceback visible.
-        result.blocked.append({
-            'kind': 'mention',
-            'uuid': mention_uuid,
-            'reason': str(exc),
-            'node_uuids': [entity_uuid],
-            'episode_uuid': episode_uuid,
-        })
-        logger.error(
-            'recreate_subgraph_relationships: MENTIONS link uuid=%s '
-            'blocked -- %s: %s (entity_uuid=%s target_graph=%s); batch '
-            'continues',
-            mention_uuid, type(exc).__name__, exc, entity_uuid, target_graph,
-            exc_info=True,
+        _tally_mention_copy(
+            result, created, mention_uuid=mention_uuid, episode_uuid=episode_uuid,
+            entity_uuid=entity_uuid, graph=target_graph,
         )
+    except Exception as exc:
+        _block_mention(
+            result, exc, mention_uuid=mention_uuid, episode_uuid=episode_uuid,
+            entity_uuid=entity_uuid, graph=target_graph,
+        )
+
+
+def _tally_mention_copy(
+    result: SubgraphEdgeResult, created: Any, *,
+    mention_uuid: str | None, episode_uuid: str | None, entity_uuid: str, graph: str,
+) -> None:
+    """Count one MENTIONS CREATE: recreated when it created a relationship, else silently skipped."""
+    if created.relationships_created:
+        result.mentions_recreated += 1
+        return
+    result.mentions_skipped += 1
+    logger.warning(
+        'recreate_subgraph_relationships: MENTIONS link uuid=%s '
+        'silently skipped -- episode uuid=%s or entity uuid=%s not '
+        'matched in graph=%s',
+        mention_uuid, episode_uuid, entity_uuid, graph,
+    )
+
+
+def _block_mention(
+    result: SubgraphEdgeResult, exc: Exception, *,
+    mention_uuid: str | None, episode_uuid: str | None, entity_uuid: str, graph: str,
+) -> None:
+    """Record one MENTIONS link whose CREATE raised; the batch continues.
+
+    The entity and the episode are named so the caller withholds their Phase C
+    deletion. The error log keeps a programming error's traceback visible.
+    """
+    result.blocked.append({
+        'kind': 'mention',
+        'uuid': mention_uuid,
+        'reason': str(exc),
+        'node_uuids': [entity_uuid],
+        'episode_uuid': episode_uuid,
+    })
+    logger.error(
+        'recreate_subgraph_relationships: MENTIONS link uuid=%s '
+        'blocked -- %s: %s (entity_uuid=%s target_graph=%s); batch '
+        'continues',
+        mention_uuid, type(exc).__name__, exc, entity_uuid, graph,
+        exc_info=True,
+    )
 
 
 def _tally_edge_copy(
@@ -1568,13 +1619,16 @@ def _block_edge(result: SubgraphEdgeResult, edge: _SourceEdge, exc: Exception, *
 async def _fold_merge_spec(
     graphiti: Any, spec: dict, batch: _PhaseBBatch, result: SubgraphEdgeResult,
 ) -> None:
-    """Fold a MERGE spec's wrong-copy RELATES_TO edges that home lacks onto the home copy.
+    """Fold a MERGE spec's wrong copy onto its home copy.
 
-    The wrong copy's incoming MENTIONS are censused first: Phase C's DETACH
+    Each wrong-copy RELATES_TO edge home lacks is recreated on home. Each
+    incoming MENTIONS link whose episode is already in home is carried onto
+    the home copy, one per episode, unless that episode already mentions it.
+    The links whose episode is not in home are censused: Phase C's DETACH
     DELETE of the wrong copy would destroy them, so they are counted and
     listed (an upper bound -- a withheld deletion keeps them) with one
-    warning per spec. Home's edge set is read fresh, so an edge an earlier
-    spec already landed there is not created twice.
+    warning per spec. Every read precedes the spec's first write, and home is
+    read fresh, so nothing an earlier spec or run landed there is created twice.
     """
     uuid, wrong_graph, home_graph = spec['uuid'], spec['source_graph'], spec['target_graph']
     wrong = graphiti.graph_access.graph(wrong_graph)
@@ -1582,59 +1636,182 @@ async def _fold_merge_spec(
     result.relationships_seen[uuid] = await _read_incident_relationship_uuids(
         wrong, uuid, op=_PHASE_B_OP,
     )
-
-    census = await wrong.ro_query(
-        'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
-        'RETURN e.uuid, ep.uuid',
-        {'uuid': uuid},
-        op=_PHASE_B_OP,
-    )
-    _census_merge_mentions(result, batch, census.result_set or [], uuid, wrong_graph, home_graph)
-
+    mentions = await _read_incoming_mentions(wrong, uuid, op=_PHASE_B_OP)
+    known_episodes = [m.episode_uuid for m in mentions if m.episode_uuid is not None]
+    home_state = await _home_mention_state(home, uuid, known_episodes, op=_PHASE_B_OP)
+    partition = _partition_merge_mentions(mentions, home_state)
     wrong_edges_by_uuid = {
         edge.uuid: edge for edge in await _read_incident_edges(wrong, uuid, op=_PHASE_B_OP)
     }
     home_edge_uuids = await _read_relates_to_edge_uuids(home, uuid, op=_PHASE_B_OP)
-    for edge_uuid in classify_unique_wrong_edges(home_edge_uuids, set(wrong_edges_by_uuid)):
-        edge = wrong_edges_by_uuid[edge_uuid]
+    unique_edges = [
+        wrong_edges_by_uuid[edge_uuid]
+        for edge_uuid in classify_unique_wrong_edges(home_edge_uuids, set(wrong_edges_by_uuid))
+    ]
+
+    await _fold_merge_edges(graphiti, wrong, home, unique_edges, result)
+    for mention in partition.to_fold:
+        await _fold_mention(home, mention, uuid, result)
+    _log_already_carried_mentions(partition.already_carried, uuid, wrong_graph, home_graph)
+    _census_merge_mentions(
+        result, batch, [m.episode_uuid for m in partition.dropped], uuid, wrong_graph, home_graph,
+    )
+
+
+async def _read_incoming_mentions(
+    graph: GraphHandle, entity_uuid: str, *, op: str,
+) -> list[_SourceMention]:
+    """Every MENTIONS link onto Entity *entity_uuid* in *graph*, with its episode's uuid."""
+    result = await graph.ro_query(
+        'MATCH (ep:Episodic)-[m:MENTIONS]->(n:Entity {uuid: $uuid}) '
+        'RETURN properties(m), ep.uuid',
+        {'uuid': entity_uuid},
+        op=op,
+    )
+    return [_SourceMention.from_row(row) for row in result.result_set or []]
+
+
+async def _home_mention_state(
+    home: GraphHandle, entity_uuid: str, episode_uuids: Sequence[str], *, op: str,
+) -> dict[str, bool]:
+    """For each of *episode_uuids* present in *home*: whether it already MENTIONS Entity *entity_uuid*."""
+    if not episode_uuids:
+        return {}
+    result = await home.ro_query(
+        'MATCH (ep:Episodic) WHERE ep.uuid IN $episode_uuids '
+        'OPTIONAL MATCH (ep)-[m:MENTIONS]->(:Entity {uuid: $entity_uuid}) '
+        'RETURN ep.uuid, count(m)',
+        {'episode_uuids': list(dict.fromkeys(episode_uuids)), 'entity_uuid': entity_uuid},
+        op=op,
+    )
+    return {episode_uuid: links > 0 for episode_uuid, links in result.result_set or []}
+
+
+@dataclass(frozen=True)
+class _MergeMentionPartition:
+    """A MERGE wrong copy's incoming links, split by what the fold does with each."""
+
+    to_fold: tuple[_SourceMention, ...]
+    already_carried: tuple[_SourceMention, ...]
+    dropped: tuple[_SourceMention, ...]
+
+
+def _partition_merge_mentions(
+    mentions: Sequence[_SourceMention], home_state: Mapping[str, bool],
+) -> _MergeMentionPartition:
+    """Split a wrong copy's links by what the fold does with each.
+
+    A link folds when its episode is in home and does not mention the home
+    copy yet; only the first link per episode does, as in
+    ``fused_memory/backends/graphiti_client.py::GraphitiBackend.redirect_node_mentions``.
+    A link is dropped when its episode is null or not in home. Any other link
+    is already carried: its (episode, entity) pair is or will be linked in home.
+    """
+    to_fold: list[_SourceMention] = []
+    already_carried: list[_SourceMention] = []
+    dropped: list[_SourceMention] = []
+    taken: set[str] = set()
+    for mention in mentions:
+        episode_uuid = mention.episode_uuid
+        if episode_uuid is None or episode_uuid not in home_state:
+            dropped.append(mention)
+        elif not home_state[episode_uuid] and episode_uuid not in taken:
+            taken.add(episode_uuid)
+            to_fold.append(mention)
+        else:
+            already_carried.append(mention)
+    return _MergeMentionPartition(tuple(to_fold), tuple(already_carried), tuple(dropped))
+
+
+async def _fold_merge_edges(
+    graphiti: Any, wrong: GraphHandle, home: GraphHandle, edges: Sequence[_SourceEdge],
+    result: SubgraphEdgeResult,
+) -> None:
+    """Recreate each wrong-copy edge in *edges* on home, keeping its own ``group_id``."""
+    for edge in edges:
         try:
-            embedding_reply = await _read_edge_fact_embedding(wrong, edge_uuid, op=_PHASE_B_OP)
+            embedding_reply = await _read_edge_fact_embedding(wrong, edge.uuid, op=_PHASE_B_OP)
             created = await _create_edge_copy(
                 home, edge, group_id=edge.group_id, embedding_reply=embedding_reply,
                 op=_PHASE_B_OP, expected_width=graphiti.config.embedder.dimensions,
             )
-            _tally_edge_copy(result, created, embedding_reply, edge, graph=home_graph)
+            _tally_edge_copy(result, created, embedding_reply, edge, graph=home.name)
         except Exception as exc:
-            _block_edge(result, edge, exc, graph=home_graph)
+            _block_edge(result, edge, exc, graph=home.name)
+
+
+async def _fold_mention(
+    home: GraphHandle, mention: _SourceMention, entity_uuid: str, result: SubgraphEdgeResult,
+) -> None:
+    """CREATE *mention* onto the home copy *entity_uuid*, carrying its stored properties verbatim."""
+    try:
+        created = await home.query(
+            'MATCH (ep:Episodic {uuid: $episode_uuid}), (n:Entity {uuid: $entity_uuid}) '
+            'CREATE (ep)-[m:MENTIONS]->(n) SET m += $props',
+            {
+                'episode_uuid': mention.episode_uuid,
+                'entity_uuid': entity_uuid,
+                'props': dict(mention.properties),
+            },
+            op=_PHASE_B_OP,
+        )
+        _tally_mention_copy(
+            result, created, mention_uuid=mention.uuid, episode_uuid=mention.episode_uuid,
+            entity_uuid=entity_uuid, graph=home.name,
+        )
+    except Exception as exc:
+        _block_mention(
+            result, exc, mention_uuid=mention.uuid, episode_uuid=mention.episode_uuid,
+            entity_uuid=entity_uuid, graph=home.name,
+        )
+
+
+def _log_already_carried_mentions(
+    mentions: Sequence[_SourceMention], uuid: str, wrong_graph: str, home_graph: str,
+) -> None:
+    """Name the MERGE wrong copy's links whose (episode, entity) pair home keeps through another link.
+
+    No provenance is lost, but Phase C destroys these link objects, so their
+    uuids are logged rather than dropped silently.
+    """
+    if not mentions:
+        return
+    logger.info(
+        'recreate_subgraph_relationships: MERGE fold -- %d incoming MENTIONS '
+        'link(s) onto wrong copy uuid=%s in wrong_graph=%s not carried: their '
+        'episode already mentions the home copy in home_graph=%s through '
+        'another link. Link uuid(s): %s',
+        len(mentions), uuid, wrong_graph, home_graph,
+        ', '.join(str(mention.uuid) for mention in mentions),
+    )
 
 
 def _census_merge_mentions(
-    result: SubgraphEdgeResult, batch: _PhaseBBatch, rows: Sequence[Sequence[Any]],
+    result: SubgraphEdgeResult, batch: _PhaseBBatch, episode_uuids: Sequence[str | None],
     uuid: str, wrong_graph: str, home_graph: str,
 ) -> None:
-    """Count a MERGE wrong copy's incoming MENTIONS links and list their episodes, deduped batch-wide.
+    """Count the MERGE wrong copy's links the fold could not carry and list their episodes, deduped batch-wide.
 
-    A null episode uuid becomes ``'<unknown>'``: an informational census must
-    never abort the fold on a damaged graph.
+    *episode_uuids* holds one entry per such link. A null one becomes
+    ``'<unknown>'``: an informational census must never abort the fold on a
+    damaged graph.
     """
-    if not rows:
+    if not episode_uuids:
         return
-    result.merge_mentions_dropped += len(rows)
-    episode_uuids = [row[1] if row[1] else '<unknown>' for row in rows]
+    result.merge_mentions_dropped += len(episode_uuids)
+    named = [episode_uuid or '<unknown>' for episode_uuid in episode_uuids]
     result.merge_mentions_dropped_uuids.extend(
-        _first_sightings(episode_uuids, batch.seen_episodes, key=str),
+        _first_sightings(named, batch.seen_episodes, key=str),
     )
-    spec_episode_uuids = _first_sightings(episode_uuids, set(), key=str)
     logger.warning(
         'recreate_subgraph_relationships: MERGE fold -- %d incoming '
-        'MENTIONS link(s) onto wrong copy uuid=%s in wrong_graph=%s '
-        '(home_graph=%s) are AT RISK: Phase C\'s DETACH DELETE of '
-        'that wrong copy destroys them, since MERGE recreates '
-        'RELATES_TO only. Withhold this node\'s Phase-C deletion and '
-        'they survive; reported, not silently lost. Mentioning '
-        'episode uuid(s): %s',
-        len(rows), uuid, wrong_graph, home_graph,
-        ', '.join(str(u) for u in spec_episode_uuids),
+        'MENTIONS link(s) onto wrong copy uuid=%s in wrong_graph=%s are AT '
+        'RISK: their mentioning episode is not in home_graph=%s, so the fold '
+        'cannot carry them, and Phase C\'s DETACH DELETE of that wrong copy '
+        'destroys them. Withhold this node\'s Phase-C deletion and they '
+        'survive; reported, not silently lost. Mentioning episode uuid(s): %s',
+        len(episode_uuids), uuid, wrong_graph, home_graph,
+        ', '.join(_first_sightings(named, set(), key=str)),
     )
 
 
