@@ -379,8 +379,9 @@ async def test_a_restarted_process_resolves_the_unreachable_l1s_its_predecessor_
         [record] = restarted.escalations.get_by_task(sentinel)
         assert record.status == 'resolved'
         assert record.resolved_by == 'orchestrator-verify-host-monitor'
-        assert 'restart' in record.resolution
-        assert not [e for e in RecoveryEvidence if e.value in record.resolution]
+        resolution = record.resolution or ''
+        assert 'restart' in resolution
+        assert not [e for e in RecoveryEvidence if e.value in resolution]
     assert restarted.events.of(EventType.verify_host_recovered) == []
 
 
