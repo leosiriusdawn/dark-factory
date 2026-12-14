@@ -18,7 +18,7 @@ The reads were read-only, through task worktree `.worktrees/10613`'s own `.venv/
 | `scripts/check_auto_consolidation.py live-clean` | 0 | `pass`, `live_and_clean`, `open_records: []` |
 | `scripts/check_auto_consolidation.py rejections` (thresholds before this review) | 0 | `pass`, `too_few_ruled`: ruled 1, rejected 0, `open_blocking_records: ["esc-auto-consolidation-1"]` |
 | `scripts/check_auto_consolidation.py rejections` (thresholds set below) | 0 | `pass`, `too_few_ruled`: ruled 1 < 3, same digest |
-| `check_auto_consolidation.py::read_stage1_summaries(conn, 'dark_factory', limit=None)` over `open_ledger_readonly(<ledger>)` | 0 | 94 Stage 1 summaries since switch-on |
+| `scripts/check_auto_consolidation.py::read_stage1_summaries(conn, 'dark_factory', limit=None)` over `open_ledger_readonly(<ledger>)` | 0 | 94 Stage 1 summaries since switch-on |
 | read `data/reconciliation/escalations/esc-auto-consolidation-1.json` | — | pending, L1, blocking |
 
 ### Timeline
@@ -118,17 +118,18 @@ The undo path for an executed row is
 `--revert consolidation_proposal/ruff-isort-missing-first-party-module/c05f53e5-e681-41db-8c25-6ca63a252286`.
 
 **Do not run it on this row.**
-`consolidation_auto_executor.py::revert_auto_consolidation` deletes a run-minted canonical without
-checking whether it changed since. Here it would delete the curator's 12-10 correction and leave
-five records with `x_superseded_by` pointing at a deleted id. This comes from reading the code, not
-from a run. It is filed as ticket `tkt_0RY454K1DMF8XGYERTCSN888WP`.
+`fused-memory/src/fused_memory/reconciliation/consolidation_auto_executor.py::revert_auto_consolidation`
+deletes a run-minted canonical without checking whether it changed since. Here it would delete the
+curator's 12-10 correction and leave five records with `x_superseded_by` pointing at a deleted id.
+This comes from reading the code, not from a run. It is filed as ticket
+`tkt_0RY454K1DMF8XGYERTCSN888WP` (task 13931).
 
 ### Thresholds (`fused-memory/config/consolidation-review.yaml`)
 
 | Key | Before | After | Reasoning |
 |---|---|---|---|
 | `window_days` | 30 | 30 | Matches the ρ2 chain's 2592000 s interval. |
-| `min_ruled_proposals` | 20 | 3 | At about 4 rulings a month, 20 is never reached: `rejections()` answers `too_few_ruled` every month and all four alarms stay silent, including the absolute ones. 3 is the smallest sample in which a share is not one ruling. At a Poisson mean of 4, about 24% of months still fall below 3 (see the first follow-up). |
+| `min_ruled_proposals` | 20 | 3 | At about 4 rulings a month, 20 is never reached: `rejections()` answers `too_few_ruled` every month and all four alarms stay silent, including the absolute ones. 3 is the smallest sample in which a share is not one ruling. At a Poisson mean of 4, about 24% of months still fall below 3 (see task 13930, recommendation 2). |
 | `rejected_share_alarm` | 0.60 | 0.75 | Offline base rate before the adjudicator: 2 of 7 rejected (p ≈ 0.29). At 0.75, a normal month fires with P(3 of 3) ≈ 2%, P(≥ 3 of 4) ≈ 7% or P(≥ 4 of 5) ≈ 3%. At 0.60 with n = 3 (2 of 3), it would fire in about 20% of months. So the alarm means "most of a month's rulings were rejected". |
 | `reason_code_original_rejections_alarm` | 25 | 5 | 25 could never be reached. 5 is more than a whole normal month's rulings, so it fires only when one failure class piles up beyond normal volume. |
 | `members_key_fresh_rejections_alarm` | 3 | 3 | Three fresh rejections of one member set take about 60 days of re-proposal across 30-day memo windows. That fits the 90-day row retention and is a real Stage 1 loop. Nothing observed argues for moving it. |
@@ -146,12 +147,16 @@ open blocking record fires. When ρ3 changes the values, those scenarios change 
    since 2026-12-03 11:13Z. `rejections` counts it as an open blocking record, and with the new
    minimum the first month with 3 or more rulings will fail on it. Reported to Leo as `esc-10613-2`.
    This review did not resolve it.
-2. **Fix the alarm's two code gaps**, filed as ticket `tkt_0RY454B3RG48Z4HT7WD6YTR9XD`:
-   - Low volume should silence only the share alarm, not the absolute alarms. PRD ρ2's "fewer than
-     20" sentence changes with that fix.
+2. **Fix the alarm's two code gaps**, filed as ticket `tkt_0RY454B3RG48Z4HT7WD6YTR9XD` (task 13930):
+   - Low volume should silence only the share alarm, not the absolute alarms.
    - A superseded identity's calibration-failure record should not count as open.
+
+   PRD ρ2's "fewer than 20 proposals" is already stale as of this review: the committed minimum is
+   `min_ruled_proposals` in `fused-memory/config/consolidation-review.yaml`, now 3. Task 13930
+   should replace the literal with a pointer to that key, not with a new number, along with the
+   "Filing values, to be replaced by ρ1" clause.
 3. **Guard `--revert` against a canonical changed after minting.** Filed as ticket
-   `tkt_0RY454K1DMF8XGYERTCSN888WP`.
+   `tkt_0RY454K1DMF8XGYERTCSN888WP` (task 13931).
 4. **Do not stage reify yet.** One live ruling says nothing about fold or rejection quality. The pass
    calibration has no margin, and an identity change already cost about 4 days of downtime. ρ2 and
    these reviews read dark_factory only, so staging reify now would run without the review that
