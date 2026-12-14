@@ -21,14 +21,16 @@ here cannot be silenced by editing the very command it asserts about. A NEW
 file rather than an append to a sibling, matching how both of those guards were
 created.
 
-WHY ``auto`` AND NOT A LITERAL ``-n 8``. ``verify._resolve_verify_env`` injects
-the repo-root ``verify_env`` for EVERY verify role, and
+WHY THE FOUR ``PARALLEL_ADDOPTS_MEMBERS`` STAY ``auto``. ``verify._resolve_verify_env``
+injects the repo-root ``verify_env`` for EVERY verify role, and
 ``dark-factory-orchestrator.yaml`` pins ``PYTEST_XDIST_AUTO_NUM_WORKERS``
 there. No module config declares its own ``verify_env``, so nothing shadows
-that pin: one knob governs every parallel module, and the A/B cut that moves it
-moves them together. A numeral baked into a module's addopts would silently
-opt that module OUT of the knob, which is why the numeral is rejected with its
-own message below rather than merely failing the ``auto`` comparison.
+that pin: one knob governs every ``auto`` module, and the A/B cut that moves it
+moves them together. ``orchestrator`` and ``fused-memory`` instead carry task
+3589's literal ``-n 8``, the cap for every pytest run outside verify; verify
+re-pins that literal to the same knob at merge
+(``verify.py::_with_ini_worker_override_str``), so the merge leg still moves
+with the A/B cut. Their guards are ``TASK_3589_MEMBERS``'s below.
 
 Citations are by ``path::symbol``, never file:line — the house style
 ``test_line_pin_policy.py`` enforces in this directory.
@@ -50,7 +52,7 @@ import pytest
 import verify_command_invariants as vci
 from orchestrator.config import ModuleConfig
 
-from orchestrator import verify_cmd
+from orchestrator import verify_cmd, verify_plan
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -67,9 +69,8 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 # own, so their flags live on their test_command instead.
 PARALLEL_ADDOPTS_MEMBERS = ('dashboard', 'escalation', 'cockpit', 'client-feed')
 
-# The spelling every parallel module shares, copied from
-# `fused-memory/pyproject.toml::[tool.pytest.ini_options]` so all of them read
-# as one family rather than as independently-invented variants.
+# The spelling the PARALLEL_ADDOPTS_MEMBERS share, so all of them read as one
+# family rather than as independently-invented variants.
 WORKERS_FLAG = '-n'
 WORKERS_VALUE = 'auto'
 DIST_FLAG = '--dist'
@@ -127,8 +128,8 @@ def _addopts(member: str) -> str:
         f'{member}/pyproject.toml declares no '
         '[tool.pytest.ini_options].addopts, so its pytest leg runs '
         'single-process at the merge role (task 5408). Add '
-        f'{WORKERS_FLAG} {WORKERS_VALUE} {DIST_FLAG} {DIST_VALUE}, copying '
-        'fused-memory/pyproject.toml verbatim'
+        f'{WORKERS_FLAG} {WORKERS_VALUE} {DIST_FLAG} {DIST_VALUE}, the '
+        'spelling the other PARALLEL_ADDOPTS_MEMBERS share'
     )
     return addopts
 
@@ -178,16 +179,15 @@ def test_parallel_member_addopts_declare_xdist_with_loadgroup(member: str) -> No
         f'literal worker count. It must be {WORKERS_VALUE!r}: pytest-xdist '
         'resolves `auto` through PYTEST_XDIST_AUTO_NUM_WORKERS, which '
         'dark-factory-orchestrator.yaml pins in its `verify_env` block and '
-        'verify._resolve_verify_env injects for every verify role. No module '
-        'config declares its own verify_env, so that one knob governs every '
-        'parallel module — a numeral here opts this module out of it, and the '
-        'next A/B cut of the worker count would move every module except this '
-        'one'
+        'verify._resolve_verify_env injects for every verify role. Task 3589 '
+        'gave orchestrator and fused-memory a literal (TASK_3589_MEMBERS); '
+        'extending that literal to this member is a separate decision, made '
+        'by moving it into TASK_3589_MEMBERS, not by editing its addopts alone'
     )
     assert workers == WORKERS_VALUE, (
         f'{member}/pyproject.toml declares {WORKERS_FLAG} {workers!r}, not '
-        f'{WORKERS_VALUE!r}. Copy fused-memory/pyproject.toml\'s spelling '
-        'verbatim so every parallel module in the workspace reads identically'
+        f'{WORKERS_VALUE!r}, the spelling every PARALLEL_ADDOPTS_MEMBERS '
+        'module shares, so each reads identically'
     )
 
     dist = _flag_value(tokens, DIST_FLAG)
@@ -639,11 +639,11 @@ RULED_SERIAL_MEMBERS = {
 }
 
 
-# The two modules that were already parallel before task 5408 and are NOT this
-# task's to re-spell. Task 3589 is the one that proposes replacing `auto` with a
-# literal `-n 8` here, and reconciling that against
-# dark-factory-orchestrator.yaml's verify_env pin is its whole subject.
+# The two modules that were already parallel before task 5408. Task 3589
+# replaced their `-n auto` with a literal `-n 8`; which layer governs where is
+# stated above verify_admission_pytest_n in dark-factory-orchestrator.yaml.
 TASK_3589_MEMBERS = ('orchestrator', 'fused-memory')
+AUTO_NUM_WORKERS_KEY = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
 
 
 def _leg_pytest_argv(module_configs: dict[str, ModuleConfig], prefix: str) -> list[str]:
@@ -768,32 +768,81 @@ def test_ruled_serial_members_stay_serial(member: str) -> None:
 
 
 @pytest.mark.parametrize('member', TASK_3589_MEMBERS)
-def test_the_already_parallel_members_still_resolve_through_the_shared_knob(
+def test_task_3589_members_pin_a_literal_worker_count_matching_the_cap(
     member: str,
+    root_config: OrchestratorConfig,
 ) -> None:
-    """orchestrator and fused-memory keep ``-n auto``; re-spelling it is task 3589's.
+    """orchestrator and fused-memory pin a literal ``-n`` equal to the numeric cap.
 
-    Both were parallel before task 5408 and neither is this task's to re-spell.
-    Task 3589 is the one that proposes a literal ``-n 8`` in these two addopts,
-    and reconciling that against ``dark-factory-orchestrator.yaml``'s
-    ``verify_env`` pin — deciding which layer is authoritative — is 3589's whole
-    subject, stated in that key's own comment block.
-
-    Pinned so the reconciliation is a deliberate edit here rather than a silent
-    divergence: today every parallel module resolves its worker count through
-    the same one knob, and the next A/B cut moves them together.
+    Two homes hold one cap value: these addopts, which govern every pytest run
+    outside verify, and ``verify_admission_pytest_n``, which verify appends at
+    the gated roles. While that knob is numeric they must agree. A rollback of
+    the knob to ``''``/``'auto'`` keeps only the literal-and-loadgroup shape
+    asserted, so it stays a two-edit change.
     """
     tokens = shlex.split(_declared_addopts(member))
     workers = _flag_value(tokens, WORKERS_FLAG)
-    assert workers == WORKERS_VALUE, (
-        f'{member}/pyproject.toml declares {WORKERS_FLAG} {workers!r}, not '
-        f'{WORKERS_VALUE!r}. This member was already parallel before task 5408 '
-        'and 5408 deliberately left it alone — replacing `auto` with a literal '
-        'here is TASK 3589\'s, whose subject is reconciling that literal against '
-        "dark-factory-orchestrator.yaml's verify_env pin and stating which layer "
-        'is authoritative. If 3589 is what you are landing, update this pin in '
-        'that commit and say so; do not let the parallel modules diverge '
-        'silently onto two different worker-count sources'
+    assert workers is not None and workers.isdecimal(), (
+        f'{member}/pyproject.toml declares {WORKERS_FLAG} {workers!r}, not a '
+        'literal worker count (task 3589). Why, and which layer governs where: '
+        'the comment block above verify_admission_pytest_n in '
+        'dark-factory-orchestrator.yaml'
+    )
+    assert _flag_value(tokens, DIST_FLAG) == DIST_VALUE, (
+        f"{member}/pyproject.toml's addopts dropped `{DIST_FLAG} {DIST_VALUE}`, "
+        f'the grouping discipline that travels with {WORKERS_FLAG}'
+    )
+    cap = root_config.verify_admission_pytest_n
+    if cap.isdecimal():
+        assert workers == cap, (
+            f'{member}/pyproject.toml declares {WORKERS_FLAG} {workers}, but '
+            f'verify_admission_pytest_n is {cap!r}. They are two homes of one '
+            'cap, so a retune to another numeral moves both. Rationale: the '
+            'comment block above verify_admission_pytest_n in '
+            'dark-factory-orchestrator.yaml'
+        )
+
+
+@pytest.mark.parametrize('member', TASK_3589_MEMBERS)
+def test_task_3589_members_run_the_merge_knob_at_merge(
+    member: str,
+    discover_module_configs: Callable[[], dict[str, ModuleConfig]],
+    root_config: OrchestratorConfig,
+) -> None:
+    """At merge, these members' test legs run at the verify_env knob, not their literal.
+
+    Leo's 2026-09-17 ruling (esc-5204-1) keeps the merge leg at the knob. Asked
+    of the production transform at verify's own width, as
+    ``_verify_would_inject_workers`` does, with the addopts pytest applies to
+    the committed ``test_command``.
+    """
+    module_configs = discover_module_configs()
+    assert member in module_configs, (
+        f'{member}/orchestrator.yaml is not discovered; discovered: '
+        f'{sorted(module_configs)}'
+    )
+    command = module_configs[member].test_command
+    assert command, f'{member}/orchestrator.yaml declares no test_command'
+    knob = root_config.verify_env.get(AUTO_NUM_WORKERS_KEY)
+    assert knob, (
+        f'dark-factory-orchestrator.yaml verify_env carries no '
+        f'{AUTO_NUM_WORKERS_KEY}, so there is no merge worker count to keep'
+    )
+
+    def read(rel: str) -> str | None:
+        path = REPO_ROOT / rel
+        return path.read_text(encoding='utf-8', errors='replace') if path.is_file() else None
+
+    parsed = verify_cmd.parse_config_command(command)
+    ini_addopts = verify_plan.governing_addopts(parsed, read)
+    merged = verify_cmd.override_ini_literal_worker_count(parsed, ini_addopts, knob)
+
+    assert verify_cmd.applied_worker_count(merged.base_flags) == knob, (
+        f'at merge, {command!r} would run at {WORKERS_FLAG} '
+        f'{verify_cmd.applied_worker_count(merged.base_flags)!r} on argv over the '
+        f'ini addopts {ini_addopts!r}, not at the verify_env knob {knob!r}. '
+        "verify.py's merge re-pin applies only where the governing addopts "
+        'pin a positive literal and the command names no worker count itself'
     )
 
 
