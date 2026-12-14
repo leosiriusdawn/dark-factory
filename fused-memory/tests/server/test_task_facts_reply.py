@@ -24,6 +24,8 @@ from fused_memory.server.task_facts_reply import (
     task_facts_field,
     written_task_facts,
 )
+from fused_memory.utils.canonical_labels import Referent
+from fused_memory.utils.referent_resolution import DeclaredLink, Relation
 from server.task_facts_harness import NO_STORE, task_facts_store_fixture, without_read_at
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -252,6 +254,92 @@ class TestWrittenTaskFacts:
 
         assert reply is not None and list(reply) == ['unavailable']
         assert reply['unavailable'].startswith('task facts join failed: ')
+
+
+def _declaring(id: str, task_id: str, relation: Relation | None, *, project_id: str = '') -> MemoryResult:
+    link = DeclaredLink(Referent(number=str(task_id), project_id=project_id), relation)
+    return MemoryResult(id=id, content='Nothing named.', source_store=SourceStore.mem0, declared_links=(link,))
+
+
+def _links(reply: Mapping[str, Any], ref: str) -> list[dict[str, Any]]:
+    [entry] = [entry for entry in reply['tasks'] if entry['ref'] == ref]
+    return entry['links']
+
+
+class TestDeclaredLinksInTheReply:
+    """Each entry's links carry the declared relation and its live reading (relations PRD C3)."""
+
+    @pytest.mark.asyncio
+    async def test_b9_a_declared_fix_reads_from_the_live_status(self, store: TaskFactsStore):
+        task = await store.add('Ship the fix')
+        results = [_declaring('m1', task, Relation.FIX)]
+
+        before = await _field(store, results, store.backend)
+        store.merge(task, 'abc123def')
+        after = await _field(store, results, store.backend)
+
+        link = {'result_id': 'm1', 'binding': 'structural', 'relation': 'fix'}
+        assert _links(before, f'{PROJECT}:{task}') == [{**link, 'reading': 'fix not landed'}]
+        assert _links(after, f'{PROJECT}:{task}') == [{**link, 'reading': 'fix landed'}]
+
+    @pytest.mark.asyncio
+    async def test_b10_a_blocker_on_a_cancelled_task_is_withdrawn(self, store: TaskFactsStore):
+        task = await store.add('Hold the lane', status='cancelled')
+
+        reply = await _field(store, [_declaring('m1', task, Relation.BLOCKER)], store.backend)
+
+        assert _links(reply, f'{PROJECT}:{task}') == [
+            {'result_id': 'm1', 'binding': 'structural', 'relation': 'blocker', 'reading': 'blocker withdrawn'},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_mentioned_result_has_no_relation_and_no_reading(self, store: TaskFactsStore):
+        task = await store.add('Ship the fix')
+
+        reply = await _field(store, [_note('m1', f'Task {task} is pending')], store.backend)
+
+        assert _links(reply, f'{PROJECT}:{task}') == [
+            {'result_id': 'm1', 'binding': 'mentioned', 'relation': None, 'reading': None},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_declared_link_to_an_unregistered_project_has_no_reading(self, store: TaskFactsStore):
+        reply = await _field(store, [_declaring('m1', '132', Relation.FIX, project_id='reify')], store.backend)
+
+        [entry] = reply['tasks']
+        assert entry['lookup'] == 'could_not_check'
+        assert entry['links'] == [
+            {'result_id': 'm1', 'binding': 'structural', 'relation': 'fix', 'reading': None},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_registry_is_named_at_the_top_level(self, store: TaskFactsStore):
+        reason = 'declared link registry could not be read: OperationalError: database is locked'
+
+        with_reason = await task_facts_field(
+            [], project_id=PROJECT, reader=store.backend, known_projects=store.known_projects,
+            declared_links_unavailable=reason,
+        )
+        without = await _field(store, [], store.backend)
+
+        assert with_reason['declared_links_unavailable'] == reason
+        assert 'declared_links_unavailable' not in without
+
+    @pytest.mark.asyncio
+    async def test_the_write_echo_carries_the_links_just_declared(self, store: TaskFactsStore):
+        task = await store.add('Ship the fix')
+
+        reply = await _written(
+            store, 'Nothing named.', written_ids=('m9',),
+            declared=[{'id': int(task), 'relation': 'fix'}, {'kind': 'file', 'path': 'a/b.py'}],
+            reader=store.backend,
+        )
+
+        [entry] = without_read_at(reply)['tasks']
+        assert entry['binding'] == 'structural'
+        assert entry['links'] == [
+            {'result_id': 'm9', 'binding': 'structural', 'relation': 'fix', 'reading': 'fix not landed'},
+        ]
 
 
 _FIXTURE = Path(__file__).resolve().parents[3] / 'shared' / 'tests' / 'fixtures' / 'task_facts' / 'c3_field.json'
