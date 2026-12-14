@@ -2799,8 +2799,10 @@ the lock table. A hold restored for a request still in the queue counts as
 held, as before. A request that finishes while a dispatch of its task is
 still being confirmed cannot release its hold under that claim. If the
 confirmation then refuses the task, the next `rejoin-wait` pass releases the
-hold (`lock_released`); if the dispatch is confirmed, its workflow keeps the
-files (task 13870).
+hold (`lock_released`); until that pass, up to
+`stranded_reconcile_interval_secs` later, the task, even one its request left
+`blocked`, still holds its files and carries this process's claimant. If the
+dispatch is confirmed, its workflow keeps the files (task 13870).
 
 **The wait bound.** `merge_rejoin.max_wait_secs` (default 21600, six hours;
 green tier, read at each pass) bounds how long a stamped task may wait for
