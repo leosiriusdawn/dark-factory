@@ -285,6 +285,22 @@ def _scope_to_keyword(cmd: str | None, keyword: str, files: list[str]) -> str | 
     return None if cmd is None else render(verify_plan.scope_prefix_to_keyword(cmd, keyword, files))
 
 
+def _isolation_scope_str(cmd: str | None, node_ids: list[str]) -> str | None:
+    """*cmd*'s pytest invocation narrowed to *node_ids* with every trailing module flag shed.
+
+    The flake-confirm isolation re-run and its collect-only probe are the one
+    pytest consumer left on ``verify_plan.py::scope_truncated_to_keyword``
+    rather than the flag-keeping scoper (task 14032): the re-run asks whether
+    the failing node ids pass ALONE, so the module's selection flags
+    (``-m``, ``--ignore``) and parallel flags (``-n``, ``--dist``) are not
+    carried, and ``verify_cmd.py::serial_confirm_pytest`` picks the serial
+    form from the governing config only. ``test_flake_discriminator.py``'s
+    ``TestRootFallbackRerunWithoutModuleConfigs`` and
+    ``TestRegisteredModuleWithUvSyncFlagsIsRerunScoped`` pin that shape.
+    """
+    return None if cmd is None else render(verify_plan.scope_truncated_to_keyword(cmd, 'pytest', node_ids))
+
+
 def _reproject_str(cmd: str | None, project: str) -> str | None:
     """Reproject a bare ``uv run <tool>`` command string into *project*'s uv context.
 
@@ -13274,7 +13290,7 @@ def _node_id_test_config(
         peeled = peel_uv_run_sync_flags(test_command)
         rewritten = _with_pytest_timeout_str(
             _serial_confirm_pytest_str(
-                _scope_to_keyword(peeled.core, 'pytest', list(node_ids)),
+                _isolation_scope_str(peeled.core, list(node_ids)),
                 invocation_dir=tree,
             ),
             timeout_secs,
@@ -13501,7 +13517,7 @@ def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Pat
         return None
     peeled = peel_uv_run_sync_flags(module_config.test_command)
     serial = _serial_confirm_pytest_str(
-        _scope_to_keyword(peeled.core, 'pytest', [target]), invocation_dir=tree,
+        _isolation_scope_str(peeled.core, [target]), invocation_dir=tree,
     )
     if serial is None:
         return None

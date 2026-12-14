@@ -488,6 +488,8 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     accepts is scoped WHOLE: its targets are replaced and every flag is kept,
     so a module's ``-n auto --dist loadgroup`` reaches each of its scoped runs
     (task 14032), and every pytest consumer of this function inherits that.
+    The flake-confirm isolation re-run deliberately does not call it: see
+    :func:`scope_truncated_to_keyword`.
     Everything else — the ruff and pyright slots, chains, OPAQUE commands and
     the pytest commands that function refuses — is truncated within the
     matched segment to everything up to and including the first occurrence of
@@ -547,6 +549,18 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     whole = retargetable_pytest_parse(raw) if keyword == 'pytest' else None
     if whole is not None:
         return strip_cwd(promote_cwd_to_project(scope_to(whole, files)))
+    return scope_truncated_to_keyword(raw, keyword, files)
+
+
+def scope_truncated_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyCmd:
+    """Scope *raw* to *files* after truncating it at *keyword*, for every command.
+
+    :func:`scope_prefix_to_keyword` without its whole-parse pytest branch: the
+    flags trailing *keyword* are dropped even for a retargetable pytest
+    command. That function's docstring holds the truncation and chain rules.
+    Its one direct pytest caller is the flake-confirm isolation re-run
+    (``verify.py::_isolation_scope_str``), whose docstring says why.
+    """
     parsed = parse_config_command(raw)
     unscoped = parsed if parsed.raw is not None else VerifyCmd(tool=parsed.tool, raw=raw)
 
