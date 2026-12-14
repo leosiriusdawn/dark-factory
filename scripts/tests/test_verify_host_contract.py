@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ import pytest
 import yaml
 from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyCgroupMemoryConfig
+from orchestrator.verify_cancel import WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS
 from orchestrator.verify_host_roster_file import load_roster
 from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, REMOTE_TOOL_PATH_PRELUDE
 from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
@@ -81,17 +82,17 @@ P_HOST_CONFIG = """
 
 def _roster(
     tmp_path: Path, *, df: str | None = None, p_host_config: str = P_HOST_CONFIG,
-    waived: dict[str, str] | None = None,
+    waived: dict[str, str] | None = None, wrapper_env: Mapping[str, str] | None = None,
 ) -> Path:
     df = df if df is not None else str(tmp_path / 'host' / 'df')
+    if wrapper_env is None:
+        wrapper_env = {'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS': '600', 'SPACED': 'a b'}
     text = f"""\
 hosts:
   box:
     ssh_host: box-alias
     df_checkout_path: '{df}'
-    wrapper_env:
-      ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS: '600'
-      SPACED: 'a b'
+    wrapper_env: {json.dumps(dict(wrapper_env))}
     projects:
       p:
         git_remote: box
@@ -210,16 +211,27 @@ class TestRender:
         assert (tmp_path / 'out' / 'p.yaml').is_file()
 
 
+def _installed_wrapper(tmp_path: Path, roster: Path) -> Path:
+    orchestrator = tmp_path / 'host' / 'df' / '.venv' / 'bin' / 'orchestrator'
+    orchestrator.parent.mkdir(parents=True)
+    orchestrator.write_text('#!/bin/sh\nexit 3\n')
+    orchestrator.chmod(0o755)
+    wrapper = _rendered(tmp_path, roster) / 'wrapper.sh'
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def _logged_start_and_exit(tmp_path: Path) -> tuple[list[str], list[str]]:
+    lines = (tmp_path / 'state' / 'orchestrator' / 'wrapper.log').read_text().splitlines()
+    [start] = [line for line in lines if ' START ' in line]
+    [exit_] = [line for line in lines if ' EXIT ' in line]
+    return start.split(), exit_.split()
+
+
 class TestTheRenderedWrapper:
     @pytest.fixture
     def wrapper(self, tmp_path: Path) -> Path:
-        orchestrator = tmp_path / 'host' / 'df' / '.venv' / 'bin' / 'orchestrator'
-        orchestrator.parent.mkdir(parents=True)
-        orchestrator.write_text('#!/bin/sh\nexit 3\n')
-        orchestrator.chmod(0o755)
-        wrapper = _rendered(tmp_path, _roster(tmp_path)) / 'wrapper.sh'
-        wrapper.chmod(0o755)
-        return wrapper
+        return _installed_wrapper(tmp_path, _roster(tmp_path))
 
     @staticmethod
     def _call(tmp_path: Path, wrapper: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -271,6 +283,32 @@ class TestTheRenderedWrapper:
             tmp_path, wrapper, ORCH_GATE_BIN='/usr/bin/env', ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS='900',
         ).stdout.splitlines()
         assert 'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS=900' in overridden
+
+    def test_the_start_and_exit_lines_name_the_watchdog_timeout_and_the_exit_line_its_rc(
+        self, tmp_path: Path, wrapper: Path,
+    ) -> None:
+        self._call(tmp_path, wrapper, 'verify-merge')
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        assert 'watchdog_heartbeat_timeout_secs=600' in start
+        assert 'watchdog_heartbeat_timeout_secs=600' in exit_
+        assert 'rc=3' in exit_
+
+    def test_a_dispatched_timeout_is_the_one_logged(self, tmp_path: Path, wrapper: Path) -> None:
+        self._call(tmp_path, wrapper, 'verify-merge', **{WATCHDOG_HEARTBEAT_TIMEOUT_ENV: '90.0'})
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        assert 'watchdog_heartbeat_timeout_secs=90.0' in start
+        assert 'watchdog_heartbeat_timeout_secs=90.0' in exit_
+
+    @pytest.mark.parametrize('ambient', [{}, {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: ''}], ids=['absent', 'empty'])
+    def test_with_no_timeout_set_the_log_names_the_codes_derived_default(
+        self, tmp_path: Path, ambient: dict[str, str],
+    ) -> None:
+        wrapper = _installed_wrapper(tmp_path, _roster(tmp_path, wrapper_env={'SPACED': 'a b'}))
+        self._call(tmp_path, wrapper, 'verify-merge', **ambient)
+        start, exit_ = _logged_start_and_exit(tmp_path)
+        derived = f'watchdog_heartbeat_timeout_secs={float(WATCHDOG_HEARTBEAT_TIMEOUT_SECS)!r}'
+        assert derived in start
+        assert derived in exit_
 
 
 class TestRenderRefuses:
