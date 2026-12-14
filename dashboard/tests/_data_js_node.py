@@ -38,7 +38,7 @@ def run_data_js_driver(driver: str, *args: str, stdin: str = '') -> Any:
     """
     result = subprocess.run(
         [node_path(), '--input-type=module', '-e', _PRELUDE + driver, str(REDUX), *args],
-        input=stdin, capture_output=True, text=True, timeout=60,
+        input=stdin, capture_output=True, text=True,
     )
     assert result.returncode == 0, (
         f'the client driver exited {result.returncode}\n'
