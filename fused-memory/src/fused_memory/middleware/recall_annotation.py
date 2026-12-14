@@ -1,4 +1,8 @@
-"""Bind recalled results to tasks and render their live facts: plans/live-task-facts-at-recall-prd.md C2 and C4."""
+"""Bind recalled results to tasks and render their live facts.
+
+Contracts: plans/live-task-facts-at-recall-prd.md C2 and C4, and the declared
+relations' readings of plans/fused-recall-relations-and-routes-prd.md C3.
+"""
 
 from __future__ import annotations
 
@@ -7,13 +11,17 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
+
+from shared.task_statuses import TaskStatus
 
 from fused_memory.memory_metadata import is_completion_record
 from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.memory import MemoryResult
 from fused_memory.utils.canonical_labels import Referent, parse_node_name, scan_content
 from fused_memory.utils.clip_disclosure import fit_at_word
+from fused_memory.utils.referent_resolution import Relation
 from fused_memory.utils.validation import canonicalize_project_id
 
 __all__ = [
@@ -22,8 +30,10 @@ __all__ = [
     'Binding',
     'BoundTask',
     'FactsUnavailable',
+    'Reading',
     'TaskBindings',
     'bind_tasks',
+    'relation_reading',
     'render_task_facts',
 ]
 
@@ -34,6 +44,37 @@ MAX_RESULTS_SCANNED = 100
 class Binding(StrEnum):
     STRUCTURAL = 'structural'
     MENTIONED = 'mentioned'
+
+
+class Reading(StrEnum):
+    """What a declared relation means now, given the task's live status."""
+
+    BLOCKER_CLEARED = 'blocker cleared'
+    BLOCKER_WITHDRAWN = 'blocker withdrawn'
+    BLOCKER_OPEN = 'blocker open'
+    FIX_LANDED = 'fix landed'
+    FIX_ABANDONED = 'fix abandoned'
+    FIX_NOT_LANDED = 'fix not landed'
+
+
+#: Relation -> (reading when done, when cancelled, at any other status).
+_READINGS: Mapping[Relation, tuple[Reading, Reading, Reading]] = MappingProxyType({
+    Relation.BLOCKER: (Reading.BLOCKER_CLEARED, Reading.BLOCKER_WITHDRAWN, Reading.BLOCKER_OPEN),
+    Relation.FIX: (Reading.FIX_LANDED, Reading.FIX_ABANDONED, Reading.FIX_NOT_LANDED),
+})
+
+
+def relation_reading(relation: Relation | None, facts: TaskFacts) -> Reading | None:
+    """The reading of *relation* on a task whose live facts are *facts*; None when there is none."""
+    row = _READINGS.get(relation) if relation is not None else None
+    if row is None or facts.lookup is not Lookup.FOUND:
+        return None
+    done, cancelled, other = row
+    if facts.status == TaskStatus.DONE:
+        return done
+    if facts.status == TaskStatus.CANCELLED:
+        return cancelled
+    return other
 
 
 @dataclass(frozen=True)
