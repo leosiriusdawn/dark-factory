@@ -4375,6 +4375,126 @@ class LinkHealConfig(BaseModel):
     )
 
 
+class OvertakenClaimsWrites(BaseModel):
+    """Whether the overtaken-claim sweep may write amendments, per claim kind.
+
+    Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7, "Shadow
+    and switch-on". Both ship off. Gate θ's ruling and leaf λ turn a kind on,
+    and a writing kind also needs a calibration record for the adjudicator's
+    current identity.
+    """
+
+    model_config = ConfigDict(extra='forbid')
+
+    task_link: bool = Field(
+        default=False,
+        description=(
+            'Whether an overtaken verdict on a declared blocker or fix writes its '
+            'amendment, and whether a reopened task gets its reopened amendment. '
+            'PRD C7.'
+        ),
+    )
+    file_marker: bool = Field(
+        default=False,
+        description=(
+            'Whether an overtaken verdict on a declared file marker writes its '
+            'amendment. PRD C7.'
+        ),
+    )
+
+
+class OvertakenClaimsConfig(BaseModel):
+    """The overtaken-claim adjudicator's sweep, judge and alarms (task 12466).
+
+    Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7. The only
+    consumer is ``fused-memory/scripts/overtaken_claims.py``, which loads config
+    afresh at each run start; the server holds no copy, so every leaf is
+    green-tier.
+    """
+
+    projects: list[str] = Field(
+        default_factory=list,
+        description=(
+            'The projects one sweep covers. Empty means the home project only. '
+            'PRD C7, "Candidates".'
+        ),
+    )
+    writes: OvertakenClaimsWrites = Field(
+        default_factory=OvertakenClaimsWrites,
+        description='Write switches per claim kind; both ship off. PRD C7.',
+    )
+    adjudicator_model: str = Field(
+        default='opus',
+        min_length=1,
+        description=(
+            "Claude CLI model alias the judge asks; half of the adjudicator's "
+            'identity. PRD C7, "Judge".'
+        ),
+    )
+    shard_size: int = Field(
+        default=40,
+        ge=1,
+        description='Claims per judge CLI call. PRD C7, "Judge".',
+    )
+    field_chars: int = Field(
+        default=4000,
+        ge=1,
+        description=(
+            "Cap per judged text (note text, diff), with link-heal's truncation "
+            'marker. Part of the prompt hash. PRD C7, "Judge".'
+        ),
+    )
+    shard_failure_streak: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Consecutive failed judge calls that stop judging for the run and '
+            'raise the batch-failure alarm. PRD C7, "Alarms".'
+        ),
+    )
+    max_adjudications_per_run: int = Field(
+        default=200,
+        ge=1,
+        description=(
+            'Most claims one run judges, oldest note first; the rest are backlog '
+            'and are counted. PRD C7, "Candidates".'
+        ),
+    )
+    rejudge_after_days: int = Field(
+        default=30,
+        ge=1,
+        description=(
+            'A file marker judged holds or unclear is judged again only after a '
+            'further commit and no sooner than this. PRD C7, "Candidates".'
+        ),
+    )
+    unclear_share_ceiling: float = Field(
+        default=0.25,
+        ge=0,
+        le=1,
+        description=(
+            "A kind's unclear share above this in one run raises the "
+            'unclear-share alarm. PRD C7, "Alarms".'
+        ),
+    )
+    share_alarm_min_verdicts: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            'Verdicts of a kind one run needs before either share alarm may '
+            'fire. PRD C7, "Alarms".'
+        ),
+    )
+    backlog_alarm_runs: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Consecutive runs that end with backlog for a kind before the backlog '
+            'alarm fires. PRD C7, "Alarms".'
+        ),
+    )
+
+
 class OverreachGuardConfig(BaseModel):
     """The ruling-overreach guard's Stage S shadow (design.md §6.1, task 6137)."""
 
@@ -4465,6 +4585,8 @@ class FusedMemoryConfig(BaseSettings):
     )
     # Bare submodel for the same per-leaf-reload reason as write_triage above.
     link_heal: LinkHealConfig = Field(default_factory=LinkHealConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage above.
+    overtaken_claims: OvertakenClaimsConfig = Field(default_factory=OvertakenClaimsConfig)
     curator: CuratorConfig = Field(default_factory=CuratorConfig)
     summary_rebuild: SummaryRebuildConfig = Field(default_factory=SummaryRebuildConfig)
     path_scope_adjudicator: PathScopeAdjudicatorConfig = Field(

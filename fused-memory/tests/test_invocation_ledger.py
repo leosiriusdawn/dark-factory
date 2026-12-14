@@ -27,6 +27,7 @@ class TestLedgerRole:
             'recon_judge',
             'recon_verify',
             'link_adjudicator',
+            'overtaken_claim_adjudicator',
         }
 
     @pytest.mark.parametrize(

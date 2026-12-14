@@ -40,6 +40,7 @@ CALLERS = (
     "scripts/sync-orchestrator-env.sh",
     "scripts/memory-metadata-coverage-census.sh",
     "scripts/fused-memory-link-heal.sh",
+    "scripts/fused-memory-overtaken-claims.sh",
 )
 
 STUB_MARKER = "STUB-RESOLVER-CALLED"

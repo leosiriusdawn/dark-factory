@@ -752,6 +752,32 @@ link_heal:
 #   # link-heal-adjudicator as would_escape, a writing run files it.
 #   shard_failure_streak: 3
 
+# The overtaken-claim adjudicator (task 12466; plans/fused-recall-relations-and-routes-prd.md C7).
+# Read by fused-memory/scripts/overtaken_claims.py at each run start, so an edit takes effect
+# on the next run with no restart. The commented values are the shipped defaults.
+overtaken_claims:
+  projects: [dark_factory, reify, solar_challenge, solar_challenge_platform, scoping_intake]
+  # Shadow: gate θ / leaf λ turn a kind on; a writing kind also needs a calibration record.
+  writes: {task_link: false, file_marker: false}
+#   # Claude CLI model alias the judge asks; half of the adjudicator's identity.
+#   adjudicator_model: opus
+#   # Claims per judge CLI call.
+#   shard_size: 40
+#   # Cap per judged text, with the truncation marker; part of the prompt hash.
+#   field_chars: 4000
+#   # Consecutive failed judge calls that stop judging (overtaken-claims-batch-failures).
+#   shard_failure_streak: 3
+#   # Most claims one run judges, oldest note first; the rest are counted as backlog.
+#   max_adjudications_per_run: 200
+#   # A file marker judged holds or unclear waits for a further commit and this many days.
+#   rejudge_after_days: 30
+#   # A kind's unclear share above this raises overtaken-claims-unclear-share.
+#   unclear_share_ceiling: 0.25
+#   # Verdicts of a kind a run needs before either share alarm may fire.
+#   share_alarm_min_verdicts: 20
+#   # Consecutive runs ending with backlog before overtaken-claims-backlog fires.
+#   backlog_alarm_runs: 3
+
 # Entity-node minting (task 4932) — the ensure_entity_node MCP tool, which
 # CREATES a Graphiti Entity node so a dangling referent has something to point
 # at. All five leaves are green-tier hot-reloadable: they are registered in
