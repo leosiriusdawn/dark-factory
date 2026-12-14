@@ -4,6 +4,11 @@ The worktree is real; planning is recorded rather than run, and a merge request
 reaching the queue is answered ``done``. Shared by the workflow-entry tests and
 the restart-rejoin boundary tests, so both drive the dispatched workflow's
 public ``run()``.
+
+Given a real ``GitOps`` (``git_ops=``), the start runs the real
+``GitOps.create_worktree`` reuse path, which rebases the task branch onto main,
+and the merge phase's own git calls are real; the fake merge worker then lands
+each request on main as a real merge commit of the branch's tree.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
+from orchestrator.git_ops import GitOps
 from orchestrator.workflow import WorkflowOutcome
 
 MERGE_SHA = 'c' * 40
@@ -31,10 +37,14 @@ MERGE_SHA = 'c' * 40
 IsAncestor = Callable[[str, str], Awaitable[bool]]
 
 
-def git_head(worktree: Path) -> str:
+def git(cwd: Path, *args: str) -> str:
     return subprocess.run(
-        ['git', 'rev-parse', 'HEAD'], cwd=worktree, capture_output=True, text=True, check=True,
+        ['git', *args], cwd=cwd, capture_output=True, text=True, check=True,
     ).stdout.strip()
+
+
+def git_head(worktree: Path) -> str:
+    return git(worktree, 'rev-parse', 'HEAD')
 
 
 class RejoinWorkflowRig:
@@ -42,6 +52,7 @@ class RejoinWorkflowRig:
         self, *, worktree: Path, project_root: Path, escalations_dir: Path,
         monkeypatch: pytest.MonkeyPatch, task_files: list[str],
         task_id: str = '50', is_ancestor: IsAncestor | None = None,
+        git_ops: GitOps | None = None,
     ) -> None:
         self.worktree = worktree
         self.project_root = project_root
@@ -49,7 +60,8 @@ class RejoinWorkflowRig:
         self.monkeypatch = monkeypatch
         self.task_files = list(task_files)
         self.task_id = task_id
-        self.head = git_head(worktree)
+        self.real_git_ops = git_ops
+        self.head = git_head(worktree) if worktree.exists() else ''
         self._is_ancestor = is_ancestor or self._is_head
         self._dispatch()
 
@@ -66,12 +78,17 @@ class RejoinWorkflowRig:
         )
         wf = self.f.wf
         wf.worktree = None
-        wf.git_ops.create_worktree = AsyncMock(return_value=SimpleNamespace(
-            path=self.worktree, reify_debug_port=None, base_commit=self.head,
-        ))
+        if self.real_git_ops is None:
+            wf.git_ops.create_worktree = AsyncMock(return_value=SimpleNamespace(
+                path=self.worktree, reify_debug_port=None, base_commit=self.head,
+            ))
+        else:
+            wf.git_ops = self.real_git_ops
+            wf.config.pre_merge_reverify = False
         self.monkeypatch.setattr(wf, '_sync_worktree_venvs', AsyncMock())
         self.artifacts = TaskArtifacts.for_task(self.worktree, wf.task_id)
-        self.artifacts.init(wf.task_id, 'T', 'd', base_commit=self.head)
+        if self.worktree.exists():
+            self.artifacts.init(wf.task_id, 'T', 'd', base_commit=self.head)
         wf.escalation_queue = self.escalations = EscalationQueue(self.escalations_dir)
         wf.event_store = self.event_store = MagicMock()
         wf.config.unblock_auto.enabled = False
@@ -84,11 +101,12 @@ class RejoinWorkflowRig:
         self.monkeypatch.setattr(wf, '_recover_if_already_merged', AsyncMock(return_value=None))
         self.plan = AsyncMock(return_value=WorkflowOutcome.DONE)
         self.monkeypatch.setattr(wf, '_plan', self.plan)
-        wf.git_ops.is_ancestor = AsyncMock(side_effect=self._is_ancestor)
+        if self.real_git_ops is None:
+            wf.git_ops.is_ancestor = AsyncMock(side_effect=self._is_ancestor)
+            wf.git_ops.rebase_onto_main = AsyncMock(return_value=False)
         wf.git_ops.merge_tree_conflicts = AsyncMock(
             return_value=SimpleNamespace(clean=True, conflicted_paths=[]),
         )
-        wf.git_ops.rebase_onto_main = AsyncMock(return_value=False)
         wf.git_ops.rebind_branch_to_head = AsyncMock(return_value=True)
         wf.git_ops.get_merge_commit_diff_files = AsyncMock(return_value=([], None))
         wf.git_ops.get_files_touched_in_branch = AsyncMock(return_value=(list(self.task_files), None))
@@ -118,7 +136,7 @@ class RejoinWorkflowRig:
             self.writes_before_submit = list(self.f.update_task.call_args_list)
             self.requests.append(req)
             req.result.set_result(SimpleNamespace(
-                status='done', merge_sha=MERGE_SHA,
+                status='done', merge_sha=self._landed(req),
                 superseded_by=None, reason='', landed_via_chain=None, vouched_by=None,
             ))
 
@@ -128,6 +146,18 @@ class RejoinWorkflowRig:
             return self.report.outcome
         finally:
             worker.cancel()
+
+    def _landed(self, req: Any) -> str:
+        """The merge sha a ``done`` answer names: a real merge of the branch's tree onto main in real-git mode."""
+        if self.real_git_ops is None:
+            return MERGE_SHA
+        tip = git_head(req.worktree)
+        merge = git(
+            self.project_root, 'commit-tree', f'{tip}^{{tree}}', '-p', 'main', '-p', tip,
+            '-m', f'Merge task {self.task_id}',
+        )
+        git(self.project_root, 'update-ref', 'refs/heads/main', merge)
+        return merge
 
     def rejoin_events(self) -> list[dict[str, Any]]:
         return [
