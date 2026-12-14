@@ -2147,7 +2147,9 @@ class TestTheJudgeRouteProbe:
             server.set_response('/responses', responses_body('{}'))
             service = self._service(server, key)
 
-            assert await judge_module.probe_judge_route(service, timeout=5.0) is None
+            assert await judge_module.probe_judge_route(
+                service, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+            ) is None
 
             requests = server.requests
             assert [r['path'] for r in requests] == ['/v1/responses']
@@ -2165,10 +2167,11 @@ class TestTheJudgeRouteProbe:
             )
             with pytest.raises(openai.InternalServerError):
                 await judge_module.probe_judge_route(
-                    self._service(server, 'sk-probe'), timeout=5.0,
+                    self._service(server, 'sk-probe'), timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
                 )
 
     @pytest.mark.asyncio
+    @pytest.mark.timing(reason="the caller's probe deadline expiring is the behaviour under test")
     async def test_the_callers_timeout_bounds_the_call_not_the_judge_budget(self) -> None:
         with mock_openai_server() as server:
             server.stall('/responses')
