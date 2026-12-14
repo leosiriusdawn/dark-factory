@@ -33,6 +33,7 @@ from df_observation_file import (
     Record,
     read_observation_dir,
 )
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.verify_cache.observation_store import PassRun, TestRef, observation_dir
 from orchestrator.verify_cache.report_key import Access, AccessKind, KeyObservation, ObservedCode
@@ -82,7 +83,10 @@ class TestSampleFiles:
             'from orchestrator.verify_cache.stage1.key_inputs import sample_files\n'
             f'print(sorted(sample_files({self.FILES!r}, 8)["alpha"]))\n'
         )
-        other = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=True)
+        other = subprocess.run(
+            [sys.executable, '-c', script], capture_output=True, text=True, check=True,
+            env=workspace_child_env(),
+        )
         assert other.stdout.strip() == str(sorted(sample_files(self.FILES, 8)['alpha']))
 
     def test_adding_a_file_moves_at_most_one_file_out(self) -> None:
