@@ -13,7 +13,7 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
@@ -23,12 +23,15 @@ import pytest
 from _pidfd_kernel import needs_group_pidfd_signals
 from df_pytest_isolation import wait_pid_gone
 
+from shared.pidfd import pidfd_open
 from shared.proc_group import (
     LeaderPidfd,
     SigkillDispatch,
     open_leader_pidfd,
     pid_running,
     sigkill_process_group,
+    sigterm_process_group,
+    terminate_process_group,
 )
 
 pytestmark = [pytest.mark.skipif(sys.platform != 'linux', reason='pidfds are Linux-only'), pytest.mark.medium]
@@ -44,7 +47,7 @@ class _ChildView:
 
 @contextlib.asynccontextmanager
 async def _session_leader(script: str) -> AsyncIterator[asyncio.subprocess.Process]:
-    """``sh -c script`` leading a new session, its stdin piped; killed and reaped on exit."""
+    """``sh -c script`` leading a new session, its stdin and stdout piped; killed and reaped on exit."""
     proc = await asyncio.create_subprocess_exec(
         'sh', '-c', script,
         stdin=asyncio.subprocess.PIPE,
@@ -186,3 +189,148 @@ async def test_the_pidfd_is_closed_when_the_context_exits() -> None:
             os.fstat(held)
         assert closed.value.errno == errno.EBADF
         await proc.communicate(b'go\n')
+
+
+def _kill_if_running(pid: int | None) -> None:
+    if pid is not None and pid_running(pid):
+        os.kill(pid, signal.SIGKILL)
+
+
+@needs_group_pidfd_signals
+async def test_terminate_through_a_held_pidfd_kills_a_term_ignoring_survivor_of_a_reaped_leader() -> None:
+    helper = None
+    try:
+        async with _session_leader("trap '' TERM; sleep 600 >/dev/null 2>&1 & echo $!; read _") as proc:
+            pgid = proc.pid
+            with open_leader_pidfd(proc) as fd:
+                assert fd is not None
+                out, _ = await proc.communicate(b'go\n')
+                helper = int(out)
+                assert proc.returncode == 0
+                assert pid_running(helper), 'the helper died on its own; nothing left to prove'
+
+                with _member_pidfd(helper) as helper_fd:
+                    await terminate_process_group(proc, pgid, grace_secs=0.5, leader_pidfd=fd)
+
+                    await _exited(helper_fd)
+            assert not pid_running(helper), (
+                f'helper pid {helper} ignored TERM and outlived terminate_process_group '
+                'although the pidfd of its reaped leader was held'
+            )
+    finally:
+        _kill_if_running(helper)
+
+
+@needs_group_pidfd_signals
+async def test_terminate_through_a_held_pidfd_ends_a_survivor_of_a_reaped_leader() -> None:
+    helper = None
+    try:
+        async with _session_leader('sleep 600 >/dev/null 2>&1 & echo $!; read _') as proc:
+            pgid = proc.pid
+            with open_leader_pidfd(proc) as fd:
+                assert fd is not None
+                out, _ = await proc.communicate(b'go\n')
+                helper = int(out)
+                assert pid_running(helper), 'the helper died on its own; nothing left to prove'
+
+                with _member_pidfd(helper) as helper_fd:
+                    await terminate_process_group(proc, pgid, grace_secs=0.5, leader_pidfd=fd)
+
+                    await _exited(helper_fd)
+            assert not pid_running(helper)
+    finally:
+        _kill_if_running(helper)
+
+
+@needs_group_pidfd_signals
+async def test_terminate_through_a_held_pidfd_on_an_emptied_group_signals_nothing_by_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killpg_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, 'killpg', lambda pgid, sig: killpg_calls.append((pgid, sig)))
+    async with _session_leader('read _') as proc:
+        pgid = proc.pid
+        with open_leader_pidfd(proc) as fd:
+            assert fd is not None
+            await proc.communicate(b'go\n')
+
+            await terminate_process_group(proc, pgid, grace_secs=0.5, leader_pidfd=fd)
+
+    assert killpg_calls == []
+
+
+@needs_group_pidfd_signals
+async def test_sigterm_through_a_held_pidfd_reaches_a_member_after_its_leader_exited() -> None:
+    """The leader alone holds stdout, so its EOF proves the leader exited."""
+    member = None
+    try:
+        async with _session_leader('sleep 600 >/dev/null 2>&1 & echo $!; read _') as proc:
+            assert proc.stdout is not None and proc.stdin is not None
+            pgid = proc.pid
+            with open_leader_pidfd(proc) as fd:
+                assert fd is not None
+                member = int(await proc.stdout.readline())
+                with _member_pidfd(member) as member_fd:
+                    proc.stdin.write(b'go\n')
+                    await proc.stdout.read()
+                    assert pid_running(member), 'the member died on its own; nothing left to prove'
+
+                    sigterm_process_group(proc, pgid, leader_pidfd=fd)
+
+                    await _exited(member_fd)
+            assert not pid_running(member)
+            assert await proc.wait() == 0, 'the leader was signalled, so the TERM need not have gone through the group'
+    finally:
+        _kill_if_running(member)
+
+
+@contextlib.contextmanager
+def _member_pidfd(pid: int) -> Iterator[int]:
+    fd = pidfd_open(pid)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+async def _exited(pidfd: int) -> None:
+    """Return once the process *pidfd* names has exited: a pidfd polls readable from its exit on."""
+    loop = asyncio.get_running_loop()
+    readable: asyncio.Future[None] = loop.create_future()
+    loop.add_reader(pidfd, lambda: readable.done() or readable.set_result(None))
+    try:
+        await readable
+    finally:
+        loop.remove_reader(pidfd)
+
+
+async def test_sigterm_without_a_pidfd_terminates_the_leader_alone() -> None:
+    member = None
+    try:
+        async with _session_leader('sleep 600 >/dev/null 2>&1 & echo $!; read _') as proc:
+            assert proc.stdout is not None
+            member = int(await proc.stdout.readline())
+
+            sigterm_process_group(proc, proc.pid, leader_pidfd=None)
+
+            assert await proc.wait() == -signal.SIGTERM
+            assert pid_running(member)
+    finally:
+        _kill_if_running(member)
+
+
+async def test_sigterm_with_a_refused_pgid_terminates_the_leader_alone() -> None:
+    member = None
+    try:
+        async with _session_leader('sleep 600 >/dev/null 2>&1 & echo $!; read _') as proc:
+            assert proc.stdout is not None
+            with open_leader_pidfd(proc) as fd:
+                assert fd is not None
+                member = int(await proc.stdout.readline())
+
+                sigterm_process_group(proc, os.getpgrp(), leader_pidfd=fd)
+
+            assert await proc.wait() == -signal.SIGTERM
+            assert pid_running(member), 'the refused pgid still let the TERM reach the group'
+    finally:
+        _kill_if_running(member)
