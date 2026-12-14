@@ -113,8 +113,11 @@ def _queues(*esc_ids: str) -> dict:
     """``build_escalation_queues`` output: one projA subsection holding a pending row per id."""
     rows = [
         {
-            'id': esc_id, 'task_id': '1', 'level': 0, 'status': 'pending',
-            'summary': 'oops', 'project': 'projA', 'project_root': '/p/projA',
+            **Escalation(
+                id=esc_id, task_id='1', agent_role='implementer', severity='blocking',
+                category='design_concern', summary='oops',
+            ).to_dict(),
+            'project': 'projA', 'project_root': '/p/projA',
         }
         for esc_id in esc_ids
     ]

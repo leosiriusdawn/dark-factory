@@ -515,6 +515,73 @@ class TestDeliveredCheckOwnerReachesTheWire:
         assert row['delivered_check_owner'] is None
 
 
+class TestRowsShipOnlyWhatTheTabRenders:
+    """Task 13886: an ``/escalations`` row carries only what tab_escalations.jsx reads.
+
+    The sidebar reads ``detail`` on demand from the escalation-record route,
+    and ``dedupe_count`` stands in for the ``dedupe_children`` id list.
+    """
+
+    SERVED_KEYS = frozenset({
+        'id', 'task_id', 'level', 'status', 'severity', 'summary', 'timestamp',
+        'category', 'agent_role', 'worktree', 'workflow_state', 'suggested_action',
+        'resolution', 'delivered_check_owner', 'dedupe_count', 'project', 'task',
+    })
+
+    def _heavy_record(self) -> dict:
+        from escalation.models import Escalation
+
+        return Escalation(
+            id='esc-7700-1', task_id='7700', agent_role='implementer', severity='blocking',
+            category='design_concern', summary='needs a ruling',
+            timestamp='2026-09-01T00:00:00+00:00', detail='x' * 3000,
+            suggested_action='expand_scope', worktree='/w/7700', workflow_state='execute',
+            dedupe_count=5, dedupe_children=['esc-a-1', 'esc-b-1'],
+            triage_note='verified on main', options=['A: shrink', 'B: raise'],
+            evidence=[{'observation': 'red', 'measured_at': 'HEAD=abc', 'ref': 'rerun#1'}],
+            root_cause='the list ships the record',
+        ).to_dict()
+
+    def test_a_row_holds_exactly_the_rendered_fields(self, tmp_path):
+        primary = tmp_path / 'primary'
+        config = _config(primary)
+        record = self._heavy_record()
+        _put(_queues_dir(primary), record)
+
+        (row,) = _served_rows(config)
+
+        assert set(row) == self.SERVED_KEYS
+        assert {'detail', 'dedupe_children', 'triage_note'}.isdisjoint(row)
+        assert row['dedupe_count'] == 5
+        for key in self.SERVED_KEYS - {'project', 'task'}:
+            assert row[key] == record[key], key
+
+    def test_a_row_lacking_a_rendered_field_names_its_row(self):
+        from dashboard.data import redux_api
+        from dashboard.data.datum import DatumContractError, DatumInvariant, unknown_datum
+        from dashboard.data.escalation_corpus import EscalationView
+
+        row = {**self._heavy_record(), 'project': 'projA', 'project_root': '/p/projA'}
+        del row['severity']
+        views = {view: unknown_datum('not measured', 120) for view in EscalationView}
+        queues = {
+            'subsections': [{
+                'id': '/p/projA', 'label': 'projA', 'kind': 'orchestrator',
+                'escalations': [row], 'skipped': [], 'summary': {}, 'views': views,
+            }],
+            'summary': {},
+            'views': views,
+        }
+        cards = {('/p/projA', 'esc-7700-1'): unknown_datum('no task', 120)}
+
+        with pytest.raises(DatumContractError) as raised:
+            redux_api.shape_escalations(queues, cards, served_at=NOW)
+
+        assert raised.value.invariant is DatumInvariant.VALUE_CONTRACT
+        assert 'ESCALATIONS projA esc-7700-1' in str(raised.value)
+        assert 'severity' in str(raised.value)
+
+
 class TestOwnerAttribution:
     """Each row's owning root: its queue's, or — for reconciliation — worktree, then active rows."""
 
