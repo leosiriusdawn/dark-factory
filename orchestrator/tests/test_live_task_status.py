@@ -227,8 +227,7 @@ class TestParseLinks:
         (result_link('r-1', relation='hinders'), 'relation', "'hinders'"),
         (result_link('r-1', binding='inferred'), 'binding', "'inferred'"),
         ({**result_link(), 'result_id': 7}, 'result_id', '7'),
-        (result_link('r-1', reading='fix landed'), 'reading', "'fix landed'"),
-    ], ids=['unknown-relation', 'unknown-binding', 'non-string-result-id', 'reading-without-relation'])
+    ], ids=['unknown-relation', 'unknown-binding', 'non-string-result-id'])
     def test_a_malformed_link_names_its_path_and_value(self, link, key, offending):
         reason = _malformed_reason(task_facts_field(found_task(), found_task('dark_factory:9', links=[
             result_link('r-0'), link,
@@ -236,6 +235,19 @@ class TestParseLinks:
 
         assert f'tasks[1].links[1].{key}' in reason
         assert offending in reason
+
+    @pytest.mark.parametrize(('link', 'rule'), [
+        (result_link('r-1', reading='fix landed'), "a reading only with a relation (reading='fix landed')"),
+        (result_link('r-1', binding='mentioned', relation='fix'), 'a relation only on a structural link (binding=mentioned, relation=fix)'),
+    ], ids=['reading-without-relation', 'relation-on-a-mentioned-link'])
+    def test_a_link_breaking_an_invariant_names_its_path_and_the_rule_resultlink_enforces(self, link, rule):
+        reason = _malformed_reason(task_facts_field(found_task(), found_task('dark_factory:9', links=[
+            result_link('r-0'), link,
+        ])))
+
+        assert f'tasks[1].links[1]: {rule}' in reason
+        with pytest.raises(ValueError, match=re.escape(rule)):
+            ResultLink('r-1', Binding(link['binding']), link['relation'] and Relation(link['relation']), link['reading'])
 
     def test_the_relation_words(self):
         assert [relation.value for relation in Relation] == ['blocker', 'cause', 'fix', 'relevant']
@@ -601,6 +613,42 @@ class TestCombineTaskFacts:
             ResultLink('r-1', Binding.STRUCTURAL, Relation.CAUSE, None),
             ResultLink('r-2', Binding.STRUCTURAL, Relation.BLOCKER, 'blocker cleared'),
         )
+
+
+    def test_a_reading_from_a_reply_that_could_not_check_follows_the_answered_facts(self):
+        unchecked = unchecked_task(
+            'dark_factory:9261', 'task store read failed: OSError: gone', links=[result_link('r-1', relation='fix')],
+        )
+        answered = found_task(
+            'dark_factory:9261', status='pending', links=[result_link('r-1', relation='fix', reading='fix not landed')],
+        )
+
+        combined = _combined(task_facts_field(unchecked), task_facts_field(answered))
+
+        assert combined.tasks[0].links == (ResultLink('r-1', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),)
+        assert render_live_task_status(combined, project_id=PROJECT, own_task_id=None).splitlines() == [
+            LIVE_HEADER, '- pending: 9261 "Short title" (declared fix: fix not landed)',
+        ]
+
+    def test_a_reading_from_a_reply_that_saw_another_status_follows_the_kept_status(self):
+        earlier = found_task(
+            'dark_factory:9261', status='pending', links=[result_link('r-1', relation='fix', reading='fix not landed')],
+        )
+        later = found_task('dark_factory:9261', status='done', links=[
+            result_link('r-2', relation='fix', reading='fix landed'),
+            result_link('r-3', relation='blocker', reading='blocker cleared'),
+        ])
+
+        combined = _combined(task_facts_field(earlier), task_facts_field(later))
+
+        assert combined.tasks[0].links == (
+            ResultLink('r-1', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),
+            ResultLink('r-2', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),
+            ResultLink('r-3', Binding.STRUCTURAL, Relation.BLOCKER, None),
+        )
+        assert render_live_task_status(combined, project_id=PROJECT, own_task_id=None).splitlines() == [
+            LIVE_HEADER, '- pending: 9261 "Short title" (declared fix: fix not landed) (declared blocker)',
+        ]
 
 
 class TestRenderUnread:
