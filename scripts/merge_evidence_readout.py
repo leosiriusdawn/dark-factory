@@ -16,6 +16,7 @@ fails and a wrong path raises instead of creating a db.
 from __future__ import annotations
 
 import argparse
+import bisect
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -367,16 +368,64 @@ def absent_on_root(rows: EvidenceRows) -> list[str]:
     return [f'{INDENT}{len(with_base)} of {len(rows.scans)} scans had a base tree', *tally(checks)]
 
 
+def plans_of(rows: EvidenceRows) -> list[MergeObservationRecord]:
+    return [row.record for row in rows.observations if row.record.rule_plan is not None]
+
+
 def rates(rows: EvidenceRows) -> list[str]:
-    if not any(row.record.rule_plan is not None for row in rows.observations):
+    """The rates the newest plan used, as the lane fitted them, each with its n."""
+    plans = [observation.rule_plan for observation in plans_of(rows) if observation.rule_plan is not None]
+    if not plans:
         return no_rows('rule_plan')
-    return []
+    newest = plans[-1].rates
+    return [
+        f'{INDENT}defect_rate {newest.defect_rate:.3f} (n {newest.n.defect_rate})',
+        f'{INDENT}cleared_defect_rate {newest.cleared_defect_rate:.3f} (n {newest.n.cleared_defect_rate})',
+        f'{INDENT}unscannable_share {newest.unscannable_share:.3f} (n {newest.n.unscannable_share})',
+        f'{INDENT}scan_tree_cost {newest.scan_tree_cost:.3f} (n {newest.n.scan_tree_cost})',
+        f'{INDENT}from {len(plans)} plans',
+    ]
+
+
+#: Upper edges of the ten equal-width predicted-pass bins (PRD open question 4); 1.0 falls in the last.
+BIN_EDGES = tuple(edge / 10 for edge in range(1, 10))
+
+
+def plan_is_the_batch(observation: MergeObservationRecord) -> bool:
+    """The plan's members are the verified tree's own members: the build was not cut short."""
+    plan, tree = observation.rule_plan, observation.tree
+    return plan is not None and tree is not None and (
+        {member.request_id for member in plan.members} == {member.request_id for member in tree.own_members}
+    )
+
+
+def bin_line(index: int, binned: Sequence[MergeObservationRecord]) -> str:
+    label = f'[{index / 10:.1f}, {(index + 1) / 10:.1f}{"]" if index == len(BIN_EDGES) else ")"}'
+    if not binned:
+        return f'{INDENT}{label}  n 0'
+    predicted = sum(observation.rule_plan.pass_chance for observation in binned if observation.rule_plan is not None)
+    passed = sum(1 for observation in binned if observation.facts.evidence is Evidence.PASS)
+    return (
+        f'{INDENT}{label}  n {len(binned)}  mean predicted {predicted / len(binned):.2f}  '
+        f'observed pass {passed / len(binned):.2f}'
+    )
 
 
 def predicted_pass(rows: EvidenceRows) -> list[str]:
-    if not any(row.record.rule_plan is not None for row in rows.observations):
+    """Each planned batch's predicted pass chance against its verdict, in ten bins; a batch cut short is counted apart."""
+    plans = plans_of(rows)
+    if not plans:
         return no_rows('rule_plan')
-    return []
+    judged_plans = [observation for observation in plans if observation.facts.evidence is not Evidence.NONE]
+    bins: list[list[MergeObservationRecord]] = [[] for _ in range(len(BIN_EDGES) + 1)]
+    for observation in filter(plan_is_the_batch, judged_plans):
+        if observation.rule_plan is not None:
+            bins[bisect.bisect_right(BIN_EDGES, observation.rule_plan.pass_chance)].append(observation)
+    differs = len(judged_plans) - sum(map(len, bins))
+    return [
+        *(bin_line(index, binned) for index, binned in enumerate(bins)),
+        f'{INDENT}plan differs from the verified batch: {differs}',
+    ]
 
 
 def returned_and_passed(rows: EvidenceRows, culprit: MemberAt) -> bool:
