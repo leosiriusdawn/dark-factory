@@ -1314,6 +1314,24 @@ async def judge_write(
     )
 
 
+ROUTE_PROBE_PROMPT = 'Route probe: answer with any JSON object.'
+
+
+async def probe_judge_route(memory_service: Any, *, timeout: float) -> None:
+    """One call on the judge's own route and request shape, for ``scripts/lane_dependency_probe.py``.
+
+    Bounded by *timeout* instead of the judge budget; raises whatever the call raised.
+    """
+    await _call_llm(
+        provider=resolve_judge_provider(memory_service),
+        model=resolve_judge_model(memory_service),
+        prompt=ROUTE_PROBE_PROMPT,
+        memory_service=memory_service,
+        timeout=timeout,
+        reasoning_effort=resolve_judge_reasoning_effort(memory_service),
+    )
+
+
 def _slate_trim_facts(
     candidates: Any, selected: Sequence[MemoryResult], candidate_count: int,
 ) -> tuple[TruncationFact, ...]:
