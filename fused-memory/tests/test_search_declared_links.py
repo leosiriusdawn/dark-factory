@@ -199,23 +199,32 @@ class TestGraphHits:
 
     @pytest.mark.asyncio
     async def test_the_registry_read_overlaps_the_endpoint_name_read(self, mock_config, registry):
+        await registry.record('ep1', [_link('9', Relation.FIX)], project_id=PROJECT)
         registry_asked = asyncio.Event()
+        names_asked = asyncio.Event()
         graphiti = _graph(_edge('e1', 'ep1'))
         names = graphiti.get_node_names_by_uuids.return_value
 
         async def names_after_the_registry_is_asked(*args: object, **kwargs: object) -> dict[str, str]:
+            names_asked.set()
             await registry_asked.wait()
             return names
 
-        async def reads(episode_uuids: Sequence[str]) -> Mapping[str, tuple[DeclaredLink, ...]]:
+        async def registry_after_the_names_are_asked(
+            episode_uuids: Sequence[str],
+        ) -> Mapping[str, tuple[DeclaredLink, ...]]:
             registry_asked.set()
+            await names_asked.wait()
             return await registry.links_for_episodes(episode_uuids)
 
         graphiti.get_node_names_by_uuids = AsyncMock(side_effect=names_after_the_registry_is_asked)
 
-        [hit] = await _search(mock_config, graphiti=graphiti, declared_links=reads)
+        results = await _search(mock_config, graphiti=graphiti, declared_links=registry_after_the_names_are_asked)
 
+        [hit] = results
         assert hit.entities == ['Task 9', 'Redis']
+        assert hit.declared_links == (_link('9', Relation.FIX),)
+        assert results.declared_links_unavailable is None
 
     @pytest.mark.asyncio
     async def test_declared_links_never_reach_a_results_wire_shape(self, mock_config, registry):
