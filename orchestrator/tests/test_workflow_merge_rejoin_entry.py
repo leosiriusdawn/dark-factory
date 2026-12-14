@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _rejoin_workflow_rig import RejoinWorkflowRig
 from _workflow_helpers import _init_git_repo
+from escalation.models import Escalation
 from shared.merge_rejoin_record import (
     MERGE_REJOIN_METADATA_KEY,
     MergeRejoinRecord,
@@ -23,6 +24,7 @@ from shared.merge_rejoin_record import (
     RejoinStamp,
 )
 
+from orchestrator import rejoin_wait
 from orchestrator.merge_rejoin import FallThroughCause, RejoinStep
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.workflow import WorkflowOutcome
@@ -311,3 +313,45 @@ class TestAStampWhoseConsumeDoesNotLandRequeuesTheTask:
         assert [event['step'] for event in scene.rejoin_events()] == [
             RejoinStep.FELL_THROUGH.value,
         ]
+
+
+def _wait_alarm(scene: _Scene) -> Escalation:
+    """The L1 ``RejoinWaitPass`` files for a stamp left waiting."""
+    esc = Escalation(
+        id=scene.escalations.make_id(scene.wf.task_id), task_id=scene.wf.task_id,
+        agent_role=rejoin_wait.AGENT_ROLE, severity='blocking', category=rejoin_wait.CATEGORY,
+        summary=f'Task {scene.wf.task_id} has waited 7.0h to rejoin its merge phase',
+        detail='', suggested_action='investigate_and_retry', level=1,
+    )
+    scene.escalations.submit(esc)
+    return esc
+
+
+def _status(scene: _Scene, esc: Escalation) -> str | None:
+    record = scene.escalations.get(esc.id)
+    return None if record is None else record.status
+
+
+@pytest.mark.asyncio
+class TestTheWaitAlarmClosesWithTheStampConsume:
+    @pytest.mark.parametrize('stamp_args', [
+        pytest.param({}, id='merge_path'),
+        pytest.param({'plan_files': None}, id='fall_through'),
+    ])
+    async def test_a_landed_consume_resolves_it(self, scene: _Scene, stamp_args: dict):
+        scene.stamped(**stamp_args)
+        alarm = _wait_alarm(scene)
+
+        await scene.run()
+
+        assert _status(scene, alarm) == 'resolved'
+
+    @pytest.mark.parametrize('refusal', REFUSALS)
+    async def test_a_refused_consume_leaves_it_pending(self, scene: _Scene, refusal: str):
+        scene.stamped()
+        scene.refuse_the_stamp_consume(refusal)
+        alarm = _wait_alarm(scene)
+
+        await scene.run()
+
+        assert _status(scene, alarm) == 'pending'

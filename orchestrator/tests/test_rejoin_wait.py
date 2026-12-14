@@ -18,7 +18,7 @@ from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.module_charter import derive_modules
 from orchestrator.recovered_merge_holds import RecoveredMergeHolds
-from orchestrator.rejoin_wait import RejoinWaitPass
+from orchestrator.rejoin_wait import AGENT_ROLE, CATEGORY, RejoinWaitPass, close_wait_alarms
 from orchestrator.scheduler import Scheduler
 
 pytestmark = pytest.mark.medium
@@ -250,3 +250,54 @@ class TestTheL1StatesTheLiveRow:
         [esc] = scene.filed()
         assert 'row unread' in esc.detail
         assert 'status:' not in esc.detail
+
+
+def _pending_record(
+    queue: EscalationQueue, task_id: str, *, agent_role: str = AGENT_ROLE, category: str = CATEGORY,
+) -> Escalation:
+    esc = Escalation(
+        id=queue.make_id(task_id), task_id=task_id, agent_role=agent_role, severity='blocking',
+        category=category, summary=f'{agent_role} {category}', detail='',
+        suggested_action='investigate_and_retry', level=1,
+    )
+    queue.submit(esc)
+    return esc
+
+
+@pytest.mark.asyncio
+class TestTheWaitAlarmIsClosedWhenTheTaskStarts:
+    async def test_the_filed_alarm_is_resolved_naming_the_start_and_the_stamp(
+        self, scene: _Scene,
+    ) -> None:
+        await scene.wait_pass().run_pass()
+        [alarm] = scene.filed()
+
+        closed = close_wait_alarms(scene.escalations, _TID, request_id=_REQUEST_ID)
+
+        assert closed == [alarm.id]
+        resolved = scene.escalations.get(alarm.id)
+        assert resolved is not None
+        assert (resolved.status, resolved.resolved_by) == ('resolved', AGENT_ROLE)
+        assert resolved.resolution is not None
+        assert 'started' in resolved.resolution
+        assert _REQUEST_ID in resolved.resolution
+
+    async def test_records_it_did_not_file_are_left_pending(self, scene: _Scene) -> None:
+        await scene.wait_pass().run_pass()
+        [alarm] = scene.filed()
+        left = [
+            _pending_record(scene.escalations, _TID, agent_role='steward'),
+            _pending_record(scene.escalations, _TID, category='task_failure'),
+            _pending_record(scene.escalations, '41'),
+        ]
+
+        closed = close_wait_alarms(scene.escalations, _TID, request_id=_REQUEST_ID)
+
+        assert closed == [alarm.id]
+        for esc in left:
+            record = scene.escalations.get(esc.id)
+            assert record is not None and record.status == 'pending'
+
+
+def test_without_an_escalation_queue_nothing_is_closed() -> None:
+    assert close_wait_alarms(None, _TID, request_id=_REQUEST_ID) == []
