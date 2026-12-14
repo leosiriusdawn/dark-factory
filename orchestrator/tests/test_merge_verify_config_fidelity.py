@@ -33,18 +33,18 @@ delete its row: a stale row fails as loudly as a missing one.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 
 import pytest
-import yaml
+from _config_fidelity_probe import ROUTES, CarriedProbe, load_host_config, on_every_route
 from _config_read_census import CENSUS_NAMES, ConfigReadCensus, census_of
 
 from orchestrator import verify, verify_runner
-from orchestrator.config import ModuleConfig, OrchestratorConfig, load_config
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.merge_lane import gates
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.verify import VerifyResult
@@ -316,60 +316,40 @@ def test_unread_candidates_stay_unread() -> None:
     )
 
 
-# Three of the four past fidelity holes were latent on the zero-module route, so it is named.
-_ROUTES: Mapping[str, tuple[ModuleConfig, ...]] = MappingProxyType({
-    'zero_module': (),
-    'one_module': (ModuleConfig(prefix='src/a', test_command='true'),),
-})
-
-
-def _on_every_route(value: object) -> Mapping[str, object]:
-    return MappingProxyType(dict.fromkeys(_ROUTES, value))
-
-
-@dataclass(frozen=True)
-class _CarriedProbe:
-    dispatcher: Mapping[str, object]
-    host: Mapping[str, object]
-    observe: Callable[[OrchestratorConfig], object]
-    expected: Mapping[str, object]
-    host_module_prefixes: tuple[str, ...] = ()
-
-
-_CARRIED_PROBES: Mapping[str, _CarriedProbe] = MappingProxyType({
-    'merge_verify_workspace': _CarriedProbe(
+_CARRIED_PROBES: Mapping[str, CarriedProbe] = MappingProxyType({
+    'merge_verify_workspace': CarriedProbe(
         dispatcher={'merge_verify_workspace': True},
         host={'merge_verify_workspace': False},
         observe=lambda cfg: cfg.merge_verify_workspace,
-        expected=_on_every_route(True),
+        expected=on_every_route(True),
     ),
-    'merge_verify_breadth': _CarriedProbe(
+    'merge_verify_breadth': CarriedProbe(
         dispatcher={'merge_verify_breadth': 'full'},
         host={'merge_verify_breadth': 'scoped'},
         observe=lambda cfg: cfg.merge_verify_breadth,
-        expected=_on_every_route('full'),
+        expected=on_every_route('full'),
     ),
-    'verify_env': _CarriedProbe(
+    'verify_env': CarriedProbe(
         dispatcher={'verify_env': {'DF_FIDELITY_PROBE': 'dispatcher'}},
         host={'verify_env': {'DF_FIDELITY_PROBE': 'host'}},
         observe=lambda cfg: cfg.verify_env['DF_FIDELITY_PROBE'],
-        expected=_on_every_route('dispatcher'),
+        expected=on_every_route('dispatcher'),
     ),
-    'verify_cold_preprovision_command': _CarriedProbe(
+    'verify_cold_preprovision_command': CarriedProbe(
         dispatcher={'verify_cold_preprovision_command': 'echo dispatcher'},
         host={'verify_cold_preprovision_command': 'echo host'},
         observe=lambda cfg: cfg.verify_cold_preprovision_command,
-        expected=_on_every_route('echo dispatcher'),
+        expected=on_every_route('echo dispatcher'),
     ),
     # The false-green direction: the host scopes cargo narrower than the dispatcher.
-    'scope_cargo': _CarriedProbe(
+    'scope_cargo': CarriedProbe(
         dispatcher={'scope_cargo': False},
         host={'scope_cargo': True},
         observe=lambda cfg: cfg.scope_cargo,
-        expected=_on_every_route(False),
+        expected=on_every_route(False),
     ),
     # Task 4536's hole: the host discovers a module of its own while the dispatcher ships the route's set.
-    'module_configs_or_empty': _CarriedProbe(
+    'module_configs_or_empty': CarriedProbe(
         dispatcher={},
         host={},
         host_module_prefixes=('src/b',),
@@ -380,12 +360,12 @@ _CARRIED_PROBES: Mapping[str, _CarriedProbe] = MappingProxyType({
 
 
 # Carried leaves of a row whose class its other leaves decide, keyed '<row>.<leaf>'.
-_CARRIED_SUB_READ_PROBES: Mapping[str, _CarriedProbe] = MappingProxyType({
-    'git.merge_config_only_full_gate_globs': _CarriedProbe(
+_CARRIED_SUB_READ_PROBES: Mapping[str, CarriedProbe] = MappingProxyType({
+    'git.merge_config_only_full_gate_globs': CarriedProbe(
         dispatcher={'git': {'merge_config_only_full_gate_globs': ['dark-factory-orchestrator.yaml']}},
         host={'git': {'merge_config_only_full_gate_globs': []}},
         observe=lambda cfg: list(cfg.git.merge_config_only_full_gate_globs),
-        expected=_on_every_route(['dark-factory-orchestrator.yaml']),
+        expected=on_every_route(['dark-factory-orchestrator.yaml']),
     ),
 })
 
@@ -393,23 +373,10 @@ _CARRIED_SUB_READ_PROBES: Mapping[str, _CarriedProbe] = MappingProxyType({
 def test_every_spec_carried_row_has_a_probe() -> None:
     assert set(_CARRIED_PROBES) == set(_rows(Fidelity.SPEC_CARRIED))
     all_probes = {**_CARRIED_PROBES, **_CARRIED_SUB_READ_PROBES}
-    unrouted = sorted(name for name, probe in all_probes.items() if set(probe.expected) != set(_ROUTES))
+    unrouted = sorted(name for name, probe in all_probes.items() if set(probe.expected) != set(ROUTES))
     assert not unrouted, f'These probes do not state an expected value for every route: {unrouted}'
     unrowed = sorted(key for key in _CARRIED_SUB_READ_PROBES if key.split('.')[0] not in MERGE_PATH_CONFIG_READS)
     assert not unrowed, f'These sub-read probes name no MERGE_PATH_CONFIG_READS row: {unrowed}'
-
-
-def _load_host_config(root: Path, probe: _CarriedProbe, monkeypatch: pytest.MonkeyPatch) -> OrchestratorConfig:
-    """The host's config as its own orchestrator loads it: its YAML, then its module discovery walk."""
-    for prefix in probe.host_module_prefixes:
-        module_dir = root / prefix
-        module_dir.mkdir(parents=True)
-        (module_dir / 'orchestrator.yaml').write_text("test_command: 'true'\n", encoding='utf-8')
-    config_path = root / 'dark-factory-orchestrator.yaml'
-    config_path.write_text(yaml.safe_dump(dict(probe.host)), encoding='utf-8')
-    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(root))
-    monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
-    return load_config(config_path)
 
 
 async def _config_the_remote_bundle_receives(
@@ -439,7 +406,7 @@ async def _config_the_remote_bundle_receives(
     [
         pytest.param(row, route, id=f'{row}-{route}')
         for row in _CARRIED_PROBES
-        for route in _ROUTES
+        for route in ROUTES
     ],
 )
 async def test_spec_carried_read_takes_the_dispatchers_value(
@@ -454,7 +421,7 @@ async def test_spec_carried_read_takes_the_dispatchers_value(
     [
         pytest.param(sub_read, route, id=f'{sub_read}-{route}')
         for sub_read in _CARRIED_SUB_READ_PROBES
-        for route in _ROUTES
+        for route in ROUTES
     ],
 )
 async def test_carried_sub_read_takes_the_dispatchers_value(
@@ -466,12 +433,12 @@ async def test_carried_sub_read_takes_the_dispatchers_value(
 
 
 async def _assert_the_remote_takes_the_dispatchers_value(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, probe: _CarriedProbe, route: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, probe: CarriedProbe, route: str
 ) -> None:
     expected = probe.expected[route]
     host_root = tmp_path / 'host'
     host_root.mkdir()
-    host = _load_host_config(host_root, probe, monkeypatch)
+    host = load_host_config(host_root, probe, monkeypatch)
     assert probe.observe(host) != expected, (
         f'{name} on the {route} route: the host already holds {expected!r}, so the case cannot '
         'tell the dispatcher value from the host value. Give the probe a host value that differs.'
@@ -479,7 +446,7 @@ async def _assert_the_remote_takes_the_dispatchers_value(
     worktree = tmp_path / 'merge-worktree'
     worktree.mkdir()
     received = await _config_the_remote_bundle_receives(
-        worktree, OrchestratorConfig.model_validate(dict(probe.dispatcher)), host, _ROUTES[route]
+        worktree, OrchestratorConfig.model_validate(dict(probe.dispatcher)), host, ROUTES[route]
     )
     assert probe.observe(received) == expected, (
         f'{name} on the {route} route: the remote bundle saw {probe.observe(received)!r}, '
