@@ -492,10 +492,15 @@ def _evidence(request_id: str, measured_at: float) -> PhantomHeadEvidence:
 
 
 def _observe(
-    monitor: PhantomHeadMonitor, now: float, *rids: str, confirm_secs: float = CONFIRM,
+    monitor: PhantomHeadMonitor,
+    now: float,
+    *rids: str,
+    confirm_secs: float = CONFIRM,
+    unknown: frozenset[str] = frozenset(),
 ) -> PhantomSweep:
     return monitor.observe(
-        {rid: _evidence(rid, now) for rid in rids}, now, confirm_secs=confirm_secs,
+        {rid: _evidence(rid, now) for rid in rids}, now,
+        confirm_secs=confirm_secs, unknown=unknown,
     )
 
 
@@ -542,6 +547,31 @@ class TestPhantomHeadMonitor:
         assert _observe(PhantomHeadMonitor(), 5.0, 'A', confirm_secs=0.0).confirmed == (
             _evidence('A', 5.0),
         )
+
+    def test_an_unknown_alarmed_rid_is_neither_cleared_nor_reconfirmed(self) -> None:
+        monitor = PhantomHeadMonitor()
+        _observe(monitor, 0.0, 'A')
+        _observe(monitor, 600.0, 'A')
+
+        assert _observe(monitor, 700.0, unknown=frozenset({'A'})) == NOTHING
+        assert _observe(monitor, 800.0, 'A') == NOTHING
+        assert _observe(monitor, 1400.0, 'A') == NOTHING
+
+    def test_an_unknown_unalarmed_episode_keeps_its_clock_but_never_confirms(
+        self,
+    ) -> None:
+        monitor = PhantomHeadMonitor()
+        _observe(monitor, 0.0, 'A')
+
+        assert _observe(monitor, 650.0, unknown=frozenset({'A'})) == NOTHING
+        assert _observe(monitor, 660.0, 'A').confirmed == (_evidence('A', 660.0),)
+
+    def test_an_unknown_rid_starts_no_episode(self) -> None:
+        monitor = PhantomHeadMonitor()
+        _observe(monitor, 0.0, unknown=frozenset({'A'}))
+
+        assert _observe(monitor, 600.0, 'A') == NOTHING
+        assert _observe(monitor, 1200.0, 'A').confirmed == (_evidence('A', 1200.0),)
 
 
 # ---------------------------------------------------------------------------

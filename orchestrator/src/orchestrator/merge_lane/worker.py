@@ -9855,6 +9855,7 @@ class SpeculativeMergeWorker:
         """Alarm once per episode on a confirmed phantom finalize head."""
         git_dir = self._git_ops.project_root / '.git'
         phantoms: dict[str, PhantomHeadEvidence] = {}
+        unassessed: set[str] = set()
         for entry in self._finalize_head_candidates():
             request_id = entry.item.request.request_id
             try:
@@ -9871,11 +9872,13 @@ class SpeculativeMergeWorker:
                     'merge queue: phantom-finalize-head assessment failed '
                     'request_id=%s', request_id,
                 )
+                unassessed.add(request_id)
                 continue
             if evidence is not None:
                 phantoms[evidence.request_id] = evidence
         sweep = self._phantom_heads.observe(
-            phantoms, now, confirm_secs=self.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS,
+            phantoms, now,
+            confirm_secs=self.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS, unknown=unassessed,
         )
         for evidence in sweep.confirmed:
             alarm_phantom_finalize_head(

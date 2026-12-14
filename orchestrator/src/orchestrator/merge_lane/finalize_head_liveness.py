@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -185,6 +186,10 @@ class PhantomHeadMonitor:
     marker is not yet set or already cleared.  A single sweep that does not
     see a request ends its episode and restarts the clock.  The window is
     small next to the 14-hour field incident it exists to catch.
+
+    A request in *unknown* could not be assessed this sweep, which is no
+    evidence either way: its episode, if any, is carried forward unchanged,
+    and none is started, confirmed or ended for it.
     """
 
     def __init__(self) -> None:
@@ -196,16 +201,17 @@ class PhantomHeadMonitor:
         now: float,
         *,
         confirm_secs: float,
+        unknown: AbstractSet[str] = frozenset(),
     ) -> PhantomSweep:
-        cleared = self._end_absent_episodes(phantoms)
+        cleared = self._end_absent_episodes(phantoms.keys() | unknown)
         confirmed: list[PhantomHeadEvidence] = []
         for request_id, evidence in phantoms.items():
-            if self._confirms(request_id, now, confirm_secs):
+            if request_id not in unknown and self._confirms(request_id, now, confirm_secs):
                 confirmed.append(evidence)
         return PhantomSweep(confirmed=tuple(confirmed), cleared=cleared)
 
-    def _end_absent_episodes(self, phantoms: Mapping[str, PhantomHeadEvidence]) -> tuple[str, ...]:
-        absent = [rid for rid in self._episodes if rid not in phantoms]
+    def _end_absent_episodes(self, present: AbstractSet[str]) -> tuple[str, ...]:
+        absent = [rid for rid in self._episodes if rid not in present]
         ended = tuple(rid for rid in absent if self._episodes[rid].alarmed)
         for rid in absent:
             del self._episodes[rid]

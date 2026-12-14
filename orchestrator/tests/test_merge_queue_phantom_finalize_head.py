@@ -312,8 +312,8 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
             rebased_sha='fed654', rebased_onto='cba321',
         )
         finalize = asyncio.create_task(lane._finalize_inflight(entry))
-        while entry.gate is not None:
-            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert entry.gate is None, 'finalize did not reach its gate await'
 
         for now in (t0 + budget, t0 + budget + confirm, t0 + budget + confirm + 7200):
             lane._maybe_log_queue_heartbeat(now)
@@ -357,6 +357,36 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         ]
         assert len(failures) == 2
         assert all(r.exc_info is not None for r in failures)
+
+    async def test_a_transient_assessment_failure_neither_ends_nor_refiles_the_episode(
+        self, lane: MergeLane, config: OrchestratorConfig, git_ops: GitOps,
+        clock: FakeClock, escalations: RecordingEscalations,
+        dead_task: asyncio.Task[MergeOutcome], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        t0 = clock.now()
+        budget = lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
+        entry = _strand(
+            lane, config, request_id='mr-flap0001', task_id='5692',
+            verify_task=dead_task, merge_wt=git_ops.worktree_base / '_merge-flap0001',
+            started_at=t0,
+        )
+
+        sweeps: list[tuple[float, VerifyWorktreeHandle | None]] = [
+            (t0 + budget, None),
+            (t0 + budget + confirm, None),
+            (t0 + budget + confirm + 30, _ExplodingHandle()),
+            (t0 + budget + confirm + 60, None),
+            (t0 + budget + 2 * confirm + 60, None),
+        ]
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            for now, verify_wt in sweeps:
+                entry.verify_wt = verify_wt
+                lane._maybe_log_queue_heartbeat(now)
+
+        assert _phantom_escalations(escalations) == ['mr-flap0001']
+        assert not any('episode ended' in r.getMessage() for r in caplog.records)
 
     async def test_a_failed_filing_costs_no_other_phantom_its_alarm(
         self, git_ops: GitOps, config: OrchestratorConfig, clock: FakeClock,
