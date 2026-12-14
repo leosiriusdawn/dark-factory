@@ -13,10 +13,10 @@ _BAD_PAIRS = [(70, 60), (-1, 60), (40, 101), (-5, -1), (101, 101)]
 
 
 def _config(tmp_path: Path, floor: int, readmit: int) -> OrchestratorConfig:
-    return OrchestratorConfig(
-        project_root=tmp_path,
-        verify_host_battery={'floor_percent': floor, 'readmit_percent': readmit},
-    )
+    return OrchestratorConfig.model_validate({
+        'project_root': tmp_path,
+        'verify_host_battery': {'floor_percent': floor, 'readmit_percent': readmit},
+    })
 
 
 def test_thresholds_round_trip(tmp_path: Path) -> None:
