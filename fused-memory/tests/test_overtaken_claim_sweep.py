@@ -86,19 +86,20 @@ PATH = 'src/a.py'
 
 SHADOW = OvertakenClaimsConfig(projects=[PROJECT])
 WRITING = OvertakenClaimsConfig(projects=[PROJECT], writes=OvertakenClaimsWrites(task_link=True))
+FILE_WRITING = OvertakenClaimsConfig(projects=[PROJECT], writes=OvertakenClaimsWrites(file_marker=True))
 
 Calls = list[tuple[str, dict[str, Any]]]
 
 
 class RecordingHistory:
-    """The real git history, recording the path of each newest-commit question."""
+    """The real git history, recording the path and instant of each newest-commit question."""
 
     def __init__(self) -> None:
         self._git = GitFileHistory()
-        self.asked: list[str] = []
+        self.asked: list[tuple[str, datetime]] = []
 
     async def newest_commit(self, root: Path, path: str, after: datetime) -> Any:
-        self.asked.append(path)
+        self.asked.append((path, after))
         return await self._git.newest_commit(root, path, after)
 
     async def patch_since(self, root: Path, path: str, after: datetime, field_chars: int) -> str:
@@ -175,8 +176,10 @@ class Sweeper:
         self.report_path = ledger_dir / REPORT_FILENAME
         self.calls: Calls = []
 
-    def matching_record(self, config: OvertakenClaimsConfig) -> Path:
-        return _calibration_file(self.ledger_dir.parent / 'calibration.json', _identity(config))
+    def matching_record(
+        self, config: OvertakenClaimsConfig, *, kind: ClaimKind = ClaimKind.TASK_LINK,
+    ) -> Path:
+        return _calibration_file(self.ledger_dir.parent / 'calibration.json', _identity(config), kind=kind)
 
     def foreign_record(self) -> Path:
         stranger = AdjudicatorIdentity(model='opus', prompt_sha256='f' * 64)
@@ -446,6 +449,226 @@ class TestIdentityChanged:
         assert row.outcome is WriteOutcome.WITHHELD
         assert filer.anchors == [WRITES_WITHHELD_ANCHOR]
         assert report.document['standing']['task_link'] == 'identity_unmatched'
+
+
+def _outcomes(sweeper: Sweeper, key: ClaimKey) -> list[WriteOutcome]:
+    return [row.outcome for row in sweeper.ledger.write_rows(key)]
+
+
+class TestUnlandedOvertakenWrite:
+    """An overtaken verdict a writing run tried to write, and whose amendment did not land, stays pending."""
+
+    @pytest.mark.defect('followup:12466:failed-write-retry')
+    @pytest.mark.asyncio
+    async def test_a_failed_write_is_written_on_the_next_run(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        calibration = sweeper.matching_record(WRITING)
+
+        first = await sweeper.run(config=WRITING, calibration=calibration, failing_tool='add_memory')
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED]
+        assert not first.complete
+
+        asker = ScriptedAsker()
+        second = await sweeper.run(
+            config=WRITING, asker=asker, calibration=calibration, now=NOW + timedelta(days=1),
+        )
+
+        assert asker.shards == []
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.WRITTEN]
+        [amendment] = harness.mem0.added
+        assert harness.payload(amendment)['data'] == SENTENCE
+        assert second.complete
+        [retried] = second.document['retried']
+        assert (retried['note_id'], retried['kind'], retried['subject']) == (
+            key.note_id, 'task_link', key.subject,
+        )
+        assert retried['write']['outcome'] == 'written'
+
+    @pytest.mark.defect('followup:12466:failed-write-retry')
+    @pytest.mark.asyncio
+    async def test_a_withheld_write_is_written_once_its_identity_is_calibrated(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        await sweeper.run(config=WRITING, calibration=sweeper.foreign_record())
+        assert _outcomes(sweeper, key) == [WriteOutcome.WITHHELD]
+
+        await sweeper.run(config=WRITING, calibration=sweeper.foreign_record(), now=NOW + timedelta(days=1))
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.WITHHELD]
+        assert harness.mem0.added == []
+
+        asker = ScriptedAsker()
+        await sweeper.run(
+            config=WRITING, asker=asker, calibration=sweeper.matching_record(WRITING),
+            now=NOW + timedelta(days=2),
+        )
+
+        assert asker.shards == []
+        assert _outcomes(sweeper, key) == [WriteOutcome.WITHHELD, WriteOutcome.WRITTEN]
+        assert len(harness.mem0.added) == 1
+
+    @pytest.mark.defect('followup:12466:failed-write-retry')
+    @pytest.mark.asyncio
+    async def test_a_stale_input_write_is_judged_again(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        calibration = sweeper.matching_record(WRITING)
+        rewriting = ScriptedAsker(
+            during=lambda: harness.rewrite_note(key.note_id, 'The merge lane waits on a new blocker.'),
+        )
+
+        await sweeper.run(config=WRITING, asker=rewriting, calibration=calibration)
+
+        [row] = sweeper.ledger.write_rows(key)
+        assert row.outcome is WriteOutcome.STALE_INPUT
+        assert 'note_sha256' in row.detail
+
+        asker = ScriptedAsker()
+        second = await sweeper.run(
+            config=WRITING, asker=asker, calibration=calibration, now=NOW + timedelta(days=1),
+        )
+
+        assert len(asker.items) == 1
+        assert [judgment.key for judgment in sweeper.ledger.run_judgments(second.run_id)] == [key]
+        assert _outcomes(sweeper, key) == [WriteOutcome.STALE_INPUT, WriteOutcome.WRITTEN]
+
+
+def _file_marker_after_a_commit(harness: Any) -> tuple[ClaimKey, str]:
+    """A note declaring PATH, and the sha of a later commit on main that touches it."""
+    note = harness.seed_note(FILE_TEXT, [{'kind': 'file', 'path': PATH}], created_at=T0)
+    sha = harness.commit(PATH, 'v2 header\n', T0 + timedelta(days=3))
+    return ClaimKey(PROJECT, note, ClaimKind.FILE_MARKER, PATH), sha
+
+
+class TestUnlandedFileMarkerWrite:
+    """The same rule for a file marker, whose judged input the retry rebuilds from the ledger."""
+
+    @pytest.mark.asyncio
+    async def test_a_failed_write_is_written_again_asking_git_only_to_re_read(self, harness, sweeper):
+        key, _sha = _file_marker_after_a_commit(harness)
+        calibration = sweeper.matching_record(FILE_WRITING, kind=ClaimKind.FILE_MARKER)
+
+        await sweeper.run(config=FILE_WRITING, calibration=calibration, failing_tool='add_memory')
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED]
+
+        asker = ScriptedAsker()
+        history = RecordingHistory()
+        second = await sweeper.run(
+            config=FILE_WRITING, asker=asker, calibration=calibration, history=history,
+            now=NOW + timedelta(days=1),
+        )
+
+        assert asker.shards == []
+        assert history.asked == [(PATH, T0)]
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.WRITTEN]
+        [amendment] = harness.mem0.added
+        assert harness.payload(amendment)['data'] == SENTENCE
+        assert second.complete
+
+    @pytest.mark.asyncio
+    async def test_a_stale_input_write_is_judged_again_on_the_same_commit(self, harness, sweeper):
+        key, sha = _file_marker_after_a_commit(harness)
+        calibration = sweeper.matching_record(FILE_WRITING, kind=ClaimKind.FILE_MARKER)
+        rewriting = ScriptedAsker(
+            during=lambda: harness.rewrite_note(key.note_id, 'src/a.py parses the v2 header too.'),
+        )
+
+        await sweeper.run(config=FILE_WRITING, asker=rewriting, calibration=calibration)
+
+        [row] = sweeper.ledger.write_rows(key)
+        assert row.outcome is WriteOutcome.STALE_INPUT
+        assert 'note_sha256' in row.detail
+
+        asker = ScriptedAsker()
+        second = await sweeper.run(
+            config=FILE_WRITING, asker=asker, calibration=calibration, now=NOW + timedelta(days=1),
+        )
+
+        assert len(asker.items) == 1
+        [judgment] = sweeper.ledger.run_judgments(second.run_id)
+        assert (judgment.key, judgment.seen) == (key, sha)
+        assert _outcomes(sweeper, key) == [WriteOutcome.STALE_INPUT, WriteOutcome.WRITTEN]
+
+
+class TestWriteRetryLimits:
+    """Where writing an unlanded overtaken verdict again stops."""
+
+    @pytest.mark.asyncio
+    async def test_a_write_failing_every_time_is_given_up_after_max_write_attempts(
+        self, harness, sweeper,
+    ):
+        _task, key = await _blocker_on_done_task(harness)
+        config = WRITING.model_copy(update={'max_write_attempts': 2})
+        calibration = sweeper.matching_record(config)
+
+        await sweeper.run(config=config, calibration=calibration, failing_tool='add_memory')
+        asker = ScriptedAsker()
+        second = await sweeper.run(
+            config=config, asker=asker, calibration=calibration, failing_tool='add_memory',
+            now=NOW + timedelta(days=1),
+        )
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.FAILED]
+        assert asker.shards == []
+        assert not second.complete
+        [retried] = second.document['retried']
+        assert retried['write']['outcome'] == 'failed'
+        assert second.document['counts']['retried'] == {'failed': 1}
+
+        third = await sweeper.run(
+            config=config, asker=asker, calibration=calibration, now=NOW + timedelta(days=2),
+        )
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.FAILED]
+        assert harness.mem0.added == []
+        assert asker.shards == []
+        assert third.document['counts']['writes_given_up'] == 1
+        assert third.complete
+
+    @pytest.mark.asyncio
+    async def test_a_retry_under_a_changed_judge_is_judged_again(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        await sweeper.run(
+            config=WRITING, calibration=sweeper.matching_record(WRITING), failing_tool='add_memory',
+        )
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED]
+        sonnet = WRITING.model_copy(update={'adjudicator_model': 'sonnet'})
+        calibration = sweeper.matching_record(sonnet)
+
+        asker = ScriptedAsker()
+        await sweeper.run(config=sonnet, asker=asker, calibration=calibration, now=NOW + timedelta(days=1))
+
+        assert asker.shards == []
+        assert harness.mem0.added == []
+        failed, stale = sweeper.ledger.write_rows(key)
+        assert (failed.outcome, stale.outcome) == (WriteOutcome.FAILED, WriteOutcome.STALE_INPUT)
+        assert 'identity' in stale.detail
+
+        third = await sweeper.run(
+            config=sonnet, asker=asker, calibration=calibration, now=NOW + timedelta(days=2),
+        )
+
+        assert [judgment.key for judgment in sweeper.ledger.run_judgments(third.run_id)] == [key]
+        assert _outcomes(sweeper, key)[-1] is WriteOutcome.WRITTEN
+        assert len(harness.mem0.added) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_retries_nothing(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        calibration = sweeper.matching_record(WRITING)
+        await sweeper.run(config=WRITING, calibration=calibration, failing_tool='add_memory')
+
+        await sweeper.run(
+            config=WRITING, calibration=calibration, dry_run=True, now=NOW + timedelta(days=1),
+        )
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED]
+        assert harness.mem0.added == []
+
+        await sweeper.run(config=WRITING, calibration=calibration, now=NOW + timedelta(days=2))
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.WRITTEN]
+        assert len(harness.mem0.added) == 1
 
 
 class TestRunRecord:

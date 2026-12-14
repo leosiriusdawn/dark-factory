@@ -4468,6 +4468,15 @@ class OvertakenClaimsConfig(BaseModel):
             'further commit and no sooner than this. PRD C7, "Candidates".'
         ),
     )
+    max_write_attempts: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "Most times one overtaken verdict's amendment write is tried and "
+            'fails before the sweep gives it up; withheld and stale-input '
+            'outcomes do not count. PRD C7, "Writes".'
+        ),
+    )
     unclear_share_ceiling: float = Field(
         default=0.25,
         ge=0,

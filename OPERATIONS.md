@@ -7463,11 +7463,21 @@ timer is installed: `systemctl --user list-timers --all` is the check.
 - **Each claim is judged once.** A task link is judged again only after its
   task was seen unfinished since the verdict. An `overtaken` file marker is
   never judged again; a `holds` or `unclear` one waits for a further commit
-  and `overtaken_claims.rejudge_after_days` (30). A verdict given in shadow
-  is ledgered and counts as that judgment, so switching a kind's writes on
-  later writes nothing for it. A `--dry-run` run's verdicts are ledgered too
-  but bind nothing: the next run judges those claims again, and a dry run's
-  backlog does not count toward the backlog alarm.
+  and `overtaken_claims.rejudge_after_days` (30). The exception is an
+  `overtaken` verdict whose write a writing run tried and did not land: it
+  stays due (task 13915). After `failed` or `withheld`, the next run in which
+  the kind may write writes the same verdict again with no judge call,
+  through the same re-read and adopted-amendment check as a first write, and
+  outside the `max_adjudications_per_run` cap. If the judge's identity
+  changed since the verdict, that run records `stale_input` instead. After
+  `stale_input` the claim is judged again. A verdict whose write failed
+  `overtaken_claims.max_write_attempts` (3) times is given up and counted
+  under the report's `counts.writes_given_up`; raising the leaf re-drives
+  it. A verdict given in shadow is ledgered and counts as that judgment, so
+  switching a kind's writes on later writes nothing for it. A `--dry-run`
+  run's verdicts are ledgered too but bind nothing: the next run judges
+  those claims again, and a dry run's backlog does not count toward the
+  backlog alarm.
 - **Shadow, and when it writes.** As shipped the job only records verdicts and
   writes its report: `overtaken_claims.writes.task_link` and
   `.file_marker` are `false`, and no calibration file exists. A kind writes
@@ -7503,7 +7513,8 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   write outcome (`written`, `adopted`, `stale_input`, `failed`, `withheld`).
   Each run replaces one report,
   `data/reconciliation/overtaken_claims_report.json`, which lists every
-  judgment with its verdict and sentence, the standing, the counts, the
+  judgment with its verdict and sentence, the earlier verdicts written again
+  under `retried`, the standing, the counts, the
   backlog, what could not be read and the alarms filed. A run that raises
   after it began still replaces the report, with `complete: false` and the
   error under `aborted`; its ledger row stays unfinished, and the process

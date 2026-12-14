@@ -5,10 +5,12 @@ Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7. A sweep:
 1. lists each project's declaring notes;
 2. reads the facts of every linked task, and records which are unfinished;
 3. qualifies a standing ``overtaken`` amendment whose task has reopened;
-4. picks the claims that are due, and caps them oldest first;
+4. picks the claims that are due to be judged, capped oldest first, and the
+   earlier ``overtaken`` verdicts whose write did not land, uncapped;
 5. reads each note's text and builds the judge's inputs;
 6. judges them, and ledgers every judgment;
-7. writes an amendment for each ``overtaken`` verdict whose kind may write;
+7. writes an amendment for each ``overtaken`` verdict whose kind may write, and
+   writes again each earlier one whose write did not land, with no judge call;
 8. finishes the run, files its alarms and replaces the one run report.
 
 A run that raises after it began still replaces the report, marked
@@ -61,19 +63,23 @@ from fused_memory.maintenance.overtaken_claim_calibration import (
 )
 from fused_memory.maintenance.overtaken_claim_candidates import (
     CappedCandidates,
+    Claim,
     ClaimKey,
     ClaimKind,
     ClaimVerdict,
     DeclaringNote,
     DeclaringNotesCensus,
     FileClaim,
+    PriorJudgment,
     TaskClaim,
+    WriteRetry,
     cap_oldest_first,
     file_claims,
     file_marker_due,
     file_marker_may_be_due,
     task_claims,
     task_link_due,
+    write_retry,
 )
 from fused_memory.maintenance.overtaken_claim_file_history import (
     FileHistory,
@@ -82,6 +88,7 @@ from fused_memory.maintenance.overtaken_claim_file_history import (
 from fused_memory.maintenance.overtaken_claim_ledger import (
     AmendmentClaim,
     JudgmentRecord,
+    LedgeredVerdict,
     OvertakenClaimsLedger,
     WriteOutcome,
 )
@@ -122,6 +129,7 @@ class SweepSettings:
     dry_run: bool
     max_adjudications: int
     rejudge_after_days: int
+    max_write_attempts: int
     field_chars: int
     thresholds: AlarmThresholds
 
@@ -158,6 +166,7 @@ class SweepSettings:
             dry_run=dry_run,
             max_adjudications=config.max_adjudications_per_run,
             rejudge_after_days=config.rejudge_after_days,
+            max_write_attempts=config.max_write_attempts,
             field_chars=config.field_chars,
             thresholds=AlarmThresholds.from_config(config),
         )
@@ -206,6 +215,10 @@ class _DueTask:
     def seen_text(self) -> str:
         return self.seen.status
 
+    @property
+    def finished_how(self) -> str | None:
+        return self.seen.finished_how
+
     async def judge_input(self, note_text: str, run: _Run) -> ClaimInput:
         return TaskLinkInput(
             key=self.claim.key,
@@ -226,6 +239,10 @@ class _DueFile:
     def seen_text(self) -> str:
         return self.seen.sha
 
+    @property
+    def finished_how(self) -> None:
+        return None
+
     async def judge_input(self, note_text: str, run: _Run) -> ClaimInput:
         root, path, since = self.seen.project_root, self.claim.path, self.seen.after
         return FileMarkerInput(
@@ -241,8 +258,33 @@ _Due = _DueTask | _DueFile
 
 
 @dataclass(frozen=True)
+class _Retry:
+    """An earlier ``overtaken`` verdict whose amendment did not land, as it was judged and by whom."""
+
+    claim: Claim
+    judged: JudgedInput
+    judge: AdjudicatorIdentity
+
+    @property
+    def key(self) -> ClaimKey:
+        return self.claim.key
+
+
+@dataclass(frozen=True)
+class _GivenUp:
+    """An earlier ``overtaken`` verdict whose write failed as often as the sweep tries one."""
+
+    key: ClaimKey
+
+
+_Found = _Due | _Retry | _GivenUp
+
+
+@dataclass(frozen=True)
 class _Selection:
     due: tuple[_Due, ...]
+    retries: tuple[_Retry, ...]
+    writes_given_up: int
     unread: tuple[_Unread, ...]
     rootless: Mapping[str, int]
 
@@ -270,13 +312,14 @@ class _Outcome:
     prepared: tuple[_Prepared, ...]
     judgments: Mapping[ClaimKey, ClaimJudgment]
     writes: Mapping[ClaimKey, WriteResult]
+    retried: Mapping[ClaimKey, WriteResult]
     reopened: Mapping[ClaimKey, WriteResult]
     unread: tuple[_Unread, ...]
     storm: Mapping[str, Any] | None
 
     @property
     def complete(self) -> bool:
-        results = [*self.writes.values(), *self.reopened.values()]
+        results = [*self.writes.values(), *self.retried.values(), *self.reopened.values()]
         return (
             not self.unread
             and all(judgment.failure is None for judgment in self.judgments.values())
@@ -303,10 +346,16 @@ class _Outcome:
             'judged': len(self.prepared),
             'verdicts': dict(Counter(j.verdict.value for j in judgments if j.verdict is not None)),
             'failed_judgments': sum(1 for judgment in judgments if judgment.failure is not None),
-            'writes': dict(Counter(result.outcome.value for result in self.writes.values())),
-            'reopened': dict(Counter(result.outcome.value for result in self.reopened.values())),
+            'writes': _outcome_counts(self.writes),
+            'retried': _outcome_counts(self.retried),
+            'writes_given_up': self.selection.writes_given_up,
+            'reopened': _outcome_counts(self.reopened),
             'unread': len(self.unread),
         }
+
+
+def _outcome_counts(results: Mapping[ClaimKey, WriteResult]) -> dict[str, int]:
+    return dict(Counter(result.outcome.value for result in results.values()))
 
 
 async def run_sweep(
@@ -380,6 +429,9 @@ async def _judge_and_write(
         prepared=tuple(prepared),
         judgments=MappingProxyType(judgments),
         writes=MappingProxyType(await _write_verdicts(run, prepared, judgments, standings)),
+        retried=MappingProxyType(
+            await _write_again(run, selection.retries, standings, adjudicate.identity),
+        ),
         reopened=MappingProxyType(reopened),
         unread=(*facts_unread, *selection.unread, *prepare_unread),
         storm=storms[0] if storms else None,
@@ -443,31 +495,75 @@ async def _reopen(
     return results
 
 
-def _due_task(run: _Run, claim: TaskClaim, view: TaskFactsView | None) -> _DueTask | None:
-    found = _found(view)
-    if found is None or found.status is None:
+_Seen = JudgedTaskFacts | JudgedCommit
+
+
+def _prior(latest: LedgeredVerdict | None) -> PriorJudgment | None:
+    return None if latest is None else latest.prior
+
+
+def _unlanded(
+    run: _Run, claim: Claim, latest: LedgeredVerdict | None, seen: Callable[[JudgmentRecord], _Seen],
+) -> _Retry | _GivenUp | None:
+    """The earlier overtaken verdict on *claim* to write again, or given up; *seen* rebuilds
+    what its judge saw from its ledgered judgment."""
+    if latest is None:
         return None
+    retry = write_retry(prior=latest.prior, max_write_attempts=run.settings.max_write_attempts)
+    if retry is None:
+        return None
+    if retry is WriteRetry.GIVEN_UP:
+        return _GivenUp(claim.key)
+    judgment = latest.judgment
+    return _Retry(
+        claim=claim,
+        judged=JudgedInput(
+            key=claim.key, note_sha256=judgment.note_sha256, seen=seen(judgment),
+            sentence=judgment.sentence,
+        ),
+        judge=AdjudicatorIdentity(model=judgment.model, prompt_sha256=judgment.prompt_sha256),
+    )
+
+
+def _classify_task(
+    run: _Run, claim: TaskClaim, view: TaskFactsView | None,
+) -> _DueTask | _Retry | _GivenUp | None:
+    """The claim, if due to be judged, written again or given up."""
+    found = _found(view)
+    if found is None or found.status is None or found.status not in TERMINAL:
+        return None
+    latest = run.ledger.latest_verdict(claim.key)
     due = task_link_due(
         status=found.status,
-        prior=run.ledger.latest_verdict(claim.key),
+        prior=_prior(latest),
         last_unfinished_at=run.ledger.last_unfinished_at(claim.ref),
     )
-    if not due:
-        return None
-    return _DueTask(
-        claim=claim,
-        seen=JudgedTaskFacts(status=found.status, finished_how=found.finished_how),
-        task_title=found.title or '',
+    if due:
+        return _DueTask(
+            claim=claim,
+            seen=JudgedTaskFacts(status=found.status, finished_how=found.finished_how),
+            task_title=found.title or '',
+        )
+    return _unlanded(
+        run, claim, latest,
+        lambda judgment: JudgedTaskFacts(status=judgment.seen, finished_how=judgment.finished_how),
     )
 
 
-async def _due_file(run: _Run, claim: FileClaim, root: Path) -> _DueFile | None:
-    """The claim, if due; git is asked only when some commit could make it so."""
-    prior = run.ledger.latest_verdict(claim.key)
+async def _classify_file(run: _Run, claim: FileClaim, root: Path) -> _DueFile | _Retry | _GivenUp | None:
+    """The claim, if due to be judged, written again or given up; git is asked only when
+    some commit could make it due to be judged."""
+    latest = run.ledger.latest_verdict(claim.key)
+    after = claim.note.created_at
+    unlanded = _unlanded(
+        run, claim, latest, lambda judgment: JudgedCommit(project_root=root, after=after, sha=judgment.seen),
+    )
+    if unlanded is not None:
+        return unlanded
+    prior = _prior(latest)
     rejudge_after_days = run.settings.rejudge_after_days
     if not file_marker_may_be_due(prior=prior, now=run.now, rejudge_after_days=rejudge_after_days):
         return None
-    after = claim.note.created_at
     newest = await run.history.newest_commit(root, claim.path, after)
     if newest is None or not file_marker_due(
         newest=newest, prior=prior, now=run.now, rejudge_after_days=rejudge_after_days,
@@ -479,9 +575,9 @@ async def _due_file(run: _Run, claim: FileClaim, root: Path) -> _DueFile | None:
 async def _select_due(
     run: _Run, notes: NotesByProject, facts: Mapping[str, TaskFactsView],
 ) -> _Selection:
-    due: list[_Due] = [
-        found for claim in _all_task_claims(notes)
-        if (found := _due_task(run, claim, facts.get(claim.ref))) is not None
+    found: list[_Found] = [
+        item for claim in _all_task_claims(notes)
+        if (item := _classify_task(run, claim, facts.get(claim.ref))) is not None
     ]
     unread: list[_Unread] = []
     rootless: dict[str, int] = {}
@@ -495,13 +591,19 @@ async def _select_due(
             continue
         for claim in claims:
             try:
-                found_file = await _due_file(run, claim, root)
+                found_file = await _classify_file(run, claim, root)
             except FileHistoryUnavailable as exc:
                 unread.append(_Unread(project_id, claim.path, str(exc)))
                 continue
             if found_file is not None:
-                due.append(found_file)
-    return _Selection(due=tuple(due), unread=tuple(unread), rootless=MappingProxyType(rootless))
+                found.append(found_file)
+    return _Selection(
+        due=tuple(item for item in found if isinstance(item, _DueTask | _DueFile)),
+        retries=tuple(item for item in found if isinstance(item, _Retry)),
+        writes_given_up=sum(1 for item in found if isinstance(item, _GivenUp)),
+        unread=tuple(unread),
+        rootless=MappingProxyType(rootless),
+    )
 
 
 async def _prepare(
@@ -545,6 +647,7 @@ def _ledger_judgments(
             sentence=judgment.sentence,
             failure=judgment.failure,
             failure_detail=judgment.detail,
+            finished_how=item.due.finished_how,
         ))
 
 
@@ -576,11 +679,50 @@ async def _write_verdicts(
 
 
 def _withhold(run: _Run, item: _Prepared, standing: KindStanding) -> WriteResult:
-    result = WriteResult(WriteOutcome.WITHHELD, detail=f'standing: {standing.standing.value}')
+    return _ledger_unattempted(
+        run, item.due.claim,
+        WriteResult(WriteOutcome.WITHHELD, detail=f'standing: {standing.standing.value}'),
+    )
+
+
+async def _write_again(
+    run: _Run,
+    retries: Sequence[_Retry],
+    standings: Mapping[ClaimKind, KindStanding],
+    identity: AdjudicatorIdentity,
+) -> dict[ClaimKey, WriteResult]:
+    """Write each earlier overtaken verdict again where its kind may write. Never on a dry run.
+
+    Where the kind may not write, the verdict stays pending with no row. A
+    verdict another judge gave is stale input, so the next run judges it again.
+    """
+    if run.settings.dry_run:
+        return {}
+    results: dict[ClaimKey, WriteResult] = {}
+    for retry in retries:
+        if standings[retry.key.kind].standing is not WriteStanding.ALLOWED:
+            continue
+        if retry.judge != identity:
+            results[retry.key] = _ledger_unattempted(run, retry.claim, WriteResult(
+                WriteOutcome.STALE_INPUT,
+                detail=f'identity: judged by {_named(retry.judge)}, now {_named(identity)}',
+            ))
+            continue
+        results[retry.key] = await write_overtaken(
+            run.server, run.ledger, run.history, retry.judged, run_id=run.run_id, now=run.now,
+        )
+    return results
+
+
+def _named(identity: AdjudicatorIdentity) -> str:
+    return f'{identity.model} {identity.prompt_sha256}'
+
+
+def _ledger_unattempted(run: _Run, claim: Claim, result: WriteResult) -> WriteResult:
+    """Ledger *result*, an overtaken write the sweep did not attempt."""
     run.ledger.record_write(
-        run.run_id, item.key, AmendmentClaim.OVERTAKEN, result.outcome,
-        parent_id=item.due.claim.note.amended_note_id, amendment_id=None, at=run.now,
-        detail=result.detail,
+        run.run_id, claim.key, AmendmentClaim.OVERTAKEN, result.outcome,
+        parent_id=claim.note.amended_note_id, amendment_id=None, at=run.now, detail=result.detail,
     )
     return result
 
@@ -617,6 +759,10 @@ def _key_entry(key: ClaimKey) -> dict[str, Any]:
         'project_id': key.project_id, 'note_id': key.note_id, 'kind': key.kind.value,
         'subject': key.subject,
     }
+
+
+def _write_list(results: Mapping[ClaimKey, WriteResult]) -> list[dict[str, Any]]:
+    return [{**_key_entry(key), 'write': _write_entry(result)} for key, result in results.items()]
 
 
 def _judgment_entry(item: _Prepared, judgment: ClaimJudgment, write: WriteResult | None) -> dict[str, Any]:
@@ -671,9 +817,8 @@ def _document(
             _judgment_entry(item, outcome.judgments[item.key], outcome.writes.get(item.key))
             for item in outcome.prepared
         ],
-        'reopened': [
-            {**_key_entry(key), 'write': _write_entry(result)} for key, result in outcome.reopened.items()
-        ],
+        'retried': _write_list(outcome.retried),
+        'reopened': _write_list(outcome.reopened),
         'unread': [asdict(entry) for entry in outcome.unread],
         'file_markers_without_root': dict(outcome.selection.rootless),
         'alarms': [

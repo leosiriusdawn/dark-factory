@@ -26,12 +26,15 @@ from fused_memory.maintenance.overtaken_claim_candidates import (
     DeclaringNote,
     PriorJudgment,
     QdrantDeclaringNotesCensus,
+    UnlandedWrite,
+    WriteRetry,
     cap_oldest_first,
     file_claims,
     file_marker_due,
     file_marker_may_be_due,
     task_claims,
     task_link_due,
+    write_retry,
 )
 from fused_memory.memory_metadata import declaration, stamp_declaration
 from fused_memory.models.scope import Scope
@@ -194,6 +197,14 @@ def _prior(verdict: ClaimVerdict, seen: str = 'done') -> PriorJudgment:
     return PriorJudgment(verdict=verdict, seen=seen, judged_at=JUDGED_AT)
 
 
+def _unlanded(unlanded: UnlandedWrite | None, *, failed_writes: int = 0, seen: str = 'done') -> PriorJudgment:
+    """An overtaken verdict whose amendment write did not land."""
+    return PriorJudgment(
+        verdict=ClaimVerdict.OVERTAKEN, seen=seen, judged_at=JUDGED_AT,
+        unlanded=unlanded, failed_writes=failed_writes,
+    )
+
+
 class TestTaskLinkDue:
     @pytest.mark.parametrize('status', ['done', 'cancelled'])
     def test_a_finished_task_with_no_prior_verdict_is_due(self, status):
@@ -220,6 +231,20 @@ class TestTaskLinkDue:
         assert not task_link_due(
             status=status, prior=_prior(ClaimVerdict.OVERTAKEN),
             last_unfinished_at=JUDGED_AT + timedelta(days=1),
+        )
+        assert not task_link_due(
+            status=status, prior=_unlanded(UnlandedWrite.REJUDGE), last_unfinished_at=None,
+        )
+
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
+    def test_a_verdict_whose_write_saw_stale_input_is_due_again(self, status):
+        assert task_link_due(
+            status=status, prior=_unlanded(UnlandedWrite.REJUDGE), last_unfinished_at=None,
+        )
+
+    def test_a_verdict_whose_write_is_to_be_retried_is_not_judged_again(self):
+        assert not task_link_due(
+            status='done', prior=_unlanded(UnlandedWrite.RETRY, failed_writes=1), last_unfinished_at=None,
         )
 
 
@@ -271,6 +296,49 @@ class TestFileMarkerDue:
         assert not may_be_due(_prior(ClaimVerdict.OVERTAKEN, seen='a1'), 365)
         assert not may_be_due(_prior(ClaimVerdict.HOLDS, seen='a1'), 29)
         assert may_be_due(_prior(ClaimVerdict.UNCLEAR, seen='a1'), 30)
+        assert may_be_due(_unlanded(UnlandedWrite.REJUDGE, seen='a1'), 1)
+        assert not may_be_due(_unlanded(UnlandedWrite.RETRY, seen='a1'), 365)
+
+    def test_an_overtaken_marker_whose_write_saw_stale_input_is_judged_again(self):
+        prior = _unlanded(UnlandedWrite.REJUDGE, seen='a1')
+
+        assert file_marker_due(
+            newest=_commit('a1', -1), prior=prior, now=JUDGED_AT + timedelta(days=1), rejudge_after_days=30,
+        )
+        assert not file_marker_due(
+            newest=None, prior=prior, now=JUDGED_AT + timedelta(days=1), rejudge_after_days=30,
+        )
+
+
+class TestPriorJudgment:
+    @pytest.mark.parametrize('verdict', [ClaimVerdict.HOLDS, ClaimVerdict.UNCLEAR])
+    @pytest.mark.parametrize('unlanded', list(UnlandedWrite))
+    def test_only_an_overtaken_verdict_has_an_unlanded_write(self, verdict, unlanded):
+        with pytest.raises(ValueError, match=f'verdict=.*{verdict.value}.*unlanded=.*{unlanded.value}'):
+            PriorJudgment(verdict=verdict, seen='done', judged_at=JUDGED_AT, unlanded=unlanded)
+
+    def test_failed_writes_is_a_count(self):
+        with pytest.raises(ValueError, match='failed_writes=-1'):
+            _unlanded(UnlandedWrite.RETRY, failed_writes=-1)
+
+
+class TestWriteRetry:
+    def test_a_retry_is_due_while_its_failures_are_under_the_bound(self):
+        assert write_retry(prior=_unlanded(UnlandedWrite.RETRY), max_write_attempts=3) is WriteRetry.DUE
+        assert write_retry(
+            prior=_unlanded(UnlandedWrite.RETRY, failed_writes=2), max_write_attempts=3,
+        ) is WriteRetry.DUE
+
+    def test_a_retry_that_reached_the_bound_is_given_up(self):
+        assert write_retry(
+            prior=_unlanded(UnlandedWrite.RETRY, failed_writes=3), max_write_attempts=3,
+        ) is WriteRetry.GIVEN_UP
+
+    def test_only_a_retry_is_written_again_or_given_up(self):
+        assert write_retry(prior=_unlanded(UnlandedWrite.REJUDGE, failed_writes=5), max_write_attempts=3) is None
+        assert write_retry(prior=_unlanded(None), max_write_attempts=3) is None
+        assert write_retry(prior=_prior(ClaimVerdict.HOLDS), max_write_attempts=3) is None
+        assert write_retry(prior=None, max_write_attempts=3) is None
 
 
 class TestCapOldestFirst:

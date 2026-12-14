@@ -2,7 +2,8 @@
 
 The ``overtaken_claims.*`` knobs: the per-kind write switches that ship off
 (shadow), the projects one sweep covers, the judge's model, sharding and text
-cap, the run cap, the file-marker re-judge interval and the alarm thresholds.
+cap, the run cap, the file-marker re-judge interval, the write-attempt bound
+and the alarm thresholds.
 Every leaf is green-tier: the only consumer is
 ``fused-memory/scripts/overtaken_claims.py``, which loads config at each run
 start, so an edit must never report restart_required.
@@ -47,6 +48,7 @@ class TestDefaults:
         assert cfg.unclear_share_ceiling == 0.25
         assert cfg.share_alarm_min_verdicts == 20
         assert cfg.backlog_alarm_runs == 3
+        assert cfg.max_write_attempts == 3
 
     def test_is_a_bare_submodel_with_a_default_factory(self):
         field = FusedMemoryConfig.model_fields['overtaken_claims']
@@ -61,6 +63,7 @@ class TestValidationNamesTheFieldAndValue:
             ('max_adjudications_per_run', 0),
             ('shard_size', 0),
             ('unclear_share_ceiling', 1.5),
+            ('max_write_attempts', 0),
         ],
     )
     def test_an_out_of_range_leaf_is_rejected(self, field, value):
@@ -112,10 +115,11 @@ class TestEveryLeafIsGreenTier:
         'unclear_share_ceiling': 0.5,
         'share_alarm_min_verdicts': 10,
         'backlog_alarm_runs': 5,
+        'max_write_attempts': 5,
     }
 
-    def test_the_schema_declares_eleven_leaves(self):
-        assert len(LEAVES) == 11, LEAVES
+    def test_the_schema_declares_twelve_leaves(self):
+        assert len(LEAVES) == 12, LEAVES
 
     def test_every_leaf_is_allowlisted(self):
         missing = {f'overtaken_claims.{leaf}' for leaf in LEAVES} - RELOADABLE_FIELDS

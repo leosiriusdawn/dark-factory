@@ -8,6 +8,8 @@ seen unfinished, and the amendment writes; plus the sweep's own lock.
 from __future__ import annotations
 
 import os
+import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -18,11 +20,14 @@ from fused_memory.maintenance.overtaken_claim_candidates import (
     ClaimKind,
     ClaimVerdict,
     PriorJudgment,
+    UnlandedWrite,
 )
 from fused_memory.maintenance.overtaken_claim_ledger import (
+    LANDED_OUTCOMES,
     LEDGER_FILENAME,
     AmendmentClaim,
     JudgmentRecord,
+    LedgeredVerdict,
     OvertakenClaimsLedger,
     SweepLock,
     SweepLockHeld,
@@ -53,6 +58,12 @@ def _failure(key: ClaimKey = KEY, *, at=T0) -> JudgmentRecord:
         key=key, seen='done', note_sha256='a' * 64, model='opus', prompt_sha256='b' * 64,
         judged_at=at, failure=AdjudicationFailure.CLI_FAILED, failure_detail='exit 1',
     )
+
+
+def _latest(ledger: OvertakenClaimsLedger, key: ClaimKey = KEY) -> LedgeredVerdict:
+    latest = ledger.latest_verdict(key)
+    assert latest is not None, f'no verdict is ledgered for {key}'
+    return latest
 
 
 def _finish(ledger, run_id, *, task_link=0, file_marker=0, at=T0):
@@ -93,7 +104,7 @@ class TestJudgments:
         ledger.record_judgment(run_id, _verdict(verdict=ClaimVerdict.HOLDS, at=T0))
         ledger.record_judgment(run_id, _verdict(verdict=ClaimVerdict.OVERTAKEN, at=T0 + timedelta(days=2)))
 
-        assert ledger.latest_verdict(KEY) == PriorJudgment(
+        assert _latest(ledger).prior == PriorJudgment(
             verdict=ClaimVerdict.OVERTAKEN, seen='done', judged_at=T0 + timedelta(days=2),
         )
 
@@ -102,8 +113,7 @@ class TestJudgments:
         ledger.record_judgment(run_id, _verdict(verdict=ClaimVerdict.HOLDS, at=T0))
         ledger.record_judgment(run_id, _failure(at=T0 + timedelta(days=1)))
 
-        prior = ledger.latest_verdict(KEY)
-        assert prior is not None
+        prior = _latest(ledger).prior
         assert prior.verdict is ClaimVerdict.HOLDS
         assert prior.judged_at == T0
 
@@ -126,9 +136,7 @@ class TestJudgments:
         ledger.record_judgment(dry, _verdict(verdict=ClaimVerdict.OVERTAKEN, at=T0 + timedelta(days=1)))
         ledger.record_judgment(dry, _verdict(FILE_KEY, verdict=ClaimVerdict.OVERTAKEN, seen='a1'))
 
-        prior = ledger.latest_verdict(KEY)
-        assert prior is not None
-        assert prior.verdict is ClaimVerdict.HOLDS
+        assert _latest(ledger).prior.verdict is ClaimVerdict.HOLDS
         assert ledger.latest_verdict(FILE_KEY) is None
         assert [judgment.key for judgment in ledger.run_judgments(dry)] == [KEY, FILE_KEY]
 
@@ -149,6 +157,208 @@ class TestJudgments:
                 key=KEY, seen='done', note_sha256='a' * 64, model='opus', prompt_sha256='b' * 64,
                 judged_at=T0,
             )
+
+
+class TestHowTheTaskFinished:
+    """A task-link judgment records how its task finished, as the judge saw it."""
+
+    def test_the_latest_verdict_carries_the_whole_row_it_was_read_from(self, ledger):
+        run_id = ledger.begin_run(started_at=T0)
+        ledger.record_judgment(run_id, _verdict(verdict=ClaimVerdict.HOLDS, at=T0))
+        newest = replace(_verdict(at=T0 + timedelta(days=2)), finished_how='merged')
+        ledger.record_judgment(run_id, newest)
+        ledger.record_judgment(run_id, _failure(at=T0 + timedelta(days=3)))
+
+        latest = _latest(ledger)
+
+        assert latest.judgment == newest
+        assert latest.prior == PriorJudgment(
+            verdict=ClaimVerdict.OVERTAKEN, seen='done', judged_at=T0 + timedelta(days=2),
+        )
+
+    def test_how_the_task_finished_survives_a_close_and_reopen(self, tmp_path):
+        path = tmp_path / LEDGER_FILENAME
+        first = OvertakenClaimsLedger(path)
+        first.record_judgment(first.begin_run(started_at=T0), replace(_verdict(), finished_how='merged'))
+        first.close()
+
+        reopened = OvertakenClaimsLedger(path)
+        try:
+            assert _latest(reopened).judgment.finished_how == 'merged'
+        finally:
+            reopened.close()
+
+
+def _write(
+    ledger, run_id, outcome, *, at=T0, key: ClaimKey = KEY, claim=AmendmentClaim.OVERTAKEN,
+) -> None:
+    ledger.record_write(
+        run_id, key, claim, outcome, parent_id=key.note_id,
+        amendment_id='amend-1' if outcome in LANDED_OUTCOMES else None, at=at,
+    )
+
+
+class TestUnlandedVerdicts:
+    """What the newest verdict's amendment write came to, as latest_verdict reports it."""
+
+    def _overtaken(self, ledger, *, at=T0, key: ClaimKey = KEY) -> str:
+        run_id = ledger.begin_run(started_at=at)
+        ledger.record_judgment(run_id, _verdict(key, at=at))
+        return run_id
+
+    def _prior(self, ledger, key: ClaimKey = KEY) -> PriorJudgment:
+        return _latest(ledger, key).prior
+
+    def test_a_verdict_never_written_for_is_settled(self, ledger):
+        self._overtaken(ledger)
+
+        prior = self._prior(ledger)
+
+        assert (prior.unlanded, prior.failed_writes) == (None, 0)
+
+    def test_a_failed_write_is_retried_and_each_failure_counts(self, ledger):
+        run_id = self._overtaken(ledger)
+        _write(ledger, run_id, WriteOutcome.FAILED, at=T0)
+
+        assert (self._prior(ledger).unlanded, self._prior(ledger).failed_writes) == (UnlandedWrite.RETRY, 1)
+
+        later = ledger.begin_run(started_at=T0 + timedelta(days=1))
+        _write(ledger, later, WriteOutcome.FAILED, at=T0 + timedelta(days=1))
+
+        assert (self._prior(ledger).unlanded, self._prior(ledger).failed_writes) == (UnlandedWrite.RETRY, 2)
+
+    def test_a_withheld_write_is_retried_and_is_no_failure(self, ledger):
+        _write(ledger, self._overtaken(ledger), WriteOutcome.WITHHELD)
+
+        prior = self._prior(ledger)
+
+        assert (prior.unlanded, prior.failed_writes) == (UnlandedWrite.RETRY, 0)
+
+    def test_a_stale_input_write_is_judged_again(self, ledger):
+        _write(ledger, self._overtaken(ledger), WriteOutcome.STALE_INPUT)
+
+        assert self._prior(ledger).unlanded is UnlandedWrite.REJUDGE
+
+    @pytest.mark.parametrize('landed', [WriteOutcome.WRITTEN, WriteOutcome.ADOPTED])
+    def test_a_write_that_landed_after_a_failure_settles_the_verdict(self, ledger, landed):
+        run_id = self._overtaken(ledger)
+        _write(ledger, run_id, WriteOutcome.FAILED, at=T0)
+        _write(ledger, ledger.begin_run(started_at=T0 + timedelta(days=1)), landed, at=T0 + timedelta(days=1))
+
+        assert self._prior(ledger).unlanded is None
+
+    def test_writes_for_an_older_verdict_do_not_count(self, ledger):
+        first = self._overtaken(ledger)
+        _write(ledger, first, WriteOutcome.FAILED, at=T0)
+        _write(ledger, first, WriteOutcome.STALE_INPUT, at=T0)
+        newer = self._overtaken(ledger, at=T0 + timedelta(days=1))
+        _write(ledger, newer, WriteOutcome.FAILED, at=T0 + timedelta(days=1))
+
+        prior = self._prior(ledger)
+
+        assert (prior.unlanded, prior.failed_writes) == (UnlandedWrite.RETRY, 1)
+
+    def test_a_reopened_amendment_row_is_not_the_verdicts_write(self, ledger):
+        run_id = self._overtaken(ledger)
+        _write(ledger, run_id, WriteOutcome.FAILED, at=T0, claim=AmendmentClaim.REOPENED)
+
+        prior = self._prior(ledger)
+
+        assert (prior.unlanded, prior.failed_writes) == (None, 0)
+
+    @pytest.mark.parametrize('verdict', [ClaimVerdict.HOLDS, ClaimVerdict.UNCLEAR])
+    def test_a_verdict_that_is_not_overtaken_has_nothing_to_write(self, ledger, verdict):
+        run_id = ledger.begin_run(started_at=T0)
+        ledger.record_judgment(run_id, _verdict(verdict=verdict))
+        _write(ledger, run_id, WriteOutcome.FAILED, at=T0)
+
+        prior = self._prior(ledger)
+
+        assert (prior.unlanded, prior.failed_writes) == (None, 0)
+
+    def test_every_write_outcome_either_landed_or_says_what_the_verdict_needs(self, ledger):
+        for position, outcome in enumerate(WriteOutcome):
+            key = ClaimKey('dark_factory', f'note-{position}', ClaimKind.TASK_LINK, 'dark_factory:12')
+            _write(ledger, self._overtaken(ledger, key=key), outcome, key=key)
+
+            unlanded = self._prior(ledger, key).unlanded
+
+            assert (unlanded is None) == (outcome in LANDED_OUTCOMES), outcome
+
+
+#: The ledger's judgments table and runs table as task 12466 first shipped them.
+_FIRST_SCHEMA = """
+CREATE TABLE runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    dry_run INTEGER NOT NULL,
+    finished_at TEXT,
+    counts_json TEXT
+);
+CREATE TABLE judgments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    project_id TEXT NOT NULL,
+    note_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    seen TEXT NOT NULL,
+    note_sha256 TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_sha256 TEXT NOT NULL,
+    verdict TEXT,
+    sentence TEXT NOT NULL,
+    failure TEXT,
+    failure_detail TEXT NOT NULL,
+    judged_at TEXT NOT NULL
+);
+"""
+
+
+class TestAFirstSchemaLedger:
+    """A ledger file created before judgments recorded how the task finished still opens."""
+
+    @pytest.fixture
+    def first_schema_path(self, tmp_path):
+        path = tmp_path / LEDGER_FILENAME
+        conn = sqlite3.connect(path)
+        conn.executescript(_FIRST_SCHEMA)
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at, dry_run) VALUES ('run-0', ?, 0)",
+            (T0.isoformat(timespec='microseconds'),),
+        )
+        conn.execute(
+            'INSERT INTO judgments (run_id, project_id, note_id, kind, subject, seen, note_sha256, '
+            'model, prompt_sha256, verdict, sentence, failure, failure_detail, judged_at) '
+            "VALUES ('run-0', ?, ?, ?, ?, 'done', ?, 'opus', ?, 'overtaken', 'Old.', NULL, '', ?)",
+            (
+                KEY.project_id, KEY.note_id, KEY.kind.value, KEY.subject, 'a' * 64, 'b' * 64,
+                T0.isoformat(timespec='microseconds'),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_its_rows_read_back_with_no_record_of_how_the_task_finished(self, first_schema_path):
+        opened = OvertakenClaimsLedger(first_schema_path)
+        try:
+            record = _latest(opened).judgment
+            assert (record.verdict, record.sentence, record.finished_how) == (
+                ClaimVerdict.OVERTAKEN, 'Old.', None,
+            )
+        finally:
+            opened.close()
+
+    def test_a_new_judgment_records_how_the_task_finished(self, first_schema_path):
+        opened = OvertakenClaimsLedger(first_schema_path)
+        try:
+            newer = replace(_verdict(at=T0 + timedelta(days=1)), finished_how='found_on_main')
+            opened.record_judgment(opened.begin_run(started_at=T0 + timedelta(days=1)), newer)
+
+            assert _latest(opened).judgment == newer
+        finally:
+            opened.close()
 
 
 class TestSightings:
@@ -247,7 +457,7 @@ class TestDurability:
 
         reopened = OvertakenClaimsLedger(path)
         try:
-            assert reopened.latest_verdict(FILE_KEY) == PriorJudgment(
+            assert _latest(reopened, FILE_KEY).prior == PriorJudgment(
                 verdict=ClaimVerdict.UNCLEAR, seen='abc123', judged_at=T0,
             )
             assert reopened.last_unfinished_at('dark_factory:12') == T0

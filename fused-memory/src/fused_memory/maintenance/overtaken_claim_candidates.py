@@ -62,6 +62,22 @@ class ClaimVerdict(StrEnum):
     UNCLEAR = 'unclear'
 
 
+class UnlandedWrite(StrEnum):
+    """What an ``overtaken`` verdict calls for when a writing run tried to write
+    its amendment and none landed: write the same verdict again, or judge the
+    claim again because what it was judged on moved."""
+
+    RETRY = 'retry'
+    REJUDGE = 'rejudge'
+
+
+class WriteRetry(StrEnum):
+    """What becomes of an ``overtaken`` verdict whose write is to be retried."""
+
+    DUE = 'due'
+    GIVEN_UP = 'given_up'
+
+
 @dataclass(frozen=True)
 class ClaimKey:
     """One judged claim: a note, a kind and its subject.
@@ -81,12 +97,25 @@ class PriorJudgment:
     """The newest verdict ledgered for a claim, and what was seen when it was given.
 
     *seen* is the task's finished status for a task link and the newest
-    commit's sha for a file marker.
+    commit's sha for a file marker. *unlanded* is set only for an
+    ``overtaken`` verdict whose amendment a writing run tried and did not
+    land; *failed_writes* counts that verdict's failed write attempts.
     """
 
     verdict: ClaimVerdict
     seen: str
     judged_at: datetime
+    unlanded: UnlandedWrite | None = None
+    failed_writes: int = 0
+
+    def __post_init__(self) -> None:
+        if self.unlanded is not None and self.verdict is not ClaimVerdict.OVERTAKEN:
+            raise ValueError(
+                'only an overtaken verdict has an unlanded write; got '
+                f'verdict={self.verdict!r} unlanded={self.unlanded!r}',
+            )
+        if self.failed_writes < 0:
+            raise ValueError(f'a count of failed writes, got failed_writes={self.failed_writes!r}')
 
 
 @dataclass(frozen=True)
@@ -170,10 +199,11 @@ def file_claims(note: DeclaringNote) -> tuple[FileClaim, ...]:
 def task_link_due(
     *, status: str, prior: PriorJudgment | None, last_unfinished_at: datetime | None,
 ) -> bool:
-    """Judged once per finish: again only if the task was seen unfinished since the verdict."""
+    """Judged once per finish: again only if the task was seen unfinished since the
+    verdict, or the verdict's write saw stale input."""
     if status not in TERMINAL:
         return False
-    if prior is None:
+    if prior is None or prior.unlanded is UnlandedWrite.REJUDGE:
         return True
     return last_unfinished_at is not None and last_unfinished_at > prior.judged_at
 
@@ -181,12 +211,13 @@ def task_link_due(
 def file_marker_may_be_due(
     *, prior: PriorJudgment | None, now: datetime, rejudge_after_days: int,
 ) -> bool:
-    """Whether some commit could make the marker due: never after ``overtaken``, and
-    after ``holds`` or ``unclear`` only once *rejudge_after_days* have passed."""
+    """Whether some commit could make the marker due: after ``overtaken`` only if its
+    write saw stale input, and after ``holds`` or ``unclear`` only once
+    *rejudge_after_days* have passed."""
     if prior is None:
         return True
     if prior.verdict is ClaimVerdict.OVERTAKEN:
-        return False
+        return prior.unlanded is UnlandedWrite.REJUDGE
     return now - prior.judged_at >= timedelta(days=rejudge_after_days)
 
 
@@ -197,7 +228,8 @@ def file_marker_due(
     now: datetime,
     rejudge_after_days: int,
 ) -> bool:
-    """Due on the first commit after the note; an overtaken marker never again.
+    """Due on the first commit after the note; an overtaken marker never again,
+    unless its write saw stale input.
 
     After ``holds`` or ``unclear`` it waits for a further commit and for
     *rejudge_after_days* since the verdict.
@@ -206,7 +238,18 @@ def file_marker_due(
         return False
     if not file_marker_may_be_due(prior=prior, now=now, rejudge_after_days=rejudge_after_days):
         return False
-    return prior is None or newest.sha != prior.seen
+    return prior is None or prior.unlanded is UnlandedWrite.REJUDGE or newest.sha != prior.seen
+
+
+def write_retry(*, prior: PriorJudgment | None, max_write_attempts: int) -> WriteRetry | None:
+    """Whether a verdict whose write did not land and is to be retried is written again,
+    which it is while that write has failed fewer than *max_write_attempts* times, or
+    given up; ``None`` for a verdict whose write is not to be retried."""
+    if prior is None or prior.unlanded is not UnlandedWrite.RETRY:
+        return None
+    if prior.failed_writes < max_write_attempts:
+        return WriteRetry.DUE
+    return WriteRetry.GIVEN_UP
 
 
 @dataclass(frozen=True)

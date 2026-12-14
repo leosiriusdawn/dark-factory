@@ -337,6 +337,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'overtaken_claims.shard_failure_streak',
     'overtaken_claims.max_adjudications_per_run',
     'overtaken_claims.rejudge_after_days',
+    'overtaken_claims.max_write_attempts',
     'overtaken_claims.unclear_share_ceiling',
     'overtaken_claims.share_alarm_min_verdicts',
     'overtaken_claims.backlog_alarm_runs',

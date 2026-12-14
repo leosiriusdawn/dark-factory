@@ -26,10 +26,11 @@ import os
 import sqlite3
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
@@ -40,6 +41,7 @@ from fused_memory.maintenance.overtaken_claim_candidates import (
     ClaimKind,
     ClaimVerdict,
     PriorJudgment,
+    UnlandedWrite,
 )
 
 LEDGER_FILENAME = 'overtaken_claims.db'
@@ -64,6 +66,13 @@ class WriteOutcome(StrEnum):
 
 #: The outcomes whose amendment stands on the parent note.
 LANDED_OUTCOMES: frozenset[WriteOutcome] = frozenset({WriteOutcome.WRITTEN, WriteOutcome.ADOPTED})
+
+#: What an ``overtaken`` verdict calls for after each outcome that is not in LANDED_OUTCOMES.
+_UNLANDED: Mapping[WriteOutcome, UnlandedWrite] = MappingProxyType({
+    WriteOutcome.FAILED: UnlandedWrite.RETRY,
+    WriteOutcome.WITHHELD: UnlandedWrite.RETRY,
+    WriteOutcome.STALE_INPUT: UnlandedWrite.REJUDGE,
+})
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -94,7 +103,8 @@ CREATE TABLE IF NOT EXISTS judgments (
     sentence TEXT NOT NULL,
     failure TEXT,
     failure_detail TEXT NOT NULL,
-    judged_at TEXT NOT NULL
+    judged_at TEXT NOT NULL,
+    finished_how TEXT
 );
 CREATE INDEX IF NOT EXISTS judgments_by_key
     ON judgments (project_id, note_id, kind, subject);
@@ -120,6 +130,11 @@ CREATE INDEX IF NOT EXISTS writes_by_key ON writes (project_id, note_id, kind, s
 CREATE INDEX IF NOT EXISTS writes_by_parent ON writes (project_id, parent_id);
 """
 
+#: Columns added after a ledger file may first have been created, each with its declaration.
+_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ('judgments', 'finished_how', 'TEXT'),
+)
+
 _KEY_MATCH = 'project_id = ? AND note_id = ? AND kind = ? AND subject = ?'
 
 
@@ -136,7 +151,11 @@ def _key_values(key: ClaimKey) -> tuple[str, str, str, str]:
 
 @dataclass(frozen=True)
 class JudgmentRecord:
-    """One claim's judgment: exactly one of a verdict and a typed failure label."""
+    """One claim's judgment: exactly one of a verdict and a typed failure label.
+
+    *finished_how* is set for a task link only: how the task finished, as the
+    judge saw it.
+    """
 
     key: ClaimKey
     seen: str
@@ -148,6 +167,7 @@ class JudgmentRecord:
     sentence: str = ''
     failure: AdjudicationFailure | None = None
     failure_detail: str = ''
+    finished_how: str | None = None
 
     def __post_init__(self) -> None:
         if (self.verdict is None) == (self.failure is None):
@@ -169,7 +189,17 @@ def _judgment_record(row: sqlite3.Row) -> JudgmentRecord:
         sentence=row['sentence'],
         failure=None if row['failure'] is None else AdjudicationFailure(row['failure']),
         failure_detail=row['failure_detail'],
+        finished_how=row['finished_how'],
     )
+
+
+@dataclass(frozen=True)
+class LedgeredVerdict:
+    """A claim's newest verdict: *prior* as the due rules read it, and *judgment*, the
+    whole row it was read from."""
+
+    prior: PriorJudgment
+    judgment: JudgmentRecord
 
 
 @dataclass(frozen=True)
@@ -190,7 +220,15 @@ class OvertakenClaimsLedger:
         apply_full_durability_pragmas_sync(self._conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        self._add_missing_columns()
         self._conn.commit()
+
+    def _add_missing_columns(self) -> None:
+        """Bring a ledger file created before a column was added up to the schema."""
+        for table, column, declared in _ADDED_COLUMNS:
+            present = {row['name'] for row in self._conn.execute(f'PRAGMA table_info({table})')}
+            if column not in present:
+                self._conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declared}')
 
     def close(self) -> None:
         self._conn.close()
@@ -238,14 +276,15 @@ class OvertakenClaimsLedger:
             self._conn.execute(
                 'INSERT INTO judgments (run_id, project_id, note_id, kind, subject, seen, '
                 'note_sha256, model, prompt_sha256, verdict, sentence, failure, '
-                'failure_detail, judged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'failure_detail, judged_at, finished_how) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     run_id, *_key_values(record.key), record.seen, record.note_sha256,
                     record.model, record.prompt_sha256,
                     None if record.verdict is None else record.verdict.value,
                     record.sentence,
                     None if record.failure is None else record.failure.value,
-                    record.failure_detail, _stamp(record.judged_at),
+                    record.failure_detail, _stamp(record.judged_at), record.finished_how,
                 ),
             )
 
@@ -254,21 +293,40 @@ class OvertakenClaimsLedger:
         rows = self._conn.execute('SELECT * FROM judgments WHERE run_id = ? ORDER BY id', (run_id,))
         return tuple(_judgment_record(row) for row in rows)
 
-    def latest_verdict(self, key: ClaimKey) -> PriorJudgment | None:
-        """The newest verdict for *key*; neither a failed judgment nor a dry run's verdict is one."""
+    def latest_verdict(self, key: ClaimKey) -> LedgeredVerdict | None:
+        """The newest verdict for *key*; neither a failed judgment nor a dry run's verdict is one.
+
+        For an ``overtaken`` verdict its prior also says what became of its
+        amendment writes, the ``overtaken`` rows recorded at or after the
+        verdict: a run stamps its judgments and its writes with the same instant.
+        """
         row = self._conn.execute(
-            f'SELECT verdict, seen, judged_at FROM judgments WHERE {_KEY_MATCH} '
+            f'SELECT * FROM judgments WHERE {_KEY_MATCH} '
             'AND verdict IS NOT NULL '
             'AND run_id NOT IN (SELECT run_id FROM runs WHERE dry_run = 1) '
             'ORDER BY judged_at DESC, id DESC LIMIT 1',
             _key_values(key),
         ).fetchone()
-        if row is None:
+        judgment = None if row is None else _judgment_record(row)
+        if judgment is None or judgment.verdict is None:
             return None
-        return PriorJudgment(
-            verdict=ClaimVerdict(row['verdict']),
-            seen=row['seen'],
-            judged_at=datetime.fromisoformat(row['judged_at']),
+        prior = PriorJudgment(verdict=judgment.verdict, seen=judgment.seen, judged_at=judgment.judged_at)
+        if judgment.verdict is ClaimVerdict.OVERTAKEN:
+            prior = self._with_unlanded_write(key, prior)
+        return LedgeredVerdict(prior=prior, judgment=judgment)
+
+    def _with_unlanded_write(self, key: ClaimKey, prior: PriorJudgment) -> PriorJudgment:
+        """*prior*, saying what it calls for if its amendment was tried and did not land."""
+        outcomes = [
+            row.outcome for row in self.write_rows(key)
+            if row.claim is AmendmentClaim.OVERTAKEN and row.recorded_at >= prior.judged_at
+        ]
+        if not outcomes or any(outcome in LANDED_OUTCOMES for outcome in outcomes):
+            return prior
+        return replace(
+            prior,
+            unlanded=_UNLANDED[outcomes[-1]],
+            failed_writes=outcomes.count(WriteOutcome.FAILED),
         )
 
     def record_unfinished(self, ref: str, at: datetime) -> None:

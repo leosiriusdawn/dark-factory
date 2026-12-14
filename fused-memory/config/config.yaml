@@ -771,6 +771,8 @@ overtaken_claims:
 #   max_adjudications_per_run: 200
 #   # A file marker judged holds or unclear waits for a further commit and this many days.
 #   rejudge_after_days: 30
+#   # Failed writes of one overtaken verdict before the sweep gives it up (counts.writes_given_up).
+#   max_write_attempts: 3
 #   # A kind's unclear share above this raises overtaken-claims-unclear-share.
 #   unclear_share_ceiling: 0.25
 #   # Verdicts of a kind a run needs before either share alarm may fire.
