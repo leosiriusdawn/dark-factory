@@ -40,6 +40,7 @@ from shared.project_id import project_id_for_root
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
     park_eviction_requests_db,
+    resume_record_db,
     scheduler_eligibility_db,
     scheduler_overrides_db,
 )
@@ -7411,6 +7412,11 @@ class OrchestratorConfig(BaseSettings):
         a restart cannot re-stamp the whole backlog into one alarm cohort.
         """
         return scheduler_eligibility_db(self.project_root)
+
+    @property
+    def resume_record_db_path(self) -> Path:
+        """Path to the resume record: the files each task holds through a workflow, kept across restarts."""
+        return resume_record_db(self.project_root)
 
     model_config = SettingsConfigDict(
         env_prefix='ORCH_',

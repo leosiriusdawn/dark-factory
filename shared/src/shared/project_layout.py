@@ -30,6 +30,7 @@ __all__ = [
     'reconciliation_escalation_queue_dir',
     'reconciliation_ledger_db',
     'reconciliation_tickets_db',
+    'resume_record_db',
     'runs_db',
     'scheduler_eligibility_db',
     'scheduler_overrides_db',
@@ -98,6 +99,10 @@ def park_eviction_requests_db(root: StrPath) -> Path:
 
 def scheduler_eligibility_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'scheduler_eligibility.db'
+
+
+def resume_record_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'resume_record.db'
 
 
 def verify_outcomes_db(root: StrPath) -> Path:
