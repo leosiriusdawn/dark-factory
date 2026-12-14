@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.config import MergeScreenConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.task_verify_spec import (
     CollapsedOverride,
     TaskVerifySpec,
@@ -83,6 +83,9 @@ class TestShape:
     def test_tests_only_selection_defaults_to_off(self):
         assert _spec().tests_only_selection is SelectorMode.OFF
 
+    def test_merge_screen_manifest_defaults_to_the_kill_switch(self):
+        assert _spec().merge_screen_manifest is None
+
     def test_is_frozen(self):
         spec = _spec()
 
@@ -118,6 +121,11 @@ class TestInvariants:
 
     def test_full_hex_tip_sha_is_accepted(self):
         assert _spec(tip_sha='0123456789abcdef' * 2 + '01234567').tip_sha.startswith('0123')
+
+    @pytest.mark.parametrize('manifest', ['', '/etc/merge_screen.yaml', '../merge_screen.yaml'])
+    def test_merge_screen_manifest_must_be_a_repo_relative_path(self, manifest: str):
+        with pytest.raises(ValueError, match='TaskVerifySpec.merge_screen_manifest'):
+            _spec(merge_screen_manifest=manifest)
 
 
 class TestCodec:
@@ -166,6 +174,20 @@ class TestCodec:
         with pytest.raises(TypeError, match='tests_only_selection'):
             spec_from_dict(document)
 
+    @pytest.mark.parametrize('manifest', ['scripts/merge_screen.yaml', None])
+    def test_round_trip_preserves_the_merge_screen_manifest(self, manifest: str | None):
+        spec = _spec(merge_screen_manifest=manifest)
+
+        assert spec_to_dict(spec)['merge_screen_manifest'] == manifest
+        assert task_spec_from_json(task_spec_to_json(spec)) == spec
+
+    def test_a_document_missing_merge_screen_manifest_is_rejected(self):
+        document = spec_to_dict(_spec())
+        del document['merge_screen_manifest']
+
+        with pytest.raises(TypeError, match='merge_screen_manifest'):
+            spec_from_dict(document)
+
     def test_extra_key_in_a_verify_command_is_rejected(self):
         document = spec_to_dict(_spec())
         document['verify_commands'][0]['timeout_secs'] = 5
@@ -189,6 +211,8 @@ class TestCodec:
         ('tests_only_selection', 'maybe'),
         ('tests_only_selection', True),
         ('tests_only_selection', None),
+        ('merge_screen_manifest', 5),
+        ('merge_screen_manifest', ['scripts/merge_screen.yaml']),
     ])
     def test_mistyped_field_is_rejected_naming_it(self, field: str, wire_value: object):
         document = {**spec_to_dict(_spec()), field: wire_value}
@@ -233,6 +257,17 @@ class TestBuild:
         )
 
         assert spec.tests_only_selection is SelectorMode.LOG
+
+    @pytest.mark.parametrize('manifest', ['scripts/merge_screen.yaml', None])
+    def test_copies_the_merge_screen_manifest(self, tmp_path: Path, manifest: str | None):
+        config = _host_config(tmp_path, merge_screen=MergeScreenConfig(manifest=manifest))
+
+        spec = build_task_verify_spec(
+            config, self._modules(), ['f.py'],
+            force_workspace=False, attempt_id=3, task_id='6667', tip_sha='b' * 40,
+        )
+
+        assert spec.merge_screen_manifest == manifest
 
     def test_zero_modules_ship_the_global_command(self, tmp_path: Path):
         spec = build_task_verify_spec(
@@ -313,6 +348,30 @@ class TestApply:
 
         assert applied.verify_task_tests_only_selection is SelectorMode.OFF
 
+    def test_the_dispatchers_manifest_replaces_a_host_without_one(self, tmp_path: Path):
+        applied, _ = apply_task_verify_spec(
+            _host_config(tmp_path, merge_screen=MergeScreenConfig()),
+            _spec(merge_screen_manifest='scripts/merge_screen.yaml'),
+        )
+
+        assert applied.merge_screen.manifest == 'scripts/merge_screen.yaml'
+
+    def test_the_dispatchers_kill_switch_replaces_a_hosts_manifest(self, tmp_path: Path):
+        applied, _ = apply_task_verify_spec(
+            _host_config(tmp_path, merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml')),
+            _spec(merge_screen_manifest=None),
+        )
+
+        assert applied.merge_screen.manifest is None
+
+    def test_the_hosts_merge_lane_screen_leaves_survive(self, tmp_path: Path):
+        applied, _ = apply_task_verify_spec(
+            _host_config(tmp_path, merge_screen=MergeScreenConfig(timeout_secs=42.0)),
+            _spec(merge_screen_manifest='scripts/merge_screen.yaml'),
+        )
+
+        assert applied.merge_screen.timeout_secs == 42.0
+
     def test_global_command_is_applied_when_set(self, tmp_path: Path):
         spec = _spec(
             verify_commands=(),
@@ -370,6 +429,13 @@ class TestApply:
         assert config.module_configs_or_empty is original_registry
         assert original_registry == {'host/only': ModuleConfig(prefix='host/only')}
         assert config.verify_cold_preprovision_command == 'host-prep'
+
+    def test_caller_merge_screen_is_not_mutated(self, tmp_path: Path):
+        config = _host_config(tmp_path, merge_screen=MergeScreenConfig())
+
+        apply_task_verify_spec(config, _spec(merge_screen_manifest='scripts/merge_screen.yaml'))
+
+        assert config.merge_screen.manifest is None
 
 
 class TestTheNeverCacheFlagRidesTheSpec:
