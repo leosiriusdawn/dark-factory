@@ -28,11 +28,11 @@ there. No module config declares its own ``verify_env``, so nothing shadows
 that pin: one knob governs every ``auto`` module, and the A/B cut that moves it
 moves them together. ``orchestrator`` and ``fused-memory`` instead carry task
 3589's literal ``-n 8``, the cap for every pytest run outside verify; verify
-re-pins that literal to the same knob at merge
-(``verify.py::_with_ini_worker_override_str``), and the same-tree history leg,
-a chain verify never re-pins, names ``-n auto`` over it itself, so every merge
-leg still moves with the A/B cut. Their guards are ``TASK_3589_MEMBERS``'s
-below.
+re-pins that literal to the same knob at merge, per ``&&`` segment on a
+chained leg such as the same-tree history leg
+(``orchestrator/src/orchestrator/verify_worker_pin.py::pin_ini_literal_worker_count``),
+so every merge leg still moves with the A/B cut. Their guards are
+``TASK_3589_MEMBERS``'s below.
 
 Citations are by ``path::symbol``, never file:line — the house style
 ``test_line_pin_policy.py`` enforces in this directory.
@@ -40,6 +40,7 @@ Citations are by ``path::symbol``, never file:line — the house style
 from __future__ import annotations
 
 import pathlib
+import posixpath
 import re
 import shlex
 import subprocess
@@ -54,7 +55,7 @@ import pytest
 import verify_command_invariants as vci
 from orchestrator.config import ModuleConfig
 
-from orchestrator import verify_cmd, verify_plan
+from orchestrator import verify_cmd, verify_worker_pin
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -649,7 +650,7 @@ AUTO_NUM_WORKERS_KEY = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
 
 
 def _repo_text(rel: str) -> str | None:
-    """A repo-relative file's text, else None: the reader ``verify_plan.governing_addopts`` takes."""
+    """A repo-relative file's text, else None: the worktree reader verify's addopts lookups take."""
     path = REPO_ROOT / rel
     return path.read_text(encoding='utf-8', errors='replace') if path.is_file() else None
 
@@ -811,6 +812,15 @@ def test_task_3589_members_pin_a_literal_worker_count_matching_the_cap(
         )
 
 
+def _merge_knob(root_config: OrchestratorConfig) -> str:
+    knob = root_config.verify_env.get(AUTO_NUM_WORKERS_KEY)
+    assert knob, (
+        f'dark-factory-orchestrator.yaml verify_env carries no '
+        f'{AUTO_NUM_WORKERS_KEY}, so there is no merge worker count to keep'
+    )
+    return knob
+
+
 @pytest.mark.parametrize('member', TASK_3589_MEMBERS)
 def test_task_3589_members_run_the_merge_knob_at_merge(
     member: str,
@@ -819,10 +829,9 @@ def test_task_3589_members_run_the_merge_knob_at_merge(
 ) -> None:
     """At merge, these members' test legs run at the verify_env knob, not their literal.
 
-    Leo's 2026-09-17 ruling (esc-5204-1) keeps the merge leg at the knob. Asked
-    of the production transform at verify's own width, as
-    ``_verify_would_inject_workers`` does, with the addopts pytest applies to
-    the committed ``test_command``.
+    Leo's 2026-09-17 ruling (esc-5204-1) keeps the merge leg at the knob.
+    Asked of the production composition merge applies to the committed
+    ``test_command``.
     """
     module_configs = discover_module_configs()
     assert member in module_configs, (
@@ -831,57 +840,75 @@ def test_task_3589_members_run_the_merge_knob_at_merge(
     )
     command = module_configs[member].test_command
     assert command, f'{member}/orchestrator.yaml declares no test_command'
-    knob = root_config.verify_env.get(AUTO_NUM_WORKERS_KEY)
-    assert knob, (
-        f'dark-factory-orchestrator.yaml verify_env carries no '
-        f'{AUTO_NUM_WORKERS_KEY}, so there is no merge worker count to keep'
-    )
+    knob = _merge_knob(root_config)
 
-    parsed = verify_cmd.parse_config_command(command)
-    ini_addopts = verify_plan.governing_addopts(parsed, _repo_text)
-    merged = verify_cmd.override_ini_literal_worker_count(parsed, ini_addopts, knob)
+    merged = verify_cmd.parse_config_command(
+        verify_worker_pin.pin_ini_literal_worker_count(command, knob, _repo_text),
+    )
 
     assert verify_cmd.applied_worker_count(merged.base_flags) == knob, (
         f'at merge, {command!r} would run at {WORKERS_FLAG} '
-        f'{verify_cmd.applied_worker_count(merged.base_flags)!r} on argv over the '
-        f'ini addopts {ini_addopts!r}, not at the verify_env knob {knob!r}. '
-        "verify.py's merge re-pin applies only where the governing addopts "
-        'pin a positive literal and the command names no worker count itself'
+        f'{verify_cmd.applied_worker_count(merged.base_flags)!r} on argv, not at '
+        f'the verify_env knob {knob!r}. The merge re-pin applies only where the '
+        'governing addopts pin a positive literal and the command names no '
+        'worker count itself'
     )
 
 
-def test_the_merge_history_leg_never_runs_an_ini_literal_worker_count(
-    root_config: OrchestratorConfig,
-) -> None:
-    """Every segment of the same-tree history leg runs at the merge knob or serial.
+def _segment_member(segment: verify_cmd.ChainSegment) -> str:
+    """The first path component of the directory *segment*'s pytest runs in."""
+    command_cwd = verify_cmd.parse_config_command(segment.command).cwd_rel or '.'
+    return posixpath.normpath(posixpath.join(segment.cwd_rel, command_cwd)).split('/')[0]
 
-    ``merge_lane/history_leg.py`` runs ``merge_gate_history_test_command`` at
-    role ``merge``, unsegmented, as one raw ``&&`` chain, and
-    ``verify_cmd.override_ini_literal_worker_count`` leaves a raw chain alone.
-    So the merge re-pin never reaches it, and a segment whose worker count
-    comes from an addopts literal would run at that literal, not at the
-    verify_env knob (Leo 2026-09-17, esc-5204-1).
+
+@pytest.mark.parametrize('chain_key', ['merge_gate_history_test_command', 'test_command'])
+def test_chained_merge_legs_run_task_3589_members_at_the_merge_knob(
+    root_config: OrchestratorConfig,
+    chain_key: str,
+) -> None:
+    """Each TASK_3589_MEMBERS segment of a chained merge leg runs at the knob; every other is untouched.
+
+    ``merge_gate_history_test_command`` runs at merge as one unsegmented chain
+    (``merge_lane/history_leg.py``), and the root ``test_command`` is the
+    fleet fallback chain. A blanket append would parallelise the ruled-serial
+    segments, so every other segment must stay byte-identical.
     """
-    command = root_config.merge_gate_history_test_command
-    assert command, 'dark-factory-orchestrator.yaml declares no merge_gate_history_test_command'
-    segments = verify_cmd.split_and_chain_segments(command)
-    assert segments, f'merge_gate_history_test_command is not a splittable chain: {command!r}'
-    literal = {}
-    for segment in segments:
-        parsed = verify_cmd.parse_config_command(segment.command)
-        assert parsed.tool is verify_cmd.ToolKind.PYTEST and parsed.raw is None, segment.command
-        applied = verify_cmd.applied_worker_count(parsed.base_flags)
-        if applied is None:
-            applied = verify_cmd.applied_worker_count(
-                verify_plan.governing_addopts(parsed, _repo_text),
+    command = getattr(root_config, chain_key)
+    assert command, f'dark-factory-orchestrator.yaml declares no {chain_key}'
+    knob = _merge_knob(root_config)
+
+    result = verify_worker_pin.pin_ini_literal_worker_count(command, knob, _repo_text)
+
+    original = verify_cmd.split_and_chain_segments(command)
+    pinned = verify_cmd.split_and_chain_segments(result)
+    assert original is not None and pinned is not None, (
+        f'{chain_key} is not a splittable `&&` chain, so there are no segments '
+        f'to check: {command!r} -> {result!r}'
+    )
+    ruling = (
+        "Leo's 2026-09-17 ruling (esc-5204-1) keeps every merge leg at the "
+        'verify_env knob; which layer governs where is the comment block above '
+        'verify_admission_pytest_n in dark-factory-orchestrator.yaml'
+    )
+    members_seen: list[str] = []
+    for before, after in zip(original, pinned, strict=True):
+        member = _segment_member(before)
+        if member in TASK_3589_MEMBERS:
+            members_seen.append(member)
+            applied = verify_cmd.applied_worker_count(shlex.split(after.command))
+            assert applied == knob, (
+                f'{chain_key} segment {after.command!r} runs at {WORKERS_FLAG} '
+                f'{applied!r} at merge, not at the knob {knob!r}. {ruling}'
             )
-        if verify_cmd.positive_worker_count(applied) is not None:
-            literal[segment.command] = applied
-    assert not literal, (
-        f'these merge_gate_history_test_command segments run a literal '
-        f'{WORKERS_FLAG} from their addopts, which verify does not re-pin on an '
-        f'unsegmented merge chain: {literal!r}. Name `{WORKERS_FLAG} '
-        f'{WORKERS_VALUE}` on each, as the comment above that key says'
+        else:
+            assert after.command == before.command, (
+                f'{chain_key} segment {before.command!r} became '
+                f'{after.command!r} at merge; only TASK_3589_MEMBERS segments '
+                f'may be re-pinned. {ruling}'
+            )
+    assert members_seen, (
+        f'no {chain_key} segment runs in {TASK_3589_MEMBERS!r}, so this guard '
+        f'checked nothing: {command!r}'
     )
 
 
