@@ -562,13 +562,14 @@ breadth, a killed leg, a host that ships no outcomes), it did not parse, or
 the write failed. The dispatcher mints a remote run's key, so the key never
 crosses the wire and the remote verdict's events carry it; a remote
 no-verdict's archived `no-verdict` record carries it too. A task-role red
-emits no `workflow_verify` row, so for it the archived plan's `run_key` is the
-join to the store. A remote run archives no plan: join it by `task_id`,
-`attempt` and `sha`.
+is recorded as a `task_verify_red` event carrying its `run_key`, which is its
+join to the store (see "Red task verifies and the green that follows"). A
+remote run archives no plan: join it by `task_id`, `attempt` and `sha`.
 
 **The queries.** Read them through the API
 (`verify_outcome_store.node_totals`, `file_last_runs`, `file_run_totals`,
-`non_passing`, and `run_identity` for one run key), or read-only from a shell
+`non_passing`, and, for one run key, `run_identity` and `failing_node_ids`),
+or read-only from a shell
 at the main checkout:
 
 ```bash
@@ -614,6 +615,63 @@ WHERE np.recorded_at >= '2026-12-08' ORDER BY np.recorded_at, np.id;"
 with remote runners recording. Nothing prunes the store yet: the verify-logs
 cap and `verify.py::_prune_archive` do not touch it, and its retention policy
 is task 13392.
+
+### Red task verifies and the green that follows
+
+`workflow_verify` stays green-only at the implement site. An implement-phase
+red is recorded as its own `task_verify_red` event instead, and the next green
+is linked back to it by a `task_verify_green_after_red` event. Both are keyed by
+`task_id`, carry `phase='verify'`, and are emitted by `TaskWorkflow`. Their data
+is built in `orchestrator/src/orchestrator/task_verify_reds.py`. Every reader of
+`workflow_verify` selects that literal type, so the two siblings change no
+existing reader. The pre-merge re-verify still writes its own red
+`workflow_verify` row, with `site='pre_merge'`.
+
+`task_verify_red` (`TaskVerifyRed.event_data`) carries `attempt`, `sha` (the
+HEAD verified), `base_sha` (that HEAD's fork point from main), `runner`,
+`duration_ms`, `category`, `run_key` and the failing fields. `attempt` is the
+attempt id the verify ran under, the one its archive and `verify_run.attempt`
+carry. It repeats across reds retried inside the infra window and across a
+stale-base re-verify, and restarts at 1 on every pass through VERIFY, so
+`(task_id, attempt, sha)` can match several reds: join on the event id, or on
+`run_key` for the store. Every returned red is recorded, including an
+infrastructure red retried inside the in-process infra window. A raised
+`VerifyInfraError` produced no verdict and is not recorded.
+
+The failing ids are read from the per-test outcome store by `run_key`
+(`verify_outcome_store.failing_node_ids`), once the verdict has returned. That
+read relies on the leg's outcome write finishing before the verdict is handed
+back, as it does today: `verify.py::run_verification` awaits each local leg's
+write, and `verify_runner.py::RemoteRunner._recorded` awaits a remote
+verdict's. A change that moves that write off the verdict's wait (task 13393)
+must keep this read after it, or move the read. `failing_test_count` is the
+exact number of distinct failing or erroring node ids the store recorded for
+the run. A leg whose write was lost (see "What writes it" above) is missing
+from it.
+`failing_test_ids` holds those ids sorted and cut to 100 (`FAILING_TEST_IDS_CAP`).
+`failing_test_files` holds the distinct files of all the ids, not only of the
+kept ones, under the same cap. All three are null when no leg of the verdict
+reached the store: an infrastructure red, a non-pytest leg, or a verdict with
+no `run_key`.
+
+`task_verify_green_after_red` (`GreenAfterRed.event_data`) carries
+`green_event_id` (the green `workflow_verify` row), `red_event_id`, `red_sha`,
+`green_sha` and `changed_files`. It names the task's newest `task_verify_red`
+older than the green, across dispatches. When another implement-site green
+`workflow_verify` row lies between that red and this green, the green followed
+a green and no link is written. No link is written either when the task's
+`workflow_verify` rows cannot be read, so no green can be ruled out in between.
+A green with no link row therefore followed no red, unless its link could not
+be written, which logs a WARNING.
+`changed_files` is the red-to-green diff, restricted to files that either tip
+changed against its own merge base with main. Files a rebase brought in from
+main are left out. It is split into `failing_test_files` (the red's failing
+test files), `other_test_files` (other test-tree paths:
+`task_verify_reds.py::is_test_path`) and `non_test_files`, each sorted. It is
+null when a sha or merge base is unknown, or when a diff fails.
+
+Recording never fails a verify: an emit or read that raises logs a WARNING,
+and the verdict stands unrecorded.
 
 ### Per-leg pytest temp roots (tasks 10939, 11079)
 

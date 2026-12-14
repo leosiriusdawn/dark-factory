@@ -29,6 +29,7 @@ from orchestrator.verify_outcome_store import (
     RunIdentity,
     RunStamp,
     Stage,
+    failing_node_ids,
     file_last_runs,
     file_run_totals,
     new_run_key,
@@ -243,6 +244,51 @@ class TestRedLeg:
         ]
 
 
+class TestFailingNodeIds:
+    _BOTH_LEGS = f'{_FILE}::test_fails_in_both_legs'
+    _ERRORS = f'{_FILE}::test_errors'
+    _OTHER_FILE_FAIL = 'pkg/tests/test_y.py::test_fails'
+
+    def _fail(self, node_id: str) -> NodeExecution:
+        return NodeExecution(node_id, Outcome.FAIL, 0.2, 'AssertionError', 'assert 1 == 2')
+
+    def test_answers_the_distinct_fail_or_error_ids_of_every_leg_sorted(self, db: Path) -> None:
+        run = _task_run()
+        _record(db, run, [
+            NodeExecution(_PLAIN, Outcome.PASS, 0.1),
+            self._fail(self._OTHER_FILE_FAIL),
+            self._fail(self._BOTH_LEGS),
+            NodeExecution(f'{_FILE}::test_skips', Outcome.SKIP, 0.0),
+        ], leg='pkg', segment='seg-1')
+        _record(db, run, [
+            self._fail(self._BOTH_LEGS),
+            NodeExecution(self._ERRORS, Outcome.ERROR, 0.3, 'RuntimeError', 'setup boom'),
+        ], leg='other', segment='seg-2')
+
+        assert failing_node_ids(db, run.run_key) == (
+            self._ERRORS, self._BOTH_LEGS, self._OTHER_FILE_FAIL,
+        )
+
+    def test_a_run_with_only_passes_and_skips_answers_empty(self, db: Path) -> None:
+        run = _task_run()
+        _record(db, run, [
+            NodeExecution(_PLAIN, Outcome.PASS, 0.1),
+            NodeExecution(f'{_FILE}::test_skips', Outcome.SKIP, 0.0),
+        ])
+        assert failing_node_ids(db, run.run_key) == ()
+
+    def test_a_run_key_no_leg_was_recorded_under_answers_none(self, db: Path) -> None:
+        _record(db, _task_run(), [self._fail(_PLAIN)])
+        assert failing_node_ids(db, new_run_key()) is None
+
+    def test_another_runs_failures_are_not_included(self, db: Path) -> None:
+        first, second = _task_run(), _task_run()
+        _record(db, first, [self._fail(_PLAIN)])
+        _record(db, second, [self._fail(self._OTHER_FILE_FAIL)])
+        assert failing_node_ids(db, first.run_key) == (_PLAIN,)
+        assert failing_node_ids(db, second.run_key) == (self._OTHER_FILE_FAIL,)
+
+
 class TestMergeStage:
     def test_chain_task_ids_round_trip_and_base_sha_is_none(self, db: Path) -> None:
         run = _merge_run()
@@ -360,9 +406,10 @@ class TestUnopenableStore:
                 file_run_totals(unopenable, since=_DAY, until=_DAY),
                 non_passing(unopenable, since=_AT, until=_AT),
                 run_identity(unopenable, new_run_key()),
+                failing_node_ids(unopenable, new_run_key()),
             ]
-        assert answers == [None] * 5
-        assert len(self._warnings_naming(caplog, unopenable)) == 5
+        assert answers == [None] * 6
+        assert len(self._warnings_naming(caplog, unopenable)) == 6
 
 
 class TestRecordLegInputs:
