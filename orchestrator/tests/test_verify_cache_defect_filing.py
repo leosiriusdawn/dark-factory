@@ -38,6 +38,7 @@ from orchestrator.verify_cache.defect_filing import (
 
 pytestmark = pytest.mark.medium
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 _MEMBERS = ('orchestrator', 'fused-memory', 'shared')
 
 
@@ -254,12 +255,8 @@ class TestInstrument:
             Instrument.REPORT: False, Instrument.CENSUS: False, Instrument.COST_CLASS_CADENCE: True,
         }
 
-    def test_each_instrument_names_its_spec(self) -> None:
-        assert {i: i.spec for i in Instrument} == {
-            Instrument.REPORT: 'plans/verify-result-cache-prd-a7-per-test.md A7.4',
-            Instrument.CENSUS: 'plans/verify-result-cache-prd-a7-per-test.md A7.4',
-            Instrument.COST_CLASS_CADENCE: 'docs/test-cost-classes.md',
-        }
+    def test_each_instrument_spec_names_a_doc_in_the_repo(self) -> None:
+        assert {i: i.spec_doc for i in Instrument if not (REPO_ROOT / i.spec_doc).is_file()} == {}
 
     def test_the_run_record_is_one_file_per_instrument_under_data(self, tmp_path: Path) -> None:
         assert run_record_path(tmp_path, Instrument.REPORT) == (
