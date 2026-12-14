@@ -1347,8 +1347,9 @@ def _name_unrenderable_kinds(
 def _metric_fields(metric_id: str, runs: tuple[_Run, ...], rule_kind: Any) -> dict[str, Any]:
     """The metric half of one row: the latest run's fields and a full-width trend.
 
-    A run the metric is absent from is a ``None`` hole, keeping every series
-    index-aligned to the shared axis.
+    The trend's values are index-aligned to the eval's ``run_stamps``, the
+    payload's one run axis, with a ``None`` hole for a run the metric is
+    absent from.
     """
     current = runs[-1].metrics.get(metric_id, {})
     return {
@@ -1360,7 +1361,6 @@ def _metric_fields(metric_id: str, runs: tuple[_Run, ...], rule_kind: Any) -> di
         'denominator': current.get('denominator'),
         'direction': current.get('direction'),
         'trend': {
-            'labels': [run.stamp for run in runs],
             'values': [run.metrics.get(metric_id, {}).get('value') for run in runs],
         },
     }
