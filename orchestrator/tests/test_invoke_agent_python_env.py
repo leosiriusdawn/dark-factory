@@ -22,6 +22,8 @@ from shared.cli_invoke import resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
 
+pytestmark = pytest.mark.medium
+
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',
     'is_error': False,
@@ -116,6 +118,7 @@ _SPAWN_PATHS = [
 ]
 
 
+@pytest.mark.spawns_agent_cli
 @pytest.mark.asyncio
 @pytest.mark.parametrize('spawn_path', _SPAWN_PATHS)
 async def test_child_inherits_no_python_env_selection(agent_child, tmp_path, spawn_path):

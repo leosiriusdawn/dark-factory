@@ -4,7 +4,7 @@ Regression coverage for the 894fbe90 incident: ``assemble_payload``'s "new
 episodes since last reconciliation" filter compared timestamps as STRINGS —
 ``str(watermark.last_episode_timestamp)`` renders with a space separator,
 while episode ``created_at`` values arrive from
-``services/memory_service.py::_created_at_to_utc_iso`` as ISO-8601 with a
+``services/store_records.py::created_at_to_utc_iso`` as ISO-8601 with a
 ``T`` separator. Because ``'T'`` (0x54) sorts after ``' '`` (0x20), the
 lexical ``>`` degenerated to date-granularity: any episode from the
 watermark's own calendar day compared as "newer" regardless of its actual
@@ -14,6 +14,7 @@ time, so a same-day-earlier episode re-surfaced on every cycle forever.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -33,11 +34,10 @@ from fused_memory.reconciliation.episode_window import (
     next_episode_window_anchor,
     recorded_unfinished_write_start,
 )
+from fused_memory.reconciliation.stage1_payload_format import is_newer_than_watermark
 from fused_memory.reconciliation.stages.base import BaseStage
-from fused_memory.reconciliation.stages.memory_consolidator import (
-    MemoryConsolidator,
-    _is_newer_than_watermark,
-)
+from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
 
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
@@ -45,27 +45,24 @@ def _scope(project_id: str, project_root: str) -> ProjectScope:
     return ProjectScope(ProjectId(project_id), ProjectRoot(project_root))
 
 
-def _make_consolidator(project_root: str = '/tmp/test') -> MemoryConsolidator:
-    """Build a MemoryConsolidator with mocked deps — mirrors test_assemble_payload_snapshot_filter.py."""
+def _make_consolidator(project_root: str = '/tmp/test', **inputs: Any) -> MemoryConsolidator:
+    """Build a MemoryConsolidator with mocked deps."""
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
     memory_mock.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
 
-    stage = MemoryConsolidator(
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
+    return build_stage(
+        MemoryConsolidator,
+        memory_service=memory_mock,
+        taskmaster=AsyncMock(),
+        journal=AsyncMock(),
+        config=config,
         scope=_scope('test_project', project_root),
+        **{'episode_limit': 5, 'memory_limit': 10, **inputs},
     )
-    stage.episode_limit = 5
-    stage.memory_limit = 10
-    return stage
 
 
 INCIDENT_UUID = '894fbe90-2eee-4329-83b4-eddd9f81e48d'
@@ -92,7 +89,7 @@ class TestEpisodeFreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -117,7 +114,7 @@ class TestEpisodeFreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (1)' in result, (
             f'Expected header (1); got result:\n{result!r}'
@@ -139,7 +136,7 @@ class TestEpisodeFreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -151,14 +148,14 @@ class TestMem0FreshnessCursor:
     """The Mem0 ``new_memories`` filter carries the IDENTICAL string-compare
     defect as the episode filter, on a separate code path. Mem0 ``created_at``
     values are ISO-with-``T`` but — unlike episodes — are NOT normalized by
-    ``_created_at_to_utc_iso``, so they can also carry non-UTC offsets."""
+    ``store_records.py::created_at_to_utc_iso``, so they can also carry non-UTC offsets."""
 
     @pytest.mark.asyncio
     async def test_same_day_earlier_memory_excluded(self):
         """A memory from earlier the SAME calendar day as the watermark must
         be excluded, not re-surfaced forever (mirrors the episode incident)."""
         stage = _make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -172,7 +169,7 @@ class TestMem0FreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_memory_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Mem0 Memories Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -185,7 +182,7 @@ class TestMem0FreshnessCursor:
     async def test_genuinely_newer_memory_included(self):
         """A memory from the NEXT calendar day must still be surfaced."""
         stage = _make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -199,7 +196,7 @@ class TestMem0FreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_memory_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Mem0 Memories Since Last Reconciliation (1)' in result, (
             f'Expected header (1); got result:\n{result!r}'
@@ -211,7 +208,7 @@ class TestMem0FreshnessCursor:
         """No created_at, but a genuinely-newer updated_at: the existing
         created_at -> updated_at fallback must still surface the memory."""
         stage = _make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -225,7 +222,7 @@ class TestMem0FreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_memory_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Mem0 Memories Since Last Reconciliation (1)' in result, (
             f'Expected header (1); got result:\n{result!r}'
@@ -237,7 +234,7 @@ class TestMem0FreshnessCursor:
         """No created_at, and a same-day-earlier updated_at: the fallback
         value must go through the same instant comparison and be excluded."""
         stage = _make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -251,7 +248,7 @@ class TestMem0FreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_memory_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Mem0 Memories Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -285,7 +282,7 @@ class TestIsNewerThanWatermarkTrue:
         ],
     )
     def test_returns_true(self, raw_ts):
-        assert _is_newer_than_watermark(raw_ts, _WM) is True, (
+        assert is_newer_than_watermark(raw_ts, _WM) is True, (
             f'Expected {raw_ts!r} to be newer than watermark {_WM.isoformat()!r}'
         )
 
@@ -301,7 +298,7 @@ class TestIsNewerThanWatermarkTrue:
         """
         watermark = datetime(2026, 8, 21, 2, 0, 0, tzinfo=UTC)
         raw_ts = '2026-08-20T20:00:00-07:00'  # == 2026-08-21T03:00:00+00:00
-        assert _is_newer_than_watermark(raw_ts, watermark) is True, (
+        assert is_newer_than_watermark(raw_ts, watermark) is True, (
             f'Expected {raw_ts!r} (= 2026-08-21T03:00:00+00:00) to be newer than '
             f'watermark {watermark.isoformat()!r}'
         )
@@ -319,7 +316,7 @@ class TestIsNewerThanWatermarkFalse:
         ],
     )
     def test_returns_false(self, raw_ts):
-        assert _is_newer_than_watermark(raw_ts, _WM) is False, (
+        assert is_newer_than_watermark(raw_ts, _WM) is False, (
             f'Expected {raw_ts!r} to NOT be newer than watermark {_WM.isoformat()!r}'
         )
 
@@ -336,7 +333,7 @@ class TestIsNewerThanWatermarkFalse:
         arrives as a datetime object or an int epoch rather than text. Must
         be classified as undatable (False) like any other unparseable
         value, never escape as an uncaught TypeError."""
-        assert _is_newer_than_watermark(raw_ts, _WM) is False, (
+        assert is_newer_than_watermark(raw_ts, _WM) is False, (
             f'Expected non-str value {raw_ts!r} to be treated as undatable '
             f'(False), not raise'
         )
@@ -358,13 +355,13 @@ class TestIsNewerThanWatermarkNaiveWatermarkSymmetry:
         aware_wm = datetime(2026, 8, 20, 12, 0, 0, tzinfo=UTC)
 
         # Must not raise TypeError on naive-vs-aware datetime comparison.
-        naive_result = _is_newer_than_watermark(raw_ts, naive_wm)
+        naive_result = is_newer_than_watermark(raw_ts, naive_wm)
 
         assert naive_result is expected, (
-            f'Expected _is_newer_than_watermark({raw_ts!r}, <naive watermark>) == {expected}, '
+            f'Expected is_newer_than_watermark({raw_ts!r}, <naive watermark>) == {expected}, '
             f'got {naive_result}'
         )
-        assert naive_result == _is_newer_than_watermark(raw_ts, aware_wm), (
+        assert naive_result == is_newer_than_watermark(raw_ts, aware_wm), (
             'Naive watermark must behave identically to its UTC-aware twin'
         )
 
@@ -385,7 +382,7 @@ class TestUndatableFreshnessRecords:
                 {'uuid': 'ep-garbage', 'created_at': 'not-a-timestamp', 'content': 'x'},
             ]
         )
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {'id': 'mem-none', 'created_at': None, 'memory': 'x', 'metadata': {}},
@@ -400,7 +397,7 @@ class TestUndatableFreshnessRecords:
             last_memory_timestamp=WATERMARK_TS,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -418,11 +415,8 @@ class TestUndatableFreshnessRecords:
 
     @pytest.mark.asyncio
     async def test_run_copies_undatable_freshness_records_into_stats(self):
-        """Mirrors TestRunSurfacesSnapshotStrippedStat in
-        test_assemble_payload_snapshot_filter.py: run() must copy the
-        pre-set instance attr into report.stats."""
+        """run() must copy the pre-set instance attr into report.stats."""
         stage = _make_consolidator()
-        stage.scope = _scope('test_project', stage.scope.project_root)
         stage._undatable_freshness_records = 4
 
         base_report = StageReport(
@@ -434,7 +428,8 @@ class TestUndatableFreshnessRecords:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -452,7 +447,6 @@ class TestUndatableFreshnessRecords:
         needed downstream), matching the file's stage1_flag_markers_acknowledged
         / stage1_cycle_summary_ledger_written convention."""
         stage = _make_consolidator()
-        stage.scope = _scope('test_project', stage.scope.project_root)
 
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -463,7 +457,8 @@ class TestUndatableFreshnessRecords:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -486,13 +481,13 @@ class TestUndatableFreshnessRecords:
         stage.memory.get_episodes = AsyncMock(
             return_value=[{'uuid': 'ep-garbage', 'created_at': 'not-a-timestamp', 'content': 'x'}]
         )
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
         assert stage._undatable_freshness_records == 1
 
         stage.memory.get_episodes = AsyncMock(
             return_value=[{'uuid': 'ep-newer', 'created_at': '2026-08-21T03:00:00+00:00', 'content': 'y'}]
         )
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
         assert stage._undatable_freshness_records == 0, (
             f'Expected counter to reset per call, not accumulate; '
             f'got {stage._undatable_freshness_records}'
@@ -504,12 +499,12 @@ class TestUndatableFreshnessRecords:
         epoch from a malformed record) must be classified as undatable
         rather than raising out of assemble_payload —
         datetime.fromisoformat raises TypeError (not ValueError) for a
-        non-str, non-None argument, and _parse_instant must catch it too."""
+        non-str, non-None argument, and parse_instant must catch it too."""
         stage = _make_consolidator()
         stage.memory.get_episodes = AsyncMock(
             return_value=[{'uuid': 'ep-non-str-ts', 'created_at': 12345, 'content': 'x'}]
         )
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {'id': 'mem-non-str-ts', 'created_at': 12345, 'memory': 'x', 'metadata': {}},
@@ -522,7 +517,7 @@ class TestUndatableFreshnessRecords:
             last_memory_timestamp=WATERMARK_TS,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -556,7 +551,7 @@ class TestUndatableFreshnessRecords:
                 {'uuid': 'ep-none', 'created_at': None, 'content': 'x'},
             ]
         )
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {'id': 'mem-garbage', 'created_at': 'not-a-timestamp', 'memory': 'x', 'metadata': {}},
@@ -580,11 +575,12 @@ class TestUndatableFreshnessRecords:
             # Mirrors BaseStage.run's real ordering — call assemble_payload
             # before returning a report — without spinning up the actual
             # CLI subprocess.
-            await stage.assemble_payload(events, watermark, prior_reports)
+            await assemble(stage, events, watermark, prior_reports)
             return base_report
 
         with patch.object(BaseStage, 'run', new=AsyncMock(side_effect=_fake_base_run)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=watermark,
                 prior_reports=[],
@@ -625,7 +621,7 @@ class TestWatermarkCutoffDisclosure:
             last_memory_timestamp=memory_ts,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert episode_ts.isoformat() in result, (
             f'Expected episode cutoff {episode_ts.isoformat()!r} disclosed in payload; '
@@ -650,14 +646,14 @@ class TestWatermarkCutoffDisclosure:
     async def test_fresh_project_all_none_watermark_does_not_raise_or_emit_none(self):
         """A fresh project's all-None Watermark must degrade cleanly: no
         raise, and the literal 'None' must never appear as a stand-in for a
-        missing cutoff. _format_watermark's existing last_full_run_completed
+        missing cutoff. format_watermark's existing last_full_run_completed
         is-None short-circuit ('First run — no previous reconciliation.')
         already covers this by construction; pinned here so a future edit
         cannot silently regress it while adding the episode/memory lines."""
         stage = _make_consolidator()
         watermark = Watermark(project_id='test_project')
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         section = result.split('### Previous Reconciliation', 1)[1].split('## Your Task', 1)[0]
         assert 'First run' in section, f'Expected first-run short-circuit; got:\n{section!r}'
@@ -683,7 +679,7 @@ class TestWatermarkCutoffDisclosure:
             last_memory_timestamp=memory_ts,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         section = result.split('### Previous Reconciliation', 1)[1].split('## Your Task', 1)[0]
         assert 'None' not in section, (
@@ -702,16 +698,15 @@ class TestAssembledPathOmitsFreshnessCutoffs:
     formats ContextAssembler's ``### Related Context`` items directly, never
     the episode/mem0 "new since last reconciliation" lists. It must
     therefore NOT emit the episode/memory freshness cutoff lines
-    _format_watermark adds for the time-windowed assemble_payload path:
+    format_watermark adds for the time-windowed assemble_payload path:
     showing them here would claim a relationship to the displayed items that
     does not exist (task 4574 review amendment)."""
 
     @pytest.mark.asyncio
     async def test_assembled_path_omits_freshness_cutoff_lines(self):
-        stage = _make_consolidator()
+        stage = _make_consolidator(assembled_payload=AssembledPayload(events=[], context_items={}))
         episode_ts = datetime(2026, 8, 20, 12, 0, 0, tzinfo=UTC)
         memory_ts = datetime(2026, 8, 21, 6, 30, 0, tzinfo=UTC)
-        stage.assembled_payload = AssembledPayload(events=[], context_items={})
         watermark = Watermark(
             project_id='test_project',
             last_full_run_id='run-abc',
@@ -720,7 +715,7 @@ class TestAssembledPathOmitsFreshnessCutoffs:
             last_memory_timestamp=memory_ts,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert 'Episode freshness cutoff' not in result, (
             f'Assembled path does no freshness filtering and must not show the '
@@ -740,12 +735,11 @@ class TestAssembledPathOmitsFreshnessCutoffs:
         """A reused stage instance must not leak a stale undatable count
         from a prior time-windowed assemble_payload call into the assembled
         path — mirrors the existing _fetch_degraded_sources reset hazard."""
-        stage = _make_consolidator()
+        stage = _make_consolidator(assembled_payload=AssembledPayload(events=[], context_items={}))
         stage._undatable_freshness_records = 7  # simulate a stale leak from a prior call
-        stage.assembled_payload = AssembledPayload(events=[], context_items={})
         watermark = Watermark(project_id='test_project')
 
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert stage._undatable_freshness_records == 0, (
             f'Expected the assembled path to reset the undatable counter to 0, '
@@ -777,7 +771,7 @@ class TestUnfinishedGraphitiWriteSample:
     @staticmethod
     async def _run(stage: MemoryConsolidator) -> StageReport:
         async def _fake_base_run(events, watermark, prior_reports, run_id, model=None, resume_session_id=None):
-            await stage.assemble_payload(events, watermark, prior_reports)
+            await assemble(stage, events, watermark, prior_reports)
             return StageReport(
                 stage=StageId.memory_consolidator,
                 started_at=datetime.now(UTC),
@@ -787,7 +781,8 @@ class TestUnfinishedGraphitiWriteSample:
             )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(side_effect=_fake_base_run)):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS),
                 prior_reports=[],
@@ -843,7 +838,7 @@ class TestUnfinishedGraphitiWriteSample:
         first = await self._run(stage)
         assert recorded_unfinished_write_start(_run_with_stage1(first)) == unfinished
 
-        stage.assembled_payload = AssembledPayload(events=[], context_items={})
+        set_stage_inputs(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
         second = await self._run(stage)
 
         assert UNFINISHED_WRITE_START_STAT in second.stats
@@ -857,7 +852,7 @@ class TestUnfinishedGraphitiWriteSample:
         first = await self._run(stage)
         assert recorded_unfinished_write_start(_run_with_stage1(first)) == unfinished
 
-        stage.remediation_findings = [{'description': 'fix me'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
         second = await self._run(stage)
 
         assert UNFINISHED_WRITE_START_STAT in second.stats

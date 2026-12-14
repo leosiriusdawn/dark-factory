@@ -15,12 +15,15 @@ from typing import Any
 from escalation.queue import EscalationQueue
 
 
-def _record(sink, *, task_id='42', evidence_commit='abc', gate_source='test'):
+def _record(
+    sink, *, task_id='42', evidence_commit='abc', gate_source='test',
+    reopen_at='2026-07-15T00:00:00+00:00',
+):
     return sink.record(
         task_id=task_id,
         evidence_commit=evidence_commit,
         evidence_committed_at='2026-07-10T00:00:00+00:00',
-        reopen_at='2026-07-15T00:00:00+00:00',
+        reopen_at=reopen_at,
         agent_id='claude-recon-x',
         gate_source=gate_source,
     )
@@ -162,7 +165,7 @@ class TestProvenanceConflictSinkShouldSkip:
 
         escalation_id = _record(sink)
         assert escalation_id is not None
-        queue.resolve(escalation_id, 'operator resolved the provenance conflict')
+        queue.resolve(escalation_id, 'operator resolved the provenance conflict', resolution_class='actionable')
 
         assert sink.should_skip('42') is False
 
@@ -181,7 +184,7 @@ class TestProvenanceConflictSinkShouldSkip:
 
         escalation_id = _record(sink)
         assert escalation_id is not None
-        queue.resolve(escalation_id, 'operator resolved the provenance conflict')
+        queue.resolve(escalation_id, 'operator resolved the provenance conflict', resolution_class='actionable')
 
         assert sink.should_skip('42') is False
         assert '42' not in sink._memo, (
@@ -252,6 +255,44 @@ class TestProvenanceConflictSinkShouldSkip:
         assert sink.should_skip('does-not-exist') is False
 
 
+class TestShouldSkipEvidenceArm:
+    """A memo holds only writes citing its own evidence commit, matching the
+    ``(task_id, evidence_commit)`` dedupe fingerprint.
+    """
+
+    def _sink(self, tmp_path):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        queue = EscalationQueue(tmp_path)
+        sink = ProvenanceConflictSink(escalation_queue=queue)
+        escalation_id = _record(sink, evidence_commit='abc')
+        assert escalation_id is not None
+        return sink, queue, escalation_id
+
+    def test_other_evidence_query_at_a_moved_reopen_keeps_the_memo(self, tmp_path):
+        sink, _queue, _id = self._sink(tmp_path)
+
+        assert sink.should_skip(
+            '42', evidence_commit='def', reopen_at='2026-08-01T00:00:00+00:00',
+        ) is False
+        assert sink.should_skip('42') is True
+
+    def test_mismatched_evidence_query_keeps_the_memo(self, tmp_path):
+        sink, _queue, _id = self._sink(tmp_path)
+
+        assert sink.should_skip('42', evidence_commit='def') is False
+        assert sink.should_skip('42', evidence_commit='abc') is True
+        assert sink.should_skip('42') is True
+
+    def test_resolved_escalation_still_releases_its_own_evidence(self, tmp_path):
+        sink, queue, escalation_id = self._sink(tmp_path)
+        queue.resolve(
+            escalation_id, 'operator arbitrated', resolution_class='actionable',
+        )
+
+        assert sink.should_skip('42', evidence_commit='abc') is False
+
+
 class TestProvenanceConflictSinkRecordFromRejection:
     def test_record_from_rejection_adapts_stale_evidence_rejection(self, tmp_path):
         from orchestrator.provenance_conflict import ProvenanceConflictSink
@@ -278,6 +319,73 @@ class TestProvenanceConflictSinkRecordFromRejection:
         assert detail['gate_source'] == 'dispatch-gate'
         assert detail['evidence_commit'] == 'abc'
         assert sink.should_skip('42') is True
+
+
+def _rejection(*, evidence_committed_at, reopen_at):
+    from orchestrator.scheduler import StaleEvidenceRejection
+
+    return StaleEvidenceRejection(
+        task_id='42',
+        evidence_commit='abc',
+        evidence_committed_at=evidence_committed_at,
+        reopen_at=reopen_at,
+        agent_id='orchestrator',
+        raw="success=False payload={'error': 'done_evidence_stale'}",
+    )
+
+
+class TestEvidenceProvenStale:
+    """Only the gate's date-comparison verdict proves a row stale.
+
+    The gate also rejects, failing closed, when it cannot resolve the
+    evidence commit's date; that verdict reaches the orchestrator as
+    ``evidence_committed_at='None'`` and proves nothing.
+    """
+
+    _EVIDENCE = '2026-12-06T20:13:05+00:00'
+    _REOPEN = '2026-12-06T21:30:29.123456+00:00'
+
+    def test_evidence_before_reopen_is_proven_stale(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        assert evidence_proven_stale(_rejection(
+            evidence_committed_at=self._EVIDENCE, reopen_at=self._REOPEN,
+        )) is True
+
+    def test_z_spelling_of_either_side_is_proven_stale(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        assert evidence_proven_stale(_rejection(
+            evidence_committed_at='2026-12-06T20:13:05Z', reopen_at=self._REOPEN,
+        )) is True
+        assert evidence_proven_stale(_rejection(
+            evidence_committed_at=self._EVIDENCE,
+            reopen_at='2026-12-06T21:30:29.123456Z',
+        )) is True
+
+    def test_fail_closed_undated_verdict_is_not_proof(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        for undated in ('None', ''):
+            assert evidence_proven_stale(_rejection(
+                evidence_committed_at=undated, reopen_at=self._REOPEN,
+            )) is False, undated
+
+    def test_unparseable_reopen_at_is_not_proof(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        for reopen_at in ('not a date', ''):
+            assert evidence_proven_stale(_rejection(
+                evidence_committed_at=self._EVIDENCE, reopen_at=reopen_at,
+            )) is False, reopen_at
+
+    def test_evidence_at_or_after_reopen_is_not_proof(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        for evidence in (self._REOPEN, '2026-12-06T22:00:00+00:00'):
+            assert evidence_proven_stale(_rejection(
+                evidence_committed_at=evidence, reopen_at=self._REOPEN,
+            )) is False, evidence
 
 
 class TestArbitrationPendingReopenAtArm:
@@ -417,7 +525,7 @@ class TestArbitrationPendingReopenAtArm:
         sink = ProvenanceConflictSink(escalation_queue=queue)
         escalation_id = _record(sink)
         assert escalation_id is not None
-        assert queue.resolve(escalation_id, 'operator arbitrated') is not None
+        assert queue.resolve(escalation_id, 'operator arbitrated', resolution_class='actionable') is not None
 
         # The unfiltered read: the resolved row now lives in the archive tier.
         unfiltered = queue.get_by_task('42')
@@ -425,6 +533,110 @@ class TestArbitrationPendingReopenAtArm:
 
         assert sink.arbitration_pending(unfiltered, reopen_at=self._R1) is False
         assert sink.arbitration_pending(unfiltered) is False
+
+
+class TestArbitrationHoldSurvivesADedupeFold:
+    """A fold at a moved ``reopen_at`` must leave the durable record binding
+    the new value, so a cold sink holds exactly where the warm memo does.
+    """
+
+    _R1 = '2026-07-15T00:00:00+00:00'
+    _R2 = '2026-07-20T00:00:00+00:00'
+    _R3 = '2026-07-25T00:00:00+00:00'
+    _R4 = '2026-07-30T00:00:00+00:00'
+
+    def _sink(self, tmp_path):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        return ProvenanceConflictSink(escalation_queue=queue), queue
+
+    def _folded_at_r2(self, tmp_path):
+        sink, queue = self._sink(tmp_path)
+        _record(sink, reopen_at=self._R1)
+        _record(sink, reopen_at=self._R2)
+        return sink, queue, queue.get_by_task('42', status='pending')
+
+    def test_fold_after_a_second_reopen_holds_on_a_cold_sink(self, tmp_path):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        sink, queue, rows = self._folded_at_r2(tmp_path)
+
+        assert len(rows) == 1, rows
+        assert rows[0].dedupe_count == 1
+        assert sink.should_skip('42', reopen_at=self._R2) is True
+        assert sink.arbitration_pending(rows, reopen_at=self._R2) is True
+        cold = ProvenanceConflictSink(escalation_queue=queue)
+        assert cold.arbitration_pending(rows, reopen_at=self._R2) is True
+
+    def test_fold_after_a_second_reopen_still_releases_on_a_third_reopen(
+        self, tmp_path,
+    ):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        sink, queue, rows = self._folded_at_r2(tmp_path)
+
+        cold = ProvenanceConflictSink(escalation_queue=queue)
+        assert cold.arbitration_pending(rows, reopen_at=self._R3) is False
+        assert sink.should_skip('42', reopen_at=self._R3) is False
+
+    def test_only_a_moved_reopen_at_refreshes_the_record(self, tmp_path):
+        sink, queue = self._sink(tmp_path)
+
+        for _ in range(3):
+            _record(sink, reopen_at=self._R1)
+        rows = queue.get_by_task('42', status='pending')
+        assert rows[0].amendments == []
+
+        _record(sink, reopen_at=self._R2)
+        _record(sink, reopen_at=self._R2, gate_source='other')
+
+        rows = queue.get_by_task('42', status='pending')
+        assert len(rows[0].amendments) == 1, rows[0].amendments
+
+    def test_every_recorded_reopen_at_binds_across_several_refreshes(
+        self, tmp_path,
+    ):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        sink, queue = self._sink(tmp_path)
+        for reopen_at in (self._R1, self._R2, self._R3, self._R3):
+            _record(sink, reopen_at=reopen_at)
+        rows = queue.get_by_task('42', status='pending')
+
+        assert len(rows) == 1, rows
+        assert len(rows[0].amendments) == 2, rows[0].amendments
+        cold = ProvenanceConflictSink(escalation_queue=queue)
+        for recorded in (self._R1, self._R2, self._R3):
+            assert cold.arbitration_pending(rows, reopen_at=recorded) is True, recorded
+        assert cold.arbitration_pending(rows, reopen_at=self._R4) is False
+
+    def test_unparseable_refresh_holds(self, tmp_path):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        _sink, queue, rows = self._folded_at_r2(tmp_path)
+
+        rows[0].amendments[-1]['detail'] = 'not json'
+
+        cold = ProvenanceConflictSink(escalation_queue=queue)
+        assert cold.arbitration_pending(rows, reopen_at=self._R3) is True
+
+    def test_foreign_amendment_is_not_a_refresh(self, tmp_path):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        sink, queue = self._sink(tmp_path)
+        escalation_id = _record(sink, reopen_at=self._R1)
+        assert escalation_id is not None
+        amended = queue.amend(
+            escalation_id, summary='operator note', detail='looking at it',
+            agent_role='interactive',
+        )
+        assert amended['recorded'] is True, amended
+        rows = queue.get_by_task('42', status='pending')
+
+        cold = ProvenanceConflictSink(escalation_queue=queue)
+        assert cold.arbitration_pending(rows, reopen_at=self._R2) is False
+        assert cold.arbitration_pending(rows, reopen_at=self._R1) is True
 
 
 class TestArbitrationHoldLogStreak:

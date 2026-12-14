@@ -16,6 +16,8 @@ __all__ = [
     'ShadowCellState',
     'ShadowShape',
     'ShadowStormCause',
+    'ShadowSubject',
+    'StewardAction',
 ]
 
 
@@ -34,6 +36,12 @@ class ShadowShape(StrEnum):
     ARCHITECT = 'architect'
     ARCHITECT_CONSEQUENCE = 'architect-consequence'
     END_TO_END = 'end-to-end'
+    STEWARD = 'steward'
+
+    @property
+    def subject(self) -> ShadowSubject:
+        """What a cell of this shape shadows: a workflow phase, or one production L0."""
+        return ShadowSubject.L0 if self is ShadowShape.STEWARD else ShadowSubject.PHASE
 
     @property
     def requires_plan(self) -> bool:
@@ -149,11 +157,70 @@ _RUN_ENDED_AT_STATES = frozenset(
 )
 
 
+class StewardAction(StrEnum):
+    """What a steward did with one L0, the axis a steward pair is compared on."""
+
+    RESOLVE = 'resolve'
+    DISMISS = 'dismiss'
+    ESCALATE = 'escalate'
+    NONE = 'none'
+
+
 class ReferenceKind(StrEnum):
-    """What production outcome a cell is scored against (``shadow_cells.reference_kind``)."""
+    """What production outcome a cell is scored against (``shadow_cells.reference_kind``).
+
+    A phase cell settles against production's landing (or its absence); a
+    steward cell settles against what production's steward did with the L0.
+    """
 
     LANDED = 'landed'
     NONE = 'none'
+    L0_RESOLVED = 'l0_resolved'
+    L0_DISMISSED = 'l0_dismissed'
+    L0_ESCALATED = 'l0_escalated'
+    L0_ABANDONED = 'l0_abandoned'
+
+    @property
+    def carries_sha(self) -> bool:
+        """Whether a reference of this kind names the commit it was scored against."""
+        return self is ReferenceKind.LANDED
+
+    @property
+    def steward_action(self) -> StewardAction | None:
+        """Production's steward action for an l0 kind; None for a phase kind."""
+        return _STEWARD_ACTIONS.get(self)
+
+
+_STEWARD_ACTIONS: dict[ReferenceKind, StewardAction] = {
+    ReferenceKind.L0_RESOLVED: StewardAction.RESOLVE,
+    ReferenceKind.L0_DISMISSED: StewardAction.DISMISS,
+    ReferenceKind.L0_ESCALATED: StewardAction.ESCALATE,
+    ReferenceKind.L0_ABANDONED: StewardAction.NONE,
+}
+
+
+class ShadowSubject(StrEnum):
+    """What a shadow cell shadows: the axis every steward-specific behaviour reads.
+
+    A PHASE cell re-runs a workflow phase and settles on production's landing;
+    an L0 cell re-handles one production escalation and settles on what
+    production's steward concluded.
+    """
+
+    PHASE = 'phase'
+    L0 = 'l0'
+
+    @property
+    def reference_kinds(self) -> frozenset[ReferenceKind]:
+        """The reference kinds a cell of this subject may settle against."""
+        if self is ShadowSubject.L0:
+            return frozenset(_STEWARD_ACTIONS)
+        return frozenset({ReferenceKind.LANDED, ReferenceKind.NONE})
+
+    @property
+    def cost_ratio_guarded(self) -> bool:
+        """Whether this subject's spend feeds the shadow/production cost-ratio storm guard."""
+        return self is ShadowSubject.PHASE
 
 
 class PlanSource(StrEnum):

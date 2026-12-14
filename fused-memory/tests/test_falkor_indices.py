@@ -43,10 +43,10 @@ from __future__ import annotations
 
 import dataclasses
 from collections import OrderedDict, defaultdict
-from unittest.mock import MagicMock
 
 import pytest
 from _falkor_index_doubles import LIVE_HEADER, TRAP_PRESENT
+from _graph_access_fake import FakeGraphAccess
 from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.graph_queries import get_fulltext_indices, get_range_indices
 
@@ -63,7 +63,6 @@ from fused_memory.backends.falkor_indices import (
     range_create_statement,
     resolve_header_positions,
     unsettled_index_statuses,
-    vector_drop_statement,
     vector_index_properties,
 )
 
@@ -714,8 +713,8 @@ class TestVectorIndexProperties:
     def test_merged_record_yields_only_the_vector_property(self):
         """THE named signal: one merged record, one vector property out.
 
-        This is the shape ``drop_vector_indices`` actually receives from
-        ``list_indices()`` on any real graph — and the shape a record-level
+        This is the shape ``arm_harness/scratch_indices.py`` actually receives
+        from ``list_indices()`` on any real graph — and the shape a record-level
         predicate cannot express.
         """
         record = {
@@ -869,10 +868,12 @@ class TestVectorIndexProperties:
 class TestUnsettledIndexStatuses:
     """The pure settle PREDICATE: which records are not yet OPERATIONAL.
 
-    Consumed by the barrier ``GraphitiBackend.drop_vector_indices`` puts in front
-    of its catalog READ (task 4777); the rebuild window it detects is described
-    in that method's docstring, and why readiness is an exact match on the READY
-    side beside ``falkor_indices.INDEX_STATUS_OPERATIONAL``.
+    Consumed by ``falkor_indices.await_index_catalog_settled``, the barrier the
+    scratch seed (``scripts/seed_scratch_reference_graph.py``) and
+    ``scripts/falkordb_soak_shapes.py`` put in front of a catalog READ (task
+    4777), and read directly by the soak census and the index activation probe.
+    Why readiness is an exact match on the READY side is recorded beside
+    ``falkor_indices.INDEX_STATUS_OPERATIONAL``.
     """
 
     def test_all_operational_is_settled(self):
@@ -939,7 +940,7 @@ class TestUnsettledIndexStatuses:
         ]
 
     def test_empty_catalog_is_settled(self):
-        """DELIBERATE divergence from ``_fm_helpers.await_index_operational``,
+        """DELIBERATE divergence from ``_fm_falkor_live.await_index_operational``,
         which treats an empty ``result_set`` as NOT ready.
 
         An index-free graph is a legitimate production steady state, so a drop on
@@ -1013,8 +1014,8 @@ class TestResolveHeaderPositions:
     ``summarize_index_health`` — share one implementation rather than each
     re-forking the build-names / check-missing / ``.index()`` sequence.  A
     re-forked copy is how the positional read survived in the first place.
-    (``_fm_helpers.await_index_operational`` still carries its own copy; it is
-    outside task 3706's locked scope and is filed as a follow-up.)
+    (``_fm_falkor_live.await_index_operational`` resolves its ``status`` column
+    through this helper too.)
     """
 
     def test_resolves_every_wanted_key_to_its_named_column(self):
@@ -1088,7 +1089,7 @@ class TestListIndicesColumnBinding:
     PRESENCE, never the value.
 
     By-name resolution — not a corrected index — is the fix, mirroring
-    ``_fm_helpers.await_index_operational``, which resolves ``status`` by name
+    ``_fm_falkor_live.await_index_operational``, which resolves ``status`` by name
     precisely so a FalkorDB column reorder fails loudly instead of silently
     reading the wrong column.  ``test_by_name_resolution_survives_a_column_reorder``
     is what a merely-positional fix cannot pass.
@@ -1101,9 +1102,8 @@ class TestListIndicesColumnBinding:
     async def test_entity_type_binds_to_the_entitytype_column(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1131,9 +1131,8 @@ class TestListIndicesColumnBinding:
             [],
             OrderedDict({'uuid': OrderedDict()}),
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock([reordered_row], header=reordered_header)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1152,13 +1151,12 @@ class TestListIndicesColumnBinding:
     ):
         """Never return a record with a silently-wrong or absent value (INV-2/INV-4).
 
-        Mirrors ``_fm_helpers.IndexHeaderError``: a shape change means the caller
+        Mirrors ``_fm_falkor_live.IndexHeaderError``: a shape change means the caller
         cannot be trusted at all, so it fails closed and names what it saw.
         """
         header_without_entitytype = [c for c in LIVE_HEADER if c[1] != 'entitytype']
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=header_without_entitytype)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with pytest.raises(ValueError) as excinfo:
             await backend.list_indices(group_id='test')
@@ -1171,10 +1169,9 @@ class TestListIndicesColumnBinding:
     async def test_status_is_exposed_as_a_record_key(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        """The readiness column ``drop_vector_indices``' settle barrier reads (task 4777)."""
-        backend = make_backend(mock_config)
+        """The readiness column ``await_index_catalog_settled`` reads (task 4777)."""
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1195,9 +1192,8 @@ class TestListIndicesColumnBinding:
         row_without_status = [
             v for i, v in enumerate(LIVE_ROW_RELATES_TO) if LIVE_HEADER[i][1] != 'status'
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock([row_without_status], header=header_without_status)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with pytest.raises(IndexHeaderShapeError) as excinfo:
             await backend.list_indices(group_id='test')
@@ -1217,11 +1213,10 @@ class TestListIndicesColumnBinding:
         validated only against fiction would be validated against the exact
         failure shape this PRD exists to remove.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock(
             [LIVE_ROW_RELATES_TO, LIVE_ROW_ENTITY], header=LIVE_HEADER,
         )
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         actual = normalize_index_records(await backend.list_indices(group_id='test'))
 
@@ -1238,9 +1233,8 @@ class TestListIndicesColumnBinding:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """Guards the read-only guarantee test_list_indices_integration.py pins live."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.list_indices(group_id='test')
 
@@ -1394,88 +1388,6 @@ class TestRangeCreateStatement:
         automatically instead of leaving a stale hard-coded list passing.
         """
         assert parse_index_statement(range_create_statement(spec)) == [spec]
-
-
-class TestVectorDropStatement:
-    """VECTOR needs its OWN drop verb — the old-style form does not reach it.
-
-    MEASURED 2026-08-16 on throwaway graph ``_impl3769_probe`` (seeded, probed,
-    then GRAPH.DELETE'd; no real project graph touched):
-
-    * ``DROP VECTOR INDEX FOR (n:Entity) ON (n.emb)`` returns ``Indices deleted: 1``.
-    * ``DROP VECTOR INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact_embedding)`` returns
-      ``Indices deleted: 1``, while the NODE form against that same relationship
-      index fails with ``no such index`` — which is why ``entity_type`` is
-      load-bearing rather than cosmetic, and why it is keyword-only here.
-
-    Why VECTOR cannot reuse ``GraphitiBackend.drop_index()`` at all is recorded
-    once, in that method's and ``drop_vector_indices``' docstrings.
-    """
-
-    def test_node_form_is_the_measured_working_statement(self):
-        """The exact bytes measured to return ``Indices deleted: 1``.
-
-        This pin — with its RELATIONSHIP twin below — is what enforces the two
-        REGRESSION INTENTS of this class, so neither needs its own test:
-
-        * the emitted statement is never the old-style
-          ``DROP INDEX ON :Entity(name_embedding)`` form (which measured
-          ``no such index`` against a live VECTOR index), and
-        * the NODE and RELATIONSHIP forms differ, so ``entity_type`` cannot
-          silently collapse into one label-only shape.
-        """
-        assert (
-            vector_drop_statement('Entity', 'name_embedding', entity_type='NODE')
-            == 'DROP VECTOR INDEX FOR (n:Entity) ON (n.name_embedding)'
-        )
-
-    def test_relationship_form_is_the_measured_working_edge_statement(self):
-        assert (
-            vector_drop_statement(
-                'RELATES_TO', 'fact_embedding', entity_type='RELATIONSHIP',
-            )
-            == 'DROP VECTOR INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact_embedding)'
-        )
-
-    @pytest.mark.parametrize(
-        ('label', 'entity_type', 'prop'),
-        [
-            ('Entity', 'NODE', 'name_embedding'),
-            ('RELATES_TO', 'RELATIONSHIP', 'fact_embedding'),
-        ],
-        ids=['node', 'relationship'],
-    )
-    def test_is_never_the_old_style_range_only_form(self, label, entity_type, prop):
-        """REGRESSION INTENT: the fix must not become a RAISING drop path.
-
-        Repairing only the dict-vs-string predicate while still routing through
-        ``drop_index()`` would turn today's silent no-op into a drop that raises on
-        the first vector index — strictly worse, because
-        ``reindex(drop_indices=True)`` would go from quietly doing nothing to
-        failing outright.  This asserts the emitted statement is not that form.
-        """
-        statement = vector_drop_statement(label, prop, entity_type=entity_type)
-        assert statement != f'DROP INDEX ON :{label}({prop})'
-        assert statement.startswith('DROP VECTOR INDEX ')
-
-    @pytest.mark.parametrize(
-        'entity_type',
-        ['EDGE', None, '', 'node', 42],
-        ids=['falkordb-EDGE-vocabulary', 'none', 'empty-string', 'lowercase', 'int'],
-    )
-    def test_unknown_entity_type_raises_rather_than_guessing(self, entity_type):
-        """Mirrors range_create_statement's refuse-to-guess posture.
-
-        ``'EDGE'`` is specifically included because it is the vocabulary
-        ``falkordb``'s own client speaks (``falkordb/asyncio/graph.py``) where this
-        module's normal form says ``'RELATIONSHIP'`` — a vocabulary mismatch that
-        must be caught, not silently pattern-matched.
-        """
-        with pytest.raises(ValueError) as excinfo:
-            vector_drop_statement(
-                'RELATES_TO', 'fact_embedding', entity_type=entity_type,
-            )
-        assert 'RELATIONSHIP' in str(excinfo.value)
 
 
 def _trap_missing() -> set:

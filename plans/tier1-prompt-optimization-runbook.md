@@ -115,9 +115,9 @@ Notes:
 > **Root gotcha (different from Step 1):** `data/orchestrator/runs.db` is a
 > **gitignored runtime artifact** the live orchestrator writes to — it only
 > exists, and is only current, in the checkout that's actually running
-> production traffic. Point `--runs-db` at
-> `/home/leo/src/dark-factory/data/orchestrator/runs.db` explicitly (the
-> CLI's default) or set `PROMPT_OPT_RUNS_DB`; a task worktree's copy (if one
+> production traffic. The CLI's default is the main checkout's
+> `data/orchestrator/runs.db` (derived even from a linked worktree); pass
+> `--runs-db` to read another file. A task worktree's copy (if one
 > exists at all) is stale/empty. The canary opens `runs.db` **read-only**
 > (a `mode=ro` SQLite URI), so it's safe to run against the live file while
 > the orchestrator is actively writing to it — no lock contention, and a
@@ -153,6 +153,20 @@ net-negative if it shifts cost into debugger/steward cycles downstream.
 | `requeue_rate` | `count(outcome=='requeued') / count(all rows)` | all rows |
 | `mean_review_cycles` | mean `review_cycles` | `outcome=='done'` rows only |
 | `mean_verify_attempts` | mean `verify_attempts` | `outcome=='done'` rows only |
+
+**`review_cycles` changed meaning with task 8560**: from replans completed in
+the row's own dispatch to task-lifetime blocking review rounds, so
+`mean_review_cycles` shifts upward at the cutover. The cutover is per run, not
+per calendar date: a `task_results` row is post-cutover when its run's
+`runs.code_sha` (joined on `run_id`) contains the commit that landed task 8560
+on main, i.e. `git merge-base --is-ancestor <landing commit> <code_sha>`
+succeeds. Each orchestrator crosses it only when it restarts onto that build,
+which the fleet's 72 h deploy clock can put days after the merge, so
+2026-12-02 is only the earliest possible cutover and rows written after it can
+still carry the old meaning; a row whose `code_sha` is NULL cannot be placed. A
+canary whose baseline window holds pre-cutover rows and whose post window holds
+post-cutover rows reads a spurious rise: keep both windows on one side of the
+cutover, or discount that metric for such a comparison.
 
 **`requeue_rate` is a lower bound, not an absolute count** — `save_task_result`
 does `INSERT OR REPLACE` keyed on `(run_id, task_id)`, so a task that requeues

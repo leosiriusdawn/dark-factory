@@ -8,7 +8,7 @@ cannot fire while that happens either.
 Each off-loop case runs one real tool against a checkout-shaped root, with the
 pathlib primitive it reaches instrumented to ask a ``LoopFreedomProbe`` whether
 the loop stayed free. The structural twin is
-``shared/tests/test_loop_blocking_gate.py``, whose ratchet flags the same sites
+``tests/repo_guards/test_loop_blocking_gate.py``, whose ratchet flags the same sites
 from the source. The contract pins below fix the result dicts the model sees,
 so moving the tool bodies cannot change them.
 """
@@ -25,6 +25,8 @@ from _git_root_helper import make_git_root
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.reconciliation.agent_loop import ToolDefinition
 from fused_memory.reconciliation.verify import CodebaseVerifier
+
+pytestmark = pytest.mark.medium
 
 _MANY_COUNT = 51
 

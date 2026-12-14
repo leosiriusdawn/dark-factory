@@ -4,7 +4,10 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 from replay_deep_stack_study import merge_commit_index
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 def _git(repo: Path, *args: str) -> str:

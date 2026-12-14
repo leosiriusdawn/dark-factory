@@ -76,6 +76,11 @@ can never be misread as health.
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
 import argparse
 import asyncio
 import contextlib
@@ -83,12 +88,14 @@ import hashlib
 import logging
 import os
 import re
-import sys
 import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fused_memory.backends.mem0_client import Mem0Backend
+    from fused_memory.maintenance._utils import MaintenanceStores
 
 logger = logging.getLogger('memory_eval_staleness_sweep')
 
@@ -190,7 +197,7 @@ def by_design_reaper(metadata: Any) -> str | None:
     by-design because that target was going to be deleted anyway.
     """
     from fused_memory.canonical_marker import is_canonical
-    from fused_memory.reconciliation.harness import (  # noqa: PLC0415
+    from fused_memory.reconciliation.harness import (
         PROJECT_STATUS_CORRECTION_KIND,
     )
 
@@ -321,7 +328,7 @@ def pointer_targets(record: dict) -> list[PointerRef]:
     Malformed members are RETAINED, matching the helper's no-drop contract;
     :func:`malformed_pointer_refs` is how they are surfaced.
     """
-    from fused_memory.memory_metadata import normalize_supersedes  # noqa: PLC0415
+    from fused_memory.memory_metadata import normalize_supersedes
 
     metadata = record.get('metadata') or {}
     source_id = str(record.get('id') or '')
@@ -529,7 +536,8 @@ def unkeyable_successor_refs(refs: list[PointerRef]) -> list[PointerRef]:
     """The ``supersedes`` refs whose source carries no content to key on.
 
     ``fetch_pointer_records`` normalises ``content`` to ``''`` when none of
-    ``_CONTENT_KEYS`` yields a string, and :func:`content_key` of an empty
+    ``fused_memory/utils/mem0_content_keys.py::MEM0_CONTENT_KEYS`` yields a
+    string, and :func:`content_key` of an empty
     string is a CONSTANT. Every content-less source therefore hashes to the
     same value, so two DIFFERENT sources citing one target would share an
     item_key — which :func:`successor_pointer_items` would then fold with
@@ -600,7 +608,7 @@ def successor_pointer_items(refs: list[PointerRef], resolution: dict[str, bool])
     diverged status-correction record would mint a new failing item, and so a
     new alarm, on every run a reaper acted (PRD D11).
     """
-    from shared.memory_eval_metrics import TripwireItem  # noqa: PLC0415
+    from shared.memory_eval_metrics import TripwireItem
 
     by_key: dict[str, bool] = {}
     for ref in refs:
@@ -891,7 +899,7 @@ def combine_surfacing(observations: list[SurfacingObservation]) -> SurfacingObse
 # Family (3) — entries asserting LIVE task state for a terminal task
 #
 # Every predicate this family needs already has a single home in
-# fused_memory.reconciliation.task_filter. Nothing here re-derives one:
+# fused_memory.reconciliation.recon_prose_grammar. Nothing here re-derives one:
 # TASK_REF_RE decides what a task reference is, and
 # frames_live_task_status_as_current_fact decides what counts as asserting
 # live state. See referenced_task_ids/terminal_staleness for why that matters
@@ -927,14 +935,14 @@ def referenced_task_ids(record: dict) -> set[str]:
 
     ``TASK_REF_RE`` (``task N`` / ``df N`` / ``#N``, never a bare number) is
     the reconciliation filter's own definition of a task reference, imported
-    rather than restated: a second spelling here would drift from the one the
-    recon stages enforce, and the two would disagree about the same sentence.
+    rather than restated: a second spelling here would drift from the one
+    reconciliation reads, and the two would disagree about the same sentence.
 
     The metadata half matters at corpus scale — the census measures 18,850
     live records carrying ``task_id`` — and is normalised to ``str`` because
     it is written as both an int and a string.
     """
-    from fused_memory.reconciliation.task_filter import TASK_REF_RE  # noqa: PLC0415
+    from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
 
     ids = set(TASK_REF_RE.findall(record.get('content') or ''))
     raw = (record.get('metadata') or {}).get('task_id')
@@ -951,7 +959,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
     the detail) or a bare set of ids, which reports ``'terminal'``.
 
     The live-state judgement is delegated ENTIRELY to
-    ``task_filter.frames_live_task_status_as_current_fact``. That is INV-5,
+    ``recon_prose_grammar.frames_live_task_status_as_current_fact``. That is INV-5,
     but it is also a performance requirement: ``POINT_IN_TIME_CHECK_RE``'s two
     ``(?=.*...)`` lookaheads under ``re.DOTALL`` are quadratic in content
     length (measured 2.2 ms at 424 characters against 794 ms at 4240), and the
@@ -984,7 +992,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
     only. ``deferred`` is NOT terminal, and an entry asserting live state for
     a deferred task is not making a false claim.
     """
-    from fused_memory.reconciliation import task_filter  # noqa: PLC0415
+    from fused_memory.reconciliation import recon_prose_grammar
 
     statuses = terminal_task_ids if isinstance(terminal_task_ids, dict) else {}
     terminal = set(terminal_task_ids)
@@ -999,7 +1007,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
         if not hits:
             continue
         exposed += 1
-        if not task_filter.frames_live_task_status_as_current_fact(record.get('content') or ''):
+        if not recon_prose_grammar.frames_live_task_status_as_current_fact(record.get('content') or ''):
             continue
         stale += 1
         record_id = str(record.get('id') or '')
@@ -1053,7 +1061,7 @@ def _count(metric_id: str, value: int, exposure: int, *, details_path: str | Non
     more superseded entries outranking their successors and more stale
     liveness claims are each unambiguously the regression direction.
     """
-    from shared.memory_eval_metrics import Metric  # noqa: PLC0415
+    from shared.memory_eval_metrics import Metric
 
     if exposure <= 0:
         return None
@@ -1074,7 +1082,7 @@ def _scalar(metric_id: str, value: int, exposure: int, *, details_path: str | No
     ``direction``: the shared validator rejects one on a scalar, which has no
     alarm rule for a direction to steer.
     """
-    from shared.memory_eval_metrics import Metric  # noqa: PLC0415
+    from shared.memory_eval_metrics import Metric
 
     if exposure <= 0:
         return None
@@ -1244,7 +1252,7 @@ def build_series(
     "rejected at emit time, not read time" guarantee applied to the producer's
     own arithmetic.
     """
-    from shared.memory_eval_metrics import (  # noqa: PLC0415
+    from shared.memory_eval_metrics import (
         SCHEMA_VERSION,
         Corpus,
         Metric,
@@ -1367,17 +1375,6 @@ and that the Graphiti-primary ones were not — rather than leaving a near-zero
 count to be misread as an empty graph.
 """
 
-_CONTENT_KEYS: tuple[str, ...] = ('data', 'memory', 'content')
-"""Payload keys tried in order for a scrolled record's text.
-
-``data`` is the canonical scroll-payload key and is tried first; ``memory``
-is a search-layer key that can appear stale on a scroll payload; ``content``
-is a defensive third. Same order and same reasoning as δ's ``fetch_memories``
-— the two runners read the same payloads and must agree about which string is
-the memory.
-"""
-
-
 STORE_READ_CONCURRENCY = 8
 """How many store reads either fetch band keeps in flight at once.
 
@@ -1422,7 +1419,7 @@ async def _gather_all(coroutines: Iterable[Any]) -> list[Any]:
 
 
 async def fetch_pointer_records(
-    memory: Any,
+    mem0: Mem0Backend,
     project_id: str,
     *,
     categories: Iterable[str] = SWEEP_CATEGORIES,
@@ -1440,8 +1437,8 @@ async def fetch_pointer_records(
     code path the merge-lane tests cover.
 
     Args:
-        memory: Live (or mock) MemoryService. Only ``mem0.scroll_by_metadata``
-            is touched.
+        mem0: Live (or mock) Mem0Backend. Only ``scroll_by_metadata`` is
+            touched.
         project_id: Project scope to scan.
         categories: Categories to enumerate (default: :data:`SWEEP_CATEGORIES`).
         scan_limit: Max points PER CATEGORY.
@@ -1461,7 +1458,8 @@ async def fetch_pointer_records(
             empty corpus — the same no-silent-fail posture the primitive
             itself adopted.
     """
-    from fused_memory.models.scope import Scope  # noqa: PLC0415
+    from fused_memory.models.scope import Scope
+    from fused_memory.utils.mem0_content_keys import mem0_payload_text
 
     scope = Scope(project_id=project_id)
     records: list[dict[str, Any]] = []
@@ -1474,7 +1472,7 @@ async def fetch_pointer_records(
         # numbers, so skipping loses nothing from the disclosure.
         if category in scan_stats:
             continue
-        raw_records = await memory.mem0.scroll_by_metadata(
+        raw_records = await mem0.scroll_by_metadata(
             scope, {'category': category}, limit=scan_limit,
         ) or []
         scan_stats[category] = {
@@ -1483,15 +1481,9 @@ async def fetch_pointer_records(
         }
         for raw in raw_records:
             payload = raw.get('metadata') or {}
-            content = ''
-            for key in _CONTENT_KEYS:
-                value = payload.get(key)
-                if isinstance(value, str) and value:
-                    content = value
-                    break
             records.append({
                 'id': str(raw.get('id') or ''),
-                'content': content,
+                'content': mem0_payload_text(payload),
                 'metadata': payload,
             })
     return records, scan_stats
@@ -1719,7 +1711,7 @@ async def fetch_terminal_task_ids(config: Any) -> TerminalTaskJoin:
     families are still measurable without the task tree. It does not degrade
     to a silent empty set — see :class:`TerminalTaskJoin`.
     """
-    from shared.task_statuses import TERMINAL  # noqa: PLC0415
+    from shared.task_statuses import TERMINAL
 
     taskmaster = getattr(config, 'taskmaster', None)
     if taskmaster is None:
@@ -1732,7 +1724,7 @@ async def fetch_terminal_task_ids(config: Any) -> TerminalTaskJoin:
             ),
         )
 
-    from fused_memory.backends.sqlite_task_backend import (  # noqa: PLC0415
+    from fused_memory.backends.sqlite_task_backend import (
         SqliteTaskBackend,
     )
 
@@ -1844,7 +1836,7 @@ def sweep_report_sections(
     unresolved and malformed disclosures follow: a bare total tells an
     operator something was narrowed but not which record to go and look at.
     """
-    from shared.memory_eval_metrics import render_report  # noqa: PLC0415
+    from shared.memory_eval_metrics import render_report
 
     # The categories this run ACTUALLY scrolled, not the module default: a
     # caller may narrow them, and a scope line that named the default would be
@@ -2103,11 +2095,15 @@ def write_report_text(path: str | Path, text: str) -> None:
 # The read-only run band
 #
 # D8's runner pattern minus every mutation: CONFIG_PATH from --config,
-# FusedMemoryConfig(), MemoryService(), initialize(), try/finally close().
+# FusedMemoryConfig(), then
+# fused_memory/maintenance/_utils.py::maintenance_stores(open_as=READS), which
+# opens and always closes the service and yields it beside its Mem0 backend.
+# The full opening starts the durable write queue and runs Graphiti startup
+# maintenance, which repairs edges.
 #
 # There is no --apply band and no write call anywhere below. The guarantee is
-# asserted as BEHAVIOUR: the tests drive this band against a service double
-# whose every write method raises, so a run that completes never wrote.
+# asserted as BEHAVIOUR: the tests drive this band against service and Mem0
+# doubles whose every write method raises, so a run that completes never wrote.
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -2133,7 +2129,7 @@ class SweepOutcome:
 
 
 async def run_sweep(
-    memory: Any,
+    stores: MaintenanceStores,
     *,
     project_ids: tuple[str, ...],
     scan_limit: int,
@@ -2144,11 +2140,13 @@ async def run_sweep(
     write_metrics: bool = True,
     surfacing_depth: int = SURFACING_SEARCH_DEPTH,
 ) -> SweepOutcome:
-    """Sweep *project_ids* against *memory* and assemble the run's artifacts.
+    """Sweep *project_ids* against *stores* and assemble the run's artifacts.
 
-    *memory* is injected rather than constructed here, which is what lets the
-    read-only guarantee be tested: the whole band runs against a double whose
-    write methods raise.
+    The records are scrolled from ``stores.mem0``; their targets are read and
+    their surfacing searched through ``stores.service``, which was built over
+    that same backend. *stores* is injected rather than constructed here,
+    which is what lets the read-only guarantee be tested: the whole band runs
+    against doubles whose write methods raise.
 
     The series is built even when *write_metrics* is False, because the report
     names which families went unmeasured and that answer comes from the
@@ -2171,7 +2169,7 @@ async def run_sweep(
     CLI's single-valued ``--project-id`` only guards the CLI — this function is
     called directly by the scheduled runner (leaf ε) too.
     """
-    from shared.memory_eval_metrics import run_stamp, write_metric_series  # noqa: PLC0415
+    from shared.memory_eval_metrics import run_stamp, write_metric_series
 
     distinct_projects = tuple(dict.fromkeys(project_ids))
     if len(distinct_projects) != 1:
@@ -2193,12 +2191,12 @@ async def run_sweep(
     effective_stamp = stamp or run_stamp()
 
     records, scan_stats = await fetch_pointer_records(
-        memory, project_id, scan_limit=scan_limit,
+        stores.mem0, project_id, scan_limit=scan_limit,
     )
     refs = [ref for record in records for ref in pointer_targets(record)]
-    resolution = await resolve_pointer_targets(memory, project_id, refs)
+    resolution = await resolve_pointer_targets(stores.service, project_id, refs)
     surfacing = await fetch_surfacing_ranks(
-        memory, project_id, refs, limit=surfacing_depth,
+        stores.service, project_id, refs, limit=surfacing_depth,
     )
 
     terminal_join = (
@@ -2315,7 +2313,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    """Build a live MemoryService, sweep, print the report."""
+    """Open the live stores read-only, sweep, print the report."""
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
     )
@@ -2323,18 +2321,17 @@ async def _run(args: argparse.Namespace) -> int:
     if args.config:
         os.environ['CONFIG_PATH'] = str(args.config)
 
-    # Imported as MODULE ATTRIBUTES, function-locally (D8): that indirection
-    # is the seam the read-only double patches, so the guarantee is testable
-    # end to end without a test-only hook in this script.
-    import fused_memory.config.schema as _schema  # noqa: PLC0415
-    import fused_memory.services.memory_service as _service  # noqa: PLC0415
+    # Imported function-locally (D8): the config is read as a MODULE ATTRIBUTE
+    # and the stores come from maintenance_stores, the seams the read-only
+    # doubles patch, so the guarantee is testable end to end without a
+    # test-only hook in this script.
+    import fused_memory.config.schema as _schema
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 
     config = _schema.FusedMemoryConfig()
-    memory = _service.MemoryService(config)
-    await memory.initialize()
-    try:
+    async with maintenance_stores(config=config, open_as=ServiceOpen.READS) as stores:
         outcome = await run_sweep(
-            memory,
+            stores,
             project_ids=(args.project_id,),
             scan_limit=args.scan_limit,
             out_root=args.metrics_root,
@@ -2342,8 +2339,6 @@ async def _run(args: argparse.Namespace) -> int:
             eval_id=args.eval_id,
             write_metrics=not args.no_metrics,
         )
-    finally:
-        await memory.close()
 
     print(outcome.report, end='')
     if outcome.metrics_path is not None:

@@ -40,6 +40,8 @@ from audit_offcontract_review_findings import (
     validate_report,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # Synthetic issue dicts — one per schema variant measured across the 14 frozen
 # verdicts. The KEY SETS are transcribed from the real corpus; the text is

@@ -3,7 +3,7 @@
 ## The two defects this module fixes
 
 **Defect 1 — the gate-filing instruction is silent on the target END STATE.**
-:func:`fused_memory.reconciliation.recon_self_model.render_source_completion_section`
+:func:`fused_memory.recon_state.recon_self_model.render_source_completion_section`
 is today the whole instruction a recon stage gets for filing a consolidation
 gate, and it prescribes no end-state shape, no enumeration policy and no
 re-search guard.  Every gate therefore invents its own (dark-factory gates
@@ -1087,7 +1087,7 @@ def build_consolidation_gate_task(
     deterministic task that neither runs an action nor escalates, and invariant
     3b rejects ``always_escalates`` on a normal task, so it is the only legal
     shape for a pure human gate.  It is also exactly what
-    ``TaskInterceptor._inject_deterministic_pure_gate`` produces, so the
+    ``shared/src/shared/pure_gate_provenance.py::pure_gate_stamped`` produces, so the
     declared submission and the post-coercion task agree either way.  No
     ``before_done`` is referenced: that coercion unconditionally pops one, and
     ``docs/task-authoring.md`` records that ``before_done.kind='predicate'``

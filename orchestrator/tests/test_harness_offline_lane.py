@@ -28,6 +28,8 @@ from orchestrator.harness import Harness
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_episode_state import EpisodeStore
 
+pytestmark = pytest.mark.medium
+
 _COMMAND = 'lane-q'
 _FAILING_ONE_TEST = "printf 'FAILED tests/test_q.py::test_a - AssertionError: boom\\n'; exit 1"
 _WAIT_SECS = 60.0
@@ -95,6 +97,24 @@ class TestOfflineLaneWiring:
         finally:
             await harness._stop_offline_lane()
 
+    async def test_the_harness_built_lane_is_stopping_once_the_harness_drains(
+        self, harness: Harness
+    ):
+        """The worker's stop predicate is ``Harness.draining``, which ``Harness.run``'s finally sets on SIGTERM (task 11974)."""
+        harness.config.git.offline_lane_enabled = True
+        harness.config.git.persistent_offline_deep_worktree = True
+
+        await harness._start_offline_lane()
+
+        try:
+            worker = harness._offline_lane_worker
+            assert isinstance(worker, OfflineLaneWorker)
+            assert (worker.stopping(), harness.draining) == (False, False)
+            harness._draining = True
+            assert (worker.stopping(), harness.draining) == (True, True)
+        finally:
+            await harness._stop_offline_lane()
+
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     async def test_the_lane_files_a_reproduced_red_through_the_harness_scheduler(
         self, harness: Harness, tmp_path: Path
@@ -116,6 +136,7 @@ class TestOfflineLaneWiring:
         submit_task = AsyncMock(return_value=SubmittedTask('7001', 'deferred'))
         harness.scheduler.submit_task = submit_task
         harness.scheduler.dispatch_tool = AsyncMock(side_effect=_no_open_lane_tasks)
+        harness.config.verify_cold_preprovision_command = ''
         git = harness.config.git
         git.offline_lane_enabled = True
         git.persistent_offline_deep_worktree = True

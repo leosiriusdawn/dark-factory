@@ -70,6 +70,8 @@ from orchestrator.verify_runner import (
     run_merge_verify_on_worktree,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-7: role x merge_verify_breadth end-to-end execution goldens (RED)
 # ---------------------------------------------------------------------------
@@ -180,6 +182,43 @@ class TestRoleBreadthExecutionGoldens:
         )
 
     @pytest.mark.asyncio
+    async def test_task_role_family_spans_every_directory_the_test_command_collects(
+        self, tmp_path: Path,
+    ):
+        """Task 8503: through the real worktree lister, a scripts-shaped
+        module's family includes the guards under BOTH of its collected
+        directories, and no unmarked test joins it."""
+        guard_source = 'import pytest\npytestmark = pytest.mark.whole_tree_guard\n\ndef test_g():\n    pass\n'
+        tree = {
+            'scripts/tests/test_s_guard.py': guard_source,
+            'tests/scripts/test_t_guard.py': guard_source,
+            'tests/scripts/test_t_plain.py': 'def test_plain():\n    pass\n',
+            'scripts/tool.py': 'def tool():\n    return 1\n',
+        }
+        for relative, content in tree.items():
+            path = tmp_path / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        mc = ModuleConfig(
+            prefix='scripts',
+            test_command='uv run --project shared pytest tests/scripts/ scripts/tests/',
+        )
+        config = OrchestratorConfig(project_root=tmp_path)
+        config._module_configs = {'scripts': mc}
+
+        mock_run_verification = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=mock_run_verification):
+            result = await run_scoped_verification(
+                tmp_path, config, [mc], task_files=['scripts/tool.py'], role='task',
+            )
+
+        assert result.passed
+        (executed,) = _executed_module_configs(mock_run_verification)
+        assert executed.test_command is not None
+        targets = parse_config_command(executed.test_command).targets
+        assert sorted(targets) == ['scripts/tests/test_s_guard.py', 'tests/scripts/test_t_guard.py'], targets
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('role', ['task', 'merge'])
     async def test_docs_only_diff_zero_run_verification_calls(
         self, tmp_path: Path, role: Literal['task', 'merge'],
@@ -205,6 +244,115 @@ class TestRoleBreadthExecutionGoldens:
         )
 
 
+_UNION_COMMAND = 'uv run --project shared pytest tests/scripts/ scripts/tests/ -q --import-mode=importlib'
+_SUBSET_COMMAND = 'uv run --project shared pytest tests/scripts/ -q'
+
+
+def _overlapping_registry(
+    tmp_path: Path, *, breadth: Literal['scoped', 'full'] = 'full',
+) -> tuple[ModuleConfig, ModuleConfig, OrchestratorConfig]:
+    """The live scripts / tests/scripts shape: a union leg reaching into a sibling's tree."""
+    union = ModuleConfig(prefix='scripts', test_command=_UNION_COMMAND)
+    subset = ModuleConfig(prefix='tests/scripts', test_command=_SUBSET_COMMAND)
+    config = OrchestratorConfig(project_root=tmp_path, merge_verify_breadth=breadth)
+    config._module_configs = {'scripts': union, 'tests/scripts': subset}
+    source = tmp_path / 'scripts' / 'tool.py'
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('def tool():\n    return 1\n')
+    return union, subset, config
+
+
+def _executed_tests(mock: AsyncMock) -> dict[str, str | None]:
+    return {mc.prefix: mc.test_command for mc in _executed_module_configs(mock)}
+
+
+def _targets(command: str | None) -> tuple[str, ...]:
+    assert command is not None
+    return parse_config_command(command).targets
+
+
+class TestFullBreadthRunsEachTreeOnce:
+    """A full-breadth pass runs a tree only under the leg that owns it (task 5280).
+
+    full_breadth_targets.drop_foreign_test_targets is applied where every
+    listed module runs its whole suite in one pass; everywhere else the
+    declared union command runs verbatim.
+    """
+
+    @pytest.mark.asyncio
+    async def test_merge_full_breadth_drops_the_siblings_tree_from_the_union_leg(self, tmp_path: Path):
+        union, _subset, config = _overlapping_registry(tmp_path)
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await run_scoped_verification(
+                tmp_path, config, [union], task_files=['scripts/tool.py'], role='merge',
+            )
+
+        assert result.passed
+        executed = _executed_tests(spy)
+        assert _targets(executed['scripts']) == ('scripts/tests/',)
+        assert executed['tests/scripts'] == _SUBSET_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_force_workspace_merge_full_breadth_drops_it_too(self, tmp_path: Path):
+        union, _subset, config = _overlapping_registry(tmp_path)
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await run_scoped_verification(
+                tmp_path, config, [union], force_workspace=True, role='merge',
+            )
+
+        assert result.passed
+        executed = _executed_tests(spy)
+        assert _targets(executed['scripts']) == ('scripts/tests/',)
+        assert executed['tests/scripts'] == _SUBSET_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_full_verification_hands_run_verification_the_pruned_set(self, tmp_path: Path):
+        _union, _subset, config = _overlapping_registry(tmp_path)
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await verify.run_full_verification(tmp_path, config)
+
+        assert result.passed
+        executed = _executed_tests(spy)
+        assert _targets(executed['scripts']) == ('scripts/tests/',)
+        assert executed['tests/scripts'] == _SUBSET_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_task_role_runs_the_declared_union_verbatim(self, tmp_path: Path):
+        union, subset, config = _overlapping_registry(tmp_path)
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await run_scoped_verification(
+                tmp_path, config, [union, subset], task_files=['scripts/tool.py'], role='task',
+            )
+
+        assert result.passed
+        assert _executed_tests(spy)['scripts'] == _UNION_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_scoped_merge_breadth_runs_the_declared_union_verbatim(self, tmp_path: Path):
+        """A touched conftest full-suites its module at scoped breadth, unpruned."""
+        union, _subset, config = _overlapping_registry(tmp_path, breadth='scoped')
+        conftest = tmp_path / 'scripts' / 'tests' / 'conftest.py'
+        conftest.parent.mkdir(parents=True)
+        conftest.write_text('import pytest\n')
+
+        spy = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=spy):
+            result = await run_scoped_verification(
+                tmp_path, config, [union], task_files=['scripts/tests/conftest.py'], role='merge',
+            )
+
+        assert result.passed
+        assert _executed_tests(spy)['scripts'] == _UNION_COMMAND
+
+
 # ---------------------------------------------------------------------------
 # step-9: force_workspace x merge_verify_breadth + train routing goldens (RED, T1)
 # ---------------------------------------------------------------------------
@@ -220,7 +368,7 @@ class TestForceWorkspaceBreadthExecutionGoldens:
     replaces the single OPAQUE global ``&&``-chain with a per-module
     full-suite fan-out across every REGISTERED module (mirroring the
     module_configs-branch merge+full expansion ``TestRoleBreadthExecutionGoldens``
-    pins above); breadth='scoped' (the shipped default) stays byte-identical
+    pins above); breadth='scoped' (the per-project opt-down) stays byte-identical
     to the pre-λ legacy single global call (R4).
 
     This is the ``merge_verify_workspace=True`` routing
@@ -300,8 +448,8 @@ class TestForceWorkspaceBreadthExecutionGoldens:
     async def test_force_workspace_merge_scoped_stays_single_opaque_global_call(
         self, tmp_path: Path,
     ):
-        """(b) force_workspace=True + breadth='scoped' (the shipped
-        default): byte-identical legacy — exactly ONE global
+        """(b) force_workspace=True + breadth='scoped' (the per-project
+        opt-down): byte-identical legacy — exactly ONE global
         run_verification call carrying NO ModuleConfig (the opaque
         workspace command), never a per-module fan-out (R4 rollback
         golden)."""
@@ -452,12 +600,11 @@ def _write_3033_diff(tmp_path: Path) -> None:
 _TOUCHED_TEST_PATH = 'orchestrator/tests/test_new_thing.py'
 _TREE_GUARD_PATH = 'orchestrator/tests/test_tree_guard.py'
 
-# A whole-tree guard module as the census guard demands it be spelled, so
+# A whole-tree guard module enrolled through the module-level marker, so
 # is_whole_tree_guard_module admits it into the owning module's guard family.
 _TREE_GUARD_CONTENT: str = (
     'import pytest\n'
-    'from _orch_helpers import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
-    'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n\n\n'
+    'pytestmark = pytest.mark.whole_tree_guard\n\n\n'
     'def test_tree():\n'
     '    pass\n'
 )
@@ -467,7 +614,7 @@ def _write_guard_module(tmp_path: Path) -> None:
     """Materialise one guard-family member and one unmarked bystander test.
 
     Files are only written here, never globbed: the census guard would read a
-    glob in this module as a whole-tree scan and demand the 1200s mark.
+    glob in this module as a whole-tree scan and demand the WHOLE_TREE_SCAN_TEST_TIMEOUT mark.
     """
     tests = tmp_path / 'orchestrator' / 'tests'
     tests.mkdir(parents=True, exist_ok=True)
@@ -573,7 +720,7 @@ class TestTaskRoleMixedDiffNarrowedExecution:
         """(c) The narrowed run is the owning module's OWN command scoped to the
         touched test plus the guard module, and every target is a FILE.
 
-        Pure — fake ``worktree_reader``/``list_pkg_tests`` seams, no tmp_path,
+        Pure — fake ``worktree_reader``/``list_py_under`` seams, no tmp_path,
         no subprocess, no mocking.
 
         Anti-tautology: before task 7253 this same diff took the task-3294
@@ -587,14 +734,14 @@ class TestTaskRoleMixedDiffNarrowedExecution:
             _TREE_GUARD_PATH: _TREE_GUARD_CONTENT,
         }
 
-        def list_pkg_tests(prefix: str) -> list[str]:
-            if prefix != 'orchestrator':
+        def list_py_under(path: str) -> list[str]:
+            if path != 'orchestrator/tests':
                 return []
             return [_TOUCHED_TEST_PATH, _TREE_GUARD_PATH, 'orchestrator/tests/test_bystander.py']
 
         plan = derive_verify_plan(
             _MIXED_3033_DIFF, [mc], None, contents.get, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = next(
             (

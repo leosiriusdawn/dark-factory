@@ -1,0 +1,2829 @@
+{
+ "arms": [
+  "plain",
+  "strace",
+  "interpose"
+ ],
+ "plain": {
+  "outcomes": {
+   "passed": 655,
+   "skipped": 1
+  },
+  "user": 494.75,
+  "sys": 119.15,
+  "wall": 728.77,
+  "tests": 656,
+  "spawn_counts": {
+   "tests": 655,
+   "spawns": 2665,
+   "wrapped": 0,
+   "missing": 0,
+   "unended_teardown": 0,
+   "root_unexited_teardown": 0,
+   "unended_session_end": 0,
+   "unwrapped_routes": {}
+  }
+ },
+ "strace": {
+  "outcomes": {
+   "passed": 655,
+   "skipped": 1
+  },
+  "user": 526.65,
+  "sys": 244.59,
+  "wall": 1464.42,
+  "tests": 656,
+  "cpu_ratio_vs_plain": 1.2562958136504316,
+  "outcome_diffs": [],
+  "spawn_counts": {
+   "tests": 655,
+   "spawns": 2664,
+   "wrapped": 2663,
+   "missing": 2,
+   "unended_teardown": 17,
+   "root_unexited_teardown": 12,
+   "unended_session_end": 0,
+   "unwrapped_routes": {}
+  },
+  "only_user_absent": [
+   "tests/scripts/test_review_all_program_watch_sessions.py:test_two_records_of_one_title_leave_it_unresolved_and_name_both",
+   "scripts/tests/test_sitting_nightly_prepare.py:test_a_failed_run_states_how_much_was_recorded",
+   "tests/scripts/test_systemd_unit_environment.py:test_not_running_is_decided_before_unmodelled_inputs",
+   "scripts/tests/test_scan_provenance_note_log_leaks.py:TestCli:test_every_db_unreadable_exits_3_not_0",
+   "scripts/tests/test_check_census_progress.py:test_an_unreadable_census_state_is_its_own_verdict",
+   "tests/scripts/test_review_all_program_sitting_answers.py:test_an_addition_naming_another_key_is_free_text_on_that_key",
+   "scripts/tests/test_check_trickle_progress.py:test_an_invalid_field_reads_as_the_unreadable_verdict_naming_it[consecutive_barren_runs-three]",
+   "scripts/tests/test_check_trickle_progress.py:test_non_integer_max_barren_prints_usage",
+   "scripts/tests/test_check_write_triage_attach_consumption.py:TestConsumptionProbe:test_the_designated_pair_never_names_the_evidence_child",
+   "tests/scripts/test_scripts_checkout_binding.py:test_a_script_imports_the_members_of_its_own_checkout[merge_lane_ratchet]",
+   "scripts/tests/test_check_task_verify_lanes_in_service.py:TestUsage:test_verify_logs_that_is_not_a_directory_is_a_usage_error",
+   "scripts/tests/test_sitting_nightly_prepare.py:test_the_only_bash_allowed_is_git_show_git_log_and_the_two_prepare_subcommands",
+   "tests/scripts/test_systemd_unit_environment.py:test_a_live_environ_that_reads_empty_is_unreadable_not_an_empty_environment",
+   "scripts/tests/test_quality_snapshot_alarm.py:TestJournalTail:test_it_reads_the_units_newest_lines_from_the_user_journal",
+   "scripts/tests/test_check_write_triage_flip_preconditions.py:TestEchoedArgumentIsNotATarget:test_echoed_free_text_parameter_does_not_satisfy_option_b",
+   "scripts/tests/test_check_write_triage_attach_consumption.py:TestJudgeModuleAttachTarget:test_a_judge_that_raises_before_rendering_is_read_statically",
+   "scripts/tests/test_check_write_triage_enabled.py:test_anything_but_boolean_true_fails_closed[unparseable]",
+   "scripts/tests/test_lms_ctl.py:test_start_issues_exactly_one_systemctl_start",
+   "scripts/tests/test_check_write_triage_flip_preconditions.py:TestRequiredInterveningParameters:test_required_positional_intervening_parameter_still_passes",
+   "scripts/tests/test_sweep_clis_without_a_default_root.py:test_an_underivable_default_root_is_the_no_root_exit[census_tagger_debris]",
+   "tests/scripts/test_review_all_program_clerk_batch.py:test_accept_batches_a_needs_human_action_and_records_it",
+   "tests/scripts/test_review_all_program_clerk_batch.py:test_a_malformed_result_is_refused_whole[extra-key]",
+   "scripts/tests/test_sitting_nightly_prepare.py:test_an_inbox_file_the_store_does_not_hold_fails",
+   "scripts/tests/test_harness_fixtures.py:test_fake_recorder_exits_with_its_install_time_exit_code",
+   "scripts/tests/test_scan_plan_decision_pairing.py:TestCli:test_fail_on_hit_exits_nonzero_when_the_tree_has_a_mispairing",
+   "scripts/tests/test_check_census_progress.py:test_a_census_that_advanced_is_not_flagged",
+   "scripts/tests/test_check_trickle_progress.py:test_a_crash_inside_the_deferral_does_not_hide_the_loss",
+   "scripts/tests/test_legibility_coder.py:test_main_happy_path_writes_valid_jsonl_and_returns_0",
+   "scripts/tests/test_fm_wedge_forensics.py:test_cli_json_carries_the_same_episode_records",
+   "scripts/tests/test_check_build_cache_in_service.py:TestNotYet:test_too_few_healthy_rows",
+   "scripts/tests/test_census_verify_sandbox_cwd.py:test_build_stage_invokes_runs_each_stage_in_the_project_under_the_runners_config_dir",
+   "tests/scripts/test_repair_wiped_metadata_files.py:test_main_json_carries_the_observable_subset_caveat",
+   "scripts/tests/test_legibility_nightly.py:TestRunNightlyRunsOnThePooledSessionRunner:test_the_runner_is_closed_on_every_exit_path[storm]",
+   "tests/scripts/test_review_all_program_watch_sessions.py:test_a_dead_owner_without_a_self_exit_attempt_is_not_final",
+   "tests/scripts/test_review_all_program_sitting_render.py:test_the_parts_follow_the_deliberation_order",
+   "scripts/tests/test_check_memory_metadata_census_reporting.py:test_present_but_unloaded_unit_is_not_called_not_installed[masked-MASKED-systemctl --user unmask memory-metadata-coverage-census.service]",
+   "tests/scripts/test_check_orchestrator_unit_parity.py:test_verdict_absent_installed_copy_reports_absent",
+   "scripts/tests/test_check_write_triage_readiness_gate.py:test_a_subcheck_is_argv_and_its_exit_code_is_a_requirement",
+   "tests/scripts/test_census_tagger_debris.py:test_json_flag_prints_the_report_instead_of_writing",
+   "scripts/tests/test_allowance_reserve_report.py:TestState:test_runs_by_path_under_the_system_interpreter",
+   "scripts/tests/test_sitting_nightly_prepare.py:test_model_budget_and_turns_seams_reach_the_argv",
+   "tests/scripts/test_backfill_decision_queue_stamp.py:test_main_requires_at_least_one_queue",
+   "tests/scripts/test_scripts_checkout_binding.py:test_binding_beats_a_decoy_the_environment_resolves[bound]",
+   "scripts/tests/test_migrate_transcript_archive_gunzip.py:test_cli_stdout_is_pure_json",
+   "scripts/tests/test_drain_check.py:test_cli_fresh_window_defaults_to_120",
+   "scripts/tests/test_audit_wiped_metadata_files.py:test_main_json_flag_emits_parseable_json",
+   "scripts/tests/test_gc_agent_transcripts.py:test_cli_age_enabled_bind_keeps_the_window_truncation_wording",
+   "scripts/tests/test_check_write_triage_flip_preconditions.py:TestOptionAAcceptance:test_stricter_parser_demanding_a_candidate_id_also_passes",
+   "tests/scripts/test_review_all_program_sitting_answers.py:test_a_key_and_letter_are_read_in_either_case[letter-lower]",
+   "scripts/tests/test_check_memory_metadata_census_reporting.py:test_unreadable_history_fails_loud_naming_path[stamp-missing]",
+   "scripts/tests/test_audit_wiped_metadata_files.py:test_main_audits_an_event_log_whose_sort_spills_when_no_file_can_be_written",
+   "scripts/tests/test_check_trickle_progress.py:test_the_barren_verdict_fires_once_the_streak_reaches_the_threshold[4-5-False]",
+   "scripts/tests/test_check_write_triage_attach_consumption.py:TestThePassNamesItsBranch:test_a_fail_names_no_branch",
+   "scripts/tests/test_check_build_cache_in_service.py:TestDegraded:test_latest_local_fallback_is_degraded_despite_healthy_history",
+   "scripts/tests/test_check_memory_metadata_census_reporting.py:test_bad_arguments_exit_nonzero_with_usage_before_probing[infinite]",
+   "tests/scripts/test_quality_metrics_snapshot.py:test_importing_the_snapshot_never_loads_the_ratchet",
+   "tests/scripts/test_review_all_program_sitting_render.py:test_a_recommendation_the_lead_changed_says_so_with_its_reason",
+   "scripts/tests/test_scan_task_toolcall_leaks.py:test_cli_no_resolvable_db_exits_2",
+   "scripts/tests/test_allowance_reserve_report.py:TestReportStates:test_a_process_started_before_the_reported_weeks_is_active",
+   "scripts/tests/test_sitting_apply.py:TestDecisionItems:test_a_second_decision_on_one_escalation_closes_its_record_and_the_escalation_resolves_once",
+   "tests/scripts/test_review_all_program_triage.py:test_a_hand_edited_breach_stops_every_reader",
+   "scripts/tests/test_laptop_battery_guard.py:TestCliQuiet:test_not_discharging_takes_no_action[Not charging-3]",
+   "scripts/tests/test_user_timers.py:test_all_armed_exits_zero_listing_each_unit_and_a_count",
+   "tests/scripts/test_review_all_program_triage.py:test_a_refused_draft_writes_nothing_and_names_the_row[twin naming nothing recorded]",
+   "tests/scripts/test_check_network_exposure.py:test_cli_missing_script_exits_2_without_the_tag",
+   "scripts/tests/test_lms_ctl.py:test_an_injected_inventory_is_the_callers_own_pairing",
+   "scripts/tests/test_check_memory_metadata_census_reporting.py:test_last_run_just_outside_window_fails",
+   "tests/scripts/test_review_all_program_clerk_batch.py:test_re_ingesting_a_result_names_each_id_as_already_recorded",
+   "scripts/tests/test_check_task_verify_lanes_in_service.py:TestNotYet:test_the_latest_record_has_lanes_off",
+   "scripts/tests/test_legibility_session_runner.py:test_a_successful_verdict_quoting_a_cap_banner_is_a_verdict",
+   "scripts/tests/test_recon_busy_check.py:test_cli_busy_prints_word_then_one_detail_line_per_cycle"
+  ],
+  "q3": {
+   "touched": {
+    "tracked_dir_probe": 644,
+    "temp": 639,
+    "platform": 652,
+    "user_or_other_checkout": 548,
+    "kernel": 639,
+    "user_or_other_checkout_absent": 642,
+    "tracked_file": 445,
+    "net_unix": 57,
+    "toolchain": 267,
+    "checkout_ancestor": 354,
+    "net_other_family": 7,
+    "net_unix_nscd": 79,
+    "net_loopback": 70,
+    "tracked_dir_listing": 359,
+    "net_other": 7,
+    "tool_cache": 223,
+    "repo_absent": 232,
+    "pilot_artifact": 337,
+    "git_store": 30,
+    "git_bare_probe": 29,
+    "incomplete_record": 18,
+    "no_wrapped_spawn": 1,
+    "repo_untracked": 3,
+    "recorder_output": 3,
+    "unwrapped_spawn": 1
+   },
+   "touched_secs": {
+    "tracked_dir_probe": 1640.3969999999995,
+    "temp": 1632.995,
+    "platform": 1642.5589999999995,
+    "user_or_other_checkout": 1501.7410000000013,
+    "kernel": 1637.9959999999996,
+    "user_or_other_checkout_absent": 1640.470999999999,
+    "tracked_file": 1384.1969999999994,
+    "net_unix": 582.0750000000002,
+    "toolchain": 903.5870000000007,
+    "checkout_ancestor": 1400.8129999999992,
+    "net_other_family": 288.98699999999997,
+    "net_unix_nscd": 478.87699999999995,
+    "net_loopback": 563.7410000000001,
+    "tracked_dir_listing": 1320.9979999999996,
+    "net_other": 288.98699999999997,
+    "tool_cache": 994.5530000000003,
+    "repo_absent": 1092.3990000000006,
+    "pilot_artifact": 985.282,
+    "git_store": 135.09299999999996,
+    "git_bare_probe": 132.37899999999996,
+    "incomplete_record": 32.14399999999999,
+    "no_wrapped_spawn": 0.01,
+    "repo_untracked": 19.977999999999998,
+    "recorder_output": 19.977999999999998,
+    "unwrapped_spawn": 0.014
+   },
+   "strict": {
+    "user_or_other_checkout": 385,
+    "net_other": 7,
+    "user_or_other_checkout_absent": 71,
+    "git_store": 30,
+    "net_loopback": 61,
+    "net_unix": 33,
+    "incomplete_record": 18,
+    "no_wrapped_spawn": 1,
+    "net_unix_nscd": 48,
+    "recordable": 1,
+    "unwrapped_spawn": 1
+   },
+   "strict_secs": {
+    "user_or_other_checkout": 507.9079999999996,
+    "net_other": 288.98699999999997,
+    "user_or_other_checkout_absent": 60.973000000000006,
+    "git_store": 135.09299999999996,
+    "net_loopback": 271.2899999999999,
+    "net_unix": 228.553,
+    "incomplete_record": 32.14399999999999,
+    "no_wrapped_spawn": 0.01,
+    "net_unix_nscd": 117.35600000000001,
+    "recordable": 0.291,
+    "unwrapped_spawn": 0.014
+   },
+   "lenient": {
+    "recordable_if_user_files_were_allowed": 457,
+    "net_other": 7,
+    "git_store": 30,
+    "net_loopback": 61,
+    "net_unix": 33,
+    "incomplete_record": 18,
+    "no_wrapped_spawn": 1,
+    "net_unix_nscd": 48,
+    "unwrapped_spawn": 1
+   },
+   "lenient_secs": {
+    "recordable_if_user_files_were_allowed": 569.1719999999995,
+    "net_other": 288.98699999999997,
+    "git_store": 135.09299999999996,
+    "net_loopback": 271.2899999999999,
+    "net_unix": 228.553,
+    "incomplete_record": 32.14399999999999,
+    "no_wrapped_spawn": 0.01,
+    "net_unix_nscd": 117.35600000000001,
+    "unwrapped_spawn": 0.014
+   },
+   "sample": 656,
+   "sample_secs": 1642.619,
+   "only_user": [
+    "tests/scripts/test_check_lock_charter_drift.py:TestDriftedByDirection:test_names_every_drifted_name_in_its_direction_with_its_witness",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_contract_violation_refuses[<lambda>-installed copy]",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_a_second_apply_is_a_no_op_that_still_succeeds",
+    "tests/scripts/test_review_all_program_watch_sessions.py:test_two_records_of_one_title_leave_it_unresolved_and_name_both",
+    "scripts/tests/test_verify_host_hygiene.py:test_host_mode_runs_the_same_report_over_ssh",
+    "scripts/tests/test_check_run_completion.py:test_help_runs_no_check_and_exits_two[help]",
+    "scripts/tests/test_restart_orchestrator.py:test_exits_nonzero_when_restart_bumps_pid_but_unit_not_active",
+    "scripts/tests/test_stack_base_census.py:test_a_base_git_cannot_read_is_unadjudicated",
+    "scripts/tests/test_audit_delivered_checks.py:TestStructuralSection:test_structural_codes_are_listed_and_never_gate",
+    "scripts/tests/test_legibility_nightly.py:TestEveryBranchIsOneOutcomeAndOneAlarmList:test_a_branch[census-landing]",
+    "scripts/tests/test_install_laptop_battery_guard.py:TestRefusals:test_unexpected_argument",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--p90-ratio-max-x]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_sigterm_mid_sweep_removes_its_own_requests_and_leaves_another_sweeps",
+    "scripts/tests/test_link_heal_sweep_wrapper.py:test_the_runner_sees_the_service_environment",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--min-deep-verifies--1]",
+    "scripts/tests/test_script_virtual_clock.py:test_a_non_whole_seconds_argument_is_refused_and_leaves_the_clock_unmoved[abc]",
+    "scripts/tests/test_exception_register.py:test_a_declaration_the_static_reader_cannot_bind_is_an_instrument_failure[non-str-rule]",
+    "scripts/tests/test_sitting_nightly_prepare.py:test_a_failed_run_states_how_much_was_recorded",
+    "scripts/tests/test_restart_all_orchestrators.py:test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart[non-numeric]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--min-deep-verifies-eight]",
+    "scripts/tests/test_suite_census_cli.py:test_the_nextest_report_carries_the_rust_duplication_table",
+    "scripts/tests/test_deploy_w5_recon_reliability.py:test_check_mode_is_noop[--dry-run]",
+    "scripts/tests/test_deploy_w11_lane_lifecycle.py:test_written_record_matches_lane_record_schema_exactly",
+    "tests/scripts/test_spawn_claude.py:test_prompt_file_relative_path_is_refused",
+    "scripts/tests/test_check_trickle_health_liveness.py:test_a_fresh_run_that_reached_no_verdict_is_not_alive[signal]",
+    "scripts/tests/test_sitting_return_brief.py:TestHostBlock:test_no_host_filer_record_pending_reads_so",
+    "tests/scripts/test_check_lock_charter_drift.py:TestMainCli:test_json_is_emitted_for_an_unavailable_run_too",
+    "scripts/tests/test_exception_register.py:test_a_call_inside_a_function_or_lambda_is_not_a_declaration",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_parity_verdict_classifies[untagged-legacy-marker-0]",
+    "tests/scripts/test_systemd_unit_environment.py:test_not_running_is_decided_before_unmodelled_inputs",
+    "scripts/tests/test_install_shared_repo_git_maintenance_timer.py:test_wrapper_exits_zero_even_when_a_repo_fails",
+    "scripts/tests/test_timeout_headroom_selfcheck_wrapper.py:test_the_wrapper_drops_an_inherited_git_redirection",
+    "scripts/tests/test_restart_all_orchestrators.py:test_unit_that_drains_during_the_unknown_grace_resumes_after_the_await[stale]",
+    "scripts/tests/test_deploy_w11_lane_lifecycle.py:test_adopt_never_clobbers_an_existing_record",
+    "scripts/tests/test_restart_all_orchestrators.py:test_run_sweep_while_progressing_stops_the_whole_process_group",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestItemAttributedFailures:test_a_failed_tip_is_item_attributed_only_by_its_dispatchers_solo_failure[solo-failure-after]",
+    "tests/scripts/test_orchestrator_watchdog.py:test_boundary3_failed_verify_leaves_clock_unchanged",
+    "scripts/tests/test_load_threshold_calibration.py:test_a_never_readable_series_is_named_apart_from_a_flaky_one",
+    "scripts/tests/test_timeout_headroom_selfcheck_wrapper.py:test_a_failed_selfcheck_is_narrated_and_still_exits_zero",
+    "scripts/tests/test_duplicate_audit_wrapper.py:test_the_default_prefix_is_uv_run_no_sync_against_fused_memory",
+    "scripts/tests/test_scan_provenance_note_log_leaks.py:TestCli:test_every_db_unreadable_exits_3_not_0",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_contract_violation_refuses[<lambda>-still wipe the warm target]",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_wrapper_runs_both_halves_under_uv_so_fused_memory_imports_resolve",
+    "scripts/tests/test_check_census_progress.py:test_an_unreadable_census_state_is_its_own_verdict",
+    "scripts/tests/test_task_verify_lanes_roster.py:TestValidate:test_refused_values_exit_1[args1]",
+    "scripts/tests/test_install_quality_snapshot_timer.py:test_install_is_idempotent",
+    "scripts/tests/test_restart_all_orchestrators.py:test_busy_unit_that_drains_mid_defer_resumes_and_restarts",
+    "tests/scripts/test_review_all_program_sitting_answers.py:test_an_addition_naming_another_key_is_free_text_on_that_key",
+    "scripts/tests/test_exception_register.py:test_aliasing_the_vocabulary_module_from_its_package_is_followed[absolute]",
+    "scripts/tests/test_exception_register.py:test_every_import_time_spelling_is_a_declaration[lambda-default]",
+    "scripts/tests/test_lock_charter_drift_check_wrapper.py:test_reify_repo_overrides_the_sibling_compared_against",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_a_missing_checker_does_not_read_as_not_installed_here",
+    "scripts/tests/test_check_trickle_progress.py:test_an_invalid_field_reads_as_the_unreadable_verdict_naming_it[consecutive_barren_runs-three]",
+    "scripts/tests/test_return_brief_wrapper.py:test_render_runs_even_when_prepare_fails[124]",
+    "scripts/tests/test_check_trickle_progress.py:test_non_integer_max_barren_prints_usage",
+    "scripts/tests/test_cost_class_baseline.py:TestPerTestCost:test_a_cell_sums_its_tests_medians",
+    "scripts/tests/test_sitting_return_brief.py:TestActivityRendering:test_an_inactive_unit_with_activity_reads_inactive_and_stays_listed",
+    "scripts/tests/test_check_write_triage_attach_consumption.py:TestConsumptionProbe:test_the_designated_pair_never_names_the_evidence_child",
+    "tests/scripts/test_scripts_checkout_binding.py:test_a_script_imports_the_members_of_its_own_checkout[merge_lane_ratchet]",
+    "tests/scripts/test_script_probe_pipelines.py:test_export_flushes_falkordb_when_the_listing_exits_nonzero",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_parity_verdict_classifies[untagged-empty-0]",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckComposition:test_both_corpus_parts_judge_one_read_of_the_index",
+    "scripts/tests/test_audit_delivered_checks.py:TestMainExitCodes:test_broken_descriptor_exits_with_the_findings_code",
+    "scripts/tests/test_verify_host_contract.py:TestRenderRefuses:test_a_host_config_main_branch_that_is_not_a_branch_name[branch_not_a_string]",
+    "scripts/tests/test_legibility_nightly.py:TestRetryPass:test_a_failed_retry_counts_an_attempt_and_exits_non_zero",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSessionWhileProgressing:test_progress_re_arms_the_stall_bound",
+    "scripts/tests/test_restart_all_orchestrators.py:test_the_awaited_verify_sweep_completes_when_every_interpreter_start_is_starved",
+    "scripts/tests/test_enable_laptop_persistent_worktree.py:test_apply_refuses_blind_edit_when_no_git_anchor",
+    "scripts/tests/test_check_trickle_health_liveness.py:test_a_stale_run_is_not_alive",
+    "scripts/tests/test_install_memory_metadata_coverage_census_timer.py:test_install_is_idempotent",
+    "scripts/tests/test_audit_manifest_descriptor_drift_signal_binding.py:test_audit_and_dashboard_agree_on_which_signal_leaves_are_stale_bindings[non-string-prd_path-skipped]",
+    "tests/scripts/test_hook_module_checks.py:test_nothing_to_check_is_an_empty_listing[non-py-non-screen]",
+    "scripts/tests/test_flag_marker_sweep_wrapper.py:test_wrapper_default_prefix_invokes_uv_run_no_sync_project",
+    "scripts/tests/test_routing_experiment_arm.py:test_rule_ids_without_the_experiment_salt_fail_naming_the_salt_before_the_readout[split-on-another-salt]",
+    "scripts/tests/test_return_brief_wrapper.py:test_skip_prepare_renders_only_and_says_so",
+    "scripts/tests/test_check_task_verify_lanes_in_service.py:TestUsage:test_verify_logs_that_is_not_a_directory_is_a_usage_error",
+    "scripts/tests/test_timeout_headroom_selfcheck.py:test_a_cat_file_child_that_dies_fails_the_run_at_the_archive_stage_and_stamps_it",
+    "scripts/tests/test_legibility_landing_gate.py:test_a_run_that_did_not_finish_is_not_run_again_when_head_moves",
+    "tests/scripts/test_source_measures.py:TestUncommittedDomainPaths:test_a_staged_change_whose_work_tree_copy_was_reverted_is_listed",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_8_usage_error_does_not_read_as_not_yet_installed",
+    "scripts/tests/test_sitting_nightly_prepare.py:test_the_only_bash_allowed_is_git_show_git_log_and_the_two_prepare_subcommands",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckVectors:test_extensionless_drift_alone_is_detected_when_extensions_agree",
+    "tests/scripts/test_spawn_claude.py:test_no_emulator_found_yields_126",
+    "tests/scripts/test_lock_charter_drift_heal.py:TestDriftFilesOneHealTask:test_a_human_hold_refusing_the_recommit_is_reported_not_failed",
+    "tests/scripts/test_systemd_unit_environment.py:test_a_live_environ_that_reads_empty_is_unreadable_not_an_empty_environment",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_wrapper_still_exits_zero_when_the_commit_cannot_happen",
+    "scripts/tests/test_audit_manifest_descriptor_drift.py:test_differing_paths_is_a_finding",
+    "scripts/tests/test_repaired_delivered_check_descriptors.py:test_codec_left_gate_holds_where_the_readers_line_grep_cannot_see[codec-moved]",
+    "scripts/tests/test_routing_throughput.py:test_each_cohort_task_sits_in_the_arm_its_split_bucket_names",
+    "scripts/tests/test_exception_register.py:test_binding_the_function_under_another_name_is_an_instrument_failure[assignment]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestVerifyP90ReadsThePayloadDuration:test_non_numeric_payload_durations_are_not_durations",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_stops_nothing_when_the_listing_omits_falkordb",
+    "tests/scripts/test_hook_module_checks.py:test_a_staged_path_an_entry_names_lists_its_reader_unit_scoped_to_the_node_ids",
+    "scripts/tests/test_quality_snapshot_alarm.py:TestJournalTail:test_it_reads_the_units_newest_lines_from_the_user_journal",
+    "scripts/tests/test_merge_queue_landing.py:test_a_wip_recovery_that_left_the_checkout_unsynced_is_refused",
+    "tests/scripts/test_orchestrator_watchdog_module_removal.py:test_later_removal_does_not_defer_the_first",
+    "scripts/tests/test_flag_marker_sweep_wrapper.py:test_wrapper_imports_known_project_roots_from_live_fused_memory_unit",
+    "scripts/tests/test_flag_marker_sweep_wrapper.py:test_wrapper_sweeps_every_configured_project_id",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestEchoedArgumentIsNotATarget:test_echoed_free_text_parameter_does_not_satisfy_option_b",
+    "tests/scripts/test_spawn_claude.py:test_spawn_id_exports_fail_soft_when_registry_faults",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_refuses_while_staleness_redeploy_is_in_flight[None]",
+    "scripts/tests/test_check_write_triage_attach_consumption.py:TestJudgeModuleAttachTarget:test_a_judge_that_raises_before_rendering_is_read_statically",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestMinimumSample:test_an_explicit_minimum_lowers_the_bar",
+    "scripts/tests/test_merge_lane_canary_readout.py:test_a_pre_alpha_window_is_refused_naming_each_missing_field",
+    "scripts/tests/test_return_brief_wrapper.py:test_every_line_is_prefixed_and_failures_go_to_stderr",
+    "scripts/tests/test_exception_register.py:test_a_malformed_disposition_literal_is_a_fault_at_the_site[task-zero]",
+    "scripts/tests/test_repaired_delivered_check_descriptors.py:test_suffix_gate_holds_until_no_restatement_survives[audit_manifest_descriptor_drift]",
+    "scripts/tests/test_junit_case_marks.py:test_group_and_param_suffixes_resolve_to_the_same_function[test_sweep[case-1]]",
+    "scripts/tests/test_clear_leaked_claimants.py:TestDryRunCli:test_json_carries_the_census_and_no_apply_section",
+    "scripts/tests/test_merge_deep_set_cap.py:test_a_config_main_does_not_track_is_refused_before_anything_lands",
+    "scripts/tests/test_legibility_census.py:test_main_done_line_names_skipped_deletions_only_when_there_were_some",
+    "tests/scripts/test_source_measures.py:TestSinglePackageDomain:test_files_are_classified_by_the_src_layout",
+    "scripts/tests/test_check_write_triage_enabled.py:test_anything_but_boolean_true_fails_closed[unparseable]",
+    "scripts/tests/test_flip_reify_gate_exclude_heavy.py:test_apply_normalizes_stray_zero_value_to_single_key",
+    "tests/scripts/test_check_network_exposure.py:test_gate_does_not_believe_an_untagged_report",
+    "scripts/tests/test_lms_ctl.py:test_start_issues_exactly_one_systemctl_start",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestRequiredInterveningParameters:test_required_positional_intervening_parameter_still_passes",
+    "scripts/tests/test_inline_suppression_scan.py:test_a_broken_file_with_no_marker_substring_is_never_read",
+    "scripts/tests/test_routing_experiment_arm.py:test_a_named_rules_file_on_main_passes_step_1_without_defaults_yaml",
+    "scripts/tests/test_flip_reify_gate_exclude_heavy.py:test_check_mode_on_already_flipped_reports_noop",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_apply_installs_the_drop_in_before_enabling_the_timer",
+    "scripts/tests/test_install_shared_repo_git_maintenance_timer.py:test_install_copies_both_units_enables_the_timer_and_kicks_a_non_blocking_run",
+    "tests/scripts/test_check_lock_charter_drift.py:TestGuardVectorHelper:test_returns_the_sorted_stripped_vector",
+    "scripts/tests/test_sweep_clis_without_a_default_root.py:test_an_underivable_default_root_is_the_no_root_exit[census_tagger_debris]",
+    "scripts/tests/test_install_laptop_gate_shim.py:TestUnwritableWrapperDirectory:test_check_needs_no_write_access",
+    "scripts/tests/test_install_transcript_secret_sweep_timer.py:test_an_unexecutable_uv_pin_is_narrated_and_still_exits_zero",
+    "tests/scripts/test_setup_host_probe_pipelines.py:test_section_2_reports_healthy_on_a_clean_reply",
+    "scripts/tests/test_install_lock_charter_drift_check_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_orchestrator_watchdog_module_removal.py:test_change_that_removes_no_watched_module_reports_nothing[non-py-delete]",
+    "scripts/tests/test_restart_fused_memory.py:test_now_and_drain_are_mutually_exclusive",
+    "tests/scripts/test_review_all_program_clerk_batch.py:test_accept_batches_a_needs_human_action_and_records_it",
+    "tests/scripts/test_review_all_program_clerk_batch.py:test_a_malformed_result_is_refused_whole[extra-key]",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_every_skip_reason_arm_fires_for_the_kinds_it_claims",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_installs_the_template_verbatim_then_reloads",
+    "scripts/tests/test_sitting_nightly_prepare.py:test_an_inbox_file_the_store_does_not_hold_fails",
+    "tests/scripts/test_spawn_claude.py:test_t3_lane_refuses_a_contradictory_or_unknown_end_of_work_input_before_anything[exit-None-named2]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_ceiling_spent_between_units_is_announced_when_every_interpreter_start_is_starved",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_wait_times_out_when_the_ping_says_nothing",
+    "scripts/tests/test_legibility_census.py:test_main_allocates_the_next_identity_and_threads_sha_and_since",
+    "scripts/tests/test_duplicate_audit_wrapper.py:test_an_unresolvable_uv_exits_127_with_an_error_line",
+    "scripts/tests/test_install_trickle_health_timer.py:test_install_fails_when_self_verify_omits_timer",
+    "scripts/tests/test_merge_deep_set_cap.py:test_rerunning_at_the_cap_main_carries_dies_before_any_request[block_last]",
+    "scripts/tests/test_harness_fixtures.py:test_fake_recorder_exits_with_its_install_time_exit_code",
+    "scripts/tests/test_deploy_w11_lane_lifecycle.py:test_adopt_writes_registered_record_for_free_lanes",
+    "scripts/tests/test_load_threshold_calibration.py:test_a_yaml_date_scalar_does_not_cost_the_rc_after_the_analysis_ran",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_8_missing_renderer_does_not_clobber_host_local_values",
+    "scripts/tests/test_merge_queue_landing.py:test_a_retained_deploy_main_already_carries_is_torn_down_without_asking",
+    "scripts/tests/test_scan_plan_decision_pairing.py:TestCli:test_fail_on_hit_exits_nonzero_when_the_tree_has_a_mispairing",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_an_unexecutable_uv_pin_is_narrated_and_still_exits_zero",
+    "scripts/tests/test_routing_experiment_arm.py:test_malformed_unit_fails_naming_it_before_the_readout[:1]",
+    "scripts/tests/test_check_trickle_health_liveness.py:test_a_wrong_argument_count_is_a_usage_error",
+    "scripts/tests/test_audit_manifest_descriptor_drift_signal_binding.py:test_a_mismatch_row_reports_the_coalesced_task_prd",
+    "scripts/tests/test_install_timeout_headroom_selfcheck_timer.py:test_install_does_not_kick_an_immediate_run",
+    "tests/scripts/test_spawn_claude.py:test_bad_usage_yields_2[tail2]",
+    "tests/scripts/test_quality_snapshot_cadence.py:TestTheInstrumentChoice:test_a_tree_with_neither_manifest_is_refused_naming_both_and_the_sha",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--now-nan]",
+    "scripts/tests/test_task_verify_lanes_roster.py:TestResolve:test_an_absent_worktree_dir_takes_the_git_config_default",
+    "tests/scripts/test_restart_all_orchestrators.py:test_failed_verify_exit_releases_the_lease_and_leaves_the_clock_alone",
+    "scripts/tests/test_sitting_return_brief.py:TestExecutorAuditDraw:test_with_nothing_aged_out_the_aged_out_line_is_absent",
+    "scripts/tests/test_audit_manifest_descriptor_drift.py:test_script_kind_descriptor_fields_are_compared[script-scripts/y.sh]",
+    "scripts/tests/test_check_census_progress.py:test_a_census_that_advanced_is_not_flagged",
+    "tests/scripts/test_hook_module_checks.py:test_an_invalid_reader_map_cannot_list[readers-not-a-list]",
+    "scripts/tests/test_check_trickle_progress.py:test_a_crash_inside_the_deferral_does_not_hide_the_loss",
+    "scripts/tests/test_merge_deep_set_cap.py:test_an_unconnectable_port_is_refused_before_the_landing[0]",
+    "scripts/tests/test_install_duplicate_audit_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_run_eval_matrix_routing.py:test_matrix_routes_a_default_non_b200_config_to_the_plain_arm",
+    "scripts/tests/test_legibility_coder.py:test_main_happy_path_writes_valid_jsonl_and_returns_0",
+    "scripts/tests/test_install_declared_files_remap_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "scripts/tests/test_suite_census_evidence.py:TestNextestEvidence:test_run_all_failures_count_once_per_log",
+    "scripts/tests/test_install_memory_eval_timer.py:test_install_does_not_kick_an_immediate_run",
+    "scripts/tests/test_fm_wedge_forensics.py:test_cli_json_carries_the_same_episode_records",
+    "scripts/tests/test_check_build_cache_in_service.py:TestNotYet:test_too_few_healthy_rows",
+    "scripts/tests/test_install_transcript_check_timer.py:test_install_fails_when_self_verify_omits_timer",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_every_parity_call_site_refuses_a_status_the_checker_did_not_produce[L514-check_orchestrator_unit_parity.py]",
+    "scripts/tests/test_census_verify_sandbox_cwd.py:test_build_stage_invokes_runs_each_stage_in_the_project_under_the_runners_config_dir",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_12_reports_the_install_did_not_take_on_drift",
+    "scripts/tests/test_load_threshold_calibration.py:test_each_cause_is_judged_on_its_own_ratio_at_the_floor[100-95-expected2]",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_preflight_failure_refuses[env1-no systemd --user bus]",
+    "scripts/tests/test_build_cache_store.py:TestHostConfig:test_a_policy_change_is_logged_old_to_new",
+    "scripts/tests/test_sitting_return_brief.py:TestAutonomousClosesSection:test_with_nothing_closed_in_the_window_the_undated_are_still_listed",
+    "scripts/tests/test_moved_symbols.py:test_an_unparseable_source_contributes_no_symbols",
+    "tests/scripts/test_orchestrator_watchdog.py:test_boundary6_absent_and_stale_heartbeat_proceed_after_grace",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_unknown_argument_exits_2",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSession:test_a_normal_exit_returns_a_completed_process",
+    "tests/scripts/test_repair_wiped_metadata_files.py:test_main_json_carries_the_observable_subset_caveat",
+    "scripts/tests/test_lms_ctl.py:test_installer_reloads_the_user_daemon",
+    "scripts/tests/test_legibility_nightly.py:TestRunNightlyRunsOnThePooledSessionRunner:test_the_runner_is_closed_on_every_exit_path[storm]",
+    "tests/scripts/test_review_all_program_watch_sessions.py:test_a_dead_owner_without_a_self_exit_attempt_is_not_final",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_missing_deliverable_refuses_before_touching_the_host[deploy/systemd/reify-merge-verify-trim.service]",
+    "scripts/tests/test_install_exception_owner_sweep_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_copies_an_export_with_no_dump_rdb",
+    "scripts/tests/test_legibility_census.py:test_main_fails_loud_before_any_spend_on_a_root_that_is_no_repo",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestSameRunnerP90Ratio:test_the_same_runner_name_is_baselined_per_store",
+    "scripts/tests/test_merge_queue_landing.py:test_a_path_outside_the_checkout_is_refused_before_any_call[through_a_symlink]",
+    "scripts/tests/test_install_transcript_secret_sweep_timer.py:test_the_wrapper_forwards_its_arguments",
+    "scripts/tests/test_install_transcript_secret_sweep_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_installer_copies_over_drift_when_explicitly_opted_in",
+    "scripts/tests/test_duplicate_audit_wrapper.py:test_the_report_sees_the_service_environment",
+    "tests/scripts/test_recovery_archive_wiring.py:test_a_missing_or_altered_dump_is_a_critical_verify_failure",
+    "tests/scripts/test_hook_module_checks.py:test_a_dependency_module_type_checks_every_module[shared]",
+    "scripts/tests/test_exception_register.py:test_keys_are_never_evaluated[ALLOWLIST]",
+    "scripts/tests/test_scripts_default_root.py:test_reclaim_sweeps_the_main_checkouts_quarantine_base",
+    "scripts/tests/test_restart_fused_memory.py:test_plain_modes_leave_the_socket_unit_alone[now]",
+    "scripts/tests/test_inline_suppression_ratchet.py:test_a_second_tighten_over_an_unchanged_tree_writes_the_same_bytes",
+    "scripts/tests/test_shared_repo_git_maintenance.py:test_a_stale_busy_marker_does_not_turn_maintenance_off[gc-pid-older-than-12h]",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_gate_still_names_fix_for_plain_directive_drift",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_a_failed_preflight_refuses_and_installs_nothing[no-host-configs]",
+    "scripts/tests/test_routing_experiment_arm.py:test_aa_window_ends_where_main_first_carried_every_rule_id",
+    "tests/scripts/test_check_network_exposure.py:test_gate_fails_on_a_usage_error",
+    "tests/scripts/test_spawn_claude.py:test_unknown_effort_is_bad_usage_on_every_lane[wm-turbo]",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_wrapper_that_lost_a_host_fact_is_refused_untouched[_LOG=]",
+    "scripts/tests/test_legibility_nightly.py:TestRunNightlyRecordsTrickleState:test_the_recorder_receives_the_night_and_the_escalation_fact",
+    "tests/scripts/test_spawn_claude.py:test_unknown_t3_end_is_bad_usage_on_every_lane[tmux]",
+    "scripts/tests/test_load_threshold_calibration.py:test_smoke_against_the_two_real_committed_configs",
+    "scripts/tests/test_enable_laptop_persistent_worktree.py:test_apply_flips_flag_to_true",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckComposition:test_unavailable_outranks_drift",
+    "tests/scripts/test_script_probe_pipelines.py:test_export_copies_a_stopped_falkordb_data_dir_as_it_is",
+    "scripts/tests/test_legibility_census.py:test_main_wires_a_roll_back_bound_to_the_censused_project",
+    "tests/scripts/test_review_all_program_sitting_render.py:test_the_parts_follow_the_deliberation_order",
+    "scripts/tests/test_install_link_heal_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_8_reports_drift_and_still_installs",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_section_4_bare_host_with_no_renderer_does_not_abort_the_installer",
+    "scripts/tests/test_legibility_landing_gate.py:test_a_timeout_kills_every_process_the_command_started",
+    "scripts/tests/test_check_memory_metadata_census_reporting.py:test_present_but_unloaded_unit_is_not_called_not_installed[masked-MASKED-systemctl --user unmask memory-metadata-coverage-census.service]",
+    "scripts/tests/test_merge_queue_landing.py:test_every_transport_fault_at_submit_is_transport_failed[always_400]",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_verdict_absent_installed_copy_reports_absent",
+    "scripts/tests/test_sitting_return_brief.py:TestRootsStatement:test_a_configured_root_holding_no_queue_is_measured_and_named",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_proceeds_when_staleness_redeploy_is_not_running[inactive]",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSessionUntil:test_output_printed_before_the_stop_is_kept",
+    "tests/scripts/test_spawn_claude.py:test_unknown_effort_is_bad_usage_on_every_lane[t3-turbo]",
+    "scripts/tests/test_audit_manifest_descriptor_drift_report_cli.py:test_main_project_root_is_repeatable",
+    "tests/scripts/test_script_probe_pipelines.py:test_verify_warns_when_the_listing_omits_falkordb",
+    "scripts/tests/test_check_write_triage_readiness_gate.py:test_a_subcheck_is_argv_and_its_exit_code_is_a_requirement",
+    "scripts/tests/test_stack_base_census.py:test_adopting_a_confirmed_finding_lets_5618_unstack_it",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_no_run_is_ever_started",
+    "tests/scripts/test_lock_charter_drift_heal.py:TestDriftFilesOneHealTask:test_drift_with_no_open_owner_files_and_commits_one_task",
+    "tests/scripts/test_spawn_claude.py:test_unknown_effort_is_bad_usage_on_every_lane[tmux-turbo]",
+    "scripts/tests/test_deploy_w5_recon_reliability.py:test_apply_restarts_fused_memory_then_verifies",
+    "scripts/tests/test_restart_all_orchestrators.py:test_an_empty_invocation_id_still_writes_a_request",
+    "tests/scripts/test_census_tagger_debris.py:test_json_flag_prints_the_report_instead_of_writing",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--window-days-0]",
+    "scripts/tests/test_allowance_reserve_report.py:TestState:test_runs_by_path_under_the_system_interpreter",
+    "scripts/tests/test_fused_memory_memory_eval_wrapper.py:test_the_default_prefix_is_uv_run_no_sync_against_fused_memory",
+    "tests/scripts/test_setup_host_probe_pipelines.py:test_section_12_reports_pong_when_the_producer_exits_nonzero_after_the_reply",
+    "scripts/tests/test_remap_declared_files_after_move.py:test_a_read_answering_an_error_fails_the_run[get_task]",
+    "scripts/tests/test_audit_manifest_descriptor_drift_report_cli.py:test_main_discovery_failure_exits_1_whatever_the_unbound_list_holds",
+    "scripts/tests/test_reclaim_orphaned_worktrees_wrapper.py:test_wrapper_invokes_reclaim_script_with_repo",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_verifying_unit_is_awaited_without_the_busy_grace_until_it_drains",
+    "scripts/tests/test_routing_experiment_arm.py:test_rules_file_missing_from_main_fails_with_a_read_error_not_a_missing_id",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_install_refuses_to_arm_while_the_dry_run_would_escalate",
+    "scripts/tests/test_sitting_nightly_prepare.py:test_model_budget_and_turns_seams_reach_the_argv",
+    "tests/scripts/test_check_network_exposure.py:test_run_still_fails_an_unverified_address_beside_a_noted_port",
+    "tests/scripts/test_orchestrator_watchdog.py:test_drain_grace_reprobe_delayed_fresh_unit_verifies_and_stamps_clock",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_a_usage_error_does_not_read_as_not_installed_here",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestPooledStores:test_a_store_named_twice_is_a_usage_fault[verbatim]",
+    "scripts/tests/test_timeout_headroom_selfcheck.py:test_the_corpus_tally_counts_remote_runs_and_runs_cut_coarser_than_the_read_floor[coarser]",
+    "scripts/tests/test_enable_laptop_persistent_worktree.py:test_malformed_yaml_exits_nonzero_without_mutating[apply]",
+    "scripts/tests/test_lock_charter_drift_check_wrapper.py:test_the_wrapper_drops_an_inherited_git_redirection",
+    "scripts/tests/test_flag_marker_check_wrapper.py:test_check_wrapper_refuses_apply",
+    "tests/scripts/test_backfill_decision_queue_stamp.py:test_main_requires_at_least_one_queue",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_main_fix_appended_count_excludes_unsynthesizable_prefix",
+    "scripts/tests/test_sitting_fleet_state.py:TestActivity:test_an_unmeasured_zero_never_hides_a_project",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestWindowBoundsMeetTheWritersStamp:test_an_emitted_row_meets_the_bounds_exactly[stamped-after-now]",
+    "scripts/tests/test_install_quality_snapshot_timer.py:test_the_wrapper_accepts_the_units_argv",
+    "tests/scripts/test_hook_module_checks.py:test_an_invalid_manifest_cannot_list_a_triggered_screen[unknown-entry-key]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_refused_request_falls_back_to_the_merge_idle_gate_and_force_fires",
+    "scripts/tests/test_merge_pytest_n_ab_switch.py:test_an_unconnectable_port_is_refused_before_the_landing[65536]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestItemsPerPassedDeepRound:test_a_window_with_no_passed_deep_round_has_no_items_signal",
+    "tests/scripts/test_scripts_checkout_binding.py:test_binding_beats_a_decoy_the_environment_resolves[bound]",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_setup_host_parses_cleanly",
+    "scripts/tests/test_check_trickle_health_liveness.py:test_a_fresh_run_that_reached_no_verdict_is_not_alive[crash-or-unresolved]",
+    "tests/scripts/test_setup_host_probe_pipelines.py:test_section_2_still_times_out_when_the_producer_says_nothing",
+    "scripts/tests/test_enable_laptop_persistent_worktree.py:test_check_mode_prints_intended_diff_without_mutating[--check]",
+    "scripts/tests/test_merge_queue_landing.py:test_a_submit_that_settled_as_landed_lands_without_polling[done]",
+    "scripts/tests/test_fused_memory_memory_eval_wrapper.py:test_an_unresolvable_uv_exits_127_with_an_error_line",
+    "scripts/tests/test_build_cache_store.py:TestHostConfig:test_unset_values_are_kept_from_the_existing_file",
+    "scripts/tests/test_suite_census_evidence.py:TestPytestEvidence:test_a_function_or_class_its_file_does_not_define_is_unresolved",
+    "scripts/tests/test_restart_orchestrator.py:test_prints_new_main_pid_on_fresh_restart",
+    "scripts/tests/test_routing_throughput.py:test_the_same_options_give_an_identical_report",
+    "scripts/tests/test_restart_all_orchestrators.py:test_unit_that_stops_heartbeating_mid_defer_proceeds_after_a_nonzero_grace_elapses",
+    "tests/scripts/test_script_probe_pipelines.py:test_export_skips_the_flush_when_the_listing_omits_falkordb",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_sweep_that_only_repolls_the_same_verdict_is_reported_as_stalled",
+    "scripts/tests/test_audit_combine_gate_marker_loss.py:test_main_exit_0_when_live_findings_are_only_informational",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_stops_the_containers_when_the_listing_exits_nonzero",
+    "scripts/tests/test_migrate_transcript_archive_gunzip.py:test_cli_stdout_is_pure_json",
+    "scripts/tests/test_install_transcript_check_timer.py:test_install_copies_templates_and_enables_timer",
+    "scripts/tests/test_sitting_fleet_state.py:TestQueryFailureIsUnreadableNotZero:test_a_query_over_drifted_columns_is_unreadable_not_zero[landed]",
+    "tests/scripts/test_setup_host_user_timers.py:test_site_warns_on_a_tagged_unarmed_report_and_reprints_it",
+    "scripts/tests/test_effort_experiment_look.py:test_a_planted_cut_at_week_2_is_a_gain_with_the_readouts_json_line",
+    "scripts/tests/test_restart_all_orchestrators.py:test_force_restarts_busy_unit_when_grace_is_zero",
+    "scripts/tests/test_flag_marker_check_wrapper.py:test_wrapper_fails_loud_when_uv_cannot_be_resolved",
+    "tests/scripts/test_check_network_exposure.py:test_run_names_an_exposed_socket_port_its_address_and_owner",
+    "scripts/tests/test_audit_delivered_checks.py:TestStalePaths:test_an_unanswerable_classifier_is_counted_never_read_as_clean",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckVectors:test_non_utf8_guard_output_is_unavailable_not_drift",
+    "scripts/tests/test_build_cache_store.py:TestPrune:test_systemctl_failure_exits_one_and_removes_nothing",
+    "scripts/tests/test_fused_memory_memory_eval_wrapper.py:test_the_runner_sees_the_service_environment",
+    "scripts/tests/test_legibility_census.py:test_main_names_the_dry_run_payloads_after_the_allocated_basename",
+    "scripts/tests/test_lms_ctl.py:test_installer_does_not_remove_a_dropin_it_does_not_own",
+    "scripts/tests/test_install_load_sampler.py:test_the_verified_db_follows_the_unit_not_the_invoking_shell",
+    "scripts/tests/test_install_trickle_health_timer.py:test_install_copies_templates_and_enables_timer",
+    "scripts/tests/test_exception_register.py:test_the_report_tabulates_inline_sites_by_kind_and_code_and_by_file",
+    "scripts/tests/test_install_load_sampler.py:test_an_absent_db_fails_the_row_check_naming_the_path",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_health_reports_pong_on_a_clean_ping",
+    "scripts/tests/test_install_trickle_timer.py:test_install_fails_when_self_verify_omits_timer",
+    "scripts/tests/test_drain_check.py:test_cli_fresh_window_defaults_to_120",
+    "scripts/tests/test_declared_files_remap_wrapper.py:test_the_default_prefix_is_uv_run_no_sync_on_the_shared_project",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_wait_reports_healthy_when_the_ping_exits_nonzero",
+    "scripts/tests/test_install_flag_marker_sweep_timer.py:test_installed_service_unit_carries_explicit_path_for_boot_catchup",
+    "scripts/tests/test_routing_throughput.py:test_a_planted_cost_rise_is_an_interval_wholly_below_1",
+    "scripts/tests/test_build_cache_store.py:TestHostConfig:test_invalid_input_writes_no_file[control-character-in-password]",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_missing_deliverable_refuses_before_touching_the_host[scripts/prune-unconsulted-target.sh]",
+    "tests/scripts/test_restart_all_orchestrators.py:test_release_refuses_to_delete_a_lease_recorded_under_another_pid",
+    "scripts/tests/test_link_heal_sweep_wrapper.py:test_an_unresolvable_uv_exits_127_with_an_error_line",
+    "scripts/tests/test_exception_register.py:test_scenario_14_a_policy_naming_no_table_row_is_one_violation_line[declaration-default-tests/test_decl.py:2-pkg.x-forms0]",
+    "scripts/tests/test_audit_wiped_metadata_files.py:test_main_json_flag_emits_parseable_json",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestSameRunnerP90Ratio:test_a_zero_same_runner_baseline_gives_no_ratio",
+    "scripts/tests/test_build_cache_store.py:TestHostConfig:test_check_rejects_a_value_that_write_refuses",
+    "scripts/tests/test_install_exception_owner_sweep_timer.py:test_a_failed_sweep_is_narrated_and_still_exits_zero",
+    "scripts/tests/test_gc_agent_transcripts.py:test_cli_age_enabled_bind_keeps_the_window_truncation_wording",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestOptionAAcceptance:test_stricter_parser_demanding_a_candidate_id_also_passes",
+    "scripts/tests/test_install_load_sampler.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "scripts/tests/test_deploy_w11_lane_lifecycle.py:test_check_and_dry_run_preview_without_mutating[--dry-run]",
+    "scripts/tests/test_install_exception_owner_sweep_timer.py:test_the_wrapper_runs_the_sweep_on_its_repo",
+    "scripts/tests/test_audit_manifest_descriptor_drift.py:test_unvalidatable_task_entry_is_coverage_and_is_NAMED[bad_entry2-grep entry missing expect]",
+    "scripts/tests/test_audit_manifest_descriptor_drift_label_binding.py:test_the_derived_sidecar_is_resolved_against_the_root_as_the_stamper_does[absolute-in-root]",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_parity_verdict_classifies[tagged-127-finding]",
+    "scripts/tests/test_install_return_brief_timer.py:test_install_does_not_kick_an_immediate_run",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_does_not_run_the_check_when_health_never_comes_up",
+    "scripts/tests/test_routing_experiment_arm.py:test_units_naming_no_unit_fails_before_the_readout",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestWindowEdges:test_rows_after_now_are_outside_the_window",
+    "scripts/tests/test_inline_suppression_classify.py:test_a_marker_that_does_not_parse_is_a_violation_naming_its_comment",
+    "tests/scripts/test_spawn_claude.py:test_spawn_fail_soft_skips_result_handback_when_registry_faults",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestItemAttributedFailures:test_a_failed_tip_is_item_attributed_only_by_its_dispatchers_solo_failure[solo-failure-past-horizon]",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_every_parity_call_site_refuses_a_status_the_checker_did_not_produce[L1248-check_fused_memory_unit_parity.py]",
+    "tests/scripts/test_review_all_program_sitting_answers.py:test_a_key_and_letter_are_read_in_either_case[letter-lower]",
+    "scripts/tests/test_restamp_degenerate_branch_bases.py:test_the_report_counts_every_reason_and_lists_the_eligible_ids",
+    "scripts/tests/test_audit_combine_gate_marker_loss.py:test_main_single_root_project_id_emits_no_multi_root_warning",
+    "scripts/tests/test_task_verify_lanes_roster.py:TestSet:test_an_unknown_project_writes_nothing",
+    "tests/scripts/test_orchestrator_watchdog_module_removal.py:test_removed_watched_module_is_reported_with_its_landing_time[shared-delete]",
+    "scripts/tests/test_audit_manifest_descriptor_drift_signal_binding.py:test_a_signal_leaf_naming_the_sidecars_prd_in_any_dashboard_spelling_is_no_row[prd_ref-only]",
+    "scripts/tests/test_routing_experiment_arm.py:test_malformed_unit_fails_naming_it_before_the_readout[/srv/exp-b:80x]",
+    "scripts/tests/test_deploy_w5_recon_reliability.py:test_apply_confirms_recon_serving_when_journalctl_is_sigpiped_after_the_marker",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_composes_with_drain_in_either_order[rebind-first]",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "scripts/tests/test_install_memory_metadata_coverage_census_timer.py:test_install_copies_both_units_and_enables_the_timer",
+    "scripts/tests/test_suite_census_evidence.py:TestPytestEvidence:test_test_id_is_the_repo_relative_function",
+    "tests/scripts/test_source_measures.py:TestMeasurementDomainFailsHard:test_a_malformed_member_list_is_refused_by_name[duplicate-member]",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_stops_then_starts_instead_of_restarting",
+    "scripts/tests/test_build_cache_store.py:TestHostConfig:test_invalid_input_writes_no_file[quote-in-password]",
+    "scripts/tests/test_check_memory_metadata_census_reporting.py:test_unreadable_history_fails_loud_naming_path[stamp-missing]",
+    "scripts/tests/test_unit_started_after_landing.py:test_a_unit_started_before_or_in_the_landing_second_is_not_yet[same-second]",
+    "scripts/tests/test_audit_manifest_descriptor_drift_signal_binding.py:test_signal_leaf_counters_sum_across_sidecars",
+    "scripts/tests/test_merge_queue_landing.py:test_two_spellings_of_one_path_are_refused[dot_segment]",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckCorpus:test_gitlink_is_excluded_from_the_sweep",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_section_4_missing_renderer_leaves_the_unit_alone",
+    "scripts/tests/test_merge_queue_landing.py:test_a_landing_the_checkout_never_synced_is_refused",
+    "scripts/tests/test_check_transcript_check_liveness.py:test_unparseable_timestamp_exits_nonzero",
+    "scripts/tests/test_audit_wiped_metadata_files.py:test_main_audits_an_event_log_whose_sort_spills_when_no_file_can_be_written",
+    "scripts/tests/test_check_trickle_progress.py:test_the_barren_verdict_fires_once_the_streak_reaches_the_threshold[4-5-False]",
+    "scripts/tests/test_check_write_triage_attach_consumption.py:TestThePassNamesItsBranch:test_a_fail_names_no_branch",
+    "scripts/tests/test_flip_reify_gate_exclude_heavy.py:test_apply_commits_despite_failing_precommit_hook",
+    "scripts/tests/test_restart_all_orchestrators.py:test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_rest",
+    "scripts/tests/test_check_trickle_liveness.py:test_failed_run_exits_nonzero",
+    "scripts/tests/test_check_build_cache_in_service.py:TestDegraded:test_latest_local_fallback_is_degraded_despite_healthy_history",
+    "tests/scripts/test_source_measures.py:TestHeadCommit:test_a_subdirectory_of_the_work_tree_is_refused",
+    "scripts/tests/test_flag_marker_check_wrapper.py:test_wrapper_propagates_nonzero_exit",
+    "scripts/tests/test_check_memory_metadata_census_reporting.py:test_bad_arguments_exit_nonzero_with_usage_before_probing[infinite]",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_wrapper_that_lost_a_host_fact_is_refused_untouched[ EXIT rc=]",
+    "tests/scripts/test_recovery_archive_wiring.py:test_verify_passes_when_every_pinned_dump_checks_out",
+    "scripts/tests/test_restart_fused_memory.py:test_default_proceeds_after_cap",
+    "scripts/tests/test_restamp_degenerate_branch_bases.py:test_a_branch_with_no_recorded_base_on_main_is_eligible",
+    "tests/scripts/test_quality_metrics_snapshot.py:test_importing_the_snapshot_never_loads_the_ratchet",
+    "scripts/tests/test_merge_queue_landing_cli.py:test_a_deploy_the_status_poll_finds_landed_reports_its_merge",
+    "scripts/tests/test_routing_experiment_arm.py:test_reload_and_flip_record_cover_exactly_the_validated_units[ ]",
+    "tests/scripts/test_restart_all_orchestrators.py:test_unit_never_fresh_through_grace_still_fails",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_8_greenfield_installs_the_single_root_default",
+    "scripts/tests/test_install_quality_snapshot_timer.py:test_install_copies_the_units_writes_the_root_file_and_enables_the_instance",
+    "scripts/tests/test_user_timers.py:test_arm_runs_the_one_unarmed_timers_installer_and_rereads_it_armed",
+    "tests/scripts/test_review_all_program_sitting_render.py:test_a_recommendation_the_lead_changed_says_so_with_its_reason",
+    "scripts/tests/test_flag_marker_sweep_wrapper.py:test_wrapper_resolves_uv_after_sourcing_dotenv_so_env_can_supply_uv_bin",
+    "tests/scripts/test_source_measures.py:TestMeasurementDomainFailsHard:test_a_refused_member_list_carries_the_checkout_readers_reason[empty-string-member]",
+    "scripts/tests/test_scan_task_toolcall_leaks.py:test_cli_no_resolvable_db_exits_2",
+    "scripts/tests/test_remove_lms_dropin_wrapper.py:test_selftest_surfaces_script_under_test_output",
+    "tests/scripts/test_check_lock_charter_drift.py:TestMainCli:test_returns_the_reports_exit_code_on_ok",
+    "scripts/tests/test_check_transcript_check_liveness.py:test_abnormal_result_exits_nonzero",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_wrapper_refuses_to_run_either_half_when_uv_cannot_be_resolved",
+    "scripts/tests/test_install_reclaim_orphaned_worktrees_timer.py:test_install_copies_units_enables_timer_and_kicks_drain",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_judges_the_export_not_a_destination_with_its_own_newer_manifest",
+    "scripts/tests/test_locate_session_transcript.py:test_a_miss_names_the_home_cli_projects_root_too",
+    "scripts/tests/test_allowance_reserve_report.py:TestReportStates:test_a_process_started_before_the_reported_weeks_is_active",
+    "scripts/tests/test_merge_deep_set_cap.py:test_a_malformed_invocation_is_refused_with_its_own_tag[two_arguments]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_lease_is_held_mid_sweep_and_names_the_sweeps_own_pid",
+    "scripts/tests/test_install_quality_snapshot_timer.py:test_a_root_with_no_main_commit_is_refused_before_anything_is_installed[checkout-without-main]",
+    "scripts/tests/test_sitting_apply.py:TestDecisionItems:test_a_second_decision_on_one_escalation_closes_its_record_and_the_escalation_resolves_once",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckVectors:test_present_but_failing_guard_is_unavailable_not_ok_and_not_drift",
+    "scripts/tests/test_build_cache_store.py:TestHostConfig:test_invalid_input_writes_no_file[unknown-policy]",
+    "scripts/tests/test_script_virtual_clock.py:test_sleep_advances_the_virtual_clock_by_its_argument",
+    "scripts/tests/test_legibility_nightly.py:TestRunNightlyLedgersCodedSessions:test_a_night_that_did_not_land_its_coding_ledgers_nothing[commit]",
+    "scripts/tests/test_return_brief_wrapper.py:test_always_exits_zero_and_reports_the_real_codes[1]",
+    "tests/scripts/test_review_all_program_triage.py:test_a_hand_edited_breach_stops_every_reader",
+    "scripts/tests/test_install_trickle_timer.py:test_install_copies_templates_and_enables_timer",
+    "scripts/tests/test_inline_suppression_ratchet.py:test_a_disposition_does_not_rescue_a_marker_no_tool_reads[a = 1  # noqa: PLC0415  # debt: task 5601\\n]",
+    "tests/scripts/test_restart_all_orchestrators.py:test_the_uuid_token_survives_the_stamp_byte_for_byte",
+    "scripts/tests/test_link_heal_sweep_wrapper.py:test_the_command_exit_status_is_the_wrapper_exit_status[1]",
+    "scripts/tests/test_merge_queue_landing_cli.py:test_a_submit_whose_reply_was_lost_is_reported_in_flight",
+    "scripts/tests/test_verify_host_hygiene.py:test_task_store_appearing_mid_run_blocks_the_removal",
+    "scripts/tests/test_legibility_unlanded.py:test_roll_back_returns_incomplete_when_git_hangs",
+    "scripts/tests/test_install_trickle_timer.py:test_install_removes_only_the_named_dropin",
+    "scripts/tests/test_laptop_battery_guard.py:TestCliQuiet:test_not_discharging_takes_no_action[Not charging-3]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestWindowBoundsMeetTheWritersStamp:test_an_emitted_row_meets_the_bounds_exactly[stamped-just-inside-the-cutoff]",
+    "scripts/tests/test_legibility_nightly.py:test_run_nightly_persists_a_corrections_only_night",
+    "scripts/tests/test_check_transcript_check_liveness.py:test_exit_status_two_exits_nonzero",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_the_preflight_imports_the_sweep_exactly_as_the_wrapper_runs_it",
+    "tests/scripts/test_setup_host_user_timers.py:test_site_fails_when_the_script_is_missing",
+    "scripts/tests/test_reclaim_orphaned_worktrees.py:test_list_returns_only_parkings_under_root_with_parsed_fields",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_installer_installs_a_socket_unit_under_its_own_name_and_enables_it",
+    "scripts/tests/test_user_timers.py:test_all_armed_exits_zero_listing_each_unit_and_a_count",
+    "tests/scripts/test_script_probe_pipelines.py:test_verify_reports_ping_ok_when_the_reply_is_sigpiped",
+    "tests/scripts/test_review_all_program_triage.py:test_a_refused_draft_writes_nothing_and_names_the_row[twin naming nothing recorded]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestMinimumSample:test_pooled_n_below_the_minimum_is_insufficient_signal[7-pooled]",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_parity_verdict_classifies[imposter-missing-script-2]",
+    "scripts/tests/test_inline_suppression_ratchet.py:test_renaming_and_splitting_a_file_of_grandfathered_markers_is_green",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_a_failed_sweep_is_narrated_still_alarmed_on_and_exits_zero",
+    "scripts/tests/test_restart_all_orchestrators.py:test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart[fractional-only]",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_check_fails_on_an_installed_wrapper_that_ignores_gate_bin",
+    "scripts/tests/test_flag_marker_check_wrapper.py:test_wrapper_resolves_uv_from_home_local_bin_when_path_omits_it",
+    "scripts/tests/test_legibility_nightly.py:test_git_status_changed_detects_dirty_codebook",
+    "tests/scripts/test_check_network_exposure.py:test_cli_missing_script_exits_2_without_the_tag",
+    "tests/scripts/test_setup_host_client_feed_unit.py:test_a_refused_render_leaves_the_installed_units_alone_and_the_bootstrap_running",
+    "scripts/tests/test_lms_ctl.py:test_an_injected_inventory_is_the_callers_own_pairing",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSessionUntil:test_a_child_that_exits_first_is_reported_as_completed",
+    "scripts/tests/test_sitting_return_brief.py:TestSections:test_the_host_block_then_the_six_mandated_sections_in_order_as_level_two_headings",
+    "scripts/tests/test_reclaim_orphaned_worktrees.py:test_cli_symlinked_repo_behaves_exactly_like_the_direct_path_run",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_the_wrapper_journals_the_report_line",
+    "scripts/tests/test_build_cache_store.py:TestHostConfig:test_invalid_input_writes_no_file[no-password]",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_wrapper_resolves_uv_only_for_the_half_without_a_seam[COVERAGE_CENSUS_CMD-fake-census-expected_whos0]",
+    "scripts/tests/test_check_memory_metadata_census_reporting.py:test_last_run_just_outside_window_fails",
+    "scripts/tests/test_restart_fused_memory.py:test_drain_signals_sigusr1_and_waits_for_marker",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestPooledStores:test_a_missing_store_is_a_usage_fault[missing-first]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_later_units_admission_is_not_halted_while_an_earlier_units_verify_is_awaited",
+    "scripts/tests/test_restart_all_orchestrators.py:test_the_per_unit_verify_wait_cap_holds_when_every_interpreter_start_is_starved",
+    "tests/scripts/test_review_all_program_clerk_batch.py:test_re_ingesting_a_result_names_each_id_as_already_recorded",
+    "scripts/tests/test_flip_reify_gate_exclude_heavy.py:test_rejects_unknown_argument",
+    "scripts/tests/test_lms_ctl.py:test_installer_fails_when_the_effective_workingdirectory_is_elsewhere",
+    "tests/scripts/test_lock_charter_drift_heal.py:TestMain:test_done_when_two_runs_over_a_divergent_sibling_file_exactly_one_task",
+    "scripts/tests/test_legibility_unlanded.py:test_commit_only_reports_a_no_op_without_retrying",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_the_census_measures_a_linked_worktree_at_mains_tip",
+    "scripts/tests/test_check_task_verify_lanes_in_service.py:TestNotYet:test_the_latest_record_has_lanes_off",
+    "scripts/tests/test_audit_delivered_checks.py:test_load_manifest_checks_carries_sidecar_path_capabilities",
+    "scripts/tests/test_reclaim_orphaned_worktrees.py:test_reclaim_dry_run_removes_and_commits_nothing",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_section_4_restarts_when_the_render_succeeded_and_env_exists",
+    "scripts/tests/test_legibility_session_runner.py:test_a_successful_verdict_quoting_a_cap_banner_is_a_verdict",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_gate_reports_drift_when_a_required_directive_is_missing",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestPooledStores:test_metrics_pool_across_repeated_runs_db",
+    "scripts/tests/test_recon_busy_check.py:test_cli_busy_prints_word_then_one_detail_line_per_cycle",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_the_default_prefix_runs_the_resolved_uv"
+   ],
+   "only_user_secs": 568.881,
+   "user_families": [
+    [
+     "~/.local/npm-global/bin [absent]",
+     409,
+     1262.9330000000002,
+     276
+    ],
+    [
+     "~/Android [absent]",
+     409,
+     1262.9330000000002,
+     276
+    ],
+    [
+     "~/.local/share/vite-plus [absent]",
+     409,
+     1262.9330000000002,
+     276
+    ],
+    [
+     "~/.cargo [absent]",
+     409,
+     1262.9330000000002,
+     276
+    ],
+    [
+     "~/bin [absent]",
+     409,
+     1262.9330000000002,
+     276
+    ],
+    [
+     "<main-checkout>/",
+     388,
+     918.6399999999999,
+     273
+    ],
+    [
+     "~/.local/bin/bash [absent]",
+     343,
+     1104.9560000000004,
+     234
+    ],
+    [
+     "~/.local/lib/python313.zip [absent]",
+     265,
+     901.4920000000008,
+     154
+    ],
+    [
+     "~/.local/share/lib [absent]",
+     265,
+     901.4920000000008,
+     154
+    ],
+    [
+     "~/lib [absent]",
+     265,
+     901.4920000000008,
+     154
+    ],
+    [
+     "~/.local/share/uv [absent]",
+     265,
+     901.4920000000008,
+     154
+    ],
+    [
+     "/home/lib [absent]",
+     265,
+     901.4920000000008,
+     154
+    ],
+    [
+     "/etc/gitconfig [absent]",
+     223,
+     636.1510000000001,
+     139
+    ],
+    [
+     "~/.gitconfig",
+     220,
+     575.741,
+     137
+    ],
+    [
+     "~/.config/git/config [absent]",
+     220,
+     575.741,
+     137
+    ],
+    [
+     "~/.local/bin/dirname [absent]",
+     214,
+     880.0090000000001,
+     116
+    ],
+    [
+     "/selinux [absent]",
+     204,
+     978.1450000000004,
+     101
+    ],
+    [
+     "/etc/selinux [absent]",
+     204,
+     978.1450000000004,
+     101
+    ],
+    [
+     "/etc/gitattributes [absent]",
+     181,
+     431.63299999999975,
+     115
+    ],
+    [
+     "~/.config/git/attributes [absent]",
+     180,
+     430.7949999999998,
+     114
+    ],
+    [
+     "~/.config/git/ignore",
+     179,
+     413.38199999999983,
+     112
+    ],
+    [
+     "~/.local/bin/python3 [absent]",
+     148,
+     436.19999999999976,
+     113
+    ],
+    [
+     "~/.local/lib/python3.12 [absent]",
+     135,
+     514.0519999999998,
+     87
+    ],
+    [
+     "~/.local/bin/grep [absent]",
+     124,
+     333.28,
+     90
+    ],
+    [
+     "~/.local/bin/rm [absent]",
+     120,
+     772.2500000000001,
+     34
+    ],
+    [
+     "~/.local/bin/mktemp [absent]",
+     118,
+     770.9250000000002,
+     37
+    ],
+    [
+     "~/.local/bin/mkdir [absent]",
+     107,
+     444.5519999999997,
+     89
+    ],
+    [
+     "~/.local/bin/git [absent]",
+     84,
+     334.21299999999997,
+     31
+    ],
+    [
+     "~/.local/bin/date [absent]",
+     77,
+     452.532,
+     23
+    ],
+    [
+     "~/.local/bin/mv [absent]",
+     71,
+     560.2239999999999,
+     31
+    ],
+    [
+     "~/.local/bin/cp [absent]",
+     61,
+     118.739,
+     43
+    ],
+    [
+     "~/.local/bin/awk [absent]",
+     54,
+     382.78699999999986,
+     27
+    ],
+    [
+     "~/.local/bin/cat [absent]",
+     47,
+     391.96299999999997,
+     6
+    ],
+    [
+     "~/.local",
+     45,
+     382.9099999999999,
+     24
+    ],
+    [
+     "~/.local/share",
+     45,
+     382.9099999999999,
+     24
+    ],
+    [
+     "~/.local/bin/sleep [absent]",
+     45,
+     329.998,
+     20
+    ],
+    [
+     "~/.local/share/uv",
+     44,
+     323.84499999999997,
+     24
+    ],
+    [
+     "~/.local/bin/cut [absent]",
+     37,
+     174.63899999999998,
+     36
+    ],
+    [
+     "~/.local/bin/sed [absent]",
+     34,
+     94.65,
+     5
+    ],
+    [
+     "~/.local/bin/wmctrl [absent]",
+     31,
+     233.34599999999998,
+     0
+    ]
+   ],
+   "platform_entries": [
+    [
+     "/etc/ld.so.cache",
+     652
+    ],
+    [
+     "/lib",
+     652
+    ],
+    [
+     "/etc/ld.so.preload",
+     652
+    ],
+    [
+     "/usr/lib/locale",
+     641
+    ],
+    [
+     "/usr/bin",
+     555
+    ],
+    [
+     "/usr/lib/x86_64-linux-gnu",
+     528
+    ],
+    [
+     "/etc/localtime",
+     517
+    ],
+    [
+     "/usr/share/locale",
+     462
+    ],
+    [
+     "/usr/local/bin",
+     414
+    ],
+    [
+     "/usr/local/sbin",
+     409
+    ],
+    [
+     "/usr/local/cuda-12.6",
+     409
+    ],
+    [
+     "/usr/sbin",
+     409
+    ],
+    [
+     "/usr/share/locale-langpack",
+     371
+    ],
+    [
+     "/usr/share/git-core",
+     200
+    ],
+    [
+     "/usr/local/lib",
+     189
+    ],
+    [
+     "/usr/pyvenv.cfg",
+     181
+    ],
+    [
+     "/usr/lib/python3.12",
+     181
+    ],
+    [
+     "/usr/lib/python312.zip",
+     181
+    ],
+    [
+     "/usr/lib/python3",
+     181
+    ],
+    [
+     "/usr/lib",
+     181
+    ],
+    [
+     "/usr/lib/git-core",
+     158
+    ],
+    [
+     "/etc/ssl",
+     114
+    ],
+    [
+     "/etc/nsswitch.conf",
+     79
+    ],
+    [
+     "/usr/lib/ssl",
+     65
+    ],
+    [
+     "/etc/passwd",
+     55
+    ],
+    [
+     "/usr/share/zoneinfo",
+     51
+    ],
+    [
+     "/etc/hosts",
+     30
+    ],
+    [
+     "/etc/resolv.conf",
+     30
+    ],
+    [
+     "/etc/host.conf",
+     30
+    ],
+    [
+     "/usr/lib/glibc-hwcaps",
+     27
+    ],
+    [
+     "/usr/lib/libnuma.so",
+     27
+    ],
+    [
+     "/etc/group",
+     25
+    ],
+    [
+     "/bin",
+     24
+    ],
+    [
+     "/etc/mime.types",
+     8
+    ],
+    [
+     "/usr/local/etc",
+     8
+    ],
+    [
+     "/etc/gai.conf",
+     7
+    ],
+    [
+     "/usr/share/mime",
+     6
+    ],
+    [
+     "/usr/local/share",
+     6
+    ],
+    [
+     "/usr",
+     3
+    ],
+    [
+     "/usr/share",
+     2
+    ],
+    [
+     "/etc/os-release",
+     2
+    ],
+    [
+     "/etc",
+     2
+    ],
+    [
+     "/lib64",
+     2
+    ],
+    [
+     "/sbin",
+     1
+    ],
+    [
+     "/usr/games",
+     1
+    ],
+    [
+     "/usr/local/games",
+     1
+    ],
+    [
+     "/usr/local",
+     1
+    ],
+    [
+     "/usr/share/terminfo",
+     1
+    ],
+    [
+     "/etc/terminfo",
+     1
+    ]
+   ]
+  },
+  "tracked_per_test": {
+   "n": 655,
+   "zero": 210,
+   "median": 2,
+   "p90": 26,
+   "p99": 118,
+   "max": 5687,
+   "over50": 28
+  },
+  "over50": [
+   [
+    5687,
+    "tests/scripts/test_hook_module_checks.py:test_every_real_screen_unit_collects_its_node_ids",
+    [
+     "bash",
+     "git",
+     "python",
+     "uv"
+    ]
+   ],
+   [
+    1973,
+    "scripts/tests/test_audit_manifest_descriptor_drift_measured_corpus.py:test_identifier_anchor_names_a_definition_inside_its_certified_suite[2906-enforcement-matrix-suite-exists]",
+    [
+     "git"
+    ]
+   ],
+   [
+    759,
+    "scripts/tests/test_lms_marker_contract.py:test_the_delivered_check_grep_finds_exactly_this_tasks_files",
+    [
+     "git"
+    ]
+   ],
+   [
+    120,
+    "scripts/tests/test_install_laptop_task_verify_lanes.py:test_no_ssh_call_touches_a_unit",
+    [
+     "awk",
+     "base64",
+     "basename",
+     "bash",
+     "cat",
+     "cmp",
+     "comm",
+     "dirname",
+     "dpkg-query",
+     "echo",
+     "fake-ssh",
+     "findmnt"
+    ]
+   ],
+   [
+    120,
+    "scripts/tests/test_install_laptop_task_verify_lanes.py:TestApply:test_a_second_apply_changes_nothing",
+    [
+     "awk",
+     "base64",
+     "basename",
+     "bash",
+     "cat",
+     "cmp",
+     "comm",
+     "dirname",
+     "dpkg-query",
+     "echo",
+     "fake-ssh",
+     "findmnt"
+    ]
+   ],
+   [
+    118,
+    "scripts/tests/test_provision_verify_host.py:test_a_dry_run_names_each_step_and_touches_nothing",
+    [
+     "awk",
+     "bash",
+     "comm",
+     "dirname",
+     "dpkg-query",
+     "echo",
+     "locale",
+     "mktemp",
+     "node",
+     "provision_verify_host.sh",
+     "python",
+     "rm"
+    ]
+   ],
+   [
+    118,
+    "scripts/tests/test_provision_verify_host.py:TestSyncConfig:test_an_unchanged_render_is_not_rewritten",
+    [
+     "awk",
+     "base64",
+     "basename",
+     "bash",
+     "cat",
+     "cmp",
+     "comm",
+     "dirname",
+     "dpkg-query",
+     "echo",
+     "fake-ssh",
+     "hostname"
+    ]
+   ],
+   [
+    118,
+    "scripts/tests/test_check_verify_host.py:test_the_text_table_has_a_header_and_one_line_per_requirement",
+    [
+     "bash",
+     "date",
+     "dirname",
+     "dpkg-query",
+     "echo",
+     "fake-ssh",
+     "flock",
+     "git",
+     "ld-linux-x86-64.so.2",
+     "locale",
+     "loginctl",
+     "mkdir"
+    ]
+   ],
+   [
+    118,
+    "scripts/tests/test_check_verify_host.py:test_a_malformed_roster_exits_2_rather_than_reporting_no_hosts",
+    [
+     "dpkg-query",
+     "git",
+     "locale",
+     "node",
+     "python",
+     "timedatectl",
+     "uv"
+    ]
+   ],
+   [
+    117,
+    "scripts/tests/test_verify_host_contract.py:TestTheRenderedWrapper:test_it_puts_the_dispatchers_tool_path_first",
+    [
+     "date",
+     "dirname",
+     "dpkg-query",
+     "env",
+     "locale",
+     "mkdir",
+     "node",
+     "python",
+     "stat",
+     "tee",
+     "timedatectl",
+     "uv"
+    ]
+   ],
+   [
+    117,
+    "scripts/tests/test_verify_host_contract.py:TestTheRenderedWrapper:test_a_log_under_four_mib_keeps_growing",
+    [
+     "date",
+     "dirname",
+     "dpkg-query",
+     "locale",
+     "mkdir",
+     "node",
+     "orchestrator",
+     "python",
+     "stat",
+     "tee",
+     "timedatectl",
+     "uv"
+    ]
+   ],
+   [
+    117,
+    "scripts/tests/test_provision_verify_host.py:TestRefusals:test_a_usage_error_exits_2[no_host]",
+    [
+     "awk",
+     "basename",
+     "bash",
+     "comm",
+     "dirname",
+     "echo",
+     "provision_verify_host.sh",
+     "python",
+     "sort",
+     "xargs"
+    ]
+   ],
+   [
+    116,
+    "scripts/tests/test_verify_host_contract.py:TestRenderRefuses:test_a_host_config_main_branch_that_is_not_a_branch_name[branch_not_a_string]",
+    [
+     "python"
+    ]
+   ],
+   [
+    91,
+    "tests/scripts/test_hook_module_checks.py:test_the_real_tree_maps_each_red_main_episode_file[retired-wiring-sweep-2026-11-17]",
+    [
+     "python"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_timer.py:test_install_removes_only_the_named_dropin",
+    [
+     "bash",
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "rm",
+     "rmdir",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_timer.py:test_install_fails_when_self_verify_omits_timer",
+    [
+     "bash",
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_timer.py:test_install_copies_templates_and_enables_timer",
+    [
+     "bash",
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_health_timer.py:test_install_fails_when_self_verify_omits_timer",
+    [
+     "bash",
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_health_timer.py:test_install_copies_templates_and_enables_timer",
+    [
+     "bash",
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_transcript_check_timer.py:test_install_fails_when_self_verify_omits_timer",
+    [
+     "bash",
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_transcript_check_timer.py:test_install_copies_templates_and_enables_timer",
+    [
+     "bash",
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_nothing_to_check_is_an_empty_listing[non-py-non-screen]",
+    [
+     "python"
+    ]
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_an_invalid_reader_map_cannot_list[readers-not-a-list]",
+    [
+     "python"
+    ]
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_an_invalid_manifest_cannot_list_a_triggered_screen[unknown-entry-key]",
+    [
+     "python"
+    ]
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_a_staged_path_an_entry_names_lists_its_reader_unit_scoped_to_the_node_ids",
+    [
+     "python"
+    ]
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_a_dependency_module_type_checks_every_module[shared]",
+    [
+     "python"
+    ]
+   ],
+   [
+    53,
+    "scripts/tests/test_audit_manifest_descriptor_drift_report_cli.py:test_main_project_root_is_repeatable",
+    [
+     "git",
+     "python"
+    ]
+   ],
+   [
+    53,
+    "scripts/tests/test_audit_manifest_descriptor_drift_report_cli.py:test_main_discovery_failure_exits_1_whatever_the_unbound_list_holds",
+    [
+     "git",
+     "python"
+    ]
+   ]
+  ],
+  "net_top": [
+   [
+    [
+     "net_unix_nscd",
+     "unix:/var/run/nscd/socket"
+    ],
+    79
+   ],
+   [
+    [
+     "net_loopback",
+     "AF_INET:127.0.0.1:<port>"
+    ],
+    69
+   ],
+   [
+    [
+     "net_unix",
+     "unix:@/tmp/.X11-unix/X0"
+    ],
+    45
+   ],
+   [
+    [
+     "net_unix",
+     "unix:/run/dbus/system_bus_socket"
+    ],
+    10
+   ],
+   [
+    [
+     "net_loopback",
+     "AF_INET:127.0.0.53:<port>"
+    ],
+    7
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET6:2606:4700::6810:d483:0"
+    ],
+    7
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET6:2606:4700::6810:d583:0"
+    ],
+    7
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET:104.16.212.131:0"
+    ],
+    7
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET:104.16.213.131:0"
+    ],
+    7
+   ],
+   [
+    [
+     "net_other_family",
+     "AF_UNSPEC"
+    ],
+    7
+   ],
+   [
+    [
+     "net_loopback",
+     "AF_INET:127.0.0.2:<port>"
+    ],
+    7
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET6:2606:4700::6810:d483:443"
+    ],
+    5
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET6:2606:4700::6810:d583:443"
+    ],
+    2
+   ],
+   [
+    [
+     "net_unix",
+     "unix:/run/systemd/journal/stdout"
+    ],
+    2
+   ]
+  ],
+  "tests_writing_repo": 0
+ },
+ "interpose": {
+  "outcomes": {
+   "passed": 654,
+   "failure": 1,
+   "skipped": 1
+  },
+  "user": 474.88,
+  "sys": 112.21,
+  "wall": 902.73,
+  "tests": 656,
+  "cpu_ratio_vs_plain": 0.9563283922462943,
+  "outcome_diffs": [
+   [
+    "scripts/tests/test_audit_wiped_metadata_files.py:test_main_audits_an_event_log_whose_sort_spills_when_no_file_can_be_written",
+    "passed",
+    "failure"
+   ]
+  ],
+  "spawn_counts": {
+   "tests": 655,
+   "spawns": 2661,
+   "wrapped": 2661,
+   "missing": 2,
+   "unended_teardown": 0,
+   "root_unexited_teardown": 0,
+   "unended_session_end": 0,
+   "unwrapped_routes": {}
+  },
+  "only_user_absent": [],
+  "q3": {
+   "touched": {
+    "tracked_dir_probe": 644,
+    "temp": 639,
+    "platform": 593,
+    "user_or_other_checkout": 649,
+    "kernel": 637,
+    "tracked_file": 444,
+    "net_unix": 57,
+    "toolchain": 267,
+    "checkout_ancestor": 322,
+    "tracked_dir_listing": 359,
+    "net_other": 7,
+    "repo_untracked": 230,
+    "tool_cache": 222,
+    "pilot_artifact": 337,
+    "git_store": 29,
+    "git_bare_probe": 28,
+    "net_loopback": 63,
+    "no_wrapped_spawn": 1,
+    "incomplete_record": 2,
+    "recorder_output": 3
+   },
+   "touched_secs": {
+    "tracked_dir_probe": 1640.3969999999995,
+    "temp": 1632.995,
+    "platform": 1607.1280000000004,
+    "user_or_other_checkout": 1641.7939999999996,
+    "kernel": 1637.5219999999997,
+    "tracked_file": 1381.6839999999995,
+    "net_unix": 582.0750000000002,
+    "toolchain": 903.5870000000007,
+    "checkout_ancestor": 1317.7619999999993,
+    "tracked_dir_listing": 1320.9979999999996,
+    "net_other": 288.98699999999997,
+    "repo_untracked": 1070.6540000000007,
+    "tool_cache": 992.0400000000003,
+    "pilot_artifact": 985.282,
+    "git_store": 115.86099999999998,
+    "git_bare_probe": 113.14699999999998,
+    "net_loopback": 274.7539999999999,
+    "no_wrapped_spawn": 0.01,
+    "incomplete_record": 0.031,
+    "recorder_output": 19.977999999999998
+   },
+   "strict": {
+    "user_or_other_checkout": 416,
+    "net_other": 1,
+    "repo_untracked": 202,
+    "git_store": 29,
+    "no_wrapped_spawn": 1,
+    "incomplete_record": 2,
+    "net_unix": 3,
+    "recordable": 2
+   },
+   "strict_secs": {
+    "user_or_other_checkout": 511.1189999999995,
+    "net_other": 59.065,
+    "repo_untracked": 954.8350000000003,
+    "git_store": 115.86099999999998,
+    "no_wrapped_spawn": 0.01,
+    "incomplete_record": 0.031,
+    "net_unix": 1.388,
+    "recordable": 0.31
+   },
+   "lenient": {
+    "recordable_if_user_files_were_allowed": 418,
+    "net_other": 1,
+    "repo_untracked": 202,
+    "git_store": 29,
+    "no_wrapped_spawn": 1,
+    "incomplete_record": 2,
+    "net_unix": 3
+   },
+   "lenient_secs": {
+    "recordable_if_user_files_were_allowed": 511.4289999999996,
+    "net_other": 59.065,
+    "repo_untracked": 954.8350000000003,
+    "git_store": 115.86099999999998,
+    "no_wrapped_spawn": 0.01,
+    "incomplete_record": 0.031,
+    "net_unix": 1.388
+   },
+   "sample": 656,
+   "sample_secs": 1642.619,
+   "only_user": [
+    "tests/scripts/test_check_lock_charter_drift.py:TestDriftedByDirection:test_names_every_drifted_name_in_its_direction_with_its_witness",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_contract_violation_refuses[<lambda>-installed copy]",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_a_second_apply_is_a_no_op_that_still_succeeds",
+    "scripts/tests/test_verify_host_hygiene.py:test_host_mode_runs_the_same_report_over_ssh",
+    "scripts/tests/test_restart_orchestrator.py:test_exits_nonzero_when_restart_bumps_pid_but_unit_not_active",
+    "scripts/tests/test_stack_base_census.py:test_a_base_git_cannot_read_is_unadjudicated",
+    "scripts/tests/test_legibility_nightly.py:TestEveryBranchIsOneOutcomeAndOneAlarmList:test_a_branch[census-landing]",
+    "scripts/tests/test_install_laptop_battery_guard.py:TestRefusals:test_unexpected_argument",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--p90-ratio-max-x]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_sigterm_mid_sweep_removes_its_own_requests_and_leaves_another_sweeps",
+    "scripts/tests/test_link_heal_sweep_wrapper.py:test_the_runner_sees_the_service_environment",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--min-deep-verifies--1]",
+    "scripts/tests/test_exception_register.py:test_a_declaration_the_static_reader_cannot_bind_is_an_instrument_failure[non-str-rule]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_clock_that_goes_unreadable_while_a_restart_is_verified_ends_the_sweep",
+    "scripts/tests/test_sitting_nightly_prepare.py:test_a_failed_run_states_how_much_was_recorded",
+    "scripts/tests/test_restart_all_orchestrators.py:test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart[non-numeric]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--min-deep-verifies-eight]",
+    "scripts/tests/test_suite_census_cli.py:test_the_nextest_report_carries_the_rust_duplication_table",
+    "scripts/tests/test_deploy_w5_recon_reliability.py:test_check_mode_is_noop[--dry-run]",
+    "scripts/tests/test_deploy_w11_lane_lifecycle.py:test_written_record_matches_lane_record_schema_exactly",
+    "tests/scripts/test_spawn_claude.py:test_prompt_file_relative_path_is_refused",
+    "scripts/tests/test_check_trickle_health_liveness.py:test_a_fresh_run_that_reached_no_verdict_is_not_alive[signal]",
+    "scripts/tests/test_sitting_return_brief.py:TestHostBlock:test_no_host_filer_record_pending_reads_so",
+    "tests/scripts/test_check_lock_charter_drift.py:TestMainCli:test_json_is_emitted_for_an_unavailable_run_too",
+    "scripts/tests/test_exception_register.py:test_a_call_inside_a_function_or_lambda_is_not_a_declaration",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_parity_verdict_classifies[untagged-legacy-marker-0]",
+    "tests/scripts/test_systemd_unit_environment.py:test_not_running_is_decided_before_unmodelled_inputs",
+    "scripts/tests/test_install_shared_repo_git_maintenance_timer.py:test_wrapper_exits_zero_even_when_a_repo_fails",
+    "scripts/tests/test_timeout_headroom_selfcheck_wrapper.py:test_the_wrapper_drops_an_inherited_git_redirection",
+    "scripts/tests/test_restart_all_orchestrators.py:test_unit_that_drains_during_the_unknown_grace_resumes_after_the_await[stale]",
+    "scripts/tests/test_deploy_w11_lane_lifecycle.py:test_adopt_never_clobbers_an_existing_record",
+    "scripts/tests/test_restart_all_orchestrators.py:test_run_sweep_while_progressing_stops_the_whole_process_group",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestItemAttributedFailures:test_a_failed_tip_is_item_attributed_only_by_its_dispatchers_solo_failure[solo-failure-after]",
+    "tests/scripts/test_orchestrator_watchdog.py:test_boundary3_failed_verify_leaves_clock_unchanged",
+    "scripts/tests/test_timeout_headroom_selfcheck_wrapper.py:test_a_failed_selfcheck_is_narrated_and_still_exits_zero",
+    "scripts/tests/test_duplicate_audit_wrapper.py:test_the_default_prefix_is_uv_run_no_sync_against_fused_memory",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_contract_violation_refuses[<lambda>-still wipe the warm target]",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_wrapper_runs_both_halves_under_uv_so_fused_memory_imports_resolve",
+    "scripts/tests/test_restart_all_orchestrators.py:test_busy_unit_that_drains_mid_defer_resumes_and_restarts",
+    "scripts/tests/test_exception_register.py:test_aliasing_the_vocabulary_module_from_its_package_is_followed[absolute]",
+    "scripts/tests/test_exception_register.py:test_every_import_time_spelling_is_a_declaration[lambda-default]",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestFlipPreconditionsScript:test_a_behavioural_pass_is_not_reported_as_needing_confirmation",
+    "scripts/tests/test_lock_charter_drift_check_wrapper.py:test_reify_repo_overrides_the_sibling_compared_against",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_a_missing_checker_does_not_read_as_not_installed_here",
+    "scripts/tests/test_return_brief_wrapper.py:test_render_runs_even_when_prepare_fails[124]",
+    "scripts/tests/test_cost_class_baseline.py:TestPerTestCost:test_a_cell_sums_its_tests_medians",
+    "scripts/tests/test_sitting_return_brief.py:TestActivityRendering:test_an_inactive_unit_with_activity_reads_inactive_and_stays_listed",
+    "scripts/tests/test_check_write_triage_attach_consumption.py:TestConsumptionProbe:test_the_designated_pair_never_names_the_evidence_child",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestItemsTwoAndFourReadingIsNotRaceProne:test_a_defect_pattern_ahead_of_a_large_eval_source_fails_item_2",
+    "scripts/tests/test_build_cache_drift_probe.py:TestDriftProbe:test_a_host_tree_change_changes_only_its_line[static-archive]",
+    "tests/scripts/test_script_probe_pipelines.py:test_export_flushes_falkordb_when_the_listing_exits_nonzero",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_parity_verdict_classifies[untagged-empty-0]",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckComposition:test_both_corpus_parts_judge_one_read_of_the_index",
+    "scripts/tests/test_legibility_nightly.py:TestRetryPass:test_a_failed_retry_counts_an_attempt_and_exits_non_zero",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSessionWhileProgressing:test_progress_re_arms_the_stall_bound",
+    "scripts/tests/test_restart_all_orchestrators.py:test_the_awaited_verify_sweep_completes_when_every_interpreter_start_is_starved",
+    "scripts/tests/test_enable_laptop_persistent_worktree.py:test_apply_refuses_blind_edit_when_no_git_anchor",
+    "scripts/tests/test_check_trickle_health_liveness.py:test_a_stale_run_is_not_alive",
+    "scripts/tests/test_install_memory_metadata_coverage_census_timer.py:test_install_is_idempotent",
+    "scripts/tests/test_audit_manifest_descriptor_drift_signal_binding.py:test_audit_and_dashboard_agree_on_which_signal_leaves_are_stale_bindings[non-string-prd_path-skipped]",
+    "scripts/tests/test_flag_marker_sweep_wrapper.py:test_wrapper_default_prefix_invokes_uv_run_no_sync_project",
+    "scripts/tests/test_routing_experiment_arm.py:test_rule_ids_without_the_experiment_salt_fail_naming_the_salt_before_the_readout[split-on-another-salt]",
+    "scripts/tests/test_return_brief_wrapper.py:test_skip_prepare_renders_only_and_says_so",
+    "scripts/tests/test_check_task_verify_lanes_in_service.py:TestUsage:test_verify_logs_that_is_not_a_directory_is_a_usage_error",
+    "scripts/tests/test_timeout_headroom_selfcheck.py:test_a_cat_file_child_that_dies_fails_the_run_at_the_archive_stage_and_stamps_it",
+    "scripts/tests/test_legibility_landing_gate.py:test_a_run_that_did_not_finish_is_not_run_again_when_head_moves",
+    "tests/scripts/test_source_measures.py:TestUncommittedDomainPaths:test_a_staged_change_whose_work_tree_copy_was_reverted_is_listed",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_8_usage_error_does_not_read_as_not_yet_installed",
+    "scripts/tests/test_sitting_nightly_prepare.py:test_the_only_bash_allowed_is_git_show_git_log_and_the_two_prepare_subcommands",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckVectors:test_extensionless_drift_alone_is_detected_when_extensions_agree",
+    "tests/scripts/test_spawn_claude.py:test_no_emulator_found_yields_126",
+    "tests/scripts/test_lock_charter_drift_heal.py:TestDriftFilesOneHealTask:test_a_human_hold_refusing_the_recommit_is_reported_not_failed",
+    "tests/scripts/test_systemd_unit_environment.py:test_a_live_environ_that_reads_empty_is_unreadable_not_an_empty_environment",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_wrapper_still_exits_zero_when_the_commit_cannot_happen",
+    "scripts/tests/test_audit_manifest_descriptor_drift.py:test_differing_paths_is_a_finding",
+    "scripts/tests/test_repaired_delivered_check_descriptors.py:test_codec_left_gate_holds_where_the_readers_line_grep_cannot_see[codec-moved]",
+    "scripts/tests/test_routing_throughput.py:test_each_cohort_task_sits_in_the_arm_its_split_bucket_names",
+    "scripts/tests/test_exception_register.py:test_binding_the_function_under_another_name_is_an_instrument_failure[assignment]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestVerifyP90ReadsThePayloadDuration:test_non_numeric_payload_durations_are_not_durations",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_stops_nothing_when_the_listing_omits_falkordb",
+    "scripts/tests/test_quality_snapshot_alarm.py:TestJournalTail:test_it_reads_the_units_newest_lines_from_the_user_journal",
+    "scripts/tests/test_merge_queue_landing.py:test_a_wip_recovery_that_left_the_checkout_unsynced_is_refused",
+    "tests/scripts/test_orchestrator_watchdog_module_removal.py:test_later_removal_does_not_defer_the_first",
+    "scripts/tests/test_flag_marker_sweep_wrapper.py:test_wrapper_imports_known_project_roots_from_live_fused_memory_unit",
+    "scripts/tests/test_flag_marker_sweep_wrapper.py:test_wrapper_sweeps_every_configured_project_id",
+    "tests/scripts/test_script_probe_pipelines.py:test_verify_sees_the_container_on_a_clean_listing",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestEchoedArgumentIsNotATarget:test_echoed_free_text_parameter_does_not_satisfy_option_b",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_refuses_while_staleness_redeploy_is_in_flight[None]",
+    "scripts/tests/test_check_write_triage_attach_consumption.py:TestJudgeModuleAttachTarget:test_a_judge_that_raises_before_rendering_is_read_statically",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestMinimumSample:test_an_explicit_minimum_lowers_the_bar",
+    "scripts/tests/test_merge_lane_canary_readout.py:test_a_pre_alpha_window_is_refused_naming_each_missing_field",
+    "scripts/tests/test_return_brief_wrapper.py:test_every_line_is_prefixed_and_failures_go_to_stderr",
+    "scripts/tests/test_exception_register.py:test_a_malformed_disposition_literal_is_a_fault_at_the_site[task-zero]",
+    "scripts/tests/test_repaired_delivered_check_descriptors.py:test_suffix_gate_holds_until_no_restatement_survives[audit_manifest_descriptor_drift]",
+    "scripts/tests/test_junit_case_marks.py:test_group_and_param_suffixes_resolve_to_the_same_function[test_sweep[case-1]]",
+    "scripts/tests/test_merge_deep_set_cap.py:test_a_config_main_does_not_track_is_refused_before_anything_lands",
+    "scripts/tests/test_legibility_census.py:test_main_done_line_names_skipped_deletions_only_when_there_were_some",
+    "tests/scripts/test_source_measures.py:TestSinglePackageDomain:test_files_are_classified_by_the_src_layout",
+    "scripts/tests/test_check_write_triage_enabled.py:test_anything_but_boolean_true_fails_closed[unparseable]",
+    "scripts/tests/test_flip_reify_gate_exclude_heavy.py:test_apply_normalizes_stray_zero_value_to_single_key",
+    "tests/scripts/test_check_network_exposure.py:test_gate_does_not_believe_an_untagged_report",
+    "scripts/tests/test_lms_ctl.py:test_start_issues_exactly_one_systemctl_start",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestItemFiveThroughTheGate:test_item_5_reaches_the_operator_through_the_truncation_window",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestRequiredInterveningParameters:test_required_positional_intervening_parameter_still_passes",
+    "scripts/tests/test_inline_suppression_scan.py:test_a_broken_file_with_no_marker_substring_is_never_read",
+    "scripts/tests/test_routing_experiment_arm.py:test_a_named_rules_file_on_main_passes_step_1_without_defaults_yaml",
+    "scripts/tests/test_flip_reify_gate_exclude_heavy.py:test_check_mode_on_already_flipped_reports_noop",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_apply_installs_the_drop_in_before_enabling_the_timer",
+    "scripts/tests/test_install_shared_repo_git_maintenance_timer.py:test_install_copies_both_units_enables_the_timer_and_kicks_a_non_blocking_run",
+    "tests/scripts/test_check_lock_charter_drift.py:TestGuardVectorHelper:test_returns_the_sorted_stripped_vector",
+    "scripts/tests/test_sweep_clis_without_a_default_root.py:test_an_underivable_default_root_is_the_no_root_exit[census_tagger_debris]",
+    "scripts/tests/test_install_laptop_gate_shim.py:TestUnwritableWrapperDirectory:test_check_needs_no_write_access",
+    "scripts/tests/test_install_transcript_secret_sweep_timer.py:test_an_unexecutable_uv_pin_is_narrated_and_still_exits_zero",
+    "tests/scripts/test_setup_host_probe_pipelines.py:test_section_2_reports_healthy_on_a_clean_reply",
+    "scripts/tests/test_install_lock_charter_drift_check_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_orchestrator_watchdog_module_removal.py:test_change_that_removes_no_watched_module_reports_nothing[non-py-delete]",
+    "scripts/tests/test_restart_fused_memory.py:test_now_and_drain_are_mutually_exclusive",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_every_skip_reason_arm_fires_for_the_kinds_it_claims",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_installs_the_template_verbatim_then_reloads",
+    "scripts/tests/test_sitting_nightly_prepare.py:test_an_inbox_file_the_store_does_not_hold_fails",
+    "tests/scripts/test_spawn_claude.py:test_t3_lane_refuses_a_contradictory_or_unknown_end_of_work_input_before_anything[exit-None-named2]",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_wait_times_out_when_the_ping_says_nothing",
+    "scripts/tests/test_legibility_census.py:test_main_allocates_the_next_identity_and_threads_sha_and_since",
+    "scripts/tests/test_duplicate_audit_wrapper.py:test_an_unresolvable_uv_exits_127_with_an_error_line",
+    "scripts/tests/test_build_cache_drift_probe.py:TestDriftProbe:test_a_module_going_present_changes_only_its_line",
+    "scripts/tests/test_merge_deep_set_cap.py:test_rerunning_at_the_cap_main_carries_dies_before_any_request[block_last]",
+    "scripts/tests/test_harness_fixtures.py:test_fake_recorder_exits_with_its_install_time_exit_code",
+    "scripts/tests/test_deploy_w11_lane_lifecycle.py:test_adopt_writes_registered_record_for_free_lanes",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_8_missing_renderer_does_not_clobber_host_local_values",
+    "scripts/tests/test_merge_queue_landing.py:test_a_retained_deploy_main_already_carries_is_torn_down_without_asking",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_an_unexecutable_uv_pin_is_narrated_and_still_exits_zero",
+    "scripts/tests/test_routing_experiment_arm.py:test_malformed_unit_fails_naming_it_before_the_readout[:1]",
+    "scripts/tests/test_check_trickle_health_liveness.py:test_a_wrong_argument_count_is_a_usage_error",
+    "scripts/tests/test_audit_manifest_descriptor_drift_signal_binding.py:test_a_mismatch_row_reports_the_coalesced_task_prd",
+    "scripts/tests/test_install_timeout_headroom_selfcheck_timer.py:test_install_does_not_kick_an_immediate_run",
+    "tests/scripts/test_spawn_claude.py:test_bad_usage_yields_2[tail2]",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestItemFiveNamesTheBranchThatSatisfiedIt:test_a_widened_judge_signature_alone_does_not_open_item_5[positional_target]",
+    "tests/scripts/test_quality_snapshot_cadence.py:TestTheInstrumentChoice:test_a_tree_with_neither_manifest_is_refused_naming_both_and_the_sha",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--now-nan]",
+    "tests/scripts/test_restart_all_orchestrators.py:test_failed_verify_exit_releases_the_lease_and_leaves_the_clock_alone",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestFlipPreconditionsScript:test_option_a_judge_passes_item_1_through_the_script",
+    "scripts/tests/test_sitting_return_brief.py:TestExecutorAuditDraw:test_with_nothing_aged_out_the_aged_out_line_is_absent",
+    "scripts/tests/test_audit_manifest_descriptor_drift.py:test_script_kind_descriptor_fields_are_compared[script-scripts/y.sh]",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestOneExtractionServesBothProbes:test_a_repo_with_shared_src_reports_both_items_normally",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestFlipPreconditionsScript:test_unresolvable_probe_interpreter_fails_closed",
+    "scripts/tests/test_merge_deep_set_cap.py:test_an_unconnectable_port_is_refused_before_the_landing[0]",
+    "scripts/tests/test_install_duplicate_audit_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_run_eval_matrix_routing.py:test_matrix_routes_a_default_non_b200_config_to_the_plain_arm",
+    "scripts/tests/test_legibility_coder.py:test_main_happy_path_writes_valid_jsonl_and_returns_0",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestVerdictReadingIsNotRaceProne:test_a_pending_marker_ahead_of_a_large_report_is_never_lost",
+    "scripts/tests/test_install_declared_files_remap_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "scripts/tests/test_suite_census_evidence.py:TestNextestEvidence:test_run_all_failures_count_once_per_log",
+    "scripts/tests/test_install_memory_eval_timer.py:test_install_does_not_kick_an_immediate_run",
+    "scripts/tests/test_fm_wedge_forensics.py:test_cli_json_carries_the_same_episode_records",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSession:test_the_drain_stays_bounded_when_the_group_kill_does_not_land[killpg_raises]",
+    "scripts/tests/test_install_laptop_battery_guard.py:TestApply:test_runs_the_guard_on_the_unit_interpreter_not_path_python3",
+    "scripts/tests/test_check_build_cache_in_service.py:TestNotYet:test_too_few_healthy_rows",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_every_parity_call_site_refuses_a_status_the_checker_did_not_produce[L514-check_orchestrator_unit_parity.py]",
+    "scripts/tests/test_census_verify_sandbox_cwd.py:test_build_stage_invokes_runs_each_stage_in_the_project_under_the_runners_config_dir",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_12_reports_the_install_did_not_take_on_drift",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_preflight_failure_refuses[env1-no systemd --user bus]",
+    "scripts/tests/test_sitting_return_brief.py:TestAutonomousClosesSection:test_with_nothing_closed_in_the_window_the_undated_are_still_listed",
+    "scripts/tests/test_build_cache_drift_probe.py:TestDriftProbe:test_an_unprobed_module_or_dev_package_changes_nothing",
+    "scripts/tests/test_moved_symbols.py:test_an_unparseable_source_contributes_no_symbols",
+    "tests/scripts/test_orchestrator_watchdog.py:test_boundary6_absent_and_stale_heartbeat_proceed_after_grace",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_unknown_argument_exits_2",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSession:test_a_normal_exit_returns_a_completed_process",
+    "scripts/tests/test_lms_ctl.py:test_installer_reloads_the_user_daemon",
+    "scripts/tests/test_legibility_nightly.py:TestRunNightlyRunsOnThePooledSessionRunner:test_the_runner_is_closed_on_every_exit_path[storm]",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_missing_deliverable_refuses_before_touching_the_host[deploy/systemd/reify-merge-verify-trim.service]",
+    "scripts/tests/test_install_exception_owner_sweep_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_copies_an_export_with_no_dump_rdb",
+    "scripts/tests/test_legibility_census.py:test_main_fails_loud_before_any_spend_on_a_root_that_is_no_repo",
+    "scripts/tests/test_install_laptop_battery_guard.py:TestRefusals:test_failed_first_run_fails_and_shows_the_journal[env0]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestSameRunnerP90Ratio:test_the_same_runner_name_is_baselined_per_store",
+    "scripts/tests/test_merge_queue_landing.py:test_a_path_outside_the_checkout_is_refused_before_any_call[through_a_symlink]",
+    "scripts/tests/test_install_transcript_secret_sweep_timer.py:test_the_wrapper_forwards_its_arguments",
+    "scripts/tests/test_install_transcript_secret_sweep_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_installer_copies_over_drift_when_explicitly_opted_in",
+    "scripts/tests/test_duplicate_audit_wrapper.py:test_the_report_sees_the_service_environment",
+    "tests/scripts/test_recovery_archive_wiring.py:test_a_missing_or_altered_dump_is_a_critical_verify_failure",
+    "scripts/tests/test_exception_register.py:test_keys_are_never_evaluated[ALLOWLIST]",
+    "scripts/tests/test_scripts_default_root.py:test_reclaim_sweeps_the_main_checkouts_quarantine_base",
+    "scripts/tests/test_restart_fused_memory.py:test_plain_modes_leave_the_socket_unit_alone[now]",
+    "scripts/tests/test_inline_suppression_ratchet.py:test_a_second_tighten_over_an_unchanged_tree_writes_the_same_bytes",
+    "scripts/tests/test_shared_repo_git_maintenance.py:test_a_stale_busy_marker_does_not_turn_maintenance_off[gc-pid-older-than-12h]",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_gate_still_names_fix_for_plain_directive_drift",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_a_failed_preflight_refuses_and_installs_nothing[no-host-configs]",
+    "scripts/tests/test_routing_experiment_arm.py:test_aa_window_ends_where_main_first_carried_every_rule_id",
+    "tests/scripts/test_check_network_exposure.py:test_gate_fails_on_a_usage_error",
+    "tests/scripts/test_spawn_claude.py:test_unknown_effort_is_bad_usage_on_every_lane[wm-turbo]",
+    "scripts/tests/test_build_cache_store.py:TestStoreRefusals:test_preflight_refuses_and_writes_nothing[wildcard-address]",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_wrapper_that_lost_a_host_fact_is_refused_untouched[_LOG=]",
+    "scripts/tests/test_legibility_nightly.py:TestRunNightlyRecordsTrickleState:test_the_recorder_receives_the_night_and_the_escalation_fact",
+    "tests/scripts/test_spawn_claude.py:test_unknown_t3_end_is_bad_usage_on_every_lane[tmux]",
+    "scripts/tests/test_install_laptop_gate_shim.py:TestUnwritableWrapperDirectory:test_without_sudo_states_it_writes_nothing_and_exits_nonzero",
+    "scripts/tests/test_enable_laptop_persistent_worktree.py:test_apply_flips_flag_to_true",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckComposition:test_unavailable_outranks_drift",
+    "tests/scripts/test_script_probe_pipelines.py:test_export_copies_a_stopped_falkordb_data_dir_as_it_is",
+    "scripts/tests/test_legibility_census.py:test_main_wires_a_roll_back_bound_to_the_censused_project",
+    "scripts/tests/test_install_link_heal_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_8_reports_drift_and_still_installs",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_section_4_bare_host_with_no_renderer_does_not_abort_the_installer",
+    "scripts/tests/test_legibility_landing_gate.py:test_a_timeout_kills_every_process_the_command_started",
+    "scripts/tests/test_check_memory_metadata_census_reporting.py:test_present_but_unloaded_unit_is_not_called_not_installed[masked-MASKED-systemctl --user unmask memory-metadata-coverage-census.service]",
+    "scripts/tests/test_merge_queue_landing.py:test_every_transport_fault_at_submit_is_transport_failed[always_400]",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_verdict_absent_installed_copy_reports_absent",
+    "scripts/tests/test_sitting_return_brief.py:TestRootsStatement:test_a_configured_root_holding_no_queue_is_measured_and_named",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_proceeds_when_staleness_redeploy_is_not_running[inactive]",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSessionUntil:test_output_printed_before_the_stop_is_kept",
+    "tests/scripts/test_spawn_claude.py:test_unknown_effort_is_bad_usage_on_every_lane[t3-turbo]",
+    "tests/scripts/test_script_probe_pipelines.py:test_verify_warns_when_the_listing_omits_falkordb",
+    "scripts/tests/test_check_write_triage_readiness_gate.py:test_a_subcheck_is_argv_and_its_exit_code_is_a_requirement",
+    "scripts/tests/test_stack_base_census.py:test_adopting_a_confirmed_finding_lets_5618_unstack_it",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_no_run_is_ever_started",
+    "tests/scripts/test_lock_charter_drift_heal.py:TestDriftFilesOneHealTask:test_drift_with_no_open_owner_files_and_commits_one_task",
+    "tests/scripts/test_spawn_claude.py:test_unknown_effort_is_bad_usage_on_every_lane[tmux-turbo]",
+    "scripts/tests/test_deploy_w5_recon_reliability.py:test_apply_restarts_fused_memory_then_verifies",
+    "scripts/tests/test_restart_all_orchestrators.py:test_an_empty_invocation_id_still_writes_a_request",
+    "scripts/tests/test_build_cache_drift_probe.py:TestDriftProbe:test_a_host_tree_change_changes_only_its_line[conda-package]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestUsageFaultsExitTwo:test_malformed_numeric_flag_is_a_usage_fault[--window-days-0]",
+    "scripts/tests/test_allowance_reserve_report.py:TestState:test_runs_by_path_under_the_system_interpreter",
+    "scripts/tests/test_fused_memory_memory_eval_wrapper.py:test_the_default_prefix_is_uv_run_no_sync_against_fused_memory",
+    "tests/scripts/test_setup_host_probe_pipelines.py:test_section_12_reports_pong_when_the_producer_exits_nonzero_after_the_reply",
+    "scripts/tests/test_remap_declared_files_after_move.py:test_a_read_answering_an_error_fails_the_run[get_task]",
+    "scripts/tests/test_reclaim_orphaned_worktrees_wrapper.py:test_wrapper_invokes_reclaim_script_with_repo",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestARcOneWithoutAVerdictIsUnverifiable:test_item_1_dying_before_its_report_is_unverifiable",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_verifying_unit_is_awaited_without_the_busy_grace_until_it_drains",
+    "scripts/tests/test_routing_experiment_arm.py:test_rules_file_missing_from_main_fails_with_a_read_error_not_a_missing_id",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_install_refuses_to_arm_while_the_dry_run_would_escalate",
+    "scripts/tests/test_sitting_nightly_prepare.py:test_model_budget_and_turns_seams_reach_the_argv",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSessionWhileProgressing:test_a_raising_progress_probe_never_leaks_the_group",
+    "tests/scripts/test_check_network_exposure.py:test_run_still_fails_an_unverified_address_beside_a_noted_port",
+    "tests/scripts/test_orchestrator_watchdog.py:test_drain_grace_reprobe_delayed_fresh_unit_verifies_and_stamps_clock",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_a_usage_error_does_not_read_as_not_installed_here",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestPooledStores:test_a_store_named_twice_is_a_usage_fault[verbatim]",
+    "scripts/tests/test_timeout_headroom_selfcheck.py:test_the_corpus_tally_counts_remote_runs_and_runs_cut_coarser_than_the_read_floor[coarser]",
+    "scripts/tests/test_enable_laptop_persistent_worktree.py:test_malformed_yaml_exits_nonzero_without_mutating[apply]",
+    "scripts/tests/test_lock_charter_drift_check_wrapper.py:test_the_wrapper_drops_an_inherited_git_redirection",
+    "scripts/tests/test_flag_marker_check_wrapper.py:test_check_wrapper_refuses_apply",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_main_fix_appended_count_excludes_unsynthesizable_prefix",
+    "scripts/tests/test_sitting_fleet_state.py:TestActivity:test_an_unmeasured_zero_never_hides_a_project",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestItemTwoReadsTheScoringModule:test_a_defect_in_the_scoring_module_fails_item_2[EVAL_OUTCOMES = list(TRIAGE_OUTCOMES)\\n]",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_refuses_while_staleness_redeploy_is_in_flight[deactivating]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestWindowBoundsMeetTheWritersStamp:test_an_emitted_row_meets_the_bounds_exactly[stamped-after-now]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_refused_request_falls_back_to_the_merge_idle_gate_and_force_fires",
+    "scripts/tests/test_merge_pytest_n_ab_switch.py:test_an_unconnectable_port_is_refused_before_the_landing[65536]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestItemsPerPassedDeepRound:test_a_window_with_no_passed_deep_round_has_no_items_signal",
+    "tests/scripts/test_scripts_checkout_binding.py:test_binding_beats_a_decoy_the_environment_resolves[bound]",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_setup_host_parses_cleanly",
+    "scripts/tests/test_check_trickle_health_liveness.py:test_a_fresh_run_that_reached_no_verdict_is_not_alive[crash-or-unresolved]",
+    "tests/scripts/test_setup_host_probe_pipelines.py:test_section_2_still_times_out_when_the_producer_says_nothing",
+    "scripts/tests/test_enable_laptop_persistent_worktree.py:test_check_mode_prints_intended_diff_without_mutating[--check]",
+    "scripts/tests/test_merge_queue_landing.py:test_a_submit_that_settled_as_landed_lands_without_polling[done]",
+    "scripts/tests/test_fused_memory_memory_eval_wrapper.py:test_an_unresolvable_uv_exits_127_with_an_error_line",
+    "scripts/tests/test_suite_census_evidence.py:TestPytestEvidence:test_a_function_or_class_its_file_does_not_define_is_unresolved",
+    "scripts/tests/test_restart_orchestrator.py:test_prints_new_main_pid_on_fresh_restart",
+    "scripts/tests/test_routing_throughput.py:test_the_same_options_give_an_identical_report",
+    "scripts/tests/test_restart_all_orchestrators.py:test_unit_that_stops_heartbeating_mid_defer_proceeds_after_a_nonzero_grace_elapses",
+    "tests/scripts/test_script_probe_pipelines.py:test_export_skips_the_flush_when_the_listing_omits_falkordb",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_sweep_that_only_repolls_the_same_verdict_is_reported_as_stalled",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_stops_the_containers_when_the_listing_exits_nonzero",
+    "scripts/tests/test_sitting_fleet_state.py:TestQueryFailureIsUnreadableNotZero:test_a_query_over_drifted_columns_is_unreadable_not_zero[landed]",
+    "tests/scripts/test_setup_host_user_timers.py:test_site_warns_on_a_tagged_unarmed_report_and_reprints_it",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestReportSurvivesTruncation:test_all_fail_tail_still_names_every_failing_item",
+    "scripts/tests/test_effort_experiment_look.py:test_a_planted_cut_at_week_2_is_a_gain_with_the_readouts_json_line",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestItemTwoPolicesTheRealEvalModules:test_the_real_modules_pass_items_2_and_4",
+    "scripts/tests/test_restart_all_orchestrators.py:test_force_restarts_busy_unit_when_grace_is_zero",
+    "scripts/tests/test_flag_marker_check_wrapper.py:test_wrapper_fails_loud_when_uv_cannot_be_resolved",
+    "tests/scripts/test_check_network_exposure.py:test_run_names_an_exposed_socket_port_its_address_and_owner",
+    "scripts/tests/test_audit_delivered_checks.py:TestStalePaths:test_an_unanswerable_classifier_is_counted_never_read_as_clean",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckVectors:test_non_utf8_guard_output_is_unavailable_not_drift",
+    "scripts/tests/test_build_cache_store.py:TestPrune:test_systemctl_failure_exits_one_and_removes_nothing",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestARcOneWithoutAVerdictIsUnverifiable:test_a_missing_probe_helper_fails_item_1_unverifiable",
+    "scripts/tests/test_fused_memory_memory_eval_wrapper.py:test_the_runner_sees_the_service_environment",
+    "scripts/tests/test_legibility_census.py:test_main_names_the_dry_run_payloads_after_the_allocated_basename",
+    "scripts/tests/test_lms_ctl.py:test_installer_does_not_remove_a_dropin_it_does_not_own",
+    "scripts/tests/test_install_load_sampler.py:test_the_verified_db_follows_the_unit_not_the_invoking_shell",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestFlipPreconditionsScript:test_the_gate_resolves_its_own_venv_interpreter",
+    "tests/scripts/test_scripts_checkout_binding.py:test_workspace_members_refuses_each_unbindable_member_list_naming_its_pyproject[invalid-toml]",
+    "scripts/tests/test_install_load_sampler.py:test_an_absent_db_fails_the_row_check_naming_the_path",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_check_passes_on_the_new_wrapper",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_health_reports_pong_on_a_clean_ping",
+    "scripts/tests/test_drain_check.py:test_cli_fresh_window_defaults_to_120",
+    "scripts/tests/test_declared_files_remap_wrapper.py:test_the_default_prefix_is_uv_run_no_sync_on_the_shared_project",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_wait_reports_healthy_when_the_ping_exits_nonzero",
+    "scripts/tests/test_install_flag_marker_sweep_timer.py:test_installed_service_unit_carries_explicit_path_for_boot_catchup",
+    "scripts/tests/test_routing_throughput.py:test_a_planted_cost_rise_is_an_interval_wholly_below_1",
+    "scripts/tests/test_install_laptop_merge_verify_trim.py:test_missing_deliverable_refuses_before_touching_the_host[scripts/prune-unconsulted-target.sh]",
+    "scripts/tests/test_install_laptop_battery_guard.py:TestApply:test_empty_destdir_installs_to_the_absolute_paths",
+    "tests/scripts/test_restart_all_orchestrators.py:test_release_refuses_to_delete_a_lease_recorded_under_another_pid",
+    "scripts/tests/test_link_heal_sweep_wrapper.py:test_an_unresolvable_uv_exits_127_with_an_error_line",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestResultBlockBlamesOnlyFailingItems:test_items_2_and_4_passing_are_not_blamed",
+    "scripts/tests/test_stack_base_census.py:test_a_member_whose_base_later_landed_has_no_finding",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestSameRunnerP90Ratio:test_a_zero_same_runner_baseline_gives_no_ratio",
+    "scripts/tests/test_install_exception_owner_sweep_timer.py:test_a_failed_sweep_is_narrated_and_still_exits_zero",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestOptionAAcceptance:test_stricter_parser_demanding_a_candidate_id_also_passes",
+    "scripts/tests/test_install_load_sampler.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "scripts/tests/test_deploy_w11_lane_lifecycle.py:test_check_and_dry_run_preview_without_mutating[--dry-run]",
+    "scripts/tests/test_install_exception_owner_sweep_timer.py:test_the_wrapper_runs_the_sweep_on_its_repo",
+    "scripts/tests/test_audit_manifest_descriptor_drift.py:test_unvalidatable_task_entry_is_coverage_and_is_NAMED[bad_entry2-grep entry missing expect]",
+    "scripts/tests/test_audit_manifest_descriptor_drift_label_binding.py:test_the_derived_sidecar_is_resolved_against_the_root_as_the_stamper_does[absolute-in-root]",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_parity_verdict_classifies[tagged-127-finding]",
+    "scripts/tests/test_install_return_brief_timer.py:test_install_does_not_kick_an_immediate_run",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_does_not_run_the_check_when_health_never_comes_up",
+    "scripts/tests/test_repaired_delivered_check_descriptors.py:test_quality_boundary_gate_follows_the_test_file_not_the_prose[prose-only]",
+    "scripts/tests/test_routing_experiment_arm.py:test_units_naming_no_unit_fails_before_the_readout",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestWindowEdges:test_rows_after_now_are_outside_the_window",
+    "scripts/tests/test_inline_suppression_classify.py:test_a_marker_that_does_not_parse_is_a_violation_naming_its_comment",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestItemAttributedFailures:test_a_failed_tip_is_item_attributed_only_by_its_dispatchers_solo_failure[solo-failure-past-horizon]",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_every_parity_call_site_refuses_a_status_the_checker_did_not_produce[L1248-check_fused_memory_unit_parity.py]",
+    "scripts/tests/test_restamp_degenerate_branch_bases.py:test_the_report_counts_every_reason_and_lists_the_eligible_ids",
+    "tests/scripts/test_orchestrator_watchdog_module_removal.py:test_removed_watched_module_is_reported_with_its_landing_time[shared-delete]",
+    "scripts/tests/test_audit_manifest_descriptor_drift_signal_binding.py:test_a_signal_leaf_naming_the_sidecars_prd_in_any_dashboard_spelling_is_no_row[prd_ref-only]",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestOneExtractionServesBothProbes:test_both_probe_items_report_against_the_same_ref",
+    "scripts/tests/test_routing_experiment_arm.py:test_malformed_unit_fails_naming_it_before_the_readout[/srv/exp-b:80x]",
+    "scripts/tests/test_deploy_w5_recon_reliability.py:test_apply_confirms_recon_serving_when_journalctl_is_sigpiped_after_the_marker",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_composes_with_drain_in_either_order[rebind-first]",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_install_fails_loud_when_the_timer_is_absent_from_list_timers",
+    "scripts/tests/test_install_memory_metadata_coverage_census_timer.py:test_install_copies_both_units_and_enables_the_timer",
+    "scripts/tests/test_suite_census_evidence.py:TestPytestEvidence:test_test_id_is_the_repo_relative_function",
+    "tests/scripts/test_source_measures.py:TestMeasurementDomainFailsHard:test_a_malformed_member_list_is_refused_by_name[duplicate-member]",
+    "scripts/tests/test_restart_fused_memory.py:test_rebind_stops_then_starts_instead_of_restarting",
+    "scripts/tests/test_check_memory_metadata_census_reporting.py:test_unreadable_history_fails_loud_naming_path[stamp-missing]",
+    "scripts/tests/test_unit_started_after_landing.py:test_a_unit_started_before_or_in_the_landing_second_is_not_yet[same-second]",
+    "scripts/tests/test_audit_manifest_descriptor_drift_signal_binding.py:test_signal_leaf_counters_sum_across_sidecars",
+    "scripts/tests/test_merge_queue_landing.py:test_two_spellings_of_one_path_are_refused[dot_segment]",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckCorpus:test_gitlink_is_excluded_from_the_sweep",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_section_4_missing_renderer_leaves_the_unit_alone",
+    "scripts/tests/test_merge_queue_landing.py:test_a_landing_the_checkout_never_synced_is_refused",
+    "scripts/tests/test_check_transcript_check_liveness.py:test_unparseable_timestamp_exits_nonzero",
+    "scripts/tests/test_audit_wiped_metadata_files.py:test_main_audits_an_event_log_whose_sort_spills_when_no_file_can_be_written",
+    "scripts/tests/test_check_write_triage_attach_consumption.py:TestThePassNamesItsBranch:test_a_fail_names_no_branch",
+    "scripts/tests/test_flip_reify_gate_exclude_heavy.py:test_apply_commits_despite_failing_precommit_hook",
+    "scripts/tests/test_check_trickle_liveness.py:test_failed_run_exits_nonzero",
+    "scripts/tests/test_check_build_cache_in_service.py:TestDegraded:test_latest_local_fallback_is_degraded_despite_healthy_history",
+    "tests/scripts/test_source_measures.py:TestHeadCommit:test_a_subdirectory_of_the_work_tree_is_refused",
+    "scripts/tests/test_install_load_sampler.py:test_a_fresh_tick_passes_the_row_check_counting_every_row_it_wrote[host-and-one-leaf]",
+    "scripts/tests/test_flag_marker_check_wrapper.py:test_wrapper_propagates_nonzero_exit",
+    "scripts/tests/test_check_memory_metadata_census_reporting.py:test_bad_arguments_exit_nonzero_with_usage_before_probing[infinite]",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_wrapper_that_lost_a_host_fact_is_refused_untouched[ EXIT rc=]",
+    "tests/scripts/test_recovery_archive_wiring.py:test_verify_passes_when_every_pinned_dump_checks_out",
+    "scripts/tests/test_build_cache_drift_probe.py:TestDriftProbe:test_prints_unique_named_lines_including_the_key_inputs",
+    "scripts/tests/test_restart_fused_memory.py:test_default_proceeds_after_cap",
+    "scripts/tests/test_restamp_degenerate_branch_bases.py:test_a_branch_with_no_recorded_base_on_main_is_eligible",
+    "scripts/tests/test_merge_queue_landing_cli.py:test_a_deploy_the_status_poll_finds_landed_reports_its_merge",
+    "scripts/tests/test_routing_experiment_arm.py:test_reload_and_flip_record_cover_exactly_the_validated_units[ ]",
+    "tests/scripts/test_restart_all_orchestrators.py:test_unit_never_fresh_through_grace_still_fails",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_section_8_greenfield_installs_the_single_root_default",
+    "scripts/tests/test_flag_marker_sweep_wrapper.py:test_wrapper_resolves_uv_after_sourcing_dotenv_so_env_can_supply_uv_bin",
+    "tests/scripts/test_source_measures.py:TestMeasurementDomainFailsHard:test_a_refused_member_list_carries_the_checkout_readers_reason[empty-string-member]",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestResultBlockBlamesOnlyFailingItems:test_item_1_passing_is_not_blamed",
+    "scripts/tests/test_remove_lms_dropin_wrapper.py:test_selftest_surfaces_script_under_test_output",
+    "tests/scripts/test_check_lock_charter_drift.py:TestMainCli:test_returns_the_reports_exit_code_on_ok",
+    "scripts/tests/test_check_transcript_check_liveness.py:test_abnormal_result_exits_nonzero",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_wrapper_refuses_to_run_either_half_when_uv_cannot_be_resolved",
+    "scripts/tests/test_install_reclaim_orphaned_worktrees_timer.py:test_install_copies_units_enables_timer_and_kicks_drain",
+    "tests/scripts/test_script_probe_pipelines.py:test_import_judges_the_export_not_a_destination_with_its_own_newer_manifest",
+    "scripts/tests/test_allowance_reserve_report.py:TestReportStates:test_a_process_started_before_the_reported_weeks_is_active",
+    "scripts/tests/test_merge_deep_set_cap.py:test_a_malformed_invocation_is_refused_with_its_own_tag[two_arguments]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_lease_is_held_mid_sweep_and_names_the_sweeps_own_pid",
+    "scripts/tests/test_install_quality_snapshot_timer.py:test_a_root_with_no_main_commit_is_refused_before_anything_is_installed[checkout-without-main]",
+    "tests/scripts/test_check_lock_charter_drift.py:TestCheckVectors:test_present_but_failing_guard_is_unavailable_not_ok_and_not_drift",
+    "scripts/tests/test_legibility_nightly.py:TestRunNightlyLedgersCodedSessions:test_a_night_that_did_not_land_its_coding_ledgers_nothing[commit]",
+    "scripts/tests/test_return_brief_wrapper.py:test_always_exits_zero_and_reports_the_real_codes[1]",
+    "scripts/tests/test_inline_suppression_ratchet.py:test_a_disposition_does_not_rescue_a_marker_no_tool_reads[a = 1  # noqa: PLC0415  # debt: task 5601\\n]",
+    "tests/scripts/test_restart_all_orchestrators.py:test_the_uuid_token_survives_the_stamp_byte_for_byte",
+    "scripts/tests/test_link_heal_sweep_wrapper.py:test_the_command_exit_status_is_the_wrapper_exit_status[1]",
+    "scripts/tests/test_merge_queue_landing_cli.py:test_a_submit_whose_reply_was_lost_is_reported_in_flight",
+    "scripts/tests/test_verify_host_hygiene.py:test_task_store_appearing_mid_run_blocks_the_removal",
+    "scripts/tests/test_legibility_unlanded.py:test_roll_back_returns_incomplete_when_git_hangs",
+    "scripts/tests/test_laptop_battery_guard.py:TestCliQuiet:test_not_discharging_takes_no_action[Not charging-3]",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestWindowBoundsMeetTheWritersStamp:test_an_emitted_row_meets_the_bounds_exactly[stamped-just-inside-the-cutoff]",
+    "scripts/tests/test_legibility_nightly.py:test_run_nightly_persists_a_corrections_only_night",
+    "scripts/tests/test_check_transcript_check_liveness.py:test_exit_status_two_exits_nonzero",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestFlipPreconditionsScript:test_import_time_stderr_is_dropped_from_a_passing_report",
+    "scripts/tests/test_install_laptop_transcript_secret_sweep.py:test_the_preflight_imports_the_sweep_exactly_as_the_wrapper_runs_it",
+    "tests/scripts/test_setup_host_user_timers.py:test_site_fails_when_the_script_is_missing",
+    "scripts/tests/test_reclaim_orphaned_worktrees.py:test_list_returns_only_parkings_under_root_with_parsed_fields",
+    "tests/scripts/test_check_orchestrator_unit_parity.py:test_installer_installs_a_socket_unit_under_its_own_name_and_enables_it",
+    "tests/scripts/test_script_probe_pipelines.py:test_verify_reports_ping_ok_when_the_reply_is_sigpiped",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestMinimumSample:test_pooled_n_below_the_minimum_is_insufficient_signal[7-pooled]",
+    "tests/scripts/test_check_dashboard_unit_parity.py:test_parity_verdict_classifies[imposter-missing-script-2]",
+    "scripts/tests/test_inline_suppression_ratchet.py:test_renaming_and_splitting_a_file_of_grandfathered_markers_is_green",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestItemFiveNamesTheBranchThatSatisfiedIt:test_the_real_option_b_passes_item_5_and_names_its_branch",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_a_failed_sweep_is_narrated_still_alarmed_on_and_exits_zero",
+    "scripts/tests/test_restart_all_orchestrators.py:test_an_unreadable_monotonic_clock_aborts_the_sweep_before_any_restart[fractional-only]",
+    "scripts/tests/test_install_laptop_gate_shim.py:test_check_fails_on_an_installed_wrapper_that_ignores_gate_bin",
+    "scripts/tests/test_flag_marker_check_wrapper.py:test_wrapper_resolves_uv_from_home_local_bin_when_path_omits_it",
+    "scripts/tests/test_legibility_nightly.py:test_git_status_changed_detects_dirty_codebook",
+    "tests/scripts/test_check_network_exposure.py:test_cli_missing_script_exits_2_without_the_tag",
+    "tests/scripts/test_setup_host_client_feed_unit.py:test_a_refused_render_leaves_the_installed_units_alone_and_the_bootstrap_running",
+    "scripts/tests/test_lms_ctl.py:test_an_injected_inventory_is_the_callers_own_pairing",
+    "tests/scripts/test_drain_process_leak_isolation.py:TestRunInNewSessionUntil:test_a_child_that_exits_first_is_reported_as_completed",
+    "scripts/tests/test_sitting_return_brief.py:TestSections:test_the_host_block_then_the_six_mandated_sections_in_order_as_level_two_headings",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_the_wrapper_journals_the_report_line",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_wrapper_resolves_uv_only_for_the_half_without_a_seam[COVERAGE_CENSUS_CMD-fake-census-expected_whos0]",
+    "scripts/tests/test_check_memory_metadata_census_reporting.py:test_last_run_just_outside_window_fails",
+    "scripts/tests/test_restart_fused_memory.py:test_drain_signals_sigusr1_and_waits_for_marker",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestPooledStores:test_a_missing_store_is_a_usage_fault[missing-first]",
+    "scripts/tests/test_restart_all_orchestrators.py:test_a_later_units_admission_is_not_halted_while_an_earlier_units_verify_is_awaited",
+    "scripts/tests/test_check_write_triage_flip_preconditions.py:TestFlipPreconditionsScript:test_marking_candidates_zero_does_not_satisfy_the_gate",
+    "scripts/tests/test_flip_reify_gate_exclude_heavy.py:test_rejects_unknown_argument",
+    "scripts/tests/test_lms_ctl.py:test_installer_fails_when_the_effective_workingdirectory_is_elsewhere",
+    "tests/scripts/test_lock_charter_drift_heal.py:TestMain:test_done_when_two_runs_over_a_divergent_sibling_file_exactly_one_task",
+    "scripts/tests/test_legibility_unlanded.py:test_commit_only_reports_a_no_op_without_retrying",
+    "scripts/tests/test_memory_metadata_coverage_census_wrapper.py:test_the_census_measures_a_linked_worktree_at_mains_tip",
+    "scripts/tests/test_check_task_verify_lanes_in_service.py:TestNotYet:test_the_latest_record_has_lanes_off",
+    "scripts/tests/test_audit_delivered_checks.py:test_load_manifest_checks_carries_sidecar_path_capabilities",
+    "scripts/tests/test_reclaim_orphaned_worktrees.py:test_reclaim_dry_run_removes_and_commits_nothing",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_section_4_restarts_when_the_render_succeeded_and_env_exists",
+    "scripts/tests/test_legibility_session_runner.py:test_a_successful_verdict_quoting_a_cap_banner_is_a_verdict",
+    "tests/scripts/test_check_fused_memory_unit_parity.py:test_gate_reports_drift_when_a_required_directive_is_missing",
+    "scripts/tests/test_merge_deep_canary_predicate.py:TestPooledStores:test_metrics_pool_across_repeated_runs_db",
+    "scripts/tests/test_recon_busy_check.py:test_cli_busy_prints_word_then_one_detail_line_per_cycle",
+    "scripts/tests/test_install_transcript_retention_sweep_timer.py:test_the_default_prefix_runs_the_resolved_uv"
+   ],
+   "only_user_secs": 511.11899999999997,
+   "user_families": [
+    [
+     "~/.local/share/vite-plus",
+     397,
+     1235.669,
+     269
+    ],
+    [
+     "~/bin",
+     396,
+     1205.1010000000003,
+     269
+    ],
+    [
+     "~/Android",
+     396,
+     1205.1010000000003,
+     269
+    ],
+    [
+     "~/.local/npm-global/bin",
+     396,
+     1205.1010000000003,
+     269
+    ],
+    [
+     "~/.cargo",
+     396,
+     1205.1010000000003,
+     269
+    ],
+    [
+     "<main-checkout>/",
+     388,
+     918.6399999999999,
+     276
+    ],
+    [
+     "~/.local/bin/bash",
+     342,
+     1045.8910000000005,
+     241
+    ],
+    [
+     "~/.local/share/uv",
+     265,
+     901.4920000000008,
+     114
+    ],
+    [
+     "~/.local/share/lib",
+     265,
+     901.4920000000008,
+     114
+    ],
+    [
+     "~/lib",
+     265,
+     901.4920000000008,
+     114
+    ],
+    [
+     "~/.local/lib/python313.zip",
+     265,
+     901.4920000000008,
+     114
+    ],
+    [
+     "/home/lib",
+     265,
+     901.4920000000008,
+     114
+    ],
+    [
+     "/etc/gitconfig",
+     223,
+     636.1510000000001,
+     150
+    ],
+    [
+     "~/.config/git/config",
+     220,
+     575.741,
+     148
+    ],
+    [
+     "~/.gitconfig",
+     220,
+     575.741,
+     148
+    ],
+    [
+     "~/.local/bin/dirname",
+     214,
+     880.0090000000001,
+     124
+    ],
+    [
+     "/etc/gitattributes",
+     181,
+     431.63299999999975,
+     129
+    ],
+    [
+     "~/.config/git/attributes",
+     180,
+     430.7949999999998,
+     128
+    ],
+    [
+     "~/.config/git/ignore",
+     179,
+     413.38199999999983,
+     126
+    ],
+    [
+     "~/.local/bin/python3",
+     148,
+     436.19999999999976,
+     106
+    ],
+    [
+     "~/.local/lib/python3.12",
+     135,
+     514.0519999999998,
+     77
+    ],
+    [
+     "~/.local/bin/grep",
+     125,
+     335.013,
+     103
+    ],
+    [
+     "~/.local/bin/rm",
+     120,
+     772.2500000000001,
+     53
+    ],
+    [
+     "~/.local/bin/mktemp",
+     118,
+     770.9250000000002,
+     52
+    ],
+    [
+     "~/.local/bin/mkdir",
+     107,
+     444.5519999999997,
+     82
+    ],
+    [
+     "~/.local/bin/date",
+     77,
+     452.532,
+     23
+    ],
+    [
+     "~/.local/bin/mv",
+     71,
+     560.2239999999999,
+     26
+    ],
+    [
+     "~/.local/bin/git",
+     62,
+     180.306,
+     33
+    ],
+    [
+     "~/.local/bin/cp",
+     61,
+     118.739,
+     36
+    ],
+    [
+     "~/.local/bin/awk",
+     54,
+     382.78699999999986,
+     46
+    ],
+    [
+     "~/.local/bin/sleep",
+     51,
+     337.9980000000001,
+     23
+    ],
+    [
+     "~/.local/bin/cat",
+     47,
+     391.96299999999997,
+     3
+    ],
+    [
+     "~/.local",
+     44,
+     323.84499999999997,
+     0
+    ],
+    [
+     "~/.local/share",
+     44,
+     323.84499999999997,
+     0
+    ],
+    [
+     "~/.local/bin/cut",
+     37,
+     174.63899999999998,
+     34
+    ],
+    [
+     "~/.local/bin/sed",
+     34,
+     94.65,
+     28
+    ],
+    [
+     "~/.local/bin/tr",
+     29,
+     193.28699999999998,
+     18
+    ],
+    [
+     "/.git",
+     27,
+     239.67,
+     1
+    ],
+    [
+     "~/.local/bin/cmp",
+     27,
+     209.48999999999995,
+     1
+    ],
+    [
+     "~/.local/bin/ps",
+     24,
+     201.02299999999997,
+     0
+    ]
+   ],
+   "platform_entries": [
+    [
+     "/usr/bin",
+     409
+    ],
+    [
+     "/usr/local/bin",
+     401
+    ],
+    [
+     "/usr/local/sbin",
+     396
+    ],
+    [
+     "/usr/local/cuda-12.6",
+     396
+    ],
+    [
+     "/usr/sbin",
+     396
+    ],
+    [
+     "/usr/share/locale",
+     348
+    ],
+    [
+     "/usr/share/git-core",
+     200
+    ],
+    [
+     "/usr/local/lib",
+     189
+    ],
+    [
+     "/usr/lib/python3.12",
+     181
+    ],
+    [
+     "/usr/pyvenv.cfg",
+     181
+    ],
+    [
+     "/usr/lib/python312.zip",
+     181
+    ],
+    [
+     "/usr/lib/python3",
+     181
+    ],
+    [
+     "/usr/lib",
+     181
+    ],
+    [
+     "/usr/lib/git-core",
+     158
+    ],
+    [
+     "/usr/share/locale-langpack",
+     124
+    ],
+    [
+     "/etc/ssl",
+     114
+    ],
+    [
+     "/usr/lib/ssl",
+     65
+    ],
+    [
+     "/usr/lib/x86_64-linux-gnu",
+     45
+    ],
+    [
+     "/bin",
+     19
+    ],
+    [
+     "/usr/lib/locale",
+     9
+    ],
+    [
+     "/etc/mime.types",
+     8
+    ],
+    [
+     "/usr/local/etc",
+     8
+    ],
+    [
+     "/etc/localtime",
+     2
+    ],
+    [
+     "/etc/os-release",
+     2
+    ],
+    [
+     "/sbin",
+     1
+    ],
+    [
+     "/usr/games",
+     1
+    ],
+    [
+     "/usr/local/games",
+     1
+    ],
+    [
+     "/lib",
+     1
+    ],
+    [
+     "/usr/share/terminfo",
+     1
+    ],
+    [
+     "/etc/terminfo",
+     1
+    ]
+   ]
+  },
+  "tracked_per_test": {
+   "n": 655,
+   "zero": 211,
+   "median": 2,
+   "p90": 26,
+   "p99": 118,
+   "max": 5687,
+   "over50": 28
+  },
+  "over50": [
+   [
+    5687,
+    "tests/scripts/test_hook_module_checks.py:test_every_real_screen_unit_collects_its_node_ids",
+    [
+     "bash",
+     "python",
+     "uv"
+    ]
+   ],
+   [
+    1973,
+    "scripts/tests/test_audit_manifest_descriptor_drift_measured_corpus.py:test_identifier_anchor_names_a_definition_inside_its_certified_suite[2906-enforcement-matrix-suite-exists]",
+    []
+   ],
+   [
+    759,
+    "scripts/tests/test_lms_marker_contract.py:test_the_delivered_check_grep_finds_exactly_this_tasks_files",
+    []
+   ],
+   [
+    120,
+    "scripts/tests/test_install_laptop_task_verify_lanes.py:test_no_ssh_call_touches_a_unit",
+    [
+     "awk",
+     "base64",
+     "basename",
+     "bash",
+     "cat",
+     "cmp",
+     "comm",
+     "dirname",
+     "echo",
+     "findmnt",
+     "hostname",
+     "mkdir"
+    ]
+   ],
+   [
+    120,
+    "scripts/tests/test_install_laptop_task_verify_lanes.py:TestApply:test_a_second_apply_changes_nothing",
+    [
+     "awk",
+     "base64",
+     "basename",
+     "bash",
+     "cat",
+     "cmp",
+     "comm",
+     "dirname",
+     "echo",
+     "findmnt",
+     "hostname",
+     "mkdir"
+    ]
+   ],
+   [
+    118,
+    "scripts/tests/test_provision_verify_host.py:test_a_dry_run_names_each_step_and_touches_nothing",
+    [
+     "awk",
+     "bash",
+     "comm",
+     "dirname",
+     "echo",
+     "mktemp",
+     "node",
+     "python",
+     "rm",
+     "sort",
+     "xargs"
+    ]
+   ],
+   [
+    118,
+    "scripts/tests/test_provision_verify_host.py:TestSyncConfig:test_an_unchanged_render_is_not_rewritten",
+    [
+     "awk",
+     "base64",
+     "basename",
+     "bash",
+     "cat",
+     "cmp",
+     "comm",
+     "dirname",
+     "echo",
+     "fake-ssh",
+     "hostname",
+     "mkdir"
+    ]
+   ],
+   [
+    118,
+    "scripts/tests/test_check_verify_host.py:test_the_text_table_has_a_header_and_one_line_per_requirement",
+    [
+     "date",
+     "dirname",
+     "echo",
+     "mkdir",
+     "node",
+     "npm",
+     "python3",
+     "stat",
+     "tee"
+    ]
+   ],
+   [
+    118,
+    "scripts/tests/test_check_verify_host.py:test_a_malformed_roster_exits_2_rather_than_reporting_no_hosts",
+    [
+     "node"
+    ]
+   ],
+   [
+    117,
+    "scripts/tests/test_verify_host_contract.py:TestTheRenderedWrapper:test_it_puts_the_dispatchers_tool_path_first",
+    [
+     "date",
+     "dirname",
+     "env",
+     "mkdir",
+     "node",
+     "stat",
+     "tee"
+    ]
+   ],
+   [
+    117,
+    "scripts/tests/test_verify_host_contract.py:TestTheRenderedWrapper:test_a_log_under_four_mib_keeps_growing",
+    [
+     "date",
+     "dirname",
+     "mkdir",
+     "node",
+     "orchestrator",
+     "stat",
+     "tee"
+    ]
+   ],
+   [
+    117,
+    "scripts/tests/test_provision_verify_host.py:TestRefusals:test_a_usage_error_exits_2[no_host]",
+    [
+     "awk",
+     "basename",
+     "bash",
+     "comm",
+     "dirname",
+     "echo",
+     "python",
+     "sort",
+     "xargs"
+    ]
+   ],
+   [
+    116,
+    "scripts/tests/test_verify_host_contract.py:TestRenderRefuses:test_a_host_config_main_branch_that_is_not_a_branch_name[branch_not_a_string]",
+    []
+   ],
+   [
+    91,
+    "tests/scripts/test_hook_module_checks.py:test_the_real_tree_maps_each_red_main_episode_file[retired-wiring-sweep-2026-11-17]",
+    []
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_timer.py:test_install_removes_only_the_named_dropin",
+    [
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "rm",
+     "rmdir",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_timer.py:test_install_fails_when_self_verify_omits_timer",
+    [
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_timer.py:test_install_copies_templates_and_enables_timer",
+    [
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_health_timer.py:test_install_fails_when_self_verify_omits_timer",
+    [
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_trickle_health_timer.py:test_install_copies_templates_and_enables_timer",
+    [
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_transcript_check_timer.py:test_install_fails_when_self_verify_omits_timer",
+    [
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    77,
+    "scripts/tests/test_install_transcript_check_timer.py:test_install_copies_templates_and_enables_timer",
+    [
+     "cp",
+     "dirname",
+     "grep",
+     "mkdir",
+     "python",
+     "systemctl"
+    ]
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_nothing_to_check_is_an_empty_listing[non-py-non-screen]",
+    []
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_an_invalid_reader_map_cannot_list[readers-not-a-list]",
+    []
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_an_invalid_manifest_cannot_list_a_triggered_screen[unknown-entry-key]",
+    []
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_a_staged_path_an_entry_names_lists_its_reader_unit_scoped_to_the_node_ids",
+    []
+   ],
+   [
+    54,
+    "tests/scripts/test_hook_module_checks.py:test_a_dependency_module_type_checks_every_module[shared]",
+    []
+   ],
+   [
+    53,
+    "scripts/tests/test_audit_manifest_descriptor_drift_report_cli.py:test_main_project_root_is_repeatable",
+    []
+   ],
+   [
+    53,
+    "scripts/tests/test_audit_manifest_descriptor_drift_report_cli.py:test_main_discovery_failure_exits_1_whatever_the_unbound_list_holds",
+    []
+   ]
+  ],
+  "net_top": [
+   [
+    [
+     "net_loopback",
+     "AF_INET:127.0.0.1:<port>"
+    ],
+    69
+   ],
+   [
+    [
+     "net_unix",
+     "unix:@/tmp/.X11-unix/X0"
+    ],
+    45
+   ],
+   [
+    [
+     "net_unix",
+     "unix:/run/dbus/system_bus_socket"
+    ],
+    10
+   ],
+   [
+    [
+     "net_loopback",
+     "AF_INET:127.0.0.2:<port>"
+    ],
+    7
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET6:2606:4700::6810:d483:443"
+    ],
+    5
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET6:2606:4700::6810:d583:443"
+    ],
+    2
+   ],
+   [
+    [
+     "net_unix",
+     "unix:/run/systemd/journal/stdout"
+    ],
+    2
+   ],
+   [
+    [
+     "net_other",
+     "AF_INET:104.16.212.131:443"
+    ],
+    1
+   ]
+  ],
+  "tests_writing_repo": 0
+ }
+}

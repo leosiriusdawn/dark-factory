@@ -8,8 +8,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 
 from orchestrator import session_hooks as sh
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Step-11: merge_hook_settings (MERGE-not-clobber)
@@ -137,41 +140,25 @@ def test_merge_hook_settings_creates_hooks_key_when_absent(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def _init_primary_checkout_with_hooks(tmp_path: Path) -> Path:
-    """Create a temp git checkout under *tmp_path* with a real hooks trio, committed."""
-    primary = tmp_path / 'primary'
-    primary.mkdir()
-    subprocess.run(['git', 'init', '-q'], cwd=primary, check=True)
-    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=primary, check=True)
-    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=primary, check=True)
-    hooks_dir = primary / 'skills' / 'spawn' / 'hooks'
-    hooks_dir.mkdir(parents=True)
-    for script_name in ('session-start.sh', 'notification.sh', 'stop.sh'):
-        (hooks_dir / script_name).write_text('#!/bin/sh\n')
-    (primary / 'README.md').write_text('primary checkout\n')
-    subprocess.run(['git', 'add', '-A'], cwd=primary, check=True)
-    subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=primary, check=True)
-    return primary
+_HOOKS_SEED = RepoSeed(
+    files=(
+        ('skills/spawn/hooks/session-start.sh', '#!/bin/sh\n'),
+        ('skills/spawn/hooks/notification.sh', '#!/bin/sh\n'),
+        ('skills/spawn/hooks/stop.sh', '#!/bin/sh\n'),
+        ('README.md', 'primary checkout\n'),
+    ),
+    message='init',
+)
 
-
-def _init_primary_checkout_with_partial_hooks(tmp_path: Path) -> Path:
-    """Like ``_init_primary_checkout_with_hooks`` but deliberately omits one
-    script, so the resolved candidate dir exists (git succeeds) yet fails the
-    ``all(...is_file())`` completeness guard in ``_hooks_script_dir``."""
-    primary = tmp_path / 'primary'
-    primary.mkdir()
-    subprocess.run(['git', 'init', '-q'], cwd=primary, check=True)
-    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=primary, check=True)
-    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=primary, check=True)
-    hooks_dir = primary / 'skills' / 'spawn' / 'hooks'
-    hooks_dir.mkdir(parents=True)
-    # Deliberately omit stop.sh.
-    for script_name in ('session-start.sh', 'notification.sh'):
-        (hooks_dir / script_name).write_text('#!/bin/sh\n')
-    (primary / 'README.md').write_text('primary checkout with partial hooks\n')
-    subprocess.run(['git', 'add', '-A'], cwd=primary, check=True)
-    subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=primary, check=True)
-    return primary
+# Omits stop.sh, so the candidate dir exists yet fails _hooks_script_dir's all-is_file guard.
+_PARTIAL_HOOKS_SEED = RepoSeed(
+    files=(
+        ('skills/spawn/hooks/session-start.sh', '#!/bin/sh\n'),
+        ('skills/spawn/hooks/notification.sh', '#!/bin/sh\n'),
+        ('README.md', 'primary checkout with partial hooks\n'),
+    ),
+    message='init',
+)
 
 
 def _fake_session_hooks_path(root: Path) -> Path:
@@ -186,7 +173,7 @@ def test_hooks_script_dir_resolves_to_primary_checkout_from_linked_worktree(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    primary = _init_primary_checkout_with_hooks(tmp_path)
+    primary = seed_repo(tmp_path / 'primary', _HOOKS_SEED)
     worktree = tmp_path / 'worktree-2288'
     subprocess.run(
         ['git', 'worktree', 'add', '-q', str(worktree), '-b', 'wt-2288'],
@@ -206,7 +193,7 @@ def test_hooks_script_dir_falls_back_when_candidate_missing_a_script(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """git resolves fine and the candidate dir exists, but it is missing one
+    """The main checkout resolves and the candidate dir exists, but it is missing one
     of the three hook scripts -- the ``all(...is_file())`` guard must reject
     it and fall back to parents[3] rather than returning the incomplete
     candidate (e.g. an installed/partial checkout where skills/spawn/hooks is
@@ -215,7 +202,7 @@ def test_hooks_script_dir_falls_back_when_candidate_missing_a_script(
     different directories -- otherwise a regression that wrongly accepted the
     incomplete candidate would go unnoticed, since both would resolve to the
     same path when the fake file lives directly under the primary checkout."""
-    primary = _init_primary_checkout_with_partial_hooks(tmp_path)
+    primary = seed_repo(tmp_path / 'primary', _PARTIAL_HOOKS_SEED)
     worktree = tmp_path / 'worktree-partial'
     subprocess.run(
         ['git', 'worktree', 'add', '-q', str(worktree), '-b', 'wt-partial'],
@@ -236,35 +223,34 @@ def test_hooks_script_dir_falls_back_to_parents3_when_not_a_git_checkout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_file = _fake_session_hooks_path(tmp_path)
+    assert not any((ancestor / '.git').exists() for ancestor in fake_file.parents), (
+        f'fixture premise: no ancestor of {fake_file} may hold .git'
+    )
     monkeypatch.setattr(sh, '__file__', str(fake_file))
-    # Hermetic regardless of ambient git topology: cap git's upward .git
-    # search at tmp_path so this test's "not a git checkout" premise holds
-    # even if /tmp (or some ancestor) happens to sit inside a real repo.
-    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path))
 
     resolved = sh._hooks_script_dir()
 
     assert resolved == fake_file.resolve().parents[3] / 'skills' / 'spawn' / 'hooks'
 
 
-def test_hooks_script_dir_falls_back_when_git_common_dir_is_empty(
+def test_hooks_script_dir_resolves_to_primary_checkout_without_git_on_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Distinct fallback path from the not-a-git-checkout case above: git
-    itself succeeds (returncode 0) but reports an empty/blank
-    --git-common-dir, which must also degrade to the parents[3] fallback."""
-    fake_file = _fake_session_hooks_path(tmp_path)
+    primary = seed_repo(tmp_path / 'primary', _HOOKS_SEED)
+    worktree = tmp_path / 'worktree-nogit'
+    subprocess.run(
+        ['git', 'worktree', 'add', '-q', str(worktree), '-b', 'wt-nogit'],
+        cwd=primary,
+        check=True,
+    )
+    fake_file = _fake_session_hooks_path(worktree)
     monkeypatch.setattr(sh, '__file__', str(fake_file))
-
-    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, returncode=0, stdout='   \n', stderr='')
-
-    monkeypatch.setattr(subprocess, 'run', _fake_run)
+    monkeypatch.setenv('PATH', '')
 
     resolved = sh._hooks_script_dir()
 
-    assert resolved == fake_file.resolve().parents[3] / 'skills' / 'spawn' / 'hooks'
+    assert resolved == (primary / 'skills' / 'spawn' / 'hooks').resolve()
 
 
 # ---------------------------------------------------------------------------

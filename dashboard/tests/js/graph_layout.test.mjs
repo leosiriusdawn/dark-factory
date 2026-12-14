@@ -30,7 +30,7 @@ const EXPECTED_FUNCTION_NAMES = [
 ];
 
 // Builds a minimal task fixture matching the dep edge shape the dashboard
-// already ships (t.deps = [{id, done, title}, ...]) — see
+// already ships (t.deps = [{id, done}, ...]) — see
 // tab_tasks.jsx:20,30,268. Only `id` is populated here; computeTiers only
 // reads d.id. `status` is omitted entirely (not just `undefined`-valued)
 // when not passed, so fixtures used by tests that don't care about status

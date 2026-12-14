@@ -1,7 +1,6 @@
 """Integration tests for the write-time near-duplicate guard in add_memory (task 2467).
 
-Mirrors test_add_memory_snapshot_gate.py's harness: an AsyncMock memory
-service wired through create_mcp_server, invoked via
+Harness: an AsyncMock memory service wired through create_mcp_server, invoked via
 server._tool_manager.call_tool('add_memory', {...}).
 """
 
@@ -16,36 +15,29 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-# Shared note fixtures, owned by the pure-matcher suite. Imported rather than
-# copied so the two suites cannot drift: an edit to the straddling note (e.g.
-# adding or removing a phrase hit) must move BOTH the matcher assertions there
-# and the whole-tool assertions here, instead of leaving one silently
-# exercising a different scenario (task 3054, reviewer: duplication).
-#
-# The bare import resolves because fused-memory/tests/conftest.py inserts the
-# tests dir onto sys.path (the same mechanism that makes `from _fm_helpers
-# import X` work), and pytest loads a conftest by PATH regardless of import
-# mode. Do NOT reason about this from pytest's rootdir/prepend behaviour: the
-# repo-root pyproject.toml sets `--import-mode=importlib`, under which a test
-# file's own directory is NOT put on sys.path, so a root-bound run would fail
-# at collection without that insert. Verified green under -n0, under xdist,
-# standalone, and root-bound via `pytest -c pyproject.toml` from the repo root.
-from test_config_schema import (
+# Each note imported here also drives the pure-matcher suite in
+# test_config_schema.py, so an edit to one moves both and neither can drift
+# (task 3054). The bare import resolves because fused-memory/tests/conftest.py
+# inserts the tests dir onto sys.path, which the repo-root
+# `--import-mode=importlib` run needs.
+from _fm_helpers import (
+    HANDLER_NAME_SUFFICIENT_NOTE,
     MERGE_BASE_NEGATIVE_CONTROL_NOTE,
-    STRADDLING_WRITE_FIXTURE,
+    TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE,
 )
+from _injected_backends import injected_backends
 
 from fused_memory.config.schema import (
     Mem0UpdateConfig,
     ReconciliationConfig,
 )
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.models.scope import Scope
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_cluster_store import TopicClusterStore, derive_topic_cluster
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY
 from server.write_triage_harness import (
     TOPIC_MATCH_CONTENT,
+    configure_pass_through_add_memory,
     configure_reject_guard_config,
     configure_triage_config,
     search_candidate,
@@ -59,19 +51,6 @@ _EXISTING_DUPLICATE = f'{_CONTENT} (existing entry)'
 # A peer for `consolidate_memories`' `retain` arm (task 3134). Full 36-char
 # UUID: the op refuses anything shorter by name, per slot.
 _RETAINED_PEER = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
-
-
-def _configure_pass_through_add_memory(mock_service: AsyncMock) -> None:
-    """Configure mock_service.add_memory to return a dict-dumpable result.
-
-    Mirrors test_add_memory_snapshot_gate.py: an unspecced AsyncMock's default
-    return value chains AsyncMock all the way down, so ``result.model_dump()``
-    would itself be an unawaited coroutine unless the return value is an
-    explicit MagicMock with model_dump configured.
-    """
-    mem_result = MagicMock()
-    mem_result.model_dump.return_value = {'id': 'ok'}
-    mock_service.add_memory.return_value = mem_result
 
 
 class TestAddMemoryNearDuplicateGate:
@@ -143,7 +122,7 @@ class TestAddMemoryNearDuplicateGate:
         """A search match scoring well below the threshold does not block the write."""
         mock_service = AsyncMock()
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.50)]
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -170,7 +149,7 @@ class TestAddMemoryNearDuplicateGate:
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.97)]
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -198,7 +177,7 @@ class TestAddMemoryNearDuplicateGate:
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.97)]
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -222,7 +201,7 @@ class TestAddMemoryNearDuplicateGate:
         """A search error must never block the write — fail-open, not fail-closed."""
         mock_service = AsyncMock()
         mock_service.search.side_effect = TimeoutError('search backend unavailable')
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -257,7 +236,7 @@ class TestAddMemoryNearDuplicateGate:
         mock_service.search.side_effect = TypeError(
             "search() got an unexpected keyword argument 'stores'"
         )
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -281,7 +260,7 @@ class TestAddMemoryNearDuplicateGate:
         """No candidate results at all → no match → write proceeds."""
         mock_service = AsyncMock()
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -309,7 +288,7 @@ class TestAddMemoryNearDuplicateGate:
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.97)]
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         await server._tool_manager.call_tool(
@@ -337,12 +316,11 @@ class TestAddMemoryNearDuplicateGate:
         A write that omits category (auto-classified downstream by the
         service) is not covered by this write-time guard. This is
         best-effort scoping, mirroring the explicit-category pattern the
-        existing recon-stage guards (count_snapshot / mixed_temporal_framing
-        / conflicting_task_status) already use.
+        recon-stage mixed_temporal_framing guard already uses.
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.97)]
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -381,7 +359,7 @@ class TestAddMemoryNearDuplicateGate:
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.97)]
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -407,7 +385,7 @@ class TestAddMemoryNearDuplicateGate:
         procedural_knowledge lives only in Mem0, but memory_service.search
         defaults to text-based routing (see routing/router.py): content
         containing temporal keywords like "before"/"after" is classified
-        QueryType.temporal and routed graphiti-only, so _search_mem0 never
+        QueryType.temporal and routed graphiti-only, so MemoryReads._search_mem0 never
         runs and the guard would silently fail open on exactly the gotcha
         phrasing it exists to catch. Passing stores=['mem0'] short-circuits
         that routing decision via router.route()'s stores_override branch,
@@ -415,7 +393,7 @@ class TestAddMemoryNearDuplicateGate:
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
         content = (
             'Before writing to write_queue.db verify the path; the merge '
@@ -444,21 +422,20 @@ class TestAddMemoryNearDuplicateGate:
         assert kwargs.get('limit') == 5
 
     @pytest.mark.asyncio
-    async def test_blocks_on_results_built_by_the_real_search_path(self):
+    async def test_blocks_on_results_built_by_the_real_search_path(
+        self, mock_config, build_memory_service
+    ):
         """End-to-end seam regression for esc-3658-1.
 
         Every other test here hand-builds the result shape, so all of them
         would have stayed green while the guard went dark in production.  This
         one drives ``memory_service.search`` with results produced by the real
-        ``MemoryService._search_mem0`` — the actual RRF stamping, not a fixture
-        approximating it — and asserts the write is still soft-blocked.
+        ``MemoryService.search`` over Mem0 — the actual RRF stamping, not a
+        fixture approximating it — and asserts the write is still soft-blocked.
         """
-        from fused_memory.services.memory_service import MemoryService
-
-        # Real _search_mem0, real stamping, stubbed only at the backend seam.
-        svc = MemoryService.__new__(MemoryService)
-        svc.mem0 = MagicMock()
-        svc.mem0.search = AsyncMock(return_value={
+        # Real search path, real stamping, stubbed only at the backend seam.
+        svc = build_memory_service(mock_config, mem0=MagicMock())
+        injected_backends(svc).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm-real-1',
@@ -468,11 +445,13 @@ class TestAddMemoryNearDuplicateGate:
                 },
             ]
         })
-        real_results = await svc._search_mem0(
+        real_results = await svc.search(
             _CONTENT,
-            Scope(project_id=_PROJECT_ID),
+            project_id=_PROJECT_ID,
+            stores=['mem0'],
             limit=5,
             categories=['procedural_knowledge'],
+            anchor_topics=False,
         )
 
         # Sanity-check the premise: this is genuinely the post-RRF shape.
@@ -514,7 +493,7 @@ class TestAddMemoryNearDuplicateGateConfig:
             near_dup_threshold=0.92,
         )
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.97)]
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -547,7 +526,7 @@ class TestAddMemoryNearDuplicateGateConfig:
             near_dup_threshold=0.99,
         )
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.97)]
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -627,7 +606,7 @@ class TestAddMemoryTopicClusterGate:
             topic_clusters=[topic_cluster()],
         )
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -675,7 +654,7 @@ class TestAddMemoryTopicClusterGate:
             topic_clusters=[topic_cluster()],
         )
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -722,7 +701,7 @@ class TestAddMemoryTopicClusterGate:
             near_dup_threshold=0.92,
             topic_clusters=[topic_cluster()],
         )
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -757,7 +736,7 @@ class TestAddMemoryTopicClusterGate:
             topic_clusters=[topic_cluster()],
         )
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -796,7 +775,7 @@ class TestAddMemoryTopicClusterGate:
             near_dup_threshold=0.92,
             topic_clusters=[topic_cluster()],
         )
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -830,7 +809,7 @@ class TestAddMemoryTopicClusterGate:
             near_dup_threshold=0.92,
             topic_clusters=[topic_cluster()],
         )
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -876,7 +855,7 @@ class TestAddMemoryTopicClusterGate:
             topic_clusters=[],
         )
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -911,7 +890,7 @@ class TestAddMemoryTopicClusterGate:
             near_dup_threshold=0.92,
             topic_clusters=[topic_cluster()],
         )
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -950,7 +929,7 @@ class TestAddMemoryTopicClusterGate:
             mock_service, near_dup_threshold=0.92, topic_clusters=[topic_cluster()],
         )
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -977,14 +956,14 @@ class TestAddMemorySufficientPhraseGate:
     rather than the synthetic ``topic_cluster()``, so the clusters agents
     actually hit in production are exercised through the whole tool path.
 
-    The content is the reconstructed straddling-write fixture IMPORTED from
-    ``tests/test_config_schema.py`` -- one distinct phrase in each of three
-    clusters, which under count-only matching was blocked by none. Importing
-    rather than copying keeps this end-to-end assertion and the pure-matcher
-    assertions pinned to the same scenario.
+    The content names only ``_handle_already_done_report``, the one phrase
+    of its cluster declared sufficient, so a block here can only come from
+    the sufficient-phrase arm. It and the enumeration negative control are
+    imported from ``tests/_fm_helpers.py``, shared with the pure-matcher
+    assertions in ``tests/test_config_schema.py``.
     """
 
-    STRADDLING_CONTENT = STRADDLING_WRITE_FIXTURE
+    SUFFICIENT_CONTENT = HANDLER_NAME_SUFFICIENT_NOTE
 
     @staticmethod
     def _configure_real_clusters(mock_service: AsyncMock) -> None:
@@ -998,18 +977,18 @@ class TestAddMemorySufficientPhraseGate:
         )
 
     @pytest.mark.asyncio
-    async def test_straddling_write_is_blocked_before_the_cosine_search(self):
+    async def test_sufficient_phrase_write_is_blocked_before_the_cosine_search(self):
         """The headline fix, end to end: blocked, routed, and no embedding round-trip."""
         mock_service = AsyncMock()
         self._configure_real_clusters(mock_service)
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
             'add_memory',
             {
-                'content': self.STRADDLING_CONTENT,
+                'content': self.SUFFICIENT_CONTENT,
                 'category': 'procedural_knowledge',
                 'agent_id': 'claude-interactive',
                 'project_id': _PROJECT_ID,
@@ -1017,7 +996,7 @@ class TestAddMemorySufficientPhraseGate:
         )
 
         assert result.get('error_type') == 'ProceduralKnowledgeKnownTopicClusterWriteRejected', (
-            f'Expected the straddling write to be blocked, got: {result!r}'
+            f'Expected the sufficient-phrase write to be blocked, got: {result!r}'
         )
         assert (
             result.get('topic_id') == 'architect-report-task-already-done-main-reachability'
@@ -1025,7 +1004,7 @@ class TestAddMemorySufficientPhraseGate:
         # A SINGLE-element list, deliberately shorter than the cluster's
         # min_phrase_hits=2: a sufficient-phrase block reports exactly what
         # fired, which is what makes the routing unambiguous.
-        assert result.get('matched_phrases') == ['report_task_already_done'], (
+        assert result.get('matched_phrases') == ['_handle_already_done_report'], (
             f'Expected only the sufficient phrase reported, got: {result!r}'
         )
         assert result.get('hint'), f'Expected a non-empty hint, got: {result!r}'
@@ -1040,13 +1019,13 @@ class TestAddMemorySufficientPhraseGate:
         mock_service = AsyncMock()
         self._configure_real_clusters(mock_service)
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
             'add_memory',
             {
-                'content': self.STRADDLING_CONTENT,
+                'content': self.SUFFICIENT_CONTENT,
                 'category': 'procedural_knowledge',
                 'agent_id': 'claude-interactive',
                 'project_id': _PROJECT_ID,
@@ -1076,13 +1055,13 @@ class TestAddMemorySufficientPhraseGate:
         """
         mock_service = AsyncMock()
         self._configure_real_clusters(mock_service)
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
             'add_memory',
             {
-                'content': self.STRADDLING_CONTENT,
+                'content': self.SUFFICIENT_CONTENT,
                 'category': 'procedural_knowledge',
                 'agent_id': 'recon-stage-memory_consolidator',
                 'project_id': _PROJECT_ID,
@@ -1101,7 +1080,7 @@ class TestAddMemorySufficientPhraseGate:
         mock_service = AsyncMock()
         self._configure_real_clusters(mock_service)
         mock_service.search.return_value = []
-        _configure_pass_through_add_memory(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -1116,6 +1095,31 @@ class TestAddMemorySufficientPhraseGate:
 
         assert result.get('error_type') != 'ProceduralKnowledgeKnownTopicClusterWriteRejected', (
             f'A plain git-ancestry note must not be blocked; got: {result!r}'
+        )
+        mock_service.search.assert_called_once()
+        mock_service.add_memory.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_tool_name_enumeration_is_not_blocked(self):
+        """Task 4815: listing the plan-tools report_* tools is not the gate-3011 topic."""
+        mock_service = AsyncMock()
+        self._configure_real_clusters(mock_service)
+        mock_service.search.return_value = []
+        configure_pass_through_add_memory(mock_service)
+        server = create_mcp_server(mock_service)
+
+        result = await server._tool_manager.call_tool(
+            'add_memory',
+            {
+                'content': TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE,
+                'category': 'procedural_knowledge',
+                'agent_id': 'claude-interactive',
+                'project_id': _PROJECT_ID,
+            },
+        )
+
+        assert result.get('error_type') != 'ProceduralKnowledgeKnownTopicClusterWriteRejected', (
+            f'A tool-name enumeration must not be blocked; got: {result!r}'
         )
         mock_service.search.assert_called_once()
         mock_service.add_memory.assert_called_once()
@@ -1286,7 +1290,7 @@ def _derived_guard_service() -> AsyncMock:
         topic_clusters=[],
     )
     mock_service.search.return_value = []
-    _configure_pass_through_add_memory(mock_service)
+    configure_pass_through_add_memory(mock_service)
     return mock_service
 
 
@@ -1386,9 +1390,10 @@ class TestRuntimeSeededClusterBlocksAProbeWrite:
 
 
 _LONG_PADDING = ' The surrounding narrative restates the cycle context at length.' * 6
-_LONG_SNAPSHOT_CONTENT = (
-    'As of 2026-05-28, project reify has 2 pending / 2 in-progress / '
-    '0 blocked / 1 deferred / 1505 done / 148 cancelled tasks.' + _LONG_PADDING
+_LONG_MIXED_FRAMING_CONTENT = (
+    'BillingService.run_billing previously used BillingConfig with static '
+    'defaults; it now overlays governed own_use_rate_pence_per_kwh onto the '
+    'BillingConfig.' + _LONG_PADDING
 )
 
 
@@ -1427,18 +1432,18 @@ class TestAddMemoryGuardBlocksDiscloseTheirExcerptClip:
 
         result = await _add(
             server,
-            _LONG_SNAPSHOT_CONTENT,
+            _LONG_MIXED_FRAMING_CONTENT,
             category='temporal_facts',
             agent_id='recon-stage-task_knowledge_sync',
         )
 
-        assert result.get('error') == 'count_snapshot_write_blocked', result
-        assert result['content_excerpt'] == _LONG_SNAPSHOT_CONTENT[:200], result
+        assert result.get('error') == 'mixed_temporal_framing_write_blocked', result
+        assert result['content_excerpt'] == _LONG_MIXED_FRAMING_CONTENT[:200], result
         assert result[TRUNCATION_FACTS_KEY] == [
             {
                 'field': 'content_excerpt',
                 'cap': 200,
-                'elided': len(_LONG_SNAPSHOT_CONTENT) - 200,
+                'elided': len(_LONG_MIXED_FRAMING_CONTENT) - 200,
             },
         ], result
         mock_service.add_memory.assert_not_called()

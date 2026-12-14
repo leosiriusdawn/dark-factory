@@ -19,8 +19,10 @@ widen the merge-time scoped-test selection to the whole owning package).
 from __future__ import annotations
 
 import pytest
+from shared.routing_split import split_bucket
 
 from orchestrator.config import (
+    DEFAULT_ALLOWED_MODELS,
     BackendsConfig,
     BudgetsConfig,
     EffortConfig,
@@ -30,14 +32,15 @@ from orchestrator.config import (
     RoutingRule,
     RuleMatch,
     RuleSet,
+    SplitMatch,
     TurnsConfig,
 )
 from orchestrator.routing import (
-    DEFAULT_ALLOWED_MODELS,
     PlanShape,
     RoleDefaults,
     RouteInputs,
     RoutingDecision,
+    configured_model,
     resolve_route,
 )
 
@@ -58,6 +61,7 @@ def _cfg_with_rules(*rules: RoutingRule) -> OrchestratorConfig:
 def _inputs(
     *,
     role_name: str = 'implementer',
+    task_id: str = '1',
     task_metadata: dict | None = None,
     plan_shape: PlanShape | None = None,
     routing_tier: int = 0,
@@ -68,7 +72,7 @@ def _inputs(
     'sonnet' sentinel distinguishable from any rule's opus/haiku set.model."""
     return RouteInputs(
         role_name=role_name,
-        task_id='1',
+        task_id=task_id,
         task_metadata={} if task_metadata is None else task_metadata,
         plan_shape=plan_shape,
         routing_tier=routing_tier,
@@ -434,6 +438,119 @@ class TestConditionSimpleSaturated:
         assert decision.rule_id is None
 
 
+class TestSplitCondition:
+    """split: the rule matches only task ids that ``split_bucket`` puts in
+    the rule's arm; an invocation with no task id is in no arm."""
+
+    _EXPERIMENT_ROLES = ['implementer', 'debugger']
+
+    @staticmethod
+    def _split_rule(*, salt='t', bucket=1, role=('implementer',)) -> RoutingRule:
+        return RoutingRule(
+            id=f'arm-{bucket}',
+            match=RuleMatch(role=list(role), split=SplitMatch(salt=salt, buckets=2, bucket=bucket)),
+            set=RuleSet(model='opus'),
+        )
+
+    @staticmethod
+    def _id_in_bucket(salt: str, bucket: int) -> str:
+        return next(
+            str(i) for i in range(1, 1001) if split_bucket(salt, str(i), 2) == bucket
+        )
+
+    def test_resolver_selects_exactly_the_split_bucket_ids(self):
+        cfg = _cfg_with_rules(self._split_rule())
+        ids = [str(i) for i in range(1, 1001)]
+
+        matched = {
+            task_id for task_id in ids
+            if resolve_route(_inputs(task_id=task_id), cfg).rule_id == 'arm-1'
+        }
+
+        assert matched == {task_id for task_id in ids if split_bucket('t', task_id, 2) == 1}
+        assert 0 < len(matched) < len(ids)
+
+    def test_split_ands_with_role(self):
+        cfg = _cfg_with_rules(self._split_rule(role=('architect',)))
+        in_arm = self._id_in_bucket('t', 1)
+
+        decision = resolve_route(_inputs(role_name='implementer', task_id=in_arm), cfg)
+
+        assert decision.rule_id is None
+
+    @pytest.mark.parametrize('bucket', [0, 1])
+    def test_empty_task_id_is_in_no_arm(self, bucket):
+        cfg = _cfg_with_rules(self._split_rule(bucket=bucket))
+
+        decision = resolve_route(_inputs(task_id=''), cfg)
+
+        assert decision.rule_id is None
+
+    def _experiment_one_cfg(self) -> OrchestratorConfig:
+        large = RuleSet(model='opus', max_turns=120)
+        return _cfg_with_rules(
+            RoutingRule(
+                id='large-plan-steps',
+                match=RuleMatch(role=self._EXPERIMENT_ROLES, plan_min_steps=12),
+                set=large,
+            ),
+            RoutingRule(
+                id='large-plan-modules-4',
+                match=RuleMatch(
+                    role=self._EXPERIMENT_ROLES,
+                    plan_min_modules=4,
+                    split=SplitMatch(salt='routing-exp-1', buckets=2, bucket=1),
+                ),
+                set=large,
+            ),
+            RoutingRule(
+                id='large-plan-modules',
+                match=RuleMatch(
+                    role=self._EXPERIMENT_ROLES,
+                    plan_min_modules=3,
+                    split=SplitMatch(salt='routing-exp-1', buckets=2, bucket=0),
+                ),
+                set=large,
+            ),
+            RoutingRule(
+                id='simple-saturated-full-path',
+                match=RuleMatch(role=['architect'], simple_saturated=True),
+                set=RuleSet(model='opus'),
+            ),
+            RoutingRule(
+                id='retry-tier-up',
+                match=RuleMatch(role=[*self._EXPERIMENT_ROLES, 'architect'], min_routing_tier=1),
+                set=RuleSet(model='+1'),
+            ),
+        )
+
+    def test_experiment_one_three_module_plan_splits_by_arm(self):
+        cfg = self._experiment_one_cfg()
+        plan = PlanShape(step_count=5, module_paths=('a', 'b', 'c'))
+
+        control = resolve_route(
+            _inputs(task_id=self._id_in_bucket('routing-exp-1', 0), plan_shape=plan), cfg,
+        )
+        treatment = resolve_route(
+            _inputs(task_id=self._id_in_bucket('routing-exp-1', 1), plan_shape=plan), cfg,
+        )
+
+        assert (control.rule_id, control.model) == ('large-plan-modules', 'opus')
+        assert treatment.rule_id is None
+        assert treatment.source_layer == 'config'
+        assert treatment.model == cfg.models.implementer
+
+    def test_experiment_one_four_module_plan_in_arm_one_takes_the_four_module_rule(self):
+        cfg = self._experiment_one_cfg()
+        plan = PlanShape(step_count=5, module_paths=('a', 'b', 'c', 'd'))
+
+        decision = resolve_route(
+            _inputs(task_id=self._id_in_bucket('routing-exp-1', 1), plan_shape=plan), cfg,
+        )
+
+        assert decision.rule_id == 'large-plan-modules-4'
+
+
 class TestConditionsAreAnded:
     """Two conditions on one rule must BOTH hold -- one satisfied + one not
     is a non-match."""
@@ -619,6 +736,70 @@ class TestCeilingFallback:
         assert decision.model == 'opus'
         assert decision.source_layer == 'policy_rule'
         assert decision.rule_id == 'r'
+        assert decision.rejected == ()
+
+
+class TestCeilingUnevaluatedFailsClosed:
+    """Task 5366: a ceiling'd model whose trailing-24h spend could not be read
+    (``None`` in ``spend_by_model``) is refused, not read as $0 spent. The
+    refusal falls back one layer like every other rejection, so dispatch is
+    never blocked. A ceiling'd model ABSENT from the mapping is the caller's
+    deliberate pre-ceiling route and is not checked."""
+
+    _CEILINGS = {'opus': 50.0}
+
+    def _cfg(self, *rules: RoutingRule) -> OrchestratorConfig:
+        return OrchestratorConfig(
+            models=ModelsConfig(implementer='sonnet'),
+            routing=RoutingConfig(rules=list(rules), per_model_daily_ceiling_usd=self._CEILINGS),
+        )
+
+    def _rule(self) -> RoutingRule:
+        return RoutingRule(id='r', match=RuleMatch(role=['implementer']), set=RuleSet(model='opus'))
+
+    def _inputs(self, spend_by_model: dict, task_metadata: dict | None = None) -> RouteInputs:
+        return RouteInputs(
+            role_name='implementer',
+            task_id='1',
+            task_metadata=task_metadata or {},
+            plan_shape=None,
+            routing_tier=0,
+            dispatch_count=0,
+            role_defaults=_role_defaults(model='haiku'),
+            spend_by_model=spend_by_model,
+        )
+
+    def test_an_unreadable_spend_refuses_the_policy_rule_model(self):
+        decision = resolve_route(self._inputs({'opus': None}), self._cfg(self._rule()))
+
+        assert decision.model == 'sonnet'
+        assert decision.source_layer == 'config'
+        assert decision.rule_id == 'r'
+        assert 'policy_rule:model-ceiling-unevaluated' in decision.rejected
+
+    def test_an_unreadable_spend_refuses_the_metadata_override_model(self):
+        inputs = self._inputs(
+            {'opus': None}, task_metadata={'model_overrides': {'implementer': 'opus'}},
+        )
+
+        decision = resolve_route(inputs, self._cfg())
+
+        assert decision.model == 'sonnet'
+        assert decision.source_layer == 'config'
+        assert 'metadata_override:model-ceiling-unevaluated' in decision.rejected
+
+    def test_a_model_absent_from_the_spend_mapping_keeps_the_pre_ceiling_route(self):
+        decision = resolve_route(self._inputs({}), self._cfg(self._rule()))
+
+        assert decision.model == 'opus'
+        assert decision.source_layer == 'policy_rule'
+        assert decision.rejected == ()
+
+    def test_a_measured_spend_under_the_ceiling_keeps_the_model(self):
+        decision = resolve_route(self._inputs({'opus': 10.0}), self._cfg(self._rule()))
+
+        assert decision.model == 'opus'
+        assert decision.source_layer == 'policy_rule'
         assert decision.rejected == ()
 
 
@@ -872,3 +1053,20 @@ class TestScopeCapacityFallback:
         assert decision.model == 'sonnet'
         assert decision.source_layer == 'config'
         assert 'metadata_override:model-capacity-exhausted' in decision.rejected
+
+
+class TestConfiguredModel:
+    """``configured_model`` names the model a config's layer-3 seat holds for
+    a role -- the one seat lookup resolve_route and the eval off-pin check
+    share -- or None when ModelsConfig seats no model for it."""
+
+    def test_role_with_its_own_seat(self):
+        assert configured_model('implementer', ModelsConfig(implementer='haiku')) == 'haiku'
+
+    def test_reviewer_variants_share_the_reviewer_seat(self):
+        assert configured_model('reviewer_comprehensive', ModelsConfig(reviewer='haiku')) == 'haiku'
+
+    def test_role_without_a_seat_is_none(self):
+        """agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR is dispatched through
+        TaskWorkflow._invoke but ModelsConfig has no field for it."""
+        assert configured_model('resettled_adjudicator', ModelsConfig()) is None

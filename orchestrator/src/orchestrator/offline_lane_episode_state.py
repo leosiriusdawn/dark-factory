@@ -509,6 +509,7 @@ class PassEffect:
     escalations_raised: tuple[str, ...]
     debts_offered: tuple[OfferedDebt, ...] = ()
     debts_undecided: tuple[str, ...] = ()
+    debts_starved: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -533,11 +534,16 @@ class PassEffect:
                 {'node': debt.node, 'trigger': debt.trigger.value, 'head': debt.head} for debt in self.debts_offered
             ],
             'debts_undecided': list(self.debts_undecided),
+            'debts_starved': list(self.debts_starved),
         }
 
     @classmethod
     def from_json(cls, payload: object) -> PassEffect:
-        """Strict on every key but the two debt fields, which an effect written before task 6865 lacks."""
+        """Strict on every key but the debt fields, which an effect written before task 6865 lacks.
+
+        Both eras read with () for the debts; :func:`effect_records_debts` tells them apart.
+        ``debts_starved`` alone is also absent from an effect written before task 12679.
+        """
         fields = _Fields(payload, 'pass effect')
         return cls(
             tests_counted=fields.strings('tests_counted'),
@@ -551,7 +557,13 @@ class PassEffect:
             escalations_raised=fields.strings('escalations_raised'),
             debts_offered=tuple(_offered_from_json(item) for item in fields.objects('debts_offered', absent=[])),
             debts_undecided=fields.strings('debts_undecided', absent=[]),
+            debts_starved=fields.strings('debts_starved', absent=[]),
         )
+
+
+def effect_records_debts(block: object) -> bool:
+    """Every effect block the lane wrote from task 6865 (epsilon2) on carries both debt fields, and none before it did."""
+    return isinstance(block, Mapping) and 'debts_offered' in block and 'debts_undecided' in block
 
 
 def _ended_from_json(payload: object) -> EndedEpisode:

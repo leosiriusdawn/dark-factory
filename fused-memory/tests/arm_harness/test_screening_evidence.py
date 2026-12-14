@@ -38,6 +38,8 @@ from fused_memory.arm_harness.screening_evidence import (
 )
 from fused_memory.arm_harness.slate import arm_endpoint
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 QWEN = slate_arm()
 SERVING_ROOT = Path(__file__).parents[3] / 'scripts' / 'local-model-serving'
 

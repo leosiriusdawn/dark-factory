@@ -1,0 +1,24 @@
+{
+  "task_id": "4324",
+  "reason": "Net-additive defect fix: task 4324 adds the degenerate-branch guard to classify_and_merge (two call points, before the ancestry short-circuit and inside the patch-id backstop) plus its _degenerate_branch_decision helper, so a zero-commit branch is answered blocked instead of already_merged or a no-op merge; nothing was refactored",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1530,
+      "current": 1538
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::classify_and_merge",
+      "baseline": 31,
+      "current": 36
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6066,
+      "current": 6074
+    }
+  ]
+}

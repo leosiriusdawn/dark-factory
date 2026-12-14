@@ -26,8 +26,8 @@ skip status never affects `-m` selection: a skipif-marked test is still
 collected, and only the marker governs deselection. So the assertions hold
 whether or not a backend is reachable, and the guard needs no running service;
 the up-to-~2s-per-module probe (worst case, backend unreachable — the very
-oversubscribed-box scenario this task targets) is why each carries generous
-@pytest.mark.timeout(120) headroom.
+oversubscribed-box scenario this task targets) fits inside the ambient
+per-test budget.
 
 This is a NEW module rather than an extension of
 test_integration_marker_config.py: sibling task 3019 edits that file, and 3020
@@ -42,56 +42,16 @@ default (the "deselected" assertion fails) and is NOT selected under
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
+from _fm_collect_only import collect_only
+
+pytestmark = pytest.mark.large
 
 TESTS_DIR = Path(__file__).resolve().parent
-FUSED_MEMORY_DIR = TESTS_DIR.parent
-FUSED_MEMORY_PYPROJECT = FUSED_MEMORY_DIR / 'pyproject.toml'
 
 
-def _collect(module_path: Path, *extra_args: str) -> str:
-    """Run `pytest --collect-only` on a real module bound to fused-memory's pyproject.toml.
-
-    Returns combined stdout+stderr. `-n0` overrides fused-memory's `-n auto`
-    addopts to keep collection serial without disabling the xdist plugin
-    outright (`-p no:xdist` would conflict with the surviving `-n auto` and
-    make pytest exit with "unrecognized arguments: -n"). Binding `-c` to the
-    real pyproject.toml means the real `-m 'not integration'` addopts govern
-    the default collection.
-
-    Collecting these real modules evaluates each live target's skip predicate
-    (qdrant_skipif() / _falkor_available()), which attempts a bounded ~2s
-    connection probe to the backend — so the caller gets generous timeout
-    headroom via @pytest.mark.timeout(120) over each file's own default budget.
-    """
-    result = subprocess.run(
-        [
-            sys.executable,
-            '-m',
-            'pytest',
-            '--collect-only',
-            '-q',
-            '-p',
-            'no:cacheprovider',
-            '-n0',
-            '-c',
-            str(FUSED_MEMORY_PYPROJECT),
-            *extra_args,
-            str(module_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=90,
-        cwd=str(FUSED_MEMORY_DIR),
-    )
-    return result.stdout + result.stderr
-
-
-@pytest.mark.timeout(120)
 def test_mem0_client_qdrant_probe_gated() -> None:
     """The real-Qdrant round-trip class must be gated; its mock siblings must not be.
 
@@ -104,7 +64,7 @@ def test_mem0_client_qdrant_probe_gated() -> None:
     live_class = 'TestMem0BackendAddSystemRecordIntegration'
     mock_anchor = 'TestMem0BackendSearch'
 
-    default_output = _collect(module)
+    default_output = collect_only(module)
     assert live_class not in default_output, (
         f'{live_class} was collected by default -- it must be marked '
         f"@pytest.mark.integration (task 3020) so fused-memory's -m 'not integration' "
@@ -115,14 +75,13 @@ def test_mem0_client_qdrant_probe_gated() -> None:
         f'default (fast unit coverage must not be dropped). Output:\n{default_output}'
     )
 
-    override_output = _collect(module, '-m', 'integration')
+    override_output = collect_only(module, '-m', 'integration')
     assert live_class in override_output, (
         f'expected {live_class} to be collected under -m integration (it must '
         f'remain selectable as an explicit opt-in). Output:\n{override_output}'
     )
 
 
-@pytest.mark.timeout(120)
 def test_list_indices_integration_module_gated() -> None:
     """The whole live-FalkorDB module must be deselected by default, selectable via marker.
 
@@ -143,7 +102,7 @@ def test_list_indices_integration_module_gated() -> None:
     module = TESTS_DIR / 'test_list_indices_integration.py'
     live_classes = ('TestCallDbIndexesOverRoQuery', 'TestBackendListIndicesLive')
 
-    default_output = _collect(module)
+    default_output = collect_only(module)
     assert 'deselected' in default_output, (
         'expected the default collection to report its tests were DESELECTED '
         '(this module is 100% integration, so every test is deselected under '
@@ -158,7 +117,7 @@ def test_list_indices_integration_module_gated() -> None:
             f"-m 'not integration' addopts deselects it. Output:\n{default_output}"
         )
 
-    override_output = _collect(module, '-m', 'integration')
+    override_output = collect_only(module, '-m', 'integration')
     for cls in live_classes:
         assert cls in override_output, (
             f'expected {cls} to be collected under -m integration (the module '
@@ -166,7 +125,6 @@ def test_list_indices_integration_module_gated() -> None:
         )
 
 
-@pytest.mark.timeout(120)
 def test_startup_identity_scan_live_classes_gated() -> None:
     """Both live-FalkorDB scan classes gated; the fast mock scan class stays collected.
 
@@ -185,7 +143,7 @@ def test_startup_identity_scan_live_classes_gated() -> None:
     )
     mock_anchor = 'TestScanDuplicateEntityNames::'
 
-    default_output = _collect(module)
+    default_output = collect_only(module)
     for cls in live_classes:
         assert cls not in default_output, (
             f'{cls} was collected by default -- it must be marked '
@@ -197,7 +155,7 @@ def test_startup_identity_scan_live_classes_gated() -> None:
         f'(fast unit coverage must not be dropped). Output:\n{default_output}'
     )
 
-    override_output = _collect(module, '-m', 'integration')
+    override_output = collect_only(module, '-m', 'integration')
     for cls in live_classes:
         assert cls in override_output, (
             f'expected {cls} to be collected under -m integration (it must '
@@ -205,7 +163,6 @@ def test_startup_identity_scan_live_classes_gated() -> None:
         )
 
 
-@pytest.mark.timeout(120)
 def test_merge_entities_live_class_gated() -> None:
     """The live-FalkorDB redirect class gated; the module's mock tests stay collected.
 
@@ -220,7 +177,7 @@ def test_merge_entities_live_class_gated() -> None:
     live_class = 'TestRedirectNodeEdgesLiveFalkorDB'
     mock_anchor = 'TestRedirectNodeEdges::'
 
-    default_output = _collect(module)
+    default_output = collect_only(module)
     assert live_class not in default_output, (
         f'{live_class} was collected by default -- it must be marked '
         f"@pytest.mark.integration (task 3020) so the -m 'not integration' "
@@ -231,14 +188,13 @@ def test_merge_entities_live_class_gated() -> None:
         f'(fast unit coverage must not be dropped). Output:\n{default_output}'
     )
 
-    override_output = _collect(module, '-m', 'integration')
+    override_output = collect_only(module, '-m', 'integration')
     assert live_class in override_output, (
         f'expected {live_class} to be collected under -m integration (it must '
         f'remain selectable as an explicit opt-in). Output:\n{override_output}'
     )
 
 
-@pytest.mark.timeout(120)
 def test_refresh_entity_summary_live_class_gated() -> None:
     """The live-FalkorDB edge-dedup class gated; the module's mock tests stay collected.
 
@@ -253,7 +209,7 @@ def test_refresh_entity_summary_live_class_gated() -> None:
     live_class = 'TestEdgeDedupLiveFalkorDB'
     mock_anchor = 'TestRefreshEntitySummary::'
 
-    default_output = _collect(module)
+    default_output = collect_only(module)
     assert live_class not in default_output, (
         f'{live_class} was collected by default -- it must be marked '
         f"@pytest.mark.integration (task 3020) so the -m 'not integration' "
@@ -264,8 +220,41 @@ def test_refresh_entity_summary_live_class_gated() -> None:
         f'(fast unit coverage must not be dropped). Output:\n{default_output}'
     )
 
-    override_output = _collect(module, '-m', 'integration')
+    override_output = collect_only(module, '-m', 'integration')
     assert live_class in override_output, (
         f'expected {live_class} to be collected under -m integration (it must '
         f'remain selectable as an explicit opt-in). Output:\n{override_output}'
+    )
+
+
+def test_graph_access_live_socket_timeout_test_gated() -> None:
+    """The live socket-timeout test is deselected by default; its mock sibling stays collected.
+
+    The marker sits on the one method, so the class's unit tests stay on the merge gate (task 11484).
+    """
+    module = TESTS_DIR / 'test_graph_access.py'
+    live_test = (
+        'TestTheConnectionHasASocketTimeout::test_a_live_connection_carries_the_socket_timeout'
+    )
+    mock_anchor = (
+        'TestTheConnectionHasASocketTimeout::'
+        'test_the_driver_connects_with_the_socket_timeout_and_its_clones_share_it'
+    )
+
+    default_output = collect_only(module)
+    assert live_test not in default_output, (
+        f'{live_test} was collected by default -- it must be marked '
+        f"@pytest.mark.integration (task 11484) so the -m 'not integration' "
+        f'addopts deselects the live-FalkorDB round-trip. Output:\n{default_output}'
+    )
+    assert mock_anchor in default_output, (
+        f'expected the mock sibling {mock_anchor} to remain collected by default: the '
+        f'integration marker belongs on the live method, not on its class. '
+        f'Output:\n{default_output}'
+    )
+
+    override_output = collect_only(module, '-m', 'integration')
+    assert live_test in override_output, (
+        f'expected {live_test} to be collected under -m integration (it must '
+        f'remain selectable for the offline lane). Output:\n{override_output}'
     )

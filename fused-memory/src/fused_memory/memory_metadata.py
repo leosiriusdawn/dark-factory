@@ -27,7 +27,8 @@ Contents
 ``kind`` is deliberately **NOT** slug-validated: 321 of the 329 live
 ``kind`` values are snake_case, so applying this regex to ``kind`` would
 reject essentially the entire live population.  ``kind`` is
-registry-membership-validated instead, exactly as V1 specifies.
+registry-membership-CENSUSED instead, and never rejected (PRD §10 open
+question 1, option (b)).
 
 Layering note
 -------------
@@ -60,16 +61,20 @@ pure vocabulary rather than a running subsystem.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
+from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.mem0_client import MEM0_MANAGED_METADATA_KEYS
 
 # Re-exported as the same object, like the topic_slug names below.
 from fused_memory.canonical_marker import is_canonical
+from fused_memory.models.enums import CATEGORY_SOURCE_METADATA_KEY
 
 # Re-exported, NOT redefined (task 3198, leaf ε).  These are bound to the
 # *same objects* the leaf module defines, so this registry remains the
@@ -82,6 +87,7 @@ from fused_memory.canonical_marker import is_canonical
 from fused_memory.topic_slug import (
     TOPIC_SLUG_MAX_LEN,
     TOPIC_SLUG_RE,
+    fold_topic_text,
     is_valid_topic_slug,
 )
 
@@ -89,7 +95,17 @@ from fused_memory.topic_slug import (
 # It moved to ``utils/validation.py`` so the delete_memory guards, recon_report's
 # citation gate and citation_verifier's forwarding-pointer guard all answer
 # "is this a canonical full UUID" from ONE definition (INV-5).
+from fused_memory.utils.canonical_labels import parse_node_name
+from fused_memory.utils.referent_resolution import (
+    Declaration,
+    DeclaredLink,
+    Relation,
+    is_repo_relative_path,
+    qualified_referent,
+)
 from fused_memory.utils.validation import is_full_uuid
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     'BLESSED_METADATA_KEYS',
@@ -97,6 +113,8 @@ __all__ = [
     'KIND_REGISTRY',
     'MEM0_MANAGED_METADATA_KEYS',
     'CanonicalUniquenessViolation',
+    'DECLARED_LINK_KEYS',
+    'FILE_LINKS_KEY',
     'EXPERIMENTAL_KEY_PREFIX',
     'MemoryMetadataValidationError',
     'MetadataViolation',
@@ -104,20 +122,32 @@ __all__ = [
     'PARENT_ID_DEAD_CODE',
     'PARENT_ID_UNAVAILABLE_CODE',
     'ParentHasChildrenError',
+    'RECONCILIATION_COMPLETION_ECHO_MARKER',
+    'RECONCILIATION_VERDICT_KEY',
     'RESERVED_VOCABULARY_KEYS',
     'SERVER_STAMPED_KEYS',
     'SUPERSEDED_BY_METADATA_KEY',
+    'TASK_LINKS_KEY',
+    'TASK_LINK_RELATIONS_KEY',
+    'TARGETED_RECONCILIATION_SOURCE',
+    'TOPIC_SLUG_FOLDED_CODE',
     'TOPIC_SLUG_MAX_LEN',
     'TOPIC_SLUG_RE',
     'TRIAGE_CONTESTED_METADATA_KEY',
     'check_canonical_routing',
     'classify_unknown_keys',
+    'declaration',
     'is_canonical',
+    'is_completion_record',
     'is_orchestrator_completion_record',
+    'is_reconciliation_completion_echo',
+    'is_reconciliation_verdict_note',
     'is_valid_topic_slug',
     'normalize_supersedes',
     'parent_liveness_violation',
     'render_metadata_vocabulary_guidance',
+    'stamp_declaration',
+    'topic_slug_folded_violation',
     'validate_memory_metadata',
 ]
 
@@ -192,10 +222,10 @@ def normalize_supersedes(value: Any) -> list[Any]:
 CHILD_KINDS: frozenset[str] = frozenset({'amendment', 'sighting'})
 
 
-#: The normative closed registry of Mem0 ``metadata.kind`` values
-#: (PRD D3).  Membership is checked by :func:`validate_memory_metadata`
-#: and enforced only when ``memory_metadata.enforce_kind_registry`` is
-#: on — see the module docstring for why that flag defaults to False.
+#: The registry of Mem0 ``metadata.kind`` values (PRD D3), FROZEN BY
+#: DECISION (task 5266, PRD §10 open question 1, option (b)).  It is the
+#: drift BASELINE, not a gate: :func:`validate_memory_metadata` censuses a
+#: non-member as ``unknown_kind`` and never rejects it.
 #:
 #: Generated mechanically from the census artifact, NOT read at import
 #: time: a registry that mutates when an artifact is regenerated is not
@@ -207,13 +237,18 @@ CHILD_KINDS: frozenset[str] = frozenset({'amendment', 'sighting'})
 #: rationale, and for why re-deriving needs leaf β review rather than a
 #: fixture refresh).
 #:
-#: KNOWN STALE against the live corpus as of 2026-08-16: 4006's first live
-#: census measured 385 distinct ``kind`` values vs the 329 below (+70 new,
-#: −14 disappeared).  Harmless under the shipped defaults —
-#: ``enforce_kind_registry`` is False and deliberately stays off (see the
-#: WARNING below) — so nothing is rejected; re-derivation is queued as
-#: reviewed leaf-β work, including a policy for values that LEAVE the
-#: corpus, which this registry does not currently have.
+#: REMOVAL POLICY — this is its one home.  APPEND-ONLY: a value is never
+#: removed.  Absence from one census is no evidence its writer is dead —
+#: most writers are agents and prompts a source grep cannot see, which is
+#: the rule BLOCK 2's retention already follows — and a shrinking baseline
+#: would hide exactly the departures the drift report exists to show.
+#:
+#: NO CENSUS TOP-UP: re-seeding from a census would zero the drift signal.
+#: A new normative kind enters only by a PRD decision, as CHILD_KINDS did.
+#:
+#: Live drift is the nightly ``kind_registry_drift`` block of
+#: ``plans/memory-metadata-census-report.{json,md}``, not a test: a
+#: tripwire that goes red every night trains its readers to ignore it.
 KIND_REGISTRY: frozenset[str] = frozenset({
     # ---------------------------------------------------------------
     # BLOCK 1 — CENSUS-MEASURED (329 values)
@@ -228,10 +263,8 @@ KIND_REGISTRY: frozenset[str] = frozenset({
     # WARNING (PRD §10 open question 1): 242 of these 329 values are
     # SINGLETONS.  The population is agent-invented free text and open
     # in practice, which measured D3's "kind writers are in-repo code +
-    # prompts" premise FALSE.  That is precisely why
-    # `enforce_kind_registry` ships defaulted off: a day-one
-    # strict-reject would turn every newly invented kind into a hard
-    # memory-write failure on the live fleet.
+    # prompts" premise FALSE — the reason that question was ruled
+    # option (b): `kind` membership never rejects.
     # ---------------------------------------------------------------
     'admin_cleanup_task_filed',
     'architectural_failure_mode',
@@ -569,15 +602,14 @@ KIND_REGISTRY: frozenset[str] = frozenset({
     # but measure ZERO live records (esc-3194-1, re-verified against
     # main @ 2814b01202).  They are retained anyway: grandfathering
     # means "what is WRITTEN", not only what survives an aging sweep.
-    # Dropping them would reject in-repo code the moment
-    # `enforce_kind_registry` flips.
+    # Retained under the append-only policy above.
     # ---------------------------------------------------------------
     'consolidated_scope_correction',  # reconciliation/scope_freshness.py:97 (declared), written :251, :495
     # ReconciliationHarness._reconcile_status_correction (same dict as `supersedes`)
     'project_status_correction',
     'count_snapshot_cleanup_audit',   # scripts/cleanup_count_snapshots.py:210
-    # No live Mem0 writer found — retained per esc-3194-1 pending the
-    # PRD §10 open questions.  `entity_standing_decision` is a SQLite
+    # No live Mem0 writer found — retained per esc-3194-1 and the
+    # append-only policy above.  `entity_standing_decision` is a SQLite
     # recon_ledger record kind (reconciliation/standing_decision_writer.py,
     # list_entity_standing_decisions), i.e. a DIFFERENT store's vocabulary;
     # `stage1_flag_marker`'s Mem0 mirror write was RETIRED by task 2406
@@ -604,6 +636,15 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 # the one with an external owner, so it wins the tie.
 # ---------------------------------------------------------------------------
 
+#: The declared links a note keeps (PRD fused-recall-relations-and-routes C2):
+#: flat lists, so ``get_memories_by_metadata`` finds a note by one member.
+TASK_LINKS_KEY = 'task_links'
+TASK_LINK_RELATIONS_KEY = 'task_link_relations'
+FILE_LINKS_KEY = 'file_links'
+DECLARED_LINK_KEYS: frozenset[str] = frozenset({
+    TASK_LINKS_KEY, TASK_LINK_RELATIONS_KEY, FILE_LINKS_KEY,
+})
+
 #: Keys this server stamps onto metadata itself.  They are NOT all stamped at
 #: the same layer, and a reviewer must not read these as four write-seam
 #: stamps:
@@ -611,7 +652,7 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 #: * ``category``   -- stamped at the write seam:
 #:                     ``memory_service.py:2193`` (``add_memory``) and
 #:                     ``:2542`` (``add_system_record``).
-#: * ``recon_pool`` -- stamped inside ``_apply_cycle_summary_metadata_tagging``
+#: * ``recon_pool`` -- stamped inside ``memory_metadata_policy.py::apply_cycle_summary_metadata_tagging``
 #:                     (``memory_service.py:389``), cycle-summary writes only.
 #: * ``planned``    -- NOT a write-seam stamp at all.  It is a server-owned
 #:                     SEARCH-RESULT annotation (``memory_service.py:1932``,
@@ -627,11 +668,24 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 #:                     does not pass through this validator.  Unlike the
 #:                     census, which only stops warning about it, both seams
 #:                     DISCARD a caller-supplied value
-#:                     (``services/memory_service.py::_stamp_unverified_claim``),
+#:                     (``services/memory_metadata_policy.py::stamp_unverified_claim``),
 #:                     so a caller can neither forge the tag nor persist False.
+#: * ``category_source`` -- stamped beside ``category`` at every write seam
+#:                     that sets it
+#:                     (``services/memory_service.py::MemoryService.add_memory``,
+#:                     ``::MemoryService.add_system_record`` and
+#:                     ``::MemoryService._execute_mem0_classify_and_add``),
+#:                     overwriting any caller value, like ``unverified_claim``.
+#: * :data:`DECLARED_LINK_KEYS` -- written only by :func:`stamp_declaration`,
+#:                     from the write's ``entities`` declaration, at
+#:                     ``services/memory_service.py::MemoryService.add_memory``
+#:                     (every notes write) and stripped at
+#:                     ``::MemoryService.add_system_record``.  A caller value
+#:                     is always discarded, and ``update_memory`` can neither
+#:                     set nor remove them.
 #:
 #: DELIBERATELY ABSENT: ``run_id``.  It *is* server-stamped, by the same
-#: ``_apply_cycle_summary_metadata_tagging`` helper (``memory_service.py:389``)
+#: ``services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging`` helper
 #: as ``recon_pool`` -- but mem0 also owns and re-derives it, so it is already
 #: carried by :data:`MEM0_MANAGED_METADATA_KEYS`
 #: (``backends/mem0_client.py:35``).  Listing it in both sets would break the
@@ -643,7 +697,8 @@ SERVER_STAMPED_KEYS: frozenset[str] = frozenset({
     'recon_pool',
     'planned',
     'unverified_claim',
-})
+    CATEGORY_SOURCE_METADATA_KEY,
+}) | DECLARED_LINK_KEYS
 
 #: The five keys this PRD reserves and gives shape rules to (V1).  Every one
 #: is OPTIONAL: absence is never a violation.
@@ -692,6 +747,48 @@ def is_orchestrator_completion_record(meta: Mapping[str, Any]) -> bool:
     return meta.get('source') == ORCHESTRATOR_COMPLETION_SOURCE
 
 
+#: The ``source`` reconciliation/targeted.py::TargetedReconciler stamps on its
+#: notes: the completion echo and the verification-verdict note. Both are
+#: records about their metadata.task_id, which :func:`is_completion_record` accepts.
+TARGETED_RECONCILIATION_SOURCE = 'targeted_reconciliation'
+
+#: The metadata that marks reconciliation's completion echo, as against its
+#: verification-verdict note. TargetedReconciler._on_task_done's fast path
+#: stamps it and TargetedReconciler._delete_stale_completion_echoes filters on
+#: it, so that sweep never deletes a verdict note.
+RECONCILIATION_COMPLETION_ECHO_MARKER: Mapping[str, str] = MappingProxyType({
+    'source': TARGETED_RECONCILIATION_SOURCE,
+    'transition': TaskStatus.DONE.value,
+})
+
+
+def is_reconciliation_completion_echo(meta: Mapping[str, Any]) -> bool:
+    return all(meta.get(key) == value for key, value in RECONCILIATION_COMPLETION_ECHO_MARKER.items())
+
+
+#: The key under which TargetedReconciler._on_task_done's verification-verdict
+#: note records the verifier's verdict on its metadata.task_id's completion.
+RECONCILIATION_VERDICT_KEY = 'verification_verdict'
+
+
+def is_reconciliation_verdict_note(meta: Mapping[str, Any]) -> bool:
+    verdict = meta.get(RECONCILIATION_VERDICT_KEY)
+    return meta.get('source') == TARGETED_RECONCILIATION_SOURCE and isinstance(verdict, str) and bool(verdict)
+
+
+def is_completion_record(meta: Mapping[str, Any]) -> bool:
+    """Is this a record ABOUT its metadata.task_id, as opposed to one merely written by that task?
+
+    Being about the task is not saying it completed: a verification-verdict note
+    whose verdict is 'contradicted' counts too.
+    """
+    return (
+        is_orchestrator_completion_record(meta)
+        or is_reconciliation_completion_echo(meta)
+        or is_reconciliation_verdict_note(meta)
+    )
+
+
 #: Union of every known layer, precomputed for the unknown-key scan.
 _KNOWN_METADATA_KEYS: frozenset[str] = (
     MEM0_MANAGED_METADATA_KEYS
@@ -699,6 +796,82 @@ _KNOWN_METADATA_KEYS: frozenset[str] = (
     | RESERVED_VOCABULARY_KEYS
     | BLESSED_METADATA_KEYS
 )
+
+
+def stamp_declaration(
+    meta: dict[str, Any], declaration: Declaration | None, *, project_id: str,
+) -> None:
+    """Replace *meta*'s declared-link keys with *declaration*'s; the one writer.
+
+    A task reference is spelled ``project:id`` with the project always
+    explicit (an own-project link takes *project_id*), so a record moved to
+    another project still points where its writer meant.  An empty part
+    leaves no key.
+    """
+    for key in DECLARED_LINK_KEYS:
+        meta.pop(key, None)
+    if declaration is None:
+        return
+    refs = [
+        (qualified_referent(link.referent, project_id=project_id).node_name, link.relation)
+        for link in declaration.task_links
+    ]
+    if refs:
+        meta[TASK_LINKS_KEY] = [ref for ref, _ in refs]
+    if relations := {ref: relation.value for ref, relation in refs if relation is not None}:
+        meta[TASK_LINK_RELATIONS_KEY] = relations
+    if declaration.file_paths:
+        meta[FILE_LINKS_KEY] = list(declaration.file_paths)
+
+
+def _warn_malformed_declaration(problem: str) -> None:
+    logger.warning('stored declaration is malformed; dropping the part: %s', problem)
+
+
+def declaration(
+    metadata: Mapping[str, Any], *, on_malformed: Callable[[str], None] | None = None,
+) -> Declaration:
+    """Read a note's stored declaration; the one reader, which never raises.
+
+    A broken part is dropped and reported once through *on_malformed*
+    (default: a WARNING log), so a caller can count anomalies in its own
+    telemetry.  A relation for a reference not in ``task_links`` is broken:
+    the links read without it.
+    """
+    report = on_malformed or _warn_malformed_declaration
+    links = _stored_list(metadata, TASK_LINKS_KEY, report)
+    relations = metadata.get(TASK_LINK_RELATIONS_KEY, {})
+    if not isinstance(relations, Mapping):
+        report(f'{TASK_LINK_RELATIONS_KEY} is not a map: {relations!r}')
+        relations = {}
+    task_links: list[DeclaredLink] = []
+    for ref in links:
+        referent = parse_node_name(ref) if isinstance(ref, str) else None
+        if referent is None:
+            report(f'{TASK_LINKS_KEY} member is not a task reference: {ref!r}')
+            continue
+        word = relations.get(ref)
+        if word is not None and not (isinstance(word, str) and word in Relation):
+            report(f'{TASK_LINK_RELATIONS_KEY}[{ref!r}] is not a relation word: {word!r}')
+            word = None
+        task_links.append(DeclaredLink(referent, None if word is None else Relation(word)))
+    if stray := [ref for ref in relations if ref not in links]:
+        report(f'{TASK_LINK_RELATIONS_KEY} names references not in {TASK_LINKS_KEY}: {stray!r}')
+    file_paths = []
+    for path in _stored_list(metadata, FILE_LINKS_KEY, report):
+        if is_repo_relative_path(path):
+            file_paths.append(path)
+        else:
+            report(f'{FILE_LINKS_KEY} member is not a repo-relative path: {path!r}')
+    return Declaration(task_links=tuple(task_links), file_paths=tuple(file_paths))
+
+
+def _stored_list(metadata: Mapping[str, Any], key: str, report: Callable[[str], None]) -> list:
+    value = metadata.get(key, [])
+    if isinstance(value, list):
+        return value
+    report(f'{key} is not a list: {value!r}')
+    return []
 
 
 def classify_unknown_keys(meta: dict[str, Any]) -> list[str]:
@@ -862,7 +1035,7 @@ class CanonicalUniquenessViolation(Exception):
     obligation without needing inheritance.
 
     Raised ONLY from
-    :func:`~fused_memory.services.memory_service._apply_memory_metadata_validation`,
+    :func:`~fused_memory.services.memory_metadata_policy.apply_memory_metadata_validation`,
     never from :func:`validate_memory_metadata`: the check needs live
     store state, and the pure validator structurally cannot perform a
     store lookup. Look for it at the seam, not in the shape validator.
@@ -927,7 +1100,7 @@ def parent_liveness_violation(parent_id: Any, *, code: str) -> MetadataViolation
     """Build a ``parent_id`` LIVENESS violation (leaf δ, task 3197).
 
     Liveness itself is resolved at the write SEAM
-    (``services/memory_service.py::_apply_memory_metadata_validation``),
+    (``services/memory_metadata_policy.py::apply_memory_metadata_validation``),
     which is the only layer that can reach a store —
     :func:`validate_memory_metadata` is pure by construction and must stay
     that way.  But the CODES and the message WORDING live here, behind this
@@ -965,9 +1138,37 @@ def parent_liveness_violation(parent_id: Any, *, code: str) -> MetadataViolation
     )
 
 
-def validate_memory_metadata(
-    meta: dict[str, Any], *, enforce_kind_registry: bool
-) -> list[MetadataViolation]:
+#: Census code for a ``topic`` a write seam folded to its slug rather than
+#: refused (3626 ruling E).  Non-fatal: the write proceeds with the slug.
+#: The fold itself runs at
+#: ``services/memory_metadata_policy.py::fold_fixable_topic``.
+TOPIC_SLUG_FOLDED_CODE = 'topic_slug_folded'
+
+
+def topic_slug_folded_violation(raw: str, folded: str) -> MetadataViolation:
+    """Build the non-fatal census violation for a topic folded *raw* -> *folded*."""
+    return _violation(
+        'topic',
+        TOPIC_SLUG_FOLDED_CODE,
+        f'topic {raw!r} is not a slug; folded to {folded!r} before '
+        f'validation',
+        fatal=False,
+    )
+
+
+def _topic_fold_outcome(topic: str) -> str:
+    folded = fold_topic_text(topic)
+    if is_valid_topic_slug(folded):
+        return f'it folds to {folded!r}, which the write seams apply'
+    if not folded:
+        return 'there is nothing to fold: it has no letters or digits'
+    return (
+        f'it is too long: {len(folded)} chars even folded, over the '
+        f'{TOPIC_SLUG_MAX_LEN}-char cap'
+    )
+
+
+def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
     """Shape-check the reserved Mem0 metadata vocabulary (PRD V1, leaf β).
 
     Returns **every** violation found — it never short-circuits at the first
@@ -987,7 +1188,7 @@ def validate_memory_metadata(
 
     * ``parent_id`` **liveness** (does the parent still exist?) is leaf δ's,
       and leaf δ (task 3197) has LANDED it at the write seam,
-      ``services/memory_service.py::_apply_memory_metadata_validation``.
+      ``services/memory_metadata_policy.py::apply_memory_metadata_validation``.
       The codes and wording it emits are still defined here — see
       :func:`parent_liveness_violation`,
       :data:`PARENT_ID_DEAD_CODE` and :data:`PARENT_ID_UNAVAILABLE_CODE` —
@@ -995,7 +1196,7 @@ def validate_memory_metadata(
       two layers;
     * ``canonical`` per-(project, topic) **uniqueness** is leaf ε's, and
       lives at that same async seam
-      (:func:`~fused_memory.services.memory_service._apply_memory_metadata_validation`)
+      (:func:`~fused_memory.services.memory_metadata_policy.apply_memory_metadata_validation`)
       because it needs live store state.
 
     Leaf ε (task 3198) split ``canonical`` along exactly that line.  Its
@@ -1017,16 +1218,6 @@ def validate_memory_metadata(
     2. shape-check each reserved key that is PRESENT — absence is never a
        violation, since none of V1's five keys is required;
     3. classify unknown top-level keys (census-only, never fatal).
-
-    :param enforce_kind_registry: whether an unknown ``kind`` is fatal.  The
-        violation is emitted either way — this flag only decides whether it
-        can reject.  It exists because leaf α measured PRD D3's stated
-        premise ("kind writers are in-repo code + prompts, enumerated and
-        grandfathered") FALSE: 242 of the 329 live ``kind`` values are
-        singletons, i.e. the population is agent-invented free text and open
-        in practice.  Day-one strict rejection would convert every newly
-        invented kind into a hard memory-write failure on the live fleet.
-        See PRD §10 open question 1.
     """
     violations: list[MetadataViolation] = []
 
@@ -1045,7 +1236,7 @@ def validate_memory_metadata(
     # the 81 pre-migration records still carry scalars (PRD D2 defers retro
     # normalization to leaf θ's stamping sweep), and out-of-repo writers are
     # not bound by the in-repo migration.  Coercing at the write boundary
-    # mirrors `_normalize_task_id_metadata`, which already does exactly this
+    # mirrors `memory_metadata_policy.py::normalize_task_id_metadata`, which already does exactly this
     # for the same class of problem in the same two functions, and is
     # compatible with V1's "legacy scalar tolerated on read".  Only malformed
     # MEMBERS are rejected.
@@ -1086,9 +1277,10 @@ def validate_memory_metadata(
             violations.append(_violation(
                 'topic',
                 'invalid_topic_slug',
-                f'topic {topic!r} must match TOPIC_SLUG_RE '
-                f'{TOPIC_SLUG_RE.pattern!r} and be at most '
-                f'{TOPIC_SLUG_MAX_LEN} chars',
+                f'topic {topic!r} must be lowercase letters and digits in '
+                f'hyphen-joined runs, with no underscores, dots, spaces or '
+                f'capitals, at most {TOPIC_SLUG_MAX_LEN} chars (TOPIC_SLUG_RE '
+                f'{TOPIC_SLUG_RE.pattern!r}); {_topic_fold_outcome(topic)}',
                 fatal=True,
             ))
 
@@ -1140,18 +1332,19 @@ def validate_memory_metadata(
                 fatal=True,
             ))
         elif kind not in KIND_REGISTRY:
+            # Census-only by PRD §10 OQ1 option (b); the registry is the drift baseline.
             violations.append(_violation(
                 'kind',
                 'unknown_kind',
                 f'kind {kind!r} is not in KIND_REGISTRY '
                 f'({len(KIND_REGISTRY)} grandfathered values)',
-                fatal=enforce_kind_registry,
+                fatal=False,
             ))
 
     # 2d. parent_id — SHAPE only.
     #
     # LIVENESS is resolved one layer up, at the write seam
-    # (`_apply_memory_metadata_validation`), using
+    # (`memory_metadata_policy.py::apply_memory_metadata_validation`), using
     # `parent_liveness_violation()` above; it fires only when the shape
     # check below has PASSED, so no store round-trip is ever spent on an id
     # no store could resolve.  See the SCOPE section of the docstring.
@@ -1197,7 +1390,7 @@ def check_canonical_routing(
     Task 3508.  The third and last piece of ``canonical``, alongside the
     SHAPE half (``canonical_without_topic`` / ``invalid_canonical_type``,
     in :func:`validate_memory_metadata` above) and the LIVE half
-    (``_check_canonical_uniqueness`` at the service seam).
+    (``memory_metadata_policy.py::check_canonical_uniqueness`` at the service seam).
 
     WHY A SEPARATE FUNCTION AND NOT A BRANCH IN THE VALIDATOR — the
     boundary is structural, not stylistic.  :func:`validate_memory_metadata`
@@ -1280,7 +1473,7 @@ def check_canonical_routing(
     :func:`validate_memory_metadata` does: the CALLER owns the
     warn-vs-reject decision.  *meta* is NOT mutated — unlike the validator,
     this normalizes nothing.  SYNCHRONOUS by design, unlike its sibling
-    ``_check_canonical_uniqueness``: that one is a coroutine because it
+    ``memory_metadata_policy.py::check_canonical_uniqueness``: that one is a coroutine because it
     reads live store state, whereas this needs only the routing fact the
     caller already holds, so there is nothing to await.
 
@@ -1336,9 +1529,10 @@ def render_metadata_vocabulary_guidance() -> str:
         'Five keys are RESERVED:\n'
         f'- `topic` — a kebab-case slug matching `{TOPIC_SLUG_RE.pattern}`, at most '
         f'{TOPIC_SLUG_MAX_LEN} characters: `memory-write-path` is valid, '
-        '`memory_write_path` and `Memory Write Path` are not. A legacy snake_case '
-        'topic seen in the corpus is not a spelling to copy; `consolidate_memories` '
-        'refuses it.\n'
+        '`memory_write_path` and `Memory Write Path` are not. A non-slug spelling '
+        'is folded to its slug and censused; a value that cannot be folded (too '
+        'long, or nothing alphanumeric) is refused by `consolidate_memories`, and '
+        'by every write once `memory_metadata.enforce` is on.\n'
         '- `canonical` — a bool marking the one authoritative entry for a topic; '
         'requires `topic`, at most one entry per project and topic may claim it, and '
         'it is only meaningful on a write that reaches Mem0.\n'

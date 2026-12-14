@@ -41,6 +41,7 @@ from __future__ import annotations
 import os
 import pathlib
 
+import pytest
 from shell_sections import (
     REPO_ROOT,
     SILENT_FAILURE,
@@ -54,6 +55,8 @@ from shell_sections import (
     stub_bin_dir,
     write_stub,
 )
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 EXPORT_DATA_PATH = REPO_ROOT / "scripts" / "export-data.sh"
 IMPORT_DATA_PATH = REPO_ROOT / "scripts" / "import-data.sh"

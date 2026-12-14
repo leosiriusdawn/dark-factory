@@ -62,15 +62,18 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
 from orchestrator import offline_lane_confirm, offline_lane_runs
+from orchestrator.build_canon import LegLauncher, resolve_leg_launcher_reaping_stamped
 from orchestrator.offline_lane_episodes import LaneEngine, LaneTaskClient
 from orchestrator.offline_lane_pass import (
     ConfirmSeam,
     DetectSeam,
     LaneLeg,
     PassOutcomeHook,
+    never_stopping,
     run_pass,
 )
 from orchestrator.offline_lane_records import Leg, RunRecordStore
+from orchestrator.offline_lane_starvation import PressureMeter, host_pressure_totals
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -118,13 +121,21 @@ class OfflineLaneWorker:
         lock_path: Path to this worker's dedicated lockfile (keyword-only).
         suite_runner, infra_runner, command_runner: Optional detect seams of
             the numeric, infra and generic legs; default to
-            ``orchestrator/src/orchestrator/offline_lane_runs.py``'s.
+            ``orchestrator/src/orchestrator/offline_lane_runs.py``'s, each
+            run bounded by ``git.offline_lane_run_timeout_secs``.
         confirm: Optional confirm seam returning a pass outcome; defaults to
             ``orchestrator/src/orchestrator/offline_lane_confirm.py::confirm``.
         task_client, escalation_queue: The engine's filing and escalation
             seams; without them it files and raises nothing, and logs so.
         pass_outcome_hooks: The section 5.7 hooks each red pass asks.
         now: The clock the run records and the engine share.
+        stopping: True while the lane's host is stopping; a sub-run a signal
+            ended then leaves its pass with no effect.  Defaults to never.
+        provision: Provisions each reset worktree before its first leg; defaults to
+            ``orchestrator/src/orchestrator/offline_lane_runs.py::provision_worktree``.
+        pressure_meter: Reads the host's CPU and IO some-stall totals around every
+            sub-run the default seams launch, detect and confirm alike; defaults to
+            ``orchestrator/src/orchestrator/offline_lane_starvation.py::host_pressure_totals``.
     """
 
     def __init__(
@@ -141,15 +152,27 @@ class OfflineLaneWorker:
         escalation_queue: EscalationQueue | None = None,
         pass_outcome_hooks: Sequence[PassOutcomeHook] = (),
         now: Callable[[], datetime] | None = None,
+        stopping: Callable[[], bool] = never_stopping,
+        provision: offline_lane_runs.Provisioner = offline_lane_runs.provision_worktree,
+        pressure_meter: PressureMeter = host_pressure_totals,
     ) -> None:
         self.git_ops = git_ops
         self.config = config
+        self.stopping = stopping
+        self._provision = provision
         self.lock_path = Path(lock_path)
         self._now = now or _utc_now
+        self._pressure_meter = pressure_meter
         self.records = RunRecordStore(config.project_root, clock=self._now)
-        self.suite_runner: SuiteRunner = suite_runner or offline_lane_runs.suite_runner(self.records)
-        self.infra_runner: SuiteRunner = infra_runner or offline_lane_runs.infra_runner(self.records)
-        self.command_runner: CommandRunner = command_runner or offline_lane_runs.command_runner(self.records)
+        self.suite_runner: SuiteRunner = suite_runner or offline_lane_runs.suite_runner(
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
+        )
+        self.infra_runner: SuiteRunner = infra_runner or offline_lane_runs.infra_runner(
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
+        )
+        self.command_runner: CommandRunner = command_runner or offline_lane_runs.command_runner(
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
+        )
         self._confirm: ConfirmSeam = confirm or offline_lane_confirm.confirm
         self._engine = LaneEngine(
             config, git_ops, task_client=task_client, escalation_queue=escalation_queue, now=self._now,
@@ -264,7 +287,7 @@ class OfflineLaneWorker:
                 await asyncio.sleep(backoff)
 
     async def _run_once(self) -> None:
-        """Snapshot head, reset the warm worktree, and run one pass of every enabled command.
+        """Snapshot head, reset and provision the warm worktree, and run one pass of every enabled command.
 
         Clear-before-snapshot: ``_dirty`` is cleared FIRST, before the
         ``get_main_sha`` snapshot, so no advance is ever lost — an advance
@@ -280,7 +303,7 @@ class OfflineLaneWorker:
             return
         pinned = await asyncio.to_thread(self._engine.pinned_pass_ids)
         await asyncio.to_thread(self.records.prune, self._now(), pinned)
-        wt = await self.git_ops.reset_persistent_offline_deep_worktree(head)
+        wt = await self._fresh_tree(head)
         await self._run_legs(wt, head, self._enabled_legs())
         self._last_run_head = head
 
@@ -300,8 +323,20 @@ class OfflineLaneWorker:
         legs = tuple(leg for leg in self._enabled_legs() if leg.command in commands)
         if not legs:
             return
-        wt = await self.git_ops.reset_persistent_offline_deep_worktree(head)
+        wt = await self._fresh_tree(head)
         await self._run_legs(wt, head, legs)
+
+    async def _fresh_tree(self, head: str) -> Path:
+        """The offline-deep worktree reset to *head*, provisioned with the merge gate's command under the lane's own env and run bound."""
+        wt = await self.git_ops.reset_persistent_offline_deep_worktree(head)
+        await self._provision(wt, self.config.verify_cold_preprovision_command, self._run_timeout_secs())
+        return wt
+
+    def _run_timeout_secs(self) -> float:
+        return self.config.git.offline_lane_run_timeout_secs
+
+    async def _launcher_for(self, wt: Path) -> LegLauncher:
+        return await resolve_leg_launcher_reaping_stamped(self.config.build_canon, wt, self.config.git.reap_build_artifact_dirs)
 
     def _enabled_legs(self) -> tuple[LaneLeg, ...]:
         git = self.config.git
@@ -331,6 +366,10 @@ class OfflineLaneWorker:
                 store=self.records,
                 engine=self._engine,
                 hooks=self._hooks,
+                run_bound=self._run_timeout_secs,
+                stopping=self.stopping,
+                meter=self._pressure_meter,
+                launcher_for=self._launcher_for,
             )
 
     # ------------------------------------------------------------------

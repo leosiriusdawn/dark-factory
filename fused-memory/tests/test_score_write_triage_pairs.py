@@ -43,6 +43,8 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = pytest.mark.medium
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'score_write_triage_pairs.py'
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -1042,6 +1044,10 @@ class TestComparativeBootstrapAndRefusals:
         comparative = _comparative(arm)
         low, high = comparative['harm_delta_bootstrap95']
         assert low <= comparative['harm_delta_vs_status_quo'] <= high
+
+    @pytest.mark.parametrize(('arm', 'expected'), [('A', [-7.0, 5.5]), ('B', [-8.0, 6.5])])
+    def test_the_bootstrap_interval_is_pinned(self, arm: str, expected: list[float]) -> None:
+        assert _comparative(arm)['harm_delta_bootstrap95'] == expected
 
     def test_the_bootstrap_settings_are_recorded(self) -> None:
         bootstrap = _comparative('A')['bootstrap']

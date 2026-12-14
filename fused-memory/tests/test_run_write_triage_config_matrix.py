@@ -25,6 +25,8 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 PACKAGE = Path(__file__).resolve().parent.parent
 SCRIPTS = PACKAGE / 'scripts'
 CALIBRATION = PACKAGE / 'calibration'

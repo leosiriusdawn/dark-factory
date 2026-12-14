@@ -46,10 +46,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
-from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
-from test_warm_lane_bash_suite import PORTED_TESTS
+from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, env_resolving_running_interpreter
+from test_warm_lane_bash_suite import BASH_SUITES
 
 from orchestrator.config import LaneCommand, OrchestratorConfig
+from orchestrator.pytest_markers import (
+    expression_definitely_deselects,
+    expression_definitely_selects,
+)
 
 # Resolved from THIS FILE, never from the process CWD: the merge-verify harness
 # runs pytest from the ``orchestrator/`` cwd (orchestrator/orchestrator.yaml:5)
@@ -64,12 +68,12 @@ DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
 #: The marker whose placement this module governs.
 BUCKET = 'warm_lane_bash'
 
-#: Items in ``test_warm_lane_bash_suite.py`` that are NOT one-per-ported-script:
+#: Items in ``test_warm_lane_bash_suite.py`` that are NOT one-per-bash-suite:
 #: ``test_manifest_matches_disk``, ``test_required_host_tools_are_present``,
 #: ``test_script_dir_resolution_ignores_the_env_override`` and
 #: ``test_every_invocable_script_has_ported_coverage``.  Held separately so the
-#: expected collection count tracks ``PORTED_TESTS`` automatically when PRD
-#: leaves δ/δ2/ε add ports, rather than going stale as a hard-coded total.
+#: expected collection count tracks ``BASH_SUITES`` automatically when a bash
+#: suite is added, rather than going stale as a hard-coded total.
 STRUCTURAL_GUARD_ITEMS = 4
 
 #: Environment keys stripped from the collection probe's subprocess.
@@ -88,8 +92,14 @@ _HOSTILE_ENV_KEYS = frozenset({
 
 
 def _sanitized_env() -> dict[str, str]:
-    """``os.environ`` minus the keys that would contaminate the probe."""
-    return {k: v for k, v in os.environ.items() if k not in _HOSTILE_ENV_KEYS}
+    """``os.environ`` minus the keys that would contaminate the probe.
+
+    The configured command names ``pytest`` bare, which the lane resolves
+    through its daemon's venv ``bin`` on PATH; the probe binds it to this test's
+    interpreter instead of to whatever the launching shell happens to carry.
+    """
+    kept = {k: v for k, v in os.environ.items() if k not in _HOSTILE_ENV_KEYS}
+    return env_resolving_running_interpreter(kept)
 
 
 def _marker_expression(argv: Sequence[str]) -> str | None:
@@ -114,17 +124,13 @@ def _marker_expression(argv: Sequence[str]) -> str | None:
 
 
 def _deselects_bucket(expr: str | None) -> bool:
-    """Does ``expr`` exclude the bucket (``not warm_lane_bash``)?"""
-    if expr is None:
-        return False
-    return f'not {BUCKET}' in ' '.join(expr.split())
+    """Does ``expr`` definitely exclude an item carrying the bucket mark?"""
+    return expression_definitely_deselects(expr or '', frozenset({BUCKET}))
 
 
 def _selects_bucket(expr: str | None) -> bool:
-    """Does ``expr`` positively select the bucket?"""
-    if expr is None:
-        return False
-    return BUCKET in expr and not _deselects_bucket(expr)
+    """Does ``expr`` definitely select an item carrying the bucket mark?"""
+    return expression_definitely_selects(expr or '', frozenset({BUCKET}))
 
 
 def _orchestrator_addopts() -> list[str]:
@@ -226,6 +232,7 @@ def test_bucket_coverage_is_relocated_never_dropped(monkeypatch: pytest.MonkeyPa
     )
 
 
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 def test_the_configured_lane_command_actually_collects_the_bucket(
     monkeypatch: pytest.MonkeyPatch,
@@ -288,11 +295,11 @@ def test_the_configured_lane_command_actually_collects_the_bucket(
         line for line in proc.stdout.splitlines()
         if 'test_warm_lane_bash_suite.py::' in line
     ]
-    expected = len(PORTED_TESTS) + STRUCTURAL_GUARD_ITEMS
+    expected = len(BASH_SUITES) + STRUCTURAL_GUARD_ITEMS
     assert len(collected) == expected, (
         f'lane entry {entry.name!r} collected {len(collected)} items from the '
         f'warm-lane driver, expected {expected} '
-        f'({len(PORTED_TESTS)} ported scripts + {STRUCTURAL_GUARD_ITEMS} '
+        f'({len(BASH_SUITES)} bash suites + {STRUCTURAL_GUARD_ITEMS} '
         f'structural guards). A zero here is the silent-no-coverage failure '
         f'this module exists to catch; a mismatch means the driver grew or lost '
         f'items and STRUCTURAL_GUARD_ITEMS needs a deliberate update.\n{context}'

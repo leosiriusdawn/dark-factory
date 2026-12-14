@@ -1,0 +1,4396 @@
+{
+ "client-feed": [
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/src/client_feed/contract.py",
+   "owner_line": 198,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 69,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 69,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 69,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 69,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 80,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 80,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 80,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 80,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 100,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 100,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 100,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 100,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 112,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 112,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 112,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 112,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 128,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 128,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/sources/__pycache__: listing of repository directory 'client-feed/src/client_feed/sources/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 128,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/client-feed/src/client_feed/__pycache__: listing of repository directory 'client-feed/src/client_feed/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "client-feed/tests/test_import_boundary.py",
+   "owner_line": 128,
+   "bucket": "",
+   "stack_len": 50
+  }
+ ],
+ "cockpit": [
+  {
+   "reason": "read <scratch>/clone/cockpit/tests/__pycache__: listing of repository directory 'cockpit/tests/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "cockpit/tests/test_collection_preloads_capped_test_imports.py",
+   "owner_line": 118,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/tests/__pycache__: listing of repository directory 'cockpit/tests/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "cockpit/tests/test_collection_preloads_capped_test_imports.py",
+   "owner_line": 118,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/tests/smoke/__pycache__: listing of repository directory 'cockpit/tests/smoke/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "cockpit/tests/test_collection_preloads_capped_test_imports.py",
+   "owner_line": 118,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/tests/smoke/__pycache__: listing of repository directory 'cockpit/tests/smoke/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "cockpit/tests/test_collection_preloads_capped_test_imports.py",
+   "owner_line": 118,
+   "bucket": "",
+   "stack_len": 50
+  }
+ ],
+ "dashboard": [
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap_external>",
+     1027,
+     "exec_module"
+    ]
+   }
+  },
+  {
+   "reason": "read /etc/mime.types: /etc/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap>",
+     1360,
+     "_find_and_load"
+    ]
+   }
+  },
+  {
+   "reason": "read /etc/mime.types: /etc/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap>",
+     1331,
+     "_find_and_load_unlocked"
+    ]
+   }
+  },
+  {
+   "reason": "read /etc/httpd/mime.types: /etc/httpd/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap>",
+     1360,
+     "_find_and_load"
+    ]
+   }
+  },
+  {
+   "reason": "read /etc/httpd/conf/mime.types: /etc/httpd/conf/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap>",
+     1360,
+     "_find_and_load"
+    ]
+   }
+  },
+  {
+   "reason": "read /etc/apache/mime.types: /etc/apache/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap>",
+     1360,
+     "_find_and_load"
+    ]
+   }
+  },
+  {
+   "reason": "read /etc/apache2/mime.types: /etc/apache2/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap>",
+     1360,
+     "_find_and_load"
+    ]
+   }
+  }
+ ],
+ "escalation": [
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap_external>",
+     1027,
+     "exec_module"
+    ]
+   }
+  }
+ ],
+ "fused-memory": [
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/arm_harness/test_live_embedding_integration.py",
+   "owner_line": 41,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/arm_harness/test_live_fork_slot_integration.py",
+   "owner_line": 14,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/arm_harness/test_live_replay_integration.py",
+   "owner_line": 55,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~: ~ lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0: ~/.mem0 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/.env: <scratch>/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/server/main.py",
+   "owner_line": 23,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read ~/.cache/.env: ~/.cache/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/server/main.py",
+   "owner_line": 23,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read ~/.env: ~/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/server/main.py",
+   "owner_line": 23,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read /home/.env: /home/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/server/main.py",
+   "owner_line": 23,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read /.env: /.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/server/main.py",
+   "owner_line": 23,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read /var/tmp/tmp9loybxae: /var/tmp/tmp9loybxae lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/reconciliation/test_recon_sandbox_guard.py",
+   "owner_line": 126,
+   "bucket": "",
+   "stack_len": 53
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_add_episode_uuid_identity.py",
+   "owner_line": 867,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_bake_off_fetch_cache.py",
+   "owner_line": 1793,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 14,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 20,
+   "no_owner": {
+    "truncated": false,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "~/.local/share/uv/python/cpython-3.13-linux-x86_64-gnu/lib/python3.13/threading.py",
+     1014,
+     "_bootstrap"
+    ]
+   }
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_bake_off_storage_shape.py",
+   "owner_line": 9188,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_bm25_serving_integration.py",
+   "owner_line": 52,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cgl_eta_auto_apply_wrapper.py",
+   "owner_line": 49,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cgl_eta_auto_apply_wrapper.py",
+   "owner_line": 49,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cgl_eta_auto_apply_wrapper.py",
+   "owner_line": 49,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cgl_eta_auto_apply_wrapper.py",
+   "owner_line": 49,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cgl_eta_auto_apply_wrapper.py",
+   "owner_line": 49,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cgl_eta_auto_apply_wrapper.py",
+   "owner_line": 49,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cgl_eta_auto_apply_wrapper.py",
+   "owner_line": 49,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cleanup_litter_graphs.py",
+   "owner_line": 840,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 2,
+   "owner": "fused-memory/tests/test_config_reload.py",
+   "owner_line": 722,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 2,
+   "owner": "fused-memory/tests/test_config_reload.py",
+   "owner_line": 722,
+   "bucket": "",
+   "stack_len": 53
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_config_reload.py",
+   "owner_line": 722,
+   "bucket": "",
+   "stack_len": 53
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_config_reload.py",
+   "owner_line": 722,
+   "bucket": "",
+   "stack_len": 55
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cross_graph_leak_census.py",
+   "owner_line": 677,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_cross_graph_move_carried_edge_properties.py",
+   "owner_line": 269,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_drop_vector_indices_integration.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_ensure_indices_integration.py",
+   "owner_line": 51,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_episode_toolcall_leak_scan.py",
+   "owner_line": 337,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_edge_search_integration.py",
+   "owner_line": 39,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_fulltext_integration.py",
+   "owner_line": 87,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_graph_operations_integration.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/__pycache__: listing of repository directory 'fused-memory/tests/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/server/__pycache__: listing of repository directory 'fused-memory/tests/server/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/server/__pycache__: listing of repository directory 'fused-memory/tests/server/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/reconciliation/__pycache__: listing of repository directory 'fused-memory/tests/reconciliation/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/reconciliation/__pycache__: listing of repository directory 'fused-memory/tests/reconciliation/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/arm_harness/__pycache__: listing of repository directory 'fused-memory/tests/arm_harness/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/arm_harness/__pycache__: listing of repository directory 'fused-memory/tests/arm_harness/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/integration/__pycache__: listing of repository directory 'fused-memory/tests/integration/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/integration/__pycache__: listing of repository directory 'fused-memory/tests/integration/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/middleware/__pycache__: listing of repository directory 'fused-memory/tests/middleware/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/middleware/__pycache__: listing of repository directory 'fused-memory/tests/middleware/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/__pycache__: listing of repository directory 'fused-memory/tests/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_index_barrier_guard.py",
+   "owner_line": 154,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_read_only.py",
+   "owner_line": 503,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_string_upper_bounds.py",
+   "owner_line": 126,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_string_upper_bounds.py",
+   "owner_line": 153,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkor_string_upper_bounds.py",
+   "owner_line": 324,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_falkordb_soak_shapes.py",
+   "owner_line": 234,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_graph_access.py",
+   "owner_line": 416,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_graph_read_pagination.py",
+   "owner_line": 1994,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_graph_read_pagination.py",
+   "owner_line": 2038,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_graphiti_search_active_edges.py",
+   "owner_line": 160,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_graphiti_update_edge.py",
+   "owner_line": 221,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_graphiti_uuid_prefix_queries.py",
+   "owner_line": 173,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_index_provisioning_wiring_integration.py",
+   "owner_line": 33,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_lane_dependency_probe.py",
+   "owner_line": 405,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_lane_dependency_probe.py",
+   "owner_line": 406,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/claude: ~/.local/share/vite-plus/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_link_adjudicator.py",
+   "owner_line": 829,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_link_adjudicator.py",
+   "owner_line": 829,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_link_adjudicator.py",
+   "owner_line": 829,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_link_adjudicator.py",
+   "owner_line": 829,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_link_adjudicator.py",
+   "owner_line": 829,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_link_adjudicator.py",
+   "owner_line": 829,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/tests/test_link_adjudicator.py",
+   "owner_line": 829,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_link_heal_store.py",
+   "owner_line": 447,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_list_indices_integration.py",
+   "owner_line": 37,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_local_memory_models_eval_corpus.py",
+   "owner_line": 3774,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_mem0_client.py",
+   "owner_line": 2083,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_mem0_client.py",
+   "owner_line": 2143,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_mem0_client.py",
+   "owner_line": 3202,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_mem0_qdrant_integration.py",
+   "owner_line": 26,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_memory_eval_retrieval_probe.py",
+   "owner_line": 4499,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_memory_eval_retrieval_probe.py",
+   "owner_line": 4653,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_memory_eval_staleness_sweep.py",
+   "owner_line": 3366,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_merge_entities.py",
+   "owner_line": 1231,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_merge_entities.py",
+   "owner_line": 1344,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_merge_entities.py",
+   "owner_line": 1470,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_merge_entities.py",
+   "owner_line": 1644,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_merge_entities.py",
+   "owner_line": 1787,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_reassign_edge.py",
+   "owner_line": 446,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_recon_dedup_premise.py",
+   "owner_line": 132,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_recon_dedup_premise.py",
+   "owner_line": 157,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_refresh_entity_summary.py",
+   "owner_line": 1328,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_refresh_entity_summary.py",
+   "owner_line": 1405,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_retrieve_episodes_bounded_read.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_rrf_cross_store_merge.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/__pycache__: listing of repository directory 'fused-memory/tests/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/server/__pycache__: listing of repository directory 'fused-memory/tests/server/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/server/__pycache__: listing of repository directory 'fused-memory/tests/server/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/reconciliation/__pycache__: listing of repository directory 'fused-memory/tests/reconciliation/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/reconciliation/__pycache__: listing of repository directory 'fused-memory/tests/reconciliation/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/arm_harness/__pycache__: listing of repository directory 'fused-memory/tests/arm_harness/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/arm_harness/__pycache__: listing of repository directory 'fused-memory/tests/arm_harness/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/integration/__pycache__: listing of repository directory 'fused-memory/tests/integration/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/integration/__pycache__: listing of repository directory 'fused-memory/tests/integration/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/middleware/__pycache__: listing of repository directory 'fused-memory/tests/middleware/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/middleware/__pycache__: listing of repository directory 'fused-memory/tests/middleware/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/tests/__pycache__: listing of repository directory 'fused-memory/tests/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_script_loader_routing_guard.py",
+   "owner_line": 219,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/__pycache__: listing of repository directory 'fused-memory/scripts/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_scripts_sibling_loader_routing_guard.py",
+   "owner_line": 82,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/local_memory_models_eval/__pycache__: listing of repository directory 'fused-memory/scripts/local_memory_models_eval/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_scripts_sibling_loader_routing_guard.py",
+   "owner_line": 82,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/local_memory_models_eval/__pycache__: listing of repository directory 'fused-memory/scripts/local_memory_models_eval/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_scripts_sibling_loader_routing_guard.py",
+   "owner_line": 82,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/__pycache__: listing of repository directory 'fused-memory/scripts/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_scripts_sibling_loader_routing_guard.py",
+   "owner_line": 82,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_seed_scratch_reference_graph.py",
+   "owner_line": 319,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_startup_identity_scan.py",
+   "owner_line": 498,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_startup_identity_scan.py",
+   "owner_line": 549,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_startup_identity_scan.py",
+   "owner_line": 706,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/__pycache__: listing of repository directory 'fused-memory/scripts/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_store_mutation_conformance.py",
+   "owner_line": 637,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/local_memory_models_eval/__pycache__: listing of repository directory 'fused-memory/scripts/local_memory_models_eval/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_store_mutation_conformance.py",
+   "owner_line": 637,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/local_memory_models_eval/__pycache__: listing of repository directory 'fused-memory/scripts/local_memory_models_eval/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_store_mutation_conformance.py",
+   "owner_line": 637,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/__pycache__: listing of repository directory 'fused-memory/scripts/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_store_mutation_conformance.py",
+   "owner_line": 637,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/__pycache__: listing of repository directory 'fused-memory/scripts/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_store_mutation_conformance.py",
+   "owner_line": 638,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/local_memory_models_eval/__pycache__: listing of repository directory 'fused-memory/scripts/local_memory_models_eval/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_store_mutation_conformance.py",
+   "owner_line": 638,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/local_memory_models_eval/__pycache__: listing of repository directory 'fused-memory/scripts/local_memory_models_eval/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_store_mutation_conformance.py",
+   "owner_line": 638,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/fused-memory/scripts/__pycache__: listing of repository directory 'fused-memory/scripts/__pycache__', which is not a tracked directory",
+   "count": 1,
+   "owner": "fused-memory/tests/test_store_mutation_conformance.py",
+   "owner_line": 638,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "connect 127.0.0.1:6380: connection to 127.0.0.1:6380, not a loopback port this process bound",
+   "count": 1,
+   "owner": "fused-memory/tests/test_write_time_identity.py",
+   "owner_line": 1440,
+   "bucket": "",
+   "stack_len": 59
+  }
+ ],
+ "orchestrator": [
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap_external>",
+     1027,
+     "exec_module"
+    ]
+   }
+  },
+  {
+   "reason": "read /nonexistent/df-4481-no-such-config.yaml: /nonexistent/df-4481-no-such-config.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/_config_default_scan.py",
+   "owner_line": 114,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/_config_default_scan.py",
+   "owner_line": 114,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/_config_default_scan.py",
+   "owner_line": 114,
+   "bucket": "",
+   "stack_len": 59
+  },
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record: read of untracked repository path '.df-verify-cache-record', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-audit: read of untracked repository path '.df-verify-cache-audit', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-audit: listing of repository directory '.df-verify-cache-audit', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-audit/scratch: read of untracked repository path '.df-verify-cache-audit/scratch', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-audit/scratch: listing of repository directory '.df-verify-cache-audit/scratch', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.pytest_cache: read of untracked repository path 'cockpit/.pytest_cache', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.hypothesis: read of untracked repository path 'cockpit/.hypothesis', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.hypothesis: listing of repository directory 'cockpit/.hypothesis', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.hypothesis/unicode_data: read of untracked repository path 'cockpit/.hypothesis/unicode_data', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.hypothesis/constants: read of untracked repository path 'cockpit/.hypothesis/constants', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.hypothesis/constants: listing of repository directory 'cockpit/.hypothesis/constants', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.hypothesis/unicode_data: listing of repository directory 'cockpit/.hypothesis/unicode_data', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.hypothesis/unicode_data/15.1.0: read of untracked repository path 'cockpit/.hypothesis/unicode_data/15.1.0', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.hypothesis/unicode_data/15.1.0: listing of repository directory 'cockpit/.hypothesis/unicode_data/15.1.0', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.pytest_cache: listing of repository directory 'cockpit/.pytest_cache', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.pytest_cache/v: read of untracked repository path 'cockpit/.pytest_cache/v', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.pytest_cache/v: listing of repository directory 'cockpit/.pytest_cache/v', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.pytest_cache/v/cache: read of untracked repository path 'cockpit/.pytest_cache/v/cache', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/cockpit/.pytest_cache/v/cache: listing of repository directory 'cockpit/.pytest_cache/v/cache', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/graphiti: listing of repository directory 'graphiti', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record: listing of repository directory '.df-verify-cache-record', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace: read of untracked repository path '.df-verify-cache-record/scratch-trace', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace: listing of repository directory '.df-verify-cache-record/scratch-trace', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record: read of untracked repository path '.df-verify-cache-record/scratch-trace/record', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record: listing of repository directory '.df-verify-cache-record/scratch-trace/record', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/orchestrator: read of untracked repository path '.df-verify-cache-record/scratch-trace/record/orchestrator', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/cockpit: read of untracked repository path '.df-verify-cache-record/scratch-trace/record/cockpit', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/escalation: read of untracked repository path '.df-verify-cache-record/scratch-trace/record/escalation', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/escalation: listing of repository directory '.df-verify-cache-record/scratch-trace/record/escalation', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/escalation/coverage: read of untracked repository path '.df-verify-cache-record/scratch-trace/record/escalation/coverage', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/escalation/coverage: listing of repository directory '.df-verify-cache-record/scratch-trace/record/escalation/coverage', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/cockpit: listing of repository directory '.df-verify-cache-record/scratch-trace/record/cockpit', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/cockpit/coverage: read of untracked repository path '.df-verify-cache-record/scratch-trace/record/cockpit/coverage', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/cockpit/coverage: listing of repository directory '.df-verify-cache-record/scratch-trace/record/cockpit/coverage', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/orchestrator: listing of repository directory '.df-verify-cache-record/scratch-trace/record/orchestrator', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/orchestrator/coverage: read of untracked repository path '.df-verify-cache-record/scratch-trace/record/orchestrator/coverage', which existed when opened",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <scratch>/clone/.df-verify-cache-record/scratch-trace/record/orchestrator/coverage: listing of repository directory '.df-verify-cache-record/scratch-trace/record/orchestrator/coverage', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <scratch>/clone/mem0: listing of repository directory 'mem0', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/tests/test_cost_class_lane_placement.py",
+   "owner_line": 98,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read /etc/os-release: /etc/os-release lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/middleware/task_curator.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /etc/os-release: /etc/os-release lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/middleware/task_curator.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~: ~ lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0: ~/.mem0 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_eval_bootstrap_smoke.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_eval_bootstrap_smoke.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_eval_bootstrap_smoke.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_eval_bootstrap_smoke.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_eval_bootstrap_smoke.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_eval_bootstrap_smoke.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_eval_bootstrap_smoke.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "subprocess <scratch>/clone/orchestrator: subprocess runs in the repository at <scratch>/clone/orchestrator",
+   "count": 1,
+   "owner": "orchestrator/tests/test_eval_bootstrap_smoke.py",
+   "owner_line": 42,
+   "bucket": "",
+   "stack_len": 47
+  },
+  {
+   "reason": "subprocess <scratch>/clone/orchestrator: subprocess runs in the repository at <scratch>/clone/orchestrator",
+   "count": 1,
+   "owner": "orchestrator/tests/test_harness_verify_scope_reaper.py",
+   "owner_line": 290,
+   "bucket": "",
+   "stack_len": 47
+  },
+  {
+   "reason": "read /var/tmp/tmppsriq56t: /var/tmp/tmppsriq56t lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_landlock.py",
+   "owner_line": 200,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_warm_lane_scripts_shipped.py",
+   "owner_line": 74,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_warm_lane_scripts_shipped.py",
+   "owner_line": 74,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_warm_lane_scripts_shipped.py",
+   "owner_line": 74,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_warm_lane_scripts_shipped.py",
+   "owner_line": 74,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_warm_lane_scripts_shipped.py",
+   "owner_line": 74,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_warm_lane_scripts_shipped.py",
+   "owner_line": 74,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_warm_lane_scripts_shipped.py",
+   "owner_line": 74,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_lane_state_lib.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_lane_state_lib.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_lane_state_lib.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_lane_state_lib.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_lane_state_lib.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_lane_state_lib.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_lane_state_lib.py",
+   "owner_line": 56,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "subprocess <scratch>/clone/orchestrator: subprocess runs in the repository at <scratch>/clone/orchestrator",
+   "count": 1,
+   "owner": "orchestrator/tests/test_lane_state_lib.py",
+   "owner_line": 1268,
+   "bucket": "",
+   "stack_len": 48
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_live_refs_lib.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_live_refs_lib.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_live_refs_lib.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_live_refs_lib.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_live_refs_lib.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_live_refs_lib.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_live_refs_lib.py",
+   "owner_line": 57,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan.py",
+   "owner_line": 2751,
+   "bucket": "",
+   "stack_len": 55
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan.py",
+   "owner_line": 2751,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan.py",
+   "owner_line": 2754,
+   "bucket": "",
+   "stack_len": 55
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan.py",
+   "owner_line": 2754,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan.py",
+   "owner_line": 2755,
+   "bucket": "",
+   "stack_len": 55
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan.py",
+   "owner_line": 2755,
+   "bucket": "",
+   "stack_len": 57
+  },
+  {
+   "reason": "read <scratch>/runpod-toolkit: <scratch>/runpod-toolkit lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/graphiti_client.py",
+   "owner_line": 22,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/runpod-toolkit: <scratch>/runpod-toolkit lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/graphiti_client.py",
+   "owner_line": 22,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_cmd.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_cmd.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_cmd.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_cmd.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_cmd.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_cmd.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_cmd.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/uv: ~/.local/share/vite-plus/bin/uv lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_integration.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read ~/.local/bin/uv: ~/.local/bin/uv lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_integration.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read ~/.local/bin/uv: ~/.local/bin/uv lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_integration.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read ~/.local/bin/uv: ~/.local/bin/uv lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_integration.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 50
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_task_screen.py",
+   "owner_line": 89,
+   "bucket": "",
+   "stack_len": 52
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_task_screen.py",
+   "owner_line": 89,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_task_screen.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 52
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_task_screen.py",
+   "owner_line": 90,
+   "bucket": "",
+   "stack_len": 54
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_task_screen.py",
+   "owner_line": 569,
+   "bucket": "",
+   "stack_len": 51
+  },
+  {
+   "reason": "read <main-checkout>/config/usage-accounts.yaml: <main-checkout>/config/usage-accounts.yaml lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_plan_task_screen.py",
+   "owner_line": 569,
+   "bucket": "",
+   "stack_len": 53
+  },
+  {
+   "reason": "subprocess <scratch>/clone/orchestrator: subprocess runs in the repository at <scratch>/clone/orchestrator",
+   "count": 1,
+   "owner": "orchestrator/tests/test_verify_scope_spawn_failure.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 47
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/zcode: ~/.local/share/vite-plus/bin/zcode lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_zcode_dotenv_live.py",
+   "owner_line": 48,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/zcode: ~/.local/bin/zcode lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_zcode_dotenv_live.py",
+   "owner_line": 48,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/zcode: ~/.local/bin/zcode lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_zcode_dotenv_live.py",
+   "owner_line": 48,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/zcode: ~/.local/bin/zcode lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "orchestrator/tests/test_zcode_dotenv_live.py",
+   "owner_line": 48,
+   "bucket": "",
+   "stack_len": 49
+  }
+ ],
+ "sampler": [],
+ "scripts": [
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap_external>",
+     1027,
+     "exec_module"
+    ]
+   }
+  },
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_arming_coverage.py",
+   "owner_line": 62,
+   "bucket": "",
+   "stack_len": 44
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/true: ~/.local/share/vite-plus/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/bin/true: ~/.local/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/bin/true: ~/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/true: ~/Android/Sdk/cmdline-tools/latest/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/true: ~/Android/Sdk/platform-tools/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/true: ~/.local/npm-global/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.cargo/bin/true: ~/.cargo/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemd-analyze: ~/.local/share/vite-plus/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/bin/systemd-analyze: ~/.local/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/bin/systemd-analyze: ~/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemd-analyze: ~/Android/Sdk/cmdline-tools/latest/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemd-analyze: ~/Android/Sdk/platform-tools/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemd-analyze: ~/.local/npm-global/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemd-analyze: ~/.cargo/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_merge_marker_search_snippets.py",
+   "owner_line": 244,
+   "bucket": "",
+   "stack_len": 47
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/pyvenv.cfg: ~/.local/share/vite-plus/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 2,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/pyvenv.cfg: ~/.local/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/pyvenv.cfg: ~/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/pyvenv.cfg: ~/Android/Sdk/cmdline-tools/latest/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/pyvenv.cfg: ~/Android/Sdk/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/pyvenv.cfg: ~/.local/npm-global/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/pyvenv.cfg: ~/.cargo/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read /pyvenv.cfg: /pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 2,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read /snap/pyvenv.cfg: /snap/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/JetBrains/Toolbox/pyvenv.cfg: ~/.local/share/JetBrains/Toolbox/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/python3: ~/.local/share/vite-plus/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/python3: ~/.local/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/python3: ~/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/python3: ~/Android/Sdk/cmdline-tools/latest/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/python3: ~/Android/Sdk/platform-tools/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/python3: ~/.local/npm-global/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/python3: ~/.cargo/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_review_report_home_gitignore.py",
+   "owner_line": 43,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_systemd_restart_backoff.py",
+   "owner_line": 196,
+   "bucket": "",
+   "stack_len": 43
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_uv_run_venv_isolation.py",
+   "owner_line": 620,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_uv_run_venv_isolation.py",
+   "owner_line": 620,
+   "bucket": "",
+   "stack_len": 48
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_uv_run_venv_isolation.py",
+   "owner_line": 644,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_uv_run_venv_isolation.py",
+   "owner_line": 644,
+   "bucket": "",
+   "stack_len": 48
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/rclone: ~/.local/share/vite-plus/bin/rclone lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_build_cache_store.py",
+   "owner_line": 66,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/rclone: ~/.local/bin/rclone lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_build_cache_store.py",
+   "owner_line": 66,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/rclone: ~/bin/rclone lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_build_cache_store.py",
+   "owner_line": 66,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/rclone: ~/bin/rclone lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_build_cache_store.py",
+   "owner_line": 66,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/rclone: ~/bin/rclone lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_build_cache_store.py",
+   "owner_line": 66,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read /etc/os-release: /etc/os-release lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<scratch>/clone/.venv/lib/python3.13/site-packages/mem0/client/main.py",
+     10,
+     "<module>"
+    ]
+   }
+  },
+  {
+   "reason": "read /etc/os-release: /etc/os-release lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<scratch>/clone/.venv/lib/python3.13/site-packages/mem0/client/main.py",
+     10,
+     "<module>"
+    ]
+   }
+  },
+  {
+   "reason": "read ~: ~ lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0: ~/.mem0 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.mem0/config.json: ~/.mem0/config.json lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/mem0_client.py",
+   "owner_line": 9,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone: read of untracked repository path '.', which existed when opened",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone: read of untracked repository path '.', which existed when opened",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/.env: <scratch>/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.cache/.env: ~/.cache/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.env: ~/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /home/.env: /home/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /.env: /.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone: read of untracked repository path '.', which existed when opened",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone: read of untracked repository path '.', which existed when opened",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/.env: <scratch>/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.cache/.env: ~/.cache/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.env: ~/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /home/.env: /home/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /.env: /.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone: read of untracked repository path '.', which existed when opened",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone: read of untracked repository path '.', which existed when opened",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/.env: <scratch>/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.cache/.env: ~/.cache/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.env: ~/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /home/.env: /home/.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /.env: /.env lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+   "owner_line": 8,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_duplicate_audit_wrapper.py",
+   "owner_line": 27,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_duplicate_audit_wrapper.py",
+   "owner_line": 27,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_duplicate_audit_wrapper.py",
+   "owner_line": 27,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_duplicate_audit_wrapper.py",
+   "owner_line": 27,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_duplicate_audit_wrapper.py",
+   "owner_line": 27,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_duplicate_audit_wrapper.py",
+   "owner_line": 27,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_duplicate_audit_wrapper.py",
+   "owner_line": 27,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_check_wrapper.py",
+   "owner_line": 45,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_check_wrapper.py",
+   "owner_line": 45,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_check_wrapper.py",
+   "owner_line": 45,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_check_wrapper.py",
+   "owner_line": 45,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_check_wrapper.py",
+   "owner_line": 45,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_check_wrapper.py",
+   "owner_line": 45,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_check_wrapper.py",
+   "owner_line": 45,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_sweep_wrapper.py",
+   "owner_line": 24,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_sweep_wrapper.py",
+   "owner_line": 24,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_sweep_wrapper.py",
+   "owner_line": 24,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_sweep_wrapper.py",
+   "owner_line": 24,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_sweep_wrapper.py",
+   "owner_line": 24,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_sweep_wrapper.py",
+   "owner_line": 24,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_flag_marker_sweep_wrapper.py",
+   "owner_line": 24,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_fused_memory_memory_eval_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_fused_memory_memory_eval_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_fused_memory_memory_eval_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_fused_memory_memory_eval_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_fused_memory_memory_eval_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_fused_memory_memory_eval_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_fused_memory_memory_eval_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_link_heal_sweep_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_link_heal_sweep_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_link_heal_sweep_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_link_heal_sweep_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_link_heal_sweep_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_link_heal_sweep_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_link_heal_sweep_wrapper.py",
+   "owner_line": 25,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/uv: ~/.local/bin/uv lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_load_threshold_calibration.py",
+   "owner_line": 1908,
+   "bucket": "",
+   "stack_len": 43
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_memory_metadata_coverage_census_wrapper.py",
+   "owner_line": 46,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_memory_metadata_coverage_census_wrapper.py",
+   "owner_line": 46,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_memory_metadata_coverage_census_wrapper.py",
+   "owner_line": 46,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_memory_metadata_coverage_census_wrapper.py",
+   "owner_line": 46,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_memory_metadata_coverage_census_wrapper.py",
+   "owner_line": 46,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_memory_metadata_coverage_census_wrapper.py",
+   "owner_line": 46,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_memory_metadata_coverage_census_wrapper.py",
+   "owner_line": 46,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_resolve_uv_lib.py",
+   "owner_line": 53,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_resolve_uv_lib.py",
+   "owner_line": 53,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_resolve_uv_lib.py",
+   "owner_line": 53,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_resolve_uv_lib.py",
+   "owner_line": 53,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_resolve_uv_lib.py",
+   "owner_line": 53,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_resolve_uv_lib.py",
+   "owner_line": 53,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_resolve_uv_lib.py",
+   "owner_line": 53,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/bash: ~/.local/share/vite-plus/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_routing_experiment_arm.py",
+   "owner_line": 36,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/bash: ~/.local/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_routing_experiment_arm.py",
+   "owner_line": 36,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/bash: ~/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_routing_experiment_arm.py",
+   "owner_line": 36,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/bash: ~/Android/Sdk/cmdline-tools/latest/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_routing_experiment_arm.py",
+   "owner_line": 36,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/bash: ~/Android/Sdk/platform-tools/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_routing_experiment_arm.py",
+   "owner_line": 36,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/bash: ~/.local/npm-global/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_routing_experiment_arm.py",
+   "owner_line": 36,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/bash: ~/.cargo/bin/bash lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "scripts/tests/test_routing_experiment_arm.py",
+   "owner_line": 36,
+   "bucket": "",
+   "stack_len": 45
+  }
+ ],
+ "shared": [
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap_external>",
+     1027,
+     "exec_module"
+    ]
+   }
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/claude: ~/.local/share/vite-plus/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/tests/test_wildcard_deny_live_inventory.py",
+   "owner_line": 38,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/tests/test_wildcard_deny_live_inventory.py",
+   "owner_line": 38,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/tests/test_wildcard_deny_live_inventory.py",
+   "owner_line": 38,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/tests/test_wildcard_deny_live_inventory.py",
+   "owner_line": 38,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/tests/test_wildcard_deny_live_inventory.py",
+   "owner_line": 38,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/tests/test_wildcard_deny_live_inventory.py",
+   "owner_line": 38,
+   "bucket": "",
+   "stack_len": 49
+  },
+  {
+   "reason": "read ~/.local/bin/claude: ~/.local/bin/claude lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/tests/test_wildcard_deny_live_inventory.py",
+   "owner_line": 38,
+   "bucket": "",
+   "stack_len": 49
+  }
+ ],
+ "tests--scripts": [
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": "orchestrator/src/orchestrator/narrow_gate_config.py",
+   "owner_line": 10,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /etc/mime.types: /etc/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/src/shared/vllm_bridge.py",
+   "owner_line": 19,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /etc/mime.types: /etc/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/src/shared/vllm_bridge.py",
+   "owner_line": 19,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /etc/httpd/mime.types: /etc/httpd/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/src/shared/vllm_bridge.py",
+   "owner_line": 19,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /etc/httpd/conf/mime.types: /etc/httpd/conf/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/src/shared/vllm_bridge.py",
+   "owner_line": 19,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /etc/apache/mime.types: /etc/apache/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/src/shared/vllm_bridge.py",
+   "owner_line": 19,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read /etc/apache2/mime.types: /etc/apache2/mime.types lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "shared/src/shared/vllm_bridge.py",
+   "owner_line": 19,
+   "bucket": "",
+   "stack_len": 60
+  },
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": null,
+   "owner_line": null,
+   "bucket": "",
+   "stack_len": 60,
+   "no_owner": {
+    "truncated": true,
+    "outermost_first_party": null,
+    "outermost_frame": [
+     "<frozen importlib._bootstrap_external>",
+     1027,
+     "exec_module"
+    ]
+   }
+  },
+  {
+   "reason": "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_arming_coverage.py",
+   "owner_line": 62,
+   "bucket": "",
+   "stack_len": 44
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/true: ~/.local/share/vite-plus/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/bin/true: ~/.local/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/bin/true: ~/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/true: ~/Android/Sdk/cmdline-tools/latest/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/true: ~/Android/Sdk/platform-tools/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/true: ~/.local/npm-global/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.cargo/bin/true: ~/.cargo/bin/true lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_cost_class_enforcement.py",
+   "owner_line": 78,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_installed_unit_parity.py",
+   "owner_line": 323,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemd-analyze: ~/.local/share/vite-plus/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/bin/systemd-analyze: ~/.local/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/bin/systemd-analyze: ~/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemd-analyze: ~/Android/Sdk/cmdline-tools/latest/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemd-analyze: ~/Android/Sdk/platform-tools/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemd-analyze: ~/.local/npm-global/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemd-analyze: ~/.cargo/bin/systemd-analyze lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_dashboard_unit_restart_policy.py",
+   "owner_line": 332,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_fused_memory_installed_unit_parity.py",
+   "owner_line": 286,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 233,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_know_live_installed_unit_parity.py",
+   "owner_line": 299,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_merge_marker_search_snippets.py",
+   "owner_line": 244,
+   "bucket": "",
+   "stack_len": 47
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/pyvenv.cfg: ~/.local/share/vite-plus/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 2,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/pyvenv.cfg: ~/.local/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/pyvenv.cfg: ~/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/pyvenv.cfg: ~/Android/Sdk/cmdline-tools/latest/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/pyvenv.cfg: ~/Android/Sdk/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/pyvenv.cfg: ~/.local/npm-global/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/pyvenv.cfg: ~/.cargo/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read /pyvenv.cfg: /pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 2,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read /snap/pyvenv.cfg: /snap/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/JetBrains/Toolbox/pyvenv.cfg: ~/.local/share/JetBrains/Toolbox/pyvenv.cfg lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 363,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/python3: ~/.local/share/vite-plus/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/python3: ~/.local/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/python3: ~/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/python3: ~/Android/Sdk/cmdline-tools/latest/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/python3: ~/Android/Sdk/platform-tools/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/python3: ~/.local/npm-global/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/python3: ~/.cargo/bin/python3 lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_no_raw_envelope_literal.py",
+   "owner_line": 364,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/share/vite-plus/bin/systemctl: ~/.local/share/vite-plus/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/bin/systemctl: ~/.local/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/bin/systemctl: ~/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/cmdline-tools/latest/bin/systemctl: ~/Android/Sdk/cmdline-tools/latest/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/Android/Sdk/platform-tools/systemctl: ~/Android/Sdk/platform-tools/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.local/npm-global/bin/systemctl: ~/.local/npm-global/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "read ~/.cargo/bin/systemctl: ~/.cargo/bin/systemctl lies in outside the repository and the scratch dirs",
+   "count": 1,
+   "owner": "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+   "owner_line": 222,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_review_report_home_gitignore.py",
+   "owner_line": 43,
+   "bucket": "",
+   "stack_len": 45
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_systemd_restart_backoff.py",
+   "owner_line": 196,
+   "bucket": "",
+   "stack_len": 43
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_uv_run_venv_isolation.py",
+   "owner_line": 620,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_uv_run_venv_isolation.py",
+   "owner_line": 620,
+   "bucket": "",
+   "stack_len": 48
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_uv_run_venv_isolation.py",
+   "owner_line": 644,
+   "bucket": "",
+   "stack_len": 46
+  },
+  {
+   "reason": "subprocess <scratch>/clone: subprocess runs in the repository at <scratch>/clone",
+   "count": 1,
+   "owner": "tests/scripts/test_uv_run_venv_isolation.py",
+   "owner_line": 644,
+   "bucket": "",
+   "stack_len": 48
+  }
+ ]
+}

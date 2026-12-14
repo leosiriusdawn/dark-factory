@@ -14,9 +14,12 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Mapping
 
 from aiohttp import ClientTimeout, web
 from aiohttp.client import ClientSession
+
+from shared.vllm_bridge_route import BridgeSettings
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +181,6 @@ def _translate_messages_response(body: dict) -> dict:
 
 # ── VllmBridge server ────────────────────────────────────────────────────────
 
-# Hop-by-hop headers that must not be forwarded
 _HOP_BY_HOP = frozenset(
     {
         'connection',
@@ -189,9 +191,19 @@ _HOP_BY_HOP = frozenset(
         'trailer',
         'transfer-encoding',
         'upgrade',
-        'content-length',
     }
 )
+# host: aiohttp derives it from the upstream URL; a forwarded loopback Host gets 421.
+# content-length: the bridge re-encodes request bodies.
+# content-encoding: the bridge's server decodes request bodies, so the client's
+# coding no longer describes the bytes forwarded.
+# accept-encoding: the bridge decodes the upstream body and returns it without
+# Content-Encoding, so only codings its own aiohttp client decodes may be offered.
+_NOT_FORWARDED = _HOP_BY_HOP | {'host', 'content-length', 'content-encoding', 'accept-encoding'}
+
+
+def _upstream_request_headers(client_headers: Mapping[str, str]) -> dict[str, str]:
+    return {k: v for k, v in client_headers.items() if k.lower() not in _NOT_FORWARDED}
 
 
 class VllmBridge:
@@ -299,18 +311,22 @@ class VllmBridge:
     # on 131k it's ~32k (no clamping needed), on 55k it's ~14k.
     _FALLBACK_OUTPUT_CAP = 8192
 
-    def _clamp_max_tokens(self, body: dict) -> None:
-        """Clamp ``max_tokens`` to avoid context-length overflow.
-
-        Priority: explicit max_output_tokens > 25% of max_model_len > 8192.
-        """
+    def _output_cap(self) -> int:
+        """Priority: explicit max_output_tokens > 25% of max_model_len > 8192."""
         if self._max_output_tokens:
-            cap = self._max_output_tokens
-        elif self._max_model_len:
-            cap = max(self._FALLBACK_OUTPUT_CAP, self._max_model_len // 4)
-        else:
-            cap = self._FALLBACK_OUTPUT_CAP
+            return self._max_output_tokens
+        if self._max_model_len:
+            return max(self._FALLBACK_OUTPUT_CAP, self._max_model_len // 4)
+        return self._FALLBACK_OUTPUT_CAP
 
+    @property
+    def settings(self) -> BridgeSettings:
+        """Meaningful after start(), once discovery has run; stream_forced_off mirrors _handle_messages forcing body['stream'] = False."""
+        return BridgeSettings(stream_forced_off=True, output_cap=self._output_cap())
+
+    def _clamp_max_tokens(self, body: dict) -> None:
+        """Clamp ``max_tokens`` to avoid context-length overflow."""
+        cap = self._output_cap()
         current = body.get('max_tokens')
         if isinstance(current, int) and current > cap:
             logger.info(
@@ -336,7 +352,7 @@ class VllmBridge:
         # Clamp max_tokens to avoid context-length overflow
         self._clamp_max_tokens(body)
 
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP}
+        headers = _upstream_request_headers(request.headers)
         assert self._session is not None, 'bridge not started'
         async with self._session.post(
             self.upstream_url + '/v1/messages',
@@ -368,7 +384,7 @@ class VllmBridge:
         if query:
             upstream_url += '?' + query
 
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP}
+        headers = _upstream_request_headers(request.headers)
         data = await request.read()
 
         assert self._session is not None, 'bridge not started'

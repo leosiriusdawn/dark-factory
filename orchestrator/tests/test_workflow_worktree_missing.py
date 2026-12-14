@@ -11,6 +11,7 @@ creating an escalation or writing a merge-failure review.
 from __future__ import annotations
 
 import asyncio
+import shutil
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -25,12 +26,15 @@ from orchestrator.merge_lane.worker import (
     WORKTREE_MISSING_REASON_PREFIX,
     MergeOutcome,
 )
+from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.workflow import (
     TaskWorkflow,
     WorkflowCancelled,
     WorkflowOutcome,
     WorkflowState,
 )
+
+pytestmark = pytest.mark.medium
 
 
 def _make_workflow(
@@ -53,6 +57,7 @@ def _make_workflow(
     config.steward_completion_timeout = 300.0
     config.project_root = tmp_path / 'proj'
     config.git.branch_prefix = 'task/'  # task ν: real str prefix for QueuedBranch.parse
+    config.narrow_merge_gate = NarrowMergeGateConfig()  # gate off: enqueue spawns no git in the absent project_root
 
     scheduler = MagicMock()
     scheduler.set_task_status = AsyncMock()
@@ -183,6 +188,27 @@ async def test_worktree_missing_with_nonterminal_status_falls_through(
 
 
 @pytest.mark.asyncio
+async def test_worktree_missing_with_its_task_root_gone_still_blocks(
+    tmp_path: Path,
+):
+    """A real out-of-band worktree deletion takes the legacy ``<worktree>/.task``
+    root with it, so the forensic merge record cannot be written (task 3158).
+    Losing it must not derail merge-failure routing: the task still blocks.
+    """
+    wf, _cancel_event = _make_workflow(tmp_path=tmp_path)
+    wf.scheduler.get_status = AsyncMock(return_value='in-progress')
+    assert wf.artifacts is not None
+    task_root = wf.artifacts.task_root
+    shutil.rmtree(task_root)
+
+    driven = await _drive_worktree_missing(wf)
+
+    assert driven.result == WorkflowOutcome.BLOCKED
+    cast(AsyncMock, wf.scheduler.set_task_status).assert_awaited_once_with('999', 'blocked')
+    assert not task_root.exists()
+
+
+@pytest.mark.asyncio
 async def test_worktree_missing_with_get_status_error_falls_through(
     tmp_path: Path,
 ):
@@ -217,7 +243,11 @@ async def _submit_then_cancel(
         wf._submit_to_merge_queue('task/x', pre_rebased=False)
     )
     try:
-        await asyncio.wait_for(wf.merge_queue.get(), timeout=2)
+        request = await asyncio.wait_for(wf.merge_queue.get(), timeout=2)
+        assert request.lane_assignment is None, (
+            f'intake assigned a lane ({request.lane_assignment!r}), so the '
+            'enqueue read git: the fixture left narrow_merge_gate on'
+        )
         cancel_event.set()
         with pytest.raises(WorkflowCancelled) as excinfo:
             await asyncio.wait_for(submit, timeout=2)

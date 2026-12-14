@@ -58,8 +58,10 @@ from shared.project_layout import tasks_db
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _REF = mint_human_ref(datetime(2026, 10, 18, 12, 34, 56, tzinfo=UTC), 'Some summary')
 _OTHER_REF = mint_explore_ref('run-1', 4)

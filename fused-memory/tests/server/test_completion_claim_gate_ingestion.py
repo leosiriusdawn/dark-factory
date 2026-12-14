@@ -1,16 +1,15 @@
 """Integration tests for the completion-claim verification gate on episode
 ingestion (task 3142, PRD leaf pi / contract C4).
 
-The gate is the code-level enforcement of the "Terminal-State Pre-Check
-Discipline" that until now existed only as Stage-1 prompt prose. Reify
+The gate checks completion claims in code at write time, rather than
+relying on prompt prose an agent can simply not follow. Reify
 escalation ``esc-5603-1`` is the motivating incident: an episode asserting a
 fix "has been applied" for a still-in-progress task was fanned out by
 Graphiti's extraction pipeline into FIVE false edges. ``esc-3085-1`` extended
 the scope to filing/dispatch claims naming a ticket that does not exist, and
 across projects.
 
-CONTRACT, and the two ways it differs from its closest sibling
-(``_premature_completion_block``, task 2824):
+CONTRACT:
 
 * It TAGS, never rejects. The episode is always ingested; a non-verified claim
   only adds ``unverified_claim=True`` to the service call (which rides through
@@ -18,10 +17,11 @@ CONTRACT, and the two ways it differs from its closest sibling
   metadata) plus a structured flag on the tool response.
 * It applies to ALL writers, not only ``recon-stage-`` agents.
 
-The content used throughout says "has been applied" deliberately: `applied` is
-NOT in ``task_filter.PRESENT_TENSE_COMPLETION_RE``'s vocabulary, so the 2824
-gate cannot fire on it and these tests observe THIS gate in isolation even for
-a recon-stage agent id.
+The plumbing tests carry a claim about a commit absent from a real repository,
+or about a ticket the registry stub says does not exist: neither names a task,
+so the reply carries no ``task_facts`` and these tests observe THIS gate in
+isolation even for a recon-stage agent id. A claim about a task is not judged at
+all (task 12460); ``TestTaskClaimsAreNotJudged`` pins that.
 """
 
 from __future__ import annotations
@@ -32,14 +32,23 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _distinct_git_repo import init_distinct_git_repo
+from _task_facts_rows import task_facts_rows
 
 from fused_memory.middleware.task_interceptor import TicketStoreNotConfiguredError
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.completion_claim_gate import extract_completion_claims
+from server.pre_write_reads import reads_before
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # An applied-work completion claim naming task 5422 — the esc-5603-1 shape.
 _APPLIED_CONTENT = "task 5422's de-flake fix has been applied"
 _PROJECT_ID = 'dark_factory'
 _KNOWN_PROJECTS = {'dark_factory': '/root'}
+# A well-formed sha that no throwaway repo will contain.
+_ABSENT_SHA = 'deadbee' + 'f' * 33
+# An applied-work claim naming that sha: a mismatch against the git_repo fixture.
+_ABSENT_COMMIT_CONTENT = f'the de-flake fix landed in commit {_ABSENT_SHA}'
 
 
 def _episode_service():
@@ -53,20 +62,15 @@ def _episode_service():
     return mock_service
 
 
-def _server(
-    mock_service,
-    *,
-    statuses: dict | None = None,
-    known_projects: dict | None = None,
-):
-    """Build a hermetic server whose task_interceptor answers `statuses`.
+def _server(mock_service, *, known_projects: dict | None = None):
+    """Build a hermetic server over a stub task_interceptor.
 
-    `statuses` is the string-keyed {id: status} map real get_statuses returns.
     get_ticket_row is stubbed to the "no such ticket" answer; tests that care
-    about tickets override it.
+    about tickets override it. get_task_facts, which only the reply's
+    task_facts echo reads, knows no task.
     """
     task_interceptor = MagicMock()
-    task_interceptor.get_statuses = AsyncMock(return_value=statuses or {})
+    task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
     task_interceptor.get_ticket_row = AsyncMock(return_value=None)
     return create_mcp_server(
         mock_service,
@@ -97,26 +101,28 @@ def _no_real_escalations(monkeypatch):
 
 
 class TestAddEpisodeUnverifiedClaimTagging:
-    """PRIMARY SIGNAL (first half): a completion claim naming a task whose LIVE
-    status is non-terminal is INGESTED and TAGGED — never rejected.
+    """PRIMARY SIGNAL (first half): a completion claim naming a commit that the
+    claimed project's repository does not contain is INGESTED and TAGGED —
+    never rejected.
     """
 
     @pytest.mark.asyncio
-    async def test_tags_applied_work_claim_for_in_progress_task(self):
-        """The acceptance case. Episode claims task 5422's fix "has been
-        applied"; task 5422 is live in-progress. The episode must still be
-        ingested (add_episode awaited exactly once, no error dict), the service
-        call must carry unverified_claim=True, and the tool response must carry
-        a structured flag naming the claim text, the ref, and the OBSERVED live
-        status.
+    async def test_tags_applied_work_claim_naming_an_absent_commit(self, git_repo):
+        """The acceptance case. Episode claims the de-flake fix "landed in
+        commit <sha>"; the repository has no such commit. The episode must still
+        be ingested (add_episode awaited exactly once, no error dict), the
+        service call must carry unverified_claim=True, and the tool response
+        must carry a structured flag naming the claim text, the ref, and what
+        git OBSERVED.
         """
+        root, _sha = git_repo
         mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'in-progress'})
+        server = _server(mock_service, known_projects={_PROJECT_ID: str(root)})
 
         result = await server._tool_manager.call_tool(
             'add_episode',
             {
-                'content': _APPLIED_CONTENT,
+                'content': _ABSENT_COMMIT_CONTENT,
                 'agent_id': 'claude-task-5422-implementer',
                 'project_id': _PROJECT_ID,
             },
@@ -143,19 +149,19 @@ class TestAddEpisodeUnverifiedClaimTagging:
             f'Expected exactly one flagged claim, got: {flag!r}'
         )
         entry = claims[0]
-        assert entry.get('ref') == '5422', f'Flag must name the ref; got: {entry!r}'
-        assert entry.get('subject') == 'task', f'Expected subject=task; got: {entry!r}'
+        assert entry.get('ref') == _ABSENT_SHA, f'Flag must name the ref; got: {entry!r}'
+        assert entry.get('subject') == 'commit', f'Expected subject=commit; got: {entry!r}'
         assert entry.get('kind') == 'applied_work', f'Expected kind=applied_work; got: {entry!r}'
         assert entry.get('project_id') == _PROJECT_ID, (
             f"Flag must name the claim's resolved project; got: {entry!r}"
         )
         assert entry.get('status') == 'mismatch', (
-            f'A live non-terminal status CONTRADICTS the claim; got: {entry!r}'
+            f'A commit absent from the repository CONTRADICTS the claim; got: {entry!r}'
         )
-        assert entry.get('observed') == 'in-progress', (
-            f'Flag must record the OBSERVED live status verbatim (INV-2); got: {entry!r}'
+        assert _ABSENT_SHA in entry.get('observed', ''), (
+            f'Flag must record what git OBSERVED, naming the sha (INV-2); got: {entry!r}'
         )
-        assert 'has been applied' in entry.get('text', ''), (
+        assert 'landed in commit' in entry.get('text', ''), (
             f'Flag must quote the claiming clause; got: {entry!r}'
         )
 
@@ -169,17 +175,18 @@ class TestAddEpisodeUnverifiedClaimTagging:
             None,
         ],
     )
-    async def test_gate_is_not_recon_stage_scoped(self, agent_id):
-        """Unlike the 2824 premature-completion gate, this one is NOT wrapped in
+    async def test_gate_is_not_recon_stage_scoped(self, agent_id, git_repo):
+        """This gate is NOT wrapped in
         an `agent_id.startswith('recon-stage-')` guard: a false completion claim
         does the same corpus damage whoever writes it. Every writer — recon
         stage, task implementer, interactive, or an unset agent_id — gets the
         same tag.
         """
+        root, _sha = git_repo
         mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'in-progress'})
+        server = _server(mock_service, known_projects={_PROJECT_ID: str(root)})
 
-        args = {'content': _APPLIED_CONTENT, 'project_id': _PROJECT_ID}
+        args = {'content': _ABSENT_COMMIT_CONTENT, 'project_id': _PROJECT_ID}
         if agent_id is not None:
             args['agent_id'] = agent_id
         result = await server._tool_manager.call_tool('add_episode', args)
@@ -194,40 +201,6 @@ class TestAddEpisodeUnverifiedClaimTagging:
         )
         assert result.get('unverified_claim', {}).get('claims'), (
             f'Expected a flag on the response for agent_id={agent_id!r}; got: {result!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_status_read_is_scoped_to_the_claimed_project_root(self):
-        """The status read must go to the claimed project's root from the
-        known_projects registry, batched over the claimed ids — the same read
-        shape _premature_completion_block uses.
-        """
-        mock_service = _episode_service()
-        task_interceptor = MagicMock()
-        task_interceptor.get_statuses = AsyncMock(return_value={'5422': 'in-progress'})
-        task_interceptor.get_ticket_row = AsyncMock(return_value=None)
-        server = create_mcp_server(
-            mock_service,
-            task_interceptor=task_interceptor,
-            known_projects=_KNOWN_PROJECTS,
-        )
-
-        await server._tool_manager.call_tool(
-            'add_episode',
-            {
-                'content': _APPLIED_CONTENT,
-                'agent_id': 'claude-task-5422-implementer',
-                'project_id': _PROJECT_ID,
-            },
-        )
-
-        task_interceptor.get_statuses.assert_awaited_once()
-        kwargs = task_interceptor.get_statuses.call_args.kwargs
-        assert kwargs.get('project_root') == _KNOWN_PROJECTS[_PROJECT_ID], (
-            f'Status read must target the claimed project root; got: {kwargs!r}'
-        )
-        assert list(kwargs.get('ids') or []) == ['5422'], (
-            f'Status read must be batched over the claimed ids; got: {kwargs!r}'
         )
 
 
@@ -295,36 +268,6 @@ class TestVerifiedClaimsAreInert:
     """
 
     @pytest.mark.asyncio
-    async def test_done_task_claim_is_not_tagged(self, caplog):
-        """Task 5422 is live 'done' (terminal) — the claim is TRUE. No tag on
-        the service call, no flag on the response, no warning logged.
-        """
-        mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'done'})
-
-        with caplog.at_level(logging.DEBUG):
-            result = await server._tool_manager.call_tool(
-                'add_episode',
-                {
-                    'content': _APPLIED_CONTENT,
-                    'agent_id': 'claude-task-5422-implementer',
-                    'project_id': _PROJECT_ID,
-                },
-            )
-
-        mock_service.add_episode.assert_awaited_once()
-        kwargs = _service_kwargs(mock_service)
-        assert kwargs.get('unverified_claim', False) is False, (
-            f'A verified claim must not tag the episode; got kwargs: {kwargs!r}'
-        )
-        assert 'unverified_claim' not in result, (
-            f'A verified claim must leave no flag on the response; got: {result!r}'
-        )
-        assert _gate_warnings(caplog) == [], (
-            f'A verified claim must log nothing; got: {_gate_warnings(caplog)!r}'
-        )
-
-    @pytest.mark.asyncio
     async def test_existing_commit_claim_is_not_tagged(self, caplog, git_repo):
         """A claim naming a commit that really exists in the claimed project's
         repository verifies against git and is not tagged.
@@ -333,7 +276,6 @@ class TestVerifiedClaimsAreInert:
         mock_service = _episode_service()
         server = _server(
             mock_service,
-            statuses={},
             known_projects={_PROJECT_ID: str(root)},
         )
 
@@ -361,7 +303,7 @@ class TestVerifiedClaimsAreInert:
         """
         mock_service = _episode_service()
         task_interceptor = MagicMock()
-        task_interceptor.get_statuses = AsyncMock(return_value={})
+        task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
         task_interceptor.get_ticket_row = AsyncMock(
             return_value={'ticket_id': _TICKET_ID, 'project_id': 'dark_factory',
                           'status': 'pending'},
@@ -402,7 +344,6 @@ class TestVerifiedClaimsAreInert:
         mock_service = _episode_service()
         server = _server(
             mock_service,
-            statuses={},
             known_projects={'reify': str(reify_root), 'dark_factory': str(df_root)},
         )
 
@@ -431,7 +372,7 @@ class TestVerifiedClaimsAreInert:
         commit_probe = MagicMock(return_value=True)
         commit_probe_factory = MagicMock(return_value=commit_probe)
         monkeypatch.setattr(tools_mod, 'make_registry_commit_probe', commit_probe_factory)
-        server = _server(_episode_service(), statuses={})
+        server = _server(_episode_service())
 
         for sha in ('7bbcd5d815', '1d3aaeb030'):
             await server._tool_manager.call_tool(
@@ -445,29 +386,6 @@ class TestVerifiedClaimsAreInert:
 
         assert commit_probe_factory.call_count == 1, commit_probe_factory.call_args_list
         assert commit_probe.call_count == 2, commit_probe.call_args_list
-
-    @pytest.mark.asyncio
-    async def test_filing_claim_about_an_open_task_is_not_tagged(self):
-        """'filed as task N' asserts the task EXISTS; an in-progress task does
-        (esc-unverified-claim-6169-3)."""
-        mock_service = _episode_service()
-        server = _server(mock_service, statuses={'6169': 'in-progress'})
-
-        result = await server._tool_manager.call_tool(
-            'add_episode',
-            {
-                'content': 'the flake ledger debt was filed as task 6169',
-                'agent_id': 'claude-task-5422-implementer',
-                'project_id': _PROJECT_ID,
-            },
-        )
-
-        mock_service.add_episode.assert_awaited_once()
-        assert _service_kwargs(mock_service).get('unverified_claim', False) is False, (
-            f'A filing claim about an existing task must not tag; got: '
-            f'{_service_kwargs(mock_service)!r}'
-        )
-        assert 'unverified_claim' not in result, f'Unexpected flag: {result!r}'
 
 
 class TestNoClaimPathIsUntouched:
@@ -491,13 +409,14 @@ class TestNoClaimPathIsUntouched:
 
         mock_service = _episode_service()
         task_interceptor = MagicMock()
-        task_interceptor.get_statuses = AsyncMock(return_value={})
+        task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
         task_interceptor.get_ticket_row = AsyncMock(return_value=None)
         server = create_mcp_server(
             mock_service,
             task_interceptor=task_interceptor,
             known_projects=_KNOWN_PROJECTS,
         )
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         with caplog.at_level(logging.DEBUG):
             result = await server._tool_manager.call_tool(
@@ -509,7 +428,7 @@ class TestNoClaimPathIsUntouched:
                 },
             )
 
-        task_interceptor.get_statuses.assert_not_awaited()
+        assert gate_reads == [], f'the gate read task facts for no-claim content: {gate_reads!r}'
         task_interceptor.get_ticket_row.assert_not_awaited()
         # A plain (sync) MagicMock, so call_count rather than an assert_not_*
         # helper: the task-525 style check forbids mixing assert_not_called with
@@ -525,10 +444,6 @@ class TestNoClaimPathIsUntouched:
         )
         assert 'unverified_claim' not in result, f'Unexpected flag: {result!r}'
         assert _gate_warnings(caplog) == [], f'Unexpected logs: {_gate_warnings(caplog)!r}'
-
-
-# A well-formed sha that no throwaway repo will contain.
-_ABSENT_SHA = 'deadbee' + 'f' * 33
 
 
 def _assert_tagged(result, mock_service, *, ref):
@@ -556,11 +471,11 @@ def _assert_tagged(result, mock_service, *, ref):
 
 
 class TestUnresolvableAuthoritiesTag:
-    """FAIL-SAFE CONTRACT, and the deliberate INVERSION of
-    _premature_completion_block's fail-open.
+    """FAIL-SAFE CONTRACT: an unresolvable authority tags, deliberately.
 
-    That gate rejects a write, so an infra hiccup must not bounce a legitimate
-    one. This gate only labels, so its costs are asymmetric the other way: a
+    A gate that rejects a write must fail open, so an infra hiccup does not
+    bounce a legitimate one. This gate only labels, so its costs are
+    asymmetric the other way: a
     spurious tag is one extra source_description prefix, while a missed tag is
     another batch of false Graphiti edges like esc-5603-1's five. Every
     unresolvable authority therefore lands on 'unverifiable' and is TAGGED.
@@ -568,8 +483,8 @@ class TestUnresolvableAuthoritiesTag:
 
     @pytest.mark.asyncio
     async def test_task_interceptor_unconfigured_tags(self):
-        """No task_interceptor at all → the live status cannot be read. The 2824
-        gate fails OPEN here; this one tags.
+        """No task_interceptor at all → the ticket registry cannot be consulted.
+        A rejecting gate would fail OPEN on a missing authority; this one tags.
         """
         mock_service = _episode_service()
         server = create_mcp_server(mock_service, known_projects=_KNOWN_PROJECTS)
@@ -577,13 +492,13 @@ class TestUnresolvableAuthoritiesTag:
         result = await server._tool_manager.call_tool(
             'add_episode',
             {
-                'content': _APPLIED_CONTENT,
+                'content': _TICKET_CONTENT,
                 'agent_id': 'claude-task-5422-implementer',
                 'project_id': _PROJECT_ID,
             },
         )
 
-        entry = _assert_tagged(result, mock_service, ref='5422')
+        entry = _assert_tagged(result, mock_service, ref=_TICKET_ID)
         assert entry.get('status') == 'unverifiable', (
             f'An unreadable authority is unchecked, not contradicted; got: {entry!r}'
         )
@@ -591,82 +506,29 @@ class TestUnresolvableAuthoritiesTag:
     @pytest.mark.asyncio
     async def test_project_absent_from_known_projects_tags(self):
         """An empty registry puts the tool in permissive mode (the write is
-        accepted) but leaves the claimed project's root unresolvable — so the
-        status read cannot be scoped and the claim is tagged, never passed.
+        accepted) but leaves no repository to look the sha up in — so the
+        commit claim is tagged, never passed.
         """
         mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'done'}, known_projects={})
+        server = _server(mock_service, known_projects={})
 
         result = await server._tool_manager.call_tool(
             'add_episode',
             {
-                'content': _APPLIED_CONTENT,
+                'content': _ABSENT_COMMIT_CONTENT,
                 'agent_id': 'claude-task-5422-implementer',
                 'project_id': _PROJECT_ID,
             },
         )
 
-        entry = _assert_tagged(result, mock_service, ref='5422')
-        assert entry.get('status') == 'unverifiable', f'Got: {entry!r}'
-
-    @pytest.mark.asyncio
-    async def test_get_statuses_raising_tags(self):
-        mock_service = _episode_service()
-        task_interceptor = MagicMock()
-        task_interceptor.get_statuses = AsyncMock(side_effect=RuntimeError('taskmaster down'))
-        task_interceptor.get_ticket_row = AsyncMock(return_value=None)
-        server = create_mcp_server(
-            mock_service,
-            task_interceptor=task_interceptor,
-            known_projects=_KNOWN_PROJECTS,
-        )
-
-        result = await server._tool_manager.call_tool(
-            'add_episode',
-            {
-                'content': _APPLIED_CONTENT,
-                'agent_id': 'claude-task-5422-implementer',
-                'project_id': _PROJECT_ID,
-            },
-        )
-
-        entry = _assert_tagged(result, mock_service, ref='5422')
-        assert entry.get('status') == 'unverifiable', f'Got: {entry!r}'
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        'statuses',
-        [
-            pytest.param({'5422': 'unknown'}, id='unknown-sentinel'),
-            pytest.param({}, id='absent-from-map'),
-        ],
-    )
-    async def test_unknown_or_absent_status_tags(self, statuses):
-        """`unknown` is get_statuses' documented sentinel for a NULL/absent DB
-        status. It is not a live status, so it can neither confirm nor
-        contradict — which under this gate's inverted fail direction means
-        tagged, exactly where the 2824 gate deliberately passes.
-        """
-        mock_service = _episode_service()
-        server = _server(mock_service, statuses=statuses)
-
-        result = await server._tool_manager.call_tool(
-            'add_episode',
-            {
-                'content': _APPLIED_CONTENT,
-                'agent_id': 'claude-task-5422-implementer',
-                'project_id': _PROJECT_ID,
-            },
-        )
-
-        entry = _assert_tagged(result, mock_service, ref='5422')
+        entry = _assert_tagged(result, mock_service, ref=_ABSENT_SHA)
         assert entry.get('status') == 'unverifiable', f'Got: {entry!r}'
 
     @pytest.mark.asyncio
     async def test_get_ticket_row_raising_tags(self):
         mock_service = _episode_service()
         task_interceptor = MagicMock()
-        task_interceptor.get_statuses = AsyncMock(return_value={})
+        task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
         task_interceptor.get_ticket_row = AsyncMock(side_effect=RuntimeError('tickets.db locked'))
         server = create_mcp_server(
             mock_service,
@@ -697,7 +559,7 @@ class TestUnresolvableAuthoritiesTag:
         """
         mock_service = _episode_service()
         task_interceptor = MagicMock()
-        task_interceptor.get_statuses = AsyncMock(return_value={})
+        task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
         task_interceptor.get_ticket_row = AsyncMock(
             side_effect=TicketStoreNotConfiguredError('no store'),
         )
@@ -733,14 +595,13 @@ class TestUnresolvableAuthoritiesTag:
         mock_service = _episode_service()
         server = _server(
             mock_service,
-            statuses={},
             known_projects={_PROJECT_ID: str(tmp_path)},
         )
 
         result = await server._tool_manager.call_tool(
             'add_episode',
             {
-                'content': f'the de-flake fix landed in commit {_ABSENT_SHA}',
+                'content': _ABSENT_COMMIT_CONTENT,
                 'agent_id': 'claude-task-5422-implementer',
                 'project_id': _PROJECT_ID,
             },
@@ -763,7 +624,7 @@ class TestUnresolvableAuthoritiesTag:
             MagicMock(side_effect=RuntimeError('gate exploded')),
         )
         mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'in-progress'})
+        server = _server(mock_service)
 
         with caplog.at_level(logging.DEBUG):
             result = await server._tool_manager.call_tool(
@@ -801,9 +662,9 @@ _INSTANCE_2_CONTENT = (
 _CROSS_PROJECTS = {'reify': '/reify-root', 'dark_factory': '/df-root'}
 
 
-def _cross_project_server(mock_service, *, statuses=None, ticket_row=None):
+def _cross_project_server(mock_service, *, ticket_row=None):
     task_interceptor = MagicMock()
-    task_interceptor.get_statuses = AsyncMock(return_value=statuses or {})
+    task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
     task_interceptor.get_ticket_row = AsyncMock(return_value=ticket_row)
     server = create_mcp_server(
         mock_service,
@@ -815,9 +676,8 @@ def _cross_project_server(mock_service, *, statuses=None, ticket_row=None):
 
 class TestCrossProjectClaims:
     """esc-3085-1: the claim and the writer need not share a project, and
-    checking the WRITER's registry would produce a confidently WRONG verdict in
-    both directions — reporting a real dark_factory ticket as absent, and a
-    dark_factory task's status as whatever reify's tree happens to say.
+    checking the WRITER's registry would produce a confidently WRONG verdict,
+    such as reporting a real dark_factory ticket as absent.
     """
 
     @pytest.mark.asyncio
@@ -857,94 +717,6 @@ class TestCrossProjectClaims:
             f'A ticket claim resolves project-agnostically; got: {entry!r}'
         )
 
-    @pytest.mark.asyncio
-    async def test_qualified_task_claim_reads_the_claimed_projects_root(self):
-        """"dark_factory task 3142 has landed", written by a reify agent. The
-        status read must target dark_factory's root — reading reify's tree would
-        answer a question nobody asked.
-        """
-        mock_service = _episode_service()
-        server, task_interceptor = _cross_project_server(
-            mock_service, statuses={'3142': 'in-progress'},
-        )
-
-        result = await server._tool_manager.call_tool(
-            'add_episode',
-            {
-                'content': 'dark_factory task 3142 has landed',
-                'agent_id': 'claude-task-5638-implementer',
-                'project_id': 'reify',
-            },
-        )
-
-        task_interceptor.get_statuses.assert_awaited_once()
-        kwargs = task_interceptor.get_statuses.call_args.kwargs
-        assert kwargs.get('project_root') == '/df-root', (
-            "The status read must target the CLAIMED project's root, not the "
-            f'writer\'s; got: {kwargs!r}'
-        )
-        entry = _assert_tagged(result, mock_service, ref='3142')
-        assert entry.get('project_id') == 'dark_factory', f'Got: {entry!r}'
-
-    @pytest.mark.asyncio
-    async def test_multi_project_episode_batches_one_read_per_project(self):
-        """Two claimed projects → exactly two status reads, each batched over
-        that project's own ids. One read per claim would multiply authority
-        traffic by the claim count for no gain.
-        """
-        mock_service = _episode_service()
-        server, task_interceptor = _cross_project_server(
-            mock_service, statuses={'3142': 'in-progress', '5638': 'in-progress'},
-        )
-
-        await server._tool_manager.call_tool(
-            'add_episode',
-            {
-                'content': (
-                    'dark_factory task 3142 has landed. reify task 5638 has landed'
-                ),
-                'agent_id': 'claude-task-5638-implementer',
-                'project_id': 'reify',
-            },
-        )
-
-        reads = {
-            call.kwargs.get('project_root'): sorted(call.kwargs.get('ids') or [])
-            for call in task_interceptor.get_statuses.await_args_list
-        }
-        assert reads == {'/df-root': ['3142'], '/reify-root': ['5638']}, (
-            f'Expected one batched read per claimed project; got: {reads!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_claim_naming_an_unregistered_project_is_tagged(self):
-        """A qualifier that is not in the registry falls back to the writer's
-        project (an arbitrary preceding word is not a project name). If the
-        WRITER's project is itself unregistered, no root resolves and the claim
-        is tagged — never silently passed.
-        """
-        mock_service = _episode_service()
-        server, task_interceptor = _cross_project_server(
-            mock_service, statuses={'3142': 'done'},
-        )
-
-        result = await server._tool_manager.call_tool(
-            'add_episode',
-            {
-                'content': 'the merge task 3142 has landed',
-                'agent_id': 'claude-task-5638-implementer',
-                'project_id': 'reify',
-            },
-        )
-
-        kwargs = task_interceptor.get_statuses.call_args.kwargs
-        assert kwargs.get('project_root') == '/reify-root', (
-            f"An unrecognised qualifier falls back to the writer's project; got: {kwargs!r}"
-        )
-        assert 'unverified_claim' not in result, (
-            f'reify task 3142 is done, so the claim verifies; got: {result!r}'
-        )
-
 
 class TestTaggedIngestionFilesAnEscalation:
     """The tag labels the corpus; the escalation reaches an operator. Both, or
@@ -953,20 +725,21 @@ class TestTaggedIngestionFilesAnEscalation:
 
     @pytest.mark.asyncio
     async def test_tagged_ingestion_invokes_the_emitter_for_the_writers_root(
-        self, monkeypatch
+        self, monkeypatch, git_repo
     ):
         import fused_memory.server.tools as tools_mod
 
         emitter = MagicMock(return_value='esc-unverified-claim-1')
         monkeypatch.setattr(tools_mod, 'emit_unverified_claim_escalation', emitter)
 
+        root, _sha = git_repo
         mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'in-progress'})
+        server = _server(mock_service, known_projects={_PROJECT_ID: str(root)})
 
         result = await server._tool_manager.call_tool(
             'add_episode',
             {
-                'content': _APPLIED_CONTENT,
+                'content': _ABSENT_COMMIT_CONTENT,
                 'agent_id': 'claude-task-5422-implementer',
                 'project_id': _PROJECT_ID,
             },
@@ -974,10 +747,10 @@ class TestTaggedIngestionFilesAnEscalation:
 
         emitter.assert_called_once()
         args, _ = emitter.call_args
-        assert args[0] == _KNOWN_PROJECTS[_PROJECT_ID], (
+        assert args[0] == str(root), (
             f'the emitter must be given a filesystem root, not a project id: {args!r}'
         )
-        assert (args[1].get('claims') or [])[0].get('ref') == '5422', (
+        assert (args[1].get('claims') or [])[0].get('ref') == _ABSENT_SHA, (
             f'the emitter must receive the flag payload; got: {args!r}'
         )
         assert result['unverified_claim'].get('escalation_id') == 'esc-unverified-claim-1', (
@@ -985,19 +758,20 @@ class TestTaggedIngestionFilesAnEscalation:
         )
 
     @pytest.mark.asyncio
-    async def test_verified_ingestion_files_nothing(self, monkeypatch):
+    async def test_verified_ingestion_files_nothing(self, monkeypatch, git_repo):
         import fused_memory.server.tools as tools_mod
 
         emitter = MagicMock(return_value=None)
         monkeypatch.setattr(tools_mod, 'emit_unverified_claim_escalation', emitter)
 
+        root, sha = git_repo
         mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'done'})
+        server = _server(mock_service, known_projects={_PROJECT_ID: str(root)})
 
         await server._tool_manager.call_tool(
             'add_episode',
             {
-                'content': _APPLIED_CONTENT,
+                'content': f'the de-flake fix landed in commit {sha}',
                 'agent_id': 'claude-task-5422-implementer',
                 'project_id': _PROJECT_ID,
             },
@@ -1006,7 +780,9 @@ class TestTaggedIngestionFilesAnEscalation:
         emitter.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_emitter_raising_does_not_change_the_writes_outcome(self, monkeypatch):
+    async def test_emitter_raising_does_not_change_the_writes_outcome(
+        self, monkeypatch, git_repo
+    ):
         """The emitter is built never to raise — but a call site that RELIED on
         that promise would turn a future regression there into an outage here.
         Same reasoning as the markup gate's wrapping of its own emitter.
@@ -1016,20 +792,77 @@ class TestTaggedIngestionFilesAnEscalation:
         emitter = MagicMock(side_effect=RuntimeError('escalation queue exploded'))
         monkeypatch.setattr(tools_mod, 'emit_unverified_claim_escalation', emitter)
 
+        root, _sha = git_repo
         mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'in-progress'})
+        server = _server(mock_service, known_projects={_PROJECT_ID: str(root)})
 
         result = await server._tool_manager.call_tool(
             'add_episode',
             {
-                'content': _APPLIED_CONTENT,
+                'content': _ABSENT_COMMIT_CONTENT,
                 'agent_id': 'claude-task-5422-implementer',
                 'project_id': _PROJECT_ID,
             },
         )
 
-        entry = _assert_tagged(result, mock_service, ref='5422')
-        assert entry.get('observed') == 'in-progress', f'Got: {entry!r}'
+        entry = _assert_tagged(result, mock_service, ref=_ABSENT_SHA)
+        assert _ABSENT_SHA in entry.get('observed', ''), f'Got: {entry!r}'
         assert 'escalation_id' not in result['unverified_claim'], (
             f'no id was filed, so none may be echoed; got: {result!r}'
         )
+
+
+# Task-claim specimens: (content, writer's project, registry, the task ref).
+_TASK_CLAIMS = [
+    pytest.param(_APPLIED_CONTENT, _PROJECT_ID, _KNOWN_PROJECTS, '5422', id='applied-work'),
+    pytest.param(
+        'the flake ledger debt was filed as task 6169', _PROJECT_ID, _KNOWN_PROJECTS, '6169',
+        id='filing-dispatch',
+    ),
+    pytest.param(
+        'dark_factory task 3142 has landed', 'reify', _CROSS_PROJECTS, '3142',
+        id='qualified-cross-project',
+    ),
+]
+
+
+class TestTaskClaimsAreNotJudged:
+    """A claim about a task is read but not judged (task 12460, C8 of
+    plans/fused-recall-relations-and-routes-prd.md): the gate makes no task
+    read, and the write reaches the service exactly as a claim-free one does.
+    The store answers that the task does not exist, which the retired task part
+    tagged as a mismatch whatever the claim's kind.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('content', 'writer', 'known_projects', 'ref'), _TASK_CLAIMS)
+    async def test_a_task_claim_reads_nothing_and_passes_baseline_kwargs(
+        self, caplog, content, writer, known_projects, ref,
+    ):
+        extracted = extract_completion_claims(
+            content, default_project_id=writer, known_project_ids=set(known_projects),
+        )
+        assert [(c.subject, c.ref) for c in extracted] == [('task', ref)], extracted
+        mock_service = _episode_service()
+        task_interceptor = MagicMock()
+        task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
+        task_interceptor.get_ticket_row = AsyncMock(return_value=None)
+        server = create_mcp_server(
+            mock_service, task_interceptor=task_interceptor, known_projects=known_projects,
+        )
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
+
+        with caplog.at_level(logging.DEBUG):
+            result = await server._tool_manager.call_tool(
+                'add_episode',
+                {'content': content, 'agent_id': 'claude-interactive', 'project_id': writer},
+            )
+
+        assert gate_reads == [], f'the gate read task facts for a task claim: {gate_reads!r}'
+        mock_service.add_episode.assert_awaited_once()
+        assert set(_service_kwargs(mock_service)) == set(_BASELINE_SERVICE_KWARGS), (
+            f'got: {sorted(_service_kwargs(mock_service))!r}'
+        )
+        assert 'unverified_claim' not in result, f'Unexpected flag: {result!r}'
+        assert _gate_warnings(caplog) == [], f'Unexpected logs: {_gate_warnings(caplog)!r}'
+

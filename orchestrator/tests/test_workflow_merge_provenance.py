@@ -18,7 +18,7 @@ from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _workflow_helpers import (  # noqa: F401  _Fixture: re-export, see test_workflow_helpers.py
+from _workflow_helpers import (  # _Fixture: re-export, see test_workflow_helpers.py
     _bind_landed_row,
     _Fixture,
     _make,
@@ -31,6 +31,8 @@ from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, Merge
 from orchestrator.merge_lane.worker import reconcile_landed_outbox
 from orchestrator.scheduler import SetTaskStatusRejected
 from orchestrator.workflow import WorkflowOutcome, WorkflowState
+
+pytestmark = pytest.mark.medium
 
 
 @pytest.fixture(autouse=True)

@@ -8,21 +8,20 @@ import json
 import logging
 import os
 import random
-import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _capacity_skip import looks_like_capacity_failure
 from _measured_cli_results import MEASURED_ORG_DISABLED_403
-from _oauth_accounts import available_tokens
+from _usage_gate_test_helpers import SCOPE
 from test_config_dir import PROBE_PREFIX, find_dead_pid, plant
 
 from shared.cli_invoke import AgentResult
-from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir, reset_sweep_once_state
+from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
+from shared.testing_fake_clock import FakeClock
 from shared.usage_gate import (
     _LEGAL_TRANSITIONS,
     AccountPhase,
@@ -30,6 +29,9 @@ from shared.usage_gate import (
     IllegalTransitionError,
     UsageGate,
 )
+from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1105,7 +1107,7 @@ class TestProbeConfigDirLeakSweep:
         instead — whether by a def-time default parameter, which cannot be
         intercepted at all, or by calling that module's global by name, which
         merely moves the single interception point there — then
-        conftest.py's `_confine_usage_gate_sweep` and the ~dozen sibling
+        df_pytest_isolation.py::confine_usage_gate_sweep and the ~dozen sibling
         `patch('shared.usage_gate.sweep_stale_pid_dirs', ...)` sites in this
         class silently stop intercepting, and this suite starts scandir-ing and
         deleting the developer's real /tmp.
@@ -1253,7 +1255,8 @@ class TestProbeConfigDirLeakSweep:
         """The whole fix, exercised against a real (redirected) tmp dir.
 
         Requests `real_probe_dir_sweep` to opt out of the suite-wide
-        confinement in conftest.py. Patching shared.config_dir.tempfile.gettempdir then
+        confinement, df_pytest_isolation.py::arm_usage_gate_sweep_confinement.
+        Patching shared.config_dir.tempfile.gettempdir then
         redirects BOTH TaskConfigDir and the sweep's default base to tmp_path,
         so this never touches the real /tmp.
         """
@@ -1290,135 +1293,6 @@ class TestProbeConfigDirLeakSweep:
         # Exact count, not a bare '2' substring — a loose match would pass on
         # any unrelated digit a future message happens to carry.
         assert any('reclaimed 2 stale probe config dir(s)' in msg for msg in reclaim_logs)
-
-
-# ---------------------------------------------------------------------------
-# Env-token precedence regression guard (task 2139 step 7, PRD §6 finding 5 /
-# B9). The isolation fix above (steps 2/4) writes a per-account credential
-# into the per-(account,pid) config dir AND sets CLAUDE_CODE_OAUTH_TOKEN in
-# env for every probe — _run_probe silently assumes the real Claude CLI
-# prefers the env token over whatever is sitting in the config-dir
-# credential file. That precedence is a live-CLI behavior that cannot be
-# observed via mocks, so this is a real-CLI @pytest.mark.integration test,
-# deselected by default (see shared/pyproject.toml addopts="-m 'not
-# integration'") and only exercised with `-m integration` plus a real OAuth
-# account in env. Mirrors test_cli_invoke_integration.py::TestConfigDirCredentials
-# ("MUST use real agents") — token discovery/skip pattern replicated minimally
-# here.
-#
-# The capacity-skip guard is IMPORTED from _capacity_skip, not replicated.
-# A purpose-built substring list is still the right shape for a skip-guard
-# (rather than production's stricter combined prefix+confirm-keyword
-# detector) — but that argument justified duplicating the POLICY, and was
-# taken as licence to duplicate the STRINGS too. The two lists here and in
-# test_cli_invoke_integration.py stayed byte-for-byte identical and drifted
-# together, carrying the same blind spot into two live pytest.skip sites.
-# _capacity_skip is now the single source; see its contract tests in
-# test_capacity_skip.py.
-#
-# The account scan below is single-homed in _oauth_accounts for the same reason,
-# one task later (3700) — and this module is where the drift actually bit: it
-# held the `BCDEF` copy that could not reach CLAUDE_OAUTH_TOKEN_G. Taking the
-# FLEET default (no explicit letters) is the right choice HERE because this gate
-# spends real capacity. Full history, and why A is excluded, in
-# _oauth_accounts' module docstring; contract tests in test_oauth_accounts.py.
-# ---------------------------------------------------------------------------
-
-_AVAILABLE_TOKENS: list[tuple[str, str]] = available_tokens(os.environ)
-
-_need_one_account = pytest.mark.skipif(
-    len(_AVAILABLE_TOKENS) < 1,
-    reason='Requires at least 1 OAuth account in env',
-)
-_need_claude_cli = pytest.mark.skipif(
-    shutil.which('claude') is None,
-    reason='Requires the real claude CLI on PATH',
-)
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-class TestProbeEnvTokenPrecedenceGuard:
-    """MUST-OBSERVE: env CLAUDE_CODE_OAUTH_TOKEN must outrank a config-dir
-    credential file, exactly as ``_run_probe``'s env layering silently
-    assumes.
-
-    This test has no paired impl step: steps 2/4 already set both the env
-    token and the config-dir credential for every probe. This guard pins
-    down the external CLI's precedence behavior between the two, so a
-    regression (e.g. a future Claude CLI release that reverses precedence,
-    or a config-dir credential that shadows the env override) is caught
-    loudly instead of silently producing an auth_failed misclassification
-    for a perfectly healthy account.
-    """
-
-    @_need_one_account
-    @_need_claude_cli
-    async def test_env_token_wins_over_garbage_config_dir_credential(self):
-        _name, token = _AVAILABLE_TOKENS[0]
-        pid = os.getpid()
-        config_dir = TaskConfigDir(f'usage-gate-probe-envprec-{pid}')
-        try:
-            # A DIFFERING garbage credential sits in the config dir. If the
-            # CLI ever preferred this over the env token, every real probe
-            # (which layers both, mirroring _run_probe) would silently
-            # authenticate with a bogus token instead of the account's own.
-            config_dir.write_credentials('sk-ant-oat01-GARBAGE-does-not-authenticate')
-
-            # Mirrors _run_probe's exact cmd + env layering (usage_gate.py).
-            cmd = [
-                'claude', '--print', '--output-format', 'json',
-                '--model', 'haiku',
-                '--max-turns', '1',
-                '--max-budget-usd', '0.01',
-                '--permission-mode', 'bypassPermissions',
-                '--', 'Say ok',
-            ]
-            env = {k: v for k, v in os.environ.items() if k != 'ANTHROPIC_API_KEY'}
-            env['CLAUDE_CODE_OAUTH_TOKEN'] = token
-            env['CLAUDE_CONFIG_DIR'] = str(config_dir.path)
-
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=30,
-                )
-            except TimeoutError:
-                proc.kill()
-                await proc.communicate()
-                pytest.skip('claude CLI invocation timed out (infra flake, not a precedence signal)')
-        finally:
-            config_dir.cleanup()
-
-        stdout_text = stdout_bytes.decode(errors='replace') if stdout_bytes else ''
-        stderr_text = stderr_bytes.decode(errors='replace') if stderr_bytes else ''
-        combined = f'{stdout_text}\n{stderr_text}'
-
-        if looks_like_capacity_failure(combined):
-            pytest.skip(f'Capacity failure, not a precedence signal: {combined!r}')
-
-        combined_lower = combined.lower()
-        # If either assertion below fails, the env token did NOT win over the
-        # garbage config-dir credential — a larger latent bug (finding 5):
-        # the real CLI prefers the config-dir credential, so every
-        # _run_probe invocation is silently authenticating with whatever
-        # stale/garbage token happens to be sitting in that account's
-        # per-(account,pid) dir instead of its live env token. Do NOT weaken
-        # these assertions — a failure here must escalate (surfaced to the κ
-        # integration gate / a human), not silently pass.
-        assert 'invalid api key' not in combined_lower, (
-            f'Env token was rejected as invalid — config-dir credential won '
-            f'precedence over the env token: {combined!r}'
-        )
-        assert 'not logged in' not in combined_lower, (
-            f'Env token not recognized — config-dir credential won '
-            f'precedence over the env token: {combined!r}'
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -2618,7 +2492,6 @@ class TestAuthRecoveryViaTransition:
         del gate._run_probe  # fall back to the real method under test
         gate._probe_config_dir = MagicMock()
         gate._probe_config_dir.path = Path('/tmp/probe-test')
-        gate._probe_config_dir.write_credentials = MagicMock()
 
         acct = gate._accounts[0]
         acct.phase = AccountPhase.AUTH_FAILED
@@ -2664,7 +2537,6 @@ class TestAuthRecoveryViaTransition:
         del gate._run_probe
         gate._probe_config_dir = MagicMock()
         gate._probe_config_dir.path = Path('/tmp/probe-test')
-        gate._probe_config_dir.write_credentials = MagicMock()
 
         acct = gate._accounts[0]
         acct.phase = AccountPhase.AUTH_FAILED
@@ -2694,7 +2566,6 @@ class TestAuthRecoveryViaTransition:
         del gate._run_probe
         gate._probe_config_dir = MagicMock()
         gate._probe_config_dir.path = Path('/tmp/probe-test')
-        gate._probe_config_dir.write_credentials = MagicMock()
 
         acct = gate._accounts[0]
         assert acct.phase == AccountPhase.AVAILABLE
@@ -3101,3 +2972,107 @@ class TestDetectCapHitClassifyInvocationConsistency:
         assert result is True
         assert gate._accounts[0].near_cap is True
         assert gate._accounts[0].capped is False
+
+
+# ---------------------------------------------------------------------------
+# A park is a limit wait on the bound time ledger (shared.wait_ledger)
+# ---------------------------------------------------------------------------
+
+
+class _SpanWatchingLedger(TimeLedger):
+    """A TimeLedger that lists every span opened on it and signals the first."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.kinds: list[SpanKind] = []
+        self.opened = asyncio.Event()
+
+    def span(self, kind: SpanKind):
+        self.kinds.append(kind)
+        self.opened.set()
+        return super().span(kind)
+
+
+_PARK_DEADLINE_SECS = 5.0
+
+
+async def _park_then(ledger: _SpanWatchingLedger, clock: FakeClock, gate: UsageGate, **kwargs):
+    """Start before_invoke under *ledger*, and advance *clock* 30 s once its wait span opens."""
+    with bound_ledger(ledger):
+        parked = asyncio.create_task(gate.before_invoke(**kwargs))
+    # noqa: wall-clock-deadline — shared/tests cannot import wait_responsive; a hang guard on the span the gate opens as it parks  # debt: ticket tkt_0RVCE77JGW0CZGWPSFFZ00REB5
+    await asyncio.wait_for(ledger.opened.wait(), timeout=_PARK_DEADLINE_SECS)
+    clock.advance(30)
+    return parked
+
+
+class TestParksAreLimitWaits:
+    async def test_the_all_capped_park_is_a_limit_wait(self):
+        clock = FakeClock()
+        ledger = _SpanWatchingLedger(clock)
+        gate = make_gate(['a'])
+        acct = gate._accounts[0]
+        acct.capped = True
+        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
+
+        parked = await _park_then(ledger, clock, gate)
+        acct.capped = False
+        gate._open.set()
+        lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
+        clock.advance(4)
+
+        assert lease is not None and lease.token == 'fake-token-a'
+        assert (ledger.waited(), ledger.active()) == (30, 4)
+        assert set(ledger.kinds) == {SpanKind.LIMIT_WAIT}
+
+    async def test_the_scoped_park_is_a_limit_wait(self):
+        clock = FakeClock()
+        ledger = _SpanWatchingLedger(clock)
+        gate = make_gate(['a'])
+        async with gate.invoke_slot(scope=SCOPE) as slot:
+            slot.report(CapHit(
+                resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
+            ))
+        assert not gate.is_paused, 'a scope cap must leave the fleet open, or this is the all-capped park'
+
+        parked = await _park_then(ledger, clock, gate, scope=SCOPE)
+        gate._accounts[0].scope_caps[SCOPE].capped = False
+        gate._scope_waiter(SCOPE).set()
+        lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
+        clock.advance(4)
+
+        assert lease is not None and lease.token == 'fake-token-a'
+        assert (ledger.waited(), ledger.active()) == (30, 4)
+        assert set(ledger.kinds) == {SpanKind.LIMIT_WAIT}
+
+    async def test_a_call_that_does_not_park_records_nothing(self):
+        clock = FakeClock()
+        ledger = _SpanWatchingLedger(clock)
+        gate = make_gate(['a'])
+
+        with bound_ledger(ledger):
+            lease = await gate.before_invoke()
+
+        assert lease is not None
+        assert ledger.kinds == []
+
+    async def test_a_park_started_outside_a_binding_ends_as_before_and_reaches_no_ledger(self):
+        clock = FakeClock()
+        elsewhere = _SpanWatchingLedger(clock)
+        gate = make_gate(['a'])
+        acct = gate._accounts[0]
+        acct.capped = True
+        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
+
+        parked = asyncio.create_task(gate.before_invoke())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not parked.done(), 'with every account capped, before_invoke must park'
+        with bound_ledger(elsewhere):
+            clock.advance(30)
+            acct.capped = False
+            gate._open.set()
+            lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
+
+        assert lease is not None and lease.token == 'fake-token-a'
+        assert (elsewhere.kinds, elsewhere.waited()) == ([], 0)

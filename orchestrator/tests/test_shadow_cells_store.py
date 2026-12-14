@@ -9,16 +9,24 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
+from orchestrator.shadow_run_contract import CellEndReason
+from orchestrator.shadow_scoring import ShadowReference
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,
     ReferenceKind,
     ShadowCellState,
     ShadowShape,
+    ShadowSubject,
 )
 
 _OPENED_AT = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
+_RAN = {
+    'state': ShadowCellState.AWAITING_REFERENCE,
+    'running_at': _OPENED_AT + timedelta(minutes=5),
+    'run_ended_at': _OPENED_AT + timedelta(minutes=50),
+}
 
 
 def _cell(**overrides) -> ShadowCell:
@@ -33,6 +41,7 @@ def _cell(**overrides) -> ShadowCell:
         'base_sha': 'a' * 40,
         'state': ShadowCellState.OPENED,
         'cost_basis': CostBasis.METERED,
+        'configured_model': 'MiniMax-M3.1-Flash',
         'opened_at': _OPENED_AT,
         'settle_deadline': _OPENED_AT + timedelta(hours=168),
     }
@@ -65,11 +74,31 @@ class TestShadowCellInvariants:
 
     @pytest.mark.parametrize(
         'field',
-        ['owner', 'cell_id', 'project_id', 'task_id', 'candidate', 'incumbent', 'base_sha'],
+        [
+            'owner', 'cell_id', 'project_id', 'task_id', 'candidate', 'incumbent', 'base_sha',
+            'configured_model',
+        ],
     )
     def test_empty_identity_string_is_refused(self, field):
         with pytest.raises(ValueError, match=field):
             _cell(**{field: ''})
+
+    @pytest.mark.parametrize('served_model', ['', '  '])
+    def test_a_blank_served_model_is_refused(self, served_model):
+        with pytest.raises(ValueError, match='served_model must be None or non-blank'):
+            _cell(served_model=served_model, **_RAN)
+
+    def test_a_cell_whose_run_ended_carries_its_served_model(self):
+        assert _cell(served_model='glm-5.3', **_RAN).served_model == 'glm-5.3'
+
+    @pytest.mark.parametrize(
+        'run_times',
+        [{}, {'running_at': _RAN['running_at']}, {'run_ended_at': _RAN['run_ended_at']}],
+        ids=['never_ran', 'still_running', 'ended_without_starting'],
+    )
+    def test_a_served_model_needs_a_run_that_started_and_ended(self, run_times):
+        with pytest.raises(ValueError, match='served_model.*running_at.*run_ended_at'):
+            _cell(served_model='glm-5.3', **run_times)
 
     @pytest.mark.parametrize('field', ['opened_at', 'settle_deadline', 'running_at', 'settled_at'])
     def test_naive_timestamp_is_refused(self, field):
@@ -129,6 +158,7 @@ class TestShadowCellInvariants:
         assert cell.owner == 'shadow_coordinator'
         assert cell.cost_usd == 0.0
         assert cell.cost_credits == 0.0
+        assert cell.served_model is None
 
     def test_an_aware_non_utc_timestamp_is_accepted(self):
         plus_two = timezone(timedelta(hours=2))
@@ -231,6 +261,17 @@ class TestShadowCellsTable:
         store.insert_shadow_cell(cell)
         assert store.get_shadow_cell(cell.cell_id) == cell
 
+    def test_both_model_columns_round_trip(self, store):
+        served = _cell(configured_model='gpt-6.1-terra', served_model='gpt-6.1-terra', **_RAN)
+        unobserved = _cell(cell_id='01JCELLBBBBBBBBBBBBBBBBBBB', candidate='kimi-endpoint')
+        store.insert_shadow_cell(served)
+        store.insert_shadow_cell(unobserved)
+
+        assert store.get_shadow_cell(served.cell_id) == served
+        read_back = store.get_shadow_cell(unobserved.cell_id)
+        assert read_back is not None
+        assert read_back.served_model is None
+
     def test_an_unknown_cell_reads_none(self, store):
         assert store.get_shadow_cell('01JNOSUCHCELL') is None
 
@@ -300,7 +341,7 @@ class TestShadowCellsTable:
 _RAW_COLUMNS = (
     'cell_id', 'parent_cell_id', 'project_id', 'task_id', 'shape', 'candidate', 'incumbent',
     'stratum', 'base_sha', 'state', 'reason', 'cost_basis', 'cost_usd', 'cost_credits',
-    'opened_at', 'settle_deadline', 'owner',
+    'configured_model', 'served_model', 'opened_at', 'settle_deadline', 'owner',
 )
 
 
@@ -320,6 +361,8 @@ def _raw_values(**overrides) -> dict[str, object]:
         'cost_basis': 'metered',
         'cost_usd': 0,
         'cost_credits': 0,
+        'configured_model': 'c-model',
+        'served_model': None,
         'opened_at': '2026-10-19T12:00:00+00:00',
         'settle_deadline': '2026-10-26T12:00:00+00:00',
         'owner': 'shadow_coordinator',
@@ -343,8 +386,8 @@ def _raw_insert(db_path: Path, **overrides) -> None:
 
 
 class TestShadowCellsSchemaRedundancy:
-    """A raw writer bypassing ShadowCell meets the DDL's NOT NULL, reason, cost, owner and
-    self-parent rules; enum membership is refused only on read."""
+    """A raw writer bypassing ShadowCell meets the DDL's NOT NULL, reason, cost, owner, model
+    and self-parent rules; enum membership is refused only on read."""
 
     @pytest.mark.parametrize(
         'overrides',
@@ -360,6 +403,9 @@ class TestShadowCellsSchemaRedundancy:
             {'cost_basis': 'subscription', 'cost_credits': -1.0},
             {'owner': ''},
             {'parent_cell_id': '01JRAW'},
+            {'configured_model': None},
+            {'configured_model': '  '},
+            {'served_model': ''},
         ],
         ids=lambda o: ','.join(f'{k}={v!r}' for k, v in o.items()),
     )
@@ -392,3 +438,265 @@ class TestShadowCellsSchemaRedundancy:
         assert '01JRAW' in message
         assert 'shape' in message
         assert 'reviewer' in message
+
+
+_ESCALATION_ID = 'esc-5382-1'
+_SETTLED = {
+    **_RAN,
+    'state': ShadowCellState.SETTLED,
+    'settled_at': _OPENED_AT + timedelta(hours=2),
+}
+
+
+def _steward_cell(**overrides) -> ShadowCell:
+    fields = {
+        'cell_id': '01JSTEWARDAAAAAAAAAAAAAAAA',
+        'shape': ShadowShape.STEWARD,
+        'candidate': 'resume',
+        'incumbent': 'fresh_per_l0',
+        'escalation_id': _ESCALATION_ID,
+    }
+    fields.update(overrides)
+    return _cell(**fields)
+
+
+class TestShadowCellSubjectInvariant:
+    """A cell carries an escalation key iff it shadows an L0, and settles in its subject's kinds."""
+
+    def test_a_steward_cell_keyed_by_its_l0_constructs(self):
+        assert _steward_cell().escalation_id == _ESCALATION_ID
+
+    def test_a_phase_cell_defaults_to_no_escalation_key(self):
+        assert _cell().escalation_id is None
+
+    @pytest.mark.parametrize('escalation_id', [None, '', '   '], ids=['none', 'empty', 'blank'])
+    def test_a_steward_cell_without_an_escalation_key_is_refused(self, escalation_id):
+        with pytest.raises(ValueError) as excinfo:
+            _steward_cell(escalation_id=escalation_id)
+        message = str(excinfo.value)
+        assert 'escalation_id' in message
+        assert repr(escalation_id) in message
+
+    @pytest.mark.parametrize(
+        'shape', [s for s in ShadowShape if s.subject is ShadowSubject.PHASE], ids=lambda s: s.value,
+    )
+    def test_a_phase_cell_carrying_an_escalation_key_is_refused(self, shape):
+        with pytest.raises(ValueError) as excinfo:
+            _cell(shape=shape, escalation_id=_ESCALATION_ID)
+        message = str(excinfo.value)
+        assert 'escalation_id' in message
+        assert repr(_ESCALATION_ID) in message
+
+    def test_a_steward_cell_settled_against_a_landing_is_refused(self):
+        with pytest.raises(ValueError, match='reference_kind'):
+            _steward_cell(**_SETTLED, reference_kind=ReferenceKind.LANDED, reference_sha='b' * 40)
+
+    def test_an_implementer_cell_settled_against_an_l0_kind_is_refused(self):
+        with pytest.raises(ValueError, match='reference_kind'):
+            _cell(**_SETTLED, reference_kind=ReferenceKind.L0_RESOLVED)
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_steward_cell_settles_against_each_l0_kind(self, kind):
+        assert _steward_cell(**_SETTLED, reference_kind=kind).reference_kind is kind
+
+
+class TestL0ReferenceCoherence:
+    """An l0 reference never carries a sha: ``carries_sha`` decides for every kind."""
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_settled_change_accepts_an_l0_kind_without_a_sha(self, kind):
+        change = CellChange(state=ShadowCellState.SETTLED, at=_OPENED_AT, reference_kind=kind)
+        assert change.reference_kind is kind
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_settled_change_refuses_an_l0_kind_with_a_sha(self, kind):
+        with pytest.raises(ValueError, match='reference_sha'):
+            CellChange(
+                state=ShadowCellState.SETTLED, at=_OPENED_AT, reference_kind=kind,
+                reference_sha='b' * 40,
+            )
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_scoring_reference_accepts_an_l0_kind_without_a_sha(self, kind):
+        assert ShadowReference(kind).sha is None
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_scoring_reference_refuses_an_l0_kind_with_a_sha(self, kind):
+        with pytest.raises(ValueError, match='sha'):
+            ShadowReference(kind, 'b' * 40)
+
+
+class TestPerL0Key:
+    """The unique key is (project, task, shape, candidate, escalation_id)."""
+
+    def test_two_l0s_of_one_task_each_get_a_cell(self, store):
+        store.insert_shadow_cell(_steward_cell())
+        store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB', escalation_id='esc-5382-2'))
+        query = ShadowCellQuery(project_id='dark_factory', shape=ShadowShape.STEWARD)
+        assert {c.escalation_id for c in store.find_shadow_cells(query)} == {
+            _ESCALATION_ID, 'esc-5382-2',
+        }
+
+    def test_the_same_l0_twice_collides(self, store):
+        store.insert_shadow_cell(_steward_cell())
+        with pytest.raises(sqlite3.IntegrityError):
+            store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB'))
+
+    def test_two_implementer_cells_of_one_task_still_collide(self, store):
+        store.insert_shadow_cell(_cell())
+        with pytest.raises(sqlite3.IntegrityError):
+            store.insert_shadow_cell(_cell(cell_id='01JCELLBBBBBBBBBBBBBBBBBBB'))
+
+    def test_a_query_by_escalation_id_reads_only_that_l0s_cells(self, store):
+        store.insert_shadow_cell(_cell())
+        store.insert_shadow_cell(_steward_cell())
+        store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB', escalation_id='esc-5382-2'))
+
+        found = store.find_shadow_cells(
+            ShadowCellQuery(project_id='dark_factory', escalation_id='esc-5382-2'),
+        )
+
+        assert [c.cell_id for c in found] == ['01JSTEWARDBBBBBBBBBBBBBBBB']
+        assert len(store.find_shadow_cells(ShadowCellQuery(project_id='dark_factory'))) == 3
+
+
+_PRE_5820_COLUMNS = tuple(
+    f.name for f in dataclasses.fields(ShadowCell) if f.name not in ('escalation_id', 'tip_sha')
+)
+
+
+def _pre_5820_runs_db(db_path: Path) -> None:
+    """A runs.db whose shadow_cells predates task 5820: no escalation key, the triple index."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(f'CREATE TABLE shadow_cells ({", ".join(_PRE_5820_COLUMNS)})')
+        conn.execute(
+            'CREATE UNIQUE INDEX idx_shadow_cells_one_per_triple '
+            'ON shadow_cells(project_id, task_id, shape, candidate)'
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _raw_insert(db_path)
+
+
+def _index_names(db_path: Path) -> set[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'shadow_cells'"
+            )
+        }
+    finally:
+        conn.close()
+
+
+class TestEscalationKeyMigration:
+    """A pre-5820 runs.db gains the escalation key and trades the triple index for the per-L0 key."""
+
+    def test_the_old_row_reads_no_escalation_key(self, db_path):
+        _pre_5820_runs_db(db_path)
+        RunStore(db_path)
+        assert dict(_raw_row(db_path, '01JRAW')).get('escalation_id', 'absent') is None
+
+    def test_the_triple_index_gives_way_to_the_per_l0_key(self, db_path):
+        _pre_5820_runs_db(db_path)
+        RunStore(db_path)
+        indexes = _index_names(db_path)
+        assert 'idx_shadow_cells_one_per_triple' not in indexes
+        assert 'idx_shadow_cells_one_per_key' in indexes
+
+    def test_the_migrated_db_admits_two_l0_cells_of_one_task(self, db_path):
+        _pre_5820_runs_db(db_path)
+        store = RunStore(db_path)
+        store.insert_shadow_cell(_steward_cell())
+        store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB', escalation_id='esc-5382-2'))
+        assert len(store.find_shadow_cells(ShadowCellQuery(project_id='dark_factory', task_id='5382'))) == 3
+
+    def test_reopening_the_migrated_db_never_recreates_the_triple_index(self, db_path):
+        _pre_5820_runs_db(db_path)
+        store = RunStore(db_path)
+        store.insert_shadow_cell(_steward_cell())
+        store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB', escalation_id='esc-5382-2'))
+
+        RunStore(db_path)
+        RunStore(db_path)
+
+        assert 'idx_shadow_cells_one_per_triple' not in _index_names(db_path)
+
+    def test_a_fresh_db_carries_only_the_per_l0_key(self, store, db_path):
+        indexes = _index_names(db_path)
+        assert 'idx_shadow_cells_one_per_key' in indexes
+        assert 'idx_shadow_cells_one_per_triple' not in indexes
+
+
+_TIP_SHA = 'c' * 40
+_RUNNING = {'state': ShadowCellState.RUNNING, 'running_at': _OPENED_AT + timedelta(minutes=5)}
+_RUN_ENDED_AT = _OPENED_AT + timedelta(hours=1)
+
+
+class TestTipSha:
+    """A workflow cell's final tip, kept so its ref stays discoverable from the row (task 11768)."""
+
+    @pytest.mark.parametrize(
+        'ended',
+        [
+            {'state': ShadowCellState.AWAITING_REFERENCE},
+            {'state': ShadowCellState.CAP_EXCLUDED, 'reason': CellEndReason.STUCK.value},
+        ],
+        ids=lambda ended: ended['state'].value,
+    )
+    def test_a_run_ending_change_persists_the_tip(self, store, ended):
+        store.insert_shadow_cell(_cell(**_RUNNING))
+        change = CellChange(at=_RUN_ENDED_AT, tip_sha=_TIP_SHA, **ended)
+
+        updated = store.advance_shadow_cell(
+            _cell().cell_id, expected=ShadowCellState.RUNNING, change=change,
+        )
+
+        assert updated is not None
+        assert updated.tip_sha == _TIP_SHA
+        assert store.get_shadow_cell(updated.cell_id) == updated
+
+    def test_a_change_that_ends_no_run_carries_no_tip(self):
+        with pytest.raises(ValueError, match='tip_sha'):
+            CellChange(state=ShadowCellState.OPENED, at=_OPENED_AT, tip_sha=_TIP_SHA)
+
+    @pytest.mark.parametrize('tip_sha', ['', '   '], ids=['empty', 'blank'])
+    def test_a_blank_tip_is_refused(self, tip_sha):
+        with pytest.raises(ValueError, match='tip_sha'):
+            CellChange(state=ShadowCellState.AWAITING_REFERENCE, at=_RUN_ENDED_AT, tip_sha=tip_sha)
+
+    def test_an_existing_runs_db_without_the_column_gains_it_and_reads_no_tip(self, db_path):
+        _pre_11768_runs_db(db_path)
+
+        store = RunStore(db_path)
+
+        assert dict(_raw_row(db_path, '01JRAW')).get('tip_sha', 'absent') is None
+        stored = store.get_shadow_cell('01JRAW')
+        assert stored is not None
+        assert stored.tip_sha is None
+
+
+def _pre_11768_runs_db(db_path: Path) -> None:
+    """A runs.db whose shadow_cells predates task 11768: every column but tip_sha."""
+    columns = [f.name for f in dataclasses.fields(ShadowCell) if f.name != 'tip_sha']
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(f'CREATE TABLE shadow_cells ({", ".join(columns)})')
+        conn.commit()
+    finally:
+        conn.close()
+    _raw_insert(db_path)

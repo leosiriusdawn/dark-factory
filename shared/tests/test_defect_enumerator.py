@@ -26,6 +26,8 @@ from shared.defect_enumerator import (
 )
 from shared.defects import MalformedDefectRef, NodeId, mint_explore_ref
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 REF_A = mint_explore_ref('run1', 1)
 REF_B = mint_explore_ref('run1', 2)
 

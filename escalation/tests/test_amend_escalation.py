@@ -20,12 +20,14 @@ from typing import Any
 
 import pytest
 from _pending_tool_fixtures import _file
+from _tool_calls import call_tool
 
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
     MAX_AMENDMENT_OPTIONS,
     MAX_AMENDMENTS,
+    RepeatScope,
 )
 from escalation.dedupe import DedupeConfig
 from escalation.models import Amendment, Escalation
@@ -157,7 +159,7 @@ class TestQueueAmend:
     def test_archived_record_is_not_found_and_never_resurrected(self, tmp_path):
         queue = EscalationQueue(tmp_path / 'esc')
         l2 = _framed_l2(queue, members=[])
-        assert queue.resolve(l2.id, 'decided') is not None
+        assert queue.resolve(l2.id, 'decided', resolution_class='actionable') is not None
         assert not _record_path(queue, l2.id).exists()
         snapshot = _json_files(queue)
 
@@ -221,6 +223,38 @@ class TestQueueAmend:
         assert again['recorded'] is False
         assert len(_on_disk(queue, l2.id).amendments) == 1
         assert _json_files(queue) == after_real
+
+    def test_a_role_latest_restatement_after_another_writer_is_a_true_no_op(
+        self, tmp_path,
+    ):
+        queue = EscalationQueue(tmp_path / 'esc')
+        l2 = _framed_l2(queue)
+
+        def sweep_flag() -> AmendResult:
+            return queue.amend(
+                l2.id, summary='sweep flag', detail='blocking members: m2',
+                agent_role='sweep', repeat_scope=RepeatScope.ROLE_LATEST,
+            )
+
+        assert sweep_flag()['status'] == 'amended'
+        assert queue.amend(
+            l2.id, summary='watcher framing', detail='unchanged',
+            agent_role='watcher',
+        )['status'] == 'amended'
+        after_watcher = _on_disk(queue, l2.id)
+        snapshot = _json_files(queue)
+
+        again = sweep_flag()
+
+        assert again['status'] == 'repeat_framing'
+        assert again['recorded'] is False
+        stored = _on_disk(queue, l2.id)
+        assert stored.amendments == after_watcher.amendments
+        assert stored.updated_at == after_watcher.updated_at
+        assert _json_files(queue) == snapshot, (
+            "a role's unchanged restatement must not rewrite anything, whoever "
+            'wrote in between'
+        )
 
     def test_empty_framing_is_refused_without_a_write(self, tmp_path):
         queue = EscalationQueue(tmp_path / 'esc')
@@ -303,14 +337,7 @@ class TestQueueAmend:
 
 
 async def _amend(server, **kw: Any) -> dict[str, Any]:
-    """``amend_escalation`` is an ASYNC tool: it awaits the storm reporter."""
-    tool = await server.get_tool('amend_escalation')
-    return await tool.fn(**kw)
-
-
-async def _sync_tool(server, name: str, **kw: Any) -> dict[str, Any]:
-    tool = await server.get_tool(name)
-    return tool.fn(**kw)
+    return await call_tool(server, 'amend_escalation', **kw)
 
 
 class _AmendThreadProbeQueue(EscalationQueue):
@@ -336,11 +363,11 @@ class TestAmendEscalationTool:
         queue = EscalationQueue(tmp_path / 'esc')
         l2 = _framed_l2(queue)
         server = create_server(queue, startup_sweep=False)
-        triaged = await _sync_tool(
+        triaged = await call_tool(
             server, 'stamp_triage', escalation_id=l2.id, triage_note='probe',
         )
         assert 'error' not in triaged
-        before = await _sync_tool(server, 'get_escalation', escalation_id=l2.id)
+        before = await call_tool(server, 'get_escalation', escalation_id=l2.id)
 
         response = await _amend(
             server, escalation_id=l2.id,
@@ -351,7 +378,7 @@ class TestAmendEscalationTool:
 
         assert response['amendment_recorded'] is True
         assert 'no_op_reason' not in response
-        after = await _sync_tool(server, 'get_escalation', escalation_id=l2.id)
+        after = await call_tool(server, 'get_escalation', escalation_id=l2.id)
         assert {k: v for k, v in response.items() if k != 'amendment_recorded'} == after, (
             'the success response is the full amended record'
         )
@@ -381,7 +408,7 @@ class TestAmendEscalationTool:
     async def test_archived_record_is_not_pending_and_untouched(self, tmp_path):
         queue = EscalationQueue(tmp_path / 'esc')
         l2 = _framed_l2(queue, members=[])
-        assert queue.resolve(l2.id, 'decided') is not None
+        assert queue.resolve(l2.id, 'decided', resolution_class='actionable') is not None
         server = create_server(queue, startup_sweep=False)
         snapshot = _json_files(queue)
 

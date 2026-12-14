@@ -25,6 +25,9 @@ from typing import Any
 
 import pytest
 from _fm_helpers import resolve_xdist_worker_id
+from shared.testing_pytest_temp_root import listing, seed_dead_session_dirs
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _FUSED_MEMORY_DIR = Path(__file__).resolve().parents[1]
 _CONTRACT_NODE_ID = 'tests/test_worker_id_fixture.py::test_worker_id_matches_xdist_semantics'
@@ -77,12 +80,10 @@ def test_worker_id_matches_xdist_semantics(worker_id, pytestconfig):
     assert worker_id == expected
 
 
-# `timeout(180)` is load-bearing, not padding: this project's ini sets
-# `timeout = 60` with `timeout_method = "thread"`, and pytest-timeout's thread
-# handler ends in `os._exit(1)` — firing it under `-n auto --dist loadgroup`
-# kills the whole xdist worker.  Measured wall for the nested run is ~13s.
-@pytest.mark.timeout(180)
-def test_worker_id_survives_the_lanes_serial_confirm_rerun():
+@pytest.mark.large
+def test_worker_id_survives_the_lanes_serial_confirm_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     """A nested pytest under the lane's exact confirm-re-run flags must succeed.
 
     This is the test that actually catches the defect.  The unit tests above
@@ -97,8 +98,14 @@ def test_worker_id_survives_the_lanes_serial_confirm_rerun():
     marked `integration`: it needs no external service and must run on the
     ordinary verify hot path, which is where it guards the lane.
     """
+    inherited_root = tmp_path / 'inherited-root'
+    seed_dead_session_dirs(inherited_root)
+    before = listing(inherited_root)
+    monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(inherited_root))
     # Scrub PYTEST_ADDOPTS/PYTEST_CURRENT_TEST so the outer pytest run's
-    # options/state do not leak into the child invocation.
+    # options/state do not leak into the child invocation; the child also
+    # gets its own basetemp so its exit cannot sweep the leg's temp root
+    # (task 11079).
     env = {
         k: v
         for k, v in os.environ.items()
@@ -110,6 +117,7 @@ def test_worker_id_survives_the_lanes_serial_confirm_rerun():
             _CONTRACT_NODE_ID,
             '-p', 'no:xdist', '-o', 'addopts=',
             '-p', 'no:cacheprovider', '-q',
+            '--basetemp', str(tmp_path / 'child-basetemp'),
         ],
         cwd=str(_FUSED_MEMORY_DIR),
         env=env,
@@ -123,4 +131,9 @@ def test_worker_id_survives_the_lanes_serial_confirm_rerun():
     )
     assert '1 passed' in proc.stdout, (
         f'Expected exactly the contract test to run and pass.\n{proc.stdout}\n{proc.stderr}'
+    )
+    after = listing(inherited_root)
+    assert after == before, (
+        'The serial confirm re-run swept the temp root it inherited (task 11079).\n'
+        f'before: {before}\nafter:  {after}'
     )

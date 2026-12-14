@@ -21,16 +21,23 @@ consumer, so the stamp cannot drift from its neighbour.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import shlex
 from typing import Any
 
 import pytest
+from _serial_recovery_helpers import xdist_offenders
+from _verify_virtual_clock import virtual_clock_leg_io
+from shared.testing_virtual_clock import virtual_clock_test
+
+pytestmark = pytest.mark.medium
 
 
 def _sample(**overrides):
     """A healthy host sample; overrides degrade exactly the component under test."""
-    from shared.psi import PsiSample  # noqa: PLC0415
+    from shared.psi import PsiSample
 
     # dict[str, Any], not the inferred join: a dict mixing floats with bools
     # widens to dict[str, float], and PsiSample's bool/str fields reject that
@@ -64,7 +71,7 @@ class TestLoadSample:
         written straight into JSON, so anything needing its own serialisation
         step is a second place for the shape to drift.
         """
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         assert set(_load_sample(read=_sample, loadavg=_loadavg)) == {
             'cpu_some10',
@@ -74,7 +81,7 @@ class TestLoadSample:
         }
 
     def test_a_healthy_sample_carries_floats(self):
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         record = _load_sample(read=_sample)
 
@@ -91,7 +98,7 @@ class TestLoadSample:
         the single most interesting reading for a budget census, since it is
         what the "measure on a quiet host" advice was asking for.
         """
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         record = _load_sample(
             read=lambda: _sample(cpu_some10=0.0, cpu_some60=0.0, runqueue_ratio=0.0),
@@ -107,7 +114,7 @@ class TestLoadSample:
 
     def test_a_degraded_host_reads_null_not_zero(self):
         """``read_ok=False`` governs the HOST component — both CPU windows."""
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         record = _load_sample(read=lambda: _sample(read_ok=False))
 
@@ -121,14 +128,14 @@ class TestLoadSample:
         succeeded — the two are read independently, and collapsing them would
         be the silent-fail-soft shape INV-11 forbids.
         """
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         record = _load_sample(read=lambda: _sample(read_ok=False))
 
         assert record['runqueue_ratio'] == pytest.approx(0.75)
 
     def test_a_degraded_runqueue_nulls_only_itself(self):
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         record = _load_sample(read=lambda: _sample(runqueue_read_ok=False))
 
@@ -138,7 +145,7 @@ class TestLoadSample:
 
     def test_a_degraded_runqueue_reading_of_zero_is_still_null(self):
         """``read_ok=False`` wins over the value, which is the fail-open zero."""
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         record = _load_sample(
             read=lambda: _sample(runqueue_ratio=0.0, runqueue_read_ok=False),
@@ -157,7 +164,7 @@ class TestLoadSample:
         The loadavg is a separate read, so a broken PSI path does not discard
         it: per-component degradation (INV-11), as for the runqueue above.
         """
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         def boom():
             raise RuntimeError('/proc went away')
@@ -180,7 +187,7 @@ class TestLoadSample:
         An int from the source is still recorded as a float, so a reader never
         has to special-case the type of one column.
         """
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         assert _load_sample(read=_sample, loadavg=_loadavg)['loadavg1'] == 3.5
         whole = _load_sample(read=_sample, loadavg=lambda: (4, 2, 1))['loadavg1']
@@ -192,7 +199,7 @@ class TestLoadSample:
 
         The PSI components are read independently and stay intact.
         """
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         def unobtainable():
             raise OSError('Load averages are unobtainable')
@@ -206,7 +213,7 @@ class TestLoadSample:
 
     def test_a_raising_loadavg_is_not_a_bare_except(self):
         """Same as the PSI half: a BaseException from the loadavg read propagates."""
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         def interrupt():
             raise KeyboardInterrupt
@@ -220,7 +227,7 @@ class TestLoadSample:
         Swallowing those would make a verify unkillable, which is a strictly
         worse failure than a missing telemetry field.
         """
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         def interrupt():
             raise KeyboardInterrupt
@@ -235,7 +242,7 @@ class TestLoadSample:
     )
     def test_the_record_is_json_native(self, degrade):
         """It lands in summary.json verbatim, so it must serialise with no step."""
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         record = _load_sample(read=lambda: _sample(**degrade))
 
@@ -248,7 +255,7 @@ class TestLoadSample:
         so any threshold would be a guessed number. What is asserted is the
         shape and the never-raise guarantee.
         """
-        from orchestrator.verify import _load_sample  # noqa: PLC0415
+        from orchestrator.verify import _load_sample
 
         record = _load_sample()
 
@@ -262,9 +269,9 @@ class TestLoadSample:
         identity rather than by reading source text, which is the same shape
         the sampler's own re-home guard uses.
         """
-        import shared.psi  # noqa: PLC0415
+        import shared.psi
 
-        import orchestrator.verify  # noqa: PLC0415
+        import orchestrator.verify
 
         assert orchestrator.verify.read_psi_sample is shared.psi.read_psi_sample
 
@@ -275,6 +282,21 @@ class TestLoadSample:
 # which the verify path never reads.
 LIVE_TEST_COMMAND = (
     'uv run --directory orchestrator pytest tests/ --tb=short -q --timeout=300'
+)
+
+WORKER_COUNT_SPELLINGS = [
+    pytest.param('-n 8', id='short'),
+    pytest.param('--numprocesses 8', id='long'),
+    pytest.param('-n=8', id='short-attached'),
+    pytest.param('--numprocesses=8', id='long-attached'),
+    pytest.param('-n8', id='short-concatenated'),
+]
+
+# tests/scripts/orchestrator.yaml's `test_command`. It already names `-n auto`,
+# so verify's role cap lands on its argv as a SECOND `-n`.
+TESTS_SCRIPTS_TEST_COMMAND = (
+    'uv run --project shared pytest tests/scripts/ --tb=short -q --timeout=300'
+    ' -n auto --dist loadgroup'
 )
 
 
@@ -310,7 +332,7 @@ class TestXdistWorkers:
         monkeypatch.delenv('PYTEST_XDIST_AUTO_NUM_WORKERS', raising=False)
 
     def test_the_exact_key_set(self):
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         assert set(_xdist_workers(LIVE_TEST_COMMAND, {})) == {
             'n_flag',
@@ -318,7 +340,7 @@ class TestXdistWorkers:
         }
 
     def test_an_explicit_worker_count_is_read_off_the_flag(self):
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         record = _xdist_workers('uv run pytest tests/ -n 8 --timeout=300', {})
 
@@ -326,15 +348,17 @@ class TestXdistWorkers:
 
     def test_n_auto_is_reported_verbatim_not_resolved(self):
         """``'auto'`` is what the command SAYS; resolving it here would guess."""
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers('uv run pytest tests/ -n auto', {})['n_flag'] == 'auto'
 
-    @pytest.mark.parametrize(
-        'flag',
-        ['-n 8', '--numprocesses 8', '-n=8', '--numprocesses=8'],
-        ids=['short', 'long', 'short-attached', 'long-attached'],
-    )
+    def test_the_concatenated_auto_is_reported_verbatim(self):
+        """``-nauto`` is what the command SAYS, exactly as ``-n auto`` is."""
+        from orchestrator.verify import _xdist_workers
+
+        assert _xdist_workers('uv run pytest tests/ -nauto', {})['n_flag'] == 'auto'
+
+    @pytest.mark.parametrize('flag', WORKER_COUNT_SPELLINGS)
     def test_every_worker_count_spelling_is_read(self, flag):
         """The SPELLINGS are tested, not one literal.
 
@@ -343,11 +367,32 @@ class TestXdistWorkers:
         flag on argv, so addopts decided the count". That is a wrong fact,
         silently, in the corpus this deliverable exists to make trustworthy; no
         live config uses the long spelling today, so it was latent rather than
-        active. Both attached forms are here because argparse accepts both.
+        active. Both attached forms and the concatenated ``-n8`` are here
+        because argparse reads all three, and pytest-xdist accepts them.
         """
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers(f'uv run pytest tests/ {flag}', {})['n_flag'] == '8'
+
+    @pytest.mark.parametrize('flag', WORKER_COUNT_SPELLINGS)
+    def test_every_spelling_the_stamp_reads_is_one_serial_recovery_sheds(self, flag):
+        """The telemetry never claims a worker flag the serial strip would leave.
+
+        ``test_every_worker_count_spelling_is_read`` pins the stamp reading
+        each of these spellings. A spelling the stamp reads as a count but
+        ``serial_pytest`` keeps on argv is one the ``-p no:xdist`` re-run
+        rejects as an unrecognized argument: two disagreeing answers to "is
+        this a worker flag".
+        """
+        from orchestrator.verify_cmd import (
+            parse_config_command,
+            render,
+            serial_pytest,
+        )
+
+        serial = render(serial_pytest(parse_config_command(f'uv run pytest tests/ {flag}')))
+
+        assert xdist_offenders(shlex.split(serial)) == []
 
     @pytest.mark.parametrize(
         'cmd',
@@ -366,13 +411,13 @@ class TestXdistWorkers:
         distribution MODE) and ``--maxprocesses`` (a CAP). Reusing it here would report ``'loadgroup'``
         as a worker count — the fabricated datum this stamp exists to remove.
         """
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers(cmd, {})['n_flag'] is None
 
     def test_a_count_after_a_mode_is_still_found(self):
         """The walk does not stop at the first value flag it declines."""
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         record = _xdist_workers(
             'uv run pytest tests/ --dist loadgroup --numprocesses 8', {},
@@ -382,7 +427,7 @@ class TestXdistWorkers:
 
     def test_an_empty_attached_value_names_no_count(self):
         """``--numprocesses=`` is a pytest usage error, not a count of ``''``."""
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers('uv run pytest tests/ --numprocesses=', {})['n_flag'] is None
 
@@ -394,8 +439,8 @@ class TestXdistWorkers:
         value is the adjacent token (the walk's pair-binding is what reads it).
         Either containment breaking is drift, and would break silently.
         """
-        from orchestrator.verify import _XDIST_N_FLAGS  # noqa: PLC0415
-        from orchestrator.verify_cmd import (  # noqa: PLC0415
+        from orchestrator.verify import _XDIST_N_FLAGS
+        from orchestrator.verify_cmd import (
             _PYTEST_VALUE_FLAGS,
             _XDIST_OPTIONS,
         )
@@ -405,13 +450,13 @@ class TestXdistWorkers:
 
     def test_the_live_command_carries_no_flag_and_says_so(self):
         """The dominant case: addopts decides, and verify cannot see addopts."""
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers(LIVE_TEST_COMMAND, {})['n_flag'] is None
 
     def test_a_non_pytest_command_yields_no_flag(self):
         """Mirrors the no-op guard ``apply_pytest_numprocesses`` documents."""
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers('uv run ruff check src/ tests/', {})['n_flag'] is None
         assert _xdist_workers('uv run pyright src/', {})['n_flag'] is None
@@ -426,7 +471,7 @@ class TestXdistWorkers:
         The stamp is taken BEFORE the wrap for exactly this reason, so this
         case is defence in depth rather than the live path.
         """
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         governed = (
             "/opt/df/cpu-governed-exec.sh -- /bin/bash -c "
@@ -436,13 +481,13 @@ class TestXdistWorkers:
 
     def test_a_raw_retained_chain_yields_no_flag(self):
         """An `&&` chain has no ONE invocation's flag to report."""
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         chain = 'cd shared && uv run pytest tests/ -n 4 && uv run pytest tests/scripts/'
         assert _xdist_workers(chain, {})['n_flag'] is None
 
     def test_auto_num_workers_comes_off_the_passed_env(self):
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         record = _xdist_workers(
             'uv run pytest tests/ -n auto', {'PYTEST_XDIST_AUTO_NUM_WORKERS': '6'},
@@ -451,7 +496,7 @@ class TestXdistWorkers:
         assert record['auto_num_workers'] == '6'
 
     def test_auto_num_workers_is_null_when_the_env_does_not_set_it(self):
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers(LIVE_TEST_COMMAND, {})['auto_num_workers'] is None
         assert _xdist_workers(LIVE_TEST_COMMAND, None)['auto_num_workers'] is None
@@ -466,7 +511,7 @@ class TestXdistWorkers:
         Reading the overlay alone stamped `null`: "not set" about a variable
         that was set, in the record whose purpose is saying what the run saw.
         """
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         monkeypatch.setenv('PYTEST_XDIST_AUTO_NUM_WORKERS', '8')
 
@@ -475,7 +520,7 @@ class TestXdistWorkers:
 
     def test_the_overlay_wins_over_an_ambient_value(self, monkeypatch):
         """The overlay is applied LAST by the builder, so config beats ambient."""
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         monkeypatch.setenv('PYTEST_XDIST_AUTO_NUM_WORKERS', '8')
         record = _xdist_workers(
@@ -500,7 +545,7 @@ class TestXdistWorkers:
         precedence is exactly what would drift silently. Every cell of the
         2x2 is covered so agreement cannot come from both sides being null.
         """
-        from orchestrator.verify import (  # noqa: PLC0415
+        from orchestrator.verify import (
             _target_subprocess_env,
             _xdist_workers,
         )
@@ -522,7 +567,7 @@ class TestXdistWorkers:
         literal ``-n`` is reported with no env value present. A reader that
         wants the effective count joins them itself and can see when it cannot.
         """
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         env = {'PYTEST_XDIST_AUTO_NUM_WORKERS': '6'}
 
@@ -547,7 +592,7 @@ class TestXdistWorkers:
         splitter falls back to bare-flag classification rather than indexing
         past the end, so there is no value to report and none is invented.
         """
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         record = _xdist_workers(cmd, {})
 
@@ -555,13 +600,50 @@ class TestXdistWorkers:
         assert record['n_flag'] is None
 
     def test_the_record_is_json_native(self):
-        from orchestrator.verify import _xdist_workers  # noqa: PLC0415
+        from orchestrator.verify import _xdist_workers
 
         record = _xdist_workers(
             'uv run pytest tests/ -n 8', {'PYTEST_XDIST_AUTO_NUM_WORKERS': '6'},
         )
 
         assert json.loads(json.dumps(record)) == record
+
+    @pytest.mark.parametrize(
+        ('cmd', 'expected'),
+        [
+            (TESTS_SCRIPTS_TEST_COMMAND + ' -n 8', '8'),
+            ('uv run pytest tests/ --numprocesses=auto -n8', '8'),
+            ('uv run pytest tests/ -n 0 -n 4', '4'),
+        ],
+        ids=[
+            'tests-scripts-leg-as-capped',
+            'mixed-spellings',
+            'a-zero-count-outvoted',
+        ],
+    )
+    def test_a_later_worker_count_outvotes_an_earlier_one(self, cmd, expected):
+        """The stamp records the count pytest runs with, not an overridden one.
+
+        Ruling D17 (task 3353) wants the count in effect. Which count argv
+        applies, and the flag/value pairing, are pinned at the decoder seam:
+        ``test_serial_confirm_pytest.py::TestTheWorkerCountDecoder``.
+        """
+        from orchestrator.verify import _xdist_workers
+
+        assert _xdist_workers(cmd, {})['n_flag'] == expected
+
+    def test_the_stamp_reads_the_cap_verify_appends(self):
+        from orchestrator.verify import (
+            _with_pytest_numprocesses_str,
+            _xdist_workers,
+        )
+        from orchestrator.verify_cmd import worker_count_values
+
+        capped = _with_pytest_numprocesses_str(TESTS_SCRIPTS_TEST_COMMAND, '8')
+
+        assert capped is not None
+        assert worker_count_values(shlex.split(capped)) == ['auto', '8']
+        assert _xdist_workers(capped, {})['n_flag'] == '8'
 
 
 class TestLoadReachesTheSummaryPayload:
@@ -597,7 +679,7 @@ class TestLoadReachesTheSummaryPayload:
         return run
 
     def test_every_command_entry_carries_its_load(self):
-        from orchestrator.verify import _build_summary_payload  # noqa: PLC0415
+        from orchestrator.verify import _build_summary_payload
 
         payload = _build_summary_payload(
             [self._run('test'), self._run('lint', load=self._load(cpu=7.5))],
@@ -618,7 +700,7 @@ class TestLoadReachesTheSummaryPayload:
         path. This is the exact accommodation `segments` already documents for
         the same callers.
         """
-        from orchestrator.verify import _build_summary_payload  # noqa: PLC0415
+        from orchestrator.verify import _build_summary_payload
 
         legacy = self._run()
         del legacy['load']
@@ -629,7 +711,7 @@ class TestLoadReachesTheSummaryPayload:
 
     def test_load_is_present_on_every_entry_even_when_null(self):
         """Unconditional: absent-vs-null is the ambiguity the key exists to kill."""
-        from orchestrator.verify import _build_summary_payload  # noqa: PLC0415
+        from orchestrator.verify import _build_summary_payload
 
         legacy = self._run()
         del legacy['load']
@@ -642,7 +724,7 @@ class TestLoadReachesTheSummaryPayload:
 
     def test_a_skipped_leg_contributes_no_entry_at_all(self):
         """Unchanged behaviour — `cmd is None` is filtered before the rebuild."""
-        from orchestrator.verify import _build_summary_payload  # noqa: PLC0415
+        from orchestrator.verify import _build_summary_payload
 
         payload = _build_summary_payload(
             [self._run('test'), self._run('type', cmd=None, load=None)],
@@ -654,7 +736,7 @@ class TestLoadReachesTheSummaryPayload:
         assert [e['label'] for e in payload['commands']] == ['test']
 
     def test_the_payload_is_json_native(self):
-        from orchestrator.verify import _build_summary_payload  # noqa: PLC0415
+        from orchestrator.verify import _build_summary_payload
 
         payload = _build_summary_payload([self._run()], 'clean', '', role='task')
 
@@ -677,52 +759,88 @@ _CHAIN_TEST_COMMAND = (
 )
 
 
-def _module_config(*, test_command, type_check_command=None):
-    """A `__fallback__` module config; type is left SKIPPED by default."""
-    from orchestrator.config import ModuleConfig  # noqa: PLC0415
+def _module_config(
+    *,
+    segmented: bool,
+    lint_command: str | None = 'uv run ruff check src/',
+    type_check_command: str | None = None,
+):
+    """A `__fallback__` module config; type is left SKIPPED by default.
+
+    *segmented* picks a TEST command that `segment_chained_test` splits into
+    segments (an `&&` chain) or one it runs whole.
+    """
+    from orchestrator.config import ModuleConfig
 
     return ModuleConfig(
         prefix='__fallback__',
-        test_command=test_command,
-        lint_command='uv run ruff check src/',
+        test_command=_CHAIN_TEST_COMMAND if segmented else 'uv run pytest tests/ -n 8',
+        lint_command=lint_command,
         type_check_command=type_check_command,
     )
 
 
-async def _run_and_read_summary(tmp_path, *, segmented, reader):
-    """Drive the REAL `run_verification` and return (result, parsed summary.json).
+async def _drive_run_verification(
+    tmp_path, module_config, *, segmented, reader,
+    on_load_sample=None, on_run_cmd=None, admission_slot=None, run_cmd=None,
+):
+    """Drive the REAL `run_verification` with only `_run_cmd` and the /proc read faked.
+
+    Every command returns rc 0 at once, unless *run_cmd* is given to stand in
+    for `_run_cmd` instead. *on_run_cmd* observes each command's `capture`
+    (None for a spawn that takes none) before the command runs, whichever of
+    the two runs it. *on_load_sample* is called before each sample is drawn.
 
     *reader* is handed to the REAL `_load_sample`, so its never-raise wrapper
-    and its read_ok -> None mapping are the ones under test here — only the
-    /proc read itself is replaced. Patching `verify.read_psi_sample` would NOT
-    work: `_load_sample`'s `read=` default is bound at def time, so a later
-    patch of the module attribute never reaches it.
+    and its read_ok -> None mapping are the ones under test here. Patching
+    `verify.read_psi_sample` would NOT work: `_load_sample`'s `read=` default is
+    bound at def time, so a later patch of the module attribute never reaches
+    it. And the real function is bound BEFORE the patch: inside the `with`, the
+    module attribute IS the mock, so calling through it would re-enter it.
+
+    *admission_slot*, when given, turns admission on and stands in for
+    `_admission_slot`; otherwise admission is off.
     """
-    from unittest.mock import patch  # noqa: PLC0415
+    from unittest.mock import patch
 
-    from orchestrator import verify as verify_mod  # noqa: PLC0415
-    from orchestrator.config import OrchestratorConfig  # noqa: PLC0415
+    from orchestrator import verify as verify_mod
+    from orchestrator.config import OrchestratorConfig
 
-    (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
     real_load_sample = verify_mod._load_sample
 
     def scripted_load_sample():
+        if on_load_sample is not None:
+            on_load_sample()
         return real_load_sample(read=reader)
 
-    async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **_kw):
+    async def instant_success(*_args, **_kwargs):
         return 0, 'ok', False
 
+    async def observed_run_cmd(*args, capture=None, **kwargs):
+        if on_run_cmd is not None:
+            on_run_cmd(capture)
+        return await (run_cmd or instant_success)(*args, capture=capture, **kwargs)
+
+    (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
     config = OrchestratorConfig(
-        project_root=tmp_path, verify_admission_enabled=False,
+        project_root=tmp_path, verify_admission_enabled=admission_slot is not None,
     )
-    with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
-         patch('orchestrator.verify._load_sample', side_effect=scripted_load_sample):
-        result = await verify_mod.run_verification(
+    with contextlib.ExitStack() as patches:
+        patches.enter_context(
+            patch('orchestrator.verify._run_cmd', side_effect=observed_run_cmd),
+        )
+        patches.enter_context(
+            patch('orchestrator.verify._load_sample', side_effect=scripted_load_sample),
+        )
+        if admission_slot is not None:
+            patches.enter_context(patch('orchestrator.verify._admission_slot', admission_slot))
+            patches.enter_context(
+                patch('orchestrator.verify._verify_admission_active', return_value=True),
+            )
+        return await verify_mod.run_verification(
             tmp_path,
             config,
-            _module_config(
-                test_command=_CHAIN_TEST_COMMAND if segmented else 'uv run pytest tests/ -n 8',
-            ),
+            module_config,
             attempt_id=1,
             # Load-bearing, not decoration: run_verification persists only when
             # attempt_id AND task_id are both set.
@@ -730,6 +848,14 @@ async def _run_and_read_summary(tmp_path, *, segmented, reader):
             max_retries=0,
             segment_chained_test=segmented,
         )
+
+
+async def _run_and_read_summary(tmp_path, *, segmented, reader, run_cmd=None):
+    """Drive the REAL `run_verification` and return (result, parsed summary.json)."""
+    result = await _drive_run_verification(
+        tmp_path, _module_config(segmented=segmented), segmented=segmented, reader=reader,
+        run_cmd=run_cmd,
+    )
 
     summary_path = tmp_path / '.task' / 'verify' / 'attempt-1.__fallback__.summary.json'
     assert summary_path.exists(), (
@@ -747,7 +873,7 @@ def _rising_reader():
     interleave their samples arbitrarily, but a single leg's start is always
     drawn before its own end.
     """
-    import itertools  # noqa: PLC0415
+    import itertools
 
     counter = itertools.count(1)
 
@@ -997,7 +1123,7 @@ class TestTheWindowClosesWhenTheCommandDoes:
 
     @staticmethod
     def _slot_recorder(events):
-        import contextlib  # noqa: PLC0415
+        import contextlib
 
         @contextlib.asynccontextmanager
         async def recording_slot(role, config, request):
@@ -1017,45 +1143,16 @@ class TestTheWindowClosesWhenTheCommandDoes:
         are one leg's and cannot interleave with a concurrent leg's under the
         gather.
         """
-        from unittest.mock import patch  # noqa: PLC0415
-
-        from orchestrator import verify as verify_mod  # noqa: PLC0415
-        from orchestrator.config import ModuleConfig, OrchestratorConfig  # noqa: PLC0415
-
         events: list[str] = []
-        reader = _rising_reader()
-        # Bound BEFORE the patch below, for the same reason
-        # `_run_and_read_summary` does it: inside the `with`, the module
-        # attribute IS the mock, so calling through it re-enters this recorder.
-        real_load_sample = verify_mod._load_sample
-
-        def recording_load_sample():
-            events.append('load-sample')
-            return real_load_sample(read=reader)
-
-        async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **_kw):
-            events.append('command')
-            return 0, 'ok', False
-
-        (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
-        config = OrchestratorConfig(project_root=tmp_path, verify_admission_enabled=True)
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
-             patch('orchestrator.verify._load_sample', side_effect=recording_load_sample), \
-             patch('orchestrator.verify._admission_slot', self._slot_recorder(events)), \
-             patch('orchestrator.verify._verify_admission_active', return_value=True):
-            await verify_mod.run_verification(
-                tmp_path,
-                config,
-                ModuleConfig(
-                    prefix='__fallback__',
-                    test_command='uv run pytest tests/ -n 8',
-                    lint_command=None,
-                    type_check_command=None,
-                ),
-                attempt_id=1,
-                task_id='3353',
-                max_retries=0,
-            )
+        await _drive_run_verification(
+            tmp_path,
+            _module_config(segmented=False, lint_command=None),
+            segmented=False,
+            reader=_rising_reader(),
+            on_load_sample=lambda: events.append('load-sample'),
+            on_run_cmd=lambda _capture: events.append('command'),
+            admission_slot=self._slot_recorder(events),
+        )
 
         # A fresh tmp_path worktree has no `.venv`, so `is_cold` is True and
         # the shared-venv pre-provision spawns its own `_run_cmd` before any
@@ -1076,7 +1173,7 @@ class TestTheWindowClosesWhenTheCommandDoes:
             f'a sample was drawn outside the slot entirely: {events}'
         )
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_clock_closes_with_the_command_not_after_the_diagnostics(
         self, tmp_path,
     ):
@@ -1085,28 +1182,89 @@ class TestTheWindowClosesWhenTheCommandDoes:
 
         Driven through `_report_ruff_config_escape`, the one post-run step that
         genuinely blocks: it is gated to ruff-bearing LINT legs and spawns a
-        subprocess. Stubbed here with a 0.5s sleep against a command that
-        returns instantly, so a clock closed after it reads ~0.5s and one
-        closed with the command reads ~0. The 250x margin is deliberate —
-        this must not become a timing-sensitive test.
+        subprocess. Stubbed here with a sleep against a command that returns
+        instantly. It runs on the virtual clock, so the verdict cannot depend
+        on host load: the instant command reads 0.0, and a clock closed after
+        the probe reads the probe's duration, give or take float rounding of
+        the clock's jumps. The bound sits at half the probe, clear of both.
         """
-        import asyncio  # noqa: PLC0415
-        from unittest.mock import patch  # noqa: PLC0415
+        import asyncio
+
+        probe_secs = 0.5
 
         async def slow_escape_probe(worktree):
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(probe_secs)
 
-        with patch(
-            'orchestrator.verify._report_ruff_config_escape',
-            side_effect=slow_escape_probe,
-        ):
+        with virtual_clock_leg_io(slow_escape_probe):
             _result, summary = await _run_and_read_summary(
                 tmp_path, segmented=False, reader=_rising_reader(),
             )
 
         lint = next(c for c in summary['commands'] if c['label'] == 'lint')
-        assert lint['duration_secs'] < 0.25, (
-            'the lint leg spent 0.5s in a post-run DIAGNOSTIC that its '
+        assert lint['duration_secs'] < probe_secs / 2, (
+            f'the lint leg spent {probe_secs}s in a post-run DIAGNOSTIC that its '
             'duration_secs must not describe; the command itself returned '
             f"instantly. Measured {lint['duration_secs']}s"
+        )
+
+    @virtual_clock_test
+    async def test_the_clock_is_the_loop_clock_the_command_budget_runs_on(self, tmp_path):
+        import asyncio
+
+        async def lint_spends_thirty_seconds(
+            cmd, cwd, timeout, env=None, log_path=None, capture=None, **_kw,
+        ):
+            if 'ruff' in cmd:
+                await asyncio.sleep(30.0)
+            return 0, 'ok', False
+
+        with virtual_clock_leg_io():
+            _result, summary = await _run_and_read_summary(
+                tmp_path, segmented=False, reader=_rising_reader(),
+                run_cmd=lint_spends_thirty_seconds,
+            )
+
+        lint = next(c for c in summary['commands'] if c['label'] == 'lint')
+        assert lint['duration_secs'] == pytest.approx(30.0), (
+            'duration_secs must be read on the event loop clock, the one '
+            "`_run_cmd` enforces the leg's timeout on; the lint command spent 30s "
+            f"on it. Measured {lint['duration_secs']}s"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('segmented', [False, True], ids=['unsegmented', 'segmented'])
+    async def test_the_window_closes_before_the_capture_directories_are_removed(
+        self, tmp_path, segmented,
+    ):
+        """The clock and the load window close at one instant, and it must come
+        before the capture teardown: `allocate_command_capture`'s exit spawns an
+        `rm -rf` child (orchestrator/tree_removal.py::remove_tree) whose cost on
+        a loaded host is not the command's (task 12091).
+        """
+        capture_dirs: list = []
+        samples: list[tuple[bool, ...]] = []
+
+        def record_capture(capture):
+            if capture is not None:
+                assert capture.directory is not None, 'no capture directory was allocated'
+                capture_dirs.append(capture.directory)
+
+        await _drive_run_verification(
+            tmp_path,
+            _module_config(segmented=segmented, lint_command=None),
+            segmented=segmented,
+            reader=_rising_reader(),
+            on_load_sample=lambda: samples.append(tuple(d.exists() for d in capture_dirs)),
+            on_run_cmd=record_capture,
+        )
+
+        assert len(capture_dirs) == (2 if segmented else 1), capture_dirs
+        assert samples[-1] == (True,) * len(capture_dirs), (
+            "the leg's closing load sample, and the duration_secs taken beside "
+            'it, were drawn after its capture directory was removed, so both '
+            'describe an `rm -rf` spawn rather than the command. Samples, as '
+            f'existence of {capture_dirs}: {samples}'
+        )
+        assert not any(d.exists() for d in capture_dirs), (
+            f'capture directories outlived the verify: {capture_dirs}'
         )

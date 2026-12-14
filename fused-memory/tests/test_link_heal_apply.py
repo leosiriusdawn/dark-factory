@@ -21,6 +21,7 @@ from _link_heal_harness import (
     ALL_LINK_HEAL_PREFIXES,
     CHILD,
     CHILD_TEXT,
+    COMPLETION_META,
     DEFAULT_LIMITS,
     DF,
     PARENT,
@@ -36,7 +37,7 @@ from _link_heal_harness import (
 )
 from orchestrator.agents.memory_recall import render_memory_results
 
-from fused_memory.maintenance.link_heal import BasisSource, LinkBasis
+from fused_memory.maintenance.link_heal import BasisSource, HealAction, LinkBasis
 from fused_memory.maintenance.link_heal_executor import (
     BACKLOG_ANCHOR,
     WRITE_FAILURE_ANCHOR,
@@ -66,23 +67,25 @@ OTHER_PARENT = '33333333-3333-4333-8333-333333333333'
 GRANDCHILD = '55555555-5555-4555-8555-555555555555'
 
 
-async def _harness(mock_config, tmp_path: Path, prefixes: list[str]):
-    built = await build_harness(mock_config, tmp_path, metadata_patch_prefixes=prefixes)
+async def _harness(build_memory_service, mock_config, tmp_path: Path, prefixes: list[str]):
+    built = await build_harness(
+        build_memory_service, mock_config, tmp_path, metadata_patch_prefixes=prefixes,
+    )
     yield built
     await built.journal.close()
     assert_store_invariants(built)
 
 
 @pytest_asyncio.fixture
-async def harness(mock_config, tmp_path):
-    async for built in _harness(mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
+async def harness(build_memory_service, mock_config, tmp_path):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, ALL_LINK_HEAL_PREFIXES):
         yield built
 
 
 @pytest_asyncio.fixture
-async def unadmitted(mock_config, tmp_path):
+async def unadmitted(build_memory_service, mock_config, tmp_path):
     """A server whose metadata allowlist does not admit ``link-heal-``."""
-    async for built in _harness(mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
+    async for built in _harness(build_memory_service, mock_config, tmp_path, WITHOUT_LINK_HEAL_PREFIX):
         yield built
 
 
@@ -319,6 +322,94 @@ class TestCorroborationSkipsStaleHeals:
         assert row.state is ActionState.SKIPPED_STALE
         assert row.detail == {'stale_field': 'children'}
         assert 'kind' not in harness.mem0.payload(DF, CHILD)
+
+
+class TestWriteTimeRecords:
+    @pytest.mark.asyncio
+    async def test_an_applied_heal_records_its_child_and_parent_before_and_child_after(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link()
+
+        report = await plan_then_apply(harness, ledger, tmp_path, corpus_basis('RELATED'))
+
+        row = only_outcome(ledger, report)
+        assert row.state is ActionState.APPLIED
+        assert row.before_child_snapshot_id is not None
+        assert row.before_parent_snapshot_id is not None
+        assert row.after_child_snapshot_id is not None
+        before = ledger.read_snapshot(row.before_child_snapshot_id)
+        after = ledger.read_snapshot(row.after_child_snapshot_id)
+        assert before.link_image() == row.planned.pre_image
+        assert before.content == CHILD_TEXT
+        assert ledger.read_snapshot(row.before_parent_snapshot_id).content == PARENT_TEXT
+        assert after.link_image() == row.planned.post_image
+        assert after.content == before.content
+        assert after.memory_id == CHILD
+
+    @pytest.mark.asyncio
+    async def test_the_plan_runs_records_show_what_the_apply_took(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link()
+        plan = await run_corpus_plan(
+            harness, ledger, tmp_path / 'plan.json', (corpus_basis('RELATED'),),
+        )
+
+        report = await run_corpus_apply(harness, ledger)
+
+        (record,) = ledger.run_records(plan.run_id)
+        row = only_outcome(ledger, report)
+        assert record.action_taken is HealAction.DETACH
+        assert record.after_child is not None
+        assert record.after_child.snapshot_id == row.after_child_snapshot_id
+        assert record.after_child.link_image() == row.planned.post_image
+
+    @pytest.mark.asyncio
+    async def test_a_completion_record_detach_reads_and_records_no_parent(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link(meta=COMPLETION_META)
+
+        report = await plan_then_apply(harness, ledger, tmp_path)
+
+        row = only_outcome(ledger, report)
+        assert row.planned.basis_source is BasisSource.COMPLETION_RECORD
+        assert row.state is ActionState.APPLIED
+        assert row.before_child_snapshot_id is not None
+        assert row.before_parent_snapshot_id is None
+        assert row.after_child_snapshot_id is not None
+
+    @pytest.mark.asyncio
+    async def test_a_stale_skip_records_the_before_state_that_showed_it(
+        self, harness, ledger, tmp_path,
+    ):
+        harness.seed_link()
+
+        report = await plan_then_apply(
+            harness, ledger, tmp_path, corpus_basis('RELATED'),
+            between=_edit_child_text(harness),
+        )
+
+        row = only_outcome(ledger, report)
+        assert row.state is ActionState.SKIPPED_STALE
+        assert row.before_child_snapshot_id is not None
+        stale = ledger.read_snapshot(row.before_child_snapshot_id)
+        assert stale.content == 'the child note, edited after the plan'
+        assert row.after_child_snapshot_id is None
+
+    @pytest.mark.asyncio
+    async def test_a_cap_skip_records_nothing(self, harness, ledger, tmp_path):
+        await run_corpus_plan(harness, ledger, tmp_path / 'plan.json', seed_sightings(harness, 26))
+
+        report = await run_corpus_apply(harness, ledger)
+
+        skipped = [row for row in executed_rows(ledger, report) if row.state is ActionState.SKIPPED_CAP]
+        assert len(skipped) == 1
+        (row,) = skipped
+        assert (
+            row.before_child_snapshot_id, row.before_parent_snapshot_id, row.after_child_snapshot_id,
+        ) == (None, None, None)
 
 
 class TestFailures:

@@ -27,22 +27,33 @@ suppression was off, and every unit test in the area was green.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shlex
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _flake_ledger_fakes import FakeLedgerTaskClient
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _serial_recovery_helpers import effective_worker_count
+from escalation.queue import EscalationQueue
 
+from orchestrator import flake_recorder
 from orchestrator import verify as verify_module
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.flake_ledger import FlakeVerdict
-from orchestrator.verify import VerifyResult, confirm_isolated_rerun_verdict
+from orchestrator.flake_debt_drain import run_drain_pass
+from orchestrator.flake_ledger import FlakeVerdict, ledger_db_path, read_occurrences
+from orchestrator.verify import VerifyResult, confirm_isolated_rerun_verdict, parse_pytest_failures
+from orchestrator.verify_runner import result_from_json, result_to_json
+
+pytestmark = pytest.mark.large
 
 #: The one probe test the isolated re-run is pointed at. It PASSES, so the
 #: only way the gate can answer anything but ``passes_in_isolation`` is if the
@@ -69,7 +80,7 @@ def _make_worktree(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _make_config(worktree: Path) -> OrchestratorConfig:
+def _make_config(worktree: Path, *, test_command: str | None = None) -> OrchestratorConfig:
     """A real OrchestratorConfig calibrated to the MERGE gate's own path.
 
     ``merge_verify_breadth='full'`` is load-bearing: it is the condition under
@@ -83,8 +94,11 @@ def _make_config(worktree: Path) -> OrchestratorConfig:
     the venv's bin off PATH so a target resolves its OWN environment, then
     overlays ``verify_env`` LAST — so putting this interpreter's bin back is
     the supported way to make the rendered bare ``pytest`` resolve.
+
+    *test_command*, where given, is the root test_command and outranks the
+    operational yaml's.
     """
-    return OrchestratorConfig(
+    config = OrchestratorConfig(
         project_root=worktree,
         max_concurrent_tasks=1,
         git=GitConfig(
@@ -100,6 +114,7 @@ def _make_config(worktree: Path) -> OrchestratorConfig:
             'PATH': f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}',
         },
     )
+    return config if test_command is None else config.model_copy(update={'test_command': test_command})
 
 
 def _module_config() -> ModuleConfig:
@@ -133,6 +148,20 @@ def _failing_result(*, node_id: str = PROBE_NODE_ID, kind: str = 'FAILED') -> Ve
     )
 
 
+@contextmanager
+def _seen_commands() -> Iterator[list[str]]:
+    """Every command verify runs inside the block, in order; each still runs for real."""
+    real_run_cmd = verify_module._run_cmd
+    seen: list[str] = []
+
+    async def spy(cmd, *args, **kwargs):
+        seen.append(cmd)
+        return await real_run_cmd(cmd, *args, **kwargs)
+
+    with patch.object(verify_module, '_run_cmd', spy):
+        yield seen
+
+
 def _write_worker_id_probe(worktree: Path) -> None:
     probe = worktree / WORKER_ID_PROBE_REL
     probe.parent.mkdir(parents=True, exist_ok=True)
@@ -162,17 +191,10 @@ def test_merge_gate_isolated_rerun_actually_runs_the_test(tmp_path):
     """
     worktree = _make_worktree(tmp_path)
     config = _make_config(worktree)
-    real_run_cmd = verify_module._run_cmd
-    seen: list[str] = []
-
-    async def spy(cmd, *args, **kwargs):
-        seen.append(cmd)
-        return await real_run_cmd(cmd, *args, **kwargs)
-
-    with patch.object(verify_module, '_run_cmd', spy):
+    with _seen_commands() as seen:
         suppression = asyncio.run(confirm_isolated_rerun_verdict(
             worktree, config, [_module_config()], _failing_result(),
-            call_site='merge_gate',
+            call_site='merge_gate', role='merge',
         ))
 
     pytest_argvs = [c for c in seen if 'pytest' in c]
@@ -192,8 +214,9 @@ def test_merge_gate_isolated_rerun_actually_runs_the_test(tmp_path):
 @pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 def test_merge_gate_rerun_that_only_errors_at_setup_is_unconfirmable(tmp_path):
-    """Under xdist this body runs and ``worker_id`` is ``'gw<N>'``; the re-run's
-    ``-p no:xdist`` unregisters the fixture, so it ERRORs at setup with
+    """Under xdist this body runs and ``worker_id`` is ``'gw<N>'``. This tree
+    configures no xdist, so the confirm takes the recovery form, whose
+    ``-p no:xdist`` unregisters the fixture: it ERRORs at setup with
     "fixture 'worker_id' not found".  MEASURED before task 3880:
     ``fails_in_isolation``.
     """
@@ -202,13 +225,44 @@ def test_merge_gate_rerun_that_only_errors_at_setup_is_unconfirmable(tmp_path):
     suppression = asyncio.run(confirm_isolated_rerun_verdict(
         tmp_path, _make_config(tmp_path), [_module_config()],
         _failing_result(node_id=WORKER_ID_PROBE_NODE_ID),
-        call_site='merge_gate',
+        call_site='merge_gate', role='merge',
     ))
 
     rendered = f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
     assert suppression.verdict is FlakeVerdict.unconfirmable, rendered
     assert (suppression.unconfirmable_reason or '').startswith('rerun_setup_errors_only:'), rendered
     assert suppression.test_ids == (WORKER_ID_PROBE_NODE_ID,), suppression.test_ids
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_merge_gate_confirms_a_worker_id_test_where_the_config_runs_xdist(tmp_path):
+    """Task 6650: the confirm's ``-n 0`` keeps xdist loaded, so ``worker_id`` resolves.
+
+    MEASURED RED before task 6650: ``unconfirmable``, reason
+    ``rerun_setup_errors_only:...``.
+    """
+    _write_worker_id_probe(tmp_path)
+    (tmp_path / 'pyproject.toml').write_text(
+        '[tool.pytest.ini_options]\naddopts = "-n auto --dist loadgroup"\n', encoding='utf-8',
+    )
+    with _seen_commands() as seen:
+        suppression = asyncio.run(confirm_isolated_rerun_verdict(
+            tmp_path, _make_config(tmp_path), [_module_config()],
+            _failing_result(node_id=WORKER_ID_PROBE_NODE_ID),
+            call_site='merge_gate', role='merge',
+        ))
+
+    pytest_argvs = [c for c in seen if 'pytest' in c]
+    assert pytest_argvs, f'no pytest command was ever run; commands seen: {seen}'
+    rendered = pytest_argvs[-1]
+    assert suppression.verdict is FlakeVerdict.passes_in_isolation, (
+        f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}\n'
+        f'the command it actually ran was: {rendered!r}'
+    )
+    tokens = shlex.split(rendered)
+    assert effective_worker_count(tokens) == '0', rendered
+    assert 'no:xdist' not in tokens, rendered
 
 
 @pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
@@ -225,7 +279,7 @@ def test_merge_gate_rerun_setup_error_reproduces_an_original_error(tmp_path, cap
         suppression = asyncio.run(confirm_isolated_rerun_verdict(
             tmp_path, _make_config(tmp_path), [_module_config()],
             _failing_result(node_id=module_relative_id, kind='ERROR'),
-            call_site='merge_gate',
+            call_site='merge_gate', role='merge',
         ))
 
     rendered = f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
@@ -249,14 +303,19 @@ def test_ok(p):
 '''
 
 
-def _loadgroup_detect_output(worktree: Path) -> str:
-    """Real ``-n 2 --dist loadgroup`` output of the grouped probe, failing because PROBE_FAIL is set."""
+def _detect_output(worktree: Path, *pytest_args: str) -> str:
+    """Real ``-q`` pytest output of *pytest_args* in *worktree*, failing because PROBE_FAIL is set.
+
+    The explicit ``--basetemp`` keeps the probe hermetic: it skips the xdist
+    controller's exit-time sweep of the host-shared ``/tmp/pytest-of-<user>``.
+    """
     env = {key: value for key, value in os.environ.items() if not key.startswith('PYTEST_')}
     env['PROBE_FAIL'] = '1'
     completed = subprocess.run(
         [
-            sys.executable, '-m', 'pytest', '-n', '2', '--dist', 'loadgroup', '-o', 'addopts=',
-            '-p', 'no:cacheprovider', '--rootdir', str(worktree), '-q', GROUPED_PROBE_REL,
+            sys.executable, '-m', 'pytest', '-o', 'addopts=',
+            '-p', 'no:cacheprovider', '--rootdir', str(worktree),
+            '--basetemp', str(worktree / '.probe-basetemp'), '-q', *pytest_args,
         ],
         cwd=worktree, env=env, capture_output=True, text=True, check=False,
     )
@@ -273,14 +332,15 @@ def test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids(tmp_
     """
     worktree = _make_worktree(tmp_path)
     (worktree / GROUPED_PROBE_REL).write_text(_GROUPED_PROBE, encoding='utf-8')
-    detect_output = _loadgroup_detect_output(worktree)
+    detect_output = _detect_output(worktree, '-n', '2', '--dist', 'loadgroup', GROUPED_PROBE_REL)
     assert '@probe_group' in detect_output, (
         f'xdist no longer suffixes loadgroup node ids as this test assumes:\n{detect_output}'
     )
     failing = replace(_failing_result(), test_output=detect_output)
 
     suppression = asyncio.run(confirm_isolated_rerun_verdict(
-        worktree, _make_config(worktree), [_module_config()], failing, call_site='merge_gate',
+        worktree, _make_config(worktree), [_module_config()], failing,
+        call_site='merge_gate', role='merge',
     ))
 
     assert suppression.verdict is FlakeVerdict.passes_in_isolation, (
@@ -289,3 +349,143 @@ def test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids(tmp_
     assert suppression.test_ids == (
         f'{GROUPED_PROBE_REL}::test_ok[1]', f'{GROUPED_PROBE_REL}::test_ok[a@b]',
     ), suppression.test_ids
+
+
+FLAKY_PROBE_REL = 'pkg/tests/test_flaky_probe.py'
+_FLAKY_PROBE = """\
+import os
+
+
+def test_flaky():
+    assert os.environ.get('PROBE_FAIL') != '1', 'PROBE_FAIL is set'
+"""
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_a_suppressed_reds_failure_text_reaches_its_deflake_task(tmp_path):
+    """The real failure text of a red the merge gate suppressed reaches the de-flake task.
+
+    One join from real pytest output through ``apply_merge_flake_suppression``, the
+    runner wire, the dispatcher's recorder and one drain pass.  The detect run is
+    pytest's own ``-q`` output, whose short summary trims the reason to the terminal
+    width, so the expected first line is whatever the parse gives, compared verbatim.
+    The failing source line, which pytest prints on the FAILURES section's ``>`` line
+    and not as the first line, reaches the task and the row through the report.
+    """
+    worktree = tmp_path / 'worktree'
+    worktree.mkdir()
+    (worktree / FLAKY_PROBE_REL).parent.mkdir(parents=True)
+    (worktree / FLAKY_PROBE_REL).write_text(_FLAKY_PROBE, encoding='utf-8')
+    detect_output = _detect_output(worktree, FLAKY_PROBE_REL)
+    (expected,) = parse_pytest_failures(detect_output)
+    assert expected.first_line.startswith('AssertionError: PROBE_FAIL'), detect_output
+    failing = replace(_failing_result(), test_output=detect_output)
+
+    suppressed = asyncio.run(verify_module.apply_merge_flake_suppression(
+        failing, worktree=worktree, config=_make_config(worktree),
+        module_configs=[_module_config()],
+    ))
+    wired = result_from_json(result_to_json(suppressed))
+    suppression = wired.flake_suppression
+    assert suppression is not None
+    assert suppression.verdict == FlakeVerdict.passes_in_isolation, (
+        f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
+    )
+
+    project_root = tmp_path / 'dispatcher'
+    project_root.mkdir()
+    merge_sha = 'a' * 40
+    client = FakeLedgerTaskClient()
+
+    async def record_and_drain() -> None:
+        await flake_recorder.record_merge_flake_suppression(
+            wired, project_root=project_root, project_id='dark_factory',
+            merge_sha=merge_sha, task_id='6869',
+        )
+        await run_drain_pass(
+            ledger_db_path(project_root), 'dark_factory', task_client=client, git=None,
+            escalation_queue=EscalationQueue(project_root / 'queue'),
+        )
+
+    asyncio.run(record_and_drain())
+
+    (block,) = client.submit_calls
+    assert f'failed: {expected.first_line}' in block['description'], block['description']
+    (row,) = [
+        r for r in read_occurrences(ledger_db_path(project_root))
+        if r.call_site == 'merge_gate'
+    ]
+    assert row.test_id == expected.node_id
+    evidence = json.loads(row.detail)['evidence']
+    assert (evidence['kind'], evidence['first_line']) == ('failed', expected.first_line)
+    failing_source = "assert os.environ.get('PROBE_FAIL') != '1'"
+    assert f'>       {failing_source}' in detect_output, detect_output
+    assert failing_source in block['description'], block['description']
+    assert failing_source in evidence['report'], evidence['report']
+
+
+ROOT_PROBE_REL = 'tests/test_root_probe.py'
+ROOT_PROBE_NODE_ID = f'{ROOT_PROBE_REL}::test_ok'
+
+
+def _confirm_module_less_root_probe(tmp_path: Path) -> tuple[list[str], str]:
+    """Re-run a passing root probe for a project with no module configs; return its tokens and argv.
+
+    The project's root test_command is a bare ``pytest``. The verdict must be
+    ``passes_in_isolation``; its failure message names the commands seen.
+    """
+    probe = tmp_path / ROOT_PROBE_REL
+    probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.write_text('def test_ok():\n    assert True\n', encoding='utf-8')
+    config = _make_config(tmp_path, test_command='pytest')
+    with _seen_commands() as seen:
+        suppression = asyncio.run(confirm_isolated_rerun_verdict(
+            tmp_path, config, [], _failing_result(node_id=ROOT_PROBE_NODE_ID),
+            call_site='merge_gate', role='merge',
+        ))
+
+    pytest_argvs = [c for c in seen if 'pytest' in c]
+    rendered = pytest_argvs[-1] if pytest_argvs else ''
+    assert suppression.verdict is FlakeVerdict.passes_in_isolation, (
+        f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}\n'
+        f'commands seen: {seen}'
+    )
+    tokens = shlex.split(rendered)
+    assert ROOT_PROBE_NODE_ID in tokens, rendered
+    return tokens, rendered
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_merge_gate_reruns_a_module_less_projects_failure_from_the_worktree_root(tmp_path):
+    """A project with no module configs re-runs its root ``pytest``, scoped to the failure.
+
+    MEASURED RED before task 8410: ``unconfirmable``, reason
+    ``node_ids_unmapped_to_subproject``, with no re-run.
+    """
+    tokens, rendered = _confirm_module_less_root_probe(tmp_path)
+
+    assert tokens[tokens.index('--timeout') + 1].isdigit(), rendered
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_merge_gate_reruns_a_failure_where_pytest_timeout_is_not_loaded(tmp_path):
+    """A re-run where pytest-timeout is blocked carries no ``--timeout``.
+
+    The root addopts ``-p no:timeout`` stand in for scp's, sc's and si's
+    plugin-less venvs inside dark-factory's own: the serial form re-supplies
+    them, so the plugin really is unloaded. MEASURED RED before task 8410's
+    review fix: ``unconfirmable``, reason
+    ``rerun_command_rejected:pytest_usage_error``, from the argv
+    ``pytest -p no:xdist -o 'addopts=-p no:timeout' --timeout 300 --junitxml
+    <path> tests/test_root_probe.py::test_ok``.
+    """
+    (tmp_path / 'pyproject.toml').write_text(
+        '[tool.pytest.ini_options]\naddopts = "-p no:timeout"\n', encoding='utf-8',
+    )
+
+    tokens, rendered = _confirm_module_less_root_probe(tmp_path)
+
+    assert '--timeout' not in tokens, rendered

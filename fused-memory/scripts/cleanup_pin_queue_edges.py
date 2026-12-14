@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -76,6 +77,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
+    asserts_override_absence,
+)
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 logger = logging.getLogger('cleanup_pin_queue_edges')
@@ -101,20 +105,6 @@ _AUDIT_PREFIXES = (
 # pseudo-fact is inert, a wrongly-retired true fact is not.
 _REORDER_NOISE_RE = re.compile(
     r'(?:reordered with|pinned (?:before|after)).*pin queue', re.I | re.S
-)
-
-# Terminal-event assertions: an edge saying an override was CLEARED, or that a
-# task is ABSENT from the queue, states something that is true and STAYS true.
-# The subject's absence from the live overrides table is the very fact such an
-# edge asserts, so the "task absent => stale" rule inverts on it and would
-# retire a correct record. This is the over-match defect already filed as task
-# 4074; reify carries a live specimen (edge 0d3eb1e7, 'All priority overrides
-# for task 4880 have been cleared.', from episode 'Cleared all priority
-# override(s) for task 4880'). Checked BEFORE any staleness classification.
-_TERMINAL_ASSERTION_RE = re.compile(
-    r'\b(?:cleared|clearing|absence|absent|removed|unpinned|no longer|'
-    r'not (?:in|present|pinned))\b',
-    re.I,
 )
 
 # A pin_order value asserted in the edge's own fact text.
@@ -228,8 +218,8 @@ def scan(graph: Any, live: dict[str, dict]) -> list[dict[str, Any]]:
     for c in candidates.values():
         fact = c['fact']
 
-        # Never retire a terminal-event assertion — see _TERMINAL_ASSERTION_RE.
-        if _TERMINAL_ASSERTION_RE.search(fact):
+        # Never retire a terminal-event assertion — see asserts_override_absence.
+        if asserts_override_absence(fact):
             continue
 
         ids = set(_TASK_REF_RE.findall(fact))
@@ -365,7 +355,7 @@ async def apply_cleanup(
 
 def connect_graph(args: argparse.Namespace) -> Any:
     """Open the falkordb graph handle for ``args.project_id``."""
-    from falkordb import FalkorDB  # noqa: PLC0415
+    from falkordb import FalkorDB
 
     return FalkorDB(host=args.falkor_host, port=args.falkor_port).select_graph(args.project_id)
 
@@ -430,18 +420,16 @@ def main() -> int:
     args = parser.parse_args()
 
     async def _run_live() -> int:
-        memory = None
-        if args.apply:
-            from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-            from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+        async with contextlib.AsyncExitStack() as stack:
+            memory = None
+            if args.apply:
+                from fused_memory.config.schema import FusedMemoryConfig
+                from fused_memory.maintenance._utils import maintenance_service
 
-            memory = MemoryService(FusedMemoryConfig())
-            await memory.initialize()
-        try:
+                _, memory = await stack.enter_async_context(
+                    maintenance_service(config=FusedMemoryConfig()),
+                )
             report = await run(args, memory=memory)
-        finally:
-            if memory is not None and hasattr(memory, 'close'):
-                await memory.close()
         print(json.dumps(report, indent=2, default=str))
         print(
             f'\n{"[DRY RUN] " if report["dry_run"] else ""}'

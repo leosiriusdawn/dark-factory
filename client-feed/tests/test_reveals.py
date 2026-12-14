@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from _git_repo import Repo, make_repo, path_with_git_killed_on
 from _in_dir import request_reveals, write_engagement
-from _stores import RunsDb, TasksDb
+from _stores import EscalationQueueDir, RunsDb, TasksDb
 
 from client_feed.contract import (
     ENGAGEMENT_FILENAME,
@@ -33,6 +33,8 @@ from client_feed.feed_io import CURSOR_FILENAME, Cursor, OutDir, read_feed_lines
 from client_feed.policy import Policy
 from client_feed.publisher import PassReport, run_pass
 from client_feed.validate import validate_out_dir
+
+pytestmark = pytest.mark.medium
 
 PROJECT = 'acme'
 BASE = datetime(2026, 10, 22, 10, 0, tzinfo=UTC)
@@ -85,6 +87,7 @@ def make_project(
     repo.commit('c1', when=at(0))
     TasksDb.create(repo.root)
     RunsDb.create(repo.root)
+    EscalationQueueDir.create(repo.root)
     out_dir = tmp_path / 'out'
     out_dir.mkdir()
     policy = Policy.model_validate(

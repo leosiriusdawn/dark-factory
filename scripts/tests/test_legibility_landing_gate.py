@@ -18,6 +18,8 @@ from legibility import config, landing_gate
 
 from df_pytest_isolation import read_leaked_pid, wait_pid_gone
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 GateStatus = landing_gate.GateStatus
 
 

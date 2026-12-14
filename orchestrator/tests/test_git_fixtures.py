@@ -4,6 +4,7 @@ from a freshly built one, to porcelain AND plumbing, and costs one git spawn.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -11,9 +12,19 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from _git_fixtures import README_SEED, RepoSeed, RepoTemplates, build_repo, seed_repo
+from _git_fixtures import (
+    README_SEED,
+    SEED_REPO_MAX_GIT_SPAWNS,
+    RepoSeed,
+    RepoTemplates,
+    build_repo,
+    copy_repo,
+    seed_repo,
+)
 from _orch_helpers import git_env_with_ceiling
 from _workflow_helpers import _init_git_repo, _init_repo, _init_transcript_repo
+
+pytestmark = pytest.mark.medium
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -31,7 +42,7 @@ def _out(repo: Path, *args: str) -> str:
 
 def _worktree_files(repo: Path) -> dict[str, str]:
     return {
-        path.relative_to(repo).as_posix(): path.read_text()
+        path.relative_to(repo).as_posix(): path.read_bytes().decode('utf-8')
         for path in repo.rglob('*')
         if path.is_file() and '.git' not in path.relative_to(repo).parts
     }
@@ -156,6 +167,107 @@ def test_distinct_seeds_get_distinct_contents(
     assert _out(readme, 'log', '-1', '--format=%s') == 'Initial commit'
 
 
+def _write_workspace_tree(src: Path) -> dict[str, str]:
+    contents = {
+        'Cargo.toml': '[workspace]\nmembers = ["crate_a", "crate_b"]\n',
+        'crate_a/src/lib.rs': '// crate a — the first member\npub fn a() {}\n',
+        'crate_b/Cargo.toml': '[package]\nname = "crate_b"\n',
+    }
+    for relpath, text in contents.items():
+        target = src / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding='utf-8')
+    return contents
+
+
+def test_a_tree_seed_commits_every_file_under_the_directory(
+    templates: RepoTemplates, tmp_path: Path,
+) -> None:
+    src = tmp_path / 'src'
+    contents = {**_write_workspace_tree(src), 'dos.txt': 'one\r\ntwo\r\n'}
+    (src / 'dos.txt').write_bytes(b'one\r\ntwo\r\n')
+    seed = RepoSeed.from_tree(src, 'initial workspace')
+
+    repo = templates.seed(tmp_path / 'repo', seed)
+
+    assert _worktree_files(repo) == contents
+    assert _tracked_paths(repo) == set(contents)
+    assert _out(repo, 'log', '-1', '--format=%s') == 'initial workspace'
+
+
+def test_tree_seeds_of_one_directory_are_equal(tmp_path: Path) -> None:
+    src = tmp_path / 'src'
+    _write_workspace_tree(src)
+
+    first = RepoSeed.from_tree(src, 'initial workspace')
+    second = RepoSeed.from_tree(src, 'initial workspace')
+
+    assert first == second
+    assert hash(first) == hash(second)
+
+
+def test_a_tree_seed_keeps_line_endings(tmp_path: Path) -> None:
+    src = tmp_path / 'src'
+    _write_workspace_tree(src)
+    (src / 'dos.txt').write_bytes(b'one\r\ntwo\r\n')
+
+    assert dict(RepoSeed.from_tree(src, 'm').files)['dos.txt'] == 'one\r\ntwo\r\n'
+
+
+def test_an_empty_tree_is_rejected(tmp_path: Path) -> None:
+    src = tmp_path / 'empty'
+    src.mkdir()
+
+    with pytest.raises(ValueError, match='at least one file'):
+        RepoSeed.from_tree(src, 'm')
+
+
+@pytest.mark.parametrize('make_root', [
+    pytest.param(lambda root: None, id='missing'),
+    pytest.param(lambda root: root.write_text('not a tree\n', encoding='utf-8'), id='a-file'),
+])
+def test_a_missing_tree_is_rejected_by_path(
+    make_root: Callable[[Path], object], tmp_path: Path,
+) -> None:
+    root = tmp_path / 'atomic_train'
+    make_root(root)
+
+    with pytest.raises(ValueError, match=re.escape(str(root))):
+        RepoSeed.from_tree(root, 'm')
+
+
+def test_a_tree_symlink_is_rejected_by_path(tmp_path: Path) -> None:
+    src = tmp_path / 'src'
+    _write_workspace_tree(src)
+    link = src / 'link.toml'
+    link.symlink_to(src / 'Cargo.toml')
+
+    with pytest.raises(ValueError, match=re.escape(str(link))):
+        RepoSeed.from_tree(src, 'm')
+
+
+def test_a_tree_executable_is_rejected_by_path(tmp_path: Path) -> None:
+    src = tmp_path / 'src'
+    _write_workspace_tree(src)
+    script = src / 'bin' / 'run.sh'
+    script.parent.mkdir()
+    script.write_text('#!/bin/sh\n', encoding='utf-8')
+    script.chmod(0o755)
+
+    with pytest.raises(ValueError, match=re.escape(str(script))):
+        RepoSeed.from_tree(src, 'm')
+
+
+def test_a_tree_binary_file_is_rejected_by_path(tmp_path: Path) -> None:
+    src = tmp_path / 'src'
+    _write_workspace_tree(src)
+    blob = src / 'blob.bin'
+    blob.write_bytes(b'\xff\xfe\x00')
+
+    with pytest.raises(ValueError, match=re.escape(str(blob))):
+        RepoSeed.from_tree(src, 'm')
+
+
 def test_a_non_empty_destination_commits_its_existing_files(
     templates: RepoTemplates, tmp_path: Path,
 ) -> None:
@@ -196,6 +308,73 @@ def test_a_non_empty_destination_costs_a_full_build(
 
     assert full_build_cost > 1
     assert in_place_cost == full_build_cost
+
+
+def test_seed_repo_max_git_spawns_is_the_costliest_seed_path(
+    templates: RepoTemplates, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    populated = tmp_path / 'populated'
+    populated.mkdir()
+    (populated / 'extra.txt').write_text('already here\n')
+    log = _install_git_spawn_counter(monkeypatch, tmp_path / 'shim')
+
+    costs: dict[str, int] = {}
+    for seed_path, dest in (
+        ('cold copy', tmp_path / 'cold'),
+        ('warm copy', tmp_path / 'warm'),
+        ('in place', populated),
+    ):
+        before = _spawns(log)
+        templates.seed(dest, README_SEED)
+        costs[seed_path] = _spawns(log) - before
+
+    assert max(costs.values()) == SEED_REPO_MAX_GIT_SPAWNS, costs
+    assert costs['cold copy'] == SEED_REPO_MAX_GIT_SPAWNS, costs
+
+
+def test_copy_repo_carries_untracked_files_and_is_stat_clean_to_plumbing(
+    templates: RepoTemplates, tmp_path: Path,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    notes = source / 'scratch' / 'notes.txt'
+    notes.parent.mkdir()
+    notes.write_text('untracked\n')
+
+    copy = copy_repo(source, tmp_path / 'copy')
+
+    assert copy == tmp_path / 'copy'
+    assert _out(copy, 'rev-parse', 'HEAD') == _out(source, 'rev-parse', 'HEAD')
+    copied_notes = copy / 'scratch' / 'notes.txt'
+    assert copied_notes.read_text() == 'untracked\n'
+    assert _git(copy, 'diff-files', '--quiet').returncode == 0
+    assert _git(copy, 'diff-index', '--quiet', 'HEAD').returncode == 0
+    copied_notes.write_text('changed in the copy\n')
+    assert notes.read_text() == 'untracked\n'
+
+
+def test_copy_repo_costs_exactly_one_git_spawn(
+    templates: RepoTemplates, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    log = _install_git_spawn_counter(monkeypatch, tmp_path / 'shim')
+
+    copy_repo(source, tmp_path / 'copy')
+
+    assert _spawns(log) == 1
+
+
+def test_copy_repo_refuses_a_non_empty_destination(
+    templates: RepoTemplates, tmp_path: Path,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    dest = tmp_path / 'occupied'
+    dest.mkdir()
+    (dest / 'resident.txt').write_text('already here\n')
+
+    with pytest.raises(ValueError, match=re.escape(str(dest))):
+        copy_repo(source, dest)
+
+    assert sorted(path.name for path in dest.iterdir()) == ['resident.txt']
 
 
 def test_seed_repo_uses_the_session_templates(tmp_path: Path) -> None:

@@ -256,7 +256,7 @@ class TestExitCode:
 
 
 @pytest.fixture
-def wiring(monkeypatch):
+def wiring(monkeypatch, tmp_path, stub_maintenance_backends):
     """Stand in for the three live constructions ``main()`` makes.
 
     ``_run_live`` imports each one INSIDE the function, so patching the
@@ -267,7 +267,7 @@ def wiring(monkeypatch):
     lockstep with the script's construction order, and subclassing TestMain to
     inherit it would re-run every one of its tests under a second name.
     """
-    seen: dict[str, Any] = {'closed': []}
+    seen: dict[str, Any] = {'closed': [], 'configured_data_dir': tmp_path / 'configured-recon'}
 
     class FakeJournal:
         def __init__(self, data_dir):
@@ -281,7 +281,7 @@ def wiring(monkeypatch):
             seen['closed'].append('journal')
 
     class FakeMemory:
-        def __init__(self, config):
+        def __init__(self, config, **_collaborators):
             seen['memory_config'] = config
 
         async def initialize(self):
@@ -291,11 +291,12 @@ def wiring(monkeypatch):
             seen['closed'].append('memory')
 
     class FakeConfig:
-        reconciliation = SimpleNamespace(data_dir='/configured/recon')
+        reconciliation = SimpleNamespace(data_dir=str(seen['configured_data_dir']))
+        taskmaster = None
 
     monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', FakeConfig)
     monkeypatch.setattr(
-        'fused_memory.reconciliation.journal.ReconciliationJournal', FakeJournal
+        'fused_memory.recon_state.journal.ReconciliationJournal', FakeJournal
     )
     monkeypatch.setattr(
         'fused_memory.services.memory_service.MemoryService', FakeMemory
@@ -345,7 +346,7 @@ class TestMain:
 
         assert _mod.main() == 0
 
-        assert wiring['data_dir'] == Path('/configured/recon')
+        assert wiring['data_dir'] == wiring['configured_data_dir']
         capsys.readouterr()
 
     def test_teardown_closes_memory_then_journal(self, monkeypatch, wiring, capsys):
@@ -389,13 +390,13 @@ class TestMainStartupFailures:
         self, monkeypatch, wiring, capsys
     ):
         class ExplodingMemory:
-            def __init__(self, config):
+            def __init__(self, config, **_collaborators):
                 wiring['memory_config'] = config
 
             async def initialize(self):
                 raise RuntimeError('qdrant connect refused')
 
-            async def close(self):  # pragma: no cover - must never be reached
+            async def close(self):
                 wiring['closed'].append('memory')
 
         # A later setattr wins over the fixture's.
@@ -415,9 +416,10 @@ class TestMainStartupFailures:
         assert outcome['hint']
 
         # The leak the finding names: the already-initialized journal WAS
-        # closed. ``memory`` is absent because it never finished initializing —
-        # a half-constructed backend is what close() would have to guess about.
-        assert wiring['closed'] == ['journal']
+        # closed. The half-opened memory is closed first, by the shared close
+        # in maintenance_service, before the script's own finally closes the
+        # journal.
+        assert wiring['closed'] == ['memory', 'journal']
 
     def test_journal_initialize_failure_reports_json_and_never_constructs_the_memory_service(
         self, monkeypatch, wiring, capsys
@@ -436,7 +438,7 @@ class TestMainStartupFailures:
                 wiring['closed'].append('journal')
 
         monkeypatch.setattr(
-            'fused_memory.reconciliation.journal.ReconciliationJournal',
+            'fused_memory.recon_state.journal.ReconciliationJournal',
             ExplodingJournal,
         )
         monkeypatch.setattr(sys, 'argv', ['repair_recon_citation', *_REQUIRED])
@@ -472,7 +474,7 @@ class TestMainStartupFailures:
                 raise RuntimeError('close failed too')
 
         monkeypatch.setattr(
-            'fused_memory.reconciliation.journal.ReconciliationJournal',
+            'fused_memory.recon_state.journal.ReconciliationJournal',
             ExplodingJournal,
         )
         monkeypatch.setattr(sys, 'argv', ['repair_recon_citation', *_REQUIRED])
@@ -520,7 +522,7 @@ class TestMainStartupFailures:
         """The structured startup error goes through the same ``status``-keyed
         contract as every other refusal, not a bespoke exit path."""
         class ExplodingMemory:
-            def __init__(self, config):
+            def __init__(self, config, **_collaborators):
                 pass
 
             async def initialize(self):

@@ -3,7 +3,8 @@ heartbeat producer (task 2395, α of the fleet-redeploy PRD).
 
 Covers the pure module functions in isolation (no Harness required):
   - ``DEFAULT_FLEET_DIR`` / ``resolve_fleet_dir`` — fleet-common directory resolution.
-  - ``build_heartbeat_payload`` — the eight-field on-disk payload shape.
+  - ``build_heartbeat_payload`` — the nine-field on-disk payload shape.
+  - ``verify_host_benches`` — the benched verify hosts the payload carries.
   - ``write_heartbeat`` — the atomic tmp-file + os.replace writer.
 
 This is the SAME module the future reader (γ drain gate, ε --report) will
@@ -21,6 +22,7 @@ from orchestrator.fleet_heartbeat import (
     DEFAULT_FLEET_DIR,
     build_heartbeat_payload,
     resolve_fleet_dir,
+    verify_host_benches,
     write_heartbeat,
 )
 
@@ -73,10 +75,10 @@ class TestResolveFleetDir:
 
 
 class TestBuildHeartbeatPayload:
-    """build_heartbeat_payload(...) — the eight-field on-disk payload shape."""
+    """build_heartbeat_payload(...) — the nine-field on-disk payload shape."""
 
-    def test_returns_exactly_eight_fields_with_type_fidelity(self):
-        """Payload has the five legacy fields plus drain/verifies_in_flight/deployed_sha, values/types preserved."""
+    def test_returns_exactly_nine_fields_with_type_fidelity(self):
+        """The five legacy fields plus drain/verifies_in_flight/deployed_sha/verify_host_benches, values/types preserved."""
         payload = build_heartbeat_payload(
             unit='orchestrator-reify.service',
             merge_idle=True,
@@ -86,11 +88,12 @@ class TestBuildHeartbeatPayload:
             drain=None,
             verifies_in_flight=[],
             deployed_sha=None,
+            verify_host_benches=[],
         )
 
         assert list(payload) == [
             'unit', 'merge_idle', 'depth', 'queue_empty', 'ts_epoch',
-            'drain', 'verifies_in_flight', 'deployed_sha',
+            'drain', 'verifies_in_flight', 'deployed_sha', 'verify_host_benches',
         ]
         assert payload['unit'] == 'orchestrator-reify.service'
         assert isinstance(payload['unit'], str)
@@ -105,6 +108,7 @@ class TestBuildHeartbeatPayload:
         assert payload['drain'] is None
         assert payload['verifies_in_flight'] == []
         assert payload['deployed_sha'] is None
+        assert payload['verify_host_benches'] == []
 
     def test_deployed_sha_carries_the_running_code_and_its_flags(self):
         """Task 6565: the unit's code sha and both flags reach the heartbeat as given."""
@@ -120,6 +124,7 @@ class TestBuildHeartbeatPayload:
             drain=None,
             verifies_in_flight=[],
             deployed_sha=deployed.to_wire(),
+            verify_host_benches=[],
         )
 
         assert payload['deployed_sha'] == {
@@ -143,6 +148,7 @@ class TestBuildHeartbeatPayload:
             drain=drain,
             verifies_in_flight=[verify],
             deployed_sha=None,
+            verify_host_benches=[],
         )
 
         assert payload == {
@@ -154,8 +160,75 @@ class TestBuildHeartbeatPayload:
             'drain': drain,
             'verifies_in_flight': [verify],
             'deployed_sha': None,
+            'verify_host_benches': [],
         }
         assert json.loads(json.dumps(payload)) == payload
+
+
+    def test_verify_host_benches_are_written_as_a_copy(self):
+        """Task 9050: the benched verify hosts reach the heartbeat, decoupled from the caller's list."""
+        bench = dict(_POWER_BENCH)
+        benches = [bench]
+        payload = build_heartbeat_payload(
+            unit='orchestrator-dark-factory.service',
+            merge_idle=True,
+            depth=0,
+            queue_empty=True,
+            ts_epoch=1.0,
+            drain=None,
+            verifies_in_flight=[],
+            deployed_sha=None,
+            verify_host_benches=benches,
+        )
+        benches.append({'host': 'other'})
+        bench['reason'] = 'changed'
+
+        assert payload['verify_host_benches'] == [_POWER_BENCH]
+        assert json.loads(json.dumps(payload))['verify_host_benches'] == [_POWER_BENCH]
+
+
+# ---------------------------------------------------------------------------
+# verify_host_benches
+# ---------------------------------------------------------------------------
+
+_POWER_BENCH = {
+    'host': 'leo-laptop', 'quarantine_class': 'power', 'kind': 'power',
+    'reason': 'battery BAT1 Discharging 30%: discharging below the floor', 'unavailable_since': 100.0,
+}
+
+
+def _host_row(name: str, *, quarantined: bool, **fields: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        'name': name, 'is_local': name == 'local', 'slot_state': 'free', 'quarantined': quarantined,
+        'quarantine_class': None, 'unavailable_since': None, 'unavailable_secs': None,
+        'streak': None, 'reason': None, 'kind': None, 'sticky': None, 'identity': None,
+        'task_held_by': None,
+    }
+    return {**row, **fields}
+
+
+class TestVerifyHostBenches:
+    """verify_host_benches(rows) — the quarantined rows of HostQuarantine.host_states."""
+
+    def test_projects_only_quarantined_rows_in_input_order(self):
+        rows = [
+            _host_row('local', quarantined=False),
+            _host_row(
+                'leo-laptop', quarantined=True, quarantine_class='power', kind='power',
+                reason=_POWER_BENCH['reason'], unavailable_since=100.0, streak=3,
+            ),
+            _host_row('free-desktop', quarantined=False),
+            _host_row('desktop', quarantined=True, quarantine_class='divergence'),
+        ]
+
+        assert verify_host_benches(rows) == [
+            _POWER_BENCH,
+            {'host': 'desktop', 'quarantine_class': 'divergence', 'kind': None,
+             'reason': None, 'unavailable_since': None},
+        ]
+
+    def test_no_rows_is_no_benches(self):
+        assert verify_host_benches([]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +251,7 @@ class TestWriteHeartbeat:
             drain=None,
             verifies_in_flight=[],
             deployed_sha=None,
+            verify_host_benches=[],
         )
 
         result = write_heartbeat(fleet_dir, 'orchestrator-reify.service', payload)
@@ -199,6 +273,7 @@ class TestWriteHeartbeat:
             drain=None,
             verifies_in_flight=[],
             deployed_sha=None,
+            verify_host_benches=[],
         )
 
         result = write_heartbeat(tmp_path, 'orchestrator-dark-factory.service', payload)
@@ -216,6 +291,7 @@ class TestWriteHeartbeat:
             drain=None,
             verifies_in_flight=[],
             deployed_sha=None,
+            verify_host_benches=[],
         )
 
         write_heartbeat(tmp_path, 'orchestrator-reify.service', payload)
@@ -234,6 +310,7 @@ class TestWriteHeartbeat:
             drain=None,
             verifies_in_flight=[],
             deployed_sha=None,
+            verify_host_benches=[],
         )
 
         result = write_heartbeat(tmp_path, 'orchestrator-reify.service', payload)
@@ -292,6 +369,7 @@ class TestMalformedUnitIsRefused:
             drain=None,
             verifies_in_flight=[],
             deployed_sha=None,
+            verify_host_benches=[],
         )
 
     def test_empty_unit_raises_and_writes_nothing(self, tmp_path):

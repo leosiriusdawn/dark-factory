@@ -19,7 +19,7 @@ import pytest_asyncio
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.write_journal import WriteJournal
 
 _PROJECT_ID = 'dark_factory'

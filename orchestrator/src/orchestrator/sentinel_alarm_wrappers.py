@@ -4,7 +4,8 @@
 
 Some detectors file a monitor alarm against a synthetic sentinel task id
 (``recovery_emission.RECOVERY_VETO_STREAK_SENTINEL_PREFIX``,
-``zero_progress_requeue.ZERO_PROGRESS_SENTINEL_PREFIX``).  The auto-watcher
+``zero_progress_requeue.ZERO_PROGRESS_SENTINEL_PREFIX``,
+``progress_age.PROGRESS_STALL_SENTINEL_PREFIX``).  The auto-watcher
 may cluster those alarms into L2 WRAPPERS whose task_id and category an LLM
 chose.  When a detector stands its alarm down, it must stand those wrappers
 down too, or a stale blocking L2 outlives the condition it reports.
@@ -59,7 +60,7 @@ def discharge_sentinel_wrappers(
     """
     discharged = 0
     try:
-        from escalation.declared_pins import (  # noqa: PLC0415 — optional dep
+        from escalation.declared_pins import (  # optional dep
             blocking_pin_declarations,
         )
 
@@ -71,9 +72,11 @@ def discharge_sentinel_wrappers(
                 continue
             if blocking_pin_declarations([wrapper, *members]):
                 continue
-            escalation_queue.resolve(wrapper.id, resolution, resolved_by=alarm_role)
+            escalation_queue.resolve(
+                wrapper.id, resolution, resolved_by=alarm_role, resolution_class='benign',
+            )
             discharged += 1
-    except Exception as exc:  # noqa: BLE001 — fail-open backstop
+    except Exception as exc:  # fail-open backstop
         logger.warning(
             '%s wrappers for %s could not be discharged (non-fatal): %s',
             alarm_role, sentinel, exc,

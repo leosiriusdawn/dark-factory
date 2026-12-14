@@ -37,11 +37,15 @@ Design highlights
   journal, not just the malformed one.
 * Keyed by ``request_id`` so ``record()`` is idempotent on redispatch (updates
   in place) and ``remove()`` is O(1) on terminal.
+* Admission happens at the queue's put (``JournaledMergeQueue``, task 4839),
+  not at lane buffering, and the store owns the terminal removal
+  (``MergeQueueStore.admit``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 from dataclasses import asdict, dataclass, fields
@@ -51,11 +55,16 @@ from typing import TYPE_CHECKING, Any
 from shared import safe_io
 from shared.safe_io import load_json_or_warn
 
+from orchestrator.event_store import EventType
+from orchestrator.merge_lane.intake import normalize_lane
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     InFlightMergeRegistry,
+    MergeOutcome,
     MergeRequest,
+    OperatorMergeCancel,
     QueuedBranch,
+    TerminalOutcomeRecord,
     WaiterRecord,
 )
 from orchestrator.module_charter import derive_modules
@@ -64,8 +73,75 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.merge_lane.landed_outbox import LandedRow
 
 logger = logging.getLogger('orchestrator.merge_lane')
+
+
+# ---------------------------------------------------------------------------
+# Survival policy: which settled requests the journal keeps for the next start
+# ---------------------------------------------------------------------------
+
+
+MERGE_WORKER_SHUTDOWN_REASON = 'Merge worker shutting down'
+"""The reason :func:`is_merge_worker_shutdown` matches."""
+
+
+def is_merge_worker_shutdown(outcome: MergeOutcome) -> bool:
+    """Whether *outcome* is the merge worker's graceful-stop / crash outcome.
+
+    stop() and the _merger_loop finally block resolve a still-live request with
+    it. Such a request comes back on the next start; see :func:`survives_restart`.
+    """
+    return outcome.status == 'blocked' and outcome.reason == MERGE_WORKER_SHUTDOWN_REASON
+
+
+def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether *result* was resolved with :func:`is_merge_worker_shutdown`'s outcome.
+
+    A pending, cancelled or exception-set Future was not.
+    """
+    if not result.done() or result.cancelled() or result.exception() is not None:
+        return False
+    return is_merge_worker_shutdown(result.result())
+
+
+def cancelled_by_operator(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether *result* was cancelled with an :class:`OperatorMergeCancel` message.
+
+    A cancelled Future's ``result()`` raises a ``CancelledError`` carrying the
+    message ``cancel()`` was given.
+    """
+    if not result.cancelled():
+        return False
+    try:
+        result.result()
+    except asyncio.CancelledError as error:
+        return OperatorMergeCancel.carried_by(error) is not None
+    return False
+
+
+def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether the request settled through *result* comes back on the next start.
+
+    It does when *result* was :func:`resolved_with_shutdown`, or cancelled by
+    anything but an operator (a shutdown cancels a waiter bare): its branch is
+    still live, so the durable journal keeps it and the next start restores it.
+
+    Every other terminal does not. An operator's cancel
+    (:func:`cancelled_by_operator`) abandons the merge, so the journal drops
+    it rather than replay it at the next start.  Nor does a ``done``,
+    ``superseded`` or other ``blocked`` outcome (drop-guard, ENOSPC, merge
+    conflict, merger error, verification error, chain-generation bound), or
+    an exception. Those failures are deterministic, so keeping them would
+    retry them on every restart and grow ``merge_queue.json`` without bound.
+    A Future still pending has settled nothing and does not count. A true
+    process crash never asks: the journal entry recorded at admission simply
+    stays.
+    """
+    if result.cancelled():
+        return not cancelled_by_operator(result)
+    return resolved_with_shutdown(result)
 
 
 # ---------------------------------------------------------------------------
@@ -171,10 +247,78 @@ class MergeQueueStore:
         # the file — they just update the cache and write it out atomically.
         # This keeps blocking I/O off the hot merge-drain path (suggestion 3).
         self._cache: dict[str, Any] = self._load_raw()
+        # Each admitted, unsettled request_id -> the result Future that owns
+        # its record: the one admitted under that id most recently.  One map
+        # per journal, so the harness's queue and the worker's intake share it.
+        self._record_owners: dict[str, asyncio.Future[MergeOutcome]] = {}
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def admit(self, req: MergeRequest) -> None:
+        """Journal *req* as accepted by the lane, and remove it at its final terminal.
+
+        ``req.result`` becomes the owner of the id's record: when the owner
+        settles, the record is removed unless the request
+        :func:`survives_restart`.  A Future admitted earlier under the same
+        id is displaced and settles without touching the record, so a
+        resubmission (a recovered request whose crashed worker never settled
+        the original Future) owns the record it re-recorded.  Idempotent:
+        re-admitting the owner re-records it and registers no second removal.
+        A train is not journaled.
+
+        Fail-open: a journal fault is logged at WARNING and never reaches the
+        caller, so admission can never fail or stall an enqueue.
+        """
+        if isinstance(req, GroupMergeRequest):
+            return
+        self._record_fail_open(req)
+        if self._record_owners.get(req.request_id) is req.result:
+            return
+        try:
+            req.result.add_done_callback(
+                functools.partial(self._settle_admitted, req.request_id),
+            )
+            self._record_owners[req.request_id] = req.result
+        except Exception:
+            logger.warning(
+                'merge_queue_store: could not register the terminal removal of %s',
+                req.request_id,
+                exc_info=True,
+            )
+
+    def rerecord_admitted(self, req: MergeRequest) -> None:
+        """Re-record *req* when it is admitted and unsettled (a relane); else write nothing.
+
+        Fail-open, as :meth:`admit` is.
+        """
+        if req.request_id in self._record_owners:
+            self._record_fail_open(req)
+
+    def _record_fail_open(self, req: MergeRequest) -> None:
+        try:
+            self.record(req)
+        except Exception:
+            logger.warning(
+                'merge_queue_store: could not journal %s', req.request_id, exc_info=True,
+            )
+
+    def _settle_admitted(
+        self, request_id: str, result: asyncio.Future[MergeOutcome],
+    ) -> None:
+        if self._record_owners.get(request_id) is not result:
+            return
+        del self._record_owners[request_id]
+        try:
+            if not survives_restart(result):
+                self.remove(request_id)
+        except Exception:
+            logger.warning(
+                'merge_queue_store: could not remove settled %s from the journal',
+                request_id,
+                exc_info=True,
+            )
 
     def record(self, req: MergeRequest) -> None:  # type: ignore[type-arg]
         """Persist *req*'s serializable identity.
@@ -224,8 +368,8 @@ class MergeQueueStore:
         A legacy record whose module set could not be recovered reconstructs
         to ``[]`` with the loud "unrecoverable" WARNING from
         :func:`_reconstruct_module_configs`.  That recovered request is then
-        re-journaled by ``merge_lane/intake_buffers.py::MergeIntake.
-        buffer_owned_request``.  Writing a plain ``[]`` there would rewrite an
+        re-journaled by :meth:`admit` when recovery re-enqueues it.  Writing a
+        plain ``[]`` there would rewrite an
         UNKNOWN module set as an AUTHORITATIVE EMPTY one — collapsing the very
         ``None``-vs-``[]`` distinction this design rests on — so on the NEXT
         crash+recovery the ``prefixes == []`` early-return would fire and the
@@ -365,6 +509,26 @@ class MergeQueueStore:
             logger.warning('merge_queue_store: failed to save journal: %s', exc)
 
 
+class JournaledMergeQueue(asyncio.Queue[MergeRequest | None]):
+    """The lane's merge queue, durable from acceptance.
+
+    Every :class:`MergeRequest` put on it is admitted to *store*
+    (:meth:`MergeQueueStore.admit`) as it is queued; ``put`` delegates to
+    :meth:`put_nowait`, so both paths admit.  A worker requeue re-puts a
+    request already admitted, which re-admits it idempotently.  ``stop()``'s
+    ``None`` sentinel, the one non-request item, passes through un-journaled.
+    """
+
+    def __init__(self, store: MergeQueueStore) -> None:
+        super().__init__()
+        self._store = store
+
+    def put_nowait(self, item: MergeRequest | None) -> None:
+        if isinstance(item, MergeRequest):
+            self._store.admit(item)
+        super().put_nowait(item)
+
+
 # ---------------------------------------------------------------------------
 # Reconstruction helper
 # ---------------------------------------------------------------------------
@@ -382,7 +546,7 @@ def _reconstruct_module_configs(
     * ``module_prefixes == []`` (explicitly persisted empty) -> ``[]``.
       The task genuinely had no assigned modules, so the global-fallback path
       is the correct gate and
-      ``orchestrator.merge_lane.worker::_merge_boundary_module_configs``' deliberate
+      ``orchestrator.merge_lane.post_merge_verify::merge_boundary_module_configs``' deliberate
       no-widen policy is preserved.  Deliberately NOT widened to the registry.
     * ``module_prefixes`` non-empty -> one ``ModuleConfig`` per prefix via
       ``orchestrator.config::OrchestratorConfig.for_module`` (a longest-prefix
@@ -568,6 +732,79 @@ def reconstruct_merge_request(
 # ---------------------------------------------------------------------------
 
 
+def _finalized_done(event_store: Any, request_id: str) -> bool:
+    """Whether any run already wrote a 'done' ``merge_finalized`` for *request_id*.
+
+    A failed read raises rather than reading as a miss, so the caller declines.
+    """
+    latest = event_store.latest_merge_finalized(
+        request_id=request_id, cross_run=True, fire_safe=False,
+    )
+    return latest is not None and latest['state'] == 'done'
+
+
+async def _finalize_dropped_landing(
+    record: PersistedMergeRequest,
+    branch: QueuedBranch,
+    git_ops: Any,
+    event_store: Any,
+    landed_lookup: Callable[[str], LandedRow | None] | None,
+    main_branch: str,
+) -> bool:
+    """Emit ``merge_finalized`` 'done' for a dropped request whose landing is proven.
+
+    A SIGTERM between a landing's advance and its resolve leaves the request
+    journaled and never finalized (task 7810).  Its write-ahead
+    :class:`~orchestrator.merge_lane.landed_outbox.LandedRow` proves that this
+    request's own merge commit reached main only when the row names the same
+    ``request_id`` and its ``advanced_sha`` is on *main_branch*; a successor
+    stacked on that commit may have carried it there, which is still the
+    'done' the live path would have resolved.  Any other already-on-main drop
+    (a train, a coalesced landing, a manual merge, a stale row of an earlier
+    request of the task) emits nothing, and so does a request some run already
+    finalized 'done' (its live resolve wrote the row but the journal removal
+    failed), which would otherwise count one landing twice.  Fail-open: an
+    error, a failed read of the earlier rows included, is logged and reads as
+    not emitted.  Returns whether the row was emitted.
+    """
+    if event_store is None or landed_lookup is None:
+        return False
+    try:
+        row = landed_lookup(record.task_id)
+        if row is None or row.request_id != record.request_id:
+            return False
+        if not await git_ops.is_ancestor(row.advanced_sha, main_branch):
+            return False
+        if _finalized_done(event_store, record.request_id):
+            return False
+        outcome = MergeOutcome('done', merge_sha=row.advanced_sha).attributed(row.attribution)
+        finalized = TerminalOutcomeRecord.of_outcome(
+            request_id=record.request_id,
+            task_id=record.task_id,
+            branch=branch.bare_id,
+            snapshot_tip=record.snapshot_tip,
+            generation=record.generation,
+            outcome=outcome,
+            lane=normalize_lane(record.lane),
+        )
+        event_store.emit(
+            EventType.merge_finalized,
+            task_id=record.task_id,
+            phase='merge',
+            data=finalized.merge_finalized_data(
+                absorbed_request_ids=[], queue_to_land_secs=None,
+            ),
+        )
+    except Exception:
+        logger.warning(
+            'merge_queue_store: could not finalize the landing of dropped %s',
+            record.request_id,
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 async def recover_pending_merges(
     store: MergeQueueStore,
     queue: asyncio.Queue,  # type: ignore[type-arg]
@@ -581,6 +818,7 @@ async def recover_pending_merges(
     registry: InFlightMergeRegistry | None = None,
     enqueue_merge_request: Callable[..., Awaitable[None]],
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
+    landed_lookup: Callable[[str], LandedRow | None] | None = None,
 ) -> dict[str, Any]:
     """Re-enqueue surviving merge requests from the durable journal.
 
@@ -594,7 +832,10 @@ async def recover_pending_merges(
         - ``git_ops.resolve_branch_sha(full_branch)`` is ``None``
           (branch was deleted after the crash), OR
         - ``git_ops.is_ancestor(full_branch, main_branch)`` is ``True``
-          (branch already landed on main — idempotency guard), OR
+          (branch already landed on main — idempotency guard; when the
+          request's landed-outbox row read through *landed_lookup* proves
+          this request's own merge commit reached main, the drop also emits
+          its ``merge_finalized`` 'done', see :func:`_finalize_dropped_landing`), OR
         - The persisted worktree path no longer exists on disk
           (pruned by crash cleanup / redeploy — drop so the scheduler can
           rediscover and re-dispatch through normal channels).
@@ -683,11 +924,16 @@ async def recover_pending_merges(
             if already_merged:
                 store.remove(record.request_id)
                 dropped += 1
+                finalized = await _finalize_dropped_landing(
+                    record, qb, git_ops, event_store, landed_lookup, main_branch,
+                )
                 logger.info(
-                    'merge_queue_store: dropping %s (branch %s already on %s)',
+                    'merge_queue_store: dropping %s (branch %s already on %s;'
+                    ' merge_finalized emitted: %s)',
                     record.request_id,
                     full_branch,
                     main_branch,
+                    finalized,
                 )
                 continue
 
@@ -711,7 +957,7 @@ async def recover_pending_merges(
 
             # Branch exists, is not yet merged, and worktree is present.
             survivors.append((record, qb))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 'merge_queue_store: error recovering %s: %s',
                 record.request_id,
@@ -736,7 +982,7 @@ async def recover_pending_merges(
                     record.request_id,
                     qb.full_name,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning(
                     'merge_queue_store: error recovering %s: %s',
                     record.request_id,
@@ -869,7 +1115,7 @@ async def recover_pending_merges(
                     winner_qb.full_name,
                     len(group) - 1,
                 )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 'merge_queue_store: error collapsing branch group %s: %s',
                 bare_id,

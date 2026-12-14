@@ -4,21 +4,28 @@ Loaded via importlib so the script (``scripts/`` is not a package and is not
 on PYTHONPATH) can be tested without sys.path pollution — the same idiom as
 ``test_cleanup_count_snapshots.py`` / ``test_tag_cgl_eta_rehome_scope.py``.
 
-Scope note: this file covers the ``--apply`` store-mutation preflight only
-(task 4293). The script has no injectable ``run(args, memory=...)`` seam —
-``_run`` builds its own ``FusedMemoryConfig``/``MemoryService`` — but that
-costs nothing here, because the guard is placed ABOVE those lazy imports: a
-denied probe must abort while never importing or constructing a backend at
-all, which is precisely what makes these tests hermetic.
+Scope note: this file covers the ``--apply`` store-mutation preflight
+(task 4293), ``find_shipping_edges``' graph read, which store the live
+``_run`` reads its candidates from, and which store an applied ``_run``
+invalidates them through. The script has no injectable
+``run(args, stores=...)`` seam -- ``_run`` opens its own stores -- but that
+costs nothing for the preflight tests, because the guard is placed ABOVE those
+lazy imports: a denied probe must abort while never importing or constructing
+a backend at all, which is precisely what makes these tests hermetic. The
+candidate-read and applied-run tests replace the store factory instead.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
+from _graph_access_fake import FakeGraphAccess
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -26,6 +33,8 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 
+from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = (
@@ -218,3 +227,123 @@ class TestRunApplyStoreMutationPreflight:
             'the fail-closed diagnosis before raising; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
+
+
+class TestFindShippingEdges:
+    @pytest.mark.asyncio
+    async def test_reads_unexpired_shipping_edges_from_the_project_graph(
+        self, make_backend, mock_config,
+    ):
+        raw = MagicMock()
+        raw.ro_query = AsyncMock(return_value=MagicMock(
+            result_set=[['e1', 'Task 123 shipped via fused-memory/src/x.py']],
+        ))
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'dark_factory': raw}))
+
+        edges = await _mod.find_shipping_edges(backend, 'dark_factory', op='probe')
+
+        assert len(edges) == 1
+        (edge,) = edges
+        assert isinstance(edge, _mod.EdgeCandidate)
+        assert edge.edge_uuid == 'e1'
+        assert edge.project_id == 'dark_factory'
+        assert edge.task_id == '123'
+        assert edge.file_path == 'fused-memory/src/x.py'
+        raw.ro_query.assert_awaited_once()
+        (cypher,) = raw.ro_query.await_args.args
+        assert raw.ro_query.await_args.kwargs == {}
+        assert 'shipped via' in cypher
+        assert 'invalid_at IS NULL' in cypher
+
+
+class TestTheLiveRunReadsTheStoresGraphBackend:
+    """``_run`` reads its candidates from the graph backend the stores carry.
+
+    The service double is spec'd on MemoryService, so it has no ``graphiti``
+    to reach through. With no task backend configured the run stops right
+    after the candidate read, before any provenance lookup.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_candidate_scan_reads_the_stores_graph_backend(
+        self, monkeypatch, make_backend, mock_config, make_fake_maintenance_stores,
+    ):
+        raw = MagicMock()
+        raw.ro_query = AsyncMock(return_value=MagicMock(
+            result_set=[['e1', 'Task 123 shipped via fused-memory/src/x.py']],
+        ))
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'dark_factory': raw}))
+        fake = make_fake_maintenance_stores(
+            mock_config, MagicMock(spec=MemoryService), graphiti=graphiti,
+        )
+        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake)
+        monkeypatch.setattr(
+            'fused_memory.config.schema.FusedMemoryConfig', lambda: SimpleNamespace(taskmaster=None),
+        )
+        args = argparse.Namespace(
+            project='dark_factory', project_root='/some/path', config=None,
+            apply=False, keep_unverified=False,
+        )
+
+        with pytest.raises(RuntimeError, match='Task backend not configured'):
+            await _mod._run(args)
+
+        raw.ro_query.assert_awaited_once()
+
+
+class TestTheAppliedRunInvalidatesThroughTheStoresService:
+    """An applied ``_run`` supersedes each unverified candidate through
+    ``stores.service.update_edge``, the journaled mutator, and writes nothing
+    through the graph backend it read the candidates from.
+
+    The graph double is spec'd on GraphitiBackend and reaches its one graph
+    only through a real ``FakeGraphAccess``, so any method the run called on
+    the backend itself -- ``update_edge`` included -- would show in its
+    ``mock_calls``.
+    """
+
+    @pytest.mark.asyncio
+    async def test_an_unverified_edge_is_invalidated_through_the_service(
+        self, monkeypatch, capsys, mock_config, make_fake_maintenance_stores,
+    ):
+        raw = MagicMock()
+        raw.ro_query = AsyncMock(return_value=MagicMock(
+            result_set=[['e1', 'Task 123 shipped via fused-memory/src/x.py']],
+        ))
+        raw.query = AsyncMock()
+        graphiti = MagicMock(spec=GraphitiBackend)
+        graphiti.graph_access = FakeGraphAccess({'dark_factory': raw})
+        service = MagicMock(spec=MemoryService)
+        monkeypatch.setattr(
+            'fused_memory.maintenance._utils.maintenance_stores',
+            make_fake_maintenance_stores(mock_config, service, graphiti=graphiti),
+        )
+        monkeypatch.setattr(
+            'fused_memory.config.schema.FusedMemoryConfig',
+            lambda: SimpleNamespace(taskmaster=SimpleNamespace()),
+        )
+        task_backend = MagicMock()
+        task_backend.start = AsyncMock()
+        task_backend.get_task = AsyncMock(return_value={'id': '123', 'metadata': {}})
+        monkeypatch.setattr(
+            'fused_memory.backends.sqlite_task_backend.SqliteTaskBackend',
+            lambda _taskmaster_config: task_backend,
+        )
+        args = argparse.Namespace(
+            project='dark_factory', project_root='/some/path', config=None,
+            apply=True, keep_unverified=False,
+        )
+
+        assert await _mod._run(args) == 0
+
+        task_backend.get_task.assert_awaited_once_with('123', '/some/path')
+        report = json.loads(capsys.readouterr().out)
+        assert [(edge['edge_uuid'], edge['reason']) for edge in report['edges']] == [
+            ('e1', 'task_has_no_done_provenance'),
+        ]
+        service.update_edge.assert_awaited_once_with(
+            edge_uuid='e1', project_id='dark_factory', invalid_at=ANY,
+            _source='backfill_shipping_edges',
+        )
+        assert graphiti.mock_calls == [], 'the graph backend is read, never written'
+        raw.query.assert_not_awaited()

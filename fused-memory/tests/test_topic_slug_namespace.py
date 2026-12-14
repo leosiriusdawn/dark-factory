@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.schema import _default_topic_guard_clusters
 from fused_memory.topic_slug import (
@@ -21,6 +22,8 @@ from fused_memory.topic_slug import (
     derive_topic_slug,
     is_valid_topic_slug,
 )
+
+pytestmark = pytest.mark.medium
 
 #: Accept/reject table shared by the leaf-module tests and the
 #: one-namespace-one-verdict closure test (D4).  Kept as a single table so
@@ -136,7 +139,8 @@ class TestTopicSlugLeafModule:
             "assert t.derive_topic_slug('mem0_tombstone_coverage') == 'mem0-tombstone-coverage'"
         )
         result = subprocess.run(
-            [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, timeout=120, env=workspace_child_env(),
         )
         assert result.returncode == 0, result.stderr
 
@@ -307,7 +311,7 @@ class TestOneNamespaceOneConstant:
 
         memory_codes = {
             v.code
-            for v in validate_memory_metadata({'topic': value}, enforce_kind_registry=False)
+            for v in validate_memory_metadata({'topic': value})
         }
         memory_accepts = 'invalid_topic_slug' not in memory_codes
 
@@ -346,6 +350,7 @@ class TestConfigSchemaImportStaysMem0Free:
             "C(topic_id='a-good-slug', phrases=['a', 'b'])"
         )
         result = subprocess.run(
-            [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, timeout=120, env=workspace_child_env(),
         )
         assert result.returncode == 0, result.stderr

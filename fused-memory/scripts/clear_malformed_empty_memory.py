@@ -10,14 +10,14 @@ unresolved across reconciliation cycles. The recon MCP surface (cite_memory)
 exposes only a metadata fingerprint, not the raw Qdrant payload, so deletion
 cannot be confirmed-safe from within the pipeline.
 
-This script reaches the raw Qdrant transport directly via
-``MemoryService.mem0._get_async_qdrant()`` (the same admin path
-``consolidate_namespace_families.run`` uses), retrieves the point by id
-(``AsyncQdrantClient.retrieve``), CONFIRMS the malformed fingerprint with a
-pure fail-safe predicate (empty content AND null category AND null agent_id
--- ALL three, see ``is_malformed_empty_payload``), and only then, under
-``--apply``, deletes it via a direct Qdrant point delete (``client.delete``
-with ``PointIdsList``).
+This script reads the raw payload through Mem0Backend's public raw-point
+read (``Mem0Backend.get_point_by_id``), CONFIRMS the malformed fingerprint
+with a pure fail-safe predicate (empty content AND null category AND null
+agent_id -- ALL three, see ``is_malformed_empty_payload``), and only then,
+under ``--apply``, deletes it via a direct Qdrant point delete
+(``client.delete`` with ``PointIdsList``) on a script-owned client from
+``fused_memory.maintenance._utils.open_qdrant_client``. The delete is
+journaled as one ``write_ops`` row on the run's write journal.
 
 It deliberately does NOT use Mem0's ``AsyncMemory.delete()`` /
 ``MemoryService.delete_memory`` -- a null-payload record breaks Mem0's delete
@@ -40,8 +40,8 @@ hardcoded) so the recurring malformed-empty-record class (precedent tasks
 resolves to ``fused_dark_factory`` via ``Scope('dark_factory')
 .mem0_collection_name('fused')`` (``collection_prefix`` default ``'fused'``).
 
-Scope: this script + its test suite are MOCK-unit only (AsyncMock Qdrant
-client, MagicMock points) -- no live Qdrant. The live
+Scope: this script + its test suite are MOCK-unit only (a Mem0Backend
+double, an AsyncMock Qdrant client) -- no live Qdrant. The live
 ``--apply --memory-id 028edb1f-...`` run against live Qdrant is the
 operational close-out (needs live Qdrant + OPENAI env), documented here --
 mirroring every precedent cleanup script (mock-unit only; operator runs
@@ -65,13 +65,21 @@ Usage
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
 import argparse
 import asyncio
 import json
 import logging
-import sys
 from typing import Any
 
+from fused_memory.maintenance._utils import MaintenanceStores, open_qdrant_client
+from fused_memory.models.scope import Scope
+from fused_memory.services.journaled_ops import journaled_op
+from fused_memory.utils.mem0_content_keys import mem0_payload_text
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 logger = logging.getLogger('clear_malformed_empty_memory')
@@ -80,29 +88,6 @@ logger = logging.getLogger('clear_malformed_empty_memory')
 # ---------------------------------------------------------------------------
 # Pure core
 # ---------------------------------------------------------------------------
-
-# Payload keys tried in order when extracting a Mem0 memory's text content
-# from its raw Qdrant payload dict. Reused verbatim from
-# audit_duplicate_memories.py's _CONTENT_KEYS so 'empty content' is judged
-# identically to how the dedup sweep judges it ('data' is the canonical
-# Qdrant scroll-payload content key for infer=False writes).
-_CONTENT_KEYS: tuple[str, ...] = ('data', 'memory', 'content')
-
-
-def extract_content(payload: dict) -> str:
-    """Return the first non-empty string among payload['data'], ['memory'],
-    ['content'], trying _CONTENT_KEYS in order.
-
-    Returns '' when no key is present or every present value is empty/not a
-    string -- mirrors audit_duplicate_memories.fetch_procedural_memories's
-    content-extraction fallback exactly.
-    """
-    for key in _CONTENT_KEYS:
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return ''
-
 
 def is_malformed_empty_payload(payload: dict) -> bool:
     """True iff *payload* matches the malformed-empty fingerprint: empty
@@ -113,9 +98,9 @@ def is_malformed_empty_payload(payload: dict) -> bool:
     category, or a set agent_id) can NEVER match, so this predicate
     structurally cannot authorize deleting a real memory.
 
-    Note: 'empty content' is judged only over the recognized _CONTENT_KEYS
-    ('data', 'memory', 'content') -- this predicate assumes the standard
-    Mem0 payload shape. A record that stored its text under some other key
+    Note: 'empty content' is judged only over the recognized
+    ``fused_memory/utils/mem0_content_keys.py::MEM0_CONTENT_KEYS`` -- this
+    predicate assumes the standard Mem0 payload shape. A record that stored its text under some other key
     while also having category=None and agent_id=None would be
     misclassified as malformed. In practice this risk is very low (real
     observations_and_summaries records always carry a category, and the
@@ -124,7 +109,7 @@ def is_malformed_empty_payload(payload: dict) -> bool:
     pipeline.
     """
     return (
-        extract_content(payload) == ''
+        mem0_payload_text(payload) == ''
         and payload.get('category') is None
         and payload.get('agent_id') is None
     )
@@ -134,7 +119,7 @@ def classify_payload(payload: dict | None) -> str:
     """Classify a retrieved Qdrant payload (or None) for the report/gate.
 
     Returns:
-        'absent' if *payload* is None (record not found by retrieve);
+        'absent' if *payload* is None (record not found);
         'malformed' if *payload* matches is_malformed_empty_payload;
         'healthy' otherwise.
     """
@@ -149,34 +134,11 @@ def classify_payload(payload: dict | None) -> str:
 # Thin async I/O
 # ---------------------------------------------------------------------------
 
-async def retrieve_payload(qdrant_client, collection: str, memory_id: str) -> dict | None:
-    """Retrieve the raw Qdrant payload for *memory_id* in *collection*.
-
-    Calls ``qdrant_client.retrieve(collection_name=collection,
-    ids=[memory_id], with_payload=True, with_vectors=False)`` -- vectors are
-    never needed here (this script only inspects/deletes, never re-upserts).
-
-    Returns:
-        The first returned record's payload as a plain dict, or None when
-        retrieve returns an empty list (the record does not exist -- already
-        deleted, or never existed).
-    """
-    records = await qdrant_client.retrieve(
-        collection_name=collection,
-        ids=[memory_id],
-        with_payload=True,
-        with_vectors=False,
-    )
-    if not records:
-        return None
-    return dict(records[0].payload or {})
-
-
 async def delete_point(qdrant_client, collection: str, memory_id: str) -> None:
     """Delete the *memory_id* point from *collection* via a direct Qdrant
     point delete (PointIdsList) -- NOT Mem0's AsyncMemory.delete(), which
     would KeyError on a null-payload record (module docstring)."""
-    from qdrant_client.http import models as qmodels  # noqa: PLC0415
+    from qdrant_client.http import models as qmodels
 
     await qdrant_client.delete(
         collection_name=collection,
@@ -224,13 +186,24 @@ def resolve_exit_code(report: dict) -> int:
     return 0
 
 
-async def run(args: Any, qdrant_client: Any, collection_name: str) -> dict:
-    """Retrieve, classify, and (under --apply) delete the fingerprint-
-    confirmed malformed record at args.memory_id.
+async def run(
+    args: Any,
+    stores: MaintenanceStores,
+    *,
+    open_qdrant=open_qdrant_client,
+) -> dict:
+    """Read, classify, and (under --apply) delete the fingerprint-confirmed
+    malformed record at args.memory_id in args.project_id's collection.
+
+    The payload is read through ``stores.mem0``. The point delete goes through
+    the raw client *open_qdrant* opens over ``stores.config``, which is opened
+    only for that delete: a dry run, a refused run, or one that finds nothing
+    to delete never opens it.
 
     Dry-run (``args.apply`` falsy) performs ZERO mutations: the returned
     report is a preview only. Under ``--apply``:
-      - classification == 'malformed': delete_point is called, deleted=True.
+      - classification == 'malformed': delete_point is called inside one
+        journaled write_ops row, deleted=True.
       - classification == 'healthy': delete is NEVER called -- a WARNING is
         logged refusing the delete (fail-safe; see module docstring).
       - classification == 'absent': no delete is attempted (nothing to
@@ -243,7 +216,7 @@ async def run(args: Any, qdrant_client: Any, collection_name: str) -> dict:
     # This script is the odd one out among the guard's call sites, and the
     # difference is worth stating rather than leaving a reviewer to find it:
     # it bypasses mem0 entirely, issuing a raw ``AsyncQdrantClient.delete``
-    # (L179-182) because mem0's ``AsyncMemory.delete()`` would KeyError on the
+    # (``delete_point``) because mem0's ``AsyncMemory.delete()`` would KeyError on the
     # null-payload records this tool targets (module docstring). So mem0's
     # SQLite history write never happens here, and the split delete-then-write
     # failure mode that motivated the guard is NOT this script's direct hazard.
@@ -264,26 +237,40 @@ async def run(args: Any, qdrant_client: Any, collection_name: str) -> dict:
     #
     # The extra_detail below is scoped to what THIS function controls -- no payload
     # retrieved, nothing mutated -- rather than claiming a doomed --apply costs
-    # nothing: ``main`` has already constructed the MemoryService, awaited
-    # ``initialize()``, resolved the collection name and opened the async
-    # Qdrant client before ``run`` is entered. None of that mutates, so the
-    # narrower claim is the true one and is the one made.
+    # nothing: ``main`` has already opened the stores (constructing and
+    # initializing the MemoryService) before ``run`` is entered. None of that
+    # mutates, so the narrower claim is the true one and is the one made. The
+    # raw Qdrant client is opened only after this guard, for the delete itself,
+    # so a refused run never opens it.
     if not dry_run:
         assert_store_mutation_allowed(
             operation='clear_malformed_empty_memory --apply',
             logger=logger,
             extra_detail=(
                 'it is not a process that may mutate the shared store. No payload '
-                'was retrieved and nothing was mutated.'
+                'was retrieved, nothing was mutated, and no Qdrant client was '
+                'opened.'
             ),
         )
 
-    payload = await retrieve_payload(qdrant_client, collection_name, args.memory_id)
+    scope = Scope(project_id=args.project_id)
+    collection_name = scope.mem0_collection_name(stores.config.mem0.collection_prefix)
+    payload = await stores.mem0.get_point_by_id(args.memory_id, scope)
     classification = classify_payload(payload)
     deleted = False
 
     if args.apply and classification == 'malformed':
-        await delete_point(qdrant_client, collection_name, args.memory_id)
+        async with (
+            open_qdrant(stores.config) as qdrant_client,
+            journaled_op(
+                stores.write_journal,
+                'clear_malformed_empty_memory_point_delete',
+                {'memory_id': args.memory_id, 'collection': collection_name},
+                source='maintenance',
+                project_id=args.project_id,
+            ),
+        ):
+            await delete_point(qdrant_client, collection_name, args.memory_id)
         deleted = True
     elif args.apply and classification == 'healthy':
         logger.warning(
@@ -350,7 +337,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    """Parse CLI args, build a live MemoryService, and run the cleanup."""
+    """Parse CLI args, open the run's stores, and run the cleanup."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(name)s %(levelname)s %(message)s',
@@ -359,26 +346,16 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.config:
-        import os  # noqa: PLC0415
+        import os
         os.environ['CONFIG_PATH'] = str(args.config)
 
     async def _run_live() -> dict:
-        from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-        from fused_memory.models.scope import Scope  # noqa: PLC0415
-        from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig
+        from fused_memory.maintenance._utils import maintenance_stores
 
         config = FusedMemoryConfig()
-        memory = MemoryService(config)
-        try:
-            await memory.initialize()
-            collection = Scope(project_id=args.project_id).mem0_collection_name(
-                memory.mem0.config.mem0.collection_prefix,
-            )
-            qdrant = await memory.mem0._get_async_qdrant()
-            return await run(args, qdrant, collection)
-        finally:
-            if hasattr(memory, 'close'):
-                await memory.close()
+        async with maintenance_stores(config=config) as stores:
+            return await run(args, stores)
 
     try:
         report = asyncio.run(_run_live())

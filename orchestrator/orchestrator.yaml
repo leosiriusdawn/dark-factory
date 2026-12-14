@@ -4,7 +4,7 @@
 # Verification commands
 test_command: "uv run --directory orchestrator pytest tests/ --tb=short -q --timeout=300"
 # bare-MagicMock config gate (also runs in merge-queue verify; see hooks/project-checks)
-lint_command: "uv run --directory orchestrator ruff check src/ tests/ && python3 fused-memory/scripts/check_bare_magicmock_config.py orchestrator/tests && python3 tests/scripts/raw_envelope_literal_guard.py orchestrator"
+lint_command: "uv run --directory orchestrator ruff check src/ tests/ && python3 fused-memory/scripts/check_bare_magicmock_config.py orchestrator/tests && python3 tests/scripts/raw_envelope_literal_guard.py orchestrator && uv run --project shared python tests/scripts/git_history_census.py orchestrator/tests"
 type_check_command: "uv run --directory orchestrator pyright src/ tests/ scripts/"
 
 # Per-module verify budget — RULED BY LEO, esc-4211-6 (2026-09-07 option B,
@@ -101,7 +101,7 @@ type_check_command: "uv run --directory orchestrator pyright src/ tests/ scripts
 # false timeouts, written down because an operator would act on it; the
 # MERGE-verify and background-sweep paths pass max_retries=0, so on those the
 # bound is a single 7200s. Full statement of this mechanism lives ONCE, in
-# shared/orchestrator.yaml paragraph (4a).
+# docs/module-verify-budgets.md, rule (c).
 #
 # GATED BY tests/scripts/test_module_verify_budgets.py::
 # test_module_carries_its_own_measured_verify_budget[orchestrator].

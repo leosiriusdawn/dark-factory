@@ -19,6 +19,8 @@ import subprocess
 
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ──────────────────────────────────────────────────────────────────────────────
 # task-2438 step-01 RED: TestExtractAttributedClaims
 # ──────────────────────────────────────────────────────────────────────────────

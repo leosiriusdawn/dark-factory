@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 
 from fused_memory.models.reconciliation import StageId, StageReport
-from fused_memory.reconciliation.graphiti_degradation_probe import (
+from fused_memory.recon_state.graphiti_degradation_probe import (
     GRAPHITI_DEGRADATION_REPRODUCED_STAT_KEY,
     GRAPHITI_MIXED_STORE_PROBES_RUN_STAT_KEY,
 )
@@ -104,7 +104,7 @@ async def test_verify_boundary_s1_computed_stats_override_llm_report(journal):
 def test_stats_verifier_has_no_alias_map():
     """_STAT_ALIASES is retired — memories_written no longer mirrors a
     canonical key; it's either dropped (S1) or absent entirely."""
-    import fused_memory.reconciliation.stats_verifier as sv  # noqa: PLC0415
+    import fused_memory.reconciliation.stats_verifier as sv
 
     assert not hasattr(sv, '_STAT_ALIASES')
 

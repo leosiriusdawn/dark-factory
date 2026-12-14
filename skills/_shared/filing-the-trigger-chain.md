@@ -131,3 +131,8 @@ An earlier chain for this skill is still open (§1). This run supersedes it, in 
 
 Do the human gate before the completion gate. A cancelled completion gate satisfies the
 human gate's dependency and fires it.
+
+Done in this order, each old chain task is childless when it is cancelled, so neither cancel,
+nor the completion gate's abandon, carries `children`. A `cancel_children_undispositioned`
+refusal means something else came to depend on an old chain task: run
+`/cancel-with-children <id>`.

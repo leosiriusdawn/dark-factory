@@ -63,7 +63,7 @@ class PinOrder:
     pin_order clamps to 0, and pin orders at or past ``_PIN_RANK_SPAN - 1``
     all tie at rank -1 — a tie only matters if two such pins reserve one key
     at once, and tied pin ranks resolve by the park key's id tie-break
-    (``orchestrator/src/orchestrator/scheduler.py::_ParkKey``, INV-3).
+    (``orchestrator/src/orchestrator/lock_table.py::_ParkKey``, INV-3).
     ``from_rank`` is the inverse: it answers the in-band pin order of a rank.
     """
 
@@ -152,10 +152,20 @@ def rank_payload(rank: int) -> dict[str, str | int]:
 
 
 class BlockerKind(StrEnum):
-    """How a module refuses a requester: a live holder, or an active park."""
+    """How a module refuses a requester: a writer holding it, a sealed holder, or an active park.
+
+    HELD is a key held by a writer.  SEALED is a key held by a sealed attempt
+    the requester is not built on (plans/start-on-queued-work-prd.md section 5.1).
+    """
 
     HELD = 'held'
+    SEALED = 'sealed'
     PARKED = 'parked'
+
+    @property
+    def holds(self) -> bool:
+        """Whether the blocker's owner holds the key, rather than reserving it by a park."""
+        return self is not BlockerKind.PARKED
 
 
 @dataclass(frozen=True, order=True)

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -31,22 +32,14 @@ from orchestrator.merge_lane.types import (
     QueuedBranch,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixtures + helpers (per-file duplication convention — adapted from
 # test_merge_queue_duplicate_submission.py:68-90 and
 # test_remove_merge_worktree_guarded.py:47-84; merge_queue symbols imported
 # LOCALLY inside each test so a not-yet-defined symbol never breaks collection).
 # ---------------------------------------------------------------------------
-
-
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repository with a single commit on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
 
 
 async def _head_sha(repo: Path) -> str:
@@ -70,10 +63,7 @@ async def _commit(repo: Path, name: str) -> str:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -177,7 +167,7 @@ class _ScratchSpy:
         self.removed: list[tuple[Path, str]] = []
         self.find_calls = 0
 
-    async def find_inflight_merge_worktree(self, branch: str) -> Path | None:  # noqa: ARG002
+    async def find_inflight_merge_worktree(self, branch: str) -> Path | None:
         self.find_calls += 1
         return self._scratch
 
@@ -187,7 +177,7 @@ class _ScratchSpy:
             shutil.rmtree(path)
         return 'removed'
 
-    async def cleanup_merge_worktree(self, merge_wt: Path) -> None:  # noqa: ARG002
+    async def cleanup_merge_worktree(self, merge_wt: Path) -> None:
         return None
 
 

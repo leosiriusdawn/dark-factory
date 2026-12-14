@@ -22,7 +22,11 @@ from fused_memory.config.schema import WriteJournalConfig
 from fused_memory.services.write_journal import (
     OPERATOR_TELEMETRY_QUERY,
     Mem0IntentStatus,
+    Mem0RetryBacklog,
+    Mem0WriteMethod,
     WriteJournal,
+    decode_mem0_intent_metadata,
+    decode_mem0_intent_write_method,
 )
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_verification import ReferentFinding
@@ -163,6 +167,38 @@ async def test_log_backend_op_journals_measured_tokens_even_without_a_result(jou
     assert json.loads(row['result_summary']) == {
         'result': None,
         'tokens': {'input_tokens': 10, 'output_tokens': 2, 'total_tokens': 12, 'llm_calls': 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_log_backend_op_splits_measured_tokens_by_model(journal):
+    write_op_id = str(uuid.uuid4())
+    await journal.log_backend_op(
+        write_op_id=write_op_id,
+        backend='graphiti',
+        operation='add_episode',
+        llm_tokens=LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1),
+        llm_tokens_by_model={'gpt-6.1-sol': LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1)},
+    )
+    [row] = await journal.get_backend_ops_for_write_op(write_op_id)
+    assert json.loads(row['result_summary'])['tokens']['by_model'] == {
+        'gpt-6.1-sol': {'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, 'llm_calls': 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_log_backend_op_with_an_empty_model_split_journals_no_by_model(journal):
+    write_op_id = str(uuid.uuid4())
+    await journal.log_backend_op(
+        write_op_id=write_op_id,
+        backend='graphiti',
+        operation='add_episode',
+        llm_tokens=LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1),
+        llm_tokens_by_model={},
+    )
+    [row] = await journal.get_backend_ops_for_write_op(write_op_id)
+    assert json.loads(row['result_summary'])['tokens'] == {
+        'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, 'llm_calls': 1,
     }
 
 
@@ -644,6 +680,7 @@ async def test_log_mem0_intent_roundtrip_pending(journal):
         content=long_content,
         metadata=metadata,
         payload_digest='digest-abc',
+        write_method=Mem0WriteMethod.ADD,
     )
     incomplete = await journal.get_incomplete_mem0_intents()
     assert len(incomplete) == 1
@@ -674,6 +711,7 @@ async def test_resolve_mem0_intent_completed_removes_from_incomplete(journal):
         content='hi',
         metadata={},
         payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
     )
     await journal.resolve_mem0_intent(intent_id, 'completed')
 
@@ -695,6 +733,7 @@ async def test_resolve_mem0_intent_dead_persists_reason(journal):
         content='hi',
         metadata={},
         payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
     )
     reason = 'no backend_op: unknown outcome (not auto-re-issued)'
     await journal.resolve_mem0_intent(intent_id, 'dead', reason=reason)
@@ -720,6 +759,7 @@ async def test_get_mem0_intents_status_filter(journal):
             content=f'content-{status}',
             metadata={},
             payload_digest='d',
+            write_method=Mem0WriteMethod.ADD,
         )
         if status != 'pending':
             await journal.resolve_mem0_intent(iid, status)
@@ -744,6 +784,7 @@ async def test_get_incomplete_returns_only_pending(journal):
         content='pending-one',
         metadata={},
         payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
     )
     for status in ['completed', 'failed', 'dead']:
         iid = str(uuid.uuid4())
@@ -753,6 +794,7 @@ async def test_get_incomplete_returns_only_pending(journal):
             content=f'c-{status}',
             metadata={},
             payload_digest='d',
+            write_method=Mem0WriteMethod.ADD,
         )
         await journal.resolve_mem0_intent(iid, status)
 
@@ -774,6 +816,7 @@ async def test_prune_mem0_intents_ages_out_terminal_rows(journal):
             content=f'c-{status}',
             metadata={},
             payload_digest='d',
+            write_method=Mem0WriteMethod.ADD,
         )
         if status != 'pending':
             await journal.resolve_mem0_intent(iid, status)
@@ -816,6 +859,7 @@ async def test_prune_mem0_intents_can_include_dead_explicitly(journal):
         content='c',
         metadata={},
         payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
     )
     await journal.resolve_mem0_intent(iid, 'dead', reason='unknown outcome')
     await journal._require_access().connection.execute(
@@ -838,7 +882,9 @@ async def test_prune_mem0_intents_can_include_dead_explicitly(journal):
 async def test_prune_mem0_intents_never_raises(journal):
     """A prune hiccup must not crash startup — returns 0, no raise."""
     await journal.close()
-    assert await journal.prune_mem0_intents() == 0
+    assert await journal.prune_mem0_intents(
+        older_than_days=WriteJournalConfig().mem0_intents_retention_days,
+    ) == 0
 
 
 # The mem0_intents DDL as it stood before task 7397 added attempts and
@@ -885,6 +931,19 @@ class TestMem0IntentRetrySchedule:
         assert row['next_attempt_at'] is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('method', list(Mem0WriteMethod))
+    async def test_an_intent_records_the_method_it_writes_through(self, journal, method):
+        row = await mem0_intent_row(
+            journal, await seed_mem0_intent(journal, write_method=method)
+        )
+        assert row['write_method'] == method.value
+        assert decode_mem0_intent_write_method(row) is method
+
+    def test_an_unknown_write_method_does_not_decode(self):
+        with pytest.raises(ValueError, match='bogus'):
+            decode_mem0_intent_write_method({'write_method': 'bogus'})
+
+    @pytest.mark.asyncio
     async def test_migration_adds_columns_to_a_pre_change_database(self, tmp_path):
         data_dir = tmp_path / 'wj'
         data_dir.mkdir()
@@ -901,6 +960,9 @@ class TestMem0IntentRetrySchedule:
             row = await mem0_intent_row(j, 'old-1')
             assert row['attempts'] == 0
             assert row['next_attempt_at'] is None
+            # Every pre-change intent was journaled by add_memory: add_system_record
+            # journaled none before task 7401.
+            assert row['write_method'] == 'add'
             assert await j.schedule_mem0_retry(
                 'old-1', reason='rate_limited', retry_at=datetime.now(UTC)
             )
@@ -1047,6 +1109,100 @@ class TestMem0IntentRetrySchedule:
         assert row['resolved_at'] is None
 
 
+class TestDecodeMem0IntentMetadata:
+    @pytest.mark.asyncio
+    async def test_round_trips_what_log_mem0_intent_journaled(self, journal):
+        metadata = {
+            'topic': 'x',
+            'supersedes': ['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'],
+            'nested': {'tags': ['a', 'b']},
+        }
+        intent_id = await seed_mem0_intent(journal, metadata=metadata)
+
+        row = await mem0_intent_row(journal, intent_id)
+
+        assert decode_mem0_intent_metadata(row) == metadata
+
+    @pytest.mark.asyncio
+    async def test_a_row_journaled_without_metadata_decodes_empty(self, journal):
+        intent_id = await seed_mem0_intent(journal, metadata=None)
+
+        row = await mem0_intent_row(journal, intent_id)
+
+        assert row['metadata'] == '{}'
+        assert decode_mem0_intent_metadata(row) == {}
+
+    def test_a_null_metadata_column_decodes_empty(self):
+        assert decode_mem0_intent_metadata({'metadata': None}) == {}
+
+
+class TestMem0RetryBacklog:
+    @pytest.mark.asyncio
+    async def test_no_retrying_rows_is_no_backlog(self, journal):
+        for status in (
+            Mem0IntentStatus.PENDING,
+            Mem0IntentStatus.COMPLETED,
+            Mem0IntentStatus.FAILED,
+            Mem0IntentStatus.DEAD,
+        ):
+            await seed_mem0_intent(journal, status=status, project_id='p')
+
+        assert await journal.get_mem0_retry_backlog() == []
+
+    @pytest.mark.asyncio
+    async def test_one_frozen_summary_per_project_of_its_retrying_rows(self, journal):
+        oldest_a = datetime(2026, 10, 22, 17, 38, tzinfo=UTC)
+        oldest_b = datetime(2026, 10, 22, 18, 0, tzinfo=UTC)
+        await seed_mem0_intent(
+            journal, status=Mem0IntentStatus.RETRYING, project_id='a',
+            created_at=oldest_a,
+        )
+        thrice = await seed_mem0_intent(
+            journal, status=Mem0IntentStatus.RETRYING, project_id='a',
+            created_at=oldest_a + timedelta(minutes=5),
+        )
+        for _ in range(2):
+            assert await journal.schedule_mem0_retry(
+                thrice, reason='rate_limited', retry_at=datetime.now(UTC)
+            )
+        await seed_mem0_intent(
+            journal, status=Mem0IntentStatus.RETRYING, project_id='b',
+            created_at=oldest_b,
+        )
+        for status in (
+            Mem0IntentStatus.PENDING,
+            Mem0IntentStatus.COMPLETED,
+            Mem0IntentStatus.FAILED,
+            Mem0IntentStatus.DEAD,
+        ):
+            await seed_mem0_intent(
+                journal, status=status, project_id='a',
+                created_at=oldest_a - timedelta(days=1),
+            )
+
+        backlog = await journal.get_mem0_retry_backlog()
+
+        assert backlog == [
+            Mem0RetryBacklog(
+                project_id='a', count=2, oldest_created_at=oldest_a, max_attempts=3
+            ),
+            Mem0RetryBacklog(
+                project_id='b', count=1, oldest_created_at=oldest_b, max_attempts=1
+            ),
+        ]
+        assert backlog[0].oldest_created_at.tzinfo is not None
+        assert len(set(backlog)) == 2, 'a frozen summary is hashable'
+
+    def test_age_is_measured_from_the_oldest_retrying_row(self):
+        oldest = datetime(2026, 10, 22, 17, 38, tzinfo=UTC)
+        backlog = Mem0RetryBacklog(
+            project_id='a', count=1, oldest_created_at=oldest, max_attempts=1
+        )
+        now = oldest + timedelta(hours=2)
+
+        assert backlog.age(now) == timedelta(hours=2)
+
+
 # ------------------------------------------------------------------
 # idempotent_ops: client-supplied idempotency keys (task 2712)
 # ------------------------------------------------------------------
@@ -1076,6 +1232,81 @@ async def test_record_idempotent_result_first_write_wins(journal):
     await journal.record_idempotent_result('op-dup', 'update_task', {'v': 'second'})
     got = await journal.get_idempotent_result('op-dup')
     assert got == {'v': 'first'}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_inside_the_window_is_returned(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    got = await journal.get_idempotent_result(
+        'op-w', recorded_since=datetime.now(UTC) - timedelta(hours=1)
+    )
+    assert got == {'ok': True}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_before_the_window_is_not_returned(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    got = await journal.get_idempotent_result(
+        'op-w', recorded_since=datetime.now(UTC) + timedelta(hours=1)
+    )
+    assert got is None
+
+
+@pytest.mark.asyncio
+async def test_no_window_returns_the_row_whenever_recorded(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    assert await journal.get_idempotent_result('op-w', recorded_since=None) == {
+        'ok': True
+    }
+
+
+@pytest.mark.asyncio
+async def test_recorded_at_stamps_the_row(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result(
+        'op-s', 'add_memory', {'ok': True}, recorded_at=now - timedelta(hours=2)
+    )
+    assert (
+        await journal.get_idempotent_result(
+            'op-s', recorded_since=now - timedelta(hours=1)
+        )
+        is None
+    )
+    assert await journal.get_idempotent_result(
+        'op-s', recorded_since=now - timedelta(hours=3)
+    ) == {'ok': True}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_before_the_replace_bound_is_replaced(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result(
+        'op-r', 'add_memory', {'v': 'stale'}, recorded_at=now - timedelta(hours=2)
+    )
+    await journal.record_idempotent_result(
+        'op-r',
+        'add_memory',
+        {'v': 'fresh'},
+        recorded_at=now,
+        replace_recorded_before=now - timedelta(hours=1),
+    )
+    assert await journal.get_idempotent_result(
+        'op-r', recorded_since=now - timedelta(hours=1)
+    ) == {'v': 'fresh'}
+
+
+@pytest.mark.asyncio
+async def test_a_row_inside_the_replace_bound_is_left_alone(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result('op-k', 'add_memory', {'v': 'first'})
+    await journal.record_idempotent_result(
+        'op-k',
+        'add_memory',
+        {'v': 'second'},
+        recorded_at=now,
+        replace_recorded_before=now - timedelta(hours=1),
+    )
+    assert await journal.get_idempotent_result('op-k') == {'v': 'first'}
 
 
 @pytest.mark.asyncio
@@ -1116,7 +1347,9 @@ async def test_prune_idempotent_ops_ages_out_old_rows(journal):
 async def test_prune_idempotent_ops_never_raises(journal):
     """A prune hiccup must not crash startup — returns 0, no raise."""
     await journal.close()
-    assert await journal.prune_idempotent_ops() == 0
+    assert await journal.prune_idempotent_ops(
+        older_than_days=WriteJournalConfig().idempotent_ops_retention_days,
+    ) == 0
 
 
 # --- write_ops(created_at) seekability (task 3304) -------------------------
@@ -1837,7 +2070,8 @@ def test_prune_write_ops_takes_every_bound_from_its_caller():
     assert defaulted == [], (
         'RED: prune_write_ops re-grew a default for '
         f'{defaulted} — that is a second copy of a number whose home is '
-        'config/schema.py::WriteJournalConfig, and server/main.py already '
+        'config/schema.py::WriteJournalConfig, and '
+        'services/write_ops_retention.py::prune_write_ops_pass already '
         'passes all six from there.'
     )
 

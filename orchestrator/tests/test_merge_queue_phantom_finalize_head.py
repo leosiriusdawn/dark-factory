@@ -53,6 +53,8 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 PHANTOM_PREFIX = '__merge_phantom_finalize_head__'
 
 # ---------------------------------------------------------------------------
@@ -224,7 +226,7 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         dead_task: asyncio.Task[MergeOutcome], caplog: pytest.LogCaptureFixture,
     ) -> None:
         t0 = clock.now()
-        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
         confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
         _strand(
             lane, config, request_id='mr-dead0001', task_id='5687',
@@ -251,7 +253,7 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         live_task: asyncio.Task[MergeOutcome],
     ) -> None:
         t0 = clock.now()
-        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
         confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
         _strand(
             lane, config, request_id='mr-live0001', task_id='5688',
@@ -270,7 +272,7 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         dead_task: asyncio.Task[MergeOutcome],
     ) -> None:
         t0 = clock.now()
-        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
         confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
         merge_wt = git_ops.worktree_base / '_merge-live0001'
         merge_wt.mkdir(parents=True)
@@ -290,7 +292,7 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         dead_task: asyncio.Task[MergeOutcome], live_task: asyncio.Task[MergeOutcome],
     ) -> None:
         t0 = clock.now()
-        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
         confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
         merge_wt = git_ops.worktree_base / '_merge-gone0001'
         entry = _strand(
@@ -330,7 +332,7 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         dead_task: asyncio.Task[MergeOutcome], caplog: pytest.LogCaptureFixture,
     ) -> None:
         t0 = clock.now()
-        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
         confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
         _strand(
             lane, config, request_id='mr-boom0001', task_id='5690',
@@ -365,7 +367,7 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
             git_ops, verifier=FakeVerifier(), clock=clock, escalation_queue=escalations,
         )
         t0 = clock.now()
-        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
         confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
         stranded = {'mr-dead0001', 'mr-dead0002'}
         for n, request_id in enumerate(sorted(stranded)):
@@ -397,7 +399,7 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         dead_task: asyncio.Task[MergeOutcome], caplog: pytest.LogCaptureFixture,
     ) -> None:
         t0 = clock.now()
-        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
         confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
         _strand(
             lane, config, request_id='mr-dead0001', task_id='5687',

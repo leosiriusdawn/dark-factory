@@ -8,7 +8,9 @@ accompanies a PRD's ``.capability-manifest.md`` (see
 field and of a producer task's ``metadata.delivered_checks``; the scheduler
 (orchestrator, task δ) is the canonical reader of ``metadata.delivered_checks``
 at the dispatch gate. :func:`sidecar_path` is the one home of the rule that
-derives a PRD's sidecar path from its PRD key.
+derives a PRD's sidecar path from its PRD key, :func:`sidecar_for` the one
+home of where that sidecar sits under a project root, and
+:func:`tracked_sidecar_paths` the one home of which sidecars git tracks there.
 
 This module also registers the ``metadata.delivered_checks`` sub-model with
 ``shared.task_metadata``'s W10 extension point
@@ -23,29 +25,46 @@ comment at the bottom of this module).
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Any, Final, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
+from shared.delivered_check_premise import CheckPremise
 from shared.task_metadata import ExternalDep, register_metadata_submodel
 
 __all__ = [
     'CHECK_SUBJECT_FIELD',
     'MECHANICAL_CHECK_KINDS',
+    'SIDECAR_SUFFIX',
     'CapabilityManifestDoc',
     'DeliveredCheck',
     'DeliveredCheckMeta',
     'ManifestCapability',
+    'ManifestDiscoveryUnavailable',
     'ManifestTask',
     'load_capability_manifest',
+    'metadata_check_entry',
     'parse_capability_manifest',
+    'sidecar_for',
     'sidecar_path',
+    'tracked_sidecar_paths',
 ]
 
-_SIDECAR_SUFFIX = '.capability-manifest.yaml'
+SIDECAR_SUFFIX: Final = '.capability-manifest.yaml'
+_PREMISE_FIELD: Final = 'premise'
 
 
 def sidecar_path(prd_key: str) -> str:
@@ -53,7 +72,62 @@ def sidecar_path(prd_key: str) -> str:
 
     ``plans/x-prd.md`` → ``plans/x-prd.capability-manifest.yaml``.
     """
-    return re.sub(r'\.md$', '', prd_key) + _SIDECAR_SUFFIX
+    return re.sub(r'\.md$', '', prd_key) + SIDECAR_SUFFIX
+
+
+def sidecar_for(prd_path: object, project_root: str | os.PathLike[str]) -> str | None:
+    """The root-relative POSIX path of the sidecar commit_planning would open for *prd_path* under *project_root*.
+
+    ``None`` when *prd_path* is not a non-empty str, cannot be resolved (an
+    embedded NUL), or resolves outside the root; contract C3 of
+    ``plans/review-all-s20-cli-invocation-and-usage-gate-prd.md``.
+    """
+    if not isinstance(prd_path, str) or not prd_path:
+        return None
+    root = Path(project_root).resolve()
+    try:
+        resolved = (root / sidecar_path(prd_path)).resolve()
+    except ValueError:
+        return None
+    if not resolved.is_relative_to(root):
+        return None
+    return resolved.relative_to(root).as_posix()
+
+
+class ManifestDiscoveryUnavailable(RuntimeError):
+    """git could not list the tracked sidecars.
+
+    Raised rather than returning ``[]`` because an empty corpus and an
+    unlistable one must not look alike (``docs/legibility/design-invariants.md``,
+    no-silent-fail-soft).
+    """
+
+
+def tracked_sidecar_paths(project_root: str | os.PathLike[str], *, timeout: float = 30) -> list[str]:
+    """Sorted root-relative paths of every git-TRACKED sidecar under *project_root*.
+
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, exits non-zero, or lists a path that is not UTF-8.
+    """
+    root = os.fspath(project_root)
+    try:
+        completed = subprocess.run(
+            ['git', '-C', root, 'ls-files', '-z', '--', f'*{SIDECAR_SUFFIX}'],
+            capture_output=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ManifestDiscoveryUnavailable(f'could not run git ls-files in {root}: {exc}') from exc
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode('utf-8', errors='replace').strip()
+        raise ManifestDiscoveryUnavailable(
+            f'git ls-files failed in {root} (rc={completed.returncode}): {stderr or "no stderr"}'
+        )
+    try:
+        listing = completed.stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ManifestDiscoveryUnavailable(f'git ls-files in {root} listed a non-UTF-8 path: {exc}') from exc
+    return sorted({p for p in listing.split('\0') if p})
 
 
 def _check_kind_conditional_fields(
@@ -163,7 +237,7 @@ class _CheckFieldsBase(BaseModel):
     """Shared check-descriptor fields (PRD §Contract).
 
     Private base for :class:`DeliveredCheck` and :class:`DeliveredCheckMeta`,
-    factoring out the six descriptor fields common to both so a future field
+    factoring out the seven descriptor fields common to both so a future field
     addition only needs to change in one place — the per-kind
     cross-field *rules* were already centralized in
     :func:`_check_kind_conditional_fields`, but the field *declarations*
@@ -173,6 +247,10 @@ class _CheckFieldsBase(BaseModel):
     subclasses, as is the ``model_validator`` itself (it needs a
     subclass-specific ``model_name`` for error messages, and only
     ``DeliveredCheck`` has a ``reason`` to pass through).
+
+    ``premise`` is the optional dated claim a world-claim check rests on, valid
+    on every kind and left out of a dump when absent; ``docs/task-authoring.md``
+    §3.3 holds its rules.
     """
 
     model_config = ConfigDict(extra='forbid')
@@ -183,6 +261,14 @@ class _CheckFieldsBase(BaseModel):
     script: str | None = None
     args: list[str] = Field(default_factory=list)
     timeout_secs: int | None = None
+    premise: CheckPremise | None = None
+
+    @model_serializer(mode='wrap')
+    def _omit_absent_premise(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dumped = handler(self)
+        if self.premise is None:
+            dumped.pop(_PREMISE_FIELD, None)
+        return dumped
 
 
 class DeliveredCheck(_CheckFieldsBase):
@@ -519,6 +605,23 @@ class DeliveredCheckMeta(_CheckFieldsBase):
             timeout_secs=self.timeout_secs,
         )
         return self
+
+    @classmethod
+    def predicate_of(cls, raw: Mapping[str, Any]) -> DeliveredCheckMeta:
+        """Validate *raw* without its premise: a premise annotates a check and never decides its verdict."""
+        return cls.model_validate({k: v for k, v in raw.items() if k != _PREMISE_FIELD})
+
+
+def metadata_check_entry(capability_name: str, check: DeliveredCheck) -> dict[str, Any]:
+    """The ``metadata.delivered_checks`` entry for sidecar *check* of capability *capability_name*.
+
+    The one sidecar → metadata copy rule, so every shared descriptor field
+    propagates. Raises ``ValidationError`` for a ``'manual'`` check, which is
+    never copied.
+    """
+    return DeliveredCheckMeta.model_validate(
+        {**check.model_dump(exclude={'reason'}), 'name': capability_name}
+    ).model_dump()
 
 
 MECHANICAL_CHECK_KINDS: tuple[MechanicalCheckKind, ...] = get_args(

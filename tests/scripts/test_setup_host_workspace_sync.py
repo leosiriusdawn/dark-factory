@@ -5,6 +5,7 @@ The slice runs with `uv` replaced by a recording stub, so nothing is installed.
 
 import pathlib
 
+import pytest
 from setup_host_sections import (
     REPO_ROOT,
     run_section,
@@ -12,6 +13,8 @@ from setup_host_sections import (
     stub_bin_dir,
     write_stub,
 )
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _START = 'info "Syncing Python'
 _END = 'info "Installing fused-memory systemd unit"'

@@ -21,6 +21,8 @@ import pytest
 import verify_command_invariants as vci
 import yaml
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 HOOK_PATH = REPO_ROOT / "hooks" / "project-checks"
 DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"

@@ -5,7 +5,7 @@ deterministic-gate closure rule is only sound if BOTH stages hold it.  These
 tests pin the WIRING (one shared constant, embedded verbatim in both assembled
 prompts and surviving both branches of ``build_stage2_system_prompt``) rather
 than the prose — the same shape as the existing
-``_STAGE1_/_STAGE2_GRAPHITI_QUEUED_GUIDANCE`` constants.  Prose may be reworded
+``GRAPHITI_QUEUED_GUIDANCE`` constant.  Prose may be reworded
 freely; the wiring may not silently break.
 
 The guidance is rendered as a SUBSECTION of the shared escalation-store
@@ -34,9 +34,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from reconciliation.stage_builders import build_stage, set_stage_inputs
 
 from fused_memory.config.schema import ReconciliationConfig
-from fused_memory.models.reconciliation import StageId
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.prompts import (
     _GATE_CLOSURE_ARCHIVE_GUIDANCE,
@@ -50,6 +50,8 @@ from fused_memory.reconciliation.prompts.stage2 import (
 )
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # The orchestrator's escalation queue — a DIFFERENT store from the
 # reconciliation one that recon stages are wired to.  Declared here so the
@@ -68,16 +70,15 @@ def _make_consolidator(recon_report_port: int = 8003) -> MemoryConsolidator:
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
 
-    return MemoryConsolidator(
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
+    return build_stage(
+        MemoryConsolidator,
+        memory_service=memory_mock,
+        taskmaster=AsyncMock(),
+        journal=AsyncMock(),
+        config=config,
         scope=ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
         recon_report_port=recon_report_port,
     )
@@ -254,7 +255,10 @@ class TestReconStageEscalationServerIdentity:
         cfg = ReconciliationConfig()
 
         # Exactly how harness._start_escalation_server builds it (harness.py:2034).
-        stage._escalation_url = f'http://{cfg.escalation_host}:{cfg.escalation_port}/mcp'
+        set_stage_inputs(
+            stage,
+            escalation_url=f'http://{cfg.escalation_host}:{cfg.escalation_port}/mcp',
+        )
 
         servers = stage._build_mcp_config()['mcpServers']
 

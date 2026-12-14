@@ -2,31 +2,54 @@
 
 import copy
 import errno
+import fnmatch
+import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _defect_ruling_fixtures import RULED_REF, SECOND_RULED_REF, contract_ruling
+from _plan_model_helpers import read_model
 from _review_fixtures import review_aggregation, review_issue
+from _review_payloads import blocking_review, pass_review
+from escalation.disposition import ReviewerDisposition
 from shared import safe_io
+from shared.defects import IssueKind, IssueKindFlag, RulingSubject
 
 from orchestrator.artifacts import (
+    LANE_SYMLINKED_ARTIFACTS,
+    PLAN_BASE_COMMIT_KEY,
     PLAN_SCHEMA_VERSION,
     PLAN_TASK_TEXT_FP_KEY,
     ArtifactWriteError,
+    LanePlanFault,
+    LanePlanFaultKind,
+    LanePlanOccupant,
+    PlanConfirmation,
     PlanMutexNotHeld,
+    PlanState,
     ReviewAggregation,
+    ReviewsRootMissing,
     TaskArtifacts,
+    ZeroOutputEvidencePhase,
     _normalize_plan,
+    format_issue_section,
     iteration_entry_written_by_orchestrator,
+    plan_task_text_fp,
+    recorded_reviewer_fingerprint,
+    verdict_minted_under,
 )
-from orchestrator.review_payload import ReviewPayloadError
+from orchestrator.mcp.verdict_tools import _submit_review_verdict
+from orchestrator.review_payload import DefectRuling, NoteDisposition, ReviewPayloadError
 
 
 @pytest.fixture
@@ -467,37 +490,70 @@ VALID_PLAN_WITH_STEPS = {
     ],
 }
 
+CONFIRMED_AT = '2026-01-01T00:00:00+00:00'
+CONFIRMED_PLAN_WITH_STEPS = {**VALID_PLAN_WITH_STEPS, '_finalized_at': CONFIRMED_AT}
+
+
+def _artifacts_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.name == 'orchestrator.artifacts' and record.levelname == 'WARNING'
+    ]
+
 
 class TestPlanProvenance:
     def test_stamp_plan_provenance_adds_session_id_and_created_at(self, artifacts: TaskArtifacts):
         # Must use a valid plan with at least one step (empty steps raises ValueError)
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.stamp_plan_provenance('session-abc123')
         updated = artifacts.read_plan()
         assert updated['_session_id'] == 'session-abc123'
         assert '_created_at' in updated
 
-    def test_stamp_plan_provenance_backfills_finalized_marker(self, artifacts: TaskArtifacts):
-        # Invariant: a provenance-stamped plan is complete, so it carries the
-        # completeness marker even when confirm_plan was not the writer (eval
-        # initial_plan / SIMPLE_TASK paths).
+    def test_stamping_an_unconfirmed_plan_confirms_it_injected_and_warns(
+        self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
+    ):
         artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
-        artifacts.stamp_plan_provenance('session-abc123')
-        assert artifacts.read_plan()['_finalized_at']
+        with caplog.at_level('WARNING', logger='orchestrator.artifacts'):
+            artifacts.stamp_plan_provenance('session-abc123')
+        plan = read_model(artifacts)
+        assert plan.state is PlanState.STAMPED
+        assert plan.lifecycle.confirmation is PlanConfirmation.INJECTED
+        assert artifacts.read_plan()['_confirmed_by'] == 'injected'
+        (warning,) = _artifacts_warnings(caplog)
+        assert 'task-1' in warning
+        assert 'partial' in warning
+
+    def test_stamping_a_confirmed_plan_keeps_its_confirmation_silently_and_returns_the_plan(
+        self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
+    ):
+        artifacts.write_plan({**CONFIRMED_PLAN_WITH_STEPS, '_confirmed_by': 'architect'})
+        with caplog.at_level('WARNING', logger='orchestrator.artifacts'):
+            written = artifacts.stamp_plan_provenance('session-abc123')
+        plan = read_model(artifacts)
+        assert written == plan
+        assert plan.state is PlanState.STAMPED
+        assert plan.lifecycle.confirmed_at == CONFIRMED_AT
+        assert plan.lifecycle.confirmed_by is PlanConfirmation.ARCHITECT
+        assert _artifacts_warnings(caplog) == []
+
+    def test_the_returned_plan_is_the_plan_on_disk_for_an_unversioned_plan(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('plan.json').write_text(json.dumps(CONFIRMED_PLAN_WITH_STEPS))
+        written = artifacts.stamp_plan_provenance('session-abc123')
+        assert written.lifecycle.schema_version == PLAN_SCHEMA_VERSION
+        assert written == read_model(artifacts)
 
     def test_stamp_plan_provenance_preserves_existing_finalized_marker(self, artifacts: TaskArtifacts):
-        # setdefault must not clobber a marker the architect already stamped.
-        plan = dict(VALID_PLAN_WITH_STEPS)
-        plan['_finalized_at'] = '2026-01-01T00:00:00+00:00'
-        artifacts.write_plan(plan)
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.stamp_plan_provenance('session-abc123')
-        assert artifacts.read_plan()['_finalized_at'] == '2026-01-01T00:00:00+00:00'
+        assert artifacts.read_plan()['_finalized_at'] == CONFIRMED_AT
 
     def test_stamp_plan_provenance_preserves_existing_plan_data(self, artifacts: TaskArtifacts):
         plan = {
             'task_id': 'task-1',
             'analysis': 'Some analysis',
             'steps': [{'id': 'step-1', 'status': 'pending'}],
+            '_finalized_at': CONFIRMED_AT,
         }
         artifacts.write_plan(plan)
         artifacts.stamp_plan_provenance('session-abc123')
@@ -509,7 +565,7 @@ class TestPlanProvenance:
     def test_stamp_plan_provenance_writes_the_task_text_fingerprint(
         self, artifacts: TaskArtifacts,
     ):
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.stamp_plan_provenance('session-abc123', task_text_fp='tfp:new')
         updated = artifacts.read_plan()
         assert updated[PLAN_TASK_TEXT_FP_KEY] == 'tfp:new'
@@ -519,14 +575,14 @@ class TestPlanProvenance:
     def test_stamp_plan_provenance_fingerprint_overwrites_a_stale_one(
         self, artifacts: TaskArtifacts,
     ):
-        artifacts.write_plan({**VALID_PLAN_WITH_STEPS, PLAN_TASK_TEXT_FP_KEY: 'tfp:old'})
+        artifacts.write_plan({**CONFIRMED_PLAN_WITH_STEPS, PLAN_TASK_TEXT_FP_KEY: 'tfp:old'})
         artifacts.stamp_plan_provenance('session-abc123', task_text_fp='tfp:new')
         assert artifacts.read_plan()[PLAN_TASK_TEXT_FP_KEY] == 'tfp:new'
 
     def test_stamp_plan_provenance_without_fingerprint_keeps_the_existing_one(
         self, artifacts: TaskArtifacts,
     ):
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.stamp_plan_provenance('planner', task_text_fp='tfp:authored')
         artifacts.stamp_plan_provenance('implementer-iteration')
         updated = artifacts.read_plan()
@@ -536,22 +592,31 @@ class TestPlanProvenance:
     def test_stamp_plan_provenance_without_fingerprint_adds_none(
         self, artifacts: TaskArtifacts,
     ):
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.stamp_plan_provenance('session-abc123')
         assert PLAN_TASK_TEXT_FP_KEY not in artifacts.read_plan()
 
+    def test_plan_task_text_fp_reads_a_stamped_fingerprint(self):
+        assert plan_task_text_fp({PLAN_TASK_TEXT_FP_KEY: 'tfp:x'}) == 'tfp:x'
+
+    @pytest.mark.parametrize('plan', [
+        {}, {PLAN_TASK_TEXT_FP_KEY: ''}, {PLAN_TASK_TEXT_FP_KEY: None}, {PLAN_TASK_TEXT_FP_KEY: 7},
+    ], ids=['absent', 'empty', 'none', 'int'])
+    def test_plan_task_text_fp_is_none_for_an_absent_or_malformed_stamp(self, plan: dict):
+        assert plan_task_text_fp(plan) is None
+
     def test_validate_plan_owner_true_for_matching_session(self, artifacts: TaskArtifacts):
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.stamp_plan_provenance('session-abc123')
         assert artifacts.validate_plan_owner('session-abc123') is True
 
     def test_validate_plan_owner_false_for_mismatched_session(self, artifacts: TaskArtifacts):
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.stamp_plan_provenance('session-abc123')
         assert artifacts.validate_plan_owner('session-different') is False
 
     def test_validate_plan_owner_false_when_no_provenance(self, artifacts: TaskArtifacts):
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         # Not stamped — no _session_id in plan
         assert artifacts.validate_plan_owner('session-abc123') is False
 
@@ -564,7 +629,7 @@ class TestPlanProvenance:
         sessions must be accepted as valid owners; a third party still
         is not.
         """
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.stamp_plan_provenance('orig-planner')
         artifacts.bump_revalidation_stamp('reval-runner')
 
@@ -638,24 +703,30 @@ class TestBumpRevalidationStamp:
     """Tests for ``bump_revalidation_stamp`` — Lever B's confirm_plan-equivalent."""
 
     def test_stamps_revalidated_at_and_session(self, artifacts: TaskArtifacts):
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
         artifacts.bump_revalidation_stamp('sess-1')
         updated = artifacts.read_plan()
         assert '_revalidated_at' in updated
         assert updated['_revalidated_by_session'] == 'sess-1'
 
-    def test_updates_base_commit_when_provided(self, artifacts: TaskArtifacts):
-        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
-        artifacts.bump_revalidation_stamp('sess-1', base_commit='newsha456')
-        assert artifacts.read_base_commit() == 'newsha456'
+    def test_advances_the_plan_base_not_the_dispatch_base(self, worktree: Path):
+        worktree.mkdir(parents=True, exist_ok=True)
+        ta = TaskArtifacts(worktree)
+        ta.init('task-1', 'T', 'd', base_commit='originalsha')
+        ta.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+        ta.bump_revalidation_stamp('sess-1', base_commit='newsha456')
+        assert ta.read_plan()[PLAN_BASE_COMMIT_KEY] == 'newsha456'
+        assert ta.read_base_commit() == 'originalsha'
 
     def test_leaves_base_commit_when_none(self, worktree: Path):
         worktree.mkdir(parents=True, exist_ok=True)
         ta = TaskArtifacts(worktree)
         ta.init('task-1', 'T', 'd', base_commit='originalsha')
-        ta.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        ta.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+        ta.stamp_plan_provenance('s0', base_commit='planbase')
         ta.bump_revalidation_stamp('sess-1')  # base_commit=None default
         assert ta.read_base_commit() == 'originalsha'
+        assert ta.read_plan()[PLAN_BASE_COMMIT_KEY] == 'planbase'
 
     def test_raises_on_missing_plan(self, artifacts: TaskArtifacts):
         with pytest.raises(ValueError, match='valid plan'):
@@ -665,6 +736,32 @@ class TestBumpRevalidationStamp:
         artifacts.artifact_path('plan.json').write_text('{"steps": []}')
         with pytest.raises(ValueError, match='valid plan'):
             artifacts.bump_revalidation_stamp('sess-1')
+
+    def test_a_stamped_plan_stays_stamped(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+        artifacts.stamp_plan_provenance('planner')
+        before = read_model(artifacts)
+        artifacts.bump_revalidation_stamp('reval', base_commit='newbase')
+        after = read_model(artifacts)
+        assert after.state is PlanState.STAMPED
+        assert after.lifecycle.confirmed_at == before.lifecycle.confirmed_at
+        assert after.lifecycle.session_id == 'planner'
+
+
+class TestReopenPlan:
+    def test_it_clears_the_confirmation_and_keeps_the_steps(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+
+        artifacts.reopen_plan()
+
+        reopened = artifacts.read_plan()
+        assert '_finalized_at' not in reopened
+        assert reopened['steps'] == CONFIRMED_PLAN_WITH_STEPS['steps']
+
+    def test_without_a_plan_it_writes_nothing(self, artifacts: TaskArtifacts):
+        artifacts.reopen_plan()
+
+        assert artifacts.read_plan_model() is None
 
 
 class TestSetPlanFiles:
@@ -681,6 +778,7 @@ class TestSetPlanFiles:
                 {'id': 'step-1', 'type': 'test', 'description': 'Write test', 'status': 'pending', 'commit': None},
             ],
             'design_decisions': [{'decision': 'Use X', 'rationale': 'Because Y'}],
+            '_finalized_at': CONFIRMED_AT,
         }
         artifacts.write_plan(plan)
         artifacts.stamp_plan_provenance('S')
@@ -698,7 +796,7 @@ class TestSetPlanFiles:
     def test_preserves_original_session_id_when_owner_via_revalidation(
         self, artifacts: TaskArtifacts,
     ):
-        plan = dict(VALID_PLAN_WITH_STEPS)
+        plan = dict(CONFIRMED_PLAN_WITH_STEPS)
         plan['files'] = ['a.py']
         artifacts.write_plan(plan)
         artifacts.stamp_plan_provenance('orig-planner')
@@ -711,6 +809,33 @@ class TestSetPlanFiles:
         assert updated['_session_id'] == 'orig-planner'
         assert updated['_revalidated_by_session'] == 'reval-runner'
         assert artifacts.validate_plan_owner('reval-runner') is True
+
+    def test_a_stamped_plan_stays_stamped(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+        artifacts.stamp_plan_provenance('S')
+        before = read_model(artifacts)
+        artifacts.set_plan_files(['a.py'], 'S')
+        after = read_model(artifacts)
+        assert after.state is PlanState.STAMPED
+        assert after.lifecycle == before.lifecycle
+
+    def test_an_unowned_confirmed_plan_passes_to_the_caller_with_created_at_backfilled(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+        artifacts.set_plan_files(['a.py'], 'scope')
+        after = read_model(artifacts)
+        assert after.state is PlanState.STAMPED
+        assert after.lifecycle.session_id == 'scope'
+        assert after.lifecycle.created_at is not None
+        assert after.lifecycle.confirmed_at == CONFIRMED_AT
+
+    def test_an_ownership_transfer_does_not_clobber_an_existing_created_at(self, artifacts: TaskArtifacts):
+        artifacts.write_plan({**CONFIRMED_PLAN_WITH_STEPS, '_created_at': CONFIRMED_AT})
+        artifacts.set_plan_files(['a.py'], 'scope')
+        after = read_model(artifacts)
+        assert after.lifecycle.session_id == 'scope'
+        assert after.lifecycle.created_at == CONFIRMED_AT
 
 
 class TestStalePlanLock:
@@ -814,70 +939,6 @@ class TestPlanLock:
         result = artifacts.lock_plan('session-abc')
         assert result is True
         assert lock_path.exists()
-
-
-class TestPlanLockRunId:
-    """``lock_plan`` persists the process-level run id (task 3563).
-
-    plan.lock historically carried only ``session_id``/``locked_at``/
-    ``owner_pid``, so ``TaskGroundTruth``'s PLAN_LOCK claimant source had no
-    run_id to compose a full ``compose_claimant_run_id`` identity from.
-    Recording it here makes the lock-derived identity byte-identical to the
-    DB claimant stamp that the SAME incarnation writes.
-
-    The key is written ONLY when the run id is known and non-blank, so an
-    ABSENT ``run_id`` unambiguously means "unknown" — covering both legacy
-    locks already on disk and harness-less (test/eval) workflows.  It must
-    never be written as ``''``, which the resolver could not distinguish from
-    a genuinely empty run_id component.
-    """
-
-    def test_lock_plan_persists_run_id_alongside_existing_keys(
-        self, artifacts: TaskArtifacts
-    ):
-        assert artifacts.lock_plan('sess-x', run_id='run-abc') is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert lock_data['run_id'] == 'run-abc'
-        # The pre-existing keys are untouched.
-        assert lock_data['session_id'] == 'sess-x'
-        assert lock_data['owner_pid'] == os.getpid()
-        assert 'locked_at' in lock_data
-
-    def test_legacy_positional_call_writes_no_run_id_key(self, artifacts: TaskArtifacts):
-        """The un-widened call site must leave the key ABSENT, not empty."""
-        assert artifacts.lock_plan('sess-x') is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert 'run_id' not in lock_data
-
-    @pytest.mark.parametrize(
-        'run_id',
-        [None, '', '   ', '\t\n'],
-        ids=['none', 'empty', 'spaces', 'whitespace'],
-    )
-    def test_unknown_or_blank_run_id_omits_the_key_entirely(
-        self, artifacts: TaskArtifacts, run_id
-    ):
-        assert artifacts.lock_plan('sess-x', run_id=run_id) is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert 'run_id' not in lock_data, (
-            'a blank/unknown run_id must be omitted, never written as a '
-            'falsy value the resolver would mistake for a known component'
-        )
-
-    def test_run_id_does_not_change_acquire_semantics(self, artifacts: TaskArtifacts):
-        """The return contract is untouched: True on acquire, False when held."""
-        first = artifacts.lock_plan('sess-x', run_id='run-abc')
-        second = artifacts.lock_plan('sess-other', run_id='run-other')
-        assert first is True
-        assert second is False
-        # The loser must not have clobbered the winner's record.
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert lock_data['session_id'] == 'sess-x'
-        assert lock_data['run_id'] == 'run-abc'
 
 
 class TestAgentSession:
@@ -1363,6 +1424,35 @@ class TestReviews:
         agg = self._aggregation([])
         assert agg.format_for_escalation() == agg.format_for_replan()
 
+    @staticmethod
+    def _kind_line(text: str) -> str:
+        [line] = [line for line in text.splitlines() if line.startswith('**Kind:**')]
+        return line
+
+    def test_an_issue_kind_is_rendered_as_written(self):
+        issue = {**review_issue('alpha', 'blocking'), 'kind': IssueKind.DOCS.value}
+
+        text = format_issue_section('# Feedback\n', [issue])
+
+        assert self._kind_line(text) == f'**Kind:** {IssueKind.DOCS.value}'
+
+    @pytest.mark.parametrize(
+        ('kind', 'flag'),
+        [
+            pytest.param(None, IssueKindFlag.MISSING, id='missing'),
+            pytest.param('bug', IssueKindFlag.UNRECOGNISED, id='unrecognised'),
+        ],
+    )
+    def test_a_kind_read_fail_closed_is_rendered_with_its_flag(self, kind, flag):
+        issue = review_issue('alpha', 'blocking')
+        if kind is not None:
+            issue['kind'] = kind
+
+        line = self._kind_line(review_aggregation([issue], []).format_for_replan())
+
+        assert line.startswith(f'**Kind:** {IssueKind.DEFECT.value}')
+        assert flag.value in line
+
     def test_format_for_replan_stays_blocking_only(self):
         agg = self._aggregation(['alpha', 'beta'])
         text = agg.format_for_replan()
@@ -1424,6 +1514,145 @@ class TestReviews:
             has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
         )
         assert agg.errored_reviews == {}
+
+
+_ADDRESSED_NOTE = {
+    'escalation_id': 'esc-42-1', 'disposition': 'addressed', 'rationale': 'fixed in foo.py',
+}
+_WORK_NOTE = {
+    'escalation_id': 'esc-42-2', 'disposition': 'work', 'rationale': 'needs its own task',
+}
+_TYPED_NOTES = (
+    NoteDisposition('esc-42-1', ReviewerDisposition.ADDRESSED, 'fixed in foo.py'),
+    NoteDisposition('esc-42-2', ReviewerDisposition.WORK, 'needs its own task'),
+)
+
+
+class TestReviewNoteDispositions:
+    def test_mirrored_review_dispositions_reach_the_aggregation_in_order(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'PASS',
+            'issues': [],
+            'summary': 'OK',
+            'note_dispositions': [dict(_ADDRESSED_NOTE), dict(_WORK_NOTE)],
+        })
+
+        assert artifacts.aggregate_reviews().note_dispositions == _TYPED_NOTES
+
+    def test_an_error_review_contributes_no_dispositions(self, artifacts: TaskArtifacts):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'ERROR',
+            'issues': [],
+            'summary': 'Reviewer error',
+            'note_dispositions': [dict(_ADDRESSED_NOTE)],
+        })
+
+        assert artifacts.aggregate_reviews().note_dispositions == ()
+
+    def test_a_review_without_the_key_gives_none(self, artifacts: TaskArtifacts):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'PASS',
+            'issues': [],
+            'summary': 'OK',
+        })
+
+        assert artifacts.aggregate_reviews().note_dispositions == ()
+
+    def test_dispositions_survive_the_verdict_tool_to_mirror_round_trip(
+        self, artifacts: TaskArtifacts,
+    ):
+        role = 'reviewer_comprehensive'
+        result = _submit_review_verdict(
+            artifacts, role, 'sid', role, 'PASS', [], 'OK',
+            note_dispositions=[dict(_ADDRESSED_NOTE), dict(_WORK_NOTE)],
+        )
+        assert result['status'] == 'ok'
+        envelope = artifacts.read_verdict(role)
+        assert envelope is not None
+
+        artifacts.write_review(role, envelope['verdict'])
+
+        assert artifacts.aggregate_reviews().note_dispositions == _TYPED_NOTES
+
+    def test_a_directly_built_aggregation_carries_no_dispositions(self):
+        aggregation = ReviewAggregation(
+            has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
+        )
+
+        assert aggregation.note_dispositions == ()
+
+
+_RETIREMENT_RULING = contract_ruling(
+    ref=SECOND_RULED_REF, subject=RulingSubject.RETIREMENT.value, accepted=False,
+)
+_TYPED_RULINGS = (
+    DefectRuling(RULED_REF, RulingSubject.CLOSURE, True),
+    DefectRuling(SECOND_RULED_REF, RulingSubject.RETIREMENT, False),
+)
+
+
+class TestReviewDefectRulings:
+    def test_mirrored_review_rulings_reach_the_aggregation_in_order(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'PASS',
+            'issues': [],
+            'summary': 'OK',
+            'defect_rulings': [contract_ruling(), dict(_RETIREMENT_RULING)],
+        })
+
+        assert artifacts.aggregate_reviews().defect_rulings == _TYPED_RULINGS
+
+    def test_an_error_review_contributes_no_rulings(self, artifacts: TaskArtifacts):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'ERROR',
+            'issues': [],
+            'summary': 'Reviewer error',
+            'defect_rulings': [contract_ruling()],
+        })
+
+        assert artifacts.aggregate_reviews().defect_rulings == ()
+
+    def test_a_review_without_the_key_gives_none(self, artifacts: TaskArtifacts):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'PASS',
+            'issues': [],
+            'summary': 'OK',
+        })
+
+        assert artifacts.aggregate_reviews().defect_rulings == ()
+
+    def test_rulings_survive_the_verdict_tool_to_mirror_round_trip(
+        self, artifacts: TaskArtifacts,
+    ):
+        role = 'reviewer_comprehensive'
+        result = _submit_review_verdict(
+            artifacts, role, 'sid', role, 'PASS', [], 'OK',
+            defect_rulings=[contract_ruling(), dict(_RETIREMENT_RULING)],
+        )
+        assert result['status'] == 'ok'
+        envelope = artifacts.read_verdict(role)
+        assert envelope is not None
+
+        artifacts.write_review(role, envelope['verdict'])
+
+        assert artifacts.aggregate_reviews().defect_rulings == _TYPED_RULINGS
+
+    def test_a_directly_built_aggregation_carries_no_rulings(self):
+        aggregation = ReviewAggregation(
+            has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
+        )
+
+        assert aggregation.defect_rulings == ()
 
 
 class TestBlockingDependency:
@@ -1918,6 +2147,42 @@ class TestPlanNormalizationIntegration:
         assert 'steps' in raw_on_disk
         assert 'tdd_steps' not in raw_on_disk
 
+    def test_peek_plan_normalizes_without_writing_back(self, artifacts: TaskArtifacts):
+        plan_path = artifacts.artifact_path('plan.json')
+        raw = {'task_id': 'task-1', 'tdd_steps': [{'id': 'step-1', 'status': 'pending'}]}
+        plan_path.write_text(json.dumps(raw))
+        bytes_before = plan_path.read_bytes()
+        listing_before = sorted(p.name for p in plan_path.parent.iterdir())
+
+        plan = artifacts.peek_plan()
+
+        assert 'tdd_steps' not in plan
+        assert [step['id'] for step in plan['steps']] == ['step-1']
+        assert plan_path.read_bytes() == bytes_before
+        assert sorted(p.name for p in plan_path.parent.iterdir()) == listing_before
+
+    def test_only_the_on_disk_repair_warns(self, artifacts: TaskArtifacts, caplog):
+        plan_path = artifacts.artifact_path('plan.json')
+        plan_path.write_text(json.dumps({'tdd_steps': ['write the test']}))
+
+        def artifact_warnings() -> list[str]:
+            return [
+                record.getMessage()
+                for record in caplog.records
+                if record.name == 'orchestrator.artifacts'
+                and record.levelname == 'WARNING'
+            ]
+
+        with caplog.at_level('WARNING'):
+            artifacts.peek_plan()
+            artifacts.peek_plan()
+            assert artifact_warnings() == []
+
+            artifacts.read_plan()
+            [repair_warning] = artifact_warnings()
+
+        assert str(plan_path) in repair_warning
+
     def test_read_plan_no_write_when_valid(self, artifacts: TaskArtifacts):
         valid = {
             'task_id': 'task-1',
@@ -1982,21 +2247,6 @@ class TestStringItemResilience:
 class TestWorktreeMissingTolerance:
     """Best-effort writes survive a deleted worktree without raising."""
 
-    def test_write_review_skips_when_root_gone(self, tmp_path: Path, caplog):
-        worktree = tmp_path / 'gone'
-        worktree.mkdir()
-        ta = TaskArtifacts(worktree)
-        ta.init('task-x', 'gone', 'desc')
-        # Remove the worktree out-of-band
-        import shutil
-        shutil.rmtree(worktree)
-        assert not ta.task_root.is_dir()
-
-        # Must not raise
-        ta.write_review('reviewer-x', {'verdict': 'PASS', 'issues': []})
-        # And nothing was created
-        assert not ta.task_root.exists()
-
     def test_write_verdict_skips_when_root_gone(self, tmp_path: Path):
         worktree = tmp_path / 'gone-verdict'
         worktree.mkdir()
@@ -2025,6 +2275,29 @@ class TestWorktreeMissingTolerance:
 
         # _write_json into an artifact whose root is gone — should swallow
         ta._write_json('reviews/foo.json', {'a': 1})  # no exception
+        assert not ta.task_root.exists()
+        assert not worktree.exists()
+
+    @pytest.mark.parametrize('write', [
+        pytest.param(lambda ta: ta.set_review_counters(review_cycles_total=1),
+                     id='set_review_counters'),
+        pytest.param(lambda ta: ta.record_review_verdict('tree', 'PASS', False),
+                     id='record_review_verdict'),
+        pytest.param(lambda ta: ta.write_plan({'task_id': 't', 'title': 'p', 'steps': []}),
+                     id='write_plan'),
+        pytest.param(lambda ta: ta.write_blocking_dependency('7', 'r', 'sha'),
+                     id='write_blocking_dependency'),
+    ])
+    def test_default_path_writers_leave_a_vanished_root_gone(self, tmp_path: Path, write):
+        worktree = tmp_path / 'gone-default'
+        worktree.mkdir()
+        ta = TaskArtifacts(worktree)
+        ta.init('task-d', 'gone', 'desc')
+        shutil.rmtree(worktree)
+
+        write(ta)
+
+        assert not worktree.exists()
 
     def test_write_review_still_raises_for_genuine_io_errors(
         self, tmp_path: Path, monkeypatch
@@ -2036,12 +2309,10 @@ class TestWorktreeMissingTolerance:
         # Root exists, so the FileNotFoundError tolerance in ``_write_json``
         # must NOT engage and a genuine I/O failure must surface.
         #
-        # The patch deliberately targets ``Path.mkdir`` — a seam BOTH write
-        # strategies traverse: the historical ``path.parent.mkdir(...)`` +
-        # ``path.write_text(...)`` pair, and the atomic
-        # ``safe_io.atomic_write_text(..., mkdir=True)`` delegation that
-        # replaced it (which calls ``p.parent.mkdir(parents=True,
-        # exist_ok=True)`` itself).  Do NOT re-narrow this to ``write_text``:
+        # The patch deliberately targets ``Path.mkdir``: ``_write_json``
+        # creates the artifact's own directory (here reviews/) with
+        # ``Path.mkdir`` before the atomic write, which is why patching it
+        # still exercises the seam.  Do NOT re-narrow this to ``write_text``:
         # the atomic writer writes through an ``os.fdopen`` handle and never
         # calls it, so such a patch would stop exercising anything.
         import pathlib
@@ -2097,6 +2368,50 @@ class TestTaskRootFor:
         assert TaskArtifacts.meta_root_for(self.BASE, '_lane-3') == (
             self.BASE / '.task-meta' / '_lane-3'
         )
+
+
+class TestTaskRoots:
+    """`task_roots` enumerates exactly the directories `task_root_for` derives,
+    keyed by the task id parsed back off the `task-<id>` name.
+    """
+
+    def test_round_trips_task_root_for(self, tmp_path: Path):
+        ids = ['3155', 'a.b-c_9']
+        for task_id in ids:
+            TaskArtifacts.task_root_for(tmp_path, task_id).mkdir(parents=True)
+
+        assert TaskArtifacts.task_roots(tmp_path) == {
+            task_id: TaskArtifacts.task_root_for(tmp_path, task_id) for task_id in ids
+        }
+
+    def test_excludes_lane_roots_files_symlinks_and_invalid_ids(self, tmp_path: Path):
+        meta = tmp_path / '.task-meta'
+        for lane in ('_lane-0', '3159', '_iact-x'):
+            (meta / lane).mkdir(parents=True)
+        (meta / 'task-7').write_text('not a dir')
+        real_dir = tmp_path / 'elsewhere'
+        real_dir.mkdir()
+        (meta / 'task-8').symlink_to(real_dir, target_is_directory=True)
+        (meta / 'task-').mkdir()
+        (meta / 'task-a b').mkdir()
+        valid = TaskArtifacts.task_root_for(tmp_path, '42')
+        valid.mkdir()
+
+        assert TaskArtifacts.task_roots(tmp_path) == {'42': valid}
+
+    def test_missing_task_meta_dir_is_empty(self, tmp_path: Path):
+        assert TaskArtifacts.task_roots(tmp_path) == {}
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory modes')
+    def test_unlistable_task_meta_raises_oserror(self, tmp_path: Path):
+        meta = tmp_path / '.task-meta'
+        TaskArtifacts.task_root_for(tmp_path, '1').mkdir(parents=True)
+        meta.chmod(0o000)
+        try:
+            with pytest.raises(OSError):
+                TaskArtifacts.task_roots(tmp_path)
+        finally:
+            meta.chmod(0o755)
 
 
 class TestReadLaneTaskId:
@@ -2238,6 +2553,7 @@ class TestReadPlanNewThenOldCompat:
         (legacy_root / 'plan.json').write_text(json.dumps(legacy_plan))
 
         ta = TaskArtifacts(worktree, meta_root)
+        ta.init('task-1', 'Test Task', 'Desc')
         ta.write_plan({'steps': [{'id': 'new-step', 'status': 'pending', 'commit': None}]})
 
         read = ta.read_plan()
@@ -2366,6 +2682,87 @@ class TestReviewVerdictCache:
         assert rec is not None
         assert rec['reviewer_fingerprint'] is None
 
+    def test_a_blocking_verdict_is_refused_and_nothing_is_recorded(
+        self, artifacts: TaskArtifacts,
+    ):
+        with pytest.raises(ValueError, match='BLOCKING'):
+            artifacts.record_review_verdict('T', 'BLOCKING', False, reviewer_fingerprint='FP1')
+
+        assert artifacts.get_cached_verdict('T') is None
+
+
+class TestVerdictMintedUnder:
+    """A cached verdict counts only when minted under the expected fingerprint; None never matches."""
+
+    @pytest.mark.parametrize('verdict', ['PASS', 'suggestions_only'])
+    def test_a_verdict_minted_under_the_expected_fingerprint_counts(
+        self, artifacts: TaskArtifacts, verdict: str,
+    ):
+        artifacts.record_review_verdict('T', verdict, False, reviewer_fingerprint='FP1')
+
+        assert verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_hand_written_blocking_verdict_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(json.dumps(
+            {'verdicts': {'T': {'verdict': 'BLOCKING', 'reviewer_fingerprint': 'FP1'}}},
+        ))
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_verdict_minted_under_another_fingerprint_does_not(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP2')
+
+    def test_a_verdict_minted_with_no_fingerprint_does_not(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False)
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    @pytest.mark.parametrize('recorded', ['FP1', None])
+    def test_an_unknown_expected_fingerprint_never_matches(
+        self, artifacts: TaskArtifacts, recorded: str | None,
+    ):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint=recorded)
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), None)
+
+    def test_a_cache_miss_does_not(self, artifacts: TaskArtifacts):
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_non_dict_record_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(
+            json.dumps({'verdicts': {'T': 'garbage'}}),
+        )
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+
+class TestRecordedReviewerFingerprint:
+    """The fingerprint a cached verdict record was minted under; None when there is none."""
+
+    def test_reads_the_recorded_fingerprint(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) == 'FP1'
+
+    def test_a_verdict_minted_with_no_fingerprint_reads_none(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False)
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
+    def test_a_cache_miss_reads_none(self, artifacts: TaskArtifacts):
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
+    def test_a_non_dict_record_reads_none(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(
+            json.dumps({'verdicts': {'T': 'garbage'}}),
+        )
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
 
 class TestReviewCounters:
     """Tests for the persisted task-lifetime amendment/review counters."""
@@ -2423,49 +2820,110 @@ class TestReviewCounters:
         assert rec['reviewer_fingerprint'] == 'FP1'
 
 
-class TestEnsureLanePlanSymlink:
-    """`ensure_lane_plan_symlink()` single-sources plan.json: the lane copy
-    `<worktree>/.task/plan.json` becomes an ABSOLUTE symlink INTO the durable
-    meta-root plan.json (`artifact_path('plan.json')`). Any residual reader of the
-    lane path then transparently resolves to the meta-root file — the esc-5205-9
-    stale-trap (a regular-file lane copy that diverges from the meta-root) is
-    impossible because the lane path IS the meta-root file. No-op in legacy
-    `meta_root=None` mode, where the lane path already IS the durable copy.
+class TestDefectPlanRepairsCounter:
+    """The task-lifetime count of defect plan repairs (plans/defect-tests-prd.md leaf ε)."""
+
+    def test_defaults_zero_without_review_state(self, artifacts: TaskArtifacts):
+        assert not artifacts.artifact_path('review_state.json').exists()
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_persists_and_preserves_the_other_review_state(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('tree_abc', 'suggestions_only', True)
+        artifacts.set_review_counters(amendment_rounds_total=3, review_cycles_total=1)
+
+        artifacts.set_review_counters(defect_plan_repairs_total=2)
+
+        assert artifacts.get_defect_plan_repairs_total() == 2
+        assert artifacts.get_amendment_rounds_total() == 3
+        assert artifacts.get_review_cycles_total() == 1
+        rec = artifacts.get_cached_verdict('tree_abc')
+        assert rec is not None and rec['verdict'] == 'suggestions_only'
+
+    def test_setting_another_counter_leaves_it_intact(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=2)
+
+        artifacts.set_review_counters(review_cycles_total=4)
+
+        assert artifacts.get_defect_plan_repairs_total() == 2
+
+    def test_survives_a_redispatch(self, artifacts: TaskArtifacts, worktree: Path):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        assert TaskArtifacts(worktree).get_defect_plan_repairs_total() == 1
+
+    def test_the_operator_reset_grants_a_fresh_repair(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.clear_review_counters()
+
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_a_retired_lineage_that_zeroes_counters_zeroes_it(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.record_retired_lineage({'branch': 'task/1'}, zero_counters=True)
+
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_a_retired_lineage_that_keeps_counters_keeps_it(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.record_retired_lineage({'branch': None}, zero_counters=False)
+
+        assert artifacts.get_defect_plan_repairs_total() == 1
+
+
+_LANE_ARTIFACT_WRITERS: dict[str, Callable[[TaskArtifacts], None]] = {
+    'plan.json': lambda a: a.write_plan({'steps': [{'id': 'step-1', 'status': 'pending', 'commit': None}]}),
+    'iterations.jsonl': lambda a: a.append_iteration_log({'iteration': 1}),
+}
+"""Plants each `LANE_SYMLINKED_ARTIFACTS` name through its public writer."""
+
+
+class TestEnsureLaneSymlinks:
+    """`ensure_lane_symlinks()` single-sources each name in
+    `LANE_SYMLINKED_ARTIFACTS`: the lane copy `<worktree>/.task/<name>` becomes
+    an ABSOLUTE symlink INTO the durable `artifact_path(<name>)`. Any reader or
+    appender of the lane path then transparently reaches the durable file —
+    the esc-5205-9 stale-trap (a regular-file lane copy that diverges from the
+    durable one) is impossible because the lane path IS the durable file.
+    No-op in legacy `meta_root=None` mode, where the lane path already IS the
+    durable copy.
     """
 
     @pytest.fixture
     def meta_root(self, worktree: Path) -> Path:
         return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
 
-    def test_creates_absolute_symlink_to_meta_root_plan(
-        self, worktree: Path, meta_root: Path
+    @pytest.fixture
+    def ta(self, worktree: Path, meta_root: Path) -> TaskArtifacts:
+        worktree.mkdir()
+        ta = TaskArtifacts(worktree, meta_root)
+        ta.init('task-1', 'Test Task', 'Desc')
+        return ta
+
+    @pytest.mark.parametrize('name', LANE_SYMLINKED_ARTIFACTS)
+    def test_creates_absolute_symlink_to_meta_root_artifact(
+        self, ta: TaskArtifacts, worktree: Path, meta_root: Path, name: str
     ):
         # meta_root mode: init() does NOT create <worktree>/.task (see
         # TestMetaRootConstructor.test_init_and_write_plan_land_under_meta_root_only),
         # so the method itself must mkdir the lane .task/ before symlinking.
-        worktree.mkdir()
-        ta = TaskArtifacts(worktree, meta_root)
-        ta.init('task-1', 'Test Task', 'Desc')
         assert not (worktree / '.task').exists()
 
-        ta.ensure_lane_plan_symlink()
+        ta.ensure_lane_symlinks()
 
-        lane_plan = worktree / '.task' / 'plan.json'
-        assert lane_plan.is_symlink()
-        # ABSOLUTE target pointing at the durable meta-root copy.
-        target = os.readlink(lane_plan)
-        assert os.path.isabs(target)
-        assert lane_plan.resolve() == (meta_root / 'plan.json').resolve()
+        lane_link = worktree / '.task' / name
+        assert lane_link.is_symlink()
+        assert os.path.isabs(os.readlink(lane_link))
+        assert lane_link.resolve() == (meta_root / name).resolve()
 
     def test_read_through_returns_meta_root_content(
-        self, worktree: Path, meta_root: Path
+        self, ta: TaskArtifacts, worktree: Path, meta_root: Path
     ):
-        # (b) read-through proof: write_plan lands at meta_root/plan.json;
-        # reading the lane symlink returns the same content.
-        worktree.mkdir()
-        ta = TaskArtifacts(worktree, meta_root)
-        ta.init('task-1', 'Test Task', 'Desc')
-        ta.ensure_lane_plan_symlink()
+        # write_plan lands at meta_root/plan.json; reading the lane symlink
+        # returns the same content.
+        ta.ensure_lane_symlinks()
         ta.write_plan(
             {'steps': [{'id': 'step-1', 'status': 'pending', 'commit': None}]}
         )
@@ -2473,106 +2931,84 @@ class TestEnsureLanePlanSymlink:
         lane_plan = worktree / '.task' / 'plan.json'
         read = json.loads(lane_plan.read_text())
         assert read['steps'][0]['id'] == 'step-1'
-        # Same bytes as the durable meta-root copy.
         assert read == json.loads((meta_root / 'plan.json').read_text())
 
+    @pytest.mark.parametrize('name', LANE_SYMLINKED_ARTIFACTS)
     def test_replaces_preplanted_regular_file(
-        self, worktree: Path, meta_root: Path
+        self, ta: TaskArtifacts, worktree: Path, meta_root: Path, name: str
     ):
-        # (c) the esc-5205-9 stale-trap: a pre-existing regular-FILE lane
-        # plan.json is REPLACED by the symlink.
-        worktree.mkdir()
-        ta = TaskArtifacts(worktree, meta_root)
-        ta.init('task-1', 'Test Task', 'Desc')
+        # The esc-5205-9 stale-trap: a pre-existing regular-FILE lane copy is
+        # REPLACED by the symlink.
+        lane_link = worktree / '.task' / name
+        lane_link.parent.mkdir(parents=True, exist_ok=True)
+        lane_link.write_text('{"stale": "trap"}')
+        assert lane_link.is_file() and not lane_link.is_symlink()
 
-        lane_task = worktree / '.task'
-        lane_task.mkdir(parents=True, exist_ok=True)
-        lane_plan = lane_task / 'plan.json'
-        lane_plan.write_text('{"stale": "trap"}')
-        assert lane_plan.is_file() and not lane_plan.is_symlink()
+        ta.ensure_lane_symlinks()
 
-        ta.ensure_lane_plan_symlink()
+        assert lane_link.is_symlink()
+        assert lane_link.resolve() == (meta_root / name).resolve()
 
-        assert lane_plan.is_symlink()
-        assert lane_plan.resolve() == (meta_root / 'plan.json').resolve()
-
+    @pytest.mark.parametrize('name', LANE_SYMLINKED_ARTIFACTS)
     def test_replaces_broken_symlink(
-        self, worktree: Path, meta_root: Path
+        self, ta: TaskArtifacts, worktree: Path, meta_root: Path, name: str
     ):
-        # A pre-existing stale/broken symlink (points at a now-absent target)
-        # is REPLACED by a valid absolute symlink INTO the meta-root — exercises
-        # the `unlink` occupant-removal branch on a dangling link.
-        worktree.mkdir()
-        ta = TaskArtifacts(worktree, meta_root)
-        ta.init('task-1', 'Test Task', 'Desc')
-
+        # A dangling symlink is retargeted at the meta-root, not left
+        # pointing at its absent target.
         lane_task = worktree / '.task'
         lane_task.mkdir(parents=True, exist_ok=True)
-        lane_plan = lane_task / 'plan.json'
-        os.symlink(lane_task / 'gone.json', lane_plan)  # dangling target
-        assert lane_plan.is_symlink() and not lane_plan.exists()  # broken
+        lane_link = lane_task / name
+        os.symlink(lane_task / 'gone.json', lane_link)
+        assert lane_link.is_symlink() and not lane_link.exists()
 
-        ta.ensure_lane_plan_symlink()
+        ta.ensure_lane_symlinks()
 
-        # Retargeted at the meta-root, not left dangling at gone.json.
-        assert lane_plan.is_symlink()
-        assert os.path.isabs(os.readlink(lane_plan))
-        assert lane_plan.resolve() == (meta_root / 'plan.json').resolve()
+        assert lane_link.is_symlink()
+        assert os.path.isabs(os.readlink(lane_link))
+        assert lane_link.resolve() == (meta_root / name).resolve()
 
+    @pytest.mark.parametrize('name', LANE_SYMLINKED_ARTIFACTS)
     def test_replaces_stray_directory(
-        self, worktree: Path, meta_root: Path
+        self, ta: TaskArtifacts, worktree: Path, meta_root: Path, name: str
     ):
-        # (pathological) a stray non-empty DIRECTORY at the lane plan path is
-        # rmtree'd and REPLACED by the symlink — exercises the destructive
-        # `shutil.rmtree` occupant-removal branch (a plain rmdir would raise on
-        # the non-empty dir).
-        worktree.mkdir()
-        ta = TaskArtifacts(worktree, meta_root)
-        ta.init('task-1', 'Test Task', 'Desc')
+        # A stray NON-EMPTY directory is removed and replaced (a plain rmdir
+        # would raise on it).
+        lane_link = worktree / '.task' / name
+        lane_link.mkdir(parents=True)
+        (lane_link / 'junk.txt').write_text('stray')
+        assert lane_link.is_dir() and not lane_link.is_symlink()
 
-        lane_task = worktree / '.task'
-        lane_task.mkdir(parents=True, exist_ok=True)
-        lane_plan = lane_task / 'plan.json'
-        lane_plan.mkdir()
-        (lane_plan / 'junk.txt').write_text('stray')  # non-empty
-        assert lane_plan.is_dir() and not lane_plan.is_symlink()
+        ta.ensure_lane_symlinks()
 
-        ta.ensure_lane_plan_symlink()
+        assert lane_link.is_symlink()
+        assert lane_link.resolve() == (meta_root / name).resolve()
 
-        assert lane_plan.is_symlink()
-        assert lane_plan.resolve() == (meta_root / 'plan.json').resolve()
+    @pytest.mark.parametrize('name', LANE_SYMLINKED_ARTIFACTS)
+    def test_idempotent(
+        self, ta: TaskArtifacts, worktree: Path, meta_root: Path, name: str
+    ):
+        ta.ensure_lane_symlinks()
+        ta.ensure_lane_symlinks()
 
-    def test_idempotent(self, worktree: Path, meta_root: Path):
-        # (d) calling twice yields a symlink to the same target, no error.
-        worktree.mkdir()
-        ta = TaskArtifacts(worktree, meta_root)
-        ta.init('task-1', 'Test Task', 'Desc')
-        ta.ensure_lane_plan_symlink()
-        ta.ensure_lane_plan_symlink()
+        lane_link = worktree / '.task' / name
+        assert lane_link.is_symlink()
+        assert lane_link.resolve() == (meta_root / name).resolve()
 
-        lane_plan = worktree / '.task' / 'plan.json'
-        assert lane_plan.is_symlink()
-        assert lane_plan.resolve() == (meta_root / 'plan.json').resolve()
-
+    @pytest.mark.parametrize('name', LANE_SYMLINKED_ARTIFACTS)
     def test_noop_in_legacy_meta_root_none_mode(
-        self, artifacts: TaskArtifacts, worktree: Path
+        self, artifacts: TaskArtifacts, worktree: Path, name: str
     ):
-        # (e) legacy meta_root=None mode (the `artifacts` fixture builds
-        # TaskArtifacts(worktree), rooted at worktree/.task): a
-        # pre-existing real plan.json is left a regular FILE — no
-        # self-referential symlink is created.
+        # Legacy meta_root=None mode (the `artifacts` fixture builds
+        # TaskArtifacts(worktree), rooted at worktree/.task): a pre-existing
+        # real file stays a regular FILE — no self-referential symlink.
         assert artifacts.lane_root == artifacts.task_root == worktree / '.task'
-        artifacts.write_plan(
-            {'steps': [{'id': 'step-1', 'status': 'pending', 'commit': None}]}
-        )
-        lane_plan = worktree / '.task' / 'plan.json'
-        assert lane_plan.is_file() and not lane_plan.is_symlink()
+        _LANE_ARTIFACT_WRITERS[name](artifacts)
 
-        artifacts.ensure_lane_plan_symlink()
+        artifacts.ensure_lane_symlinks()
 
-        # Still a regular file — no symlink, no self-reference.
-        assert lane_plan.is_file()
-        assert not lane_plan.is_symlink()
+        lane_file = worktree / '.task' / name
+        assert lane_file.is_file()
+        assert not lane_file.is_symlink()
 
 
 _LANE_ARTIFACT_NAMES = (
@@ -2711,6 +3147,23 @@ class TestDualRootRouting(_DualRootLayout):
         assert arts.review_archives_root == task
         assert arts.zero_output_evidence_path(3) == task / 'zero_output_evidence-iter3.json'
 
+    def test_plan_phase_evidence_routes_to_task(self, arts, task):
+        assert (
+            arts.zero_output_evidence_path(2, phase=ZeroOutputEvidencePhase.PLAN)
+            == task / 'zero_output_evidence-plan2.json'
+        )
+
+    def test_execute_is_the_default_evidence_phase(self, arts):
+        assert arts.zero_output_evidence_path(
+            3, phase=ZeroOutputEvidencePhase.EXECUTE
+        ) == arts.zero_output_evidence_path(3)
+
+    def test_evidence_glob_matches_every_phase_under_the_task_root(self, arts):
+        glob = arts.zero_output_evidence_glob()
+        assert Path(glob).parent == arts.task_root
+        for phase in ZeroOutputEvidencePhase:
+            assert fnmatch.fnmatch(str(arts.zero_output_evidence_path(1, phase=phase)), glob)
+
     def test_root_properties(self, arts, lane, task):
         assert arts.lane_root == lane
         assert arts.task_root == task
@@ -2732,9 +3185,13 @@ class TestDualRootRouting(_DualRootLayout):
         assert arts.review_archive_dir('amend-1') == root / 'reviews-amend-1'
         assert arts.review_archives_root == root
         assert arts.zero_output_evidence_path(1) == root / 'zero_output_evidence-iter1.json'
+        assert (
+            arts.zero_output_evidence_path(1, phase=ZeroOutputEvidencePhase.PLAN)
+            == root / 'zero_output_evidence-plan1.json'
+        )
 
     def test_lane_plan_symlink_targets_the_task_plan(self, arts, wt, task):
-        arts.ensure_lane_plan_symlink()
+        arts.ensure_lane_symlinks()
         lane_plan = wt / '.task' / 'plan.json'
         assert lane_plan.is_symlink()
         assert lane_plan.resolve() == (task / 'plan.json').resolve()
@@ -2747,14 +3204,39 @@ class TestDualRootRouting(_DualRootLayout):
         stored = json.loads((task / 'plan.json').read_text())
         assert stored['steps'][0]['status'] == 'done'
 
-    def test_task_root_gone_is_tolerated(self, arts, lane, task):
-        import shutil
+    def test_lane_iterations_symlink_targets_the_task_log(self, arts, wt, task):
+        arts.ensure_lane_symlinks()
+        lane_log = wt / '.task' / 'iterations.jsonl'
+        task_log = task / 'iterations.jsonl'
+        assert lane_log.is_symlink()
+        assert lane_log.resolve() == task_log.resolve()
+
+        with open(lane_log, 'a') as f:
+            f.write(json.dumps({'iteration': 0, 'source': 'agent'}) + '\n')
+        assert task_log.is_file()
+        entries, _ = arts.read_iteration_log()
+        assert entries == [{'iteration': 0, 'source': 'agent'}]
+
+        arts.append_iteration_log({'iteration': 1})
+        assert [json.loads(line)['iteration'] for line in lane_log.read_text().splitlines()] == [0, 1]
+
+        arts.clear_iteration_log()
+        assert lane_log.is_symlink()
+        assert not task_log.exists()
+        with open(lane_log, 'a') as f:
+            f.write(json.dumps({'iteration': 2, 'source': 'agent'}) + '\n')
+        assert task_log.is_file()
+
+    def test_task_root_gone_refuses_only_the_review_write(self, arts, lane, task):
         shutil.rmtree(task)
 
-        arts.write_review('r', {'verdict': 'PASS'})
+        with pytest.raises(ReviewsRootMissing):
+            arts.write_review('r', {'verdict': 'PASS'})
         arts.write_verdict('judge', _VERDICT)
         with arts.plan_mutex():
             pass
+        arts.set_review_counters(review_cycles_total=1)
+        arts.write_plan(copy.deepcopy(_PLAN))
         assert not task.exists()
 
         arts.write_blocking_dependency('7', 'r', 'sha')
@@ -2768,13 +3250,317 @@ class TestDualRootRouting(_DualRootLayout):
 
     def test_lane_symlink_view_shares_the_task_plan_mutex(self, arts, wt):
         arts.write_plan(copy.deepcopy(_PLAN))
-        arts.ensure_lane_plan_symlink()
+        arts.ensure_lane_symlinks()
         with arts.plan_mutex():
             TaskArtifacts(wt).write_plan(copy.deepcopy(_PLAN), mutex_held=True)
 
     def test_unheld_mutex_claim_names_the_task_plan(self, arts, task):
         with pytest.raises(PlanMutexNotHeld, match=re.escape(str(task / 'plan.json'))):
             arts.write_plan(copy.deepcopy(_PLAN), mutex_held=True)
+
+
+def _other_task_plan(wt: Path) -> Path:
+    other = TaskArtifacts.task_root_for(wt.parent, '43') / 'plan.json'
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text(json.dumps(_PLAN))
+    return other
+
+
+def _lane_entry_absent(lane_plan: Path, wt: Path) -> Path:
+    lane_plan.unlink(missing_ok=True)
+    return lane_plan
+
+
+def _lane_entry_regular_file(lane_plan: Path, wt: Path) -> Path:
+    content = lane_plan.read_bytes()
+    lane_plan.unlink()
+    lane_plan.write_bytes(content)
+    return lane_plan
+
+
+def _lane_entry_stray_dir(lane_plan: Path, wt: Path) -> Path:
+    lane_plan.unlink()
+    lane_plan.mkdir()
+    (lane_plan / 'junk.txt').write_text('stray')
+    return lane_plan
+
+
+def _lane_entry_other_task(lane_plan: Path, wt: Path) -> Path:
+    other = _other_task_plan(wt)
+    lane_plan.unlink(missing_ok=True)
+    os.symlink(other, lane_plan)
+    return other
+
+
+_LANE_SABOTAGE = {
+    'absent': (_lane_entry_absent, LanePlanFaultKind.NOT_A_LINK, False),
+    'regular_file': (_lane_entry_regular_file, LanePlanFaultKind.NOT_A_LINK, True),
+    'stray_dir': (_lane_entry_stray_dir, LanePlanFaultKind.NOT_A_LINK, False),
+    'other_task': (_lane_entry_other_task, LanePlanFaultKind.WRONG_TARGET, False),
+}
+"""Each way a linked, planned lane's ``.task/plan.json`` is broken: the breakage, which
+returns where the lane then resolves; the kind it reads as; whether it holds a regular file."""
+
+
+class TestLanePlanFault(_DualRootLayout):
+    """``lane_plan_fault()`` reports whether the agent-facing ``.task/plan.json``
+    reads this task's durable plan, without changing anything (task 3608)."""
+
+    @pytest.fixture
+    def lane_plan(self, wt: Path) -> Path:
+        return wt / '.task' / 'plan.json'
+
+    @pytest.fixture
+    def planned(self, arts: TaskArtifacts) -> TaskArtifacts:
+        arts.ensure_lane_symlinks()
+        arts.write_plan(copy.deepcopy(_PLAN))
+        return arts
+
+    def test_linked_planned_lane_has_no_fault(self, planned):
+        assert planned.lane_plan_fault() is None
+
+    @pytest.mark.parametrize('sabotage', sorted(_LANE_SABOTAGE))
+    def test_each_broken_lane_entry_reads_as_its_kind(self, planned, lane_plan, wt, sabotage):
+        breaks, kind, holds_a_file = _LANE_SABOTAGE[sabotage]
+        resolves_to = breaks(lane_plan, wt)
+
+        fault = planned.lane_plan_fault()
+
+        assert isinstance(fault, LanePlanFault)
+        assert fault.kind is kind
+        assert fault.resolved_path == Path(os.path.realpath(resolves_to))
+        assert (fault.occupant is not None) is holds_a_file
+
+    @pytest.mark.parametrize(
+        ('edit', 'matches_plan'), [(None, True), (b'{"steps": "edited in the lane"}', False)],
+        ids=['plan_bytes', 'edited_bytes'],
+    )
+    def test_a_regular_file_in_the_lane_is_fingerprinted(self, planned, lane_plan, wt, edit, matches_plan):
+        _lane_entry_regular_file(lane_plan, wt)
+        if edit is not None:
+            lane_plan.write_bytes(edit)
+        held = lane_plan.read_bytes()
+
+        fault = planned.lane_plan_fault()
+
+        assert fault.kind is LanePlanFaultKind.NOT_A_LINK
+        assert fault.occupant == LanePlanOccupant(len(held), hashlib.sha256(held).hexdigest(), matches_plan)
+        assert fault.occupant.sha256 in fault.describe()
+
+    def test_link_to_an_unwritten_plan_is_empty(self, arts):
+        arts.ensure_lane_symlinks()
+        assert arts.lane_plan_fault().kind is LanePlanFaultKind.EMPTY
+
+    def test_link_to_a_truncated_plan_is_empty(self, planned, task):
+        (task / 'plan.json').write_bytes(b'')
+        assert planned.lane_plan_fault().kind is LanePlanFaultKind.EMPTY
+
+    def test_legacy_single_root_reads_its_own_plan(self, wt):
+        legacy = TaskArtifacts(wt)
+        legacy.init('42', 'Legacy', 'desc')
+        fault = legacy.lane_plan_fault()
+        assert fault is not None
+        assert fault.kind is LanePlanFaultKind.EMPTY
+
+        legacy.write_plan(copy.deepcopy(_PLAN))
+
+        assert legacy.lane_plan_fault() is None
+
+    @pytest.mark.parametrize('kind', list(LanePlanFaultKind))
+    def test_fault_names_the_lane_and_plan_paths(self, arts, lane_plan, wt, kind):
+        if kind is not LanePlanFaultKind.EMPTY:
+            arts.write_plan(copy.deepcopy(_PLAN))
+        if kind is not LanePlanFaultKind.NOT_A_LINK:
+            arts.ensure_lane_symlinks()
+        if kind is LanePlanFaultKind.WRONG_TARGET:
+            _lane_entry_other_task(lane_plan, wt)
+
+        fault = arts.lane_plan_fault()
+
+        assert fault.kind is kind
+        assert fault.lane_path == lane_plan
+        assert fault.plan_path == arts.artifact_path('plan.json')
+        assert str(fault.lane_path) in fault.describe()
+        assert str(fault.plan_path) in fault.describe()
+
+    @pytest.mark.parametrize('sabotage', sorted(_LANE_SABOTAGE))
+    def test_relinking_heals_every_link_fault(self, planned, lane_plan, wt, sabotage):
+        breaks, _kind, _holds_a_file = _LANE_SABOTAGE[sabotage]
+        breaks(lane_plan, wt)
+
+        planned.ensure_lane_symlinks()
+
+        assert planned.lane_plan_fault() is None
+
+
+class TestClearReviews(_DualRootLayout):
+    """``clear_reviews()`` empties reviews/ so the next aggregation holds only
+    reviews written after it (task 3158; PRD plans/task-meta-task-keying-prd.md
+    boundary B7)."""
+
+    def test_removes_every_review_and_keeps_the_dir(self, artifacts: TaskArtifacts):
+        artifacts.write_review('reviewer_comprehensive', pass_review('reviewer_comprehensive'))
+        artifacts.write_review('merge', blocking_review('merge'))
+        reviews_dir = artifacts.artifact_path('reviews')
+        (reviews_dir / 'notes.txt').write_text('stray\n')
+
+        artifacts.clear_reviews()
+
+        assert reviews_dir.is_dir()
+        assert list(reviews_dir.iterdir()) == []
+        assert artifacts.read_reviews() == {}
+
+    def test_a_retired_reviewers_blocking_file_is_not_aggregated_after_clear(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_review('reviewer_retired', blocking_review('reviewer_retired'))
+
+        artifacts.clear_reviews()
+        artifacts.write_review('reviewer_comprehensive', pass_review('reviewer_comprehensive'))
+
+        agg = artifacts.aggregate_reviews()
+        assert agg.has_blocking_issues is False
+        assert set(agg.reviews) == {'reviewer_comprehensive'}
+        assert agg.reviewer_errors == []
+
+    def test_leaves_archives_verdicts_review_state_and_plan_alone(
+        self, artifacts: TaskArtifacts,
+    ):
+        archive = artifacts.review_archive_dir('amend-1')
+        archive.mkdir()
+        (archive / 'reviewer_comprehensive.json').write_text(
+            json.dumps(blocking_review('reviewer_comprehensive'))
+        )
+        artifacts.write_verdict('judge', _VERDICT)
+        artifacts.set_review_counters(review_cycles_total=2)
+        artifacts.write_plan(copy.deepcopy(_PLAN))
+        artifacts.write_review('reviewer_comprehensive', pass_review('reviewer_comprehensive'))
+
+        artifacts.clear_reviews()
+
+        assert (archive / 'reviewer_comprehensive.json').is_file()
+        assert artifacts.read_verdict('judge') == _VERDICT
+        assert artifacts.get_review_cycles_total() == 2
+        assert artifacts.read_plan()['steps'] == _PLAN['steps']
+
+    def test_is_idempotent(self, artifacts: TaskArtifacts):
+        artifacts.write_review('reviewer_comprehensive', pass_review('reviewer_comprehensive'))
+
+        artifacts.clear_reviews()
+        artifacts.clear_reviews()
+
+        assert artifacts.read_reviews() == {}
+
+    def test_root_gone_is_a_no_op_that_recreates_nothing(self, artifacts: TaskArtifacts):
+        shutil.rmtree(artifacts.task_root)
+
+        artifacts.clear_reviews()
+
+        assert not artifacts.task_root.exists()
+
+    def test_dual_root_empties_the_task_root_reviews(self, arts, task):
+        arts.write_review('reviewer_comprehensive', pass_review('reviewer_comprehensive'))
+        assert (task / 'reviews' / 'reviewer_comprehensive.json').is_file()
+
+        arts.clear_reviews()
+
+        assert (task / 'reviews').is_dir()
+        assert list((task / 'reviews').iterdir()) == []
+
+
+class TestDeferredSuggestions(_DualRootLayout):
+    """The review-suggestion queue held until the task merges (task 8031): a
+    task-root artifact, so it survives re-dispatch into another lane."""
+
+    _R1 = {'suggestion': {'location': 'src/a.py:1'}, 'raised_at': 'h1'}
+    _R2 = {'suggestion': {'location': 'src/b.py:2'}, 'raised_at': 'h2'}
+    _R3 = {'suggestion': {'location': 'src/c.py:3'}, 'raised_at': 'h2'}
+
+    def test_a_fresh_queue_is_empty(self, arts):
+        assert arts.read_deferred_suggestions() == []
+
+    def test_appends_accumulate_in_order(self, arts):
+        arts.append_deferred_suggestions([self._R1])
+        arts.append_deferred_suggestions([self._R2, self._R3])
+
+        assert arts.read_deferred_suggestions() == [self._R1, self._R2, self._R3]
+
+    def test_the_queue_lives_in_the_task_root_and_another_lane_reads_it(
+        self, arts, wt, task, tmp_path,
+    ):
+        arts.append_deferred_suggestions([self._R1])
+
+        assert arts.artifact_path('deferred_suggestions.json').parent == task
+        other_lane = TaskArtifacts(wt, tmp_path / 'another-lane', task)
+        assert other_lane.read_deferred_suggestions() == [self._R1]
+
+    def test_clear_empties_the_queue(self, arts):
+        arts.append_deferred_suggestions([self._R1])
+
+        arts.clear_deferred_suggestions()
+
+        assert arts.read_deferred_suggestions() == []
+
+    @pytest.mark.parametrize(
+        'content',
+        ['{not valid json', json.dumps({'entries': {'not': 'a list'}}), json.dumps([1, 2])],
+    )
+    def test_a_corrupt_or_malformed_queue_reads_as_empty(self, arts, content):
+        arts.artifact_path('deferred_suggestions.json').write_text(content)
+
+        assert arts.read_deferred_suggestions() == []
+
+    def test_only_object_entries_are_read(self, arts):
+        arts.artifact_path('deferred_suggestions.json').write_text(
+            json.dumps({'entries': [self._R1, 'text', 3, None]}),
+        )
+
+        assert arts.read_deferred_suggestions() == [self._R1]
+
+
+class TestWriteReviewRefusesVanishedRoot:
+    """``write_review`` raises instead of skipping when its root is gone, and
+    never recreates that root: reviews/ is the review gate's only input, so a
+    skipped write would read as a PASS (task 3158)."""
+
+    def test_raises_when_root_gone(self, tmp_path: Path):
+        worktree = tmp_path / 'gone'
+        worktree.mkdir()
+        ta = TaskArtifacts(worktree)
+        ta.init('task-x', 'gone', 'desc')
+        shutil.rmtree(worktree)
+        assert not ta.task_root.is_dir()
+
+        with pytest.raises(ReviewsRootMissing) as excinfo:
+            ta.write_review('reviewer-x', pass_review('reviewer-x'))
+
+        assert isinstance(excinfo.value, FileNotFoundError)
+        assert 'reviewer-x' in str(excinfo.value)
+        assert str(ta.task_root) in str(excinfo.value)
+        assert not ta.task_root.exists()
+
+    def test_a_root_vanishing_mid_write_raises_and_stays_gone(
+        self, artifacts: TaskArtifacts, monkeypatch: pytest.MonkeyPatch,
+    ):
+        real_write = safe_io.atomic_write_text
+
+        def root_vanishes_then_write(path, text, **kwargs):
+            shutil.rmtree(artifacts.task_root)
+            return real_write(path, text, **kwargs)
+
+        monkeypatch.setattr(safe_io, 'atomic_write_text', root_vanishes_then_write)
+
+        with pytest.raises(ReviewsRootMissing):
+            artifacts.write_review('reviewer_comprehensive', pass_review('reviewer_comprehensive'))
+
+        assert not artifacts.task_root.exists()
+
+    def test_creates_a_missing_reviews_dir_under_a_live_root(self, artifacts: TaskArtifacts):
+        shutil.rmtree(artifacts.artifact_path('reviews'))
+
+        artifacts.write_review('reviewer_comprehensive', pass_review('reviewer_comprehensive'))
+
+        assert set(artifacts.read_reviews()) == {'reviewer_comprehensive'}
 
 
 class TestReadTitle:
@@ -2854,7 +3640,7 @@ class TestWriteJsonIsAtomic:
             for _ in range(reads_per_reader):
                 try:
                     observations.append(read_once())
-                except Exception as exc:  # noqa: BLE001 — recorded, then asserted on
+                except Exception as exc:  # recorded, then asserted on
                     errors.append(repr(exc))
                 if done.is_set():
                     break
@@ -3114,7 +3900,7 @@ class TestWriteJsonPreservesMode:
 class TestWriteJsonFollowsSymlinks:
     """A write through the lane symlink reaches the REAL file, never eats it.
 
-    `ensure_lane_plan_symlink` makes `<worktree>/.task/plan.json` an absolute
+    `ensure_lane_symlinks` makes `<worktree>/.task/plan.json` an absolute
     symlink onto the meta-root plan, and `_artifacts_from_args` still supports
     the legacy `meta_root=None` shape rooted at `<worktree>/.task`
     (mcp_lifecycle's `meta_root` parameter defaults to None) — so
@@ -3138,7 +3924,7 @@ class TestWriteJsonFollowsSymlinks:
         meta_root = TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
         meta = TaskArtifacts(worktree, meta_root)
         meta.init('task-1', 'Test Task', 'Desc')
-        meta.ensure_lane_plan_symlink()
+        meta.ensure_lane_symlinks()
 
         lane_plan = worktree / '.task' / 'plan.json'
         assert lane_plan.is_symlink()
@@ -3259,9 +4045,10 @@ class TestWriteJsonFollowsSymlinks:
     ):
         """The dangling check must be gated on `is_symlink()`.
 
-        For an ordinary path a missing parent is NOT an error — `mkdir=True`
-        creates it, which is how `reviews/` and `verdicts/` come into being.
-        An unconditional parent check would break artifact creation outright.
+        For an ordinary path a missing parent is NOT an error — `_write_json`
+        creates the artifact's own directory with `Path.mkdir`, which is how
+        `reviews/` and `verdicts/` come into being under a live root.  An
+        unconditional parent check would break artifact creation outright.
         """
         import shutil
         shutil.rmtree(artifacts.artifact_path('verdicts'))
@@ -3278,12 +4065,10 @@ class TestWriteJsonFollowsSymlinks:
 # task 3957 amendment — the DELEGATION contract of ``_write_json``.
 #
 # Everything else in this group asserts an observable property (torn reads,
-# mode, symlink write-through).  The two kwargs below have no observable
-# property to assert against on a live filesystem: dropping ``fsync=True``
-# leaves the whole orchestrator suite green while silently retiring the
-# durability half of the docstring's contract, and dropping ``mkdir=True``
-# only shows up as a FileNotFoundError on the first write into a directory
-# nothing has created yet.  So they are pinned directly.
+# mode, symlink write-through).  The kwarg below has no observable property
+# to assert against on a live filesystem: dropping ``fsync=True`` leaves the
+# whole orchestrator suite green while silently retiring the durability half
+# of the docstring's contract.  So it is pinned directly.
 # ---------------------------------------------------------------------------
 
 
@@ -3317,7 +4102,7 @@ class TestWriteJsonDelegatesToSharedSafeIo:
         monkeypatch.setattr(safe_io, 'atomic_write_text', spy)
         return calls
 
-    def test_the_plan_write_is_fsynced_and_creates_its_parent(
+    def test_the_plan_write_is_fsynced(
         self, artifacts: TaskArtifacts, monkeypatch
     ):
         calls = self._spy(monkeypatch)
@@ -3335,20 +4120,13 @@ class TestWriteJsonDelegatesToSharedSafeIo:
             'safe_io defaults it to False — so dropping or flipping the '
             f'kwarg silently retires the guarantee.  Saw: {call["kwargs"]}'
         )
-        assert call['kwargs'].get('mkdir') is True, (
-            f'mkdir=True creates the artifact\'s parent.  Saw: {call["kwargs"]}'
-        )
         # The write really happened — the spy is not standing in for it.
         assert json.loads(artifacts.artifact_path('plan.json').read_text())['title'] == 'p'
 
     def test_a_nested_artifact_delegates_on_the_same_terms(
         self, artifacts: TaskArtifacts, monkeypatch
     ):
-        """The contract belongs to the seam, not to ``write_plan``.
-
-        ``verdicts/<role>.json`` also exercises ``mkdir=True`` for real: the
-        parent directory is what ``mkdir`` has to conjure.
-        """
+        """The contract belongs to the seam, not to ``write_plan``."""
         import shutil
         shutil.rmtree(artifacts.artifact_path('verdicts'))
         calls = self._spy(monkeypatch)
@@ -3359,6 +4137,5 @@ class TestWriteJsonDelegatesToSharedSafeIo:
         })
 
         assert [c['kwargs'].get('fsync') for c in calls] == [True]
-        assert [c['kwargs'].get('mkdir') for c in calls] == [True]
         assert calls[0]['path'] == artifacts.artifact_path('verdicts') / 'judge.json'
         assert artifacts.read_verdict('judge') is not None

@@ -40,6 +40,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
 # ---------------------------------------------------------------------------
 # Harness helpers replicated (not imported) from test_harness_config_reload.py:37-71
 # — the established pattern for these harness test helpers.
@@ -106,15 +108,25 @@ class TestMergeDeepKnobInProjectYaml:
         )
 
 
+    def test_the_retired_depth_table_is_censused_as_unknown(self, tmp_path):
+        """An operator still setting the retired table is told, not silently ignored.
+
+        The batch rule sizes batches now (task 11055), so ``depth_table`` is no
+        longer a leaf; ``chain_cap`` beside it still censuses clean.
+        """
+        project_cfg = tmp_path / 'orchestrator.yaml'
+        project_cfg.write_text(yaml.dump({'merge_deep': {'chain_cap': 6, 'depth_table': [[0.0, 4]]}}))
+        paths = [uk.path for uk in census_config_keys(project_cfg).unknown]
+        assert paths == ['merge_deep.depth_table']
+
+
 class TestChainCapBoundValidation:
     """``chain_cap`` must be >= 0, with deliberately NO upper bound."""
 
     @pytest.mark.parametrize('bad_value', [-1, -6, -32])
     def test_negative_cap_rejected(self, bad_value):
-        """A negative cap is meaningless in
-        ``target_depth = min(len(queue), cap, halving_state)`` — it would silently
-        win that min() and disable or underflow the gate, so it must fail loudly
-        at construction (loud over silent degradation).
+        """A negative cap is neither "off" nor "on", so it must fail loudly at
+        construction (loud over silent degradation).
         """
         with pytest.raises(ValidationError):
             MergeDeepConfig(chain_cap=bad_value)
@@ -129,10 +141,10 @@ class TestChainCapBoundValidation:
             OrchestratorConfig(merge_deep={'chain_cap': -1})  # type: ignore[arg-type]
 
     @pytest.mark.parametrize('good_value', [0, 1, 6, 32])
-    def test_whole_staging_ladder_is_representable(self, good_value):
-        """0 = kill switch, 1 = the halving floor (d=1, byte-identical to today's
-        adjacent verify), 6 = the ζ canary depth, 32 = η2's "uncapped in
-        practice". No upper bound is imposed — θ owns the ceiling question.
+    def test_any_non_negative_cap_is_representable(self, good_value):
+        """0 is the kill switch; every positive value simply means "on" (task
+        8528). The batch rule sizes each batch (plans/merge-pool-batches-prd.md
+        6.5, task 11055), so the cap bounds nothing and no upper bound is imposed.
         """
         assert MergeDeepConfig(chain_cap=good_value).chain_cap == good_value
 
@@ -147,6 +159,33 @@ class TestChainBuildTimeout:
     def test_non_positive_rejected(self, bad_value):
         with pytest.raises(ValidationError):
             MergeDeepConfig(chain_build_timeout_secs=bad_value)
+
+
+class TestChainReservationTimeout:
+    """``chain_reservation_timeout_secs``: shipped default 7200, strictly positive,
+    green-tier, and declared in the shipped defaults.yaml (task 7720).
+    """
+
+    def test_default_is_7200(self):
+        assert MergeDeepConfig().chain_reservation_timeout_secs == 7200.0
+
+    @pytest.mark.parametrize('bad_value', [0, -1])
+    def test_non_positive_rejected(self, bad_value):
+        with pytest.raises(ValidationError):
+            MergeDeepConfig(chain_reservation_timeout_secs=bad_value)
+
+    def test_is_green_tier(self):
+        assert 'merge_deep.chain_reservation_timeout_secs' in RELOADABLE_FIELDS
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_defaults_yaml_ships_7200(self):
+        defaults = load_packaged_defaults()
+        assert (
+            OrchestratorConfig().merge_deep.chain_reservation_timeout_secs
+            == defaults['merge_deep']['chain_reservation_timeout_secs']
+            == MergeDeepConfig.model_fields['chain_reservation_timeout_secs'].default
+            == 7200
+        )
 
 
 class TestMergeDeepReloadDisposition:

@@ -47,6 +47,10 @@ Incident anchors (all verified against `runs.db` + git forensics):
   for merge role it escalates to the full gate, and if no full-gate command
   exists it FAILS loud. Fail-open trivial passes are abolished for merge role
   on every host.
+  Amended 2026-11 by R4 (task 5411): a merge-role PASS from the
+  docs_gate/comments_gate narrow resolution is evidence-backed (non-empty,
+  positively classified command set run locally on the merged tree); evidence
+  absence still escalates to full_gate — see docs/narrow-merge-gate.md.
 - **INV-2 (contract currency).** A remote runner's verdict is adoptable only if
   the runner executed current gate logic. Operationally: RemoteRunner
   auto-syncs the remote DF checkout (fail-closed) before dispatch when stale
@@ -71,6 +75,13 @@ Incident anchors (all verified against `runs.db` + git forensics):
   the populations that can actually diverge (remote verdicts, trivial-pass
   lands), and a concluded divergence halts the queue + escalates born-at-L2 —
   a suspected-red land is a "human must look now" condition.
+  Amended 2026-12 by Leo's 2026-11-20 ruling (task 11000): the land-time
+  cross-check keeps the halt + born-at-L2 response above. A drift-check
+  divergence counts only once the failing leg has failed again on its own
+  host at the same commit and, where main has moved on to a descendant, has
+  also failed at main's tip. It then files one deduplicated L1 blocking
+  escalation; it neither halts the queue nor benches a host. A leg that
+  ended without a verdict concludes nothing, and the check stays owed.
 
 ## 2. Sketch of approach
 

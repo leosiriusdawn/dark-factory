@@ -21,9 +21,12 @@ from _dashboard_helpers import (
 )
 from shared.mcp_post import MCP_POST_HEADERS, mcp_endpoint_url
 from shared.testing_virtual_clock import virtual_clock_test
+from shared.write_queue_statuses import CLAIMABLE, WriteQueueStatus
 
 from dashboard.data.datum import Datum, DatumState, unknown_datum, validate_datum
 from dashboard.data.memory import get_curator_state
+
+pytestmark = pytest.mark.medium
 
 
 class _SessionAwareHandler:
@@ -211,6 +214,20 @@ class TestSessionAwareHandler:
         assert handler.tool_calls == 0, 'no tools/call was issued'
 
 
+def _stall_host_before(port, seconds, handler):
+    """Wrap *handler* so a request to *port* first blocks the loop THREAD for *seconds*.
+
+    Models a starved xdist worker: the wall clock moves while the event loop cannot run.
+    """
+
+    async def stalled(request: httpx.Request) -> httpx.Response:
+        if request.url.port == port:
+            time.sleep(seconds)
+        return await handler(request)
+
+    return stalled
+
+
 @pytest.fixture(autouse=True)
 def _clean_sessions():
     """Reset session cache before each test."""
@@ -330,19 +347,26 @@ class TestMcpToolCallInvalidatesOnHang:
     TimeoutError from its own wait_for and never invalidated at all).
     """
 
+    @virtual_clock_test
     async def test_cancellation_invalidates_the_cached_session(self):
+        """Runs on shared/src/shared/testing_virtual_clock.py::virtual_clock_test."""
         from dashboard.data.memory import _get_session, _sessions, mcp_tool_call
 
+        deadline_seconds = 0.05
+        host_stall_seconds = 2 * deadline_seconds
         url = 'http://localhost:8000'
         handler = _SessionAwareHandler(hang_always=True)
-        transport = httpx.MockTransport(handler)
+        transport = httpx.MockTransport(
+            _stall_host_before(8000, host_stall_seconds, handler),
+        )
         _get_session(url)
         assert url in _sessions
 
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(
-                    mcp_tool_call(client, url, 'get_status', {}), timeout=0.05,
+                    mcp_tool_call(client, url, 'get_status', {}),
+                    timeout=deadline_seconds,
                 )
 
         assert handler.tool_calls == 1, 'the hang must be in tools/call'
@@ -940,7 +964,7 @@ class TestWriteQueueDatum:
         'oldest_pending_age_seconds': 12.5,
     }
 
-    def test_reachable_answer_is_a_fresh_datum_of_the_four_counts(self):
+    def test_reachable_answer_is_a_fresh_datum_of_the_shown_counts(self):
         from dashboard.data.memory import (
             WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
             write_queue_datum,
@@ -949,12 +973,57 @@ class TestWriteQueueDatum:
         datum = write_queue_datum(self.REACHABLE, measured_at=self.MEASURED_AT)
 
         assert datum == Datum(
-            {'pending': 4, 'retry': 1, 'dead': 0, 'oldest_pending_age_seconds': 12.5},
+            {
+                'pending': 4, 'retry': 1, 'parked': 0, 'dead': 0,
+                'awaiting_operator': 0, 'oldest_pending_age_seconds': 12.5,
+            },
             self.MEASURED_AT,
             DatumState.FRESH,
             None,
             WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
         )
+
+    def test_a_parked_backlog_is_shown(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(
+            {'counts': {'parked': 111, 'completed': 40}, 'oldest_pending_age_seconds': 86400.0},
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.FRESH
+        assert datum.value is not None
+        assert (datum.value['parked'], datum.value['pending']) == (111, 0)
+        assert datum.value['oldest_pending_age_seconds'] == 86400.0
+
+    def test_awaiting_operator_counts_the_parked_and_dead_rows(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(
+            {
+                'counts': {
+                    'pending': 4, 'retry': 1, 'parked': 111, 'in_flight': 3,
+                    'completed': 40, 'dead': 2,
+                },
+                'oldest_pending_age_seconds': 86400.0,
+            },
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.value is not None
+        assert datum.value['awaiting_operator'] == 113
+
+    def test_the_shown_counts_follow_the_shared_vocabulary(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(self.REACHABLE, measured_at=self.MEASURED_AT)
+
+        assert datum.value is not None
+        shown = [
+            key for key in datum.value
+            if key not in ('awaiting_operator', 'oldest_pending_age_seconds')
+        ]
+        assert shown == [s.value for s in (*CLAIMABLE, WriteQueueStatus.DEAD)]
 
     def test_offline_answer_is_unknown_with_the_verbatim_error(self):
         from dashboard.data.memory import (
@@ -981,6 +1050,122 @@ class TestWriteQueueDatum:
         from dashboard.data.memory import write_queue_datum
 
         datum = write_queue_datum(stats, measured_at=self.MEASURED_AT)
+
+        validate_datum(datum, self.MEASURED_AT)
+
+
+class TestPlanRouteDatum:
+    """plan_route_datum: the one normaliser of get_status's plan_route for /memory."""
+
+    MEASURED_AT = datetime(2026, 10, 3, 12, 0, tzinfo=UTC)
+    CAPPED = {
+        'state': 'capped',
+        'proxy_host': 'plan-proxy.internal',
+        'capped_since': '2026-10-03T11:40:00+00:00',
+        'resets_at': '2026-10-03T16:00:00+00:00',
+        'next_probe_at': '2026-10-03T12:10:00+00:00',
+        'parked_items': 3,
+        'judge_fail_opens_since_latch': 2,
+        'escalation_id': 'esc-plan-route-capped-1',
+    }
+    OK = {
+        'state': 'ok',
+        'proxy_host': 'plan-proxy.internal',
+        'capped_since': None,
+        'resets_at': None,
+        'next_probe_at': None,
+        'parked_items': 0,
+        'judge_fail_opens_since_latch': 0,
+        'escalation_id': None,
+    }
+
+    @staticmethod
+    def _status(plan_route: object) -> dict:
+        return {'graphiti': {}, 'mem0': {}, 'projects': {}, 'plan_route': plan_route}
+
+    def test_a_capped_route_is_a_fresh_datum_of_exactly_its_fields(self):
+        from dashboard.data.memory import PLAN_ROUTE_FRESHNESS_BOUND_SECONDS, plan_route_datum
+
+        datum = plan_route_datum(
+            self._status({**self.CAPPED, 'a_newer_servers_field': 1}),
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == Datum(
+            self.CAPPED,
+            self.MEASURED_AT,
+            DatumState.FRESH,
+            None,
+            PLAN_ROUTE_FRESHNESS_BOUND_SECONDS,
+        )
+
+    def test_an_ok_route_is_a_fresh_datum(self):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum(self._status(self.OK), measured_at=self.MEASURED_AT)
+
+        assert datum.state is DatumState.FRESH
+        assert datum.value == self.OK
+
+    @pytest.mark.parametrize('plan_route', ['capped', None, ['ok']], ids=['str', 'null', 'list'])
+    def test_a_plan_route_that_is_not_an_object_is_unknown(self, plan_route):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum(self._status(plan_route), measured_at=self.MEASURED_AT)
+
+        assert datum.state is DatumState.UNKNOWN
+        assert 'plan_route' in (datum.reason or '')
+
+    def test_the_servers_own_failure_to_read_the_route_is_unknown_with_its_error(self):
+        from dashboard.data.memory import PLAN_ROUTE_FRESHNESS_BOUND_SECONDS, plan_route_datum
+
+        datum = plan_route_datum(
+            self._status({'error': 'latch read failed'}), measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum('latch read failed', PLAN_ROUTE_FRESHNESS_BOUND_SECONDS)
+
+    def test_an_offline_status_is_unknown_with_the_verbatim_error(self):
+        from dashboard.data.memory import PLAN_ROUTE_FRESHNESS_BOUND_SECONDS, plan_route_datum
+
+        datum = plan_route_datum(
+            {'offline': True, 'error': 'X'}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum('X', PLAN_ROUTE_FRESHNESS_BOUND_SECONDS)
+
+    def test_an_offline_status_without_an_error_still_says_why(self):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum({'offline': True}, measured_at=self.MEASURED_AT)
+
+        assert datum.state is DatumState.UNKNOWN
+        assert 'get_status' in (datum.reason or '')
+
+    def test_a_server_that_reports_no_plan_route_is_unknown(self):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum(
+            {'graphiti': {}, 'mem0': {}, 'projects': {}}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.UNKNOWN
+        assert 'plan_route' in (datum.reason or '')
+
+    @pytest.mark.parametrize(
+        'status',
+        [
+            {'plan_route': CAPPED},
+            {'plan_route': 'capped'},
+            {'offline': True, 'error': 'X'},
+            {},
+        ],
+        ids=['capped', 'not-an-object', 'offline', 'absent'],
+    )
+    def test_result_passes_the_datum_contract(self, status):
+        from dashboard.data.memory import plan_route_datum
+
+        datum = plan_route_datum(status, measured_at=self.MEASURED_AT)
 
         validate_datum(datum, self.MEASURED_AT)
 
@@ -1063,20 +1248,6 @@ class TestAggregatingLoopsLogFailuresAtWarning:
             f'five poll cycles against one dead server must warn once, got '
             f'{[r.getMessage() for r in warnings]}'
         )
-
-
-def _stall_host_before(port, seconds, handler):
-    """Wrap *handler* so a request to *port* first blocks the loop THREAD for *seconds*.
-
-    Models a starved xdist worker: the wall clock moves while the event loop cannot run.
-    """
-
-    async def stalled(request: httpx.Request) -> httpx.Response:
-        if request.url.port == port:
-            time.sleep(seconds)
-        return await handler(request)
-
-    return stalled
 
 
 # ── one hung url must not starve the hand-rolled per-URL loops ──
@@ -1354,4 +1525,238 @@ class TestGetCuratorState:
         assert mock_call.call_count == 2, (
             f'Expected mcp_tool_call called twice (once per URL), '
             f'got {mock_call.call_count}'
+        )
+
+
+# ── referent-source counts (task 3674) ─────────────────────────
+
+
+_REFERENT_WINDOW = {
+    'since': '2026-12-06T00:00:00+00:00',
+    'until': '2026-12-13T00:00:00+00:00',
+    'unit': 'writes',
+    'sources': ['declared', 'metadata', 'derived', 'none'],
+    'projects': [{
+        'project_id': 'dark_factory',
+        'writes': {'declared': 1, 'metadata': 0, 'derived': 2, 'none': 1},
+        'unrecorded': 0, 'recorded': 4,
+        'undeclared_fraction': 0.75, 'none_fraction': 0.25,
+    }],
+}
+
+
+_REFERENT_BUDGET_S = 3.0
+
+
+class TestGetReferentSourceCounts:
+    async def test_it_asks_the_tool_for_the_window_and_returns_its_answer(self):
+        from dashboard.data.memory import get_referent_source_counts
+
+        config = _make_test_config(fused_memory_urls=['http://localhost:18765'])
+        with patch(
+            'dashboard.data.memory.mcp_tool_call', new=AsyncMock(return_value=_REFERENT_WINDOW),
+        ) as mock_call:
+            async with httpx.AsyncClient() as client:
+                result = await get_referent_source_counts(client, config, timeout=_REFERENT_BUDGET_S, hours=168)
+
+        assert result == _REFERENT_WINDOW
+        [call] = mock_call.call_args_list
+        assert call.args[2:] == ('get_referent_source_counts', {'hours': 168})
+        assert call.kwargs['timeout'] == _REFERENT_BUDGET_S
+
+    async def test_every_url_failing_is_the_offline_shape(self):
+        from dashboard.data.memory import get_referent_source_counts
+
+        config = _make_test_config(
+            fused_memory_urls=['http://localhost:18765', 'http://localhost:18766'],
+        )
+        with patch(
+            'dashboard.data.memory.mcp_tool_call',
+            new=AsyncMock(side_effect=httpx.ConnectError('refused')),
+        ) as mock_call:
+            async with httpx.AsyncClient() as client:
+                result = await get_referent_source_counts(client, config, timeout=_REFERENT_BUDGET_S, hours=168)
+
+        assert result['offline'] is True
+        assert 'refused' in result['error']
+        assert mock_call.call_count == 2
+
+
+class TestReferentSourceDatum:
+    MEASURED_AT = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+    def test_a_good_answer_is_a_fresh_datum_of_the_payload(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum(_REFERENT_WINDOW, measured_at=self.MEASURED_AT)
+
+        assert datum == Datum(
+            _REFERENT_WINDOW, self.MEASURED_AT, DatumState.FRESH, None,
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+
+    def test_an_offline_answer_is_unknown_with_its_error(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum(
+            {'offline': True, 'error': 'http://x: ConnectError: refused'},
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum(
+            'http://x: ConnectError: refused', REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+
+    def test_a_tool_error_is_unknown_never_a_fresh_empty_reading(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum(
+            {'error': 'no journal', 'error_type': 'WriteJournalUnavailable'},
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum('no journal', REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
+
+    _PREDATES_REASON = (
+        'get_referent_source_counts returned no projects list: fused-memory predates task 3674'
+    )
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    def test_an_empty_answer_from_an_older_server_is_unknown_not_fresh(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum({}, measured_at=self.MEASURED_AT)
+
+        assert datum == unknown_datum(self._PREDATES_REASON, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    def test_an_answer_without_a_projects_key_is_unknown(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+        raw = {k: v for k, v in _REFERENT_WINDOW.items() if k != 'projects'}
+
+        datum = referent_source_datum(raw, measured_at=self.MEASURED_AT)
+
+        assert datum == unknown_datum(self._PREDATES_REASON, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    def test_a_projects_value_that_is_not_a_list_is_unknown(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum(
+            {**_REFERENT_WINDOW, 'projects': {'dark_factory': {}}}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum(self._PREDATES_REASON, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    @pytest.mark.parametrize('entry', [
+        pytest.param(
+            {k: v for k, v in _REFERENT_WINDOW['projects'][0].items() if k != 'writes'},
+            id='entry-without-writes',
+        ),
+        pytest.param(None, id='non-object-entry'),
+    ])
+    def test_a_project_entry_without_a_writes_object_is_unknown(self, entry):
+        from dashboard.data.memory import referent_source_datum
+
+        datum = referent_source_datum(
+            {**_REFERENT_WINDOW, 'projects': [entry]}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert datum.reason is not None
+        assert 'writes' in datum.reason
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    @pytest.mark.parametrize('entry', [
+        pytest.param(
+            {**_REFERENT_WINDOW['projects'][0], 'writes': {}}, id='empty-writes',
+        ),
+        pytest.param(
+            {**_REFERENT_WINDOW['projects'][0], 'writes': {'declared': 1, 'derived': 2, 'none': 1}},
+            id='a-served-source-without-a-count',
+        ),
+        pytest.param(
+            {k: v for k, v in _REFERENT_WINDOW['projects'][0].items() if k != 'unrecorded'},
+            id='entry-without-unrecorded',
+        ),
+        pytest.param(
+            {**_REFERENT_WINDOW['projects'][0], 'recorded': None}, id='recorded-not-an-int',
+        ),
+    ])
+    def test_a_project_entry_missing_a_rendered_count_is_unknown(self, entry):
+        from dashboard.data.memory import referent_source_datum
+
+        datum = referent_source_datum(
+            {**_REFERENT_WINDOW, 'projects': [entry]}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert datum.reason is not None
+        assert repr(entry) in datum.reason
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    @pytest.mark.parametrize('sources', [
+        pytest.param(None, id='no-sources'),
+        pytest.param('declared', id='sources-not-a-list'),
+        pytest.param(['declared', 3], id='a-source-not-a-name'),
+    ])
+    def test_an_answer_without_a_sources_list_of_names_is_unknown(self, sources):
+        from dashboard.data.memory import referent_source_datum
+
+        datum = referent_source_datum(
+            {**_REFERENT_WINDOW, 'sources': sources}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert datum.reason is not None
+        assert 'sources' in datum.reason
+
+    def test_a_fifth_served_source_is_gated_like_the_four(self):
+        from dashboard.data.memory import referent_source_datum
+        entry = _REFERENT_WINDOW['projects'][0]
+
+        datum = referent_source_datum(
+            {
+                **_REFERENT_WINDOW,
+                'sources': [*_REFERENT_WINDOW['sources'], 'inferred'],
+                'projects': [{**entry, 'writes': {**entry['writes'], 'inferred': 2}}],
+            },
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.FRESH
+
+    def test_an_empty_projects_list_is_still_a_fresh_measurement(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+        raw = {**_REFERENT_WINDOW, 'projects': []}
+
+        datum = referent_source_datum(raw, measured_at=self.MEASURED_AT)
+
+        assert datum == Datum(
+            raw, self.MEASURED_AT, DatumState.FRESH, None, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
         )

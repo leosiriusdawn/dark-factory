@@ -220,7 +220,7 @@ class EventSink(Protocol):
         task_id: str | None = ...,
         phase: str | None = ...,
         data: dict[str, Any] | None = ...,
-    ) -> None: ...
+    ) -> int | None: ...
 
 
 def alarm_phantom_finalize_head(

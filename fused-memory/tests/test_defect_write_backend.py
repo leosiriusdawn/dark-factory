@@ -60,6 +60,8 @@ from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.config.schema import TaskmasterConfig
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _REF = mint_human_ref(datetime(2026, 10, 18, 12, 34, 56, tzinfo=UTC), 'Some summary')
 _OTHER_REF = mint_explore_ref('run-1', 4)
 _THIRD_REF = mint_explore_ref('run-1', 5)

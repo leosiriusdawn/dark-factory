@@ -49,6 +49,8 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
 # test_merge_queue_request_liveness.py)
@@ -566,10 +568,16 @@ class _RecordingPort:
         self.filed.append(record)
         return f'esc-{len(self.filed)}'
 
+    def has_open_l1(self, task_id: str, *, category: str) -> bool:
+        return False
+
 
 class _UnreachablePort:
     def file(self, record: EscalationRecord) -> str:
         raise OSError('escalation queue unavailable')
+
+    def has_open_l1(self, task_id: str, *, category: str) -> bool:
+        return False
 
 
 class _RecordingEventStore:

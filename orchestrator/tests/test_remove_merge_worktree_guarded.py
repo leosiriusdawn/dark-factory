@@ -25,7 +25,6 @@ marker is removed together with its admin entry (task 4828).
 """
 from __future__ import annotations
 
-import asyncio
 import errno
 import logging
 import os
@@ -33,6 +32,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from _git_fixtures import seed_repo
 from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 
 from orchestrator.config import GitConfig
@@ -45,18 +45,11 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixtures (adapted from test_inflight_verify_merge_lease.py:39-76)
 # ---------------------------------------------------------------------------
-
-
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
 
 
 async def _head_sha(repo: Path) -> str:
@@ -67,9 +60,7 @@ async def _head_sha(repo: Path) -> str:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
+    repo = seed_repo(tmp_path / 'repo')
     return repo
 
 

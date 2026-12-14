@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import fcntl
 import json
 import logging
 import os
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -16,13 +19,13 @@ from _fm_helpers import pydantic_spec, submit_and_resolve
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.reconciliation import backlog_policy
-from fused_memory.reconciliation.backlog_policy import (
+from fused_memory.recon_state import backlog_policy
+from fused_memory.recon_state.backlog_policy import (
     _POLICY_ONLY_KEYS,
     BacklogPolicy,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.services.orchestrator_detector import (
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.utils.orchestrator_detector import (
     is_orchestrator_live_for,
     orchestrator_started_at,
 )
@@ -181,6 +184,53 @@ async def test_escalation_when_over_threshold_and_orchestrator_live(
     assert body['project_id'] == 'proj'
     assert body['workflow_state'] == 'infra'
     assert body['category'] == 'infra_issue'
+
+
+def _write_orchestrator_lock(project_root: Path, first_line: str) -> Path:
+    """Write ``<project_root>/data/orchestrator/orchestrator.lock`` with *first_line*; return its path."""
+    lock_dir = project_root / 'data' / 'orchestrator'
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / 'orchestrator.lock'
+    lock_path.write_text(first_line + '\n', encoding='utf-8')
+    return lock_path
+
+
+@pytest.mark.asyncio
+async def test_default_detector_rejects_when_the_lock_names_a_live_pid_but_nothing_holds_it(
+    event_buffer, tmp_path,
+):
+    await _seed_buffered(event_buffer, 'proj', n=6)
+    project_root = tmp_path / 'proj_root'
+    _write_orchestrator_lock(project_root, f'PID {os.getpid()} started 2026-04-18T00:00:00Z')
+    policy = BacklogPolicy(event_buffer, _StubQueue(), hard_limit=5)
+
+    verdict = await policy.check('proj', project_root=str(project_root))
+
+    assert verdict.outcome == 'rejection'
+    esc_dir = escalation_queue_dir(project_root)
+    assert not esc_dir.exists() or not any(esc_dir.glob('esc-*.json'))
+
+
+@pytest.mark.asyncio
+async def test_default_detector_escalates_when_the_lock_is_held_whatever_pid_it_names(
+    event_buffer, tmp_path,
+):
+    await _seed_buffered(event_buffer, 'proj', n=6)
+    project_root = tmp_path / 'proj_root'
+    lock_path = _write_orchestrator_lock(project_root, 'PID 2147483646 started 2026-04-13T00:00:00Z')
+    policy = BacklogPolicy(event_buffer, _StubQueue(), hard_limit=5)
+
+    handle = lock_path.open('r+b')
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verdict = await policy.check('proj', project_root=str(project_root))
+    finally:
+        handle.close()
+
+    assert verdict.outcome == 'escalated'
+    assert verdict.escalation_path is not None
+    record = json.loads(Path(verdict.escalation_path).read_text(encoding='utf-8'))
+    assert record['error_type'] == 'ReconciliationBacklogExceeded'
 
 
 @pytest.mark.asyncio
@@ -515,7 +565,7 @@ async def test_watchdog_wedge_survives_count_buffered_failure(tmp_path, caplog):
     'wedge_callback raised'), so ZERO escalations get written for ANY project,
     including explicitly-registered active ones. Fail loud AND inclusive.
     """
-    logger_name = 'fused_memory.reconciliation.backlog_policy'
+    logger_name = 'fused_memory.recon_state.backlog_policy'
     roots = {}
     for name in ('explicit', 'seeded'):
         root = tmp_path / f'{name}_root'
@@ -555,6 +605,45 @@ async def test_watchdog_wedge_survives_count_buffered_failure(tmp_path, caplog):
 
 
 @pytest.mark.asyncio
+async def test_watchdog_wedge_survives_one_projects_orchestrator_probe_failure(
+    event_buffer, tmp_path, caplog,
+):
+    """A probe that raises for one project must not suppress the rest of the fan-out.
+
+    The lock probe lets flock errors other than BlockingIOError propagate (e.g.
+    ENOLCK on an NFS root without lockd). Projects are routed in sorted order,
+    so the broken one goes first and would starve the healthy one.
+    """
+    logger_name = 'fused_memory.recon_state.backlog_policy'
+    broken_root = tmp_path / 'a_broken_root'
+    healthy_root = tmp_path / 'b_healthy_root'
+    broken_root.mkdir()
+    healthy_root.mkdir()
+
+    def detector(project_root: str) -> bool:
+        if project_root == str(broken_root):
+            raise OSError(errno.ENOLCK, 'No locks available')
+        return True
+
+    policy = BacklogPolicy(event_buffer, _StubQueue(queue_depth=5), detector)
+    policy.register_project_root('a_broken', str(broken_root))
+    policy.register_project_root('b_healthy', str(healthy_root))
+
+    with caplog.at_level(logging.ERROR, logger=logger_name):
+        verdicts = await policy.on_watchdog_wedge({'stale_for_seconds': 180.0})
+
+    assert [(v.project_id, v.outcome, v.error_type) for v in verdicts] == [
+        ('b_healthy', 'escalated', 'SqliteDrainerWedged'),
+    ]
+    assert len(list(escalation_queue_dir(healthy_root).glob('esc-*.json'))) == 1
+    failures = [
+        r for r in caplog.records
+        if r.name == logger_name and 'a_broken' in r.getMessage()
+    ]
+    assert failures and failures[0].exc_info is not None
+
+
+@pytest.mark.asyncio
 async def test_rejection_branch_warning_is_throttled(event_buffer, tmp_path, caplog):
     """The rejection WARNING must not repeat on every ~5s halted tick.
 
@@ -565,7 +654,7 @@ async def test_rejection_branch_warning_is_throttled(event_buffer, tmp_path, cap
     repeats inside the window are DEBUG; a rejection still happening a window
     later warns again.
     """
-    logger_name = 'fused_memory.reconciliation.backlog_policy'
+    logger_name = 'fused_memory.recon_state.backlog_policy'
     project_root = tmp_path / 'proj_root'
     project_root.mkdir()
 
@@ -617,7 +706,7 @@ async def test_rejection_branch_logs_why_no_escalation_was_written(
     causes must be discriminated: an unregistered project_root vs. no live
     orchestrator for a root we do have.
     """
-    logger_name = 'fused_memory.reconciliation.backlog_policy'
+    logger_name = 'fused_memory.recon_state.backlog_policy'
 
     # (a) No registered root at all.
     policy = BacklogPolicy(event_buffer, _StubQueue(), lambda _: True)
@@ -696,17 +785,6 @@ def test_orchestrator_detector_unparseable_lock(tmp_path):
 
 
 # ── orchestrator_started_at (task 2963) ───────────────────────────────────
-
-
-def _write_orchestrator_lock(project_root, first_line: str):
-    """Write ``<project_root>/data/orchestrator/orchestrator.lock`` with *first_line*.
-
-    Mirrors the ``PID <N> started <ISO>`` lock-write fixture pattern used by
-    the ``is_orchestrator_live_for`` tests above.
-    """
-    lock_dir = project_root / 'data' / 'orchestrator'
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_dir.joinpath('orchestrator.lock').write_text(first_line + '\n', encoding='utf-8')
 
 
 def test_orchestrator_started_at_parses_z_suffix_utc_aware(tmp_path):
@@ -1237,6 +1315,26 @@ class TestOnJudgeUnhalt:
         assert persisted['status'] == 'resolved'
 
     @pytest.mark.asyncio
+    async def test_a_parked_halt_escalation_closes_with_a_resolution_class(
+        self, event_buffer, tmp_path,
+    ):
+        """A watcher's park promotes the record to level 2, whose close must be classified."""
+        from escalation.queue import EscalationQueue
+
+        policy, esc_dir, halt_id, _backlog_id, _other = await self._setup(
+            event_buffer, tmp_path,
+        )
+        queue = EscalationQueue(esc_dir)
+        queue.park(halt_id, 'parked for a human')
+
+        assert await policy.on_judge_unhalt('proj') == [halt_id]
+
+        closed = queue.get(halt_id)
+        assert closed is not None
+        assert closed.status != 'pending'
+        assert closed.resolution_class is not None
+
+    @pytest.mark.asyncio
     async def test_second_unhalt_is_idempotent(self, event_buffer, tmp_path):
         policy, _esc_dir, halt_id, _backlog_id, _other = await self._setup(
             event_buffer, tmp_path,
@@ -1258,7 +1356,7 @@ class TestOnJudgeUnhalt:
         a record that stays pending forever: the exact silent rot this feature
         exists to remove, merely relabelled as success.
         """
-        logger_name = 'fused_memory.reconciliation.backlog_policy'
+        logger_name = 'fused_memory.recon_state.backlog_policy'
         project_root = tmp_path / 'proj_root'
         esc_dir = project_root / 'data' / 'escalations'
         esc_dir.mkdir(parents=True)
@@ -1303,7 +1401,7 @@ class TestOnJudgeUnhalt:
     async def test_unregistered_project_returns_empty_and_logs(
         self, event_buffer, caplog,
     ):
-        logger_name = 'fused_memory.reconciliation.backlog_policy'
+        logger_name = 'fused_memory.recon_state.backlog_policy'
         policy = BacklogPolicy(event_buffer, _StubQueue(), lambda _: True)
 
         with caplog.at_level(logging.INFO, logger=logger_name):
@@ -1795,3 +1893,40 @@ class TestDegradedFilingPaths:
         assert pending[second_id]['dedupe_count'] == 0
         assert pending[second_id]['project_id'] == 'proj'
         assert _persisted_record(esc_dir, first_id)['status'] == 'resolved'
+
+
+# ── known_project_roots (cancel-with-children external-dependent enumeration) ──
+
+
+def test_known_project_roots_is_empty_for_a_fresh_policy(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+
+    assert dict(policy.known_project_roots()) == {}
+
+
+def test_known_project_roots_lists_seeded_and_observed_roots_alike(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+    policy.register_known_project_roots({'a': '/r/a', 'b': '/r/b'})
+    policy.register_project_root('c', '/r/c')
+
+    assert dict(policy.known_project_roots()) == {'a': '/r/a', 'b': '/r/b', 'c': '/r/c'}
+
+
+@pytest.mark.asyncio
+async def test_known_project_roots_omits_projects_with_no_root(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue(), hard_limit=5)
+    policy.register_known_project_roots({'blank': ''})
+    await policy.check('unregistered')
+
+    assert dict(policy.known_project_roots()) == {}
+
+
+def test_known_project_roots_is_a_read_only_snapshot(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+    policy.register_project_root('a', '/r/a')
+
+    earlier = policy.known_project_roots()
+    policy.register_project_root('b', '/r/b')
+
+    assert dict(earlier) == {'a': '/r/a'}
+    assert not isinstance(earlier, MutableMapping)

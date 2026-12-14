@@ -3,8 +3,8 @@
 ``RedPathLane`` owns a real ``OfflineLaneWorker`` over a seeded tmp repo whose
 ``lane/`` fixture project is the command's cwd, a stub ``pytest`` on PATH that
 plays back one scripted ``Run`` per launch, the production typed task client over a
-stateful stand-in for fused-memory's task tools, a real escalation queue and an
-injected clock.  The worker is stepped through its public surface only: ``on_post_merge``
+stateful stand-in for fused-memory's task tools, a real escalation queue, an
+injected clock and a scripted host-pressure meter.  The worker is stepped through its public surface only: ``on_post_merge``
 then ``run`` as a background task, which ends when the worker reads main's head
 once more than the drive allowed (``MeteredGitOps``).
 """
@@ -80,6 +80,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
 )
 from orchestrator.offline_lane_runs import RUN_ALL_INFRA_SCRIPT, RUN_OFFLINE_DEEP_SCRIPT
+from orchestrator.offline_lane_starvation import HostStallSnapshot
 from orchestrator.scheduler import Scheduler
 
 A = 'tests/test_a.py::test_one'
@@ -94,13 +95,6 @@ LANE_COMMAND = LaneCommand(name='lane-fixture', command='pytest -m integration t
 OPAQUE_COMMAND = LaneCommand(name='lane-opaque', command='lane-suite tests', cwd=FIXTURE_DIR)
 #: The lane command declaring an outage probe; ``lane-probe`` plays back the stub's scripted ``ProbeAnswer``s.
 PROBED_COMMAND = LANE_COMMAND.model_copy(update={'outage_probe': 'lane-probe'})
-
-
-def probed_command(timeout_secs: int | None = None) -> LaneCommand:
-    """``PROBED_COMMAND``, its probe bounded at *timeout_secs* where given."""
-    if timeout_secs is None:
-        return PROBED_COMMAND
-    return PROBED_COMMAND.model_copy(update={'outage_probe_timeout_secs': timeout_secs})
 
 
 #: The junit resolver maps a report's classnames to node ids only through module files that exist under the cwd.
@@ -731,6 +725,31 @@ async def sync_storm_window(scratch_root: Path) -> None:
     raise AssertionError(f'the merge gate storm window did not fire within {STORM_SYNC_BOUND} suppressions')
 
 
+class ScriptedPressure:
+    """The lane's pressure meter: each sub-run, in launch order, reads the next of *cpu_some_percents*, then 0.
+
+    A launch reads its meter just before its spawn and again after its end, so the
+    readings pair up; each pair spans ``WINDOW_SECS`` of virtual time.  No reading
+    comes from the live host.
+    """
+
+    WINDOW_SECS = 100.0
+
+    def __init__(self, cpu_some_percents: Sequence[float] = ()) -> None:
+        self._percents = list(cpu_some_percents)
+        self._at_secs = 0.0
+        self._cpu_some_us = 0
+        self._window_open = False
+
+    def __call__(self) -> HostStallSnapshot:
+        if self._window_open:
+            percent = self._percents.pop(0) if self._percents else 0.0
+            self._at_secs += self.WINDOW_SECS
+            self._cpu_some_us += round(percent * self.WINDOW_SECS * 10_000)
+        self._window_open = not self._window_open
+        return HostStallSnapshot(at_secs=self._at_secs, cpu_some_us=self._cpu_some_us, io_some_us=0)
+
+
 class RedPathLane:
     """One real offline-lane worker over a seeded repo, a stub test runner, a fake task store, a real queue and a fake clock."""
 
@@ -746,6 +765,8 @@ class RedPathLane:
         command_name: str,
         lock_path: Path,
         hooks: Sequence[PassOutcomeHook],
+        stopping: bool = False,
+        pressure: Sequence[float] = (),
     ) -> None:
         self.config = config
         self.git = git_ops
@@ -756,6 +777,8 @@ class RedPathLane:
         self.command_name = command_name
         self.lock_path = lock_path
         self.hooks = tuple(hooks)
+        self.stopping = stopping
+        self.pressure_meter = ScriptedPressure(pressure)
         self.advances = 0
         self.worker = self.build_worker()
 
@@ -769,8 +792,14 @@ class RedPathLane:
         git_overrides: Mapping[str, Any] | None = None,
         hooks: Sequence[PassOutcomeHook] = (),
         legacy: LegacyLeg | None = None,
+        stopping: bool = False,
+        pressure: Sequence[float] = (),
     ) -> RedPathLane:
-        """A lane running *command*, or with *legacy* only that legacy leg, whose script is committed to main."""
+        """A lane running *command*, or with *legacy* only that legacy leg, whose script is committed to main.
+
+        *stopping* is what the worker's stop predicate answers, as the harness's drain flag would.
+        *pressure* is each sub-run's host CPU-some percent, in launch order; later sub-runs read 0.
+        """
         repo = seed_repo(tmp_path / 'repo', LANE_SEED)
         stub = LaneStub(tmp_path / 'stub')
         stub.put_on_path(monkeypatch)
@@ -795,6 +824,8 @@ class RedPathLane:
             command_name=command_name,
             lock_path=tmp_path / 'offline_lane.lock',
             hooks=hooks,
+            stopping=stopping,
+            pressure=pressure,
         )
 
     @property
@@ -838,6 +869,8 @@ class RedPathLane:
             escalation_queue=self.queue,
             pass_outcome_hooks=self.hooks,
             now=self.clock,
+            stopping=lambda: self.stopping,
+            pressure_meter=self.pressure_meter,
         )
 
     async def head(self) -> str:

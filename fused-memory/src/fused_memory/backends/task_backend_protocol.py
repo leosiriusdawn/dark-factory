@@ -16,6 +16,12 @@ from typing import Protocol, runtime_checkable
 
 from shared.defects import DeclareEvent, OutcomeEvent
 
+from fused_memory.backends.landed_files_index import (
+    LandedFilesQuery,
+    LandedFilesResult,
+    Landing,
+    MergedCompletion,
+)
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.task_backend_types import (
     AddTaskResult,
@@ -26,6 +32,8 @@ from fused_memory.backends.task_backend_types import (
     RemoveTaskResult,
     SetTaskStatusResult,
     StatusWriteNotPersistedResult,
+    TaskFactsRow,
+    TaskPageResult,
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
@@ -68,7 +76,21 @@ class TaskBackendProtocol(Protocol):
     async def get_tasks(
         self, project_root: str, tag: str | None = None,
         statuses: list[str] | None = None,
-    ) -> GetTasksResult: ...
+        fields: Sequence[str] | None = None,
+    ) -> GetTasksResult:
+        """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``."""
+        ...
+
+    async def get_task_page(
+        self, project_root: str, tag: str | None = None,
+        statuses: list[str] | None = None,
+        fields: Sequence[str] | None = None,
+        *,
+        limit: int,
+        offset: int,
+    ) -> TaskPageResult:
+        """One window of ``get_tasks``' rows plus their total; the statement is ``fused_memory/backends/task_rows_sql.py``."""
+        ...
 
     async def get_task(
         self, task_id: str, project_root: str, tag: str | None = None
@@ -85,6 +107,7 @@ class TaskBackendProtocol(Protocol):
         offset: int = 0,
         tag: str | None = None,
         include_value: bool = False,
+        include_rows: bool = False,
     ) -> MetadataLookupResult:
         """One page of tasks whose top-level ``metadata[key]`` matches; see plans/task-metadata-lookup-prd.md."""
         ...
@@ -96,6 +119,30 @@ class TaskBackendProtocol(Protocol):
         ids: list[str] | None = None,
     ) -> dict[str, str]:
         """Return ``{id_str: status_str}`` without decoding metadata columns."""
+        ...
+
+    async def get_status_counts(
+        self, project_root: str, tag: str | None = None,
+    ) -> dict[str, int]:
+        """Return ``{status: n}`` per-status task counts from one read; ``NULL`` counts as ``'unknown'``."""
+        ...
+
+    async def get_task_facts(
+        self, ids: Sequence[str], project_root: str,
+    ) -> dict[str, TaskFactsRow]:
+        """Status, title, dependencies and done provenance of *ids*; see plans/live-task-facts-at-recall-prd.md C1."""
+        ...
+
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """Tasks whose merges landed on *query*'s paths, ranked; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        ...
+
+    async def unindexed_merged_completions(
+        self, project_root: str,
+    ) -> list[MergedCompletion]:
+        """Merged done tasks whose completion's landing is not recorded; see plans/fused-recall-relations-and-routes-prd.md C5."""
         ...
 
     async def get_statuses(
@@ -140,6 +187,10 @@ class TaskBackendProtocol(Protocol):
         ...
 
     # ── Mutations ──────────────────────────────────────────────────────
+
+    async def record_landed_files(self, project_root: str, landing: Landing) -> int:
+        """Record *landing* and its paths (a landing with no path is still recorded), returning the path rows new to the index; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        ...
 
     async def set_task_status(
         self,
@@ -283,6 +334,19 @@ class TaskBackendProtocol(Protocol):
         current value, concatenate locally, then write the COMPLETE new value
         with ``append`` omitted.  ``dependencies`` is also replace-only but is
         deliberately NOT covered.
+
+        **Implementations MUST reject a call that supplies none of ``prompt``,
+        ``metadata``, ``title``, ``description``, ``details``, ``priority`` or
+        ``dependencies``** by raising (``NoFieldsToUpdateError``, which keeps the
+        ``TASKMASTER_TOOL_ERROR`` code and names those parameters).  Such a call
+        can only bump ``updated_at``, and reporting it as a success hid a dropped
+        argument in esc-3147-7 and esc-3671-7 (a misnamed ``metadata`` was
+        ignored and the reply still said ``updated: True``).  ``task_id``,
+        ``project_root``, ``tag``, ``append`` and ``metadata_mode`` do not count:
+        they steer a write, they are not one.  The test is "is the argument
+        ``None``", never "would a column change": ``dependencies=[]`` (clear the
+        list) and ``metadata='{}'`` are real writes.  Refuse after the ``status``
+        and ``metadata_mode`` value refusals and before the row lookup.
 
         **Implementations MUST reject a non-None ``status`` by raising** (e.g.
         ``TaskmasterError('TASKMASTER_TOOL_ERROR', …)``).  ``set_task_status``

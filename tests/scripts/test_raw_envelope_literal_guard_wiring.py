@@ -15,7 +15,10 @@ import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
 import raw_envelope_literal_guard
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 if TYPE_CHECKING:
     from collections.abc import Callable

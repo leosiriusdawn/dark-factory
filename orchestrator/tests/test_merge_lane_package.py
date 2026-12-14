@@ -1,35 +1,49 @@
 """The merge lane's façade and ports (PRD ``plans/merge-lane-quality-prd.md`` tasks ζ1, β, ζ2 and η).
 
-The façade is pinned by what it exports, and by the fourteen pre-package
-module names being gone: task η migrated their importers and deleted the
+The façade is pinned by what it exports, at runtime and to pyright, by no
+submodule but the worker loading the worker, and by
+the fourteen pre-package module names being gone: task η migrated their importers and deleted the
 aliases, so each old name must now fail to import. The ports are
 pinned by driving a real ``MergeLane`` over a real git repository with the
 fakes from ``_merge_lane_fakes`` injected: the injected verifier decides
 whether a branch lands, and the injected clock is the one the worker ages
-its worktrees by. Every observation is a public one -- a ``MergeOutcome``,
-``main``'s tip, a reap report -- never a worker attribute.
+its worktrees by. The production verifier's cold-shadow leg is pinned to
+bind the verifier that owns it, and a lane wired with a fake verifier is
+pinned to run its warm/cold shadow compare's cold leg through that fake.
+Every observation is a public one -- a ``MergeOutcome``, ``main``'s tip, a
+reap report, an emitted event -- never a worker attribute.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
+import dataclasses
+import importlib
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, assert_type
+from typing import Any, Generic, TypeVar, assert_type
 
 import pytest
+from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
+    VerifyScript,
     fails,
     lane_scene_config,
     main_health_probe_spawned,
 )
 from _orch_helpers import make_placeholder_future, wait_responsive
+from _verify_cache_fixtures import TEST_CODE
+from df_pytest_child_env import workspace_child_env
+from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 import orchestrator.merge_lane as merge_lane
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import (
     DiscardingEscalations,
@@ -38,14 +52,27 @@ from orchestrator.merge_lane import (
     MergeOutcome,
     MergeRequest,
     ProductionEscalations,
+    ProductionVerifier,
     QueuedBranch,
 )
-from orchestrator.merge_lane.ports import escalation_port
+from orchestrator.merge_lane import ports as lane_ports
+from orchestrator.merge_lane.inflight_verify import resolve_dispatch_time_merge_base
+from orchestrator.merge_lane.ports import (
+    NoTaskMetadata,
+    SchedulerTaskMetadata,
+    escalation_port,
+    task_metadata_port,
+)
 from orchestrator.merge_lane.worker import (
     PRODUCTION_CLOCK,
+    PRODUCTION_VERIFIER,
     SpeculativeMergeWorker,
-    resolve_dispatch_time_merge_base,
 )
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.registry import Registry
+from orchestrator.verify_cache.replay import CacheAccess
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # The façade
@@ -73,13 +100,76 @@ def test_every_export_resolves_and_the_reason_constants_are_strings() -> None:
     ]
     assert len(reasons) == REASON_CONSTANTS, reasons
     assert all(isinstance(resolved[name], str) for name in reasons)
-    assert set(merge_lane.__all__) <= set(dir(merge_lane))
 
 
 def test_a_name_outside_the_facade_is_an_attribute_error() -> None:
     assert not hasattr(merge_lane, 'not_an_export')
     with pytest.raises(AttributeError, match='not_an_export'):
         _ = merge_lane.not_an_export
+
+
+def _type_checking_imports(source: str) -> dict[str, tuple[str, str]]:
+    """Each name a module-level ``if TYPE_CHECKING:`` block binds → (module, attribute)."""
+    blocks = [
+        node for node in ast.parse(source).body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name) and node.test.id == 'TYPE_CHECKING'
+    ]
+    imports = [
+        statement for block in blocks for statement in block.body
+        if isinstance(statement, ast.ImportFrom)
+    ]
+    return {
+        alias.asname or alias.name: (statement.module, alias.name)
+        for statement in imports if statement.module is not None
+        for alias in statement.names
+    }
+
+
+def test_the_type_checking_block_declares_exactly_the_runtime_exports() -> None:
+    static = _type_checking_imports(Path(merge_lane.__file__).read_text())
+    assert sorted(static) == sorted(merge_lane.__all__)
+    for bound, (module, attribute) in static.items():
+        runtime = getattr(importlib.import_module(module), attribute)
+        assert getattr(merge_lane, bound) is runtime, bound
+
+
+def test_the_facade_serves_lazily_exactly_its_all() -> None:
+    assert set(dir(merge_lane)) - set(vars(merge_lane)) == set(merge_lane.__all__), (
+        'names served lazily (dir minus module globals) must equal __all__; '
+        'this assumes __getattr__ does not cache into globals()'
+    )
+
+
+def test_the_facade_types_its_worker_and_ports_statically() -> None:
+    assert_type(MergeLane, type[SpeculativeMergeWorker])
+    assert_type(merge_lane.ClockPort, type[lane_ports.ClockPort])
+    assert_type(merge_lane.VerifyPort, type[lane_ports.VerifyPort])
+
+
+_FIRST_SUBMODULE_TO_LOAD_THE_WORKER = """
+import importlib, pkgutil, sys
+import orchestrator.merge_lane as lane
+modules = ['orchestrator.merge_lane'] + sorted(
+    f'orchestrator.merge_lane.{found.name}'
+    for found in pkgutil.iter_modules(lane.__path__) if found.name != 'worker'
+)
+for module in modules:
+    importlib.import_module(module)
+    if 'orchestrator.merge_lane.worker' in sys.modules:
+        print(module)
+        break
+"""
+
+
+def test_no_submodule_but_the_worker_loads_the_worker() -> None:
+    """Why the façade resolves lazily; a fresh interpreter, since this suite loads the worker."""
+    completed = subprocess.run(
+        [sys.executable, '-c', _FIRST_SUBMODULE_TO_LOAD_THE_WORKER],
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == '', f'importing {completed.stdout.strip()} loaded the worker'
 
 
 #: The pre-package module names task 5037 deleted. Nothing aliases them, so a
@@ -106,7 +196,8 @@ PRE_PACKAGE_MODULE_NAMES = (
 def test_no_pre_package_module_name_is_importable(name: str) -> None:
     """A fresh interpreter, so no module this suite already imported can answer."""
     completed = subprocess.run(
-        [sys.executable, '-c', f'import {name}'], capture_output=True, text=True, timeout=120,
+        [sys.executable, '-c', f'import {name}'],
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
     )
     assert completed.returncode != 0, f'{name} still imports'
     assert 'ModuleNotFoundError' in completed.stderr, completed.stderr
@@ -156,17 +247,64 @@ def test_a_worker_without_a_queue_discards() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The verify and clock ports, through a real MergeLane on a real repository
+# The task-metadata port (task 4324)
 # ---------------------------------------------------------------------------
 
 
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+class _ScriptedScheduler:
+    """The one call the merge lane makes on a scheduler for task metadata."""
+
+    def __init__(self, answer: TaskRead | Exception) -> None:
+        self.answer = answer
+        self.asked: list[str] = []
+
+    async def read_task(self, task_id: str) -> TaskRead:
+        self.asked.append(task_id)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+@pytest.mark.asyncio
+async def test_a_worker_without_a_scheduler_reads_no_metadata() -> None:
+    port = task_metadata_port(None)
+    assert isinstance(port, NoTaskMetadata)
+    assert await port.read('4324') == {}
+
+
+@pytest.mark.asyncio
+async def test_the_scheduler_port_reads_the_task_metadata_it_was_asked_for() -> None:
+    metadata = {'branch_base_sha': 'a' * 40}
+    scheduler = _ScriptedScheduler(TaskFound({'id': 4324, 'metadata': metadata}))
+    port = task_metadata_port(scheduler)
+    assert isinstance(port, SchedulerTaskMetadata)
+    assert await port.read('4324') == metadata
+    assert scheduler.asked == ['4324']
+
+
+@pytest.mark.asyncio
+async def test_the_scheduler_port_decodes_metadata_sent_as_a_json_object_string() -> None:
+    scheduler = _ScriptedScheduler(TaskFound({'metadata': '{"branch_base_sha": "bbb"}'}))
+    assert await task_metadata_port(scheduler).read('7') == {'branch_base_sha': 'bbb'}
+
+
+@pytest.mark.parametrize('answer', [
+    TaskFound({'metadata': 'not json'}),
+    TaskFound({'metadata': ['a', 'list']}),
+    TaskAbsent(),
+    TaskReadFailed('x'),
+    RuntimeError('fused-memory down'),
+], ids=['unreadable-string', 'non-object', 'absent', 'read-failed', 'raises'])
+@pytest.mark.asyncio
+async def test_the_scheduler_port_reads_empty_whenever_metadata_cannot_be_read(
+    answer: TaskRead | Exception,
+) -> None:
+    assert await task_metadata_port(_ScriptedScheduler(answer)).read('7') == {}
+
+
+# ---------------------------------------------------------------------------
+# The verify and clock ports, through a real MergeLane on a real repository
+# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -179,9 +317,7 @@ def git_config() -> GitConfig:
 
 @pytest.fixture
 def git_ops(git_config: GitConfig, tmp_path: Path) -> GitOps:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
+    repo = seed_repo(tmp_path / 'repo')
     return GitOps(git_config, repo)
 
 
@@ -271,7 +407,136 @@ async def test_the_injected_clock_is_what_the_worker_ages_worktrees_by(
 
 
 # ---------------------------------------------------------------------------
-# The clock port's bounded wait
+# The verify port's cold-shadow leg
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class _Call:
+    args: tuple[Any, ...]
+    options: dict[str, Any]
+
+
+class _RecordingStub:
+    """An async collaborator function that keeps every call it receives."""
+
+    def __init__(self) -> None:
+        self.calls: list[_Call] = []
+
+    async def __call__(self, *args: Any, **options: Any) -> dict[str, str]:
+        self.calls.append(_Call(args, options))
+        return {}
+
+
+def _recording_production_verifier() -> tuple[ProductionVerifier, dict[str, _RecordingStub]]:
+    """A port whose every resolver hands back a recording stub; ``verify_cache`` is no resolver."""
+    stubs = {
+        field.name: _RecordingStub()
+        for field in dataclasses.fields(ProductionVerifier) if field.name != 'verify_cache'
+    }
+    resolvers: dict[str, Any] = {name: (lambda stub=stub: stub) for name, stub in stubs.items()}
+    return ProductionVerifier(**resolvers), stubs
+
+
+@pytest.mark.asyncio
+async def test_the_cold_shadow_port_binds_the_verifier_that_owns_it() -> None:
+    """Two distinct ports, so a binding to one global cannot pass by coincidence."""
+    first, first_stubs = _recording_production_verifier()
+    second, second_stubs = _recording_production_verifier()
+    assert first is not second
+
+    for port, stubs in ((first, first_stubs), (second, second_stubs)):
+        assert await port.cold_shadow('git_ops', 'req', 'abc123', None) == {}
+        (call,) = stubs['cold_shadow_verify'].calls
+        assert call.args == ('git_ops', 'req', 'abc123', None)
+        assert call.options.get('verifier') is port
+        assert call.options.get('verifier') is not PRODUCTION_VERIFIER
+        assert all(not stub.calls for name, stub in stubs.items() if name != 'cold_shadow_verify')
+
+
+@pytest.mark.asyncio
+async def test_joined_to_holds_the_access_for_opt_in_callers_and_never_injects_it(tmp_path: Path) -> None:
+    original, stubs = _recording_production_verifier()
+    access = CacheAccess(registry=Registry(tmp_path / 'verify_cache.db'), orchestrator_code=TEST_CODE)
+
+    joined = original.joined_to(access)
+
+    assert joined.verify_cache is access
+    assert original.verify_cache is None
+    await joined.run_scoped('wt')
+    (call,) = stubs['scoped'].calls
+    assert call == _Call(('wt',), {})
+
+
+class _ParityBellEventStore(EventStore):
+    """A real event store that also rings when a shadow compare confirms parity."""
+
+    def __init__(self, db_path: Path) -> None:
+        super().__init__(db_path, run_id='run-test')
+        self.parity = asyncio.Event()
+
+    def emit(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+        cost_usd: float | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        super().emit(
+            event_type, task_id=task_id, phase=phase, role=role, data=data,
+            cost_usd=cost_usd, duration_ms=duration_ms,
+        )
+        if event_type == EventType.verdict_parity_ok:
+            self.parity.set()
+
+
+#: Verify output that parses into a per-test map, so the land is shadowed by
+#: the per-test cold leg, and both legs agree on it.
+_PER_TEST_OUTPUT = '        PASS [   0.1s] crate some::test\n'
+
+
+@pytest.mark.asyncio
+async def test_a_fake_verifier_lane_runs_its_cold_shadow_leg_through_the_fake(
+    git_ops: GitOps, git_config: GitConfig, tmp_path: Path,
+) -> None:
+    shadowed = lane_scene_config(git_ops.project_root, git_config.model_copy(update={
+        'persistent_merge_worktree': True,
+        'warm_verify_shadow_compare': True,
+        'warm_verify_shadow_compare_every_n_merges': 1,
+    }))
+    verifier = FakeVerifier(default=VerifyScript(result=VerifyResult(
+        passed=True, test_output=_PER_TEST_OUTPUT, lint_output='', type_output='',
+        summary='fake verify passed',
+    )))
+    events = _ParityBellEventStore(tmp_path / 'events.db')
+    worktree = await _branch_with_file(git_ops, 'shadowed', 'shadowed.py')
+    queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    worker = MergeLane(git_ops, queue, event_store=events, verifier=verifier)
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        request = _request('shadowed', worktree, shadowed)
+        await queue.put(request)
+        outcome = await wait_responsive(request.result, label='shadowed merge outcome')
+        assert outcome.status == 'done', outcome
+        await wait_responsive(events.parity.wait(), label='shadow compare parity event')
+    finally:
+        await worker.stop()
+        await worker_task
+
+    (parity,) = events.fetch_events_by_type(EventType.verdict_parity_ok)
+    assert parity['data']['merge_commit'] == outcome.merge_sha
+    warm, cold = verifier.verify_calls
+    assert (warm.task_id, cold.task_id) == ('shadowed', 'shadowed')
+    assert cold.worktree != warm.worktree
+    assert cold.worktree.name.startswith('_merge-')
+
+
+# ---------------------------------------------------------------------------
+# The clock port's bounded wait and deadline
 # ---------------------------------------------------------------------------
 
 
@@ -307,6 +572,52 @@ class TestProductionClockWaitsForAny:
         finally:
             forever.cancel()
             await asyncio.gather(forever, return_exceptions=True)
+
+
+_Reading = TypeVar('_Reading', int, float)
+
+
+@dataclasses.dataclass
+class _ThreadRecordingProbe(Generic[_Reading]):
+    reading: _Reading
+    threads: list[int] = dataclasses.field(default_factory=list)
+    roots: list[Path] = dataclasses.field(default_factory=list)
+
+    def __call__(self, root: Path) -> _Reading:
+        self.threads.append(threading.get_ident())
+        self.roots.append(root)
+        return self.reading
+
+
+class TestProductionClockProbesRunOffTheLoop:
+    """The in-flight verify's progress probes are blocking host I/O.
+
+    One walks every host pid under ``/proc``, the other walks the merge
+    worktree, so the production adapter must run them off the event-loop
+    thread and hand back the resolver's reading unchanged.
+    """
+
+    @pytest.mark.asyncio
+    async def test_verify_cpu_ticks_runs_in_another_thread(self, tmp_path: Path) -> None:
+        probe = _ThreadRecordingProbe(reading=4242)
+        clock = lane_ports.ProductionClock(
+            content_mtime=lambda: _ThreadRecordingProbe(reading=0.0), cpu_ticks=lambda: probe,
+        )
+        loop_thread = threading.get_ident()
+        assert await clock.verify_cpu_ticks(tmp_path) == 4242
+        assert probe.roots == [tmp_path]
+        assert probe.threads and probe.threads[0] != loop_thread
+
+    @pytest.mark.asyncio
+    async def test_newest_content_mtime_runs_in_another_thread(self, tmp_path: Path) -> None:
+        probe = _ThreadRecordingProbe(reading=1700000000.5)
+        clock = lane_ports.ProductionClock(
+            content_mtime=lambda: probe, cpu_ticks=lambda: _ThreadRecordingProbe(reading=0),
+        )
+        loop_thread = threading.get_ident()
+        assert await clock.newest_content_mtime(tmp_path) == 1700000000.5
+        assert probe.roots == [tmp_path]
+        assert probe.threads and probe.threads[0] != loop_thread
 
 
 class TestFakeClockWaitsForAny:
@@ -376,3 +687,45 @@ class TestFakeClockWaitsForAny:
         assert clock.monotonic() - before_mono == 20.0
         assert clock.now() == before_now
         assert clock.waits == [10.0, 10.0]
+
+
+class TestProductionClockDeadline:
+    """``ClockPort.deadline`` on the adapter the running orchestrator uses.
+
+    The deep-chain build runs under it, and the worker's narrow
+    ``except TimeoutError`` relies on both halves of the contract: the
+    deadline's own expiry surfaces as ``TimeoutError``, and a cancel from
+    outside stays ``CancelledError``.
+    """
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_an_overrun_surfaces_as_timeout_error_at_the_context_exit(self) -> None:
+        with pytest.raises(TimeoutError):
+            async with PRODUCTION_CLOCK.deadline(0.01):
+                await asyncio.get_running_loop().create_future()
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_a_body_that_finishes_inside_the_deadline_returns_normally(self) -> None:
+        async with PRODUCTION_CLOCK.deadline(60.0) as entered:
+            assert_type(entered, asyncio.Timeout)
+            await asyncio.sleep(0)
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_an_external_cancel_stays_cancelled_error(self) -> None:
+        entered: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def _body() -> None:
+            async with PRODUCTION_CLOCK.deadline(3600.0):
+                entered.set_result(None)
+                await asyncio.get_running_loop().create_future()
+
+        task = asyncio.create_task(_body())
+        done, _ = await asyncio.wait({task, entered}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            await task
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()

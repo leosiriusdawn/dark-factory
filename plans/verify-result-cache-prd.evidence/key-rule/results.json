@@ -1,0 +1,1975 @@
+{
+ "_meta": {
+  "recording_tree": "77417b4b7999d87692e235d0af82f8a5fddd2a14",
+  "landings": 238,
+  "dirty_in_clone": [
+   "df_verify_cache_plugin.py"
+  ]
+ },
+ "orchestrator": {
+  "tests": 304,
+  "excluded": {},
+  "stats": {
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 304,
+   "followed_name_is_reexport": 455,
+   "test_file_pairs_with_module_level_lines_in_test_context": 156,
+   "followed_name_not_top_level": 29,
+   "followed_into_unparsed": 2
+  },
+  "replay": {
+   "F0": 0.7990103936311367,
+   "F1": 0.8175724237063247,
+   "F2": 0.8612477885891199,
+   "F2cov": 0.8836936090225563,
+   "F2s": 0.8526647501105705,
+   "F2sk": 0.8415247678018576,
+   "F2c": 0.7897362892525431
+  },
+  "pairs": {
+   "F1_not_F2": 4441,
+   "F2_not_F1": 1281,
+   "F1_not_F2cov": 4784,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 4089,
+   "F2s_not_F1": 1550,
+   "F1_not_F2sk": 3417,
+   "F2sk_not_F1": 1684,
+   "F1_not_F2c": 3063,
+   "F2c_not_F1": 5077,
+   "inv_F0": 14542,
+   "inv_F1": 13199,
+   "inv_F2": 10039,
+   "inv_F2cov": 8415,
+   "inv_F2s": 10660,
+   "inv_F2sk": 11466,
+   "inv_F2c": 15213,
+   "f1_not_f2": 4441,
+   "f0_not_f1": 1343,
+   "f2_not_f1": 1281
+  },
+  "share_F0_invalidations_removed_by_F1": 0.09235318388117178,
+  "share_F1_invalidations_removed_by_F2": 0.33646488370331085,
+  "share_F1_invalidations_removed": {
+   "F2": 0.33646488370331085,
+   "F2cov": 0.3624517008864308,
+   "F2s": 0.30979619668156677,
+   "F2sk": 0.25888324873096447,
+   "F2c": 0.23206303507841503
+  },
+  "share_added_over_F1": {
+   "F2": 0.09705280703083567,
+   "F2cov": 0.0,
+   "F2s": 0.11743313887415713,
+   "F2sk": 0.12758542313811652,
+   "F2c": 0.38465035229941663
+  },
+  "top_files_F0_to_F1": [
+   [
+    "orchestrator/src/orchestrator/verify.py",
+    1162
+   ],
+   [
+    "orchestrator/src/orchestrator/config.py",
+    94
+   ],
+   [
+    "orchestrator/src/orchestrator/workflow.py",
+    35
+   ],
+   [
+    "shared/src/shared/cli_invoke.py",
+    15
+   ],
+   [
+    "orchestrator/src/orchestrator/harness.py",
+    14
+   ],
+   [
+    "orchestrator/src/orchestrator/artifacts.py",
+    13
+   ],
+   [
+    "orchestrator/src/orchestrator/event_store.py",
+    6
+   ],
+   [
+    "orchestrator/src/orchestrator/steward.py",
+    1
+   ],
+   [
+    "fused-memory/src/fused_memory/config/schema.py",
+    1
+   ],
+   [
+    "orchestrator/src/orchestrator/verify_categories.py",
+    1
+   ]
+  ],
+  "top_files_F1_to_F2": [
+   [
+    "orchestrator/src/orchestrator/verify.py",
+    2042
+   ],
+   [
+    "orchestrator/src/orchestrator/config.py",
+    530
+   ],
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    302
+   ],
+   [
+    "orchestrator/src/orchestrator/verify_host_roster_file.py",
+    291
+   ],
+   [
+    "orchestrator/tests/_orch_helpers.py",
+    277
+   ],
+   [
+    "orchestrator/src/orchestrator/agents/sandbox_dispatch.py",
+    272
+   ],
+   [
+    "orchestrator/tests/_git_fixtures.py",
+    265
+   ],
+   [
+    "orchestrator/src/orchestrator/workflow.py",
+    95
+   ],
+   [
+    "shared/src/shared/project_layout.py",
+    80
+   ],
+   [
+    "orchestrator/src/orchestrator/scheduler.py",
+    60
+   ]
+  ],
+  "top_files_F2_adds_over_F1": [
+   [
+    "orchestrator/src/orchestrator/config.py",
+    559
+   ],
+   [
+    "orchestrator/src/orchestrator/agents/briefing.py",
+    261
+   ],
+   [
+    "orchestrator/src/orchestrator/event_store.py",
+    162
+   ],
+   [
+    "orchestrator/src/orchestrator/git_ops.py",
+    77
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    39
+   ],
+   [
+    "orchestrator/src/orchestrator/scheduler.py",
+    33
+   ],
+   [
+    "orchestrator/src/orchestrator/harness.py",
+    33
+   ],
+   [
+    "orchestrator/src/orchestrator/merge_lane/worker.py",
+    31
+   ],
+   [
+    "escalation/src/escalation/categories.py",
+    25
+   ],
+   [
+    "escalation/src/escalation/models.py",
+    20
+   ]
+  ],
+  "sizes": {
+   "covered": {
+    "median": 22.0,
+    "p95": 76.49999999999966
+   },
+   "exec_funcs": {
+    "median": 100.0,
+    "p95": 474.84999999999997
+   },
+   "f2_statements": {
+    "median": 397.0,
+    "p95": 1467.3499999999942
+   },
+   "fixtures_included": {
+    "median": 12.0,
+    "p95": 12.0
+   }
+  }
+ },
+ "fused-memory": {
+  "tests": 421,
+  "excluded": {},
+  "stats": {
+   "test_file_pairs_with_module_level_lines_in_test_context": 214,
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 421,
+   "followed_name_is_reexport": 553,
+   "followed_name_not_top_level": 2
+  },
+  "replay": {
+   "F0": 0.9312660931355915,
+   "F1": 0.932274097287371,
+   "F2": 0.8996786363001258,
+   "F2cov": 0.9434819058264636,
+   "F2s": 0.899588814147987,
+   "F2sk": 0.8990299207569014,
+   "F2c": 0.8975029441705423
+  },
+  "pairs": {
+   "F1_not_F2": 750,
+   "F2_not_F1": 4016,
+   "F1_not_F2cov": 1123,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 750,
+   "F2s_not_F1": 4025,
+   "F1_not_F2sk": 704,
+   "F2sk_not_F1": 4035,
+   "F1_not_F2c": 691,
+   "F2c_not_F1": 4175,
+   "inv_F0": 6887,
+   "inv_F1": 6786,
+   "inv_F2": 10052,
+   "inv_F2cov": 5663,
+   "inv_F2s": 10061,
+   "inv_F2sk": 10117,
+   "inv_F2c": 10270,
+   "f1_not_f2": 750,
+   "f2_not_f1": 4016,
+   "f0_not_f1": 101
+  },
+  "share_F0_invalidations_removed_by_F1": 0.014665311456367068,
+  "share_F1_invalidations_removed_by_F2": 0.11052166224580018,
+  "share_F1_invalidations_removed": {
+   "F2": 0.11052166224580018,
+   "F2cov": 0.1654877689360448,
+   "F2s": 0.11052166224580018,
+   "F2sk": 0.10374300029472443,
+   "F2c": 0.1018272914824639
+  },
+  "share_added_over_F1": {
+   "F2": 0.591806660772178,
+   "F2cov": 0.0,
+   "F2s": 0.5931329207191276,
+   "F2sk": 0.594606542882405,
+   "F2c": 0.6152372531682877
+  },
+  "top_files_F0_to_F1": [
+   [
+    "fused-memory/src/fused_memory/config/schema.py",
+    67
+   ],
+   [
+    "fused-memory/src/fused_memory/middleware/task_interceptor.py",
+    18
+   ],
+   [
+    "fused-memory/src/fused_memory/server/near_duplicate_guard.py",
+    10
+   ],
+   [
+    "fused-memory/src/fused_memory/server/main.py",
+    2
+   ],
+   [
+    "fused-memory/src/fused_memory/services/memory_service.py",
+    2
+   ],
+   [
+    "fused-memory/src/fused_memory/reconciliation/prompts/__init__.py",
+    1
+   ],
+   [
+    "shared/src/shared/cli_invoke.py",
+    1
+   ]
+  ],
+  "top_files_F1_to_F2": [
+   [
+    "fused-memory/tests/_fm_helpers.py",
+    419
+   ],
+   [
+    "fused-memory/src/fused_memory/config/checkout_anchor.py",
+    75
+   ],
+   [
+    "fused-memory/src/fused_memory/services/completion_claim_gate.py",
+    58
+   ],
+   [
+    "fused-memory/src/fused_memory/middleware/followup_hold.py",
+    46
+   ],
+   [
+    "fused-memory/src/fused_memory/middleware/task_interceptor.py",
+    43
+   ],
+   [
+    "shared/src/shared/project_layout.py",
+    40
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    25
+   ],
+   [
+    "fused-memory/src/fused_memory/services/memory_service.py",
+    16
+   ],
+   [
+    "fused-memory/src/fused_memory/middleware/lock_charter_guard.py",
+    8
+   ],
+   [
+    "shared/src/shared/mcp_envelope.py",
+    7
+   ]
+  ],
+  "top_files_F2_adds_over_F1": [
+   [
+    "fused-memory/src/fused_memory/config/schema.py",
+    3402
+   ],
+   [
+    "fused-memory/src/fused_memory/backends/graphiti_client.py",
+    993
+   ],
+   [
+    "fused-memory/src/fused_memory/services/memory_service.py",
+    99
+   ],
+   [
+    "fused-memory/src/fused_memory/middleware/task_curator.py",
+    39
+   ],
+   [
+    "shared/src/shared/testing_ceiling_anchors.py",
+    37
+   ],
+   [
+    "shared/src/shared/cli_invoke.py",
+    30
+   ],
+   [
+    "fused-memory/src/fused_memory/backends/mem0_client.py",
+    18
+   ],
+   [
+    "escalation/src/escalation/models.py",
+    15
+   ],
+   [
+    "fused-memory/src/fused_memory/reconciliation/prompts/stage1.py",
+    8
+   ],
+   [
+    "fused-memory/src/fused_memory/reconciliation/prompts/stage2.py",
+    8
+   ]
+  ],
+  "sizes": {
+   "covered": {
+    "median": 9.0,
+    "p95": 43.0
+   },
+   "exec_funcs": {
+    "median": 49.0,
+    "p95": 184.0
+   },
+   "f2_statements": {
+    "median": 226.0,
+    "p95": 1021.0
+   },
+   "fixtures_included": {
+    "median": 8.0,
+    "p95": 8.0
+   }
+  }
+ },
+ "tests--scripts": {
+  "tests": 244,
+  "excluded": {},
+  "stats": {
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 244,
+   "test_file_pairs_with_module_level_lines_in_test_context": 62,
+   "followed_name_not_top_level": 9,
+   "followed_name_is_reexport": 4
+  },
+  "replay": {
+   "F0": 0.9448787711806034,
+   "F1": 0.9451370712219314,
+   "F2": 0.9528171924507508,
+   "F2cov": 0.9547113927538229,
+   "F2s": 0.9527827524452404,
+   "F2sk": 0.9527655324424852,
+   "F2c": 0.9523694723791156
+  },
+  "pairs": {
+   "F1_not_F2": 556,
+   "F2_not_F1": 110,
+   "F1_not_F2cov": 556,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 554,
+   "F2s_not_F1": 110,
+   "F1_not_F2sk": 553,
+   "F2sk_not_F1": 110,
+   "F1_not_F2c": 550,
+   "F2c_not_F1": 130,
+   "inv_F0": 3201,
+   "inv_F1": 3186,
+   "inv_F2": 2740,
+   "inv_F2cov": 2630,
+   "inv_F2s": 2742,
+   "inv_F2sk": 2743,
+   "inv_F2c": 2766,
+   "f1_not_f2": 556,
+   "f2_not_f1": 110,
+   "f0_not_f1": 15
+  },
+  "share_F0_invalidations_removed_by_F1": 0.004686035613870665,
+  "share_F1_invalidations_removed_by_F2": 0.17451349654739484,
+  "share_F1_invalidations_removed": {
+   "F2": 0.17451349654739484,
+   "F2cov": 0.17451349654739484,
+   "F2s": 0.1738857501569366,
+   "F2sk": 0.17357187696170748,
+   "F2c": 0.17263025737602009
+  },
+  "share_added_over_F1": {
+   "F2": 0.03452605147520402,
+   "F2cov": 0.0,
+   "F2s": 0.03452605147520402,
+   "F2sk": 0.03452605147520402,
+   "F2c": 0.04080351537978657
+  },
+  "top_files_F0_to_F1": [
+   [
+    "orchestrator/src/orchestrator/config.py",
+    10
+   ],
+   [
+    "orchestrator/src/orchestrator/verify.py",
+    5
+   ]
+  ],
+  "top_files_F1_to_F2": [
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    236
+   ],
+   [
+    "orchestrator/src/orchestrator/agents/sandbox_dispatch.py",
+    236
+   ],
+   [
+    "orchestrator/src/orchestrator/config.py",
+    38
+   ],
+   [
+    "orchestrator/src/orchestrator/verify.py",
+    19
+   ],
+   [
+    "orchestrator/src/orchestrator/verify_plan.py",
+    9
+   ],
+   [
+    "shared/src/shared/project_layout.py",
+    6
+   ],
+   [
+    "skills/review-all/scripts/program/state.py",
+    6
+   ],
+   [
+    "orchestrator/src/orchestrator/verify_evidence.py",
+    6
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    4
+   ],
+   [
+    "tests/scripts/git_history_census.py",
+    3
+   ]
+  ],
+  "top_files_F2_adds_over_F1": [
+   [
+    "orchestrator/src/orchestrator/config.py",
+    52
+   ],
+   [
+    "shared/src/shared/testing_ceiling_anchors.py",
+    51
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    4
+   ],
+   [
+    "orchestrator/src/orchestrator/task_priority.py",
+    3
+   ]
+  ],
+  "sizes": {
+   "covered": {
+    "median": 9.0,
+    "p95": 14.0
+   },
+   "exec_funcs": {
+    "median": 54.0,
+    "p95": 134.94999999999996
+   },
+   "f2_statements": {
+    "median": 129.0,
+    "p95": 328.29999999999967
+   },
+   "fixtures_included": {
+    "median": 9.0,
+    "p95": 10.0
+   }
+  }
+ },
+ "shared": {
+  "tests": 260,
+  "excluded": {},
+  "stats": {
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 260,
+   "test_file_pairs_with_module_level_lines_in_test_context": 27,
+   "followed_name_is_reexport": 11,
+   "followed_name_not_top_level": 2
+  },
+  "replay": {
+   "F0": 0.9681157078215902,
+   "F1": 0.9681157078215902,
+   "F2": 0.9739172592113768,
+   "F2cov": 0.9744020685197156,
+   "F2s": 0.973852617970265,
+   "F2sk": 0.9733678086619263,
+   "F2c": 0.9718002585649644
+  },
+  "pairs": {
+   "F1_not_F2": 389,
+   "F2_not_F1": 30,
+   "F1_not_F2cov": 389,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 389,
+   "F2s_not_F1": 34,
+   "F1_not_F2sk": 389,
+   "F2sk_not_F1": 64,
+   "F1_not_F2c": 332,
+   "F2c_not_F1": 104,
+   "inv_F0": 1973,
+   "inv_F1": 1973,
+   "inv_F2": 1614,
+   "inv_F2cov": 1584,
+   "inv_F2s": 1618,
+   "inv_F2sk": 1648,
+   "inv_F2c": 1745,
+   "f1_not_f2": 389,
+   "f2_not_f1": 30
+  },
+  "share_F0_invalidations_removed_by_F1": 0.0,
+  "share_F1_invalidations_removed_by_F2": 0.1971616827166751,
+  "share_F1_invalidations_removed": {
+   "F2": 0.1971616827166751,
+   "F2cov": 0.1971616827166751,
+   "F2s": 0.1971616827166751,
+   "F2sk": 0.1971616827166751,
+   "F2c": 0.16827166751140396
+  },
+  "share_added_over_F1": {
+   "F2": 0.015205271160669031,
+   "F2cov": 0.0,
+   "F2s": 0.017232640648758235,
+   "F2sk": 0.03243791180942727,
+   "F2c": 0.05271160669031931
+  },
+  "top_files_F0_to_F1": [],
+  "top_files_F1_to_F2": [
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    260
+   ],
+   [
+    "shared/src/shared/cli_invoke.py",
+    86
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    28
+   ],
+   [
+    "shared/src/shared/project_layout.py",
+    6
+   ],
+   [
+    "shared/src/shared/mcp_envelope.py",
+    4
+   ],
+   [
+    "shared/tests/test_pure_stdlib_leaves.py",
+    3
+   ],
+   [
+    "shared/src/shared/async_sqlite_base.py",
+    2
+   ]
+  ],
+  "top_files_F2_adds_over_F1": [
+   [
+    "shared/src/shared/cli_invoke.py",
+    18
+   ],
+   [
+    "shared/src/shared/testing_ceiling_anchors.py",
+    7
+   ],
+   [
+    "shared/src/shared/usage_gate.py",
+    5
+   ]
+  ],
+  "sizes": {
+   "covered": {
+    "median": 7.0,
+    "p95": 10.0
+   },
+   "exec_funcs": {
+    "median": 42.0,
+    "p95": 77.0
+   },
+   "f2_statements": {
+    "median": 106.0,
+    "p95": 199.04999999999998
+   },
+   "fixtures_included": {
+    "median": 8.0,
+    "p95": 8.0
+   }
+  }
+ },
+ "escalation": {
+  "tests": 209,
+  "excluded": {
+   "skipped": 1
+  },
+  "stats": {
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 209,
+   "test_file_pairs_with_module_level_lines_in_test_context": 159,
+   "followed_name_is_reexport": 2,
+   "followed_name_not_top_level": 24
+  },
+  "replay": {
+   "F0": 0.9410960556471393,
+   "F1": 0.9417795826464557,
+   "F2": 0.942262072293032,
+   "F2cov": 0.9483937115516062,
+   "F2s": 0.9380603916207632,
+   "F2sk": 0.9337782960073981,
+   "F2c": 0.9329741465964376
+  },
+  "pairs": {
+   "F1_not_F2": 299,
+   "F2_not_F1": 275,
+   "F1_not_F2cov": 329,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 299,
+   "F2s_not_F1": 484,
+   "F1_not_F2sk": 110,
+   "F2sk_not_F1": 508,
+   "F1_not_F2c": 107,
+   "F2c_not_F1": 545,
+   "inv_F0": 2930,
+   "inv_F1": 2896,
+   "inv_F2": 2872,
+   "inv_F2cov": 2567,
+   "inv_F2s": 3081,
+   "inv_F2sk": 3294,
+   "inv_F2c": 3334,
+   "f2_not_f1": 275,
+   "f1_not_f2": 299,
+   "f0_not_f1": 34
+  },
+  "share_F0_invalidations_removed_by_F1": 0.011604095563139932,
+  "share_F1_invalidations_removed_by_F2": 0.10324585635359115,
+  "share_F1_invalidations_removed": {
+   "F2": 0.10324585635359115,
+   "F2cov": 0.1136049723756906,
+   "F2s": 0.10324585635359115,
+   "F2sk": 0.03798342541436464,
+   "F2c": 0.0369475138121547
+  },
+  "share_added_over_F1": {
+   "F2": 0.0949585635359116,
+   "F2cov": 0.0,
+   "F2s": 0.1671270718232044,
+   "F2sk": 0.17541436464088397,
+   "F2c": 0.18819060773480664
+  },
+  "top_files_F0_to_F1": [
+   [
+    "orchestrator/src/orchestrator/config.py",
+    19
+   ],
+   [
+    "orchestrator/src/orchestrator/event_store.py",
+    15
+   ]
+  ],
+  "top_files_F1_to_F2": [
+   [
+    "orchestrator/src/orchestrator/config.py",
+    237
+   ],
+   [
+    "orchestrator/src/orchestrator/merge_lane/worker.py",
+    46
+   ],
+   [
+    "orchestrator/src/orchestrator/merge_lane/types.py",
+    41
+   ],
+   [
+    "shared/src/shared/project_layout.py",
+    4
+   ],
+   [
+    "orchestrator/src/orchestrator/harness.py",
+    4
+   ],
+   [
+    "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+    3
+   ],
+   [
+    "shared/src/shared/mcp_envelope.py",
+    3
+   ],
+   [
+    "scripts/tests/test_merge_state_vocabulary_consistency.py",
+    3
+   ],
+   [
+    "escalation/tests/_escalation_http.py",
+    1
+   ],
+   [
+    "orchestrator/src/orchestrator/git_ops.py",
+    1
+   ]
+  ],
+  "top_files_F2_adds_over_F1": [
+   [
+    "escalation/src/escalation/models.py",
+    121
+   ],
+   [
+    "escalation/src/escalation/git_authority.py",
+    57
+   ],
+   [
+    "orchestrator/src/orchestrator/event_store.py",
+    26
+   ],
+   [
+    "orchestrator/src/orchestrator/config.py",
+    26
+   ],
+   [
+    "orchestrator/src/orchestrator/git_ops.py",
+    21
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    19
+   ],
+   [
+    "escalation/src/escalation/categories.py",
+    9
+   ],
+   [
+    "orchestrator/src/orchestrator/verify.py",
+    3
+   ],
+   [
+    "shared/src/shared/testing_timeout_markers.py",
+    2
+   ],
+   [
+    "escalation/src/escalation/triage_ack.py",
+    2
+   ]
+  ],
+  "sizes": {
+   "covered": {
+    "median": 11.0,
+    "p95": 33.0
+   },
+   "exec_funcs": {
+    "median": 58.0,
+    "p95": 141.0
+   },
+   "f2_statements": {
+    "median": 154.0,
+    "p95": 721.0
+   },
+   "fixtures_included": {
+    "median": 9.0,
+    "p95": 9.0
+   }
+  }
+ },
+ "dashboard": {
+  "tests": 170,
+  "excluded": {},
+  "stats": {
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 170,
+   "test_file_pairs_with_module_level_lines_in_test_context": 105,
+   "followed_name_is_reexport": 3
+  },
+  "replay": {
+   "F0": 0.9581067721206129,
+   "F1": 0.9581067721206129,
+   "F2": 0.9643598615916955,
+   "F2cov": 0.9647800296589224,
+   "F2s": 0.9642362827483935,
+   "F2sk": 0.9642362827483935,
+   "F2c": 0.9641868512110726
+  },
+  "pairs": {
+   "F1_not_F2": 270,
+   "F2_not_F1": 17,
+   "F1_not_F2cov": 270,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 270,
+   "F2s_not_F1": 22,
+   "F1_not_F2sk": 270,
+   "F2sk_not_F1": 22,
+   "F1_not_F2c": 268,
+   "F2c_not_F1": 22,
+   "inv_F0": 1695,
+   "inv_F1": 1695,
+   "inv_F2": 1442,
+   "inv_F2cov": 1425,
+   "inv_F2s": 1447,
+   "inv_F2sk": 1447,
+   "inv_F2c": 1449,
+   "f1_not_f2": 270,
+   "f2_not_f1": 17
+  },
+  "share_F0_invalidations_removed_by_F1": 0.0,
+  "share_F1_invalidations_removed_by_F2": 0.1592920353982301,
+  "share_F1_invalidations_removed": {
+   "F2": 0.1592920353982301,
+   "F2cov": 0.1592920353982301,
+   "F2s": 0.1592920353982301,
+   "F2sk": 0.1592920353982301,
+   "F2c": 0.15811209439528023
+  },
+  "share_added_over_F1": {
+   "F2": 0.010029498525073746,
+   "F2cov": 0.0,
+   "F2s": 0.012979351032448377,
+   "F2sk": 0.012979351032448377,
+   "F2c": 0.012979351032448377
+  },
+  "top_files_F0_to_F1": [],
+  "top_files_F1_to_F2": [
+   [
+    "shared/src/shared/async_sqlite_base.py",
+    170
+   ],
+   [
+    "dashboard/src/dashboard/data/task_snapshot.py",
+    44
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    28
+   ],
+   [
+    "dashboard/src/dashboard/data/tasks.py",
+    20
+   ],
+   [
+    "shared/src/shared/project_layout.py",
+    14
+   ],
+   [
+    "shared/src/shared/locking.py",
+    4
+   ],
+   [
+    "shared/src/shared/asyncio_tasks.py",
+    2
+   ],
+   [
+    "dashboard/src/dashboard/data/task_lineage.py",
+    1
+   ]
+  ],
+  "top_files_F2_adds_over_F1": [
+   [
+    "escalation/src/escalation/models.py",
+    15
+   ],
+   [
+    "shared/src/shared/scheduler_state.py",
+    2
+   ]
+  ],
+  "sizes": {
+   "covered": {
+    "median": 24.0,
+    "p95": 34.0
+   },
+   "exec_funcs": {
+    "median": 104.0,
+    "p95": 184.54999999999998
+   },
+   "f2_statements": {
+    "median": 296.5,
+    "p95": 543.3
+   },
+   "fixtures_included": {
+    "median": 15.0,
+    "p95": 16.0
+   }
+  }
+ },
+ "client-feed": {
+  "tests": 347,
+  "excluded": {
+   "skipped": 1
+  },
+  "stats": {
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 347,
+   "followed_name_is_reexport": 13
+  },
+  "replay": {
+   "F0": 0.9770057879059405,
+   "F1": 0.9770057879059405,
+   "F2": 0.978616230353813,
+   "F2cov": 0.978616230353813,
+   "F2s": 0.978616230353813,
+   "F2sk": 0.978616230353813,
+   "F2c": 0.978616230353813
+  },
+  "pairs": {
+   "F1_not_F2": 133,
+   "F2_not_F1": 0,
+   "F1_not_F2cov": 133,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 133,
+   "F2s_not_F1": 0,
+   "F1_not_F2sk": 133,
+   "F2sk_not_F1": 0,
+   "F1_not_F2c": 133,
+   "F2c_not_F1": 0,
+   "inv_F0": 1899,
+   "inv_F1": 1899,
+   "inv_F2": 1766,
+   "inv_F2cov": 1766,
+   "inv_F2s": 1766,
+   "inv_F2sk": 1766,
+   "inv_F2c": 1766,
+   "f1_not_f2": 133
+  },
+  "share_F0_invalidations_removed_by_F1": 0.0,
+  "share_F1_invalidations_removed_by_F2": 0.07003686150605581,
+  "share_F1_invalidations_removed": {
+   "F2": 0.07003686150605581,
+   "F2cov": 0.07003686150605581,
+   "F2s": 0.07003686150605581,
+   "F2sk": 0.07003686150605581,
+   "F2c": 0.07003686150605581
+  },
+  "share_added_over_F1": {
+   "F2": 0.0,
+   "F2cov": 0.0,
+   "F2s": 0.0,
+   "F2sk": 0.0,
+   "F2c": 0.0
+  },
+  "top_files_F0_to_F1": [],
+  "top_files_F1_to_F2": [
+   [
+    "shared/src/shared/project_layout.py",
+    130
+   ],
+   [
+    "shared/src/shared/mcp_envelope.py",
+    3
+   ]
+  ],
+  "top_files_F2_adds_over_F1": [],
+  "sizes": {
+   "covered": {
+    "median": 8.0,
+    "p95": 33.0
+   },
+   "exec_funcs": {
+    "median": 42.0,
+    "p95": 266.7
+   },
+   "f2_statements": {
+    "median": 138.0,
+    "p95": 876.6999999999998
+   },
+   "fixtures_included": {
+    "median": 6.0,
+    "p95": 6.0
+   }
+  }
+ },
+ "cockpit": {
+  "tests": 44,
+  "excluded": {},
+  "stats": {
+   "followed_name_is_reexport": 29,
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 44
+  },
+  "replay": {
+   "F0": 0.9789915966386554,
+   "F1": 0.9789915966386554,
+   "F2": 0.9789915966386554,
+   "F2cov": 0.9789915966386554,
+   "F2s": 0.9789915966386554,
+   "F2sk": 0.9789915966386554,
+   "F2c": 0.9789915966386554
+  },
+  "pairs": {
+   "F1_not_F2": 0,
+   "F2_not_F1": 0,
+   "F1_not_F2cov": 0,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 0,
+   "F2s_not_F1": 0,
+   "F1_not_F2sk": 0,
+   "F2sk_not_F1": 0,
+   "F1_not_F2c": 0,
+   "F2c_not_F1": 0,
+   "inv_F0": 220,
+   "inv_F1": 220,
+   "inv_F2": 220,
+   "inv_F2cov": 220,
+   "inv_F2s": 220,
+   "inv_F2sk": 220,
+   "inv_F2c": 220
+  },
+  "share_F0_invalidations_removed_by_F1": 0.0,
+  "share_F1_invalidations_removed_by_F2": 0.0,
+  "share_F1_invalidations_removed": {
+   "F2": 0.0,
+   "F2cov": 0.0,
+   "F2s": 0.0,
+   "F2sk": 0.0,
+   "F2c": 0.0
+  },
+  "share_added_over_F1": {
+   "F2": 0.0,
+   "F2cov": 0.0,
+   "F2s": 0.0,
+   "F2sk": 0.0,
+   "F2c": 0.0
+  },
+  "top_files_F0_to_F1": [],
+  "top_files_F1_to_F2": [],
+  "top_files_F2_adds_over_F1": [],
+  "sizes": {
+   "covered": {
+    "median": 7.0,
+    "p95": 23.85
+   },
+   "exec_funcs": {
+    "median": 38.5,
+    "p95": 158.7
+   },
+   "f2_statements": {
+    "median": 99.5,
+    "p95": 358.0
+   },
+   "fixtures_included": {
+    "median": 7.0,
+    "p95": 7.0
+   }
+  }
+ },
+ "sampler": {
+  "tests": 97,
+  "excluded": {},
+  "stats": {
+   "covered_whole_content(nonpy_unparsed_or_dirty)": 97,
+   "test_file_pairs_with_module_level_lines_in_test_context": 2
+  },
+  "replay": {
+   "F0": 0.9770423633370874,
+   "F1": 0.9770423633370874,
+   "F2": 0.9778220566577146,
+   "F2cov": 0.9781685870224378,
+   "F2s": 0.9778220566577146,
+   "F2sk": 0.9778220566577146,
+   "F2c": 0.9778220566577146
+  },
+  "pairs": {
+   "F1_not_F2": 26,
+   "F2_not_F1": 8,
+   "F1_not_F2cov": 26,
+   "F2cov_not_F1": 0,
+   "F1_not_F2s": 26,
+   "F2s_not_F1": 8,
+   "F1_not_F2sk": 26,
+   "F2sk_not_F1": 8,
+   "F1_not_F2c": 26,
+   "F2c_not_F1": 8,
+   "inv_F0": 530,
+   "inv_F1": 530,
+   "inv_F2": 512,
+   "inv_F2cov": 504,
+   "inv_F2s": 512,
+   "inv_F2sk": 512,
+   "inv_F2c": 512,
+   "f1_not_f2": 26,
+   "f2_not_f1": 8
+  },
+  "share_F0_invalidations_removed_by_F1": 0.0,
+  "share_F1_invalidations_removed_by_F2": 0.04905660377358491,
+  "share_F1_invalidations_removed": {
+   "F2": 0.04905660377358491,
+   "F2cov": 0.04905660377358491,
+   "F2s": 0.04905660377358491,
+   "F2sk": 0.04905660377358491,
+   "F2c": 0.04905660377358491
+  },
+  "share_added_over_F1": {
+   "F2": 0.01509433962264151,
+   "F2cov": 0.0,
+   "F2s": 0.01509433962264151,
+   "F2sk": 0.01509433962264151,
+   "F2c": 0.01509433962264151
+  },
+  "top_files_F0_to_F1": [],
+  "top_files_F1_to_F2": [
+   [
+    "sampler/src/sampler/metrics.py",
+    18
+   ],
+   [
+    "shared/src/shared/psi.py",
+    15
+   ]
+  ],
+  "top_files_F2_adds_over_F1": [
+   [
+    "sampler/src/sampler/metrics.py",
+    8
+   ]
+  ],
+  "sizes": {
+   "covered": {
+    "median": 9.0,
+    "p95": 13.0
+   },
+   "exec_funcs": {
+    "median": 47.0,
+    "p95": 106.19999999999999
+   },
+   "f2_statements": {
+    "median": 128.0,
+    "p95": 244.0
+   },
+   "fixtures_included": {
+    "median": 7.0,
+    "p95": 7.0
+   }
+  }
+ },
+ "summary": {
+  "replay": {
+   "orchestrator": {
+    "tests": 304,
+    "F0": 0.7990103936311367,
+    "F1": 0.8175724237063247,
+    "F2": 0.8612477885891199,
+    "F2cov": 0.8836936090225563,
+    "F2s": 0.8526647501105705,
+    "F2sk": 0.8415247678018576,
+    "F2c": 0.7897362892525431,
+    "D3n": 0.4880583812472357,
+    "D4n": 0.5558243034055728,
+    "D2n": 0.7990103936311367,
+    "F1i": 0.8175724237063247,
+    "F2i": 0.8544891640866873,
+    "F2ci": 0.7867785272003538
+   },
+   "fused-memory": {
+    "tests": 421,
+    "F0": 0.9312660931355915,
+    "F1": 0.932274097287371,
+    "F2": 0.8996786363001258,
+    "F2cov": 0.9434819058264636,
+    "F2s": 0.899588814147987,
+    "F2sk": 0.8990299207569014,
+    "F2c": 0.8975029441705423,
+    "D3n": 0.6387951855326454,
+    "D4n": 0.8421525379748098,
+    "D2n": 0.9312660931355915,
+    "F1i": 0.9322641170482445,
+    "F2i": 0.8995089722349747,
+    "F2ci": 0.8973332801053914
+   },
+   "tests--scripts": {
+    "tests": 244,
+    "F0": 0.9448787711806034,
+    "F1": 0.9451370712219314,
+    "F2": 0.9528171924507508,
+    "F2cov": 0.9547113927538229,
+    "F2s": 0.9527827524452404,
+    "F2sk": 0.9527655324424852,
+    "F2c": 0.9523694723791156,
+    "D3n": 0.5030479404876704,
+    "D4n": 0.7757783441245351,
+    "D2n": 0.9448787711806034,
+    "F1i": 0.9451370712219314,
+    "F2i": 0.9527827524452404,
+    "F2ci": 0.9523694723791156
+   },
+   "shared": {
+    "tests": 260,
+    "F0": 0.9681157078215902,
+    "F1": 0.9681157078215902,
+    "F2": 0.9739172592113768,
+    "F2cov": 0.9744020685197156,
+    "F2s": 0.973852617970265,
+    "F2sk": 0.9733678086619263,
+    "F2c": 0.9718002585649644,
+    "D3n": 0.9299612152553329,
+    "D4n": 0.9584033613445379,
+    "D2n": 0.9681157078215902,
+    "F1i": 0.9681157078215902,
+    "F2i": 0.9736425339366516,
+    "F2ci": 0.9717194570135747
+   },
+   "dashboard": {
+    "tests": 170,
+    "F0": 0.9581067721206129,
+    "F1": 0.9581067721206129,
+    "F2": 0.9643598615916955,
+    "F2cov": 0.9647800296589224,
+    "F2s": 0.9642362827483935,
+    "F2sk": 0.9642362827483935,
+    "F2c": 0.9641868512110726,
+    "D3n": 0.8402125556104795,
+    "D4n": 0.9370983687592684,
+    "D2n": 0.9581067721206129,
+    "F1i": 0.9581067721206129,
+    "F2i": 0.9642609985170539,
+    "F2ci": 0.964087988136431
+   },
+   "escalation": {
+    "tests": 209,
+    "F0": 0.9410960556471393,
+    "F1": 0.9417795826464557,
+    "F2": 0.942262072293032,
+    "F2cov": 0.9483937115516062,
+    "F2s": 0.9380603916207632,
+    "F2sk": 0.9337782960073981,
+    "F2c": 0.9329741465964376,
+    "D3n": 0.5118612038116682,
+    "D4n": 0.8630131478428692,
+    "D2n": 0.9410960556471393,
+    "F1i": 0.9417795826464557,
+    "F2i": 0.9409352257649471,
+    "F2ci": 0.9326323830967794
+   },
+   "client-feed": {
+    "tests": 347,
+    "F0": 0.9770057879059405,
+    "F1": 0.9770057879059405,
+    "F2": 0.978616230353813,
+    "F2cov": 0.978616230353813,
+    "F2s": 0.978616230353813,
+    "F2sk": 0.978616230353813,
+    "F2c": 0.978616230353813,
+    "D3n": 0.9665681834693531,
+    "D4n": 0.9732884508270166,
+    "D2n": 0.9770057879059405,
+    "F1i": 0.9770057879059405,
+    "F2i": 0.978616230353813,
+    "F2ci": 0.978616230353813
+   },
+   "cockpit": {
+    "tests": 44,
+    "F0": 0.9789915966386554,
+    "F1": 0.9789915966386554,
+    "F2": 0.9789915966386554,
+    "F2cov": 0.9789915966386554,
+    "F2s": 0.9789915966386554,
+    "F2sk": 0.9789915966386554,
+    "F2c": 0.9789915966386554,
+    "D3n": 0.9789915966386554,
+    "D4n": 0.9789915966386554,
+    "D2n": 0.9789915966386554,
+    "F1i": 0.9789915966386554,
+    "F2i": 0.9789915966386554,
+    "F2ci": 0.9789915966386554
+   },
+   "sampler": {
+    "tests": 97,
+    "F0": 0.9770423633370874,
+    "F1": 0.9770423633370874,
+    "F2": 0.9778220566577146,
+    "F2cov": 0.9781685870224378,
+    "F2s": 0.9778220566577146,
+    "F2sk": 0.9778220566577146,
+    "F2c": 0.9778220566577146,
+    "D3n": 0.9705882352941176,
+    "D4n": 0.9744000693060729,
+    "D2n": 0.9770423633370874,
+    "F1i": 0.9770423633370874,
+    "F2i": 0.9778220566577146,
+    "F2ci": 0.9778220566577146
+   }
+  },
+  "pooled_replay": {
+   "F0": 0.891333424751635,
+   "F1": 0.8984019945186077,
+   "F2": 0.9056099584080806,
+   "F2cov": 0.9281925221542576,
+   "F2s": 0.9023525505733584,
+   "F2sk": 0.897985722376483,
+   "F2c": 0.8785892477192093,
+   "D3n": 0.606714329899825,
+   "D4n": 0.7487684215280329,
+   "D2n": 0.891333424751635,
+   "F1i": 0.8983988046315714,
+   "F2i": 0.9030454275837757,
+   "F2ci": 0.8774469698914924
+  },
+  "pool_weights": {
+   "orchestrator": 47444,
+   "fused-memory": 42055,
+   "tests--scripts": 17396,
+   "shared": 13248,
+   "dashboard": 5075,
+   "escalation": 3696,
+   "client-feed": 1737,
+   "cockpit": 542,
+   "sampler": 385
+  },
+  "pool_note": "tests--scripts stands in for scripts (17,396 tests); scripts sample overwritten",
+  "pooled_shares": {
+   "F0_to_F1_removed": 0.06504824276293689,
+   "F1_to_F2_removed": 0.2645166765423169,
+   "F1_to_F2cov_removed": 0.2932196109017726,
+   "F1_to_F2s_removed": 0.24720533379363857,
+   "F1_to_F2sk_removed": 0.21172477508518378,
+   "F1_to_F2c_removed": 0.19293645013701413,
+   "F2_added_over_F1": 0.1935707573254973,
+   "F2cov_added_over_F1": 0.0,
+   "F2s_added_over_F1": 0.20832114471893942,
+   "F2sk_added_over_F1": 0.21582202227180244,
+   "F2c_added_over_F1": 0.3879476288065304
+  },
+  "plugin_whole_content_bound_pts": {
+   "orchestrator": 0.0,
+   "fused-memory": 0.004201680672268907,
+   "tests--scripts": 0.003995040639206502,
+   "shared": 0.004201680672268907,
+   "escalation": 0.004181576936994893,
+   "dashboard": 0.004201680672268907,
+   "client-feed": 0.004201680672268907,
+   "cockpit": 0.004201680672268907,
+   "sampler": 0.004201680672268907
+  },
+  "decompose": {
+   "orchestrator": {
+    "counts": {
+     "inv_F0": 14542,
+     "by_reads_only_or_with_covered": 2170,
+     "by_pinned": 2670,
+     "by_covered_only": 9702,
+     "covered_only_with_a_whole_content_file": 443,
+     "covered_only_ip_moved_no_whole": 7911,
+     "covered_only_body_only": 1348
+    },
+    "top_covered_only_files": [
+     [
+      "orchestrator/src/orchestrator/verify.py",
+      4348
+     ],
+     [
+      "orchestrator/src/orchestrator/config.py",
+      1597
+     ],
+     [
+      "orchestrator/src/orchestrator/merge_lane/landed_outbox.py",
+      587
+     ],
+     [
+      "orchestrator/src/orchestrator/workflow.py",
+      503
+     ],
+     [
+      "shared/src/shared/pytest_secret_env.py",
+      302
+     ],
+     [
+      "orchestrator/tests/_git_fixtures.py",
+      300
+     ],
+     [
+      "orchestrator/tests/_orch_helpers.py",
+      300
+     ],
+     [
+      "orchestrator/src/orchestrator/verify_host_roster_file.py",
+      299
+     ]
+    ]
+   },
+   "fused-memory": {
+    "counts": {
+     "inv_F0": 6887,
+     "by_reads_only_or_with_covered": 673,
+     "by_covered_only": 4608,
+     "covered_only_with_a_whole_content_file": 478,
+     "covered_only_ip_moved_no_whole": 3980,
+     "covered_only_body_only": 150,
+     "by_pinned": 1606
+    },
+    "top_covered_only_files": [
+     [
+      "fused-memory/tests/_fm_helpers.py",
+      1576
+     ],
+     [
+      "fused-memory/src/fused_memory/config/schema.py",
+      1008
+     ],
+     [
+      "df_pytest_isolation.py",
+      420
+     ],
+     [
+      "df_verify_cache_plugin.py",
+      419
+     ],
+     [
+      "fused-memory/src/fused_memory/server/tools.py",
+      416
+     ],
+     [
+      "fused-memory/src/fused_memory/middleware/task_interceptor.py",
+      406
+     ],
+     [
+      "fused-memory/src/fused_memory/services/memory_service.py",
+      171
+     ],
+     [
+      "fused-memory/src/fused_memory/middleware/followup_hold.py",
+      110
+     ]
+    ]
+   },
+   "tests--scripts": {
+    "counts": {
+     "inv_F0": 3201,
+     "by_pinned": 989,
+     "by_covered_only": 922,
+     "covered_only_with_a_whole_content_file": 242,
+     "covered_only_ip_moved_no_whole": 659,
+     "covered_only_body_only": 21,
+     "by_reads_only_or_with_covered": 1290
+    },
+    "top_covered_only_files": [
+     [
+      "shared/src/shared/pytest_secret_env.py",
+      236
+     ],
+     [
+      "df_verify_cache_plugin.py",
+      236
+     ],
+     [
+      "orchestrator/src/orchestrator/agents/sandbox_dispatch.py",
+      236
+     ],
+     [
+      "orchestrator/src/orchestrator/config.py",
+      117
+     ],
+     [
+      "orchestrator/src/orchestrator/verify.py",
+      61
+     ],
+     [
+      "skills/review-all/scripts/program/state.py",
+      14
+     ],
+     [
+      "orchestrator/src/orchestrator/pytest_temp_root.py",
+      12
+     ],
+     [
+      "tests/scripts/git_history_census.py",
+      9
+     ]
+    ]
+   },
+   "shared": {
+    "counts": {
+     "inv_F0": 1973,
+     "by_pinned": 1170,
+     "by_covered_only": 722,
+     "covered_only_with_a_whole_content_file": 260,
+     "covered_only_ip_moved_no_whole": 462,
+     "covered_only_body_only": 0,
+     "by_reads_only_or_with_covered": 81
+    },
+    "top_covered_only_files": [
+     [
+      "shared/src/shared/pytest_secret_env.py",
+      260
+     ],
+     [
+      "df_verify_cache_plugin.py",
+      260
+     ],
+     [
+      "shared/src/shared/cli_invoke.py",
+      122
+     ],
+     [
+      "shared/src/shared/task_metadata.py",
+      38
+     ],
+     [
+      "shared/src/shared/usage_gate.py",
+      23
+     ],
+     [
+      "shared/src/shared/project_layout.py",
+      6
+     ],
+     [
+      "shared/src/shared/async_sqlite_base.py",
+      4
+     ],
+     [
+      "shared/src/shared/mcp_envelope.py",
+      4
+     ]
+    ]
+   },
+   "escalation": {
+    "counts": {
+     "inv_F0": 2930,
+     "by_covered_only": 1983,
+     "covered_only_with_a_whole_content_file": 437,
+     "covered_only_ip_moved_no_whole": 1512,
+     "covered_only_body_only": 34,
+     "by_pinned": 714,
+     "by_reads_only_or_with_covered": 233
+    },
+    "top_covered_only_files": [
+     [
+      "escalation/src/escalation/categories.py",
+      646
+     ],
+     [
+      "orchestrator/src/orchestrator/config.py",
+      380
+     ],
+     [
+      "escalation/src/escalation/models.py",
+      314
+     ],
+     [
+      "df_pytest_isolation.py",
+      209
+     ],
+     [
+      "shared/src/shared/pytest_secret_env.py",
+      209
+     ],
+     [
+      "df_verify_cache_plugin.py",
+      209
+     ],
+     [
+      "orchestrator/src/orchestrator/merge_lane/types.py",
+      88
+     ],
+     [
+      "orchestrator/src/orchestrator/event_store.py",
+      88
+     ]
+    ]
+   },
+   "dashboard": {
+    "counts": {
+     "inv_F0": 1695,
+     "by_reads_only_or_with_covered": 474,
+     "by_covered_only": 666,
+     "covered_only_with_a_whole_content_file": 339,
+     "covered_only_ip_moved_no_whole": 327,
+     "covered_only_body_only": 0,
+     "by_pinned": 555
+    },
+    "top_covered_only_files": [
+     [
+      "df_pytest_isolation.py",
+      170
+     ],
+     [
+      "shared/src/shared/pytest_secret_env.py",
+      170
+     ],
+     [
+      "shared/src/shared/async_sqlite_base.py",
+      170
+     ],
+     [
+      "df_verify_cache_plugin.py",
+      169
+     ],
+     [
+      "dashboard/src/dashboard/data/task_snapshot.py",
+      46
+     ],
+     [
+      "escalation/src/escalation/models.py",
+      30
+     ],
+     [
+      "shared/src/shared/task_metadata.py",
+      30
+     ],
+     [
+      "dashboard/src/dashboard/data/tasks.py",
+      22
+     ]
+    ]
+   },
+   "client-feed": {
+    "counts": {
+     "inv_F0": 1899,
+     "by_covered_only": 827,
+     "covered_only_with_a_whole_content_file": 694,
+     "covered_only_ip_moved_no_whole": 133,
+     "covered_only_body_only": 0,
+     "by_pinned": 1072
+    },
+    "top_covered_only_files": [
+     [
+      "df_pytest_isolation.py",
+      347
+     ],
+     [
+      "shared/src/shared/pytest_secret_env.py",
+      347
+     ],
+     [
+      "df_verify_cache_plugin.py",
+      347
+     ],
+     [
+      "shared/src/shared/project_layout.py",
+      130
+     ],
+     [
+      "shared/src/shared/mcp_envelope.py",
+      3
+     ]
+    ]
+   },
+   "cockpit": {
+    "counts": {
+     "inv_F0": 220,
+     "by_covered_only": 87,
+     "covered_only_with_a_whole_content_file": 87,
+     "covered_only_ip_moved_no_whole": 0,
+     "covered_only_body_only": 0,
+     "by_pinned": 132,
+     "by_reads_only_or_with_covered": 1
+    },
+    "top_covered_only_files": [
+     [
+      "df_pytest_isolation.py",
+      44
+     ],
+     [
+      "shared/src/shared/pytest_secret_env.py",
+      44
+     ],
+     [
+      "df_verify_cache_plugin.py",
+      43
+     ]
+    ]
+   },
+   "sampler": {
+    "counts": {
+     "inv_F0": 530,
+     "by_covered_only": 237,
+     "covered_only_with_a_whole_content_file": 194,
+     "covered_only_ip_moved_no_whole": 43,
+     "covered_only_body_only": 0,
+     "by_pinned": 291,
+     "by_reads_only_or_with_covered": 2
+    },
+    "top_covered_only_files": [
+     [
+      "df_pytest_isolation.py",
+      97
+     ],
+     [
+      "shared/src/shared/pytest_secret_env.py",
+      97
+     ],
+     [
+      "df_verify_cache_plugin.py",
+      97
+     ],
+     [
+      "sampler/src/sampler/metrics.py",
+      35
+     ],
+     [
+      "shared/src/shared/psi.py",
+      19
+     ]
+    ]
+   }
+  },
+  "soundness": {
+   "covered_files": 1239,
+   "sampled_tests": 2096,
+   "totals": {
+    "decorated_function": 2060,
+    "functions": 23568,
+    "module_globals_assigned_in_functions": 34,
+    "functions_reading_a_global_assigned_in_another_function": 17,
+    "classes": 4499,
+    "dataclass_like": 2147,
+    "classes_with_bases": 1959,
+    "enum_namedtuple_typeddict_model_protocol": 1249,
+    "classes_with_class_attributes": 1712,
+    "decorated_function_nonstd_decorator": 457,
+    "getattr_nonliteral_name": 141,
+    "self_or_cls_read_of_class_attribute": 2105,
+    "function_local_import_stmt": 812,
+    "function_local_first_party_from_import": 664,
+    "hasattr_nonliteral_name": 7,
+    "setattr_nonliteral_name": 20,
+    "vars_call": 11,
+    "delattr_nonliteral_name": 1,
+    "import_module_call": 9,
+    "module___getattr__": 2,
+    "classes_with_metaclass_or_kw": 6,
+    "__dict___access": 8,
+    "locals_call": 2,
+    "globals_call": 2,
+    "eval_call": 1
+   },
+   "files_with": {
+    "decorated_function": 519,
+    "functions": 1238,
+    "classes": 899,
+    "dataclass_like": 641,
+    "classes_with_bases": 587,
+    "enum_namedtuple_typeddict_model_protocol": 450,
+    "classes_with_class_attributes": 558,
+    "decorated_function_nonstd_decorator": 57,
+    "getattr_nonliteral_name": 86,
+    "self_or_cls_read_of_class_attribute": 233,
+    "function_local_import_stmt": 109,
+    "module_globals_assigned_in_functions": 23,
+    "functions_reading_a_global_assigned_in_another_function": 11,
+    "function_local_first_party_from_import": 85,
+    "hasattr_nonliteral_name": 4,
+    "setattr_nonliteral_name": 16,
+    "vars_call": 6,
+    "delattr_nonliteral_name": 1,
+    "import_module_call": 7,
+    "module___getattr__": 2,
+    "classes_with_metaclass_or_kw": 4,
+    "__dict___access": 5,
+    "locals_call": 1,
+    "globals_call": 2,
+    "eval_call": 1
+   },
+   "import_time_executed_functions": 1334,
+   "files_with_import_time_executed_functions": 367,
+   "tests_with_unkeyed_import_time_function": 2096,
+   "test_function_pairs_unkeyed_import_time": 74351,
+   "import_time_function_examples": {
+    "client-feed/src/client_feed/contract.py": [
+     "FileRevealed._content_present_unless_deleted",
+     "MergeLanded._one_title_per_task",
+     "Quarantined._reasons_are_unique",
+     "VerifyTestResults._counts_cover_the_cases",
+     "_duplicates"
+    ],
+    "client-feed/src/client_feed/defect_ref.py": [
+     "portal_ref"
+    ],
+    "client-feed/src/client_feed/filer_tools.py": [
+     "ListingCaller.list_tools",
+     "ToolCaller.call_tool"
+    ],
+    "client-feed/src/client_feed/fold.py": [
+     "_covering_every_event_model",
+     "_handled"
+    ],
+    "client-feed/src/client_feed/policy.py": [
+     "Policy._filer_state_dir_stands_apart",
+     "Policy._free_globs_default_to_the_test_and_docs_globs",
+     "Policy._out_and_in_dirs_stand_apart",
+     "Policy.require_filer_state_dir_apart",
+     "_glob_regex"
+    ],
+    "client-feed/src/client_feed/sources/events.py": [
+     "_phase_change"
+    ],
+    "client-feed/src/client_feed/sources/tasks.py": [
+     "_json_at",
+     "_metadata_at"
+    ],
+    "client-feed/tests/_archive_files.py": [
+     "junit_xml",
+     "passed",
+     "red"
+    ],
+    "client-feed/tests/_defects.py": [
+     "declared",
+     "quarantined",
+     "reported",
+     "restated"
+    ],
+    "cockpit/src/cockpit/clipboard.py": [
+     "ClipboardRunner.__call__"
+    ],
+    "cockpit/src/cockpit/panes/decision_queue.py": [
+     "_QueueRowLike.filed_at",
+     "_QueueRowLike.project",
+     "_QueueRowLike.question",
+     "_QueueRowLike.score",
+     "_QueueRowLike.task_id"
+    ],
+    "dashboard/src/dashboard/asset_build.py": [
+     "_page_build_meta"
+    ],
+    "dashboard/src/dashboard/config.py": [
+     "DashboardConfig.__post_init__",
+     "DashboardConfig._runtime_data_dir",
+     "DashboardConfig.all_project_roots",
+     "DashboardConfig.reconciliation_escalations_dir",
+     "_discover_escalation_urls"
+    ],
+    "dashboard/src/dashboard/data/active_tasks.py": [
+     "TasksBudget.__post_init__",
+     "UnitRowMemo.__init__"
+    ],
+    "dashboard/src/dashboard/data/census.py": [
+     "TaskCensus.to_wire",
+     "_census_of",
+     "_census_of.tally",
+     "build_census"
+    ]
+   }
+  },
+  "soundness2": {
+   "covered_files": 1239,
+   "totals": {
+    "side_statements": 435,
+    "side_statement_referring_to_a_top_level_name": 420,
+    "top_level_if_or_try": 357,
+    "top_level_bare_call": 69,
+    "string_annotation_in_class_body": 16,
+    "string_annotation_on_parameter": 121,
+    "top_level_attribute_or_item_mutation": 4
+   },
+   "files_with": {
+    "side_statements": 307,
+    "side_statement_referring_to_a_top_level_name": 303,
+    "top_level_if_or_try": 284,
+    "top_level_bare_call": 37,
+    "string_annotation_in_class_body": 4,
+    "string_annotation_on_parameter": 11,
+    "top_level_attribute_or_item_mutation": 3
+   }
+  },
+  "d2n_check": {
+   "orchestrator": {
+    "sample_tests": 304,
+    "lane_matched": 304,
+    "sample_D2n_replay": 0.7990103936311367,
+    "lane_restricted_D2n_replay": 0.7978770455550641
+   },
+   "fused-memory": {
+    "sample_tests": 421,
+    "lane_matched": 421,
+    "sample_D2n_replay": 0.9312660931355915,
+    "lane_restricted_D2n_replay": 0.9313359548094773
+   },
+   "tests--scripts": {
+    "sample_tests": 244,
+    "lane_matched": 244,
+    "sample_D2n_replay": 0.9448787711806034,
+    "lane_restricted_D2n_replay": 0.9446549111447858
+   },
+   "shared": {
+    "sample_tests": 260,
+    "lane_matched": 260,
+    "sample_D2n_replay": 0.9681157078215902,
+    "lane_restricted_D2n_replay": 0.9681157078215902
+   },
+   "escalation": {
+    "sample_tests": 209,
+    "lane_matched": 209,
+    "sample_D2n_replay": 0.9410960556471393,
+    "lane_restricted_D2n_replay": 0.940633669735837
+   },
+   "dashboard": {
+    "sample_tests": 170,
+    "lane_matched": 170,
+    "sample_D2n_replay": 0.9581067721206129,
+    "lane_restricted_D2n_replay": 0.9581562036579337
+   },
+   "client-feed": {
+    "sample_tests": 347,
+    "lane_matched": 347,
+    "sample_D2n_replay": 0.9770057879059405,
+    "lane_restricted_D2n_replay": 0.9770057879059405
+   },
+   "cockpit": {
+    "sample_tests": 44,
+    "lane_matched": 44,
+    "sample_D2n_replay": 0.9789915966386554,
+    "lane_restricted_D2n_replay": 0.9789915966386554
+   },
+   "sampler": {
+    "sample_tests": 97,
+    "lane_matched": 97,
+    "sample_D2n_replay": 0.9770423633370874,
+    "lane_restricted_D2n_replay": 0.9770423633370874
+   }
+  }
+ }
+}

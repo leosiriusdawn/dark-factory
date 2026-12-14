@@ -5,22 +5,33 @@ The signature is sha-independent
 so commits landing on a red main never multiply the task.  The task store is the
 dedupe ledger: the signature is stored as ``metadata.main_health_signature`` and
 looked up through ``find_tasks_by_metadata``.  An open hit is adopted; a done or
-cancelled one means the break came back, so a fresh task is filed.
+cancelled one means the break came back, so a fresh task is filed.  An owner the
+scheduler can dispatch next is also pinned at the head of the queue with
+reserve_now (docs/main-health-fix-run-slot-reserve.md).  A steward reaches the
+same filer through :func:`ensure_fix_owner_for_escalation`, so the signature
+stays the one dedupe key.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
+from typing import Any, Protocol
 
+from escalation.models import (
+    Escalation,
+    MainFixTaskRefusal,
+    VerifyFailure,
+    main_fix_task_ensured_answer,
+)
 from shared.elision import elide_at_word
 from shared.mcp_envelope import parse_tool_result
 from shared.task_metadata import RetryLedger
 from shared.task_metadata_wire import coerce_task_metadata
-from shared.task_statuses import ACTIVE, TERMINAL, OwnerLiveness, owner_liveness
+from shared.task_statuses import ACTIVE, TERMINAL, OwnerLiveness, TaskStatus, owner_liveness
 from shared.task_submit import SubmitOutcome, SubmittedTask
 
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
@@ -29,6 +40,13 @@ from orchestrator.main_health_actions import MainHealthNextAction
 logger = logging.getLogger(__name__)
 
 SIGNATURE_KEY = 'main_health_signature'
+
+
+def is_main_health_fix(task: Mapping[str, Any]) -> bool:
+    """Whether *task* is the fix owner of a confirmed main break."""
+    signature = (coerce_task_metadata(task.get('metadata')) or {}).get(SIGNATURE_KEY)
+    return isinstance(signature, str) and bool(signature.strip())
+
 
 _LOOKUP_TIMEOUT_SECS = 15.0
 
@@ -41,12 +59,31 @@ REPRODUCE_FIRST = (
     'and repair the verify environment instead.'
 )
 
+DETAILS_PREDATE_THIS_TASK = (
+    'The details quote the failure as it was reported before this task was '
+    'filed. A note there that main is being healed separately, or that names '
+    'another fix owner, predates this task: this task owns the fix.'
+)
+
 
 class FixSpawnContext(StrEnum):
     """Who put the fix-main task on the board (``metadata.spawn_context``)."""
 
     AUTO_HEAL = 'main_health_auto_heal'
     FILED = 'main_health_fix_filed'
+    STEWARD = 'main_health_fix_steward'
+    """Filed (or adopted) on a steward's confirmation, through the ``ensure_main_fix_task`` escalation tool."""
+
+
+def verify_failure_key(category: str | None, cause_hint: str | None) -> VerifyFailure | None:
+    """A red verify's structured identity, or ``None`` when its signature would hash the reason.
+
+    Mirrors ``compute_merge_outcome_signature``'s ``if cat or hint``: a key
+    exists exactly when the signature is sha- and reason-independent.
+    """
+    if not (category or cause_hint):
+        return None
+    return {'category': category or '', 'cause_hint': cause_hint or ''}
 
 
 @dataclass(frozen=True)
@@ -62,6 +99,14 @@ class MainBreak:
         return RetryLedger.compute_merge_outcome_signature(
             self.category, self.cause_hint, self.reason,
         )
+
+    @classmethod
+    def of_verify_failure(cls, failure: Mapping[str, Any], reason: str) -> MainBreak | None:
+        """The break *failure* identifies, or ``None`` when it carries no usable key."""
+        key = verify_failure_key(failure.get('category'), failure.get('cause_hint'))
+        if key is None:
+            return None
+        return cls(key['category'], key['cause_hint'], reason)
 
 
 def compose_fix_main_brief(category: str, cause_hint: str) -> tuple[str, str]:
@@ -100,7 +145,7 @@ def build_main_fix_task_arguments(
         metadata['main_health_escalation_id'] = escalation_id
     arguments: dict = {
         'title': title,
-        'description': f'{description}\n\n{REPRODUCE_FIRST}',
+        'description': f'{description}\n\n{REPRODUCE_FIRST}\n\n{DETAILS_PREDATE_THIS_TASK}',
         'priority': 'high',
         'project_root': project_root,
         'metadata': metadata,
@@ -148,7 +193,10 @@ class FixOwner:
 
 
 class MainFixTaskStore(Protocol):
-    """The task-store seam; ``orchestrator/src/orchestrator/scheduler.py::Scheduler`` satisfies it."""
+    """The scheduler seam: the task store plus its override store.
+
+    ``orchestrator/src/orchestrator/scheduler.py::Scheduler`` satisfies it.
+    """
 
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = ...,
@@ -157,6 +205,8 @@ class MainFixTaskStore(Protocol):
     async def submit_task(
         self, arguments: dict, *, timeout: float = ...,
     ) -> SubmitOutcome: ...
+
+    async def grant_main_health_fix_precedence(self, task_id: str) -> int | None: ...
 
 
 class MainFixTaskFiler:
@@ -184,6 +234,8 @@ class MainFixTaskFiler:
 
         Never raises.  A failed lookup files nothing: an unreadable store is
         not evidence that no owner exists, and the next break retries.
+        Precedence is granted here and only here, to an owner whose last-read
+        status is pending: the one owner the scheduler can dispatch next.
         """
         sig = brk.signature
         tasks = SchedulerChronicFlakeTaskClient(self._store, project_root)
@@ -191,18 +243,32 @@ class MainFixTaskFiler:
             try:
                 hit = await self._find_open(sig, project_root)
                 if hit is not None:
-                    return await _adopt(tasks, sig, *hit)
-                arguments = build_main_fix_task_arguments(
-                    brk, project_root=project_root,
-                    spawn_context=spawn_context, escalation_id=escalation_id,
-                )
-                return await _file(tasks, sig, arguments, spawn_context)
+                    owner, status = await _adopt(tasks, sig, *hit)
+                else:
+                    arguments = build_main_fix_task_arguments(
+                        brk, project_root=project_root,
+                        spawn_context=spawn_context, escalation_id=escalation_id,
+                    )
+                    owner, status = await _file(tasks, sig, arguments, spawn_context)
             except Exception:
                 logger.warning(
                     'main-health fix owner: could not ensure a fix-main task for '
                     'signature %s', sig, exc_info=True,
                 )
                 return FixOwner(sig)
+            if owner.task_id is not None and status == TaskStatus.PENDING:
+                await self._grant_precedence(owner.task_id, sig)
+            return owner
+
+    async def _grant_precedence(self, task_id: str, sig: str) -> None:
+        """Pin *task_id* at the queue head; a failure is logged and never reaches ``ensure``'s handler."""
+        try:
+            await self._store.grant_main_health_fix_precedence(task_id)
+        except Exception:
+            logger.warning(
+                'main-health fix owner: could not grant precedence to task %s '
+                '(signature %s)', task_id, sig, exc_info=True,
+            )
 
     async def _find_open(self, sig: str, project_root: str) -> tuple[str, str] | None:
         result = await self._store.dispatch_tool(
@@ -227,27 +293,36 @@ async def _file(
     sig: str,
     arguments: dict,
     spawn_context: FixSpawnContext,
-) -> FixOwner:
+) -> tuple[FixOwner, str | None]:
+    """File the owner for *sig*; return it with its status as last read.
+
+    The commit of a filed task can fail without raising, leaving it
+    ``deferred``, so its status is read back rather than assumed.
+    """
     outcome = await tasks.submit_task({**arguments, 'planning_mode': True})
     match outcome:
         case SubmittedTask(task_id=task_id, combined=False):
             await tasks.commit_planning([task_id])
-            return FixOwner(sig, task_id, filed=True, spawn_context=spawn_context)
+            owner = FixOwner(sig, task_id, filed=True, spawn_context=spawn_context)
+            return owner, await _read_status(tasks, task_id)
         case SubmittedTask(task_id=task_id, status=status) if (
             status is not None and status not in TERMINAL
         ):
-            return FixOwner(sig, task_id)
+            return FixOwner(sig, task_id), status
     logger.warning(
         'main-health fix owner: filing a fix-main task for signature %s did '
         'not yield an open task: %r', sig, outcome,
     )
-    return FixOwner(sig)
+    return FixOwner(sig), None
 
 
 async def _adopt(
     tasks: SchedulerChronicFlakeTaskClient, sig: str, task_id: str, status: str,
-) -> FixOwner:
+) -> tuple[FixOwner, str | None]:
     """Adopt the open owner *task_id*, releasing it first when it is half-filed.
+
+    Returns the owner with its status as last read: the looked-up one, or,
+    for a half-filed owner, the one read back after its commit is re-run.
 
     A ``deferred`` owner this filer created is the ``deferred`` arm of
     ``orchestrator/src/orchestrator/flake_ledger.py::_ensure_owner_task``: its
@@ -263,12 +338,20 @@ async def _adopt(
             'main-health fix owner: could not read owner %s (%s); adopting it '
             'unread', task_id, read_error,
         )
-        return FixOwner(sig, task_id)
+        return FixOwner(sig, task_id), status
     spawn_context = _spawn_context_of(task)
+    owner = FixOwner(sig, task_id, spawn_context=spawn_context)
     if spawn_context is not None and owner_liveness(status) is OwnerLiveness.DEFERRED:
         logger.info('main-health fix owner: completing the half-filed task %s', task_id)
         await tasks.commit_planning([task_id])
-    return FixOwner(sig, task_id, spawn_context=spawn_context)
+        return owner, await _read_status(tasks, task_id)
+    return owner, status
+
+
+async def _read_status(tasks: SchedulerChronicFlakeTaskClient, task_id: str) -> str | None:
+    """*task_id*'s status as read now, or ``None`` when the read fails."""
+    task, _read_error = await tasks.get_task(task_id)
+    return None if task is None else task.get('status')
 
 
 def _spawn_context_of(task: dict) -> FixSpawnContext | None:
@@ -292,3 +375,36 @@ async def ensure_main_fix_owner(
         brk, project_root=project_root,
         spawn_context=spawn_context, escalation_id=escalation_id,
     )
+
+
+async def ensure_fix_owner_for_escalation(
+    filer: MainFixTaskFiler | None,
+    escalation: Escalation,
+    *,
+    project_root: str,
+) -> dict[str, Any]:
+    """Adopt or file the fix-main owner of the break *escalation* reports, on a steward's confirmation.
+
+    Answers with ``escalation.models::main_fix_task_ensured_answer``, or a
+    :class:`MainFixTaskRefusal` answer naming what is missing.
+    """
+    brk = MainBreak.of_verify_failure(escalation.verify_failure or {}, escalation.detail)
+    if brk is None:
+        return MainFixTaskRefusal.NO_VERIFY_FAILURE.answer(
+            f'escalation {escalation.id} carries no verify_failure category or '
+            'cause_hint, so its break has no signature to own',
+        )
+    if filer is None:
+        return MainFixTaskRefusal.NO_TASK_STORE.answer(
+            f'no task store is wired to file a fix-main task for escalation {escalation.id}',
+        )
+    owner = await filer.ensure(
+        brk, project_root=project_root,
+        spawn_context=FixSpawnContext.STEWARD, escalation_id=escalation.id,
+    )
+    if owner.task_id is None:
+        return MainFixTaskRefusal.NOT_ENSURED.answer(
+            f'the task store could neither adopt nor file a fix-main task for '
+            f'escalation {escalation.id} (signature {owner.signature})',
+        )
+    return main_fix_task_ensured_answer(owner.task_id, filed=owner.filed, signature=owner.signature)

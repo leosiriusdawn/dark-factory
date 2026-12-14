@@ -28,14 +28,15 @@ from typing import Any, cast
 
 import pytest
 from _flake_golden import merge_gate_deflake_description
+from _flake_ledger_fakes import FakeLedgerTaskClient, RecordingQueue
 from escalation.queue import EscalationQueue
-from test_flake_debt_drain import _FakeLedgerTaskClient, _RecordingQueue
 
 from orchestrator import flake_debt_drain, flake_recorder
 from orchestrator.flake_debt_drain import run_drain_pass
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     DebtContext,
+    DebtRow,
     DebtTrigger,
     DueRow,
     EvidenceKind,
@@ -43,6 +44,7 @@ from orchestrator.flake_ledger import (
     FlakeCallSite,
     FlakeSuppression,
     FlakeVerdict,
+    RecentOccurrence,
     debt_context_from_json,
     delete_due_item,
     ledger_db_path,
@@ -128,6 +130,7 @@ def _suppression(
     reason: str | None = None,
     runner: str = 'remote-lab-1',
     observed_at: str = '2026-08-22T12:00:00+00:00',
+    evidence: dict[str, FailureEvidence] | None = None,
 ) -> FlakeSuppression:
     return FlakeSuppression(
         verdict=verdict,
@@ -137,6 +140,7 @@ def _suppression(
         runner=runner,
         psi_cpu_some10=41.5,
         unconfirmable_reason=reason,
+        evidence=evidence,
     )
 
 
@@ -512,7 +516,9 @@ class TestSuppressionStormStreak:
         q = _FakeEscalationQueue(open_l2=None)
 
         for _ in range(threshold):
-            vm._bump_suppression_streak_and_maybe_escalate(q, '2768', _MERGE_SHA)
+            vm._bump_suppression_streak_and_maybe_escalate(
+                q, '2768', _MERGE_SHA, call_site=FlakeCallSite.merge_gate,
+            )
 
         assert len(q.submitted) == 1, q.submitted
         esc = q.submitted[0]
@@ -529,7 +535,9 @@ class TestSuppressionStormStreak:
         q = _FakeEscalationQueue(open_l2=None)
 
         for _ in range(threshold - 1):
-            vm._bump_suppression_streak_and_maybe_escalate(q, '2768', _MERGE_SHA)
+            vm._bump_suppression_streak_and_maybe_escalate(
+                q, '2768', _MERGE_SHA, call_site=FlakeCallSite.merge_gate,
+            )
 
         assert q.submitted == []
         assert vm._merge_flake_suppression_streak == threshold - 1
@@ -540,7 +548,9 @@ class TestSuppressionStormStreak:
         q = _FakeEscalationQueue(open_l2=object())  # a truthy open L2
 
         for _ in range(threshold):
-            vm._bump_suppression_streak_and_maybe_escalate(q, '2768', _MERGE_SHA)
+            vm._bump_suppression_streak_and_maybe_escalate(
+                q, '2768', _MERGE_SHA, call_site=FlakeCallSite.merge_gate,
+            )
 
         assert q.submitted == []
         # get_by_task consulted for dedup on the same sentinel, at level=2.
@@ -553,10 +563,25 @@ class TestSuppressionStormStreak:
         threshold = vm._MERGE_FLAKE_SUPPRESSION_STREAK_THRESHOLD
 
         for _ in range(threshold):
-            vm._bump_suppression_streak_and_maybe_escalate(None, '2768', _MERGE_SHA)
+            vm._bump_suppression_streak_and_maybe_escalate(
+                None, '2768', _MERGE_SHA, call_site=FlakeCallSite.merge_gate,
+            )
 
         # No crash; window resets without filing (no queue to file into).
         assert vm._merge_flake_suppression_streak == 0
+
+    def test_a_call_site_without_live_signals_is_refused(self) -> None:
+        vm = self._reset()
+        q = _FakeEscalationQueue(open_l2=None)
+
+        with pytest.raises(ValueError, match='offline_lane'):
+            vm._bump_suppression_streak_and_maybe_escalate(
+                q, '2768', _MERGE_SHA, call_site=FlakeCallSite.offline_lane,
+            )
+
+        # A refused call site neither opens nor advances a window.
+        assert vm._merge_flake_suppression_streak == 0
+        assert q.submitted == []
 
 
 @pytest.mark.asyncio
@@ -712,8 +737,8 @@ class TestRecordEnqueuesDebt:
 _STORM_AT = 5
 _STORM_SENTINEL = 'merge-flake-suppression-storm'
 _STORM_SUMMARY = (
-    'Merge-verify flake-suppression storm: the isolated-rerun-confirm gate has '
-    f'suppressed {_STORM_AT} merge-verify reds since the last reset'
+    f'Flake-suppression storm: isolated re-runs have suppressed {_STORM_AT} reds since the '
+    'last reset (merge_gate: merge-verify reds)'
 )
 
 
@@ -754,7 +779,7 @@ class TestScenario32MergeGateUnchanged:
                 task_id=f'{_TASK_ID}-{n}',
                 escalation_queue=queue,
             )
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
 
         await run_drain_pass(
             ledger_db_path(tmp_path), _PROJECT_ID,
@@ -788,6 +813,409 @@ class TestScenario32MergeGateUnchanged:
             assert block['description'] == merge_gate_deflake_description(row)
             assert block['metadata'] == _metadata(row)
             assert (block['priority'], block['planning_mode']) == ('medium', True)
+
+
+_EVIDENCE: dict[str, FailureEvidence] = {
+    _IDS[0]: FailureEvidence(EvidenceKind.failed, 'AssertionError: expected 3 rows'),
+    _IDS[1]: FailureEvidence(EvidenceKind.error, 'TimeoutError: fixture setup took 30s'),
+}
+
+
+#: _EVIDENCE's entries, each with its own multi-line pytest report.
+_REPORTED: dict[str, FailureEvidence] = {
+    _IDS[0]: replace(_EVIDENCE[_IDS[0]], report=(
+        '\n'
+        '    def test_y(seeded_db):\n'
+        '>       assert len(fetch_rows()) == 3, "expected 3 rows"\n'
+        'E       AssertionError: expected 3 rows\n'
+        '\n'
+        'orchestrator/tests/test_x.py:21: AssertionError\n'
+    )),
+    _IDS[1]: replace(_EVIDENCE[_IDS[1]], report=(
+        '\n'
+        '    @pytest.fixture\n'
+        '    def seeded_db():\n'
+        '>       wait_for_seed(timeout=30)\n'
+        'E       TimeoutError: fixture setup took 30s\n'
+        '------------------------------ Captured log setup ------------------------------\n'
+        'WARNING  orchestrator.db:db.py:40 seed still running\n'
+    )),
+}
+
+
+def _report_lines(evidence: FailureEvidence) -> list[str]:
+    return [line for line in (evidence.report or '').splitlines() if line.strip()]
+
+
+def _merge_gate_context(evidence: FailureEvidence) -> DebtContext:
+    return DebtContext(
+        call_site=FlakeCallSite.merge_gate,
+        trigger=DebtTrigger.suppressed,
+        heads=(_MERGE_SHA,),
+        evidence=(
+            RecentOccurrence(
+                None, _MERGE_SHA, EvidenceKind(evidence.kind), evidence.first_line,
+                evidence.report,
+            ),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+class TestMergeGateEvidenceReachesTheDeflakeTask:
+    """A merge-gate suppression's per-test evidence reaches the de-flake task the drain
+    files for that test: the merge gate's title and text, with the evidence block
+    between the field block and the verdict paragraph.  A test without evidence keeps
+    today's text.  ASYNC-ONLY CLASS."""
+
+    async def _drain(self, project_root: Path) -> FakeLedgerTaskClient:
+        client = FakeLedgerTaskClient()
+        await run_drain_pass(
+            ledger_db_path(project_root), _PROJECT_ID,
+            task_client=client, git=None,
+            escalation_queue=EscalationQueue(project_root / 'queue'),
+        )
+        return client
+
+    def _blocks(self, client: FakeLedgerTaskClient, project_root: Path) -> dict[str, tuple[dict, DebtRow]]:
+        blocks = {}
+        for block in client.submit_calls:
+            row = read_debt(ledger_db_path(project_root), block['metadata']['flake_debt_test'])
+            assert row is not None
+            blocks[row.test_id] = (block, row)
+        return blocks
+
+    def _assert_carries(self, block: dict, row: DebtRow, evidence: FailureEvidence) -> None:
+        golden = merge_gate_deflake_description(row)
+        fields_end = golden.index('\n\nWhat that verdict means')
+        tail = golden[fields_end:]
+        description = block['description']
+
+        assert block['title'] == _merge_gate_title(row.test_id, 1)
+        assert description.startswith(golden[:fields_end])
+        assert description.endswith(tail)
+        added = description[fields_end:-len(tail)]
+        assert f'{EvidenceKind(evidence.kind).value}: {evidence.first_line}' in added, added
+        assert _MERGE_SHA[:12] in added, added
+        for other_id, other in _EVIDENCE.items():
+            if other_id != row.test_id:
+                assert other.first_line not in added, added
+        assert block['metadata'] == {
+            **_metadata(row),
+            'flake_debt_call_site': 'merge_gate',
+            'flake_debt_trigger': 'suppressed',
+        }
+
+    def _assert_carries_its_report(self, block: dict, row: DebtRow) -> None:
+        self._assert_carries(block, row, _REPORTED[row.test_id])
+        description = block['description']
+        for line in _report_lines(_REPORTED[row.test_id]):
+            assert line in description, line
+        for other_id, other in _REPORTED.items():
+            if other_id != row.test_id:
+                for line in _report_lines(other):
+                    assert line not in description, line
+
+    def _assert_golden(self, block: dict, row: DebtRow) -> None:
+        assert block['title'] == _merge_gate_title(row.test_id, 1)
+        assert block['description'] == merge_gate_deflake_description(row)
+        assert block['metadata'] == _metadata(row)
+
+    async def test_each_filed_task_carries_its_own_tests_evidence(self, tmp_path: Path) -> None:
+        await _record(_result(_suppression(evidence=_EVIDENCE)), tmp_path)
+
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for test_id, (block, row) in blocks.items():
+            self._assert_carries(block, row, _EVIDENCE[test_id])
+
+    async def test_each_due_item_and_row_carries_the_merge_gates_context(
+        self, tmp_path: Path,
+    ) -> None:
+        await _record(_result(_suppression(evidence=_EVIDENCE)), tmp_path)
+
+        items = _due(tmp_path)
+        assert sorted(i.test_id for i in items) == sorted(_IDS)
+        for item in items:
+            assert debt_context_from_json(item.context) == _merge_gate_context(
+                _EVIDENCE[item.test_id],
+            )
+        rows = [r for r in _occurrences(tmp_path) if r.call_site == 'merge_gate']
+        assert sorted(r.test_id for r in rows) == sorted(_IDS)
+        for r in rows:
+            entry = _EVIDENCE[r.test_id]
+            assert json.loads(r.detail)['evidence'] == {
+                'kind': EvidenceKind(entry.kind).value,
+                'first_line': entry.first_line,
+                'record_dir': None,
+            }
+
+    async def test_each_filed_task_carries_its_own_tests_report(self, tmp_path: Path) -> None:
+        await _record(_result(_suppression(evidence=_REPORTED)), tmp_path)
+
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for block, row in blocks.values():
+            self._assert_carries_its_report(block, row)
+
+    async def test_each_due_item_and_row_carries_its_tests_report(self, tmp_path: Path) -> None:
+        await _record(_result(_suppression(evidence=_REPORTED)), tmp_path)
+
+        items = _due(tmp_path)
+        assert sorted(i.test_id for i in items) == sorted(_IDS)
+        for item in items:
+            assert debt_context_from_json(item.context) == _merge_gate_context(
+                _REPORTED[item.test_id],
+            )
+        rows = [r for r in _occurrences(tmp_path) if r.call_site == 'merge_gate']
+        assert sorted(r.test_id for r in rows) == sorted(_IDS)
+        for r in rows:
+            assert json.loads(r.detail)['evidence']['report'] == _REPORTED[r.test_id].report
+
+    async def test_the_report_survives_the_wire(self, tmp_path: Path) -> None:
+        from orchestrator.verify_runner import result_from_json, result_to_json
+
+        wired = result_from_json(result_to_json(_result(_suppression(evidence=_REPORTED))))
+        assert wired.flake_suppression is not None
+        assert wired.flake_suppression.evidence is not None
+        assert dict(wired.flake_suppression.evidence) == _REPORTED
+
+        await _record(wired, tmp_path)
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for block, row in blocks.values():
+            self._assert_carries_its_report(block, row)
+
+    async def test_a_test_without_evidence_keeps_todays_text(self, tmp_path: Path) -> None:
+        described, undescribed = _IDS
+        await _record(
+            _result(_suppression(evidence={described: _EVIDENCE[described]})), tmp_path,
+        )
+
+        contexts = {i.test_id: i.context for i in _due(tmp_path)}
+        assert contexts[undescribed] == '{}'
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        self._assert_carries(*blocks[described], _EVIDENCE[described])
+        self._assert_golden(*blocks[undescribed])
+
+    async def test_a_suppression_without_evidence_files_todays_text(
+        self, tmp_path: Path,
+    ) -> None:
+        await _record(_result(_suppression()), tmp_path)
+
+        assert [i.context for i in _due(tmp_path)] == ['{}', '{}']
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for block, row in blocks.values():
+            self._assert_golden(block, row)
+
+    async def test_the_evidence_survives_the_wire(self, tmp_path: Path) -> None:
+        from orchestrator.verify_runner import result_from_json, result_to_json
+
+        wired = result_from_json(result_to_json(_result(_suppression(evidence=_EVIDENCE))))
+        assert wired.flake_suppression is not None
+        assert wired.flake_suppression.evidence is not None
+        assert dict(wired.flake_suppression.evidence) == _EVIDENCE
+
+        await _record(wired, tmp_path)
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for test_id, (block, row) in blocks.items():
+            self._assert_carries(block, row, _EVIDENCE[test_id])
+
+    async def test_a_confirmed_red_writes_its_evidence_and_owes_no_debt(
+        self, tmp_path: Path,
+    ) -> None:
+        await _record(
+            _result(_suppression(FlakeVerdict.fails_in_isolation, evidence=_EVIDENCE)), tmp_path,
+        )
+
+        rows = _occurrences(tmp_path)
+        assert sorted(r.test_id for r in rows) == sorted(_IDS)
+        for r in rows:
+            assert json.loads(r.detail)['evidence']['first_line'] == (
+                _EVIDENCE[r.test_id].first_line
+            )
+        assert _due(tmp_path) == []
+
+    async def test_an_entry_that_cannot_become_a_context_costs_only_that_context(
+        self, tmp_path: Path,
+    ) -> None:
+        bogus_id, good_id = _IDS
+        evidence = {
+            bogus_id: FailureEvidence(cast(Any, 'bogus'), 'whatever went wrong'),
+            good_id: _EVIDENCE[good_id],
+        }
+
+        await _record(_result(_suppression(evidence=evidence)), tmp_path)
+
+        contexts = {i.test_id: i.context for i in _due(tmp_path)}
+        assert sorted(contexts) == sorted(_IDS)
+        assert contexts[bogus_id] == '{}'
+        assert debt_context_from_json(contexts[good_id]) == _merge_gate_context(
+            _EVIDENCE[good_id],
+        )
+
+
+_PROBED_MAIN_SHA = 'c' * 40
+
+
+@pytest.mark.asyncio
+class TestTheStormNamesItsCallSites:
+    """Task 7249: the INV-4 storm L2 names the call sites that fed its window, so a
+    main_probe storm points the reader at main instead of at merge-verify reds.
+    ASYNC-ONLY CLASS."""
+
+    async def _merge_gate(self, tmp_path: Path, n: int, q: Any) -> None:
+        s = _suppression(observed_at=f'2026-08-22T12:{n:02d}:00+00:00')
+        await _record(_result(s), tmp_path, escalation_queue=q)
+
+    async def _main_probe(self, tmp_path: Path, n: int, q: Any) -> None:
+        s = replace(
+            _suppression(observed_at=f'2026-08-22T12:{n:02d}:00+00:00'),
+            call_site=FlakeCallSite.main_probe, runner='local',
+        )
+        await flake_recorder.record_flake_observation(
+            s,
+            project_root=tmp_path,
+            project_id=_PROJECT_ID,
+            merge_sha=_PROBED_MAIN_SHA,
+            task_id=_TASK_ID,
+            escalation_queue=q,
+        )
+
+    async def test_a_main_probe_storm_names_main_probe_and_points_at_main(
+        self, tmp_path: Path,
+    ) -> None:
+        q = _FakeEscalationQueue(open_l2=None)
+        for n in range(_STORM_AT):
+            await self._main_probe(tmp_path, n, q)
+
+        (storm,) = q.submitted
+        for text in (storm.summary, storm.detail):
+            assert 'main_probe' in text
+            assert 'look at main' in text
+            assert 'merge_gate' not in text
+        assert f'probed main SHA {_PROBED_MAIN_SHA}' in storm.detail
+        assert f'observing task_id: {_TASK_ID}' in storm.detail
+        assert 'merge-verify' not in storm.summary
+
+    async def test_a_wire_shaped_str_call_site_still_names_main_probe(
+        self, tmp_path: Path,
+    ) -> None:
+        q = _FakeEscalationQueue(open_l2=None)
+        for n in range(_STORM_AT):
+            s = replace(
+                _suppression(observed_at=f'2026-08-22T12:{n:02d}:00+00:00'),
+                call_site='main_probe', runner='local',
+            )
+            await flake_recorder.record_flake_observation(
+                s,
+                project_root=tmp_path,
+                project_id=_PROJECT_ID,
+                merge_sha=_PROBED_MAIN_SHA,
+                task_id=_TASK_ID,
+                escalation_queue=q,
+            )
+
+        (storm,) = q.submitted
+        assert 'main_probe' in storm.summary
+        assert 'call_site=main_probe, probed main SHA' in storm.detail
+
+    async def test_a_merge_gate_storm_names_merge_gate_only(self, tmp_path: Path) -> None:
+        q = _FakeEscalationQueue(open_l2=None)
+        for n in range(_STORM_AT):
+            await self._merge_gate(tmp_path, n, q)
+
+        (storm,) = q.submitted
+        assert storm.summary == _STORM_SUMMARY
+        assert 'merge_gate' in storm.detail
+        assert f'merge SHA {_MERGE_SHA}' in storm.detail
+        for text in (storm.summary, storm.detail):
+            assert 'main_probe' not in text
+            assert 'look at main' not in text
+
+    async def test_a_mixed_storm_names_both_call_sites(self, tmp_path: Path) -> None:
+        q = _FakeEscalationQueue(open_l2=None)
+        for n in range(3):
+            await self._merge_gate(tmp_path, n, q)
+        for n in range(3, _STORM_AT):
+            await self._main_probe(tmp_path, n, q)
+
+        (storm,) = q.submitted
+        for text in (storm.summary, storm.detail):
+            assert 'merge_gate' in text
+            assert 'main_probe' in text
+        assert 'look at main' in storm.summary
+        assert f'probed main SHA {_PROBED_MAIN_SHA}' in storm.detail
+
+    async def test_the_next_window_names_only_its_own_call_sites(self, tmp_path: Path) -> None:
+        q = _FakeEscalationQueue(open_l2=None)
+        for n in range(_STORM_AT):
+            await self._merge_gate(tmp_path, n, q)
+        for n in range(_STORM_AT, 2 * _STORM_AT):
+            await self._main_probe(tmp_path, n, q)
+
+        first, second = q.submitted
+        for text in (first.summary, first.detail):
+            assert 'merge_gate' in text
+            assert 'main_probe' not in text
+        for text in (second.summary, second.detail):
+            assert 'main_probe' in text
+            assert 'merge_gate' not in text
+
+    async def test_a_window_opened_after_the_count_is_reset_names_only_its_own_call_sites(
+        self, tmp_path: Path,
+    ) -> None:
+        q = _FakeEscalationQueue(open_l2=None)
+        await self._merge_gate(tmp_path, 0, q)
+        # The reset every storm-path fixture in orchestrator/tests performs, until task
+        # 7689 gives the streak an owned home.
+        flake_recorder._merge_flake_suppression_streak = 0
+        for n in range(1, _STORM_AT + 1):
+            await self._main_probe(tmp_path, n, q)
+
+        (storm,) = q.submitted
+        for text in (storm.summary, storm.detail):
+            assert 'main_probe' in text
+            assert 'merge_gate' not in text
+
+    async def test_dedup_on_the_fixed_sentinel_is_unchanged_across_call_sites(
+        self, tmp_path: Path,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'queue')
+        for n in range(_STORM_AT):
+            await self._main_probe(tmp_path, n, queue)
+        for n in range(_STORM_AT, 2 * _STORM_AT):
+            await self._merge_gate(tmp_path, n, queue)
+
+        (storm,) = _storms(queue)
+        assert [e.task_id for e in queue.get_pending()] == [_STORM_SENTINEL]
+        for text in (storm.summary, storm.detail):
+            assert 'main_probe' in text
+            assert 'merge_gate' not in text
+
+    async def test_a_deduped_window_logs_the_call_sites_the_open_l2_does_not_name(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'queue')
+        for n in range(_STORM_AT):
+            await self._main_probe(tmp_path, n, queue)
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.flake_recorder'):
+            for n in range(_STORM_AT, 2 * _STORM_AT):
+                await self._merge_gate(tmp_path, n, queue)
+
+        (deduped,) = [r for r in caplog.records if _STORM_SENTINEL in r.getMessage()]
+        assert 'call site(s) merge_gate' in deduped.getMessage()
+        assert f'merge SHA {_MERGE_SHA}' in deduped.getMessage()
 
 
 _HEAD = 'e' * 40
@@ -1072,7 +1500,7 @@ class TestLaneRegressionFromTheDrain:
     landed raises the ledger's regression escalation, worded for the lane, and files a
     second owner the title fold cannot swallow.  ASYNC-ONLY CLASS."""
 
-    async def _first_cycle(self, tmp_path: Path, client: _FakeLedgerTaskClient) -> None:
+    async def _first_cycle(self, tmp_path: Path, client: FakeLedgerTaskClient) -> None:
         ctx1 = _lane_context(heads=(_H1,), pass_ids=('p1',))
         await _observe(
             tmp_path, (_lane_suppression(observed_at='2026-10-19T12:00:00+00:00'),),
@@ -1086,8 +1514,8 @@ class TestLaneRegressionFromTheDrain:
         assert client.submit_calls[0]['title'].endswith(', cycle 1')
         client.finish('deflake-1', commit=_FIX)
 
-    async def _drain(self, tmp_path: Path, client: _FakeLedgerTaskClient) -> _RecordingQueue:
-        queue = _RecordingQueue(tmp_path / 'queue')
+    async def _drain(self, tmp_path: Path, client: FakeLedgerTaskClient) -> RecordingQueue:
+        queue = RecordingQueue(tmp_path / 'queue')
         await run_drain_pass(
             ledger_db_path(tmp_path), _PROJECT_ID, task_client=client, git=None,
             escalation_queue=queue,
@@ -1097,7 +1525,7 @@ class TestLaneRegressionFromTheDrain:
     async def test_a_clear_after_the_fix_raises_one_lane_worded_regression(
         self, tmp_path: Path,
     ) -> None:
-        client = _FakeLedgerTaskClient(folds_titles=True)
+        client = FakeLedgerTaskClient(folds_titles=True)
         await self._first_cycle(tmp_path, client)
         ctx2 = _lane_context(heads=(_H2,), pass_ids=('p2',))
         await _observe(
@@ -1123,7 +1551,7 @@ class TestLaneRegressionFromTheDrain:
     async def test_a_recovery_after_the_fix_raises_a_recovery_worded_regression(
         self, tmp_path: Path,
     ) -> None:
-        client = _FakeLedgerTaskClient(folds_titles=True)
+        client = FakeLedgerTaskClient(folds_titles=True)
         await self._first_cycle(tmp_path, client)
         recovered = _lane_context(DebtTrigger.recovered, heads=(_H2,), pass_ids=('p2',))
         await _observe(

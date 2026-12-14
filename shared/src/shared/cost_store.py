@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from shared.async_sqlite_base import AsyncSqliteBase
+from shared.billing_mode import BillingMode
 from shared.sqlite_column_migration import add_column_if_missing
 
 __all__ = ['CostStore']
@@ -68,7 +69,8 @@ CREATE TABLE IF NOT EXISTS invocations (
     completed_at        TEXT NOT NULL,
     -- Added columns stay LAST and nullable: see _ADDED_INVOCATION_COLUMNS.
     model_id            TEXT,
-    capped_reason       TEXT
+    capped_reason       TEXT,
+    billing_mode        TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_inv_project
@@ -118,6 +120,7 @@ CREATE INDEX IF NOT EXISTS idx_acct_evt_created
 _ADDED_INVOCATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ('model_id', 'TEXT'),
     ('capped_reason', 'TEXT'),
+    ('billing_mode', 'TEXT'),
 )
 
 
@@ -198,10 +201,16 @@ class CostStore(AsyncSqliteBase):
 
         async with CostStore(path) as store:
             await store.save_invocation(...)
+
+    The store shares runs.db with synchronous writers on the event-loop thread
+    (``orchestrator/src/orchestrator/run_store.py::RunStore``), so no write may
+    hold a transaction while waiting for the loop: the connection is
+    autocommit and every write is one statement.  See
+    ``shared/tests/test_cost_store.py::TestNoWriteTransactionOutlivesItsStatement``.
     """
 
     def __init__(self, db_path: Path) -> None:
-        super().__init__(db_path, busy_timeout_ms=30000)
+        super().__init__(db_path, busy_timeout_ms=30000, autocommit=True)
 
     @property
     def _schema(self) -> str:
@@ -227,7 +236,6 @@ class CostStore(AsyncSqliteBase):
         await super().open()
         try:
             await self._migrate_invocations_columns()
-            await self._require_conn().commit()
         except BaseException:
             await self.close()
             raise
@@ -239,7 +247,7 @@ class CostStore(AsyncSqliteBase):
         Idempotent, and a no-op on a fresh DB.  Pre-existing rows read NULL for
         the new columns, meaning "not recorded".  No ``PRAGMA user_version``
         ladder, per the rule in ``shared/src/shared/sqlite_column_migration.py``.
-        The caller commits.
+        Each ALTER commits itself on the autocommit connection.
         """
         conn = self._require_conn()
         for column, ddl in _ADDED_INVOCATION_COLUMNS:
@@ -249,10 +257,8 @@ class CostStore(AsyncSqliteBase):
     # -- internal helpers -----------------------------------------------------
 
     async def _execute(self, sql: str, params: tuple[Any, ...]) -> None:
-        """Execute a single statement and commit."""
-        conn = self._require_conn()
-        await conn.execute(sql, params)
-        await conn.commit()
+        """Execute one statement, committed by the autocommit connection in the same worker-thread hop."""
+        await self._require_conn().execute(sql, params)
 
     # -- public write API -----------------------------------------------------
 
@@ -276,6 +282,7 @@ class CostStore(AsyncSqliteBase):
         completed_at: str,
         model_id: str | None = None,
         capped_reason: CapReason | None = None,
+        billing_mode: BillingMode | None = None,
     ) -> None:
         """Insert one row into the invocations table.
 
@@ -289,15 +296,23 @@ class CostStore(AsyncSqliteBase):
         ``capped`` means "ended by a ceiling" and ``capped_reason`` names which
         one, or is None when the run was not capped.  ``capped`` must equal
         ``capped_reason is not None``; see :func:`_checked_cap_reason`.
+
+        ``billing_mode`` is the declared billing narrowed to pool when the
+        claude child env carries no direct key
+        (``shared/src/shared/billing_mode.py::invocation_billing_mode``), so a
+        key-carrying env under a declared pool is recorded pool; None when the
+        writer did not record it.  A value outside the vocabulary raises
+        ValueError.
         """
         reason = _checked_cap_reason(capped=capped, capped_reason=capped_reason)
+        billing = None if billing_mode is None else BillingMode(billing_mode)
         await self._execute(
             'INSERT INTO invocations '
             '(run_id, task_id, project_id, account_name, model, role, '
             ' cost_usd, input_tokens, output_tokens, cache_read_tokens, '
             ' cache_create_tokens, duration_ms, capped, started_at, completed_at, '
-            ' model_id, capped_reason) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ' model_id, capped_reason, billing_mode) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 run_id,
                 task_id,
@@ -316,6 +331,7 @@ class CostStore(AsyncSqliteBase):
                 completed_at,
                 model_id,
                 reason,
+                billing,
             ),
         )
 
@@ -399,6 +415,32 @@ class CostStore(AsyncSqliteBase):
         if row is None:
             return 0.0
         return float(row[0])
+
+    async def cost_by_task_in_window(
+        self,
+        billing_mode: BillingMode,
+        start_iso: str,
+        end_iso: str,
+    ) -> dict[str | None, float]:
+        """Return ``{task_id: cost_usd}`` for *billing_mode* rows completed in ``[start_iso, end_iso]``.
+
+        A task-less row sums under the ``None`` key.  Rows whose mode was not
+        recorded (NULL) match no mode.  The window is **inclusive** at both
+        ends, with the sub-second caveat of :meth:`cost_totals_in_window`.
+
+        Raises:
+            RuntimeError: if the store has not been opened (via ``_require_conn()``).
+        """
+        conn = self._require_conn()
+        async with conn.execute(
+            'SELECT task_id, SUM(cost_usd) '
+            'FROM invocations '
+            'WHERE billing_mode = ? AND completed_at BETWEEN ? AND ? '
+            'GROUP BY task_id',
+            (BillingMode(billing_mode).value, start_iso, end_iso),
+        ) as cur:
+            rows = await cur.fetchall()
+        return {task_id: float(cost) for task_id, cost in rows}
 
     async def task_invocation_cost(
         self,

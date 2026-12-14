@@ -10,6 +10,8 @@ import pytest
 
 from shared.python_env import without_python_env_selection
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 ORCH_VENV = '/srv/orch/.venv'
 
 PYTHON_ENV_SELECTION_NAMES = (

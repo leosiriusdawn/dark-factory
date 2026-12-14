@@ -1,25 +1,17 @@
 """Model routing: allowlist + fail-fast validation + per-account availability
 probe + the layered route resolver.
 
-Task beta (Phase-1 substrate of plans/adaptive-model-routing-prd.md). This
-module is the PRD-named "allowlist home": ``DEFAULT_ALLOWED_MODELS`` is the
-source of truth for ``OrchestratorConfig.routing``'s default (see
-``config.py``'s ``RoutingConfig`` submodel and its
-``_validate_models_in_allowlist`` cross-field validator).
+Task beta is the Phase-1 substrate of plans/adaptive-model-routing-prd.md.
 
 Task epsilon adds ``resolve_route`` -- the single layered authority for
 (model, effort, budget_usd, max_turns) at every LLM invocation, adopted by
 ``orchestrator.workflow.TaskWorkflow._invoke``. See ``resolve_route``'s own
 docstring for the layer precedence.
 
-Kept import-light at module top (stdlib only) so ``config.py`` can
-``from orchestrator.routing import DEFAULT_ALLOWED_MODELS`` with no circular
-import; heavier imports (e.g. ``shared.cli_invoke.invoke_claude_agent``) are
-deferred to inside the functions that need them. ``OrchestratorConfig`` is
-imported under ``TYPE_CHECKING`` only (never at runtime) for the same
-reason -- ``config.py`` already imports FROM this module at its own top
-level, so a runtime `from orchestrator.config import OrchestratorConfig`
-here would create a circular import.
+Kept import-light at module top (stdlib, plus the stdlib-only
+``orchestrator.implementer_brief_variant`` and ``shared.routing_split``);
+heavier imports (e.g. ``shared.cli_invoke.invoke_claude_agent``) are deferred
+to inside the functions that need them.
 """
 
 from __future__ import annotations
@@ -29,6 +21,10 @@ import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from shared.routing_split import split_bucket
+
+from orchestrator.implementer_brief_variant import invocation_bounds
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
     from pathlib import Path
@@ -36,25 +32,9 @@ if TYPE_CHECKING:
     from shared.cli_invoke import AgentResult
     from shared.config_models import AccountConfig
 
-    from orchestrator.config import OrchestratorConfig, RoutingRule
+    from orchestrator.config import ModelsConfig, OrchestratorConfig, RoutingRule
 
 logger = logging.getLogger(__name__)
-
-# The CODE-DEFAULT Claude-backend allowlist (task beta): what a config that
-# specifies no routing.allowed_models falls back to. It deliberately carries
-# no fable alias, because admission is a per-config operator decision rather
-# than a code default that would silently apply to every project the factory
-# operates. An operator config MAY admit one (dark-factory's own does), and
-# probe_models unions in FABLE_CANDIDATE_MODEL either way, so the candidate
-# is exercised even where a config has not admitted it.
-DEFAULT_ALLOWED_MODELS: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
-
-# Default model ladder (weakest -> strongest), used by the resolver (task
-# epsilon) for ladder-relative rule bumps (RoutingRule.set.model == '+N',
-# clamped at the top). Distinct from DEFAULT_ALLOWED_MODELS: the ladder is an
-# ORDER consulted only for relative bumps, while the allowlist is an
-# unordered admission set consulted at every resolution layer.
-DEFAULT_LADDER: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
 
 # The ADMITTED Fable literal: the string the live evals dispatch
 # (orchestrator.evals.reviewer_trial.variants::VARIANT_FABLE51_SOLO) and the
@@ -314,11 +294,25 @@ class RouteInputs:
     as a separate argument (not embedded here) so the same inputs can be
     replayed against different config snapshots in tests.
 
-    ``spend_by_model`` is the trailing-24h USD spend per model that carries
-    a configured ``routing.per_model_daily_ceiling_usd`` entry -- callers
-    (``TaskWorkflow._invoke``) only populate it for ceiling'd models, so it
-    is empty ``{}`` at stock config (no ceilings configured -> no cost_store
-    read fires).
+    ``spend_by_model`` carries, per model with a configured
+    ``routing.per_model_daily_ceiling_usd`` entry, one of three states:
+
+    * a float -- the measured trailing-24h USD spend;
+    * ``None`` -- the spend could not be read (a cost_store query failed, or
+      the dispatch's store failed to construct), so that model's ceiling is
+      unevaluated and the model is refused (``'model-ceiling-unevaluated'``,
+      task 5366);
+    * absent -- the model is not checked against its ceiling. That is the
+      pre-ceiling route ``shadow_wiring.py::_steward_route`` and the evals
+      replay resolve deliberately.
+
+    The dispatch-path producer, ``routing_dispatch.py::ceiling_spend_by_model``,
+    maps every ceiling'd model, so a real dispatch never takes the absent
+    route. It is empty ``{}`` at stock config (no ceilings configured -> no
+    cost_store read fires). A deliberately unmetered dispatch (an eval or
+    shadow cell, built with no cost_store) carries no ceilings instead:
+    ``evals/runner.py::_cell_routing`` clears them, so the producer returns
+    ``{}`` for it.
 
     ``scope_capacity`` is the resolve-time advisory per-scoped-model headroom
     snapshot (task δ / invariant S7-S8) -- the gate's
@@ -338,7 +332,7 @@ class RouteInputs:
     routing_tier: int
     dispatch_count: int
     role_defaults: RoleDefaults
-    spend_by_model: Mapping[str, float] = field(default_factory=dict)
+    spend_by_model: Mapping[str, float | None] = field(default_factory=dict)
     scope_capacity: Mapping[str, bool] | None = None
 
 
@@ -368,6 +362,16 @@ class RoutingDecision:
     rejected: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class DispatchedRoute:
+    """The route one returned invocation ran on, plus the model id the CLI
+    reported serving (None: not reported)."""
+
+    role_name: str
+    decision: RoutingDecision
+    served_model_id: str | None
+
+
 def _config_key(role_name: str) -> str:
     """Collapse any ``reviewer*`` variant to the shared ``'reviewer'`` config key.
 
@@ -377,6 +381,12 @@ def _config_key(role_name: str) -> str:
     invariant 3).
     """
     return 'reviewer' if role_name.startswith('reviewer') else role_name
+
+
+def configured_model(role_name: str, models: ModelsConfig) -> str | None:
+    """The model *models* seats for *role_name* (resolve_route's layer 3),
+    or None when ModelsConfig has no seat for the role."""
+    return getattr(models, _config_key(role_name), None)
 
 
 def _task_simple_saturated(task_metadata: Mapping[str, Any]) -> bool:
@@ -402,7 +412,8 @@ def _rule_matches(rule: RoutingRule, inputs: RouteInputs) -> bool:
     task_metadata``), ``plan_min_steps``/``plan_min_modules``/
     ``module_prefix`` (plan-shape conditions -- a ``None`` plan_shape fails
     ANY of these three), ``min_routing_tier``, ``min_dispatch_count``,
-    ``simple_saturated``. When both ``module_prefix`` and
+    ``simple_saturated``, ``split`` (the task id's ``split_bucket`` arm
+    equals ``split.bucket``; an empty task id is in no arm). When both ``module_prefix`` and
     ``plan_min_modules`` are present, ``plan_min_modules`` counts only the
     prefix-matched modules (not the total) -- this is what reproduces the
     pre-epsilon Rust heuristic (``_select_model_for_role``) exactly.
@@ -432,6 +443,12 @@ def _rule_matches(rule: RoutingRule, inputs: RouteInputs) -> bool:
     if (
         match.simple_saturated is not None
         and _task_simple_saturated(inputs.task_metadata) != match.simple_saturated
+    ):
+        return False
+    split = match.split
+    if split is not None and (
+        not inputs.task_id
+        or split_bucket(split.salt, inputs.task_id, split.buckets) != split.bucket
     ):
         return False
 
@@ -464,7 +481,7 @@ def _rule_matches(rule: RoutingRule, inputs: RouteInputs) -> bool:
 def _model_rejection_reason(
     candidate: str,
     config: OrchestratorConfig,
-    spend_by_model: Mapping[str, float],
+    spend_by_model: Mapping[str, float | None],
     scope_capacity: Mapping[str, bool] | None = None,
 ) -> str | None:
     """Return a fail-safe rejection reason for *candidate*, or None if it
@@ -473,10 +490,13 @@ def _model_rejection_reason(
     Invariant 2: *candidate* must be a member of ``config.routing.
     allowed_models`` -- ``'model-not-in-allowlist'`` otherwise. Invariant 6:
     when ``config.routing.per_model_daily_ceiling_usd`` configures a ceiling
-    for *candidate*, its trailing-24h spend (*spend_by_model*, caller-
-    supplied -- see ``RouteInputs.spend_by_model``) must be strictly under
-    it -- ``'model-ceiling-exhausted'`` otherwise. A model with no
-    configured ceiling never trips this second check.
+    for *candidate* and *spend_by_model* (caller-supplied -- see
+    ``RouteInputs.spend_by_model``) carries it, its trailing-24h spend must
+    be strictly under the ceiling -- ``'model-ceiling-exhausted'``
+    otherwise. A spend of ``None`` could not be read, so the ceiling is
+    unevaluated and the candidate is refused -- ``'model-ceiling-unevaluated'``
+    (fail closed, task 5366). A model with no configured ceiling, or one the
+    caller left out of *spend_by_model*, never trips this second check.
 
     Invariant S7 (task δ): when *scope_capacity* (the resolve-time advisory
     snapshot -- see ``RouteInputs.scope_capacity``) reports *candidate*'s
@@ -493,8 +513,12 @@ def _model_rejection_reason(
     if candidate not in config.routing.allowed_models:
         return 'model-not-in-allowlist'
     ceiling = config.routing.per_model_daily_ceiling_usd.get(candidate)
-    if ceiling is not None and spend_by_model.get(candidate, 0.0) >= ceiling:
-        return 'model-ceiling-exhausted'
+    if ceiling is not None and candidate in spend_by_model:
+        spend = spend_by_model[candidate]
+        if spend is None:
+            return 'model-ceiling-unevaluated'
+        if spend >= ceiling:
+            return 'model-ceiling-exhausted'
     if scope_capacity is not None and scope_capacity.get(candidate) is False:
         return 'model-capacity-exhausted'
     return None
@@ -537,6 +561,10 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
        always available and unconditional -- this is the only layer never
        subject to fail-safe validation -- so this function never raises).
 
+    Then a final, non-layer transform: under ``config.implementer_brief_variant``
+    one-step the implementer's budget_usd/max_turns are divided per
+    ``orchestrator/src/orchestrator/implementer_brief_variant.py``.
+
     Each of effort/budget_usd/max_turns is resolved independently
     field-by-field from the highest layer that specifies it;
     ``source_layer`` tracks only ``model``'s provenance. Pure and
@@ -550,7 +578,10 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     snapshot -- see ``RouteInputs.scope_capacity``). On failure that layer's
     model assignment is skipped -- ``model``/``source_layer`` keep whatever
     the next-lower-precedence layer already validated -- and a namespaced
-    ``"<layer>:<reason>"`` string is appended to ``rejected``. A dispatch is
+    ``"<layer>:<reason>"`` string is appended to ``rejected``. A ceiling
+    whose spend could not be read (``None`` in ``inputs.spend_by_model``)
+    refuses the candidate (fail closed, task 5366); like every other
+    rejection it falls back one layer, so invariant 6 holds. A dispatch is
     never blocked by a routing mis-config: an absent/stale ``scope_capacity``
     snapshot (``None``, or the model absent from it) simply skips the
     capacity check (S7), and the gate's own invoke-time scope predicate
@@ -589,8 +620,8 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     # Layer 3: static per-role config. Only `model` is fail-safe validated
     # (invariants 2/6) -- effort/budget_usd/max_turns apply unconditionally,
     # they carry no allowlist/ceiling concept.
-    if hasattr(config.models, key):
-        candidate = getattr(config.models, key)
+    candidate = configured_model(inputs.role_name, config.models)
+    if candidate is not None:
         reason = (
             _model_rejection_reason(
                 candidate, config, inputs.spend_by_model, inputs.scope_capacity,
@@ -661,6 +692,10 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
             source_layer = 'metadata_override'
         else:
             rejected.append(f'metadata_override:{reason}')
+
+    budget_usd, max_turns = invocation_bounds(
+        config.implementer_brief_variant, inputs.role_name, budget_usd, max_turns,
+    )
 
     return RoutingDecision(
         model=model,

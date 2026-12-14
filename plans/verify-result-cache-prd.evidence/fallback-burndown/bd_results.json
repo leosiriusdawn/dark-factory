@@ -1,0 +1,4557 @@
+{
+ "_rule": "Burn-down and tool-rule pricing of the process-wide fall-back, from bd/<slug>.json (bd_sites.py).\n\nRun:  cd <scratch>/closure2 && GIT_OPTIONAL_LOCKS=0 PYTHONDONTWRITEBYTECODE=1       nice -n 19 <main-checkout>/.venv/bin/python -B bd_price.py     -> bd_results.json\n\nPRICE  share of (merge verify, test) pairs whose key does not move: moved = design's own matrix (inv/<slug>.npz)\n       | (loaded-set stand-in changed its import surface (fallback/flags.npz wide|<worker|closure>|ii) & test on the\n       widest key) | (under the tool rule: a file keyed whole for a covered site changed, by object id).\n       Pooled by fn/tables.py::WEIGHTS; a count of tests; 238 merge verifies; seam-guard file out.\nREADING P3 (main): a site counts with any tag of bd_sites.py. 'P3-saved' drops itf_covered and itf_pinned (what\n       closure2/results priced for R).\nBURN-DOWN  sites ranked by the pooled share of tests whose site set (main reading) holds the site, per design; the\n       top k removed; a test stays on the widest key while any site remains.\nTOOL RULE  a site is covered when every lookup it holds is getattr/hasattr/setattr, called bare, with a computed name\n       and first argument the bare name `self` or `cls`. A covered site stops putting the test on the widest key;\n       instead the class enclosing the function (nearest ClassDef ancestor) and every base class the resolver\n       can follow (first-party, through imports and re-exports, recursively) have their FILES keyed whole by object id.\n       A covered site with no enclosing class keys its own file whole.\n",
+ "site_info": {
+  "client-feed/src/client_feed/envelope.py::payload": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    29
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "client-feed/src/client_feed/validate.py::_compare_with_state": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    153
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "client-feed/tests/test_contract_models.py::test_feed_owned_vocabularies": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    679
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "client-feed/tests/test_contract_models.py::test_record_model_is_frozen": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    326,
+    330
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "client-feed/tests/test_contract_models.py::test_record_model_validates_its_sample_and_rejects_an_unknown_key": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    317
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "client-feed/tests/test_contract_models.py::test_token_types_accept_an_ascii_token": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    484
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "client-feed/tests/test_contract_models.py::test_token_types_reject_anything_else": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    493
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "cockpit/src/cockpit/app.py::_decisions_snapshot": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    177
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "cockpit/src/cockpit/registry_reader.py::build_snapshot": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    335
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "dashboard/src/dashboard/data/quality_markers.py::MarkerSource._details": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    177
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "dashboard/src/dashboard/data/quality_markers.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "dashboard/src/dashboard/data/quality_snapshots.py::_state_fields": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    400
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "dashboard/src/dashboard/data/quality_store.py::_ProjectTable.encode": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    658
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "dashboard/src/dashboard/data/quality_store.py::_encode_git_check": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    524
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "dashboard/src/dashboard/data/quality_store.py::_encode_row": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    374,
+    378
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "dashboard/src/dashboard/http_pool.py::_resolve_pool": {
+   "lookups": [
+    "hasattr(obj, <name>)"
+   ],
+   "lines": [
+    197
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "escalation/src/escalation/shadow_ruling.py::ShadowRuling.to_note_line": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    264
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "escalation/src/escalation/shadow_ruling.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "escalation/src/escalation/store_identity.py::StoreIdentity._require_project_fields_match_kind": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    43
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "escalation/src/escalation/store_identity.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "escalation/tests/test_git_authority.py::_probe_git_ops": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    378
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "escalation/tests/test_markup_middleware_registration.py::TestAResidueTheQueueCannotTakeSurvivesInTheLog.test_the_whole_record_is_logged": {
+   "lookups": [
+    "x.__dict__",
+    "x.__dict__['<literal>']"
+   ],
+   "lines": [
+    1567,
+    1568
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "escalation/tests/test_merge_request_lane.py::_stub_git_ops": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    85
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "escalation/tests/test_merge_status_git_authority.py::_stub_git_ops": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    102
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "escalation/tests/test_pins.py::_bucket_of": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    194
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": true,
+   "ruleB_keys_class": false
+  },
+  "escalation/tests/test_policy_table_boundary.py::_claim_of": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    84
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "escalation/tests/test_store_identity.py::TestStoreIdentityIsFrozen.test_every_field_rejects_assignment": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    72
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/scripts/audit_unverified_completion_claims.py::vars_of": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1523
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/scripts/luna_migration_eval.py::_parse": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    563
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/scripts/read_transform_selection.py::<module __getattr__>": {
+   "lookups": [
+    "module __getattr__"
+   ],
+   "lines": [
+    0
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/scripts/read_transform_selection.py::__getattr__": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1100
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/scripts/score_write_triage_pairs.py::JudgedCase._contract_violation": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    157
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "fused-memory/scripts/score_write_triage_pairs.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "fused-memory/scripts/score_write_triage_pairs.py::JudgedCase.production_judged": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    213
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "fused-memory/scripts/score_write_triage_pairs.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "fused-memory/scripts/score_write_triage_pairs.py::_comparative_violation": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    711
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/arm_harness/margins.py::_require_shared": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    189
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/arm_harness/run_manifest.py::null_convention_payload": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    69
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/backends/falkor_read_only.py::ReadOnlyGraphProxy.__getattr__": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    66
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/backends/llm_clients.py::_Delegate.__init__": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    85
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/config/reload.py::_iter_leaves": {
+   "lookups": [
+    "x.__dict__"
+   ],
+   "lines": [
+    456
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/config/reload.py::_set_leaf": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    538,
+    539
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/llm/openai_responses.py::read_token_usage": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    74,
+    75,
+    80
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/maintenance/link_heal.py::RunCounts.as_json": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    733
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "fused-memory/src/fused_memory/maintenance/link_heal.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "fused-memory/src/fused_memory/middleware/dependency_direction_check.py::_edge_field": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    144
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator._guard_registry": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1133
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/reconciliation/consolidation_adjudicator_calibration.py::CalibrationRecord.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    627
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "fused-memory/src/fused_memory/reconciliation/consolidation_adjudicator_calibration.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "fused-memory/src/fused_memory/reconciliation/stages/memory_consolidator.py::MemoryConsolidator._render_required_sections": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    1246
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "fused-memory/src/fused_memory/reconciliation/stages/base.py",
+    "fused-memory/src/fused_memory/reconciliation/stages/memory_consolidator.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "fused-memory/src/fused_memory/reconciliation/task_filter.py::FilteredTaskTree.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    175
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "fused-memory/src/fused_memory/reconciliation/task_filter.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "fused-memory/src/fused_memory/server/boundary_guards.py::install_boundary_guards": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    170
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": true,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/server/entity_mint_authz.py::_entity_mint_attr": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    102
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/server/mem0_update_authz.py::_mem0_update_attr": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    79
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/server/near_duplicate_guard.py::_reconciliation_attr": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    398
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/server/tool_middleware_bridge.py::install_tool_middleware": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    318,
+    367
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/server/write_triage.py::_write_triage_attr": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    324
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/server/write_triage_judge.py::_judge_attr": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    679
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/server/write_triage_judge.py::_llm_attr": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    686
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/server/write_triage_judge.py::_provider_credentials": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    984
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/services/episode_identity.py::EpisodeIdentityReconciler._walk_edge_endpoints": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1046
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/src/fused_memory/services/mem0_write_retry.py::Mem0RetryPolicy.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    91
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "fused-memory/src/fused_memory/services/mem0_write_retry.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "fused-memory/src/fused_memory/services/read_telemetry.py::_field": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    95
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    76,
+    87
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": true,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/_recon_prompt_write_scope.py::recon_system_prompts": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    34,
+    37
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/server/test_add_memory_write_triage_gate.py::TestAFailOpenIsMarkedOnTheAck._service": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    1876
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/server/test_markup_tripwire_gate.py::_pass_through": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    95
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/server/test_write_triage_attach_guard.py::TestTheGuardKnobs.test_an_applied_reload_is_observed_by_the_live_resolver": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    202,
+    204
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_audit_unverified_completion_claims.py::_args": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    1037
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_auto_consolidation_e2e.py::build_world": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    375
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_canonical_labels.py::TestOneGrammar.test_each_rule_is_built_from_the_shared_fragment": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1686,
+    1688
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_config_reload.py::TestConsolidationAutoLeavesAreGreenTier.test_changed_leaf_lands_in_applied_candidates": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1298
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_falkor_edge_search.py::declared_legs": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    44
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_falkor_edge_search.py::test_override_signature_matches_search_interface": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    542,
+    543
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_graph_read_pagination.py::TestShimsRaiseOnStructuralIncompleteness.test_get_all_valid_edges_raises": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1516
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_identity_lock_holders.py::TestEveryMcpMutatorHoldsTheIdentityLock.test_the_backend_mutation_runs_under_the_hold": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    99
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_link_heal_config.py::TestLinkHealLeavesAreGreenTier.test_changed_leaf_lands_in_applied_candidates": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    138
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_maintenance_utils.py::_recording_service": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    296
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": true,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_measure_plural_enum_guard_recall.py::_args": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    1368
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_read_transform_selection.py::_assert_reexported_from_bake_off": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    136,
+    137
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_referent_repair.py::TestPerFindingFailureContainment.test_the_per_finding_guard_never_swallows_cancellation": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    1491
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "fused-memory/tests/test_task_family_census.py::make_census_backend": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    123
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/agents/prompt_digest.py::_resolve": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    137,
+    138
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/agents/token_pricing.py::TokenUsage.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    58
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/agents/token_pricing.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/agents/token_pricing.py::optional_rate": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "hasattr(obj, <name>)"
+   ],
+   "lines": [
+    32
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/agents/token_pricing.py::rate": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "hasattr(obj, <name>)"
+   ],
+   "lines": [
+    26
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/artifacts.py::Plan.to_json": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    512
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    362
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/artifacts.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.markers_present": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    381
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/artifacts.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1729
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": true,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars": {
+   "lookups": [
+    "x.__dict__['<literal>']"
+   ],
+   "lines": [
+    6903,
+    6917
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": true,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    6953,
+    6955
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/config.py::VerifyCacheConfig.mode_for": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    1602
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/config.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/config.py::VerifyCacheConfig.remote_mode_for": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    1609
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/config.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/config.py::_iter_leaves": {
+   "lookups": [
+    "x.__dict__"
+   ],
+   "lines": [
+    7955,
+    7958
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/config.py::_set_leaf": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    8022
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/evals/metrics.py::read_decline_artifacts": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    688
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/evals/results.py::CellName.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    63
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/evals/results.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/lane_lifecycle.py::LaneLifecycle.transition": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    433
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>": {
+   "lookups": [
+    "module __getattr__"
+   ],
+   "lines": [
+    0
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/merge_lane/__init__.py::__getattr__": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "import_module(<name>)"
+   ],
+   "lines": [
+    224
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.queued_arrivals": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    363
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/routing.py::configured_model": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    401
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/routing.py::resolve_route": {
+   "lookups": [
+    "getattr(obj, <name>)",
+    "hasattr(obj, <name>)"
+   ],
+   "lines": [
+    620,
+    638,
+    639,
+    640,
+    641,
+    642,
+    643
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/run_store.py::ShadowCell._check_costs": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    172
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/run_store.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/run_store.py::ShadowCell._check_identity": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    141
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/run_store.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/run_store.py::ShadowCell._check_timestamps": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    161
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/run_store.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/run_store.py::_find_shadow_cells_sql": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    380
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/run_store.py::_shadow_cell_to_row": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    269
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/run_store.py::_successor_cell": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    453,
+    455
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    8614
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/scheduler.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/session_leases.py::LeaseHolder.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    367
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/session_leases.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/t3_mcp_client.py::Credential.to_json": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    159
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/t3_mcp_client.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/verify.py::_executed_fallback_plan": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    9817
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/verify.py::_executed_module_configs_from_plan": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    9681
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/verify_command_resources.py::CommandResources.to_dict": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    157
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "orchestrator/src/orchestrator/verify_command_resources.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "orchestrator/src/orchestrator/verify_command_resources.py::_check_capture_agrees": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    211
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/verify_command_resources.py::_check_types": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    198,
+    202
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/verify_evidence.py::module_unit_ids": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    238
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    15511
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    15605
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._reviewer_config_fingerprint": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    9383
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/_architect_eval_harness.py::run_architect_eval_hermetic": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    242,
+    245,
+    248
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/_harness_store_paths.py::point_harness_stores_at": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    21
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/_held_loop_clock.py::held_loop_clock": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    57,
+    60
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/_held_loop_clock.py::step_held_loop_clock": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    78
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/_orch_helpers.py::pydantic_spec": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1451
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/conftest.py::make_steward._make": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    1225
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/test_branch_work_landed.py::_spy_on_method": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    446
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/test_config_psi_admission_reload.py::TestThresholdRangeValidation.test_percentage_bounds_accepted": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    167
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/test_merge_queue.py::TestSpeculativeMergeWorker.test_verifier_exception_releases_speculation_slot": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    2479
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "orchestrator/tests/test_verify_runner.py::TestSccacheKappaPublicSurface.test_all_new_kappa_names_in_dunder_all": {
+   "lookups": [
+    "hasattr(obj, <name>)"
+   ],
+   "lines": [
+    7832
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "sampler/tests/test_due_groups.py::_Connection.__getattr__": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    42
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "sampler/tests/test_load_store.py::_CountingConnection.__getattr__": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    70
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "sampler/tests/test_metric_groups.py::TestConstructionInvariants.test_specs_and_groups_are_frozen": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    132
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "scripts/legibility/nightly.py::NightlyResult.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    754
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "scripts/legibility/nightly.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "scripts/legibility/trickle_state.py::RunCounters.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    127
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "scripts/legibility/trickle_state.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "scripts/merge_lane_ratchet.py::_require_non_blank": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    527
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "scripts/source_measures.py::require_complexipy": {
+   "lookups": [
+    "globals()"
+   ],
+   "lines": [
+    424
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "scripts/verify_budget_census.py::_import_from_family_dir": {
+   "lookups": [
+    "import_module(<name>)"
+   ],
+   "lines": [
+    1516
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "scripts/verify_budget_census.py::gate_floor_rule": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    1545
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": true,
+   "ruleB_keys_class": false
+  },
+  "shared/src/shared/__init__.py::<module __getattr__>": {
+   "lookups": [
+    "module __getattr__"
+   ],
+   "lines": [
+    0
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "shared/src/shared/before_done_paths.py::BeforeDonePaths.__post_init__": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    50
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "shared/src/shared/before_done_paths.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "shared/src/shared/config_reload.py::_child": {
+   "lookups": [
+    "x.__dict__"
+   ],
+   "lines": [
+    169
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "shared/src/shared/psi.py::PsiSample._tripping_arms": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    417
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "shared/src/shared/task_metadata.py::DoneProvenance._check_conditional_requirements": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    522
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "shared/src/shared/task_metadata.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "shared/src/shared/task_metadata.py::DoneProvenance.recorded_evidence": {
+   "lookups": [
+    "getattr(self, <name>)"
+   ],
+   "lines": [
+    494
+   ],
+   "rule_covered": true,
+   "rule_files": [
+    "shared/src/shared/task_metadata.py"
+   ],
+   "ruleB_covered": true,
+   "ruleB_keys_class": true
+  },
+  "shared/src/shared/testing.py::make_gate_mock": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    86
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "shared/tests/test_cancel_dispositions.py::test_every_variant_is_frozen": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    120
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "shared/tests/test_mcp_markup_middleware_corpus.py::_synthetic_tool": {
+   "lookups": [
+    "exec()"
+   ],
+   "lines": [
+    211
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "shared/tests/test_psi.py::_configured_cfg": {
+   "lookups": [
+    "hasattr(obj, <name>)",
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    336,
+    337
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "tests/scripts/module_budget_family.py::published_pairs": {
+   "lookups": [
+    "eval()"
+   ],
+   "lines": [
+    492
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "tests/scripts/review_all_program_cli.py::load_program_module": {
+   "lookups": [
+    "import_module(<name>)"
+   ],
+   "lines": [
+    120
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "tests/scripts/test_deploy_clock_isolation.py::_sibling_drain_module": {
+   "lookups": [
+    "import_module(<name>)"
+   ],
+   "lines": [
+    1648
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "tests/scripts/test_deploy_clock_isolation.py::test_fixture_marker_is_the_shared_one_not_a_local_copy": {
+   "lookups": [
+    "hasattr(obj, <name>)"
+   ],
+   "lines": [
+    1696
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": true,
+   "ruleB_keys_class": false
+  },
+  "tests/scripts/test_review_all_program_gen_brief.py::_section_heading": {
+   "lookups": [
+    "getattr(obj, <name>)"
+   ],
+   "lines": [
+    60
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "tests/scripts/test_timeout_method_policy.py::_timeout_marks": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    636
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "tests/scripts/test_timeout_method_policy.py::test_timeout_marks_finds_every_mark_that_sets_a_timeout": {
+   "lookups": [
+    "vars()"
+   ],
+   "lines": [
+    664
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  },
+  "tests/scripts/test_watchdog_crash_loop.py::_assign": {
+   "lookups": [
+    "setattr(obj, <name>)"
+   ],
+   "lines": [
+    85
+   ],
+   "rule_covered": false,
+   "rule_files": [],
+   "ruleB_covered": false,
+   "ruleB_keys_class": false
+  }
+ },
+ "designs": {
+  "R_s1_runs": {
+   "saved_flag_mismatches": {
+    "orchestrator": 0,
+    "fused-memory": 0,
+    "tests--scripts": 0,
+    "shared": 0,
+    "dashboard": 0,
+    "escalation": 0,
+    "client-feed": 0,
+    "cockpit": 0,
+    "sampler": 0
+   },
+   "P3_saved": {
+    "pooled": {
+     "widest_share": 0.4839829160964432,
+     "worker": 0.6106234230056077,
+     "closure": 0.728765075579355
+    },
+    "orchestrator": {
+     "widest_share": 0.9967105263157895,
+     "worker": 0.22595090667846085,
+     "closure": 0.49684873949579833
+    },
+    "fused-memory": {
+     "widest_share": 0.2755344418052256,
+     "worker": 0.738557655841434,
+     "closure": 0.7987684384917862
+    }
+   },
+   "sites": 151,
+   "curve": {
+    "0": {
+     "pooled": {
+      "widest_share": 0.7234058062786913,
+      "worker": 0.46842338388711785,
+      "closure": 0.6759875747991462
+     },
+     "orchestrator": {
+      "widest_share": 1.0,
+      "worker": 0.22462406015037595,
+      "closure": 0.4964340999557718
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "1": {
+     "pooled": {
+      "widest_share": 0.7234058062786913,
+      "worker": 0.46842338388711785,
+      "closure": 0.6759875747991462
+     },
+     "orchestrator": {
+      "widest_share": 1.0,
+      "worker": 0.22462406015037595,
+      "closure": 0.4964340999557718
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "2": {
+     "pooled": {
+      "widest_share": 0.7234058062786913,
+      "worker": 0.46842338388711785,
+      "closure": 0.6759875747991462
+     },
+     "orchestrator": {
+      "widest_share": 1.0,
+      "worker": 0.22462406015037595,
+      "closure": 0.4964340999557718
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "3": {
+     "pooled": {
+      "widest_share": 0.7228639597544455,
+      "worker": 0.4684552572120735,
+      "closure": 0.6760171714580336
+     },
+     "orchestrator": {
+      "widest_share": 1.0,
+      "worker": 0.22462406015037595,
+      "closure": 0.4964340999557718
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "5": {
+     "pooled": {
+      "widest_share": 0.4773394919782776,
+      "worker": 0.5834579490970013,
+      "closure": 0.7239847962366966
+     },
+     "orchestrator": {
+      "widest_share": 0.3190789473684211,
+      "worker": 0.5435647943387881,
+      "closure": 0.6294642857142857
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "10": {
+     "pooled": {
+      "widest_share": 0.1656570326626702,
+      "worker": 0.7595946792248104,
+      "closure": 0.7960136627267286
+     },
+     "orchestrator": {
+      "widest_share": 0.22039473684210525,
+      "worker": 0.5857750995134896,
+      "closure": 0.6444880583812472
+     },
+     "fused-memory": {
+      "widest_share": 0.15676959619952494,
+      "worker": 0.8017724904688717,
+      "closure": 0.84505678756063
+     }
+    },
+    "20": {
+     "pooled": {
+      "widest_share": 0.1273192192642676,
+      "worker": 0.7762909309284385,
+      "closure": 0.8041446390538899
+     },
+     "orchestrator": {
+      "widest_share": 0.14473684210526316,
+      "worker": 0.6162511057054401,
+      "closure": 0.654467049977886
+     },
+     "fused-memory": {
+      "widest_share": 0.14251781472684086,
+      "worker": 0.809507175791932,
+      "closure": 0.8501566897542865
+     }
+    },
+    "all": {
+     "pooled": {
+      "widest_share": 0.0,
+      "worker": 0.8335799345503044,
+      "closure": 0.8335799345503044
+     },
+     "orchestrator": {
+      "widest_share": 0.0,
+      "worker": 0.6771201901813357,
+      "closure": 0.6771201901813357
+     },
+     "fused-memory": {
+      "widest_share": 0.0,
+      "worker": 0.8898580809996207,
+      "closure": 0.8898580809996207
+     }
+    }
+   },
+   "top20": [
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "x.__dict__['<literal>']"
+     ],
+     "lines": [
+      6903,
+      6917
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1729
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      6953,
+      6955
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.__post_init__",
+     "pooled_share": 0.36057699615437083,
+     "sampled_tests": 304,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      362
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.markers_present",
+     "pooled_share": 0.36057699615437083,
+     "sampled_tests": 304,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      381
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients",
+     "pooled_share": 0.31962030126617025,
+     "sampled_tests": 421,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "setattr(obj, <name>)"
+     ],
+     "lines": [
+      76,
+      87
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "fused-memory/src/fused_memory/services/mem0_write_retry.py::Mem0RetryPolicy.__post_init__",
+     "pooled_share": 0.05769867671313273,
+     "sampled_tests": 76,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      91
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "fused-memory/src/fused_memory/services/mem0_write_retry.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "pooled_share": 0.051056267605126604,
+     "sampled_tests": 106,
+     "lookups": [
+      "module __getattr__"
+     ],
+     "lines": [
+      0
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/token_pricing.py::TokenUsage.__post_init__",
+     "pooled_share": 0.03676936473942613,
+     "sampled_tests": 31,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      58
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/agents/token_pricing.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "pooled_share": 0.02490827933961125,
+     "sampled_tests": 21,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1451
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "hasattr(obj, <name>)"
+     ],
+     "lines": [
+      620,
+      638,
+      639,
+      640,
+      641,
+      642,
+      643
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::configured_model",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      401
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "pooled_share": 0.015419411019759346,
+     "sampled_tests": 13,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      512
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15511
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15605
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "shared/src/shared/psi.py::PsiSample._tripping_arms",
+     "pooled_share": 0.01106222887881716,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      417
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next",
+     "pooled_share": 0.010674976859833393,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      8614
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/scheduler.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "tests/scripts/review_all_program_cli.py::load_program_module",
+     "pooled_share": 0.007585851339441122,
+     "sampled_tests": 14,
+     "lookups": [
+      "import_module(<name>)"
+     ],
+     "lines": [
+      120
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/prompt_digest.py::_resolve",
+     "pooled_share": 0.007116651239888928,
+     "sampled_tests": 6,
+     "lookups": [
+      "vars()"
+     ],
+     "lines": [
+      137,
+      138
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "fused-memory/src/fused_memory/server/mem0_update_authz.py::_mem0_update_attr",
+     "pooled_share": 0.006832738031818342,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      79
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    }
+   ],
+   "rule": {
+    "sites_covered": 28,
+    "of_sites": 151,
+    "pooled": {
+     "widest_share": 0.7154900863109507,
+     "worker": 0.47119549576905434,
+     "closure": 0.6784918067682815,
+     "tests_flagged_before": 0.7234058062786913,
+     "tests_cleared_by_rule": 0.00791571996774055
+    },
+    "orchestrator": {
+     "widest_share": 1.0,
+     "worker": 0.22461023883237508,
+     "closure": 0.49642027863777094,
+     "tests_flagged_before": 1.0,
+     "tests_cleared_by_rule": 0.0
+    },
+    "fused-memory": {
+     "widest_share": 1.0,
+     "worker": 0.30479650292421,
+     "closure": 0.6428072416615103,
+     "tests_flagged_before": 1.0,
+     "tests_cleared_by_rule": 0.0
+    }
+   },
+   "rule_top10_not_covered": [
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "x.__dict__['<literal>']"
+     ],
+     "lines": [
+      6903,
+      6917
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1729
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      6953,
+      6955
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients",
+     "pooled_share": 0.31962030126617025,
+     "sampled_tests": 421,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "setattr(obj, <name>)"
+     ],
+     "lines": [
+      76,
+      87
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "pooled_share": 0.051056267605126604,
+     "sampled_tests": 106,
+     "lookups": [
+      "module __getattr__"
+     ],
+     "lines": [
+      0
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "pooled_share": 0.02490827933961125,
+     "sampled_tests": 21,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1451
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "hasattr(obj, <name>)"
+     ],
+     "lines": [
+      620,
+      638,
+      639,
+      640,
+      641,
+      642,
+      643
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::configured_model",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      401
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "pooled_share": 0.015419411019759346,
+     "sampled_tests": 13,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      512
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15511
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    }
+   ],
+   "rule_top10_covered": [
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.__post_init__",
+     "pooled_share": 0.36057699615437083,
+     "sampled_tests": 304,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      362
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.markers_present",
+     "pooled_share": 0.36057699615437083,
+     "sampled_tests": 304,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      381
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "fused-memory/src/fused_memory/services/mem0_write_retry.py::Mem0RetryPolicy.__post_init__",
+     "pooled_share": 0.05769867671313273,
+     "sampled_tests": 76,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      91
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "fused-memory/src/fused_memory/services/mem0_write_retry.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/token_pricing.py::TokenUsage.__post_init__",
+     "pooled_share": 0.03676936473942613,
+     "sampled_tests": 31,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      58
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/agents/token_pricing.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next",
+     "pooled_share": 0.010674976859833393,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      8614
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/scheduler.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/t3_mcp_client.py::Credential.to_json",
+     "pooled_share": 0.006165142749683538,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      159
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/t3_mcp_client.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "shared/src/shared/task_metadata.py::DoneProvenance._check_conditional_requirements",
+     "pooled_share": 0.005578894967131985,
+     "sampled_tests": 7,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      522
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "shared/src/shared/task_metadata.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/verify_command_resources.py::CommandResources.to_dict",
+     "pooled_share": 0.003997756652700359,
+     "sampled_tests": 5,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      157
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/verify_command_resources.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "dashboard/src/dashboard/data/quality_markers.py::MarkerSource._details",
+     "pooled_share": 0.0031763758110823106,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      177
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "dashboard/src/dashboard/data/quality_markers.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "fused-memory/src/fused_memory/reconciliation/task_filter.py::FilteredTaskTree.__post_init__",
+     "pooled_share": 0.0030367724585859297,
+     "sampled_tests": 4,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      175
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "fused-memory/src/fused_memory/reconciliation/task_filter.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    }
+   ],
+   "ruleB": {
+    "sites_covered": 36,
+    "pooled": {
+     "widest_share": 0.4361942083972569,
+     "worker": 0.6354574429214305,
+     "closure": 0.7463632128060249,
+     "tests_cleared_by_rule": 0.28721159788143447
+    },
+    "orchestrator": {
+     "widest_share": 1.0,
+     "worker": 0.22461023883237508,
+     "closure": 0.49642027863777094,
+     "tests_cleared_by_rule": 0.0
+    },
+    "fused-memory": {
+     "widest_share": 0.12826603325415678,
+     "worker": 0.8177708137886983,
+     "closure": 0.8542386075570371,
+     "tests_cleared_by_rule": 0.8717339667458432
+    },
+    "top10_not_covered": [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "orchestrator/src/orchestrator/routing.py::configured_model",
+     "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke",
+     "shared/src/shared/psi.py::PsiSample._tripping_arms",
+     "tests/scripts/review_all_program_cli.py::load_program_module"
+    ]
+   }
+  },
+  "base": {
+   "sites": 150,
+   "curve": {
+    "0": {
+     "pooled": {
+      "widest_share": 0.5204131800259,
+      "worker": 0.5906849031332249,
+      "closure": 0.7445788797156072
+     },
+     "orchestrator": {
+      "widest_share": 0.45394736842105265,
+      "worker": 0.5537511057054401,
+      "closure": 0.6769405130473242
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "1": {
+     "pooled": {
+      "widest_share": 0.2516588174410452,
+      "worker": 0.7508268020180877,
+      "closure": 0.8110880244230827
+     },
+     "orchestrator": {
+      "widest_share": 0.45394736842105265,
+      "worker": 0.5537511057054401,
+      "closure": 0.6769405130473242
+     },
+     "fused-memory": {
+      "widest_share": 0.15914489311163896,
+      "worker": 0.8058344477933691,
+      "closure": 0.8508952274496497
+     }
+    },
+    "2": {
+     "pooled": {
+      "widest_share": 0.2516588174410452,
+      "worker": 0.7508268020180877,
+      "closure": 0.8110880244230827
+     },
+     "orchestrator": {
+      "widest_share": 0.45394736842105265,
+      "worker": 0.5537511057054401,
+      "closure": 0.6769405130473242
+     },
+     "fused-memory": {
+      "widest_share": 0.15914489311163896,
+      "worker": 0.8058344477933691,
+      "closure": 0.8508952274496497
+     }
+    },
+    "3": {
+     "pooled": {
+      "widest_share": 0.2516588174410452,
+      "worker": 0.7508268020180877,
+      "closure": 0.8110880244230827
+     },
+     "orchestrator": {
+      "widest_share": 0.45394736842105265,
+      "worker": 0.5537511057054401,
+      "closure": 0.6769405130473242
+     },
+     "fused-memory": {
+      "widest_share": 0.15914489311163896,
+      "worker": 0.8058344477933691,
+      "closure": 0.8508952274496497
+     }
+    },
+    "5": {
+     "pooled": {
+      "widest_share": 0.19760768564994544,
+      "worker": 0.7793720524880983,
+      "closure": 0.825310714868884
+     },
+     "orchestrator": {
+      "widest_share": 0.3059210526315789,
+      "worker": 0.6327122954444936,
+      "closure": 0.7161930561698364
+     },
+     "fused-memory": {
+      "widest_share": 0.15914489311163896,
+      "worker": 0.8058344477933691,
+      "closure": 0.8508952274496497
+     }
+    },
+    "10": {
+     "pooled": {
+      "widest_share": 0.1624041321843605,
+      "worker": 0.7978641406731501,
+      "closure": 0.8341708068128065
+     },
+     "orchestrator": {
+      "widest_share": 0.21052631578947367,
+      "worker": 0.6833674259177356,
+      "closure": 0.7401730429013711
+     },
+     "fused-memory": {
+      "widest_share": 0.15914489311163896,
+      "worker": 0.8058344477933691,
+      "closure": 0.8508952274496497
+     }
+    },
+    "20": {
+     "pooled": {
+      "widest_share": 0.12416095652198138,
+      "worker": 0.8168732435164642,
+      "closure": 0.8444883734162852
+     },
+     "orchestrator": {
+      "widest_share": 0.14144736842105263,
+      "worker": 0.7163589119858469,
+      "closure": 0.7542016806722689
+     },
+     "fused-memory": {
+      "widest_share": 0.1377672209026128,
+      "worker": 0.8179604383321024,
+      "closure": 0.8582606439250284
+     }
+    },
+    "all": {
+     "pooled": {
+      "widest_share": 0.0,
+      "worker": 0.8774469698914924,
+      "closure": 0.8774469698914924
+     },
+     "orchestrator": {
+      "widest_share": 0.0,
+      "worker": 0.7867785272003538,
+      "closure": 0.7867785272003538
+     },
+     "fused-memory": {
+      "widest_share": 0.0,
+      "worker": 0.8973332801053914,
+      "closure": 0.8973332801053914
+     }
+    }
+   },
+   "top20": [
+    {
+     "site": "fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients",
+     "pooled_share": 0.31962030126617025,
+     "sampled_tests": 421,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "setattr(obj, <name>)"
+     ],
+     "lines": [
+      76,
+      87
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     "pooled_share": 0.11675705376554094,
+     "sampled_tests": 118,
+     "lookups": [
+      "x.__dict__['<literal>']"
+     ],
+     "lines": [
+      6903,
+      6917
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "pooled_share": 0.11675705376554094,
+     "sampled_tests": 118,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      6953,
+      6955
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     "pooled_share": 0.11675705376554094,
+     "sampled_tests": 118,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1729
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.__post_init__",
+     "pooled_share": 0.04625823305927804,
+     "sampled_tests": 39,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      362
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.markers_present",
+     "pooled_share": 0.04625823305927804,
+     "sampled_tests": 39,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      381
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "pooled_share": 0.03773367168243608,
+     "sampled_tests": 46,
+     "lookups": [
+      "module __getattr__"
+     ],
+     "lines": [
+      0
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "pooled_share": 0.02490827933961125,
+     "sampled_tests": 21,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1451
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "hasattr(obj, <name>)"
+     ],
+     "lines": [
+      620,
+      638,
+      639,
+      640,
+      641,
+      642,
+      643
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::configured_model",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      401
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "pooled_share": 0.015419411019759346,
+     "sampled_tests": 13,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      512
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/token_pricing.py::TokenUsage.__post_init__",
+     "pooled_share": 0.014233302479777858,
+     "sampled_tests": 12,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      58
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/agents/token_pricing.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15511
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15605
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "shared/src/shared/psi.py::PsiSample._tripping_arms",
+     "pooled_share": 0.01106222887881716,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      417
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next",
+     "pooled_share": 0.010674976859833393,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      8614
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/scheduler.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "tests/scripts/review_all_program_cli.py::load_program_module",
+     "pooled_share": 0.007585851339441122,
+     "sampled_tests": 14,
+     "lookups": [
+      "import_module(<name>)"
+     ],
+     "lines": [
+      120
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/prompt_digest.py::_resolve",
+     "pooled_share": 0.007116651239888928,
+     "sampled_tests": 6,
+     "lookups": [
+      "vars()"
+     ],
+     "lines": [
+      137,
+      138
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "fused-memory/src/fused_memory/server/mem0_update_authz.py::_mem0_update_attr",
+     "pooled_share": 0.006832738031818342,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      79
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "fused-memory/src/fused_memory/server/write_triage_judge.py::_judge_attr",
+     "pooled_share": 0.006832738031818342,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      679
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    }
+   ],
+   "rule": {
+    "sites_covered": 28,
+    "of_sites": 150,
+    "pooled": {
+     "widest_share": 0.501066642462155,
+     "worker": 0.6002956770460296,
+     "closure": 0.7508886772604106,
+     "tests_flagged_before": 0.5204131800259,
+     "tests_cleared_by_rule": 0.01934653756374489
+    },
+    "orchestrator": {
+     "widest_share": 0.4243421052631579,
+     "worker": 0.5714700353825741,
+     "closure": 0.6863251879699248,
+     "tests_flagged_before": 0.45394736842105265,
+     "tests_cleared_by_rule": 0.029605263157894735
+    },
+    "fused-memory": {
+     "widest_share": 1.0,
+     "worker": 0.30479650292421,
+     "closure": 0.6428072416615103,
+     "tests_flagged_before": 1.0,
+     "tests_cleared_by_rule": 0.0
+    }
+   },
+   "rule_top10_not_covered": [
+    {
+     "site": "fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients",
+     "pooled_share": 0.31962030126617025,
+     "sampled_tests": 421,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "setattr(obj, <name>)"
+     ],
+     "lines": [
+      76,
+      87
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     "pooled_share": 0.11675705376554094,
+     "sampled_tests": 118,
+     "lookups": [
+      "x.__dict__['<literal>']"
+     ],
+     "lines": [
+      6903,
+      6917
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "pooled_share": 0.11675705376554094,
+     "sampled_tests": 118,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      6953,
+      6955
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     "pooled_share": 0.11675705376554094,
+     "sampled_tests": 118,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1729
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "pooled_share": 0.03773367168243608,
+     "sampled_tests": 46,
+     "lookups": [
+      "module __getattr__"
+     ],
+     "lines": [
+      0
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "pooled_share": 0.02490827933961125,
+     "sampled_tests": 21,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1451
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "hasattr(obj, <name>)"
+     ],
+     "lines": [
+      620,
+      638,
+      639,
+      640,
+      641,
+      642,
+      643
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::configured_model",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      401
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "pooled_share": 0.015419411019759346,
+     "sampled_tests": 13,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      512
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15511
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    }
+   ],
+   "rule_top10_covered": [
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.__post_init__",
+     "pooled_share": 0.04625823305927804,
+     "sampled_tests": 39,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      362
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.markers_present",
+     "pooled_share": 0.04625823305927804,
+     "sampled_tests": 39,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      381
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/token_pricing.py::TokenUsage.__post_init__",
+     "pooled_share": 0.014233302479777858,
+     "sampled_tests": 12,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      58
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/agents/token_pricing.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next",
+     "pooled_share": 0.010674976859833393,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      8614
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/scheduler.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/t3_mcp_client.py::Credential.to_json",
+     "pooled_share": 0.006165142749683538,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      159
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/t3_mcp_client.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "shared/src/shared/task_metadata.py::DoneProvenance._check_conditional_requirements",
+     "pooled_share": 0.005578894967131985,
+     "sampled_tests": 7,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      522
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "shared/src/shared/task_metadata.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/verify_command_resources.py::CommandResources.to_dict",
+     "pooled_share": 0.003997756652700359,
+     "sampled_tests": 5,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      157
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/verify_command_resources.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "fused-memory/src/fused_memory/reconciliation/task_filter.py::FilteredTaskTree.__post_init__",
+     "pooled_share": 0.0030367724585859297,
+     "sampled_tests": 4,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      175
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "fused-memory/src/fused_memory/reconciliation/task_filter.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "dashboard/src/dashboard/data/quality_markers.py::MarkerSource._details",
+     "pooled_share": 0.0024957238515646725,
+     "sampled_tests": 11,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      177
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "dashboard/src/dashboard/data/quality_markers.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "fused-memory/src/fused_memory/reconciliation/consolidation_adjudicator_calibration.py::CalibrationRecord.__post_init__",
+     "pooled_share": 0.0022775793439394473,
+     "sampled_tests": 3,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      627
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "fused-memory/src/fused_memory/reconciliation/consolidation_adjudicator_calibration.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    }
+   ],
+   "ruleB": {
+    "sites_covered": 36,
+    "pooled": {
+     "widest_share": 0.2210115714338147,
+     "worker": 0.7668447732034541,
+     "closure": 0.8209866244495122,
+     "tests_cleared_by_rule": 0.29940160859208526
+    },
+    "orchestrator": {
+     "widest_share": 0.4243421052631579,
+     "worker": 0.5714700353825741,
+     "closure": 0.6863251879699248,
+     "tests_cleared_by_rule": 0.029605263157894735
+    },
+    "fused-memory": {
+     "widest_share": 0.12589073634204276,
+     "worker": 0.82492664524242,
+     "closure": 0.8612048144673546,
+     "tests_cleared_by_rule": 0.8741092636579573
+    },
+    "top10_not_covered": [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "orchestrator/src/orchestrator/routing.py::configured_model",
+     "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke",
+     "shared/src/shared/psi.py::PsiSample._tripping_arms",
+     "tests/scripts/review_all_program_cli.py::load_program_module"
+    ]
+   }
+  },
+  "R_s1": {
+   "saved_flag_mismatches": {
+    "orchestrator": 0,
+    "fused-memory": 0,
+    "tests--scripts": 0,
+    "shared": 0,
+    "dashboard": 0,
+    "escalation": 0,
+    "client-feed": 0,
+    "cockpit": 0,
+    "sampler": 0
+   },
+   "P3_saved": {
+    "pooled": {
+     "widest_share": 0.7145400828209981,
+     "worker": 0.4576890827601433,
+     "closure": 0.6640357698168521
+    },
+    "orchestrator": {
+     "widest_share": 0.9967105263157895,
+     "worker": 0.22588180008845649,
+     "closure": 0.49677963290579386
+    },
+    "fused-memory": {
+     "widest_share": 0.995249406175772,
+     "worker": 0.30732150342322206,
+     "closure": 0.6433661350525959
+    }
+   },
+   "sites": 152,
+   "curve": {
+    "0": {
+     "pooled": {
+      "widest_share": 0.7239274592653621,
+      "worker": 0.45406312169809054,
+      "closure": 0.6616702491829984
+     },
+     "orchestrator": {
+      "widest_share": 1.0,
+      "worker": 0.22456877487837246,
+      "closure": 0.4963788146837682
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "1": {
+     "pooled": {
+      "widest_share": 0.7239274592653621,
+      "worker": 0.45406312169809054,
+      "closure": 0.6616702491829984
+     },
+     "orchestrator": {
+      "widest_share": 1.0,
+      "worker": 0.22456877487837246,
+      "closure": 0.4963788146837682
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "2": {
+     "pooled": {
+      "widest_share": 0.7239274592653621,
+      "worker": 0.45406312169809054,
+      "closure": 0.6616702491829984
+     },
+     "orchestrator": {
+      "widest_share": 1.0,
+      "worker": 0.22456877487837246,
+      "closure": 0.4963788146837682
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "3": {
+     "pooled": {
+      "widest_share": 0.7233856127411162,
+      "worker": 0.45409499502304623,
+      "closure": 0.6616998458418859
+     },
+     "orchestrator": {
+      "widest_share": 1.0,
+      "worker": 0.22456877487837246,
+      "closure": 0.4963788146837682
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "5": {
+     "pooled": {
+      "widest_share": 0.4837916876648557,
+      "worker": 0.5652702442243362,
+      "closure": 0.7074696812670539
+     },
+     "orchestrator": {
+      "widest_share": 0.3355263157894737,
+      "worker": 0.5328947368421053,
+      "closure": 0.6233137992038921
+     },
+     "fused-memory": {
+      "widest_share": 1.0,
+      "worker": 0.30479650292421,
+      "closure": 0.6428072416615103
+     }
+    },
+    "10": {
+     "pooled": {
+      "widest_share": 0.166044284681654,
+      "worker": 0.7289060651336386,
+      "closure": 0.7653657263686435
+     },
+     "orchestrator": {
+      "widest_share": 0.22039473684210525,
+      "worker": 0.5795555064130915,
+      "closure": 0.6382684652808492
+     },
+     "fused-memory": {
+      "widest_share": 0.15676959619952494,
+      "worker": 0.759087007724705,
+      "closure": 0.8023713048164633
+     }
+    },
+    "20": {
+     "pooled": {
+      "widest_share": 0.12770647128325138,
+      "worker": 0.7445688001958188,
+      "closure": 0.7724631860543569
+     },
+     "orchestrator": {
+      "widest_share": 0.14473684210526316,
+      "worker": 0.609907120743034,
+      "closure": 0.6481230650154799
+     },
+     "fused-memory": {
+      "widest_share": 0.14251781472684086,
+      "worker": 0.7662927403740594,
+      "closure": 0.8069422543364139
+     }
+    },
+    "all": {
+     "pooled": {
+      "widest_share": 0.0,
+      "worker": 0.7976894855441697,
+      "closure": 0.7976894855441697
+     },
+     "orchestrator": {
+      "widest_share": 0.0,
+      "worker": 0.6696981424148607,
+      "closure": 0.6696981424148607
+     },
+     "fused-memory": {
+      "widest_share": 0.0,
+      "worker": 0.8407054033014632,
+      "closure": 0.8407054033014632
+     }
+    }
+   },
+   "top20": [
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "x.__dict__['<literal>']"
+     ],
+     "lines": [
+      6903,
+      6917
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1729
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      6953,
+      6955
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.__post_init__",
+     "pooled_share": 0.36057699615437083,
+     "sampled_tests": 304,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      362
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.markers_present",
+     "pooled_share": 0.36057699615437083,
+     "sampled_tests": 304,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      381
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients",
+     "pooled_share": 0.31962030126617025,
+     "sampled_tests": 421,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "setattr(obj, <name>)"
+     ],
+     "lines": [
+      76,
+      87
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "fused-memory/src/fused_memory/services/mem0_write_retry.py::Mem0RetryPolicy.__post_init__",
+     "pooled_share": 0.31962030126617025,
+     "sampled_tests": 421,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      91
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "fused-memory/src/fused_memory/services/mem0_write_retry.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "pooled_share": 0.05593510273273952,
+     "sampled_tests": 111,
+     "lookups": [
+      "module __getattr__"
+     ],
+     "lines": [
+      0
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/token_pricing.py::TokenUsage.__post_init__",
+     "pooled_share": 0.03914158181938911,
+     "sampled_tests": 33,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      58
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/agents/token_pricing.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "pooled_share": 0.02490827933961125,
+     "sampled_tests": 21,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1451
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "hasattr(obj, <name>)"
+     ],
+     "lines": [
+      620,
+      638,
+      639,
+      640,
+      641,
+      642,
+      643
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::configured_model",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      401
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "pooled_share": 0.015419411019759346,
+     "sampled_tests": 13,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      512
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15511
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15605
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "shared/src/shared/psi.py::PsiSample._tripping_arms",
+     "pooled_share": 0.01106222887881716,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      417
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next",
+     "pooled_share": 0.010674976859833393,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      8614
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/scheduler.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "tests/scripts/review_all_program_cli.py::load_program_module",
+     "pooled_share": 0.007585851339441122,
+     "sampled_tests": 14,
+     "lookups": [
+      "import_module(<name>)"
+     ],
+     "lines": [
+      120
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/prompt_digest.py::_resolve",
+     "pooled_share": 0.007116651239888928,
+     "sampled_tests": 6,
+     "lookups": [
+      "vars()"
+     ],
+     "lines": [
+      137,
+      138
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "fused-memory/src/fused_memory/server/mem0_update_authz.py::_mem0_update_attr",
+     "pooled_share": 0.006832738031818342,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      79
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    }
+   ],
+   "rule": {
+    "sites_covered": 28,
+    "of_sites": 152,
+    "pooled": {
+     "widest_share": 0.7160117392976215,
+     "worker": 0.45628016844241887,
+     "closure": 0.6636194160145255,
+     "tests_flagged_before": 0.7239274592653621,
+     "tests_cleared_by_rule": 0.00791571996774055
+    },
+    "orchestrator": {
+     "widest_share": 1.0,
+     "worker": 0.22455495356037147,
+     "closure": 0.49636499336576734,
+     "tests_flagged_before": 1.0,
+     "tests_cleared_by_rule": 0.0
+    },
+    "fused-memory": {
+     "widest_share": 1.0,
+     "worker": 0.30479650292421,
+     "closure": 0.6428072416615103,
+     "tests_flagged_before": 1.0,
+     "tests_cleared_by_rule": 0.0
+    }
+   },
+   "rule_top10_not_covered": [
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "x.__dict__['<literal>']"
+     ],
+     "lines": [
+      6903,
+      6917
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1729
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "pooled_share": 0.365839847161652,
+     "sampled_tests": 328,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      6953,
+      6955
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients",
+     "pooled_share": 0.31962030126617025,
+     "sampled_tests": 421,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "setattr(obj, <name>)"
+     ],
+     "lines": [
+      76,
+      87
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": true,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "pooled_share": 0.05593510273273952,
+     "sampled_tests": 111,
+     "lookups": [
+      "module __getattr__"
+     ],
+     "lines": [
+      0
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "pooled_share": 0.02490827933961125,
+     "sampled_tests": 21,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      1451
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)",
+      "hasattr(obj, <name>)"
+     ],
+     "lines": [
+      620,
+      638,
+      639,
+      640,
+      641,
+      642,
+      643
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/routing.py::configured_model",
+     "pooled_share": 0.016605519559740833,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      401
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "pooled_share": 0.015419411019759346,
+     "sampled_tests": 13,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      512
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    },
+    {
+     "site": "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "pooled_share": 0.011861085399814881,
+     "sampled_tests": 10,
+     "lookups": [
+      "getattr(obj, <name>)"
+     ],
+     "lines": [
+      15511
+     ],
+     "rule_covered": false,
+     "rule_files": [],
+     "ruleB_covered": false,
+     "ruleB_keys_class": false
+    }
+   ],
+   "rule_top10_covered": [
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.__post_init__",
+     "pooled_share": 0.36057699615437083,
+     "sampled_tests": 304,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      362
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.markers_present",
+     "pooled_share": 0.36057699615437083,
+     "sampled_tests": 304,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      381
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/artifacts.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "fused-memory/src/fused_memory/services/mem0_write_retry.py::Mem0RetryPolicy.__post_init__",
+     "pooled_share": 0.31962030126617025,
+     "sampled_tests": 421,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      91
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "fused-memory/src/fused_memory/services/mem0_write_retry.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/agents/token_pricing.py::TokenUsage.__post_init__",
+     "pooled_share": 0.03914158181938911,
+     "sampled_tests": 33,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      58
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/agents/token_pricing.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next",
+     "pooled_share": 0.010674976859833393,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      8614
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/scheduler.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/t3_mcp_client.py::Credential.to_json",
+     "pooled_share": 0.006165142749683538,
+     "sampled_tests": 9,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      159
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/t3_mcp_client.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "shared/src/shared/task_metadata.py::DoneProvenance._check_conditional_requirements",
+     "pooled_share": 0.005578894967131985,
+     "sampled_tests": 7,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      522
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "shared/src/shared/task_metadata.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "orchestrator/src/orchestrator/verify_command_resources.py::CommandResources.to_dict",
+     "pooled_share": 0.003997756652700359,
+     "sampled_tests": 5,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      157
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "orchestrator/src/orchestrator/verify_command_resources.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "dashboard/src/dashboard/data/quality_markers.py::MarkerSource._details",
+     "pooled_share": 0.0031763758110823106,
+     "sampled_tests": 14,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      177
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "dashboard/src/dashboard/data/quality_markers.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    },
+    {
+     "site": "fused-memory/src/fused_memory/reconciliation/task_filter.py::FilteredTaskTree.__post_init__",
+     "pooled_share": 0.0030367724585859297,
+     "sampled_tests": 4,
+     "lookups": [
+      "getattr(self, <name>)"
+     ],
+     "lines": [
+      175
+     ],
+     "rule_covered": true,
+     "rule_files": [
+      "fused-memory/src/fused_memory/reconciliation/task_filter.py"
+     ],
+     "ruleB_covered": true,
+     "ruleB_keys_class": true
+    }
+   ],
+   "ruleB": {
+    "sites_covered": 36,
+    "pooled": {
+     "widest_share": 0.43671586138392765,
+     "worker": 0.6065335970804148,
+     "closure": 0.7174823035378887,
+     "tests_cleared_by_rule": 0.28721159788143447
+    },
+    "orchestrator": {
+     "widest_share": 1.0,
+     "worker": 0.22455495356037147,
+     "closure": 0.49636499336576734,
+     "tests_cleared_by_rule": 0.0
+    },
+    "fused-memory": {
+     "widest_share": 0.12826603325415678,
+     "worker": 0.773977524501487,
+     "closure": 0.8104453182698257,
+     "tests_cleared_by_rule": 0.8717339667458432
+    },
+    "top10_not_covered": [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     "orchestrator/src/orchestrator/routing.py::resolve_route",
+     "orchestrator/src/orchestrator/routing.py::configured_model",
+     "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._backend_for",
+     "orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke",
+     "shared/src/shared/psi.py::PsiSample._tripping_arms",
+     "tests/scripts/review_all_program_cli.py::load_program_module"
+    ]
+   }
+  }
+ }
+}

@@ -14,6 +14,8 @@ from typing import Any
 import pytest
 from review_all_program_fixture import FIXTURE_DIR, FakeStore, load_state, running_fake_store
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 state = load_state()
 
 RETURNS = FIXTURE_DIR / 'returns'
@@ -109,6 +111,29 @@ def test_the_other_author_returns_are_valid(name: str, reader: Any) -> None:
     assert check.ok, check.rejections
 
 
+CANCEL_CHILDREN = {
+    '105': {'action': 'repoint', 'onto': [101]},
+    '106': {'action': 'keep'},
+}
+
+
+def _cancel_action(children: Any) -> dict[str, Any]:
+    return {'op': 'cancel', 'task': 104, 'target': [101], 'text': 'subsumed by 101',
+            'needs_human': True, 'children': children}
+
+
+def _appended_lead_action(action: dict[str, Any]) -> Mutation:
+    def mutate(data: dict[str, Any]) -> None:
+        data['lead_actions'].append(action)
+    return mutate
+
+
+def _only_lead_action(action: dict[str, Any]) -> Mutation:
+    def mutate(data: dict[str, Any]) -> None:
+        data['lead_actions'] = [action]
+    return mutate
+
+
 FORM_CASES: list[tuple[str, Mutation, str]] = [
     ('S1.author.json', _set('schema', 'x'), 'schema'),
     ('S1.author.json', _set('pass', 'review'), 'pass'),
@@ -131,6 +156,12 @@ FORM_CASES: list[tuple[str, Mutation, str]] = [
     ('S1.decompose.json', _set_in('filed', 0, 'task_id', '101'), 'filed[0].task_id'),
     ('S1.author.json', _set_in('open_questions', 0, 'needs_human', 'yes'),
      'open_questions[0].needs_human'),
+    ('S1.decompose.json', _set_in('lead_actions', 0, 'children', CANCEL_CHILDREN),
+     'lead_actions[0].children'),
+    ('S1.decompose.json', _only_lead_action(_cancel_action([{'105': {'action': 'keep'}}])),
+     'lead_actions[0].children'),
+    ('S1.decompose.json', _only_lead_action(_cancel_action({'105': 'keep'})),
+     'lead_actions[0].children'),
 ]
 
 
@@ -199,6 +230,21 @@ def test_a_decompose_return_consistent_with_the_store_is_accepted(reader: Any) -
     assert check.ok, check.rejections
     assert check.measured_at is not None
     assert [f.task_id for f in check.value.filed] == [101, 102]
+
+
+def test_a_cancel_lead_action_carries_its_children_map(reader: Any) -> None:
+    text = _mutated('S1.decompose.json', _appended_lead_action(_cancel_action(CANCEL_CHILDREN)))
+    check = _validate(text, reader, AUTHORED)
+    assert check.ok, check.rejections
+    cancel = check.value.lead_actions[-1]
+    assert cancel.op is state.LeadActionOp.CANCEL
+    assert cancel.children == {'105': {'action': 'repoint', 'onto': (101,)}, '106': {'action': 'keep'}}
+    with pytest.raises(TypeError):
+        cancel.children['107'] = {'action': 'keep'}
+    with pytest.raises(TypeError):
+        cancel.children['106']['action'] = 'moot'
+    assert cancel.target == (101,)
+    assert all(action.children is None for action in check.value.lead_actions[:-1])
 
 
 def test_a_release_onto_a_store_dependency_is_accepted(reader: Any) -> None:

@@ -30,6 +30,10 @@ import importlib.util
 import pathlib
 import types
 
+import pytest
+
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 CHECKER_PATH = REPO_ROOT / "scripts" / "check_lms_unit_parity.py"
 

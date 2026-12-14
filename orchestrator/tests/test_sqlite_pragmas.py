@@ -22,10 +22,13 @@ import pytest
 from shared.sqlite_sync_base import CheckpointResult
 
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
 from orchestrator.overrides import OverrideStore
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.production_durability
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -327,7 +330,7 @@ class TestOverrideStorePragmas:
             try:
                 barrier.wait()
                 store.set_override('proj', task_id, pinned=True)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append(exc)
 
         t1 = threading.Thread(target=pin_task, args=('A',))

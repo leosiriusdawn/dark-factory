@@ -27,7 +27,10 @@ from _store_mutation_preflight_contract import (
 )
 
 from fused_memory import topic_slug as topic_slug_module
+from fused_memory.eval import topic_registry
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'retro_stamp_topics.py'
 
@@ -846,20 +849,20 @@ def _entry(
     cluster_id: str,
     *,
     project_id: str = 'reify',
-) -> object:
+) -> topic_registry.RegistryEntry:
     """Build a minimal registry entry keyed to *cluster_id*."""
-    return _mod.RegistryEntry(
+    return topic_registry.RegistryEntry(
         topic=topic,
         project_id=project_id,
         derived_from='curator_gate',
-        canonical=_mod.Canonical(content_hash='0' * 16, last_known_id=cluster_id),
-        phrasings=(_mod.Phrasing(text=f'what about {topic}'),),
+        canonical=topic_registry.Canonical(content_hash='0' * 16, last_known_id=cluster_id),
+        phrasings=(topic_registry.Phrasing(text=f'what about {topic}'),),
         provenance={'cluster_id': cluster_id},
     )
 
 
-def _registry(*entries: object) -> object:
-    return _mod.TopicRegistry(schema_version=1, entries=tuple(entries))
+def _registry(*entries: topic_registry.RegistryEntry) -> topic_registry.TopicRegistry:
+    return topic_registry.TopicRegistry(schema_version=1, entries=tuple(entries))
 
 
 CLUSTER_A = '68f19644-c3f3-49d5-af61-c983de358358'
@@ -1078,18 +1081,6 @@ class TestCalibrationJoinAgainstTheRealCommittedFixtures:
         for plan in plans:
             assert topic_slug_module.is_valid_topic_slug(plan.topic), plan.topic
             assert plan.source == 'calibration_registry_join'
-
-    def test_registry_is_loaded_through_the_probes_strict_loader(self):
-        """Not a hand-rolled ``json.load``.
-
-        That loader is required-strict and additive-tolerant, and
-        ``RegistryEntry.extra`` exists precisely so this consumer can load a
-        richer entry against it without a fixture rewrite — its docstring
-        names task 3201.
-        """
-        probe = _mod._load_probe_module()
-        assert _mod.load_topic_registry is probe.load_topic_registry
-        assert _mod.RegistryEntry is probe.RegistryEntry
 
 
 # ===========================================================================
@@ -1504,7 +1495,7 @@ class TestStampOne:
         assert kwargs['_source'] == 'retro_stamp_topics'
         assert kwargs['agent_id'] == 'retro_stamp_topics', (
             'a metadata_patch write routes through '
-            '_apply_memory_metadata_validation, whose census/storm keying '
+            'memory_metadata_policy.py::apply_memory_metadata_validation, whose census/storm keying '
             'reads agent_id (not _source) -- an unset agent_id keys every '
             'row from this sweep to a null agent'
         )
@@ -1577,7 +1568,7 @@ class TestStampOne:
     async def test_canonical_uniqueness_is_probed_before_the_write(self):
         """The probe runs FIRST, with ε's exact filter.
 
-        ``update_memory`` reaches ``_apply_memory_metadata_validation`` as of
+        ``update_memory`` reaches ``memory_metadata_policy.py::apply_memory_metadata_validation`` as of
         task 3523, so this is no longer the ONLY layer standing between a
         plan and a second ``canonical: true`` for one ``(project, topic)``.
         It is still the strictest one: under the shipped ``enforce = false``
@@ -1631,7 +1622,7 @@ class TestStampOne:
     async def test_zero_count_proceeds_without_a_second_round_trip(self):
         """The happy path pays exactly one count and never scrolls.
 
-        Same guard order ``_check_canonical_uniqueness`` documents: the
+        Same guard order ``memory_metadata_policy.py::check_canonical_uniqueness`` documents: the
         incumbent-naming scroll is confined to the path that is already
         refusing the write.
         """
@@ -1645,7 +1636,7 @@ class TestStampOne:
     async def test_a_probe_timeout_fails_closed_and_stamps_nothing(self):
         """Fail CLOSED — the opposite of the service seam's warn-mode default.
 
-        ``_check_canonical_uniqueness`` fails open under warn mode because
+        ``memory_metadata_policy.py::check_canonical_uniqueness`` fails open under warn mode because
         failing a valid write when only the complaint machinery broke is
         worse than the duplicate.  Here the calculus inverts: this script IS
         the enforcement layer, it is writing canonicals in bulk unattended,

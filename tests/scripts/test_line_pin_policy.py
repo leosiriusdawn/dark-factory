@@ -78,6 +78,8 @@ import verify_command_invariants as vci
 import yaml
 from orchestrator.config import _discover_module_configs
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
 # The two homes of the policy. Read by exact path, like the sibling guards: a

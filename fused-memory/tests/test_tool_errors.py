@@ -17,9 +17,19 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
+from _hermetic_task_stack import hermetic_task_stack
 
+from fused_memory.backends.identity_lock import IdentityLockBusy
+from fused_memory.backends.task_backend_errors import TaskmasterError
+from fused_memory.embedder.width import (
+    ContainerFamily,
+    EmbedderWidthMismatch,
+    EmbedderWidthUnverified,
+)
+from fused_memory.server.read_deadline import ReadDeadline, ReadDeadlineExceeded
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.utils.stage_trace import mark_stage
 
 # ---------------------------------------------------------------------------
 # Core contract (step-1 / step-2)
@@ -109,6 +119,170 @@ async def test_wraps_preserves_metadata():
     # documented pyright limitation.
     assert wrapped.__wrapped__ is h  # pyright: ignore[reportFunctionMemberAccess]
     assert inspect.signature(wrapped) == inspect.signature(h)
+
+
+@pytest.mark.asyncio
+async def test_malformed_task_id_logs_one_warning_without_traceback(caplog):
+    """A malformed task id is caller input: one WARNING line, no traceback,
+    and the same structured error dict every other exception produces.
+    """
+
+    @mcp_tool_errors()
+    async def h():
+        raise TaskmasterError('INVALID_TASK_ID', "non-numeric task id: 'infra'")
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        result = await h()
+
+    assert result == {
+        'error': "INVALID_TASK_ID: non-numeric task id: 'infra'",
+        'error_type': 'TaskmasterError',
+    }
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert len(matched) == 1
+    record = matched[0]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert record.getMessage().startswith('h ')
+    assert 'infra' in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_identity_lock_busy_renders_as_a_structured_refusal(caplog):
+    """Lock contention is expected traffic (task 9194): every MCP tool renders
+    IdentityLockBusy as one refusal shape, logged as one WARNING line."""
+    busy = IdentityLockBusy('dark_factory', 0.25, holder_pid=4242)
+
+    @mcp_tool_errors()
+    async def h():
+        raise busy
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        result = await h()
+
+    assert result == {
+        'status': 'refused',
+        'error': str(busy),
+        'error_type': 'IdentityLockBusy',
+        'group_id': 'dark_factory',
+        'waited_s': 0.25,
+        'holder_pid': 4242,
+    }
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert len(matched) == 1
+    record = matched[0]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert record.getMessage().startswith('h ')
+    assert 'dark_factory' in record.getMessage()
+
+
+@pytest.mark.timing(reason='the read deadline expiring is what the decorator renders')
+@pytest.mark.asyncio
+async def test_read_deadline_exceeded_renders_as_its_structured_reply(caplog):
+    """A read deadline is expected traffic under load (task 5913): the reply is the
+    exception's own wire shape, logged as one WARNING line naming the stalled stage."""
+    raised: list[ReadDeadlineExceeded] = []
+
+    @mcp_tool_errors('get_task')
+    async def h():
+        try:
+            async with ReadDeadline(deadline_s=0.01, retry_after_s=1.0).scope('get_task'):
+                with mark_stage('task_store.read_row'):
+                    await asyncio.Event().wait()
+        except ReadDeadlineExceeded as exceeded:
+            raised.append(exceeded)
+            raise
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        result = await h()
+
+    assert result == raised[0].to_error_dict()
+    assert result['error_type'] == 'ReadDeadlineExceeded'
+    assert result['retry_safe'] is True
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert len(matched) == 1
+    record = matched[0]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert record.getMessage().startswith('get_task ')
+    assert 'task_store.read_row' in record.getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'refusal',
+    [
+        EmbedderWidthMismatch(family=ContainerFamily.GRAPH, container='g', configured=768, live=None),
+        EmbedderWidthUnverified(
+            family=ContainerFamily.QDRANT_MEM0, container='fused_x', configured=768, cause='TimeoutError: t',
+        ),
+    ],
+)
+async def test_an_embedder_width_refusal_renders_as_its_structured_reply(refusal, caplog):
+    @mcp_tool_errors('add_memory')
+    async def h():
+        raise refusal
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        result = await h()
+
+    assert result == refusal.to_error_dict()
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert [r.levelno for r in matched] == [logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_error_keeps_the_plain_error_shape_beside_the_refusal_branch():
+    @mcp_tool_errors()
+    async def h():
+        raise RuntimeError('boom')
+
+    assert await h() == {'error': 'boom', 'error_type': 'RuntimeError'}
+
+
+@pytest.mark.asyncio
+async def test_other_taskmaster_error_still_logs_at_error_level_with_traceback(caplog):
+    """Only the INVALID_TASK_ID code is quieted; any other TaskmasterError
+    keeps the ERROR record with its traceback.
+    """
+
+    @mcp_tool_errors()
+    async def h():
+        raise TaskmasterError('TASKMASTER_TOOL_ERROR', 'boom')
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        await h()
+
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert len(matched) == 1
+    assert matched[0].levelno == logging.ERROR
+    assert matched[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_get_task_with_a_synthetic_anchor_logs_no_traceback(tmp_path, caplog):
+    """Over the real get_task tool and SqliteTaskBackend, a synthetic
+    escalation anchor is answered with the INVALID_TASK_ID reply and one
+    WARNING line, with no traceback anywhere under fused_memory.
+    """
+    anchor = '__recovery_veto_streak__94'
+    caplog.set_level(logging.DEBUG)
+
+    async with hermetic_task_stack(tmp_path) as stack:
+        reply = await stack.call('get_task', {'id': anchor, 'project_root': str(tmp_path)})
+
+    assert reply['error_type'] == 'TaskmasterError'
+    assert f"INVALID_TASK_ID: non-numeric task id: '{anchor}'" in reply['error']
+    fused_records = [r for r in caplog.records if r.name.startswith('fused_memory')]
+    assert [r.getMessage() for r in fused_records if r.exc_info] == []
+    warnings = [
+        r for r in caplog.records
+        if r.name == 'fused_memory.server.tool_errors'
+        and r.levelno == logging.WARNING
+        and 'get_task' in r.getMessage()
+    ]
+    assert len(warnings) == 1
 
 
 # ---------------------------------------------------------------------------

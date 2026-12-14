@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 from _flake_golden import merge_gate_deflake_description
+from _lane_episode_fakes import PYTEST_TIMEOUT_LINE, QUIET_WINDOW, STARVED_WINDOW
 from _offline_lane_red_path_fixtures import (
     COMMIT_SPAWNS,
     NINE,
@@ -40,7 +41,6 @@ from _offline_lane_red_path_fixtures import (
     lane_test_timeout,
     merge_gate_suppression,
     offered,
-    probed_command,
     promote_to_level_2,
     reload_git,
     sync_storm_window,
@@ -67,8 +67,9 @@ from orchestrator.offline_lane_escalations import (
     sentinel_task_id,
 )
 from orchestrator.offline_lane_ledger import NUMERIC_UNNAMED_CLEAR
+from orchestrator.offline_lane_records import PassRecord, ProbeKind, ProbeResult
 
-pytestmark = [pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 GREEN_A = Run(passed=(A,))
 CLEARS_A = (RED_A, GREEN_A)
@@ -220,6 +221,40 @@ async def test_scenario_26_a_first_clear_owes_debt_and_the_drain_files_its_owner
 
     assert [owner['id'] for owner in lane.store.deflake_tasks()] == [task['id']]
     assert lane.due() == []
+
+
+TIMED_OUT_A = Run(failed={A: PYTEST_TIMEOUT_LINE})
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+async def test_a_starved_harness_timeout_the_confirm_clears_is_recorded_and_owes_no_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, pressure=[STARVED_WINDOW.cpu_some_percent, 0.0])
+
+    cleared = await lane.advance(TIMED_OUT_A, GREEN_A)
+
+    assert cleared.detect is not None and cleared.detect.pressure == STARVED_WINDOW
+    assert cleared.outcome == {
+        'arm': 'confirmed', 'mode': 'narrowed', 'reproduced': [], 'cleared': [A], 'inconclusive': [],
+    }
+    assert [(row.verdict, row.call_site) for row in lane.rows(A)] == [('passes_in_isolation', 'offline_lane')]
+    assert lane.due() == []
+    assert effect_of(cleared)['debts_starved'] == [A]
+    assert offered(cleared) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+async def test_an_unstarved_harness_timeout_the_confirm_clears_owes_cleared_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, pressure=[QUIET_WINDOW.cpu_some_percent, 0.0])
+
+    cleared = await lane.advance(TIMED_OUT_A, GREEN_A)
+
+    assert cleared.detect is not None and cleared.detect.pressure == QUIET_WINDOW
+    [item] = lane.due()
+    assert (item.test_id, trigger_of(item)) == (A, DebtTrigger.cleared)
+    assert effect_of(cleared)['debts_starved'] == []
+    assert offered(cleared) == [(A, 'cleared')]
 
 
 @pytest.mark.asyncio
@@ -679,34 +714,64 @@ async def test_scenario_37_a_hand_resolved_outage_record_is_replaced_by_the_next
 
 
 BROKEN_PROBES = {
-    'killed': (ProbeAnswer(signal=signal.SIGKILL), None),
-    'another exit code': (ProbeAnswer(exit=3), None),
-    'the outage exit printing nothing': (ProbeAnswer(exit=OUTAGE_EXIT_STATUS, stdout=''), None),
-    'past its timeout': (ProbeAnswer(sleep_secs=5), 1),
+    'killed': ProbeAnswer(signal=signal.SIGKILL),
+    'another exit code': ProbeAnswer(exit=3),
+    'the outage exit printing nothing': ProbeAnswer(exit=OUTAGE_EXIT_STATUS, stdout=''),
 }
+PROBE_TIMEOUT_SECS = 1
+PROBE_STARTS = {'starting at once': '', 'starting after its timeout': f'sleep {PROBE_TIMEOUT_SECS + 1}; '}
+#: A probe that never answers on its own, so the lane's timeout ends it whenever its child first gets a CPU.
+HANGING_PROBE = 'exec sleep 30'
 
 
-@pytest.mark.asyncio
-@pytest.mark.timeout(lane_test_timeout(drives=1))
-@pytest.mark.parametrize(('answer', 'timeout_secs'), BROKEN_PROBES.values(), ids=list(BROKEN_PROBES))
-async def test_scenario_38_a_broken_probe_is_confirmed_as_if_none_were_declared_under_one_record(
-    tmp_path, monkeypatch, answer, timeout_secs,
-):
-    lane = await RedPathLane.open(tmp_path, monkeypatch, command=probed_command(timeout_secs))
-    lane.stub.probe(answer)
-
-    record = await lane.advance(RED_A, RED_A)
-
+def assert_confirmed_as_if_no_probe_under_one_broken_record(lane: RedPathLane, record: PassRecord) -> ProbeResult:
     assert record.outcome == {
         'arm': 'confirmed', 'mode': 'narrowed', 'reproduced': [A], 'cleared': [], 'inconclusive': [],
     }
+    assert record.detect is not None
+    assert record.detect.probe is not None
+    assert record.detect.probe.result == ProbeKind.BROKEN
     assert len(lane.stub.invocations()) == 2
-    assert len(lane.stub.probe_invocations()) == 1
     episode = lane.episode(A)
     assert episode is not None
     assert episode.counted_passes == (record.pass_id,)
     [broken] = lane.pending(PROBE_BROKEN_CATEGORY)
     assert broken.level == 1
+    return record.detect.probe
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+@pytest.mark.parametrize('answer', BROKEN_PROBES.values(), ids=list(BROKEN_PROBES))
+async def test_scenario_38_a_broken_probe_is_confirmed_as_if_none_were_declared_under_one_record(
+    tmp_path, monkeypatch, answer,
+):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, command=PROBED_COMMAND)
+    lane.stub.probe(answer)
+
+    record = await lane.advance(RED_A, RED_A)
+
+    assert_confirmed_as_if_no_probe_under_one_broken_record(lane, record)
+    assert len(lane.stub.probe_invocations()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+@pytest.mark.timing(reason='the outage probe timeout is the behaviour under test')
+@pytest.mark.parametrize('start', PROBE_STARTS.values(), ids=list(PROBE_STARTS))
+async def test_scenario_38_a_probe_past_its_timeout_is_confirmed_as_if_none_were_declared_under_one_record(
+    tmp_path, monkeypatch, start,
+):
+    command = PROBED_COMMAND.model_copy(
+        update={'outage_probe': f'{start}{HANGING_PROBE}', 'outage_probe_timeout_secs': PROBE_TIMEOUT_SECS},
+    )
+    lane = await RedPathLane.open(tmp_path, monkeypatch, command=command)
+
+    record = await lane.advance(RED_A, RED_A)
+
+    probe = assert_confirmed_as_if_no_probe_under_one_broken_record(lane, record)
+    assert (probe.result, probe.returncode) == (ProbeKind.BROKEN, None)
+    assert probe.duration >= PROBE_TIMEOUT_SECS
 
 
 @pytest.mark.asyncio

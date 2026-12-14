@@ -13,11 +13,13 @@ from pathlib import Path
 
 import pytest
 from _live_mcp_guard import assert_no_live_attempts
+from df_pytest_child_env import workspace_child_env
 from shared.mcp_session import McpSession
 
-import orchestrator.mcp_lifecycle
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import Scheduler
+
+pytestmark = pytest.mark.medium
 
 _PROMPT_SECS = 5
 _WORKSPACE_PACKAGES = ('shared', 'orchestrator')
@@ -26,8 +28,7 @@ _REAL_CALL = McpSession.call
 
 
 @pytest.fixture
-def bare_scheduler(tmp_path, monkeypatch) -> Scheduler:
-    monkeypatch.setattr(orchestrator.mcp_lifecycle, '_session', None)
+def bare_scheduler(tmp_path) -> Scheduler:
     return Scheduler(OrchestratorConfig(project_root=tmp_path))
 
 
@@ -111,6 +112,7 @@ def test_importing_the_guard_loads_no_workspace_package() -> None:
         capture_output=True,
         text=True,
         timeout=60,
+        env=workspace_child_env(),
     )
     assert child.returncode == 0, child.stderr
 

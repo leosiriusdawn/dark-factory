@@ -58,6 +58,8 @@ import pytest
 from pydantic import ValidationError
 from shared.task_metadata import DoneProvenance
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
 # Repo-relative docs whose done_provenance payload literals are held to the

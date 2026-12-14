@@ -23,6 +23,18 @@ from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
 
 
+def _plain_text_of(path: Path) -> str:
+    """*path*'s UTF-8 text, refusing by path anything a text seed would silently alter."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f'a tree seed carries regular files only: {path}')
+    if path.stat().st_mode & 0o111:
+        raise ValueError(f'a tree seed carries no file modes, so cannot keep {path} executable')
+    try:
+        return path.read_bytes().decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError(f'a tree seed carries UTF-8 text only: {path}') from exc
+
+
 @dataclass(frozen=True)
 class RepoSeed:
     """The initial commit's contents: ``(relative path, text)`` pairs plus a message."""
@@ -38,8 +50,26 @@ class RepoSeed:
             if not path.parts or path.is_absolute() or '..' in path.parts:
                 raise ValueError(f'seed path must stay inside the repo: {relpath!r}')
 
+    @classmethod
+    def from_tree(cls, root: Path, message: str) -> RepoSeed:
+        """Seed every file under *root*; one a text seed cannot carry raises, naming it."""
+        if not root.is_dir():
+            raise ValueError(f'a tree seed needs a directory: {root}')
+        return cls(
+            files=tuple(
+                (path.relative_to(root).as_posix(), _plain_text_of(path))
+                for path in sorted(root.rglob('*'))
+                if path.is_symlink() or not path.is_dir()
+            ),
+            message=message,
+        )
+
 
 README_SEED = RepoSeed(files=(('README.md', '# Test\n'),), message='Initial commit')
+LIB_VARIABLE_SEED = RepoSeed(files=(('lib.py', 'x = 1\n'),), message='Initial')
+LIB_FUNCTION_SEED = RepoSeed(
+    files=(('lib.py', 'def greet(name): return name\n'),), message='Initial commit',
+)
 
 
 def _git_env(cwd: Path) -> dict[str, str]:
@@ -70,9 +100,20 @@ def build_repo(dest: Path, seed: RepoSeed) -> Path:
     for relpath, text in seed.files:
         target = dest / relpath
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
+        target.write_text(text, encoding='utf-8')
     _git(dest, 'add', '-A')
     _git(dest, 'commit', '-m', seed.message)
+    return dest
+
+
+def copy_repo(source: Path, dest: Path) -> Path:
+    """Copy committed repo *source*, untracked files included, into an absent or empty *dest*, refreshing the index so plumbing sees the copy clean; one git spawn."""
+    if dest.exists() and any(dest.iterdir()):
+        raise ValueError(
+            f'refusing to copy {source} into non-empty {dest}: the copy would merge into it'
+        )
+    shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True)
+    _git(dest, 'update-index', '--refresh')
     return dest
 
 
@@ -101,9 +142,7 @@ class RepoTemplates:
         return self._copy_template(dest, seed)
 
     def _copy_template(self, dest: Path, seed: RepoSeed) -> Path:
-        shutil.copytree(self._template(seed), dest, symlinks=True, dirs_exist_ok=True)
-        _git(dest, 'update-index', '--refresh')
-        return dest
+        return copy_repo(self._template(seed), dest)
 
     def _template(self, seed: RepoSeed) -> Path:
         if seed not in self._templates:
@@ -112,6 +151,9 @@ class RepoTemplates:
             self._templates[seed] = build_repo(scratch / 'repo', seed)
         return self._templates[seed]
 
+
+#: The most git processes one seed spawns: a cold template build plus the copy's index refresh, measured by test_git_fixtures.py::test_seed_repo_max_git_spawns_is_the_costliest_seed_path.
+SEED_REPO_MAX_GIT_SPAWNS = 6
 
 _session: RepoTemplates | None = None
 

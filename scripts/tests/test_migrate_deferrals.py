@@ -43,6 +43,8 @@ from shared.task_deferral import (
 )
 from shared.task_statuses import TaskStatus
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 NOW = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
 HUMAN_DECOMPOSED_NOTE = 'human_decomposed: possibly an uncommitted planning birth'
 

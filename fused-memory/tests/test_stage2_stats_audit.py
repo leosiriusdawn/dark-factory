@@ -40,7 +40,8 @@ its confirmed evidence:
    audit conclusion is pinned as executable behaviour below so the prompt's
    description of the framework cannot silently drift back out of sync.
 4. ``memories_written`` — a retired counter (``stats_verifier``) the prompt
-   still asks for. Not load-bearing, no repair path, deliberately untouched.
+   no longer asks for; the verifier still recognises it if a model emits it.
+   Not load-bearing, no repair path, deliberately untouched.
 
 **Fail direction.** Corroboration is fail-CLOSED on the increment (an
 unverifiable record does not count) while remaining fail-SAFE for the stage:
@@ -66,6 +67,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from reconciliation.stage_builders import build_stage
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, StageReport
@@ -168,8 +170,6 @@ def _mock_deps(
     write_journal_mock.get_ops_by_causation = AsyncMock(return_value=list(journal_rows or []))
     journal_mock = MagicMock()
     journal_mock.write_journal = write_journal_mock
-    journal_mock.record_run_session = AsyncMock()
-    journal_mock.clear_run_session = AsyncMock()
     return {
         'memory_service': AsyncMock(),
         'taskmaster': AsyncMock() if taskmaster is None else taskmaster,
@@ -186,9 +186,9 @@ def _make_stage(
     journal_rows: list[dict] | None = None,
     project_id: str = _TEST_PROJECT_ID,
 ) -> TaskKnowledgeSync:
-    return TaskKnowledgeSync(
-        StageId.task_knowledge_sync,
-        **_mock_deps(
+    return build_stage(
+        TaskKnowledgeSync,
+        _mock_deps(
             known_projects=known_projects,
             taskmaster=taskmaster,
             journal_rows=journal_rows,
@@ -1087,8 +1087,7 @@ class TestPostFlightLoudDegradation:
     async def test_no_warning_when_there_is_nothing_to_corroborate(self, caplog):
         """The WARNING fires only when a structurally-valid record failed to
         corroborate — an empty/absent record list is not a degradation."""
-        stage = _make_stage(known_projects=_KNOWN_PROJECTS)
-        stage.taskmaster = None
+        stage = build_stage(TaskKnowledgeSync, _mock_deps(known_projects=_KNOWN_PROJECTS), taskmaster=None)
         report = _make_report({'tasks_created': 0, 'task_created_records': []})
 
         with caplog.at_level(logging.WARNING, logger=_REPAIR_LOGGER):
@@ -1331,7 +1330,7 @@ class TestPostFlightJournalGrounding:
             )
         else:
             journal.write_journal.get_ops_by_causation = AsyncMock(return_value=MagicMock())
-        return TaskKnowledgeSync(StageId.task_knowledge_sync, **deps)
+        return build_stage(TaskKnowledgeSync, deps)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('which', ['no-write-journal', 'read-raises', 'non-list'])

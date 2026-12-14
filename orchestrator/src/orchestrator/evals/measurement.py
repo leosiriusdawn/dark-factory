@@ -11,11 +11,12 @@ import dataclasses
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar
 
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.invocation_outcome import (
     OK,
@@ -31,11 +32,21 @@ if TYPE_CHECKING:
     from shared.cli_invoke import AgentResult
     from shared.usage_gate import UsageGate
 
+    from orchestrator.workflow import FailedInvocation
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
 
 _REASON_CHARS = 80
+
+_EVAL_HARNESS_PROJECT = 'dark_factory'
+"""The eval harness is dark-factory's instrument, so its LLM calls are
+dark-factory sessions whichever repository's fixture they grade. It names the
+same project as dark-factory-orchestrator.yaml's ``fused_memory.project_id``,
+derived from the operational project_root's basename:
+orchestrator/tests/test_eval_spawn_identity.py::test_eval_calls_file_under_the_operational_project_id
+checks it."""
 
 
 class MeasurementStage(StrEnum):
@@ -45,6 +56,21 @@ class MeasurementStage(StrEnum):
     MATCHER = 'matcher'
     ASSESSOR = 'assessor'
     SYNTHESIZER = 'synthesizer'
+    LABEL_PROPOSER = 'label_proposer'
+    WORKFLOW = 'workflow'
+    LANDED_TEST_ADAPTER = 'landed_test_adapter'
+    LANDED_TEST_AUDITOR = 'landed_test_auditor'
+
+
+def _eval_role(stage: MeasurementStage) -> str:
+    return f'eval_{stage.value}'
+
+
+def _eval_spawn_env(stage: MeasurementStage) -> dict[str, str]:
+    return {
+        'CLAUDE_SPAWN_ROLE': _eval_role(stage),
+        'CLAUDE_SPAWN_PROJECT': _EVAL_HARNESS_PROJECT,
+    }
 
 
 class UnmeasuredCause(StrEnum):
@@ -68,6 +94,15 @@ class UnmeasuredRecord(TypedDict):
     stage: str
     cause: str
     reason: str
+
+
+def format_invocation_errors(
+    records: Sequence[UnmeasuredRecord] | None,
+) -> str | None:
+    """*records* on one line as ``stage:cause: reason``, ``'; '``-joined; ``None`` if none."""
+    if not records:
+        return None
+    return '; '.join(f"{r['stage']}:{r['cause']}: {r['reason']}" for r in records)
 
 
 def _require_type(owner: str, field: str, value: object, expected: type) -> None:
@@ -181,6 +216,21 @@ def classify_unmeasured(
     )
 
 
+def workflow_invocation_errors(
+    failures: Iterable[FailedInvocation],
+) -> list[UnmeasuredRecord]:
+    """One record per failed workflow invocation the transport layer refused, in
+    dispatch order; an ordinary content failure yields none."""
+    records: list[UnmeasuredRecord] = []
+    for f in failures:
+        u = classify_unmeasured(f.result, stage=MeasurementStage.WORKFLOW, backend=f.backend)
+        if u is not None:
+            records.append(
+                dataclasses.replace(u, reason=clip_reason(f'{f.role}: {u.reason}')).to_record()
+            )
+    return records
+
+
 def _transport_refusal(
     result: AgentResult, backend: str,
 ) -> tuple[UnmeasuredCause, str] | None:
@@ -231,9 +281,18 @@ async def measured_call(
     with ``ValueError``/``TypeError``/``KeyError``. Never fabricates a value.
     ``cost_usd`` is the spend summed over every attempt. With *usage_gate* the
     call runs through ``invoke_with_cap_retry``, which injects each account's
-    credentials into *invoke_kwargs*. Any other exception propagates.
+    credentials into *invoke_kwargs*. Any other exception propagates. Every
+    call declares the fleet identity ``_eval_spawn_env`` builds for *stage*
+    as ``spawn_env``, because the ``/tmp`` cwd the judges run in names no
+    project; a caller passing its own ``spawn_env`` gets a ``TypeError``.
     """
+    if 'spawn_env' in invoke_kwargs:
+        raise TypeError(
+            'measured_call declares the eval fleet identity itself; got a '
+            f'caller spawn_env={invoke_kwargs["spawn_env"]!r}'
+        )
     name = label or str(stage)
+    spawn_env = _eval_spawn_env(stage)
     spent = 0.0
 
     async def _attempt(**dispatch: Any) -> AgentResult:
@@ -244,10 +303,17 @@ async def measured_call(
 
     try:
         if usage_gate is None:
-            result = await _attempt(backend=backend, **invoke_kwargs)
+            result = await _attempt(
+                backend=backend, spawn_env=spawn_env, **invoke_kwargs,
+            )
         else:
             result = await invoke_with_cap_retry(
                 usage_gate, name, invoke_fn=_attempt, backend=backend,
+                spawn_env=spawn_env,
+                work_class=WorkClass(
+                    kind=WorkKind.BACKGROUND, project_id=_EVAL_HARNESS_PROJECT,
+                    role=_eval_role(stage),
+                ),
                 **invoke_kwargs,
             )
     except AllAccountsCappedException as e:

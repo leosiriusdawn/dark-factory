@@ -76,7 +76,7 @@
     TaskConfigDir construction sites whose transcripts are deliberately not
     archived because they carry no signal worth keeping, namely the two UsageGate
     cap-probe dirs and the legibility SessionRunner dir (the UNARCHIVED_BY_DESIGN
-    rows of shared/tests/config_dir_archival_allowlist.py).
+    rows of tests/repo_guards/config_dir_archival_allowlist.py).
 
 - id: inv12-by-design-session-resume-reasons
   date: 2026-10-19
@@ -179,3 +179,275 @@
     Execution classes other than code_tdd, whose submissions the
     gitignored-deliverable guard does not check
     (fused-memory/src/fused_memory/middleware/gitignored_deliverable_guard.py::_EXEMPT_EXECUTION_CLASSES).
+
+# Task 7136 per-key PINNED_SITES rulings: Leo 2026-11-22, L2 brief item 677=B,
+# esc-7136-6. design-invariants.md is retired rather than ratified (the guard
+# skips the normative doc itself), so it has no row here.
+
+- id: inv12-design-invariants-fixture-corpus
+  date: 2026-11-22
+  source: esc-7136-6
+  covers: >-
+    The docs/legibility/design-invariants-fixtures.md key of
+    tests.repo_guards.test_design_invariants_consistency.PINNED_SITES, kept
+    because a test corpus must name every invariant.
+
+- id: inv12-g7-trigger-shape-fallback
+  date: 2026-11-22
+  source: esc-7136-6
+  covers: >-
+    The skills/prd/references/gates.md key of
+    tests.repo_guards.test_design_invariants_consistency.PINNED_SITES (its G7
+    trigger-shape list only), kept because the file carries its own trigger
+    phrases, which /prd reads cross-project.
+
+- id: inv12-code-quality-invariant-mapping
+  date: 2026-11-22
+  source: esc-7136-6
+  covers: >-
+    The orchestrator/src/orchestrator/agents/code_quality.md key of
+    tests.repo_guards.test_design_invariants_consistency.PINNED_SITES, kept
+    because the invariant-to-heuristic mapping lives nowhere else.
+
+- id: inv12-merge-vocab-operating-docs
+  date: 2026-11-22
+  source: esc-7136-6
+  covers: >-
+    The ARCHITECTURE.md and OPERATIONS.md keys of
+    scripts.tests.test_merge_state_vocabulary_consistency.PINNED_SITES, kept
+    because models read these docs at runtime and cannot import
+    shared/src/shared/merge_state.py, and the vocabulary-consistency test pins
+    their marked lists.
+
+- id: inv12-merge-vocab-skill-runbooks
+  date: 2026-11-22
+  source: esc-7136-6
+  covers: >-
+    The skills/merge-queue/SKILL.md, skills/unblock/SKILL.md,
+    skills/unblock-low-risk/SKILL.md, skills/escalation-watcher/SKILL.md and
+    skills/_shared/merge-status-reasons.md keys of
+    scripts.tests.test_merge_state_vocabulary_consistency.PINNED_SITES, kept
+    because models execute these runbooks at runtime and cannot import
+    shared/src/shared/merge_state.py, and the vocabulary-consistency test pins
+    their marked lists.
+
+# Platform files the access classification table ignores (Leo, 2026-12-08: design record
+# plans/verify-result-cache-prd-a7-stage2-design-record.md 1.3 decision 2, "a closed list of platform
+# files is ignored like the interpreter's own"; A7.3 of plans/verify-result-cache-prd-a7-per-test.md
+# hands the list to leaf O1, with a row per entry).
+
+- id: inv12-platform-bin
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /bin, the system's command directory, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-dev
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /dev, a kernel pseudo-filesystem of device nodes, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-gai-conf
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/gai.conf, the C library's address-sorting configuration for name
+    lookups, which df_access_classes.py::PLATFORM_PATHS ignores with
+    everything beneath it because the toolchain covers it.
+
+- id: inv12-platform-etc-gnutls
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/gnutls, the GnuTLS library's configuration, as /etc/ssl is OpenSSL's,
+    which df_access_classes.py::PLATFORM_PATHS ignores with everything beneath
+    it because the toolchain covers it.
+
+- id: inv12-platform-etc-group
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/group, the host's group database, read by the C library for group
+    names, which df_access_classes.py::PLATFORM_PATHS ignores with everything
+    beneath it because the toolchain covers it.
+
+- id: inv12-platform-etc-host-conf
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/host.conf, the C library's resolver configuration, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-hosts
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/hosts, the host's static table of names and addresses, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-ld-so-cache
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/ld.so.cache, the dynamic loader's cache, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-ld-so-preload
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/ld.so.preload, the dynamic loader's preload list, sibling of its
+    cache, which df_access_classes.py::PLATFORM_PATHS ignores with everything
+    beneath it because the toolchain covers it.
+
+- id: inv12-platform-etc-localtime
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/localtime, the host's time zone, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-mime-types
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/mime.types, the host's table of media types by file extension, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-nsswitch-conf
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/nsswitch.conf, the C library's name-service switch configuration,
+    which df_access_classes.py::PLATFORM_PATHS ignores with everything beneath
+    it because the toolchain covers it.
+
+- id: inv12-platform-etc-os-release
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/os-release, the operating system's identification, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-passwd
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/passwd, the host's account database, read by the C library for user
+    names, which df_access_classes.py::PLATFORM_PATHS ignores with everything
+    beneath it because the toolchain covers it.
+
+- id: inv12-platform-etc-resolv-conf
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/resolv.conf, the resolver's name-server configuration, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-selinux
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/selinux, the security-policy configuration the C library probes,
+    which df_access_classes.py::PLATFORM_PATHS ignores with everything beneath
+    it because the toolchain covers it.
+
+- id: inv12-platform-etc-ssl
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/ssl, the TLS library's certificates and configuration, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-etc-terminfo
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /etc/terminfo, the host's terminal capability database, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-lib
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /lib, the system's shared libraries, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-lib64
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /lib64, the system's 64-bit shared libraries and the dynamic loader, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-proc
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /proc, a kernel pseudo-filesystem of process and system state, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-sbin
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /sbin, the system's administrative command directory, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-sys
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /sys, a kernel pseudo-filesystem of devices and kernel state, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-usr-bin
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /usr/bin, the distribution's command directory, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-usr-lib
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /usr/lib, the distribution's libraries, the interpreters' own included,
+    which df_access_classes.py::PLATFORM_PATHS ignores with everything beneath
+    it because the toolchain covers it.
+
+- id: inv12-platform-usr-sbin
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /usr/sbin, the distribution's administrative command directory, which
+    df_access_classes.py::PLATFORM_PATHS ignores with everything beneath it
+    because the toolchain covers it.
+
+- id: inv12-platform-usr-share
+  date: 2026-12-08
+  source: plans/verify-result-cache-prd-a7-per-test.md
+  covers: >-
+    /usr/share, the distribution's architecture-independent data (locales,
+    time zones, certificates), which df_access_classes.py::PLATFORM_PATHS
+    ignores with everything beneath it because the toolchain covers it.

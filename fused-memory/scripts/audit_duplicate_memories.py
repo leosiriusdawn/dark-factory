@@ -20,9 +20,15 @@ about what a cluster IS -- only about which pairs are candidates.
     dominate this corpus, structurally blind to paraphrase.
   - ANN: each record's OWN stored Qdrant vector (fetched by
     ``scroll_by_metadata(..., with_vectors=True)``) used as the query vector
-    for ``query_points``. Catches same-meaning/different-wording pairs the
+    for ``Mem0Backend.nearest_points``. Catches same-meaning/different-wording pairs the
     lexical scan cannot, at zero embedding API calls and with no second
     metric space.
+
+The adjudicated-ANN detector (``ann_candidate_pairs`` + ``adjudicate_pairs``
++ ``adjudicated_pairs``, task 10243) re-scores cutoff-free ANN candidates
+with an injected slate scorer. It is a LIBRARY path, not wired into
+``build_sweep_plan``, the stdout plan or ``--apply``, so it can never produce
+a delete candidate; ``scripts/measure_duplicate_detector_recall.py`` measures it.
 
 The ANN path is NOT a replacement -- swapping one detector for the other
 would lose signal, so the actioned plan clusters over the UNION and every
@@ -132,19 +138,19 @@ additionally carries ``liveness_snapshot_recurrence_groups``,
 alongside the pre-existing keys, which keep their exact meaning and shape.
 Suppress the artifacts with ``--no-metrics``.
 
-ORDERING NOTE -- scheduling and gate-filing belong to task 3136, not here.
-This script is a detector with a stable CLI and a stable stdout contract;
-3136 owns when it runs and what is done with the report. 3136's timer may
-subsume the eval program's leaf-epsilon invocation, so NEITHER owns the only
-schedule: adding a second trigger here would create a duplicate, and
-assuming 3136 always fires would leave the eval series with holes.
+ORDERING NOTE -- scheduling belongs to the callers, not here. This script
+is a detector with a stable CLI and a stable stdout contract. Task 3136's
+weekly timer drives it through ``scripts/duplicate_cluster_report.py``, once
+per category and with ``--no-metrics``, so the e6 metric series keeps
+``memory_eval_runner`` as its single producer. Do not add a trigger here:
+it would duplicate one of those two schedules.
 
 Structural parallel to ``scripts/audit_duplicate_tasks.py`` (union-find
 near-duplicate clustering + pick_survivor + dry-run/apply split) and the Mem0
 sweep-script family (``scripts/prune_recon_cycle_summaries.py``,
-``scripts/sweep_orphan_flag_markers.py``): enumerate via
-``memory.mem0.scroll_by_metadata``, delete losers via
-``memory.delete_memory`` best-effort.
+``scripts/sweep_orphan_flag_markers.py``): enumerate via the Mem0 backend's
+``scroll_by_metadata``, delete losers via the service's ``delete_memory``
+best-effort, both taken from the one ``MaintenanceStores`` the run opens.
 
 Read-only against the live corpus except for ``--apply`` deletions and the
 artifact directory (memory-eval PRD §7).
@@ -162,6 +168,11 @@ Safety carve-outs:
     (see "Only chain-free evidence may DELETE" above).
   - A cluster whose members all share one ``metadata.topic`` is task 3136's
     Option-C carve-out: an expected shape, never a delete candidate.
+  - In any other cluster, a member carrying a non-empty ``metadata.topic``
+    (a retained Option-C peer) or ``metadata.parent_id`` (an amendment or
+    sighting child) is never a delete candidate either: it is reported in
+    ``retained_members`` and counted in ``retained_carveout`` (see
+    ``split_retained``).
   - Liveness-snapshot recurrence groups are report-only BY CONSTRUCTION --
     they are never added to the delete lists, rather than filtered out of
     them downstream where a later refactor could drop the filter.
@@ -183,28 +194,32 @@ Usage
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
 import argparse
 import asyncio
+import contextlib
 import difflib
 import json
 import logging
+import math
 import re
-import sys
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
 
 from fused_memory.canonical_marker import is_canonical
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.reconciliation.recon_prose_grammar import (
     LIVE_TASK_STATUS_RE,
     POINT_IN_TIME_CHECK_RE,
     TASK_REF_RE,
     # `WIDE_CLAUSE_BOUNDARY_RE` is for ALLOWLISTED consumers only — an AST
-    # scan over `src/` and `scripts/` (tests/test_task_filter.py
+    # scan over `src/` and `scripts/` (tests/test_recon_prose_grammar.py
     # ::test_clause_split_re_has_no_out_of_module_consumers) enforces an
     # explicit allowlist, because the WIDENED splitter is only defensible for
     # callers that fail toward something self-healing. This module qualifies:
@@ -213,9 +228,8 @@ from fused_memory.reconciliation.task_filter import (
     # `test_no_liveness_member_is_ever_a_delete_candidate` and
     # `test_the_apply_gate_is_never_handed_a_liveness_group`) — and the report
     # is regenerated from scratch every run, so an over-long clause costs a
-    # reviewer one glance and is gone next cycle. Same fail-safe direction as
-    # the two soft-block write gates, which is why `STRICT_CLAUSE_BOUNDARY_RE`
-    # is the WRONG constant here: its narrow alphabet is precisely what
+    # reviewer one glance and is gone next cycle. That fail-safe direction is
+    # why `STRICT_CLAUSE_BOUNDARY_RE` is the WRONG constant here: its narrow alphabet is precisely what
     # returned the empty set on all four real records.
     #
     # Report-only bounds what `--apply` can DELETE, not what the metric
@@ -228,7 +242,12 @@ from fused_memory.reconciliation.task_filter import (
     # record's own key — rather than trusting the widened splitter alone.
     WIDE_CLAUSE_BOUNDARY_RE,
 )
+from fused_memory.utils.created_at import parse_created_at
+from fused_memory.utils.mem0_content_keys import mem0_payload_text
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.backends.mem0_client import Mem0Backend
 
 logger = logging.getLogger('audit_duplicate_memories')
 
@@ -416,14 +435,14 @@ def _lexical_pairs_scored(
 
 
 # The live task-table fields a liveness snapshot reports, enumerated ONCE and
-# deliberately the SAME four `task_filter.LIVE_TASK_STATUS_RE` gates on, so
+# deliberately the SAME four `recon_prose_grammar.LIVE_TASK_STATUS_RE` gates on, so
 # "what counts as a live field" keeps one definition shared with the gate that
 # forces these observations into their durable point-in-time form.
 #
 # That alignment is now LOAD-BEARING, not merely tidy: both call sites below
 # prefilter on `LIVE_TASK_STATUS_RE`, which is only semantics-preserving while
 # every name here is one the imported gate also recognises in assignment form.
-# Adding a field here without the matching `task_filter` change would silently
+# Adding a field here without the matching `recon_prose_grammar` change would silently
 # start DROPPING real snapshots rather than counting them — the parametrized
 # premise guard in `TestLivenessDetectorRegexBudget` exists to catch exactly
 # that edit.
@@ -604,12 +623,11 @@ def extract_liveness_snapshot_fact(record: dict) -> str | None:
     Classification requires BOTH markers:
 
     * ``POINT_IN_TIME_CHECK_RE`` — the timestamped "liveness check performed
-      <date>" framing. Requiring it is not incidental: gate 2628
-      (``task_filter.frames_live_task_status_as_current_fact``) BLOCKS the
-      bare current-fact framing in the four gated categories, so every
-      liveness observation written since it landed necessarily carries this
-      framing. Requiring it therefore costs no recall on the corpus this
-      detector sweeps.
+      <date>" framing. Requiring it is not incidental: from task 2628 until
+      task 10087 a reconciliation write gate refused the bare current-fact
+      framing (``recon_prose_grammar.frames_live_task_status_as_current_fact``)
+      in four categories, so the liveness observations written in that window
+      carry this framing.
     * At least one extractable ``<live_field>=<value>`` assignment. A
       ``LIVE_TASK_STATUS_RE`` paraphrase ("actively driven by") names no
       readable fields, so there is no fact to key on.
@@ -655,7 +673,7 @@ def liveness_snapshot_subject_task_ids(record: dict) -> set[str]:
     costs a reviewer one glance, never data.
 
     Every id is coerced to ``str`` and blanks are dropped — the project-wide
-    convention ``memory_service._normalize_task_id_metadata`` enforces at every
+    convention ``memory_metadata_policy.normalize_task_id_metadata`` enforces at every
     write boundary, so an int ``94`` and the string ``'94'`` are one subject
     rather than two. A ``related_task_ids`` that is not a collection degrades
     without raising: a scalar contributes itself, anything else contributes
@@ -774,9 +792,8 @@ def liveness_snapshot_subject_facts(
     unconditional *core_fact* bucket.
 
     The clause-scoped key comes from splitting the content with
-    ``task_filter.WIDE_CLAUSE_BOUNDARY_RE`` and reading each clause's task refs
-    (``TASK_REF_RE``) and ``<field>=<value>`` assignments separately — the
-    technique ``task_filter.find_conflicting_task_status_ids`` uses — unioned
+    ``recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`` and reading each clause's task refs
+    (``TASK_REF_RE``) and ``<field>=<value>`` assignments separately, unioned
     over the clauses that NAME the subject. A clause ``_readable_field_pairs``
     declines contributes nothing rather than a survivors-only fragment: the
     record-level gate has already proved every recognised field in the whole
@@ -854,7 +871,7 @@ def liveness_snapshot_subject_facts(
 # categories (entities_and_relations, temporal_facts, decisions_and_rationale)
 # are deliberately absent: this detector reads the Mem0/Qdrant collection, and
 # a Graphiti edge has no vector here to cluster on.
-_ALL_CATEGORIES: tuple[str, ...] = (
+ALL_CATEGORIES: tuple[str, ...] = (
     'procedural_knowledge',
     'preferences_and_norms',
     'observations_and_summaries',
@@ -889,7 +906,7 @@ _LIVENESS_DISCLOSURE_KEYS: tuple[str, ...] = (
 def find_liveness_snapshot_recurrences(
     memories: list[dict],
     *,
-    categories: Iterable[str] = _ALL_CATEGORIES,
+    categories: Iterable[str] = ALL_CATEGORIES,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Group point-in-time liveness snapshots that re-assert one core FACT.
 
@@ -925,7 +942,7 @@ def find_liveness_snapshot_recurrences(
 
     The core fact is keyed PER SUBJECT by ``liveness_snapshot_subject_facts``,
     which splits the content into clauses with
-    ``task_filter.WIDE_CLAUSE_BOUNDARY_RE`` and adds each subject's own
+    ``recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`` and adds each subject's own
     clause-scoped key beside the whole-record one — but only when BOTH of
     that function's gates hold: the DIVERGENCE gate
     (the record's union key names one field twice) and the FIELD-VOCABULARY
@@ -947,7 +964,7 @@ def find_liveness_snapshot_recurrences(
     (``TestLivenessSubjectFactsIsAdditive``).
 
     Clause scoping was INERT when the detector was first written:
-    ``task_filter``'s clause splitter split on EVERY ``.``, shattering
+    ``recon_prose_grammar``'s clause splitter split on EVERY ``.``, shattering
     ``dark-factory-orchestrator.yaml`` mid-sentence, and the real content
     writes ``task/94``, which ``TASK_REF_RE``'s separator did not match —
     together the EMPTY SET on all four real records. Task 3403 fixed both at
@@ -1274,20 +1291,75 @@ def ann_scores_for_pairs(
     return scores
 
 
+def ann_candidate_pairs(
+    memories: list[dict],
+    neighbors_by_id: dict[Any, list[dict]],
+    *,
+    top_k: int | None,
+) -> tuple[list[tuple[int, int]], dict[str, int]]:
+    """ANN as the candidate GENERATOR for an adjudicator: every hit is a pair.
+
+    No similarity cutoff applies; the disclosure is ``ann_pairs_from_neighbors``'s.
+    """
+    return ann_pairs_from_neighbors(memories, neighbors_by_id, -math.inf, top_k=top_k)
+
+
+SlateScorer = Callable[[str, Sequence[str]], Sequence[float]]
+
+
+def adjudicate_pairs(
+    memories: list[dict],
+    pairs: Iterable[tuple[int, int]],
+    score_slate: SlateScorer,
+) -> dict[tuple[int, int], float]:
+    """Score each canonical pair as the mean of its two directional scores.
+
+    *score_slate* is called once per record, with its partners in index
+    order. A pair with an empty endpoint is never scored and is absent.
+    """
+    texts = [(m.get('content') or '').strip() for m in memories]
+    scorable = {(i, j) for i, j in pairs if texts[i] and texts[j]}
+    partners: dict[int, list[int]] = {}
+    for i, j in scorable:
+        partners.setdefault(i, []).append(j)
+        partners.setdefault(j, []).append(i)
+
+    directional: dict[tuple[int, int], float] = {}
+    for i in sorted(partners):
+        others = sorted(partners[i])
+        scores = score_slate(texts[i], [texts[j] for j in others])
+        if len(scores) != len(others):
+            raise ValueError(
+                f'score_slate returned {len(scores)} scores for memory '
+                f'{memories[i].get("id")!r}, expected {len(others)}',
+            )
+        directional.update(((i, j), float(s)) for j, s in zip(others, scores, strict=True))
+
+    return {
+        (i, j): (directional[(i, j)] + directional[(j, i)]) / 2
+        for i, j in sorted(scorable)
+    }
+
+
+def adjudicated_pairs(
+    scores: Mapping[tuple[int, int], float],
+    threshold: float,
+) -> list[tuple[int, int]]:
+    """The pairs scoring at or above *threshold* (inclusive), sorted."""
+    return sorted(pair for pair, score in scores.items() if score >= threshold)
+
+
 def _created_at_sort_key(created_at: Any) -> tuple[int, float]:
     """Sort key placing parseable ``created_at`` oldest-first, unparseable last.
 
     Returns ``(0, timestamp)`` for a parseable ISO datetime string (so the
     oldest instant sorts first), or ``(1, 0.0)`` for ``None``/unparseable
     values — always after every parseable entry, so a record with no usable
-    timestamp is never mistakenly picked as "the oldest".
+    timestamp is never mistakenly picked as "the oldest". The parse is
+    ``fused_memory.utils.created_at.parse_created_at``'s.
     """
-    if not isinstance(created_at, str) or not created_at:
-        return (1, 0.0)
-    try:
-        return (0, datetime.fromisoformat(created_at).timestamp())
-    except (ValueError, TypeError):
-        return (1, 0.0)
+    moment = parse_created_at(created_at)
+    return (1, 0.0) if moment is None else (0, moment.timestamp())
 
 
 def pick_survivor(group: list[dict]) -> tuple[dict, list[dict]]:
@@ -1348,10 +1420,11 @@ def partition_topic_carveout(
     survivor selection, so carved-out clusters never reach ``pick_survivor``,
     whose contract is untouched. Do NOT re-derive this rule elsewhere.
 
-    The boundary is deliberately narrow: only a FULLY shared, non-empty topic
-    carves out. Differing topics, a partially-missing topic, or an
-    empty-string topic all stay actionable — a cluster is only exempt when
-    every member was deliberately tagged the same way.
+    This is the CLUSTER half of the carve-out: only a FULLY shared, non-empty
+    topic removes a whole cluster from the report. A cluster with differing
+    or partially-missing topics stays actionable and reported, and
+    ``split_retained`` is the per-member half that still keeps each of its
+    stamped (and child) members out of the delete lists.
 
     Note ``metadata.topic`` has zero corpus footprint until 3195/3201 land,
     so this is inert-but-correct today by design: implemented now so it is
@@ -1362,6 +1435,97 @@ def partition_topic_carveout(
     for group in groups:
         (carved_out if _shared_topic(group) else actionable).append(group)
     return actionable, carved_out
+
+
+_RETAINED_CHILD_RECORD = 'child_record'
+_RETAINED_TOPIC_STAMPED = 'topic_stamped'
+_RETENTION_REASONS = (_RETAINED_TOPIC_STAMPED, _RETAINED_CHILD_RECORD)
+
+
+def _retention_reason(record: dict) -> str | None:
+    """Why ``--apply`` may never delete *record*, or None when it may.
+
+    The ONE definition. A record attached to a parent (``metadata.parent_id``,
+    an amendment or sighting child) would be orphaned from its parent's
+    lineage, and a topic-stamped record is a deliberately retained Option-C
+    peer whose siblings need not sit in the same cluster. ``child_record`` is
+    checked first, so a stamped child is reported once.
+    """
+    metadata = record.get('metadata') or {}
+    if metadata.get('parent_id'):
+        return _RETAINED_CHILD_RECORD
+    if metadata.get('topic'):
+        return _RETAINED_TOPIC_STAMPED
+    return None
+
+
+def split_retained(losers: list[dict]) -> tuple[list[dict], list[dict[str, Any]]]:
+    """Split a cluster's *losers* into ``(deletable, retained)``.
+
+    The per-member half of task 3136's carve-out (``partition_topic_carveout``
+    is the whole-cluster half). Retained entries are ``{'id', 'reason'}``
+    with the reason from ``_retention_reason``, in *losers* order.
+    """
+    deletable: list[dict] = []
+    retained: list[dict[str, Any]] = []
+    for loser in losers:
+        reason = _retention_reason(loser)
+        if reason is None:
+            deletable.append(loser)
+        else:
+            retained.append({'id': loser.get('id'), 'reason': reason})
+    return deletable, retained
+
+
+def member_facts(record: dict) -> dict[str, Any]:
+    """The per-member projection the duplicate-cluster report diffs on.
+
+    ``canonical`` is the same strict reading ``pick_survivor`` uses, so the
+    word means one thing across the survivor choice and the report.
+    """
+    metadata = record.get('metadata') or {}
+    return {
+        'id': record.get('id'),
+        'created_at': record.get('created_at'),
+        'topic': metadata.get('topic'),
+        'canonical': is_canonical(metadata),
+        'parent_id': metadata.get('parent_id'),
+        'kind': metadata.get('kind'),
+    }
+
+
+def count_children(
+    memories: Iterable[dict], categories: Iterable[str],
+) -> list[dict[str, Any]]:
+    """Count the records in *categories* per ``(parent_id, kind, category)``.
+
+    Every scanned record counts, clustered or not: after the write-triage
+    flip a re-emission attaches as a sighting child, so its recurrence shows
+    up here rather than as cluster growth. Kind-agnostic by design: the
+    recorded ``metadata.kind`` is the key, so no kind vocabulary is imported.
+    A row ``{parent_id, kind, category, count}`` names the child record's own
+    ``category``, so a consumer can tell which category's sweep counted it.
+    Rows are sorted by ``(-count, str(parent_id), str(kind), str(category))``.
+    """
+    swept = frozenset(categories)
+    counts: dict[tuple[Any, Any, Any], int] = {}
+    for record in memories:
+        category = record.get('category')
+        if category not in swept:
+            continue
+        metadata = record.get('metadata') or {}
+        parent_id = metadata.get('parent_id')
+        if parent_id:
+            key = (parent_id, metadata.get('kind'), category)
+            counts[key] = counts.get(key, 0) + 1
+    rows = [
+        {'parent_id': parent_id, 'kind': kind, 'category': category, 'count': count}
+        for (parent_id, kind, category), count in counts.items()
+    ]
+    rows.sort(key=lambda r: (
+        -r['count'], str(r['parent_id']), str(r['kind']), str(r['category']),
+    ))
+    return rows
 
 
 _MAX_LEXICAL_RATIO_MEMBERS = 40
@@ -1613,13 +1777,14 @@ def build_sweep_plan(
     memories: list[dict],
     threshold: float = 0.85,
     *,
-    categories: Iterable[str] = _ALL_CATEGORIES,
+    categories: Iterable[str] = ALL_CATEGORIES,
     ann_pairs: Iterable[tuple[int, int]] | None = None,
     ann_scores: dict[tuple[int, int], float] | None = None,
     ann_disclosure: dict[str, int] | None = None,
     ann_threshold: float | None = None,
     ann_threshold_by_category: Mapping[str, float] | None = None,
     unevidenced_categories: Iterable[str] = (),
+    scan_coverage: Mapping[str, Mapping[str, int]] | None = None,
 ) -> dict[str, Any]:
     """Orchestrate filtering -> dual-path clustering -> survivor selection -> report.
 
@@ -1662,6 +1827,9 @@ def build_sweep_plan(
             tell which number gated which category. An EMPTY mapping says no
             category was calibrated; ``None`` means the caller ran without
             the ANN path at all.
+        scan_coverage: The caller's per-category scan counts, echoed so a
+            consumer of the stdout plan can tell a truncated scan from a
+            clean one. ``None`` when the caller has none (a pure-core call).
 
     Returns:
         JSON-serialisable plan dict. Pre-existing keys keep their exact
@@ -1672,10 +1840,13 @@ def build_sweep_plan(
         ``found_by`` (``['ann']``, ``['lexical']`` or both),
         ``lexical_clustered``, ``lexical_spanning``, ``ann_clique``,
         ``ann_max_score``, ``lexical_max_ratio``,
-        ``lexical_max_ratio_sampled`` and ``delete_candidate_ids``; the plan
-        additionally carries ``threshold``, ``ann_threshold``,
-        ``ann_disclosure``, ``topic_carveout_clusters`` /
-        ``topic_carveout_groups`` (see ``partition_topic_carveout``),
+        ``lexical_max_ratio_sampled``, ``delete_candidate_ids`` and
+        ``retained_members`` (losers ``split_retained`` keeps out of every
+        delete list, as ``{'id', 'reason'}``); the plan additionally carries
+        ``threshold``, ``ann_threshold``, ``ann_disclosure``,
+        ``topic_carveout_clusters`` / ``topic_carveout_groups`` (see
+        ``partition_topic_carveout``), ``retained_carveout`` (retained losers
+        counted per reason, every reason always present),
         ``apply_delete_candidates`` / ``apply_withheld_clusters`` /
         ``apply_withheld_groups`` (see
         ``restrict_delete_candidates_for_apply``) and ``path_verdicts``
@@ -1691,6 +1862,11 @@ def build_sweep_plan(
         apply gate — it is surfaced for human review and consolidation only.
         Task 3098 authorizes detection of the pattern, not disposition of the
         records that exhibit it.
+
+        Three keys feed task 3136's duplicate-cluster report: each group's
+        ``members`` (one ``member_facts`` row per ``member_ids`` entry, same
+        order), the plan's ``child_counts`` (see ``count_children``) and
+        ``scan_coverage`` (the *scan_coverage* argument echoed, or ``None``).
     """
     near_duplicate_groups: list[dict[str, Any]] = []
     # Mem0/Qdrant point ids can be int or str (ExtendedPointId), so this is
@@ -1699,6 +1875,7 @@ def build_sweep_plan(
     lexical_only = ann_only = both_paths = 0
     clusters_total = 0
     topic_carveout_groups: list[dict[str, Any]] = []
+    retained_carveout = dict.fromkeys(_RETENTION_REASONS, 0)
 
     # Cluster PER CATEGORY. Widening the filter must not merge the corpus: a
     # preference and a procedure that happen to read alike are different
@@ -1804,11 +1981,15 @@ def build_sweep_plan(
             )
 
             survivor, losers = pick_survivor(group)
-            loser_ids = [m.get('id') for m in losers]
+            deletable, retained = split_retained(losers)
+            deletable_ids = [m.get('id') for m in deletable]
+            for entry in retained:
+                retained_carveout[entry['reason']] += 1
             near_duplicate_groups.append({
                 'survivor_id': survivor.get('id'),
                 'survivor_content': survivor.get('content'),
                 'member_ids': [m.get('id') for m in group],
+                'members': [member_facts(m) for m in group],
                 'category': category,
                 'found_by': found_by,
                 'lexical_clustered': bool(group_lexical),
@@ -1820,9 +2001,10 @@ def build_sweep_plan(
                 'ann_max_score': max(scores) if scores else None,
                 'lexical_max_ratio': max_ratio,
                 'lexical_max_ratio_sampled': ratio_sampled,
-                'delete_candidate_ids': loser_ids,
+                'delete_candidate_ids': deletable_ids,
+                'retained_members': retained,
             })
-            delete_candidates.extend(loser_ids)
+            delete_candidates.extend(deletable_ids)
 
     # The THIRD candidate class, run ONCE over the whole list rather than
     # inside the per-category loop above: it does its own
@@ -1859,6 +2041,13 @@ def build_sweep_plan(
         'ann_disclosure': echoed_disclosure,
         'topic_carveout_clusters': len(topic_carveout_groups),
         'topic_carveout_groups': topic_carveout_groups,
+        'retained_carveout': retained_carveout,
+        'child_counts': count_children(memories, categories),
+        'scan_coverage': (
+            {c: dict(stats) for c, stats in scan_coverage.items()}
+            if scan_coverage is not None
+            else None
+        ),
         'liveness_snapshot_recurrence_clusters': len(liveness_groups),
         'liveness_snapshot_recurrence_groups': liveness_groups,
         'liveness_snapshot_disclosure': liveness_disclosure,
@@ -2132,7 +2321,7 @@ def compute_cluster_metrics(
     zero-trial proportion, and emitting 0.0 would assert "0% of this corpus is
     duplicated" about a corpus that contains nothing to measure.
     """
-    from shared.memory_eval_metrics import Metric  # noqa: PLC0415
+    from shared.memory_eval_metrics import Metric
 
     metrics: list[Any] = []
     details: dict[str, Any] = {'categories': {}}
@@ -2315,7 +2504,7 @@ def emit_metrics_artifact(
     Returns:
         ``(metrics_path, report_path, details_path)``.
     """
-    from shared.memory_eval_metrics import (  # noqa: PLC0415
+    from shared.memory_eval_metrics import (
         _atomic_write_text,
         write_metric_series,
     )
@@ -2369,7 +2558,7 @@ def build_metric_series(
     Raises:
         MetricSchemaError: The series is not emittable.
     """
-    from shared.memory_eval_metrics import (  # noqa: PLC0415
+    from shared.memory_eval_metrics import (
         SCHEMA_VERSION,
         Metric,
         MetricSeries,
@@ -2398,21 +2587,12 @@ def build_metric_series(
 # I/O layer: fetch (thin, mock-tested)
 # ---------------------------------------------------------------------------
 
-# Payload keys tried in order when extracting a Mem0 memory's text content
-# from its scroll_by_metadata() 'metadata' payload dict. 'data' is the
-# canonical scroll-payload key (mirrors prune_recon_cycle_summaries.py, which
-# reads only metadata.get('data')) so it is tried first; 'memory' is a
-# search-result-layer key (memory_service.py's MemoryResult.content, built
-# from Mem0's search API, not scroll) that can appear stale on a scroll
-# payload, so it is only a fallback; 'content' is a defensive third fallback.
-_CONTENT_KEYS: tuple[str, ...] = ('data', 'memory', 'content')
-
 
 async def fetch_memories(
-    memory: Any,
+    mem0: Mem0Backend,
     project_id: str,
     *,
-    categories: Iterable[str] = _ALL_CATEGORIES,
+    categories: Iterable[str] = ALL_CATEGORIES,
     scan_limit: int = 5000,
     with_vectors: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]]]:
@@ -2427,12 +2607,14 @@ async def fetch_memories(
     (plus ``'vector'`` when *with_vectors*). The top-level ``'category'`` is
     lifted out of the payload because ``build_sweep_plan`` filters on it —
     without the lift every record would read as category ``None`` and the
-    sweep would be a silent no-op. Content is extracted by trying
-    ``_CONTENT_KEYS`` in order, falling back to ``''``; a record with no
-    extractable content never clusters and is never deleted.
+    sweep would be a silent no-op. Content is extracted by
+    ``fused_memory/utils/mem0_content_keys.py::mem0_payload_text``, falling
+    back to ``''``; a record with no extractable content never clusters and is
+    never deleted.
 
     Args:
-        memory: Live (or mock) MemoryService instance.
+        mem0: Live (or mock) Mem0Backend. Only ``scroll_by_metadata`` is
+            touched.
         project_id: Project scope to scan.
         categories: Categories to enumerate (default: all three Mem0 ones).
         scan_limit: Max points PER CATEGORY.
@@ -2451,7 +2633,7 @@ async def fetch_memories(
             to an empty list (``scroll_by_metadata`` no longer swallows it),
             so a timed-out scan is never mistaken for an empty corpus.
     """
-    from fused_memory.models.scope import Scope  # noqa: PLC0415
+    from fused_memory.models.scope import Scope
 
     scope = Scope(project_id=project_id)
     records: list[dict[str, Any]] = []
@@ -2465,7 +2647,7 @@ async def fetch_memories(
         # that category's counts, so nothing is lost from the disclosure.
         if category in scan_stats:
             continue
-        raw_records = await memory.mem0.scroll_by_metadata(
+        raw_records = await mem0.scroll_by_metadata(
             scope, {'category': category}, limit=scan_limit, with_vectors=with_vectors,
         ) or []
         scan_stats[category] = {
@@ -2474,15 +2656,9 @@ async def fetch_memories(
         }
         for record in raw_records:
             payload = record.get('metadata') or {}
-            content = ''
-            for key in _CONTENT_KEYS:
-                value = payload.get(key)
-                if isinstance(value, str) and value:
-                    content = value
-                    break
             normalized: dict[str, Any] = {
                 'id': record.get('id'),
-                'content': content,
+                'content': mem0_payload_text(payload),
                 'category': payload.get('category'),
                 'created_at': record.get('created_at'),
                 'metadata': payload,
@@ -2495,7 +2671,7 @@ async def fetch_memories(
 
 
 async def fetch_procedural_memories(
-    memory: Any,
+    mem0: Mem0Backend,
     project_id: str,
     scan_limit: int = 5000,
 ) -> list[dict[str, Any]]:
@@ -2511,7 +2687,7 @@ async def fetch_procedural_memories(
     scan stats the truncation guard and the metrics series both need.
     """
     records, _scan_stats = await fetch_memories(
-        memory, project_id,
+        mem0, project_id,
         categories=('procedural_knowledge',),
         scan_limit=scan_limit,
     )
@@ -2575,9 +2751,7 @@ def _project_cutoffs(config: Any, project_id: str | None) -> tuple[dict[str, flo
     return cutoffs, getattr(entry, 'calibration_report_path', None)
 
 
-def _write_triage_cutoffs(
-    memory_service: Any, project_id: str | None = None,
-) -> _CalibrationCutoffs:
+def _write_triage_cutoffs(config: Any, project_id: str | None = None) -> _CalibrationCutoffs:
     """The ONE read of the calibration config, merged for *project_id*.
 
     Both the cutoff resolver and :func:`categories_without_own_cutoff` need
@@ -2585,7 +2759,6 @@ def _write_triage_cutoffs(
     project-over-global merge live here once — the config keeps a single
     reader, and the two consumers can never disagree about what it said.
     """
-    config = getattr(memory_service, 'config', None)
     write_triage = getattr(config, 'write_triage', None)
     raw_t_high = getattr(write_triage, 't_high', None)
     global_map = getattr(write_triage, 't_high_by_category', None)
@@ -2627,7 +2800,9 @@ def categories_without_own_cutoff(
     """
     if _calibrated_float(override) is not None:
         return frozenset(categories)
-    by_category = _write_triage_cutoffs(memory_service, project_id).by_category
+    by_category = _write_triage_cutoffs(
+        getattr(memory_service, 'config', None), project_id,
+    ).by_category
     return frozenset(
         category for category in categories
         if _calibrated_float(by_category.get(category)) is None
@@ -2637,11 +2812,24 @@ def categories_without_own_cutoff(
 def resolve_ann_threshold(
     memory_service: Any,
     override: float | None = None,
-    categories: Iterable[str] = _ALL_CATEGORIES,
+    categories: Iterable[str] = ALL_CATEGORIES,
     *,
     project_id: str | None = None,
 ) -> tuple[dict[str, float], dict[str, int]]:
-    """Resolve the ANN cosine cutoff PER CATEGORY. READ, never invented.
+    """:func:`resolve_ann_cutoffs` over *memory_service*'s ``config``."""
+    return resolve_ann_cutoffs(
+        getattr(memory_service, 'config', None), override, categories, project_id=project_id,
+    )
+
+
+def resolve_ann_cutoffs(
+    config: Any,
+    override: float | None = None,
+    categories: Iterable[str] = ALL_CATEGORIES,
+    *,
+    project_id: str | None = None,
+) -> tuple[dict[str, float], dict[str, int]]:
+    """Resolve the ANN cosine cutoff PER CATEGORY from *config*. READ, never invented.
 
     Every cutoff is a CALIBRATION OUTPUT derived by
     ``scripts/calibrate_write_triage.py`` from measured similarity
@@ -2675,12 +2863,12 @@ def resolve_ann_threshold(
     scalar) is ignored wholesale rather than probed.
 
     Args:
-        memory_service: Live (or mock) MemoryService.
+        config: A FusedMemoryConfig (or a stand-in), read defensively.
         override: Operator-supplied ``--ann-threshold``. Wins when given,
             including over an uncalibrated config.
         categories: The categories actually being swept. Nothing is resolved
             for a category that was not asked for. Defaults to
-            ``_ALL_CATEGORIES``, matching :func:`build_sweep_plan`'s default
+            ``ALL_CATEGORIES``, matching :func:`build_sweep_plan`'s default
             for the same argument — an empty DEFAULT would have silently
             disabled the whole ANN path for an omitting caller, with a
             zero-filled disclosure and no ERROR, which is precisely the
@@ -2709,7 +2897,7 @@ def resolve_ann_threshold(
             {'ann_disabled_uncalibrated': 0, 'ann_pooled_fallback_categories': 0},
         )
 
-    cutoffs = _write_triage_cutoffs(memory_service, project_id)
+    cutoffs = _write_triage_cutoffs(config, project_id)
     raw_t_high, pooled, by_category = cutoffs.raw_t_high, cutoffs.pooled, cutoffs.by_category
     from_project = sorted(cutoffs.project_categories.intersection(swept))
     if from_project:
@@ -2784,7 +2972,7 @@ would be a self-inflicted load spike.
 
 
 async def fetch_ann_neighbors(
-    memory: Any,
+    mem0: Mem0Backend,
     project_id: str,
     records: list[dict[str, Any]],
     *,
@@ -2795,16 +2983,15 @@ async def fetch_ann_neighbors(
 ) -> tuple[dict[Any, list[dict[str, Any]]], dict[str, int]]:
     """ANN neighbours for each record, queried with the record's OWN vector.
 
-    Mirrors ``task_curator.search_corpus``'s ``query_points`` call, retargeted
-    from the curator's own collection to the Mem0 collection. The query vector
+    One ``Mem0Backend.nearest_points`` read per record, the public ANN read
+    over the project's Mem0 collection. The query vector
     is the embedding Mem0 already stored (fetched by
     ``scroll_by_metadata(..., with_vectors=True)``), NOT a freshly-embedded
     string: the detector therefore makes zero embedding API calls at runtime
     and cannot drift into a second metric space.
 
-    The record's CATEGORY is pushed into the query as a payload filter (the
-    same ``Filter``/``FieldCondition``/``MatchValue`` shape
-    ``Mem0Backend.scroll_by_metadata`` and ``count_by_metadata`` build). The
+    The record's CATEGORY is pushed into the query as ``nearest_points``'
+    *category*, which the backend turns into a payload equality filter. The
     collection holds every category, so an unfiltered ``top_k`` could be spent
     entirely on records the per-category sweep will discard — the genuine
     same-category candidates cut off below them would be lost recall the ANN
@@ -2814,7 +3001,7 @@ async def fetch_ann_neighbors(
     unfiltered exactly as before.
 
     Args:
-        memory: Live (or mock) MemoryService instance.
+        mem0: Live (or mock) Mem0Backend. Only ``nearest_points`` is touched.
         project_id: Project scope to query.
         records: Normalised records, each optionally carrying ``'vector'``.
         top_k: Neighbours wanted per record. The query asks for ``top_k + 1``
@@ -2852,9 +3039,7 @@ async def fetch_ann_neighbors(
             for a record that was never asked: the recall lost to missing
             calibration stays a counted number either way.
     """
-    from qdrant_client.http import models as qmodels  # noqa: PLC0415
-
-    from fused_memory.models.scope import Scope  # noqa: PLC0415
+    from fused_memory.models.scope import Scope
 
     neighbors: dict[Any, list[dict[str, Any]]] = {}
     disclosure = dict.fromkeys(_ANN_QUERY_DISCLOSURE_KEYS, 0)
@@ -2882,44 +3067,26 @@ async def fetch_ann_neighbors(
         return neighbors, disclosure
 
     scope = Scope(project_id=project_id)
-    collection_name = scope.mem0_collection_name(memory.config.mem0.collection_prefix)
-    client = await memory.mem0._get_async_qdrant()  # noqa: SLF001
-
-    filter_by_category: dict[Any, Any] = {}
-
-    def _category_filter(category: Any) -> Any:
-        if not category:
-            return None
-        if category not in filter_by_category:
-            filter_by_category[category] = qmodels.Filter(must=[
-                qmodels.FieldCondition(
-                    key='category', match=qmodels.MatchValue(value=category),
-                ),
-            ])
-        return filter_by_category[category]
-
     semaphore = asyncio.Semaphore(concurrency)
 
     async def _query(record: dict[str, Any]) -> tuple[Any, list[dict[str, Any]] | None]:
         record_id = record.get('id')
         async with semaphore:
             try:
-                result = await client.query_points(
-                    collection_name=collection_name,
-                    query=record.get('vector'),
+                hits = await mem0.nearest_points(
+                    scope, record['vector'],
                     limit=top_k + 1,  # +1 absorbs the guaranteed self-hit
                     score_threshold=score_threshold,
-                    query_filter=_category_filter(record.get('category')),
-                    with_payload=False,
+                    category=record.get('category') or None,
                 )
             except Exception as exc:
                 # Per-record, so one bad point is counted rather than fatal.
                 logger.error('ANN query failed for memory %s: %s', record_id, exc)
                 return record_id, None
         return record_id, [
-            {'id': point.id, 'score': point.score}
-            for point in result.points
-            if point.id != record_id
+            {'id': point_id, 'score': score}
+            for point_id, score in hits
+            if point_id != str(record_id)
         ]
 
     # gather preserves argument order, so `neighbors` is populated in input
@@ -3021,12 +3188,12 @@ async def _run(args: argparse.Namespace) -> int:
         level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
     )
 
-    import os  # noqa: PLC0415
+    import os
 
-    from shared.memory_eval_metrics import run_stamp  # noqa: PLC0415
+    from shared.memory_eval_metrics import run_stamp
 
-    import fused_memory.config.schema as _schema  # noqa: PLC0415
-    import fused_memory.services.memory_service as _service  # noqa: PLC0415
+    import fused_memory.config.schema as _schema
+    from fused_memory.maintenance._utils import maintenance_stores
 
     if args.config:
         os.environ['CONFIG_PATH'] = str(args.config)
@@ -3034,14 +3201,14 @@ async def _run(args: argparse.Namespace) -> int:
     # Fail-CLOSED capability preflight, one probe per run, BEFORE anything.
     #
     # Why THIS line specifically. It sits before ``MemoryService`` is
-    # constructed and before ``memory.initialize()``, so a refused --apply
+    # constructed and before the service's ``initialize()``, so a refused --apply
     # never opens a client at all -- which is also why it stays OUTSIDE the
-    # ``try:`` below with its ``finally: await memory.close()``. Guarding
-    # inside would entangle the refusal with the teardown of a service that
-    # was never initialized. It likewise precedes the whole scan:
+    # ``maintenance_stores`` entry below. Guarding inside would entangle the
+    # refusal with the teardown of a service that was never initialized. It
+    # likewise precedes the whole scan:
     # ``fetch_memories``' per-category ``scroll_by_metadata`` with
     # ``with_vectors=True``, ``fetch_ann_neighbors``' per-record
-    # ``query_points`` fan-out, clustering, metrics, and the artifact write.
+    # ``nearest_points`` fan-out, clustering, metrics, and the artifact write.
     #
     # Why run-wide rather than per-record: the delete loop in
     # ``apply_deletions`` wraps each ``memory.delete_memory`` in an
@@ -3084,10 +3251,9 @@ async def _run(args: argparse.Namespace) -> int:
     stamp = run_stamp()
 
     config = _schema.FusedMemoryConfig()
-    memory = _service.MemoryService(config)
-    try:
+    async with contextlib.AsyncExitStack() as stack:
         try:
-            await memory.initialize()
+            stores = await stack.enter_async_context(maintenance_stores(config=config))
         except OSError as exc:
             logger.error(
                 'ABORT: the memory store could not be opened (%s): %s',
@@ -3099,7 +3265,7 @@ async def _run(args: argparse.Namespace) -> int:
         # calibrated: the ANN path is disabled and counted, never run against
         # a guessed threshold.
         ann_thresholds, disclosures = resolve_ann_threshold(
-            memory, args.ann_threshold, categories, project_id=args.project_id,
+            stores.service, args.ann_threshold, categories, project_id=args.project_id,
         )
         # Floor pushed down to Qdrant: the MIN of the resolved cutoffs cannot
         # drop a candidate any category would have accepted (every cutoff is
@@ -3108,7 +3274,7 @@ async def _run(args: argparse.Namespace) -> int:
         ann_threshold = min(ann_thresholds.values()) if ann_thresholds else None
 
         records, scan_stats = await fetch_memories(
-            memory, args.project_id, categories=categories,
+            stores.mem0, args.project_id, categories=categories,
             scan_limit=args.scan_limit, with_vectors=ann_threshold is not None,
         )
         logger.info(
@@ -3119,7 +3285,7 @@ async def _run(args: argparse.Namespace) -> int:
         ann_scores: dict[tuple[int, int], float] = {}
         if ann_threshold is not None:
             neighbors, query_disclosure = await fetch_ann_neighbors(
-                memory, args.project_id, records,
+                stores.mem0, args.project_id, records,
                 top_k=args.ann_top_k, score_threshold=ann_threshold,
                 # The same mapping that gates the pairs below. A record in a
                 # category it does not cover is never queried: its hits could
@@ -3151,8 +3317,11 @@ async def _run(args: argparse.Namespace) -> int:
             # an operator number gates every category, so it is what makes
             # them un-evidenced. One value, one story.
             unevidenced_categories=categories_without_own_cutoff(
-                memory, categories, args.ann_threshold, project_id=args.project_id,
+                stores.service, categories, args.ann_threshold, project_id=args.project_id,
             ),
+            scan_coverage={
+                c: {**scan_stats[c], 'scan_limit': args.scan_limit} for c in categories
+            },
         )
         # stdout is task 3136's report contract — unchanged shape, one JSON doc.
         # A failed stdout stops the run before any side effect.
@@ -3245,7 +3414,7 @@ async def _run(args: argparse.Namespace) -> int:
             return EXIT_RUN_FAILED
 
         result = await apply_deletions(
-            memory, args.project_id, plan, dry_run=False,
+            stores.service, args.project_id, plan, dry_run=False,
             candidates=apply_candidates,
         )
         logger.info(
@@ -3253,8 +3422,6 @@ async def _run(args: argparse.Namespace) -> int:
             result['deleted'], len(apply_candidates), result['delete_errors'],
         )
         return EXIT_RUN_FAILED if result['delete_errors'] > 0 else 0
-    finally:
-        await memory.close()
 
 
 _DEFAULT_METRICS_ROOT = str(Path(__file__).resolve().parent.parent / 'data' / 'memory-evals')
@@ -3265,7 +3432,7 @@ relative default would scatter artifacts wherever the scheduler happened to
 start — invisible to the limits evaluator, which scans one root.
 """
 
-_DEFAULT_ANN_TOP_K = 10
+DEFAULT_ANN_TOP_K = 10
 """Neighbours requested per record.
 
 A resource knob, not a similarity threshold: it trades query cost against
@@ -3275,7 +3442,7 @@ never set here — see :func:`resolve_ann_threshold`.
 """
 
 
-def _build_parser() -> LoudArgumentParser:
+def build_parser() -> LoudArgumentParser:
     """The CLI surface. Every flag added after the first release is optional.
 
     ``--project-id X`` and ``--project-id X --apply`` — the invocation task
@@ -3305,16 +3472,16 @@ def _build_parser() -> LoudArgumentParser:
         help='Path to fused-memory config file (sets CONFIG_PATH env var)',
     )
     parser.add_argument(
-        '--categories', nargs='+', default=list(_ALL_CATEGORIES),
-        choices=list(_ALL_CATEGORIES),
-        help=f'Mem0 categories to sweep (default: {" ".join(_ALL_CATEGORIES)}). '
+        '--categories', nargs='+', default=list(ALL_CATEGORIES),
+        choices=list(ALL_CATEGORIES),
+        help=f'Mem0 categories to sweep (default: {" ".join(ALL_CATEGORIES)}). '
              'Only Mem0-backed categories are accepted; a Graphiti-backed or '
              'unknown name is rejected at parse time rather than silently '
              'scrolling an empty corpus and reporting a clean sweep.',
     )
     parser.add_argument(
-        '--ann-top-k', dest='ann_top_k', type=int, default=_DEFAULT_ANN_TOP_K,
-        help=f'ANN neighbours per record (default: {_DEFAULT_ANN_TOP_K}). '
+        '--ann-top-k', dest='ann_top_k', type=int, default=DEFAULT_ANN_TOP_K,
+        help=f'ANN neighbours per record (default: {DEFAULT_ANN_TOP_K}). '
              'Saturation is reported as top_k_saturated.',
     )
     parser.add_argument(
@@ -3337,8 +3504,12 @@ def _build_parser() -> LoudArgumentParser:
     return parser
 
 
+# fused-memory/tests/test_memory_eval_runner.py::_PRODUCER_CLI names the parser privately.
+_build_parser = build_parser
+
+
 def main() -> int:
-    args = _build_parser().parse_args()
+    args = build_parser().parse_args()
     return asyncio.run(_run(args))
 
 

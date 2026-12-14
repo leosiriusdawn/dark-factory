@@ -43,8 +43,8 @@ import pytest
 
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import (
-    _OUTCOME_ALLOWED,
     TRANSITIONS,
+    WORKFLOW_OUTCOMES,
     ActorClass,
     derive_actor_class,
     is_legal_transition,
@@ -312,7 +312,7 @@ _CORE_UNION_PAIRS = [
         'Table B park harness.py::Harness._action_teardown_and_set_status / escalation/src/escalation/server.py::release_workflow',
     ),
     (TaskStatus.MERGE_DEFERRED, TaskStatus.BLOCKED, 'block: train failer workflow.py::TaskWorkflow._attribute_train_failure'),
-    (TaskStatus.DEFERRED, TaskStatus.BLOCKED, 'block: recon targeted.py::TargetedReconciler._sweep_block_orphan'),
+    (TaskStatus.DEFERRED, TaskStatus.BLOCKED, 'block: recon block cancel_backstop.py::CancelBackstop._block'),
     (
         TaskStatus.PENDING,
         TaskStatus.BLOCKED,
@@ -323,12 +323,12 @@ _CORE_UNION_PAIRS = [
     # cancel
     (TaskStatus.IN_PROGRESS, TaskStatus.CANCELLED, 'cancel: abandon harness.py::Harness._action_teardown_and_set_status'),
     (TaskStatus.BLOCKED, TaskStatus.CANCELLED, 'cancel: abandon harness.py::Harness._action_teardown_and_set_status'),
-    (TaskStatus.DEFERRED, TaskStatus.CANCELLED, 'cancel: recon targeted.py::TargetedReconciler._sweep_cancel_orphan'),
+    (TaskStatus.DEFERRED, TaskStatus.CANCELLED, 'cancel: recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor'),
     (
         TaskStatus.MERGE_DEFERRED,
         TaskStatus.CANCELLED,
         'cancel: W9-θ cancel-of-parked-train-member workflow.py::TaskWorkflow._finalise_cancellation; '
-        'recon targeted.py::TargetedReconciler._sweep_cancel_orphan',
+        'recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor',
     ),
 ]
 
@@ -520,12 +520,15 @@ class TestOutcomeAllowsStatus:
         assert outcome_allows_status(stub, 'done') is True
 
     def test_recognized_outcome_keys_match_mirrored_workflow_outcomes(self):
-        # Internal consistency only: pins the module's _OUTCOME_ALLOWED keys
+        # Internal consistency only: pins the module's WORKFLOW_OUTCOMES
         # against this test's own _WORKFLOW_OUTCOME_VALUES mirror. Both are
         # hand-maintained copies of orchestrator.workflow.WorkflowOutcome, so
         # this catches module-vs-test drift, not drift from the real enum
         # (shared/ cannot import orchestrator to check that directly).
-        assert set(_OUTCOME_ALLOWED.keys()) == _WORKFLOW_OUTCOME_VALUES
+        assert WORKFLOW_OUTCOMES == _WORKFLOW_OUTCOME_VALUES
+
+    def test_workflow_outcomes_is_a_frozenset(self):
+        assert isinstance(WORKFLOW_OUTCOMES, frozenset)
 
     def test_unknown_outcome_raises(self):
         with pytest.raises(ValueError):
@@ -547,11 +550,12 @@ _EXPECTED_PUBLIC_API = {
     'TRANSITIONS',
     'is_legal_transition',
     'outcome_allows_status',
+    'WORKFLOW_OUTCOMES',
 }
 
 
 class TestModuleContract:
-    def test_all_is_exactly_the_five_names(self):
+    def test_all_is_exactly_the_public_api(self):
         import shared.task_transitions as tt
 
         assert hasattr(tt, '__all__')

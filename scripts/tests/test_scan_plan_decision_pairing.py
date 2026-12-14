@@ -69,13 +69,16 @@ from scan_plan_decision_pairing import (
     scan_plan_file,
     scan_tree,
 )
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # Resolvable only AFTER the import above: the scanner module carries the
 # shared/src bootstrap (its lines 94-101), and this file deliberately reaches
 # through it rather than re-spelling that path. ``detect`` is imported for ONE
 # purpose — the non-circular control asserting the self-name specimen is
 # invisible to the BLANKET predicate — never as the thing under test.
-from shared.toolcall_markup import detect  # noqa: E402
+from shared.toolcall_markup import detect
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Specimens, paraphrased from live victim plans (task ids named per specimen).

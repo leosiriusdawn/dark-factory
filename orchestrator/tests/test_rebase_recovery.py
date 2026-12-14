@@ -54,6 +54,8 @@ from orchestrator import rebase_recovery
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixture scaffolding
 # ---------------------------------------------------------------------------
@@ -1445,11 +1447,11 @@ class TestGitOpsGuardedAbort:
         repo, conflict_id = build_mid_rebase_repo(tmp_path)
         _make_dangling(repo, conflict_id)
 
-        rc, _, err = await rebase_recovery.guarded_abort(
+        outcome = await rebase_recovery.guarded_abort(
             'rebase', repo, _isolated_run,
         )
 
-        assert rc == 0, err
+        assert outcome.rc == 0, outcome.stderr
         assert not (repo / '.git' / 'rebase-merge').exists()
         assert _git_ok(repo, 'status', '--porcelain') == ''
         backups = _specimens(repo / '.git')
@@ -1602,11 +1604,15 @@ class TestGuardedAbortLogsOnlyAWedgedFailure:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
-            rc, _, _ = await rebase_recovery.guarded_abort(
+            outcome = await rebase_recovery.guarded_abort(
                 'rebase', repo, _failing_run(),
             )
 
-        assert rc == 128
+        assert outcome.rc == 128
+        assert outcome.wedged is True
+        assert outcome.stderr == 'fatal: No rebase in progress?'
+        assert outcome.verb == 'rebase'
+        assert outcome.worktree == repo
         logged = '\n'.join(r.getMessage() for r in caplog.records)
         assert 'STILL THERE' in logged, logged
         assert '128' in logged, logged
@@ -1623,14 +1629,104 @@ class TestGuardedAbortLogsOnlyAWedgedFailure:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
-            rc, _, _ = await rebase_recovery.guarded_abort(
+            outcome = await rebase_recovery.guarded_abort(
                 'rebase', repo, _failing_run(),
             )
 
-        assert rc == 128, 'the failure still reaches the caller unchanged'
+        assert outcome.rc == 128, 'the failure still reaches the caller unchanged'
         assert [r.getMessage() for r in caplog.records] == [], (
             'an abort that found nothing to abort is not a wedged worktree'
         )
+        assert outcome.wedged is False
+
+    async def test_a_successful_abort_is_not_wedged(self, tmp_path: Path) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+
+        outcome = await rebase_recovery.guarded_abort('rebase', repo, _isolated_run)
+
+        assert outcome.rc == 0, outcome.stderr
+        assert outcome.wedged is False
+
+    async def test_another_operations_marker_does_not_wedge_a_rebase_abort(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+        _git_ok(repo, *rebase_recovery.RECOVERY_GIT[1:], 'rebase', '--abort')
+        _git_ok(repo, 'update-ref', 'CHERRY_PICK_HEAD', 'HEAD')
+        assert (repo / '.git' / 'CHERRY_PICK_HEAD').exists()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
+            outcome = await rebase_recovery.guarded_abort(
+                'rebase', repo, _failing_run(),
+            )
+
+        assert outcome.wedged is False
+        assert [r.getMessage() for r in caplog.records] == []
+
+    async def test_a_failed_merge_abort_over_a_live_merge_is_wedged(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+        _git_ok(repo, *rebase_recovery.RECOVERY_GIT[1:], 'rebase', '--abort')
+        _git_ok(repo, 'update-ref', 'MERGE_HEAD', 'HEAD')
+
+        outcome = await rebase_recovery.guarded_abort('merge', repo, _failing_run())
+
+        assert outcome.wedged is True
+
+
+def _wedged_outcome(worktree: Path) -> rebase_recovery.AbortOutcome:
+    return rebase_recovery.AbortOutcome(
+        verb='rebase', worktree=worktree, rc=128, stdout='',
+        stderr='fatal: Unable to create index.lock', wedged=True,
+    )
+
+
+class TestAbortOutcomeAndWedgedWorktreeError:
+    """A wedged abort is a value with one invariant, and an error that names the way out."""
+
+    def test_a_successful_abort_cannot_be_wedged(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            rebase_recovery.AbortOutcome(
+                verb='rebase', worktree=tmp_path, rc=0, stdout='', stderr='',
+                wedged=True,
+            )
+
+        assert 'rc 0' in str(excinfo.value)
+        assert str(tmp_path) in str(excinfo.value)
+
+    def test_the_error_names_the_worktree_the_failure_and_the_remedy(
+        self, tmp_path: Path,
+    ) -> None:
+        outcome = _wedged_outcome(tmp_path)
+
+        error = rebase_recovery.WedgedWorktreeError(outcome)
+
+        assert error.outcome is outcome
+        message = str(error)
+        assert str(tmp_path) in message
+        assert '128' in message
+        assert 'fatal: Unable to create index.lock' in message
+        assert rebase_recovery.abort_recovery_hint(tmp_path) in message
+
+    def test_the_recovery_hint_names_the_preflight_and_the_guarded_abort(
+        self, tmp_path: Path,
+    ) -> None:
+        hint = rebase_recovery.abort_recovery_hint(tmp_path)
+
+        assert (
+            f'python -m orchestrator.rebase_recovery preflight --worktree {tmp_path}'
+        ) in hint
+        assert '-c rerere.enabled=false rebase --abort' in hint
+
+    def test_a_clean_outcome_is_not_a_wedged_worktree(self, tmp_path: Path) -> None:
+        clean = rebase_recovery.AbortOutcome(
+            verb='rebase', worktree=tmp_path, rc=128, stdout='',
+            stderr='fatal: No rebase in progress?', wedged=False,
+        )
+
+        with pytest.raises(ValueError):
+            rebase_recovery.WedgedWorktreeError(clean)
 
 
 class TestGitOpsAbortUniformity:
@@ -1674,6 +1770,84 @@ class TestGitOpsAbortUniformity:
             and node.func.attr == 'guarded_abort'
         ]
         assert len(routed) >= 4, [node.lineno for node in routed]
+
+
+def _build_conflict_free_branch(root: Path) -> Path:
+    """An isolated repo checked out on ``side``, which rebases onto main cleanly."""
+    repo = _build_conflicting_branches(root, 'repo')
+    _git_ok(repo, 'checkout', '-qb', 'side', 'main~1')
+    (repo / 'g.txt').write_text('side\n')
+    _git_ok(repo, 'add', 'g.txt')
+    _git_ok(repo, 'commit', '-qm', 'side edit')
+    return repo
+
+
+@pytest.mark.asyncio
+class TestGuardedRebase:
+    """Every rebase spawn runs the preflight first and carries the rerere-off prefix."""
+
+    async def test_the_rebase_carries_the_rerere_disabling_prefix(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        recorded: list[list[str]] = []
+
+        await rebase_recovery.guarded_rebase(
+            _recording_run(recorded), repo, '--onto', 'main', 'base',
+        )
+
+        assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', '--onto', 'main', 'base']]
+        assert recorded[0].index('rerere.enabled=false') < recorded[0].index('rebase')
+
+    async def test_the_preflight_runs_BEFORE_the_rebase(self, tmp_path: Path) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        observed: list[str] = []
+        real_preflight = rebase_recovery.preflight_rebase_recovery
+
+        def spy_preflight(worktree, **kwargs):
+            observed.append('preflight')
+            return real_preflight(worktree, **kwargs)
+
+        async def spy_run(cmd, cwd=None, **kwargs):
+            observed.append('rebase')
+            return 0, '', ''
+
+        with patch.object(
+            rebase_recovery, 'preflight_rebase_recovery', side_effect=spy_preflight,
+        ):
+            await rebase_recovery.guarded_rebase(spy_run, repo, 'main')
+
+        assert observed == ['preflight', 'rebase']
+
+    async def test_an_abandoned_index_lock_is_swept_before_the_rebase(
+        self, tmp_path: Path,
+    ) -> None:
+        """Measured on git 2.43: without the sweep this rebase exits 1 with
+        'Unable to create ... index.lock' before any rebase state exists."""
+        repo = _build_conflict_free_branch(tmp_path)
+        lock = _plant_lock(repo / '.git', 'index.lock', age_seconds=_STALE * 2)
+
+        rc, _, err = await rebase_recovery.guarded_rebase(_isolated_run, repo, 'main')
+
+        assert rc == 0, err
+        assert not lock.exists()
+
+    async def test_a_held_lock_is_logged_and_the_rebase_still_runs(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        lock = _plant_lock(repo / '.git', 'MERGE_RR.lock', age_seconds=_STALE * 2)
+        recorded: list[list[str]] = []
+
+        with lock.open('a'), caplog.at_level(
+            logging.WARNING, logger='orchestrator.rebase_recovery',
+        ):
+            await rebase_recovery.guarded_rebase(_recording_run(recorded), repo, 'main')
+
+        logged = '\n'.join(r.getMessage() for r in caplog.records)
+        assert str(os.getpid()) in logged, logged
+        assert str(lock) in logged, logged
+        assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', 'main']]
 
 
 # ---------------------------------------------------------------------------
@@ -1818,11 +1992,11 @@ class TestQuarantineFailureDoesNotSwallowTheAbort:
         )
         recorded: list[list[str]] = []
 
-        rc, _, _ = await rebase_recovery.guarded_abort(
+        outcome = await rebase_recovery.guarded_abort(
             'rebase', repo, _recording_run(recorded),
         )
 
-        assert rc == 0
+        assert outcome.rc == 0
         assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', '--abort']]
         assert recorded[0].index('rerere.enabled=false') < recorded[0].index('rebase')
         assert merge_rr.read_bytes() == original
@@ -2288,3 +2462,238 @@ class TestPreflightCli:
         assert payload['merge_rr_backup'] is not None, 'MERGE_RR was still repaired'
         assert payload['verdict'] == rebase_recovery.VERDICT_BLOCKED
         assert str(os.getpid()) in ' '.join(payload['unrepaired'])
+
+
+# ---------------------------------------------------------------------------
+# A prior occupant's interrupted operation is moved aside (task 10991)
+# ---------------------------------------------------------------------------
+
+def _build_clean_linked_worktree(root: Path) -> tuple[Path, Path]:
+    """A linked worktree on ``feature`` with no interrupted operation at all."""
+    repo = _build_conflicting_branches(root, 'repo')
+    linked = root / 'linked'
+    _git_ok(repo, 'worktree', 'add', '-q', str(linked), 'feature')
+    return repo, linked
+
+
+def _operation_specimens_dir(repo: Path) -> Path:
+    return repo / '.git' / 'interrupted-operation-specimens'
+
+
+def _plant_merge_head(git_dir: Path, linked: Path, message: str) -> str:
+    head = _git_ok(linked, 'rev-parse', 'HEAD').strip()
+    (git_dir / 'MERGE_HEAD').write_text(f'{head}\n')
+    (git_dir / 'MERGE_MSG').write_text(f'{message}\n')
+    return head
+
+
+class _FrozenClock(datetime):
+    """Every quarantine in a case lands in the SAME second."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return _NOW
+
+
+class TestQuarantineInterruptedOperation:
+    """A lane's previous occupant can leave a rebase or merge half-done.
+
+    reify's _lane-20 handed task/10089 a lane whose rebase-merge/ still named
+    task/9844, and the next defensive abort reset task/9844 to its orig-head and
+    checked it out.  Moving the state aside changes no ref, HEAD, index or tree,
+    and the specimen keeps the evidence of whose operation it was.
+    """
+
+    def test_a_mid_rebase_linked_worktree_is_moved_aside_without_moving_a_ref(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        repo, linked, _ = build_linked_mid_rebase_worktree(tmp_path)
+        git_dir = repo / '.git' / 'worktrees' / 'linked'
+        feature_before = _git_ok(repo, 'rev-parse', 'refs/heads/feature')
+        head_file_before = (git_dir / 'HEAD').read_bytes()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
+            specimen = rebase_recovery.quarantine_interrupted_operation(linked)
+
+        assert specimen is not None
+        assert specimen.parent.resolve() == _operation_specimens_dir(repo).resolve()
+        assert specimen.name.startswith('linked')
+        assert not (git_dir / 'rebase-merge').exists()
+        assert (specimen / 'rebase-merge' / 'head-name').read_text().strip() == (
+            'refs/heads/feature'
+        )
+        assert _git_ok(repo, 'rev-parse', 'refs/heads/feature') == feature_before
+        assert (git_dir / 'HEAD').read_bytes() == head_file_before
+        assert (git_dir / 'MERGE_RR').exists(), 'rerere state stays with the preflight'
+        assert not (specimen / 'MERGE_RR').exists()
+        logged = '\n'.join(r.getMessage() for r in caplog.records)
+        assert str(specimen) in logged, logged
+        assert 'refs/heads/feature' in logged, logged
+
+    def test_a_merge_head_and_its_message_move_into_one_specimen(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, linked = _build_clean_linked_worktree(tmp_path)
+        git_dir = repo / '.git' / 'worktrees' / 'linked'
+        head = _plant_merge_head(git_dir, linked, 'prior occupant merge')
+
+        specimen = rebase_recovery.quarantine_interrupted_operation(linked)
+
+        assert specimen is not None
+        assert (specimen / 'MERGE_HEAD').read_text().strip() == head
+        assert (specimen / 'MERGE_MSG').read_text().strip() == 'prior occupant merge'
+        assert not (git_dir / 'MERGE_HEAD').exists()
+        assert not (git_dir / 'MERGE_MSG').exists()
+
+    def test_a_worktree_with_nothing_interrupted_is_left_alone(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, linked = _build_clean_linked_worktree(tmp_path)
+
+        assert rebase_recovery.quarantine_interrupted_operation(linked) is None
+        assert not _operation_specimens_dir(repo).exists()
+
+    def test_two_quarantines_in_the_same_second_keep_both_specimens(
+        self, tmp_path: Path, monkeypatch,
+    ) -> None:
+        repo, linked = _build_clean_linked_worktree(tmp_path)
+        git_dir = repo / '.git' / 'worktrees' / 'linked'
+        monkeypatch.setattr(rebase_recovery, 'datetime', _FrozenClock)
+
+        _plant_merge_head(git_dir, linked, 'first')
+        first = rebase_recovery.quarantine_interrupted_operation(linked)
+        _plant_merge_head(git_dir, linked, 'second')
+        second = rebase_recovery.quarantine_interrupted_operation(linked)
+
+        assert first is not None and second is not None
+        assert first != second
+        assert (first / 'MERGE_MSG').read_text().strip() == 'first'
+        assert (second / 'MERGE_MSG').read_text().strip() == 'second'
+
+    @pytest.mark.parametrize(
+        'make_worktree',
+        (vanished_worktree, worktree_is_a_file, git_probe_times_out),
+        ids=lambda f: f.__name__,
+    )
+    def test_no_hostile_state_makes_it_raise(
+        self, make_worktree, tmp_path: Path, monkeypatch,
+    ) -> None:
+        worktree = make_worktree(tmp_path, monkeypatch)
+
+        assert rebase_recovery.quarantine_interrupted_operation(worktree) is None
+
+    @pytest.mark.parametrize(
+        'make_worktree',
+        (vanished_worktree, worktree_is_a_file, git_probe_times_out),
+        ids=lambda f: f.__name__,
+    )
+    def test_no_hostile_state_makes_a_specimen_claim_raise(
+        self, make_worktree, tmp_path: Path, monkeypatch,
+    ) -> None:
+        worktree = make_worktree(tmp_path, monkeypatch)
+
+        assert rebase_recovery.claim_specimen_dir(worktree) is None
+
+
+def _move_branch_to_a_new_commit(repo: Path, branch: str) -> str:
+    """Advance *branch* by one commit without touching any worktree."""
+    moved = _git_ok(
+        repo, 'commit-tree', f'{branch}^{{tree}}', '-p', branch, '-m', 'moved on',
+    ).strip()
+    _git_ok(repo, 'update-ref', f'refs/heads/{branch}', moved)
+    return moved
+
+
+@pytest.mark.asyncio
+class TestRebaseOntoMainNeverAbortsARebaseItDidNotStart:
+    """An abort resets the rebase's head-name to orig-head and checks it out.
+
+    That is the right undo for a rebase this call started, and the incident's
+    damage for one it did not: on reify's _lane-20, task/10089's resume aborted
+    task/9844's abandoned rebase, which reset task/9844 to its orig-head.
+    """
+
+    async def test_a_stale_rebase_under_an_attached_head_is_moved_aside(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, linked, _ = build_linked_mid_rebase_worktree(tmp_path)
+        moved = _move_branch_to_a_new_commit(repo, 'feature')
+        _git_ok(linked, 'checkout', '-f', '-b', 'victim', 'main')
+        (linked / 'victim.txt').write_text('victim work\n')
+        _git_ok(linked, 'add', 'victim.txt')
+        _git_ok(linked, 'commit', '-qm', 'victim work')
+        ops = _make_git_ops(repo)
+
+        with _guard_spy() as recorded:
+            landed = await ops.rebase_onto_main(linked)
+
+        assert landed is True
+        assert _git_ok(repo, 'rev-parse', 'refs/heads/feature').strip() == moved
+        assert _git_ok(linked, 'symbolic-ref', 'HEAD').strip() == 'refs/heads/victim'
+        assert _git(linked, 'merge-base', '--is-ancestor', 'main', 'victim').returncode == 0
+        rebase_state = Path(
+            _git_ok(linked, 'rev-parse', '--path-format=absolute',
+                    '--git-path', 'rebase-merge').strip(),
+        )
+        assert not rebase_state.exists()
+        assert list(_operation_specimens_dir(repo).iterdir())
+        assert recorded == []
+
+    async def test_a_rebase_still_owning_a_detached_head_is_refused_not_aborted(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, linked, _ = build_linked_mid_rebase_worktree(tmp_path)
+        feature_before = _git_ok(repo, 'rev-parse', 'refs/heads/feature')
+        ops = _make_git_ops(repo)
+
+        with _guard_spy() as recorded:
+            landed = await ops.rebase_onto_main(linked)
+
+        assert landed is False
+        assert recorded == []
+        assert (repo / '.git' / 'worktrees' / 'linked' / 'rebase-merge').is_dir()
+        assert _git_ok(repo, 'rev-parse', 'refs/heads/feature') == feature_before
+
+    async def test_a_clean_worktree_has_no_prior_rebase(
+        self, tmp_path: Path,
+    ) -> None:
+        _, linked = _build_clean_linked_worktree(tmp_path)
+
+        assert rebase_recovery.quarantine_stale_rebase(linked) is (
+            rebase_recovery.PriorRebase.NONE
+        )
+
+    async def test_a_stopped_git_am_under_an_attached_head_is_left_alone(
+        self, tmp_path: Path,
+    ) -> None:
+        """``git am`` keeps rebase-apply/ under an attached HEAD; it is not stale."""
+        repo, linked = _build_clean_linked_worktree(tmp_path)
+        mailbox = tmp_path / 'main-edit.patch'
+        mailbox.write_text(_git_ok(repo, 'format-patch', '-1', '--stdout', 'main'))
+        assert _git(linked, 'am', str(mailbox)).returncode != 0, 'fixture expected am to stop'
+        git_dir = repo / '.git' / 'worktrees' / 'linked'
+        assert (git_dir / 'rebase-apply' / 'applying').exists()
+        feature_before = _git_ok(repo, 'rev-parse', 'refs/heads/feature')
+        ops = _make_git_ops(repo)
+
+        with _guard_spy() as recorded:
+            landed = await ops.rebase_onto_main(linked)
+
+        assert landed is False
+        assert recorded == []
+        assert (git_dir / 'rebase-apply' / 'applying').exists()
+        assert _git_ok(linked, 'symbolic-ref', 'HEAD').strip() == 'refs/heads/feature'
+        assert _git_ok(repo, 'rev-parse', 'refs/heads/feature') == feature_before
+        assert not _operation_specimens_dir(repo).exists()
+
+    async def test_a_stale_rebase_that_cannot_be_moved_is_left_in_place(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, linked, _ = build_linked_mid_rebase_worktree(tmp_path)
+        _git_ok(linked, 'checkout', '-f', '-b', 'victim', 'main')
+        _operation_specimens_dir(repo).write_text('a file where the specimens go\n')
+
+        prior = rebase_recovery.quarantine_stale_rebase(linked)
+
+        assert prior is rebase_recovery.PriorRebase.IN_PROGRESS
+        assert (repo / '.git' / 'worktrees' / 'linked' / 'rebase-merge').is_dir()

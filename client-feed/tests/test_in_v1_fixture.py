@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from _git_repo import make_repo
-from _stores import RunsDb, TasksDb
+from _stores import EscalationQueueDir, RunsDb, TasksDb
 
 from client_feed.contract import (
     ENGAGEMENT_FILENAME,
@@ -22,6 +22,8 @@ from client_feed.inbox import read_inbox
 from client_feed.policy import Policy
 from client_feed.publisher import PassReport, run_pass
 from client_feed.validate import validate_out_dir
+
+pytestmark = pytest.mark.medium
 
 IN_V1 = Path(__file__).parent / 'fixtures' / 'in-v1'
 PROJECT = 'demo-client'
@@ -47,6 +49,7 @@ def policy(tmp_path: Path, in_dir: Path) -> Policy:
     repo.commit('c1', when=T0)
     TasksDb.create(repo.root)
     RunsDb.create(repo.root)
+    EscalationQueueDir.create(repo.root)
     out_dir = tmp_path / 'out'
     out_dir.mkdir()
     return Policy.model_validate(

@@ -14,6 +14,8 @@ import sys
 
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _CHILD = """
 import json, os, sys
 from shared.systemd_listeners import take_systemd_listeners
