@@ -15352,17 +15352,19 @@ class Harness:
         return True
 
     def _put_back_if_reserve_holds(self, assignment: TaskAssignment, lease: SlotLease) -> bool:
-        """Release *lease* when the allowance reserve now refuses *assignment*'s task (task 10431).
+        """Put *lease* back when the allowance reserve now refuses *assignment*'s task (task 10431).
 
         The second check, with the run slot in hand: the gate can reach its
-        reserve state while the tick runs. The task's locks go first, then the
-        permit, with no requeue cooldown, so it is picked again as soon as the
-        reserve admits it.
+        reserve state while the tick runs. The dispatch is undone through the
+        lease's put-back (``Scheduler.put_back``): the locks it added go first,
+        and a restored hold it took over stays, waiting as before (task 13826).
+        Then the permit returns, with no requeue cooldown, so the task is picked
+        again as soon as the reserve admits it.
         """
         hold = self.scheduler.reserve_hold(assignment.task_id, assignment.task)
         if not isinstance(hold, ReserveHold):
             return False
-        lease.release(requeued=False)
+        lease.put_back(assignment.restored_hold)
         logger.info(
             'Task %s (tier %s) put back: the allowance reserve refuses it until %s',
             hold.task_id, hold.tier, hold.release_at.isoformat(),

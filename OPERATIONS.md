@@ -2693,7 +2693,10 @@ store that keeps refusing ends at the cap's block.
 from startup until it is dispatched again, so no other task takes them in
 between. The stamp owns that hold, and a restart restores it from the stamp
 (`lock_acquired` with reason `rejoin_stamp`). At dispatch the task's own
-files are added to the held ones; nothing is released. One status rule
+files are added to the held ones; nothing is released. A dispatch the
+allowance reserve puts back before its run slot is kept gives back only the
+files it added (`lock_released` with reason `put_back`); the stamp's hold
+stays and waits for the next start (task 13826). One status rule
 decides the hold, in a running process and across a restart alike: it is
 kept while the task is anything but `done` or `cancelled`.
 

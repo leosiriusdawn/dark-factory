@@ -1359,7 +1359,10 @@ class ModuleLockTable:
 
         Not a release: it is for a hold no ``lock_acquired`` has announced, and a
         dispatched task's locks go through ``Scheduler.release``
-        (orchestrator/tests/test_lock_release_single_writer_guard.py).
+        (orchestrator/tests/test_lock_release_single_writer_guard.py). The one
+        exception is a dispatch undone before its slot is kept
+        (``Scheduler.put_back``), which withdraws through here and announces the
+        withdrawn keys' ``lock_released`` itself.
         """
         held = self._held.pop(task_id, set())
         kept = held & set(keep)
