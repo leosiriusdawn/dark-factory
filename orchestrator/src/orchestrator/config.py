@@ -1513,6 +1513,23 @@ class EarlyStartConfig(BaseModel):
             '(plans/start-on-queued-work-prd.md section 5.4).'
         ),
     )
+    settle_poll_secs: float = Field(
+        default=300,
+        gt=0,
+        description=(
+            'Seconds after which a transient base refusal is retried and the settle asks '
+            'again (plans/start-on-queued-work-prd.md sections 5.5 and 5.6).'
+        ),
+    )
+    refusal_streak_pause: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            'Starts on queued work in a row, across tasks, abandoned for a fault, after '
+            'which the feature pauses itself with one escalation '
+            '(plans/start-on-queued-work-prd.md section 5.4).'
+        ),
+    )
 
 
 class SpeculationProbeConfig(BaseModel):
