@@ -61,7 +61,8 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _merge_queue_harness import finalize_through_gate
-from _orch_helpers import MERGE_RESULT_TIMEOUT, count_git_spawns, wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, count_git_spawns
+from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -1180,10 +1181,7 @@ async def lane_request(scene: _Scene, name: str, **identity: Any) -> MergeReques
 async def lane_until(
     predicate: Callable[[], bool], *, label: str, timeout: float = MERGE_RESULT_TIMEOUT,
 ) -> None:
-    async def _poll() -> None:
-        while not predicate():
-            await asyncio.sleep(_LANE_POLL_SECS)
-    await wait_responsive(_poll(), timeout=timeout, label=label)
+    await poll_responsive(predicate, timeout=timeout, label=label, interval=_LANE_POLL_SECS)
 
 
 def _reservations(lane: MergeLane) -> list[dict[str, Any]]:

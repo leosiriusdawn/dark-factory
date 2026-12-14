@@ -138,7 +138,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_lane_relane.py': 2,
     'orchestrator/tests/test_merge_lane_vacated_entry_census.py': 2,
     'orchestrator/tests/test_merge_queue_chain_intact.py': 2,
-    'orchestrator/tests/test_merge_queue_deep_reservation.py': 2,
+    'orchestrator/tests/test_merge_queue_deep_reservation.py': 1,
     'orchestrator/tests/test_merge_queue_invariant_integration_gate.py': 2,
     'orchestrator/tests/test_merge_queue_main_health.py': 2,
     'orchestrator/tests/test_merge_queue_rebased_landing_dead_base.py': 2,

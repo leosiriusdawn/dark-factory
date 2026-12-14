@@ -1058,7 +1058,7 @@ async def _walk_prefix(
     diff_files = tuple([
         await s['git_ops'].get_merge_diff_files(base, head) for _tid, base, head in seen
     ])
-    facts = dict(
+    facts = _WalkedPrefix(
         advanced=advanced,
         advance_calls=tuple((c[0], c[1]) for c in s['adv']),
         head_mc=s['head_mc'],
@@ -1081,6 +1081,8 @@ async def _walk_prefix(
         lane_releases=tuple(s['lane_releases']),
         hook_calls=tuple(seen),
         hook_diff_files=diff_files,
+        drained_residue=frozenset(),
+        quiescence_violation=None,
     )
 
     drained = frozenset(_drain_residue(worker))
@@ -1091,7 +1093,7 @@ async def _walk_prefix(
         violation = None
     except AssertionError as exc:
         violation = str(exc)
-    return _WalkedPrefix(**facts, drained_residue=drained, quiescence_violation=violation)
+    return dataclasses.replace(facts, drained_residue=drained, quiescence_violation=violation)
 
 
 async def _walked_prefix(scratch: Path, mp: pytest.MonkeyPatch) -> _WalkedPrefix:
