@@ -238,6 +238,7 @@ from orchestrator.merge_halt_escalation import (
     build_merge_halt_escalation_text,
     submit_halt_owning_escalation,
 )
+from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import (
     PlanFilesTouchedResult,
     check_descope_dispositions,
@@ -14111,8 +14112,6 @@ class TaskWorkflow:
         self, result: MergeOutcome, *, merge_phase: bool,
     ) -> WorkflowOutcome:
         """Route a ``blocked`` merge outcome: the live submit's and a red-verify rejoin's one handling."""
-        from orchestrator.merge_lane.disposition import MergeFailureDisposition
-
         # ``blocked`` — but first check for the worktree-missing race: if a
         # human resolved the task out-of-band (``done`` OR ``cancelled``) and
         # removed the worktree while the merge was in flight, the merge worker
