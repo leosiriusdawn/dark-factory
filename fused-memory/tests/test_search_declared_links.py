@@ -8,6 +8,8 @@ episodes. Driven through ``MemoryReads.search`` with a real
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Mapping, Sequence
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,7 +23,9 @@ from _topic_anchor_payloads import TOPIC, canonical_payload
 from fused_memory.memory_metadata import declaration, stamp_declaration
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
+from fused_memory.services import memory_reads
 from fused_memory.services.declared_link_registry import DeclaredLinkRegistry
+from fused_memory.services.memory_reads import DeclaredLinksNotOpen
 from fused_memory.services.topic_anchor import apply_topic_anchor
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_resolution import Declaration, DeclaredLink, Relation
@@ -170,6 +174,48 @@ class TestGraphHits:
         assert (hit.declared_links, hit.entities) == ((), ['Task 9', 'Redis'])
         reason = results.declared_links_unavailable
         assert reason is not None and reason.startswith(UNREADABLE), reason
+
+    @pytest.mark.asyncio
+    async def test_a_real_read_failure_is_logged_with_its_traceback(self, mock_config, registry, caplog):
+        await registry.close()
+
+        with caplog.at_level(logging.DEBUG, logger=memory_reads.__name__):
+            await _search(mock_config, graphiti=_graph(_edge('e1', 'ep1')), declared_links=registry.links_for_episodes)
+
+        [record] = [r for r in caplog.records if r.getMessage().startswith(f'search: {UNREADABLE}')]
+        assert (record.levelno, record.exc_info is not None) == (logging.WARNING, True)
+
+    @pytest.mark.asyncio
+    async def test_no_open_registry_is_named_in_the_reply_but_not_warned_per_search(self, mock_config, caplog):
+        async def not_open(episode_uuids: Sequence[str]) -> Mapping[str, tuple[DeclaredLink, ...]]:
+            raise DeclaredLinksNotOpen('declared link registry not open')
+
+        with caplog.at_level(logging.DEBUG, logger=memory_reads.__name__):
+            results = await _search(mock_config, graphiti=_graph(_edge('e1', 'ep1')), declared_links=not_open)
+
+        assert results.declared_links_unavailable == f'{UNREADABLE}declared link registry not open'
+        [record] = [r for r in caplog.records if r.getMessage().startswith(f'search: {UNREADABLE}')]
+        assert (record.levelno, record.exc_info) == (logging.DEBUG, None)
+
+    @pytest.mark.asyncio
+    async def test_the_registry_read_overlaps_the_endpoint_name_read(self, mock_config, registry):
+        registry_asked = asyncio.Event()
+        graphiti = _graph(_edge('e1', 'ep1'))
+        names = graphiti.get_node_names_by_uuids.return_value
+
+        async def names_after_the_registry_is_asked(*args: object, **kwargs: object) -> dict[str, str]:
+            await asyncio.wait_for(registry_asked.wait(), timeout=5)
+            return names
+
+        async def reads(episode_uuids: Sequence[str]) -> Mapping[str, tuple[DeclaredLink, ...]]:
+            registry_asked.set()
+            return await registry.links_for_episodes(episode_uuids)
+
+        graphiti.get_node_names_by_uuids = AsyncMock(side_effect=names_after_the_registry_is_asked)
+
+        [hit] = await _search(mock_config, graphiti=graphiti, declared_links=reads)
+
+        assert hit.entities == ['Task 9', 'Redis']
 
     @pytest.mark.asyncio
     async def test_declared_links_never_reach_a_results_wire_shape(self, mock_config, registry):

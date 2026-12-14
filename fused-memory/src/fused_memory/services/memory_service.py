@@ -116,7 +116,7 @@ from fused_memory.services.memory_metadata_policy import (
     stamp_unverified_claim,
 )
 from fused_memory.services.memory_mutations import DescendantScan, MemoryMutations
-from fused_memory.services.memory_reads import MemoryReads
+from fused_memory.services.memory_reads import DeclaredLinksNotOpen, MemoryReads
 from fused_memory.services.overreach_shadow import (
     OverreachShadow,
     open_overreach_shadow,
@@ -425,8 +425,9 @@ class MemoryService:
         """Open only what search, count_memories_by_metadata and get_memories_by_metadata need.
 
         Runs no Graphiti startup maintenance, starts no durable write queue and
-        opens the planned registry read-only, unless one is already wired, which
-        it keeps as initialize() does. It does NOT make the service
+        opens the planned and declared link registries read-only, unless one is
+        already wired, which it keeps as initialize() does; a registry whose file
+        is absent stays None. It does NOT make the service
         write-proof: mem0 writes would still reach Qdrant.
         """
         await self._graphiti.initialize(skip_maintenance=True)
@@ -1922,7 +1923,7 @@ class MemoryService:
     async def _declared_links(self, episode_uuids: Sequence[str]) -> Mapping[str, tuple[DeclaredLink, ...]]:
         registry = self.declared_link_registry
         if registry is None:
-            raise RuntimeError('declared link registry not open')
+            raise DeclaredLinksNotOpen('declared link registry not open')
         return await registry.links_for_episodes(episode_uuids)
 
     async def search(

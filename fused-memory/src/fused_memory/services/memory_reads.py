@@ -233,11 +233,15 @@ def _search_result_summary(results: SearchResults, project_id: str) -> dict[str,
         return fallback_search_summary(len(results), failed_stores=results.failed_stores)
 
 
-class GraphLeg(NamedTuple):
-    """Graphiti's hits, and why their declared links could not be read, if they could not."""
+class StoreLeg(NamedTuple):
+    """One store's hits, and why their declared links could not be read, if a leg reads them and could not."""
 
     hits: list[MemoryResult]
-    declared_links_unavailable: str | None
+    declared_links_unavailable: str | None = None
+
+
+class DeclaredLinksNotOpen(RuntimeError):
+    """No declared link registry is open: a steady condition its opener already logged, not a read failure."""
 
 
 class StoreFanOut(NamedTuple):
@@ -548,11 +552,8 @@ class MemoryReads:
                     failed_stores.append(store_list[i])
                     failure_diagnostics.append(diag)
                     continue
-                if isinstance(leg, GraphLeg):
-                    hits.extend(leg.hits)
-                    declared_links_unavailable = leg.declared_links_unavailable
-                else:
-                    hits.extend(leg)
+                hits.extend(leg.hits)
+                declared_links_unavailable = declared_links_unavailable or leg.declared_links_unavailable
 
         return StoreFanOut(
             hits, route.primary_store, tuple(failed_stores), tuple(failure_diagnostics),
@@ -561,7 +562,7 @@ class MemoryReads:
 
     async def _search_graphiti(
         self, query: str, scope: Scope, limit: int, include_planned: bool = False
-    ) -> GraphLeg:
+    ) -> StoreLeg:
         """Graphiti's hits as MemoryResults, in backend rank order over the surviving edges.
 
         Retired edges are dropped, and so are planned-only edges (every provenance
@@ -569,8 +570,9 @@ class MemoryReads:
         ``metadata['planned']``. ``store_rank`` counts survivors only, since it
         fixes the score; ``store_score`` is ``None``. ``entities`` names each hit's
         endpoints, source first, from one read whose failure fails this leg.
-        ``declared_links`` comes from one registry read whose failure only
-        leaves the hits without them, its reason returned beside them.
+        ``declared_links`` comes from one registry read, concurrent with the
+        name read, whose failure only leaves the hits without them, its reason
+        returned beside them.
         """
         edges = await self._graphiti.search(
             query=query,
@@ -587,19 +589,21 @@ class MemoryReads:
         endpoint_uuids = list(dict.fromkeys(
             node_uuid for edge, _ in survivors for node_uuid in _edge_endpoint_uuids(edge)
         ))
-        names = (
-            await self._graphiti.get_node_names_by_uuids(
-                endpoint_uuids, group_id=scope.graphiti_group_id,
-            )
-            if endpoint_uuids else {}
+        names, (episode_links, unavailable) = await asyncio.gather(
+            self._endpoint_names(endpoint_uuids, scope.graphiti_group_id),
+            self._episode_links(survivors),
         )
-        episode_links, unavailable = await self._episode_links(survivors)
-        return GraphLeg([
+        return StoreLeg([
             _graph_search_result(
                 edge, rank, is_planned=is_planned, node_names=names, episode_links=episode_links,
             )
             for rank, (edge, is_planned) in enumerate(survivors, start=1)
         ], unavailable)
+
+    async def _endpoint_names(self, endpoint_uuids: list[str], group_id: str) -> Mapping[str, str]:
+        if not endpoint_uuids:
+            return {}
+        return await self._graphiti.get_node_names_by_uuids(endpoint_uuids, group_id=group_id)
 
     async def _episode_links(
         self, survivors: Sequence[tuple[Any, bool]],
@@ -612,6 +616,10 @@ class MemoryReads:
             return {}, None
         try:
             return await self._declared_links(episodes), None
+        except DeclaredLinksNotOpen as exc:
+            reason = f'declared link registry could not be read: {exc}'
+            logger.debug('search: %s', reason)
+            return {}, reason
         except Exception as exc:
             reason = f'declared link registry could not be read: {type(exc).__name__}: {exc}'
             logger.warning('search: %s', reason, exc_info=True)
@@ -624,7 +632,7 @@ class MemoryReads:
         limit: int,
         include_planned: bool = False,
         categories: list[str] | None = None,
-    ) -> list[MemoryResult]:
+    ) -> StoreLeg:
         """Mem0's hits as MemoryResults, in cosine order over the surviving results.
 
         Planned hits are dropped unless *include_planned*. ``store_rank`` counts
@@ -662,7 +670,7 @@ class MemoryReads:
                 **mem0_hit_attribution(item, meta),
                 declared_links=declaration(meta).task_links,
             ))
-        return results
+        return StoreLeg(results)
 
     # ------------------------------------------------------------------
     # Read: get_entity
