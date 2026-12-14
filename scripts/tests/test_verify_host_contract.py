@@ -15,7 +15,10 @@ import pytest
 import yaml
 from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyCgroupMemoryConfig
-from orchestrator.verify_cancel import WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS
+from orchestrator.verify_cancel import (
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
+    WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
+)
 from orchestrator.verify_host_roster_file import load_roster
 from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, REMOTE_TOOL_PATH_PRELUDE
 from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
