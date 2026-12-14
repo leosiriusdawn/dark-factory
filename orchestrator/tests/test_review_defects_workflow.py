@@ -19,6 +19,7 @@ from _defect_ruling_fixtures import RULED_REF, SECOND_RULED_REF, contract_ruling
 from _defect_workflow_run import DefectRun, dispatched_task
 from _info_l0_router_fixtures import PASSED, TASK_ID
 from _replanning_review_stub import ReplanningReviewStub
+from _shared_baseline import SharedOutcome
 from _workflow_helpers import (
     AgentStub,
     FakeBriefing,
@@ -393,6 +394,10 @@ async def _fingerprint_a_prior_dispatch_cached_under(tmp_path: Path, monkeypatch
     return fingerprint
 
 
+#: Path-independent (reviewer_config_fingerprint hashes the reviewer config only), so one prior run serves the class.
+_PRIOR_DISPATCH_FINGERPRINT: SharedOutcome[str] = SharedOutcome()
+
+
 class _VerifyAfterACachedPass:
     """Passes verification, first caching a PASS for HEAD's tree under *fingerprint*, as a prior dispatch's review left it."""
 
@@ -412,6 +417,7 @@ class _VerifyAfterACachedPass:
 
 
 @pytest.mark.asyncio
+@pytest.mark.xdist_group('review-defects-prior-dispatch-fingerprint')
 class TestACachedVerdictDefersToAPendingRuling:
     """A re-dispatch on the tree a prior dispatch's review passed, under the same reviewer config."""
 
@@ -419,7 +425,9 @@ class TestACachedVerdictDefersToAPendingRuling:
         self, tmp_path, monkeypatch, stub: AgentStub, *, defects: Sequence[DefectDeclaration] = (),
         retirements: Sequence[Retirement] = (),
     ) -> tuple[DefectRun, _TaskRecordingBriefing]:
-        fingerprint = await _fingerprint_a_prior_dispatch_cached_under(tmp_path, monkeypatch)
+        fingerprint = await _PRIOR_DISPATCH_FINGERPRINT.get(
+            lambda: _fingerprint_a_prior_dispatch_cached_under(tmp_path, monkeypatch),
+        )
         recorder = _TaskRecordingBriefing()
         run = DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2, recorder=recorder)
         run.seed(defects=defects, retirements=retirements)

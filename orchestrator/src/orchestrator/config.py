@@ -50,6 +50,7 @@ from shared.task_claimant import (
     claimant_liveness_violation,
 )
 from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
+from shared.yaml_memo import load_yaml_file
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 
@@ -254,8 +255,8 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 def _load_defaults() -> dict[str, Any]:
     """Load the package-bundled defaults.yaml."""
     defaults_path = importlib.resources.files('orchestrator').joinpath('defaults.yaml')
-    with importlib.resources.as_file(defaults_path) as p, open(p) as f:
-        return yaml.safe_load(f) or {}
+    with importlib.resources.as_file(defaults_path) as p:
+        return load_yaml_file(p)
 
 
 class YamlSettingsSource(PydanticBaseSettingsSource):
@@ -302,8 +303,7 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
         base = _load_defaults()
         # Layer 2: project config file (overrides defaults via deep merge)
         if self.config_path.exists():
-            with open(self.config_path) as f:
-                project_config = yaml.safe_load(f) or {}
+            project_config = load_yaml_file(self.config_path)
             base = _deep_merge(base, project_config)
         # Expand env vars on the final merged dict (covers both defaults and overrides)
         return self._expand_env_vars(base)
