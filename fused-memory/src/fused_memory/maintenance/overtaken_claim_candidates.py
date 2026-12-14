@@ -62,6 +62,15 @@ class ClaimVerdict(StrEnum):
     UNCLEAR = 'unclear'
 
 
+class UnlandedWrite(StrEnum):
+    """What an ``overtaken`` verdict calls for when a writing run tried to write
+    its amendment and none landed: write the same verdict again, or judge the
+    claim again because what it was judged on moved."""
+
+    RETRY = 'retry'
+    REJUDGE = 'rejudge'
+
+
 @dataclass(frozen=True)
 class ClaimKey:
     """One judged claim: a note, a kind and its subject.
@@ -81,12 +90,16 @@ class PriorJudgment:
     """The newest verdict ledgered for a claim, and what was seen when it was given.
 
     *seen* is the task's finished status for a task link and the newest
-    commit's sha for a file marker.
+    commit's sha for a file marker. *unlanded* is set only for an
+    ``overtaken`` verdict whose amendment a writing run tried and did not
+    land; *failed_writes* counts that verdict's failed write attempts.
     """
 
     verdict: ClaimVerdict
     seen: str
     judged_at: datetime
+    unlanded: UnlandedWrite | None = None
+    failed_writes: int = 0
 
 
 @dataclass(frozen=True)

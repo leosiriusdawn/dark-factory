@@ -26,10 +26,11 @@ import os
 import sqlite3
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
@@ -40,6 +41,7 @@ from fused_memory.maintenance.overtaken_claim_candidates import (
     ClaimKind,
     ClaimVerdict,
     PriorJudgment,
+    UnlandedWrite,
 )
 
 LEDGER_FILENAME = 'overtaken_claims.db'
@@ -64,6 +66,13 @@ class WriteOutcome(StrEnum):
 
 #: The outcomes whose amendment stands on the parent note.
 LANDED_OUTCOMES: frozenset[WriteOutcome] = frozenset({WriteOutcome.WRITTEN, WriteOutcome.ADOPTED})
+
+#: What an ``overtaken`` verdict calls for after each outcome that is not in LANDED_OUTCOMES.
+_UNLANDED: Mapping[WriteOutcome, UnlandedWrite] = MappingProxyType({
+    WriteOutcome.FAILED: UnlandedWrite.RETRY,
+    WriteOutcome.WITHHELD: UnlandedWrite.RETRY,
+    WriteOutcome.STALE_INPUT: UnlandedWrite.REJUDGE,
+})
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -276,11 +285,29 @@ class OvertakenClaimsLedger:
         return tuple(_judgment_record(row) for row in rows)
 
     def latest_verdict(self, key: ClaimKey) -> PriorJudgment | None:
-        """The newest verdict for *key*; neither a failed judgment nor a dry run's verdict is one."""
+        """The newest verdict for *key*; neither a failed judgment nor a dry run's verdict is one.
+
+        For an ``overtaken`` verdict it also says what became of its amendment
+        writes, the ``overtaken`` rows recorded at or after the verdict: a run
+        stamps its judgments and its writes with the same instant.
+        """
         record = self.latest_verdict_record(key)
         if record is None or record.verdict is None:
             return None
-        return PriorJudgment(verdict=record.verdict, seen=record.seen, judged_at=record.judged_at)
+        prior = PriorJudgment(verdict=record.verdict, seen=record.seen, judged_at=record.judged_at)
+        if record.verdict is not ClaimVerdict.OVERTAKEN:
+            return prior
+        outcomes = [
+            row.outcome for row in self.write_rows(key)
+            if row.claim is AmendmentClaim.OVERTAKEN and row.recorded_at >= record.judged_at
+        ]
+        if not outcomes or any(outcome in LANDED_OUTCOMES for outcome in outcomes):
+            return prior
+        return replace(
+            prior,
+            unlanded=_UNLANDED[outcomes[-1]],
+            failed_writes=outcomes.count(WriteOutcome.FAILED),
+        )
 
     def latest_verdict_record(self, key: ClaimKey) -> JudgmentRecord | None:
         """The whole judgment :meth:`latest_verdict` reads for *key*."""
