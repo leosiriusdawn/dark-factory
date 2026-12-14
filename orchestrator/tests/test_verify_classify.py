@@ -38,7 +38,10 @@ from _pyright_import_fixtures import (
     PARTIALLY_PROVISIONED_TYPE_OUTPUT,
     unresolved_import_lines,
 )
-from _uv_index_failure_fixtures import UV_INDEX_FETCH_FAILURE_SPECIMENS
+from _uv_index_failure_fixtures import (
+    INCIDENT_TYPE_LEG_OUTPUT,
+    UV_INDEX_FETCH_FAILURE_SPECIMENS,
+)
 
 from orchestrator import verify_classify
 from orchestrator.verify_categories import (
@@ -3150,6 +3153,132 @@ class TestUvIndexFetchFailureIsEnvTransient:
             verify_classify.classify_failure(tool, 1, text, False)
             == FailureCategory.ENV_TRANSIENT
         )
+
+
+def _break_chain_after_fetch_url(text: str, separator: str) -> str:
+    """*text* with *separator* inserted after the first line carrying a
+    backticked http(s) URL, which in every specimen is the fetch link's URL."""
+    lines = text.splitlines(keepends=True)
+    url_line = next(i for i, line in enumerate(lines) if '`http' in line)
+    return ''.join([*lines[: url_line + 1], separator, *lines[url_line + 1 :]])
+
+
+_FAILED_PYTEST_LINE = 'FAILED tests/test_x.py::test_y - assert 1 == 2\n'
+
+# A failing pytest run whose test printed uv's chain at column 0 in pytest's
+# unindented Captured-stdout section.
+_PYTEST_RUN_CAPTURING_UV_CHAIN = (
+    '=================================== FAILURES ===================================\n'
+    '____________________________________ test_y ____________________________________\n'
+    '\n'
+    '    def test_y():\n'
+    '        print(UV_OUTPUT)\n'
+    '>       assert 1 == 2\n'
+    'E       assert 1 == 2\n'
+    '\n'
+    'tests/test_x.py:5: AssertionError\n'
+    '----------------------------- Captured stdout call -----------------------------\n'
+    + INCIDENT_TYPE_LEG_OUTPUT
+    + '=========================== short test summary info ============================\n'
+    + _FAILED_PYTEST_LINE
+    + '============================== 1 failed in 0.01s ===============================\n'
+)
+
+
+class TestUvIndexFetchFailureNegatives:
+    """The uv arm fires only on uv's own contiguous chain, only where guard 3
+    may read, never over DISK_FULL, and never on a leg that reached a test
+    verdict (task 13904)."""
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    def test_chain_quoted_mid_line_is_not_env_transient(self, tool: ToolKind):
+        quoted = 'E       AssertionError: ' + repr(INCIDENT_TYPE_LEG_OUTPUT) + '\n'
+        assert _classify(tool, quoted, 1, False) != FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param(
+                ''.join(
+                    line
+                    for line in INCIDENT_TYPE_LEG_OUTPUT.splitlines(keepends=True)
+                    if 'Failed to fetch' not in line
+                ),
+                id='incident_without_fetch_link',
+            ),
+            pytest.param('  ╰─▶ operation timed out\n', id='bare_cause_link'),
+        ],
+    )
+    def test_cause_without_fetch_link_is_not_env_transient(self, tool: ToolKind, text: str):
+        assert _classify(tool, text, 1, False) != FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    def test_fetch_link_with_a_status_error_is_not_env_transient(self, tool: ToolKind):
+        """Constructed, not measured: an auth or index-URL failure the branch
+        can cause."""
+        constructed = (
+            '  Caused by: Failed to fetch: `https://pypi.example/simple/six/`\n'
+            '  Caused by: HTTP status client error (401 Unauthorized) for url '
+            '(https://pypi.example/simple/six/)\n'
+        )
+        assert _classify(tool, constructed, 1, False) != FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        'separator',
+        [
+            pytest.param('\n', id='blank_line'),
+            pytest.param(
+                'tests/test_x.py ....                                     [ 50%]\n',
+                id='pytest_progress_line',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        'text',
+        [pytest.param(text, id=name) for name, text in UV_INDEX_FETCH_FAILURE_SPECIMENS],
+    )
+    def test_broken_chain_is_not_env_transient(
+        self, tool: ToolKind, separator: str, text: str,
+    ):
+        broken = _break_chain_after_fetch_url(text, separator)
+        assert _classify(tool, broken, 1, False) != FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        ('close', 'expected_env_transient'),
+        [
+            pytest.param(_PASS_CLOSE, False, id='passed_suite_is_scoped_away'),
+            pytest.param(_FAIL_CLOSE, True, id='failed_suite_control'),
+        ],
+    )
+    def test_chain_inside_a_run_all_suite_block(
+        self, tool: ToolKind, close: str, expected_env_transient: bool,
+    ):
+        framed = '\n'.join([_OPEN, *INCIDENT_TYPE_LEG_OUTPUT.splitlines(), close]) + '\n'
+        category = _classify(tool, framed, 1, False)
+        assert (category == FailureCategory.ENV_TRANSIENT) is expected_env_transient
+
+    @pytest.mark.parametrize('tool', _REPRESENTATIVE_TOOL_KINDS)
+    def test_disk_full_wins_over_the_uv_chain(self, tool: ToolKind):
+        output = INCIDENT_TYPE_LEG_OUTPUT + 'error: No space left on device (os error 28)\n'
+        assert _classify(tool, output, 1, False) == FailureCategory.DISK_FULL
+
+    @pytest.mark.parametrize('tool', [ToolKind.PYTEST, ToolKind.OPAQUE])
+    def test_failed_verdict_after_the_chain_is_test_failure(self, tool: ToolKind):
+        output = INCIDENT_TYPE_LEG_OUTPUT + _FAILED_PYTEST_LINE
+        assert _classify(tool, output, 1, False) == FailureCategory.TEST_FAILURE
+
+    def test_chain_in_captured_stdout_of_a_failing_test_is_test_failure(self):
+        assert (
+            _classify(ToolKind.PYTEST, _PYTEST_RUN_CAPTURING_UV_CHAIN, 1, False)
+            == FailureCategory.TEST_FAILURE
+        )
+
+    def test_cargo_failed_verdict_after_the_chain_is_test_failure(self):
+        output = INCIDENT_TYPE_LEG_OUTPUT + 'test tests::foo ... FAILED\n'
+        assert _classify(ToolKind.CARGO_TEST, output, 1, False) == FailureCategory.TEST_FAILURE
 
 
 # ---------------------------------------------------------------------------
