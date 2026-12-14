@@ -10,12 +10,14 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from _git_checkouts import main_checkout_with_lane
+from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 from _scene_git import git
 from _stage1_report_fixtures import PassSpec, header, observed_pass
 from df_observation_file import ObservationWriter, Record
@@ -64,6 +66,40 @@ class FixtureRepo:
             git(self.checkout, 'add', '--', rel)
         git(self.checkout, *_IDENTITY, 'commit', '-q', '--allow-empty', '-m', message)
         return git(self.checkout, 'rev-parse', 'HEAD')
+
+    def commit_on_main_at(self, files: Mapping[str, str], message: str, at: datetime) -> str:
+        """Commit *files* on the checkout's branch with author and committer dates *at*; the new sha."""
+        self._stage(files)
+        _git_at(self.checkout, at, *_IDENTITY, 'commit', '-q', '--allow-empty', '-m', message)
+        return git(self.checkout, 'rev-parse', 'HEAD')
+
+    def merge_on_main_at(self, files: Mapping[str, str], message: str, at: datetime) -> str:
+        """Commit *files* on a branch off the checkout's branch a day before *at*, then land it with a --no-ff merge
+        dated *at*; the merge commit's sha."""
+        main = git(self.checkout, 'symbolic-ref', '--short', 'HEAD')
+        branch = f'side-{git(self.checkout, "rev-list", "--count", "HEAD")}'
+        git(self.checkout, 'checkout', '-q', '-b', branch)
+        self._stage(files)
+        _git_at(self.checkout, at - timedelta(days=1), *_IDENTITY, 'commit', '-q', '-m', f'{message} (branch)')
+        git(self.checkout, 'checkout', '-q', main)
+        _git_at(self.checkout, at, *_IDENTITY, 'merge', '-q', '--no-ff', '-m', message, branch)
+        return git(self.checkout, 'rev-parse', 'HEAD')
+
+    def _stage(self, files: Mapping[str, str]) -> None:
+        for rel, content in files.items():
+            target = self.checkout / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+            git(self.checkout, 'add', '--', rel)
+
+
+def _git_at(root: Path, at: datetime, *args: str) -> None:
+    """``git *args`` in *root* with author and committer dates *at*, confined as _scene_git.git confines it."""
+    assert_isolated_git_repo(root)
+    stamp = at.isoformat()
+    env = {**git_env_with_ceiling(root), 'GIT_AUTHOR_DATE': stamp, 'GIT_COMMITTER_DATE': stamp}
+    proc = subprocess.run(['git', *args], cwd=str(root), capture_output=True, env=env, text=True, check=False)
+    assert proc.returncode == 0, f'git {" ".join(args)} failed: {proc.stderr.strip()}'
 
 
 @dataclass(frozen=True)
