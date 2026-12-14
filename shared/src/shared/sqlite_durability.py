@@ -6,8 +6,10 @@ is stdlib-only so ``shared.sqlite_sync_base`` loads without aiosqlite.  See
 ``docs/task-recovery-2026-05-13/`` for the production incident behind it.
 
 Production never calls :func:`use_durability`, so :func:`active_triad` is
-:data:`DURABILITY_TRIAD`.  A test session selects :attr:`Durability.SCRATCH`
-so its throwaway stores skip the per-commit fsync; the one caller is
+:data:`DURABILITY_TRIAD` (guard:
+``shared/tests/test_sqlite_durability_production_callers.py``).  A test
+session selects :attr:`Durability.SCRATCH` so its throwaway stores skip the
+per-commit fsync; the one caller is
 ``orchestrator/tests/conftest.py::_scratch_sqlite_durability``.
 """
 
