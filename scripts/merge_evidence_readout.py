@@ -34,6 +34,7 @@ from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_chang
 from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanOutcome
 from orchestrator.merge_lane.observation import MergeObservationRecord, read_merge_observation
 from orchestrator.merge_lane.scan_lane import MergeScanRecord, read_merge_scan
+from orchestrator.merge_lane.tested_tree import TreeMember
 from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancelRecord,
     read_merge_verify_cancelled,
@@ -193,15 +194,48 @@ def red_batches_of(rows: EvidenceRows) -> list[Stamped[MergeObservationRecord]]:
     ]
 
 
-def cleared_requests_of(rows: EvidenceRows) -> list[str]:
-    """Request ids a scan's verdict cleared, then those a 'cleared' change row records."""
-    scanned = [
-        request_id
-        for row in rows.scans if row.record.verdict is not None
-        for request_id, verdict in row.record.verdict.members.items() if verdict is MemberVerdict.CLEARED
+@dataclass(frozen=True)
+class MemberAt:
+    """A request a scan judged, or a change row named, with its tip and task as the batch's tree records them."""
+
+    request_id: str
+    task_id: str | None
+    tip: str | None
+    at: datetime
+
+
+def tree_member(rows: EvidenceRows, observation_id: str, request_id: str) -> TreeMember | None:
+    """The member *request_id* of the tree observation *observation_id* verified."""
+    observation = rows.observation_of(observation_id)
+    if observation is None or observation.tree is None:
+        return None
+    return next((member for member in observation.tree.members if member.request_id == request_id), None)
+
+
+def judged(rows: EvidenceRows, verdict: MemberVerdict) -> list[MemberAt]:
+    """Each request a scan judged *verdict*, with its tip in the scanned tree, oldest scan first."""
+    found = []
+    for row in rows.scans:
+        members = {} if row.record.verdict is None else row.record.verdict.members
+        for request_id, judgement in members.items():
+            if judgement is verdict:
+                member = tree_member(rows, row.record.observation_id, request_id)
+                task_id, tip = (None, None) if member is None else (member.task_id, member.tip)
+                found.append(MemberAt(request_id, task_id, tip, row.at))
+    return found
+
+
+def cleared_facts(rows: EvidenceRows) -> dict[tuple[str, str | None], datetime]:
+    """Each distinct (request id, tip) a scan's verdict or a 'cleared' change row cleared, at its first clearing."""
+    facts = [(fact.request_id, fact.tip, fact.at) for fact in judged(rows, MemberVerdict.CLEARED)]
+    facts += [
+        (request_id, row.record.tip, row.at)
+        for row in rows.changes_of(RowChange.CLEARED) for request_id in row.record.request_ids
     ]
-    changed = [request_id for row in rows.changes_of(RowChange.CLEARED) for request_id in row.record.request_ids]
-    return scanned + changed
+    first: dict[tuple[str, str | None], datetime] = {}
+    for request_id, tip, at in facts:
+        first[(request_id, tip)] = min(at, first.get((request_id, tip), at))
+    return first
 
 
 def verifies_per_landing(rows: EvidenceRows) -> list[str]:
@@ -345,16 +379,45 @@ def predicted_pass(rows: EvidenceRows) -> list[str]:
     return []
 
 
+def returned_and_passed(rows: EvidenceRows, culprit: MemberAt) -> bool:
+    """A later passing verify had an own member of the culprit's task at the culprit's tip."""
+    return any(
+        row.at > culprit.at and row.record.facts.evidence is Evidence.PASS and row.record.tree is not None
+        and any(
+            (member.task_id, member.tip) == (culprit.task_id, culprit.tip) for member in row.record.tree.own_members
+        )
+        for row in rows.observations
+    )
+
+
 def culprits_returned(rows: EvidenceRows) -> list[str]:
+    """Convicted requests whose task came back at the same tip and passed; one with no recorded tip is untracked."""
     if not rows.scans:
         return no_rows('merge_scan')
-    return []
+    culprits = list({culprit.request_id: culprit for culprit in reversed(judged(rows, MemberVerdict.CULPRIT))}.values())
+    tracked = [culprit for culprit in culprits if culprit.tip is not None]
+    returned = sorted(str(culprit.task_id) for culprit in tracked if returned_and_passed(rows, culprit))
+    lines = [f'{INDENT}{len(returned)} of {len(culprits)} culprits' + (f': {", ".join(returned)}' if returned else '')]
+    untracked = len(culprits) - len(tracked)
+    return lines + ([f'{INDENT}untracked, no tip or no observation tree: {untracked}'] if untracked else [])
+
+
+def convicted_after(rows: EvidenceRows, request_id: str, tip: str | None, cleared_at: datetime) -> bool:
+    """A later scan named *request_id* culprit with its tree listing it at *tip*."""
+    return tip is not None and any(
+        culprit.at > cleared_at and (culprit.request_id, culprit.tip) == (request_id, tip)
+        for culprit in judged(rows, MemberVerdict.CULPRIT)
+    )
 
 
 def cleared_later_culprit(rows: EvidenceRows) -> list[str]:
-    if not cleared_requests_of(rows):
+    cleared = cleared_facts(rows)
+    if not cleared:
         return no_rows('cleared')
-    return []
+    convicted = sorted({
+        request_id for (request_id, tip), at in cleared.items() if convicted_after(rows, request_id, tip, at)
+    })
+    return [f'{INDENT}{len(convicted)} of {len(cleared)} cleared' + (f': {", ".join(convicted)}' if convicted else '')]
 
 
 def torn_down(rows: EvidenceRows) -> list[str]:
