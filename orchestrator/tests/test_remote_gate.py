@@ -32,6 +32,7 @@ from typing import Any, ClassVar
 
 import pytest
 from _drift_probes import UncalledProbe
+from _flock_waiters import flock_waiter_pids
 from _gate_fixtures import RecordingEvents, is_tag_listing, is_tag_push, without_push_ssh_config
 from _task_verify_fixtures import task_verify_spec
 from click.testing import CliRunner
@@ -633,17 +634,12 @@ def test_an_ensure_that_times_out_on_the_build_lock_leaves_it_in_place(
 def _a_child_flock_waits_on(parent: int, handle: typing.IO[str]) -> bool:
     """Whether a child of *parent* is blocked in flock on the file *handle* has open.
 
-    A waiter row reads ``<id>: -> FLOCK <mode> <access> <pid> <maj:min:inode> ...``.
-    Its device is the superblock's, which can differ from st_dev, so only the
-    inode is matched; the parent keeps another process's waiter from matching.
+    The parent keeps another process's waiter on the same file from matching.
     """
-    inode = f':{os.fstat(handle.fileno()).st_ino}'
-    for line in Path('/proc/locks').read_text().splitlines():
-        match line.split():
-            case [_, '->', 'FLOCK', _, _, pid, file_id, *_] if file_id.endswith(inode):
-                waiter = read_stat_fields(Path('/proc', pid), skip_malformed=True)
-                if waiter is not None and waiter.ppid == parent:
-                    return True
+    for pid in flock_waiter_pids(os.fstat(handle.fileno()).st_ino):
+        waiter = read_stat_fields(Path('/proc', str(pid)), skip_malformed=True)
+        if waiter is not None and waiter.ppid == parent:
+            return True
     return False
 
 
