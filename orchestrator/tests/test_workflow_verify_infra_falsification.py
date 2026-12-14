@@ -156,6 +156,7 @@ class TestInfraTransientSameSignatureFalsification:
         _assert_loud_infra_hold(wf)
         debugger.assert_not_awaited()
 
+    @pytest.mark.medium
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('category', 'hint'), HOST_REPORT_HINTS)
     async def test_repeated_host_report_keeps_full_window_and_loud_hold(self, category, hint):
@@ -240,6 +241,7 @@ class TestInfraTransientSameSignatureFalsification:
 
 class TestFalsificationIsObservableInRunsDb:
 
+    @pytest.mark.medium
     @pytest.mark.asyncio
     async def test_falsification_emits_one_waste_event_counting_the_save(self):
         verify = AsyncMock(return_value=infra_category_verify_result(
@@ -262,6 +264,7 @@ class TestFalsificationIsObservableInRunsDb:
             'attempts_saved': wf.config.verify_infra_retry_max_attempts - 2,
         }
 
+    @pytest.mark.medium
     @pytest.mark.asyncio
     async def test_genuine_exhaustion_emits_no_waste_event(self):
         verify = AsyncMock(side_effect=_stalls(*(f'stall #{n}' for n in range(5))))
