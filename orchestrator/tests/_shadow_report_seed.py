@@ -70,6 +70,13 @@ CONTRACTED_COLUMNS = (
     'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
 )
 
+# The all-settled section's title and columns, spelled out as the pin like CONTRACTED_COLUMNS.
+ALL_SETTLED_TITLE = (
+    'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
+    '(the paired table above is the headline)'
+)
+ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
+
 FINAL_TREE = 'f' * 40
 
 USABLE_METRICS: Mapping[str, Any] = {
@@ -309,6 +316,19 @@ def table_rows(text: str) -> list[dict[str, str]]:
 def table_row(text: str, candidate: str) -> dict[str, str]:
     [row] = [row for row in table_rows(text) if row['candidate'] == candidate]
     return row
+
+
+def all_settled_rows(text: str) -> list[dict[str, str]]:
+    """The all-settled section's rows, each keyed by its header's column names."""
+    lines = text.splitlines()
+    [title] = [index for index, line in enumerate(lines) if line == ALL_SETTLED_TITLE]
+    header = _row_cells(lines[title + 1])
+    rows = []
+    for line in lines[title + 2:]:
+        if not line.strip():
+            break
+        rows.append(dict(zip(header, _row_cells(line), strict=True)))
+    return rows
 
 
 KEPT_TIP = 'e' * 40

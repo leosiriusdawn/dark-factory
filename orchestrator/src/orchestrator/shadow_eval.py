@@ -1091,8 +1091,9 @@ class ShadowCoordinator:
     ) -> list[tuple[ShadowCell, ShadowReference]]:
         """Each of one task's cells whose reference is observable, paired with it.
 
-        A cell takes a landing recorded since it opened, else none when the
-        task's live record is cancelled. The live record is read at most once.
+        A cell takes a landing recorded since it opened, direct or through a
+        train, else none when the task's live record is cancelled. The live
+        record is read at most once.
         """
         landing = await asyncio.to_thread(self._latest_landing, task_id)
         observed: list[tuple[ShadowCell, ShadowReference]] = []
@@ -1107,6 +1108,15 @@ class ShadowCoordinator:
         return observed
 
     def _latest_landing(self, task_id: str) -> _Landing | None:
+        """The newer of the task's direct landing and its train landing."""
+        landings = [
+            landing
+            for landing in (self._direct_landing(task_id), self._train_landing(task_id))
+            if landing is not None
+        ]
+        return max(landings, key=lambda landing: landing.finished_at, default=None)
+
+    def _direct_landing(self, task_id: str) -> _Landing | None:
         finalized = self._deps.events.latest_merge_finalized(task_id=task_id, cross_run=True)
         if finalized is None:
             return None
@@ -1114,6 +1124,12 @@ class ShadowCoordinator:
         if reference is None:
             return None
         return _Landing(reference, datetime.fromisoformat(finalized['finished_at']))
+
+    def _train_landing(self, task_id: str) -> _Landing | None:
+        train = self._deps.events.latest_train_landing(task_id, cross_run=True)
+        if train is None:
+            return None
+        return _Landing(ShadowReference.landed(train.merge_sha), train.landed_at)
 
     # -- expiry and restart -------------------------------------------------
 

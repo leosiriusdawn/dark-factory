@@ -16,6 +16,7 @@ from _shadow_report_seed import (
     PROJECT_ID,
     STEWARD_ARM,
     SeededProject,
+    all_settled_rows,
     failing_landed_test,
     landed_table_rows,
     make_project,
@@ -24,6 +25,7 @@ from _shadow_report_seed import (
     seed_cell,
     seed_production_cost,
     seed_production_steward_handling,
+    seed_scored_cell,
     seed_steward_cell,
     seed_tipped_cell,
     seed_two_lines,
@@ -97,6 +99,23 @@ def test_the_json_form_parses_and_carries_the_tables_lines(project, tmp_path):
     assert [(line['candidate'], line['tags']) for line in payload['lines']] == [
         (row['candidate'], _tags(row['tags'])) for row in table_rows(text.stdout)
     ]
+
+
+def test_the_cli_prints_the_all_settled_line_in_text_and_json(project, tmp_path):
+    seed_two_lines(project)
+    seed_scored_cell(project, reference_kind=ReferenceKind.NONE, cost_usd=1.0)
+    config = str(write_config(tmp_path, project.project_root, 3))
+
+    text = _report('--config', config)
+    as_json = _report('--config', config, '--json')
+
+    assert text.exit_code == 0, text.output
+    assert table_header(text.stdout) == CONTRACTED_COLUMNS
+    [row] = [row for row in all_settled_rows(text.stdout) if row['candidate'] == CANDIDATE]
+    assert (row['settled'], row['usable']) == ('5', '5')
+    assert as_json.exit_code == 0, as_json.output
+    [line] = [line for line in json.loads(as_json.stdout)['lines'] if line['candidate'] == CANDIDATE]
+    assert (line['all_settled']['settled'], line['all_settled']['usable']) == (5, 5)
 
 
 def test_a_missing_result_fails_both_forms_and_names_the_cell(project, tmp_path):

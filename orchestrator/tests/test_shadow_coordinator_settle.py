@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -22,11 +22,13 @@ from _shadow_coordinator_doubles import (
     RUN_ID,
     START,
     CoordinatorRig,
+    FakeClock,
     build_coordinator,
     completed,
     make_task,
     shadow_config,
 )
+from _train_landing_events import emit_attributed_train_landing, emit_coalesced_train_landing
 from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
@@ -482,3 +484,123 @@ async def test_the_sweep_leaves_a_cancelled_tasks_running_and_failed_cells(two_c
 
     release.set()
     await rig.coordinator.join()
+
+
+# -- train landings: recorded only as train_merged, settled by the sweep or catch-up --
+
+
+def _record_coalesced_landing(rig: CoordinatorRig, member: str, sha: str = _SHA) -> None:
+    """*member* lands as a non-tip member of a coalesced train whose tip is 5388."""
+    rig.events.emit(
+        EventType.merge_finalized,
+        task_id=member,
+        phase='merge',
+        data={**_merge_payload(member, 'superseded', None), 'superseded_by': 'coalesce-5388-abcd1234'},
+    )
+    emit_coalesced_train_landing(rig.events, tip='5388', members=[member, '5388'], sha=sha)
+
+
+def _assert_settled_landed(rig: CoordinatorRig, cell_ids: list[str], sha: str = _SHA) -> None:
+    for cell_id in cell_ids:
+        row = rig.store.get_shadow_cell(cell_id)
+        assert row is not None
+        assert (row.state, row.reference_kind, row.reference_sha) == (
+            _S.SETTLED, ReferenceKind.LANDED, sha,
+        )
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_settles_a_coalesced_train_members_cells_landed(two_candidate_rig):
+    rig = two_candidate_rig
+    opened = await _awaiting_cells(rig, '5387')
+    _record_coalesced_landing(rig, '5387')
+
+    settled = await rig.coordinator.settle_observed()
+
+    assert sorted(settled) == sorted(opened)
+    _assert_settled_landed(rig, opened)
+    assert [event['data']['reference_kind'] for event in _settled_events(rig)] == ['landed', 'landed']
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_settles_an_attributed_train_passer_landed(rig):
+    cell = await _awaiting_cell(rig)
+    emit_attributed_train_landing(rig.events, task_id='5387', sha=_SHA)
+
+    assert await rig.coordinator.settle_observed() == [cell.cell_id]
+    _assert_settled_landed(rig, [cell.cell_id])
+
+
+@pytest.mark.asyncio
+async def test_a_train_landing_recorded_before_the_cell_opened_is_ignored(tmp_path, costs):
+    rig = build_coordinator(tmp_path, costs, clock=FakeClock(datetime.now(UTC) + timedelta(days=1)))
+    _record_coalesced_landing(rig, '5387')
+
+    cell = await _awaiting_cell(rig)
+
+    assert await rig.coordinator.settle_observed() == []
+    row = rig.store.get_shadow_cell(cell.cell_id)
+    assert row is not None
+    assert row.state is _S.AWAITING_REFERENCE
+
+
+@pytest.mark.asyncio
+async def test_a_train_landing_recorded_while_the_cell_ran_settles_it_at_completion(rig):
+    rig.runner.script(
+        ShadowShape.IMPLEMENTER, _CANDIDATE, outcome=completed(),
+        before_return=lambda request: _record_coalesced_landing(rig, request.cell.task_id),
+    )
+
+    [cell_id] = await rig.coordinator.on_phase(make_task('5387'), WorkflowState.PLAN, entering=False)
+    await rig.coordinator.join()
+
+    _assert_settled_landed(rig, [cell_id])
+    assert len(_settled_events(rig)) == 1
+
+
+@pytest.mark.parametrize('afterwards', ['lands_through_a_train', 'record_cancelled'])
+@pytest.mark.asyncio
+async def test_a_cancelled_run_settles_on_what_the_task_does_next(rig, afterwards):
+    def cancel_production_run(request) -> None:
+        task_id = request.cell.task_id
+        _record_production_outcome(rig, task_id, START + timedelta(hours=1))
+        rig.reader.tasks[task_id] = _with_status(task_id, 'pending')
+
+    rig.runner.script(
+        ShadowShape.IMPLEMENTER, _CANDIDATE, outcome=completed(), before_return=cancel_production_run,
+    )
+    [cell_id] = await rig.coordinator.on_phase(make_task('5387'), WorkflowState.PLAN, entering=False)
+    await rig.coordinator.join()
+    row = rig.store.get_shadow_cell(cell_id)
+    assert row is not None
+    assert row.state is _S.AWAITING_REFERENCE
+
+    if afterwards == 'lands_through_a_train':
+        _record_coalesced_landing(rig, '5387')
+        expected = (ReferenceKind.LANDED, _SHA)
+    else:
+        rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
+        expected = (ReferenceKind.NONE, None)
+
+    assert await rig.coordinator.settle_observed() == [cell_id]
+    row = rig.store.get_shadow_cell(cell_id)
+    assert row is not None
+    assert (row.state, row.reference_kind, row.reference_sha) == (_S.SETTLED, *expected)
+
+
+@pytest.mark.parametrize('newer', ['train', 'direct'])
+@pytest.mark.asyncio
+async def test_the_newer_of_a_direct_and_a_train_landing_is_the_reference(rig, newer):
+    train_sha = 'e' * 40
+    cell = await _awaiting_cell(rig)
+    if newer == 'train':
+        _record_landing(rig, '5387')
+        emit_attributed_train_landing(rig.events, task_id='5387', sha=train_sha)
+        expected_sha = train_sha
+    else:
+        emit_attributed_train_landing(rig.events, task_id='5387', sha=train_sha)
+        _record_landing(rig, '5387')
+        expected_sha = _SHA
+
+    assert await rig.coordinator.settle_observed() == [cell.cell_id]
+    _assert_settled_landed(rig, [cell.cell_id], expected_sha)

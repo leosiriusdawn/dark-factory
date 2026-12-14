@@ -1493,6 +1493,56 @@ def _event_row_dict(row: tuple) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class TrainLanding:
+    """A task's landing recorded only as ``train_merged``: a train member's union merge, or a solo passer's own."""
+
+    task_id: str
+    train_id: str
+    merge_sha: str
+    members: tuple[str, ...]
+    landed_at: datetime
+    run_id: str
+
+    def __post_init__(self) -> None:
+        if not self.merge_sha:
+            raise ValueError(f'TrainLanding for task {self.task_id!r} has a blank merge_sha')
+        if self.landed_at.tzinfo is None:
+            raise ValueError(f'TrainLanding landed_at {self.landed_at!r} is naive')
+        if self.task_id not in self.members:
+            raise ValueError(f'TrainLanding members {self.members!r} omit task {self.task_id!r}')
+
+    @property
+    def spans_other_tasks(self) -> bool:
+        """Whether the merge carries other tasks' changes too: true for every train member, tip included."""
+        return any(member != self.task_id for member in self.members)
+
+
+_TRAIN_LANDING_SELECT = (
+    f"SELECT run_id, data, timestamp FROM events WHERE event_type = '{EventType.train_merged.value}' {{run_scope}}"
+    "AND ((json_extract(data, '$.verdict') = 'attributed' AND task_id = ?) "
+    "OR EXISTS (SELECT 1 FROM json_each(events.data, '$.member_task_ids') "
+    "WHERE CAST(json_each.value AS TEXT) = ?)) "
+    'ORDER BY id DESC LIMIT 1'
+)
+
+
+def _train_landing(task_id: str, run_id: str, raw_data: str, timestamp: str) -> TrainLanding:
+    data = json.loads(raw_data)
+    if data.get('verdict') == 'attributed':
+        sha, members = data.get('merge_sha'), (task_id,)
+    else:
+        sha, members = data.get('merge_commit_sha'), tuple(str(m) for m in data['member_task_ids'])
+    return TrainLanding(
+        task_id=task_id,
+        train_id=data.get('train_id'),
+        merge_sha=sha,
+        members=members,
+        landed_at=datetime.fromisoformat(timestamp),
+        run_id=run_id,
+    )
+
+
 class EventStore:
     """Append-only SQLite event store.
 
@@ -1783,6 +1833,35 @@ class EventStore:
             'is_current_run': run_id == self.run_id,
             'absorbed_request_ids': data.get('absorbed_request_ids'),
         }
+
+    def latest_train_landing(
+        self, task_id: str, *, cross_run: bool = False, fire_safe: bool = True,
+    ) -> TrainLanding | None:
+        """Return the newest ``train_merged`` row that landed *task_id*, or None.
+
+        Matches both emitters' shapes: a union member listed in
+        ``member_task_ids``
+        (orchestrator/src/orchestrator/merge_lane/worker.py::_emit_train_event)
+        and an attributed solo passer
+        (orchestrator/src/orchestrator/workflow.py::TaskWorkflow._attribute_train_failure).
+        Run scope and read-failure policy are latest_merge_finalized's.
+        """
+        run_scope = '' if cross_run else 'AND run_id = ? '
+        params = (task_id, task_id) if cross_run else (self.run_id, task_id, task_id)
+        try:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    _TRAIN_LANDING_SELECT.format(run_scope=run_scope), params,
+                ).fetchone()
+            finally:
+                conn.close()
+            return None if row is None else _train_landing(task_id, *row)
+        except Exception:
+            if not fire_safe:
+                raise
+            logger.warning('event_store.latest_train_landing failed', exc_info=True)
+            return None
 
     def fetch_events_by_type(self, event_type: str | EventType) -> list[dict]:
         """Return all events of *event_type* emitted in the current run, ordered by id.

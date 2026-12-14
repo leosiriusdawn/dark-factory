@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _shadow_report_seed import (
+    ALL_SETTLED_COLUMNS,
+    ALL_SETTLED_TITLE,
     BLOCKED_REVIEW_METRICS,
     CANDIDATE,
     CONTRACTED_COLUMNS,
@@ -22,6 +24,7 @@ from _shadow_report_seed import (
     PROJECT_ID,
     UNREVIEWED_METRICS,
     SeededProject,
+    all_settled_rows,
     failing_landed_test,
     make_project,
     not_portable_landed_test,
@@ -482,6 +485,7 @@ _LINE_KEYS = {
     'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'unreviewed',
     'cap_excluded', 'stuck', 'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
     'terminal_kind', 'leg_one_ended', 'tags', 'result_missing', 'landed_tests', 'landed_tests_unreadable',
+    'all_settled',
 }
 _COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}
 
@@ -543,6 +547,15 @@ class TestToDict:
             for row in table_rows(render_text(report))
         ]
         assert from_json == from_text
+
+    @pytest.mark.asyncio
+    async def test_each_line_carries_its_all_settled_counts(self, project):
+        _seed_all_settled_mix(project)
+
+        payload = json.loads(json.dumps((await _report(project)).to_dict()))
+
+        [line] = payload['lines']
+        assert line['all_settled'] == {'settled': 8, 'unreviewed': 2, 'usable': 4, 'usable_rate': 4 / 6}
 
 
 async def _consequence_report(project: SeededProject, *, n_min: int = 12) -> ShadowReport:
@@ -810,3 +823,102 @@ class TestLandedTests:
         assert f'landed_tests_unreadable: cell {broken.cell_id}' in text
         payload = {line['candidate']: line for line in json.loads(json.dumps(report.to_dict()))['lines']}
         assert [gap['cell_id'] for gap in payload[CANDIDATE]['landed_tests_unreadable']] == [broken.cell_id]
+
+
+def _seed_all_settled_mix(project: SeededProject, candidate: str = CANDIDATE) -> None:
+    """Four landed and four unlanded settled cells across C4's verdicts, plus four that never settled."""
+    for reference_kind, not_usable in (
+        (ReferenceKind.LANDED, BLOCKED_REVIEW_METRICS), (ReferenceKind.NONE, {'tests_pass': False}),
+    ):
+        for metrics in (None, None, not_usable, UNREVIEWED_METRICS):
+            seed_scored_cell(project, metrics=metrics, reference_kind=reference_kind, candidate=candidate)
+    for state in (
+        ShadowCellState.EXPIRED, ShadowCellState.FAILED, ShadowCellState.CAP_EXCLUDED,
+        ShadowCellState.AWAITING_REFERENCE,
+    ):
+        seed_cell(project.store, state=state, candidate=candidate)
+
+
+class TestAllSettled:
+    """Usable over every readable settled cell, referenced or not, beside the paired line."""
+
+    @pytest.mark.asyncio
+    async def test_every_settled_cell_counts_by_its_verdict_and_the_paired_line_is_unchanged(self, project):
+        _seed_all_settled_mix(project)
+
+        line = _line(await _report(project), CANDIDATE)
+
+        everything = line.all_settled
+        assert (everything.settled, everything.unreviewed, everything.usable) == (8, 2, 4)
+        assert everything.rate == pytest.approx(4 / 6)
+        assert everything.unreviewed == line.unreviewed
+        assert (line.primary.n, line.unpaired) == (3, 3)
+        assert line.primary.mean == pytest.approx(-1 / 3)
+
+    @pytest.mark.asyncio
+    async def test_a_settled_cell_with_no_readable_result_is_not_counted(self, project):
+        seed_scored_cell(project)
+        gone = seed_scored_cell(project)
+        assert gone.result_path is not None
+        gone.result_path.unlink()
+
+        line = _line(await _report(project), CANDIDATE)
+
+        assert [gap.cell_id for gap in line.result_missing] == [gone.cell_id]
+        assert (line.all_settled.settled, line.all_settled.usable) == (1, 1)
+
+    @pytest.mark.parametrize('seeded', ['nothing_settled', 'all_unreviewed'])
+    @pytest.mark.asyncio
+    async def test_a_line_with_nothing_decided_has_no_rate(self, project, seeded):
+        if seeded == 'nothing_settled':
+            seed_cell(project.store, state=ShadowCellState.EXPIRED)
+            expected = (0, 0, 0)
+        else:
+            seed_scored_cell(project, metrics=UNREVIEWED_METRICS)
+            seed_scored_cell(project, metrics=UNREVIEWED_METRICS, reference_kind=ReferenceKind.NONE)
+            expected = (2, 2, 0)
+
+        everything = _line(await _report(project), CANDIDATE).all_settled
+
+        assert (everything.settled, everything.unreviewed, everything.usable) == expected
+        assert everything.rate is None
+
+    @pytest.mark.asyncio
+    async def test_the_section_follows_the_paired_table_one_row_per_line(self, project):
+        _seed_all_settled_mix(project)
+        seed_scored_cell(project, metrics=UNREVIEWED_METRICS, candidate=OTHER_CANDIDATE)
+        report = await _report(project)
+
+        text = render_text(report)
+
+        assert table_header(text) == CONTRACTED_COLUMNS
+        lines = text.splitlines()
+        title = lines.index(ALL_SETTLED_TITLE)
+        assert title > lines.index(_paired_header_line(lines))
+        assert tuple(lines[title + 1].split()) == ALL_SETTLED_COLUMNS
+        rows = all_settled_rows(text)
+        assert [row['candidate'] for row in rows] == [line.key.candidate for line in report.lines]
+        by_candidate = {row['candidate']: row for row in rows}
+        assert by_candidate[CANDIDATE]['usable/decided'] == '0.67'
+        assert by_candidate[OTHER_CANDIDATE]['usable/decided'] == '-'
+        from_json = [
+            (line['candidate'], line['all_settled']['settled'], line['all_settled']['usable'])
+            for line in report.to_dict()['lines']
+        ]
+        assert from_json == [(row['candidate'], int(row['settled']), int(row['usable'])) for row in rows]
+
+    @pytest.mark.asyncio
+    async def test_a_consequence_line_counts_its_leg_two_cells(self, project):
+        seed_consequence_chain(project, terminal_kind='planned')
+        seed_consequence_chain(project, terminal_kind='planned', leg_two_metrics={'tests_pass': False})
+        seed_consequence_chain(project, terminal_kind='planned', leg_two_reference=ReferenceKind.NONE)
+        seed_consequence_chain(project, terminal_kind='already_done', with_leg_two=False)
+
+        everything = _line(await _consequence_report(project), CANDIDATE).all_settled
+
+        assert (everything.settled, everything.unreviewed, everything.usable) == (3, 0, 2)
+
+
+def _paired_header_line(lines: list[str]) -> str:
+    [header] = [line for line in lines if line.startswith('shape ')]
+    return header
