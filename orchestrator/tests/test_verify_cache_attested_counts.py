@@ -8,7 +8,11 @@ import logging
 import pytest
 
 from orchestrator.verify_cache import attested_counts
-from orchestrator.verify_cache.attested_counts import TEST_COUNTS_SCHEMA, AttestedCounts, read_attestation
+from orchestrator.verify_cache.attested_counts import (
+    TEST_COUNTS_SCHEMA,
+    AttestedCounts,
+    read_attestation,
+)
 
 _WELL_FORMED = {'schema': TEST_COUNTS_SCHEMA, 'selected': 7, 'reported': 6}
 
