@@ -219,6 +219,12 @@ class FleetCensus:
     grandfathered, the rest pass. The fleet seeds these beside the dual
     escalation tree's own eval, under distinct eval ids.
 
+    Task 13885 (2026-12-14) regrew two populations for its budget raises: the
+    escalation detail now averages 2,900 characters, the day's peak (live
+    served 1,009,207 bytes, 1,276,034 at the 2026-12-13 peak), and the
+    memory-eval runs per eval are 18, 17, 14 and 17, the trend term having
+    grown about 1.9 KB per daily run (live served 102,250 bytes).
+
     Re-grow this census, rather than loosening a budget, whenever a budget
     raised for real growth would otherwise trip the sweep's slack rule.
     """
@@ -346,7 +352,7 @@ CENSUS = FleetCensus(
     skip_events_per_task=10,
     metadata_extra_len=3000,
     escalation=EscalationShape(
-        detail_len=2335, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
+        detail_len=2900, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
     ),
     reconciliation_escalations=85,
     merge_history_days=196,
@@ -390,19 +396,19 @@ CENSUS = FleetCensus(
     quality=QualityShape(landings=4512, modules=420, snapshot_diff_chars=470_807),
     memory_evals=(
         MemoryEvalShape(
-            'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=6,
+            'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=18,
             item_key_len=31, detail_len=56, corpus_counts=17,
         ),
         MemoryEvalShape(
-            'e4-staleness-fleet', window_metrics=4, tripwire_items=76, runs=5,
+            'e4-staleness-fleet', window_metrics=4, tripwire_items=76, runs=17,
             item_key_len=27, detail_len=89, corpus_counts=30,
         ),
         MemoryEvalShape(
-            'e6-corpus-health-fleet', window_metrics=44, tripwire_items=0, runs=2,
+            'e6-corpus-health-fleet', window_metrics=44, tripwire_items=0, runs=14,
             item_key_len=0, detail_len=80, corpus_counts=3,
         ),
         MemoryEvalShape(
-            'e7-write-after-miss-fleet', window_metrics=1, tripwire_items=0, runs=5,
+            'e7-write-after-miss-fleet', window_metrics=1, tripwire_items=0, runs=17,
             item_key_len=0, detail_len=54, corpus_counts=16,
         ),
     ),
