@@ -77,6 +77,7 @@ class TestShape:
             'tip_sha',
             'verify_cache',
             'tests_only_selection',
+            'merge_screen_manifest',
         }
 
     def test_tests_only_selection_defaults_to_off(self):
