@@ -974,6 +974,26 @@ async def _prefix_scene_upto_finalize(
 
 
 
+async def _walked_prefix_scene(
+    git_repo: Path, tmp_path: Path, monkeypatch, *,
+    db_name: str = 'delta-walk.db', advance_hook=None, on_landed=None,
+) -> dict:
+    """:func:`_prefix_scene_upto_finalize`, then THROUGH ``_finalize_inflight``.
+
+    *on_landed*, when given, is installed as the worker's ``_on_merge_landed``
+    hook first; the event-loop turn after finalize lets every
+    ``_on_finalized`` done-callback run.
+    """
+    s = await _prefix_scene_upto_finalize(
+        git_repo, tmp_path, monkeypatch, db_name=db_name, advance_hook=advance_hook,
+    )
+    if on_landed is not None:
+        s['worker']._on_merge_landed = on_landed
+    s['advanced'] = await s['worker']._finalize_inflight(s['entry'])
+    await asyncio.sleep(0)
+    return s
+
+
 @dataclasses.dataclass(frozen=True)
 class _WalkedPrefix:
     """What :func:`_prefix_scene_upto_finalize` plus ``_finalize_inflight`` did,
@@ -1015,16 +1035,13 @@ async def _walk_prefix(
     """
     repo = seed_repo(scratch / 'repo', DEEP_SCENE_SEED)
     await _add_recording_seed_to_repo(repo)
-    s = await _prefix_scene_upto_finalize(repo, scratch, mp, db_name='delta-walk.db')
-    worker, chain, reqs = s['worker'], s['chain'], s['reqs']
     seen: list[tuple[str, str, str]] = []
-    if record_hook:
-        async def _hook(task_id, base_sha, head_sha):
-            seen.append((task_id, base_sha, head_sha))
 
-        worker._on_merge_landed = _hook
-    advanced = await worker._finalize_inflight(s['entry'])
-    await asyncio.sleep(0)  # let every `_on_finalized` done-callback run
+    async def _hook(task_id, base_sha, head_sha):
+        seen.append((task_id, base_sha, head_sha))
+
+    s = await _walked_prefix_scene(repo, scratch, mp, on_landed=_hook if record_hook else None)
+    worker, chain, reqs, advanced = s['worker'], s['chain'], s['reqs'], s['advanced']
 
     link_shas = [mc for _tid, mc in chain.links]
     ancestry: dict[str, int] = {}
@@ -1125,14 +1142,7 @@ class TestInOrderCasWalk:
         wires to ``_note_merge_all``, and the one downstream consumer of the
         walk that reads a RANGE rather than a single sha.
         """
-        s = await _prefix_scene_upto_finalize(
-            git_repo, tmp_path, monkeypatch, db_name='delta-walk.db',
-        )
-        if on_landed is not None:
-            s['worker']._on_merge_landed = on_landed
-        s['advanced'] = await s['worker']._finalize_inflight(s['entry'])
-        await asyncio.sleep(0)  # let every `_on_finalized` done-callback run
-        return s
+        return await _walked_prefix_scene(git_repo, tmp_path, monkeypatch, on_landed=on_landed)
 
     @_WALKED_PREFIX
     async def test_advance_main_runs_once_per_chain_item_in_land_order(self, walked_prefix: _WalkedPrefix) -> None:
@@ -3358,12 +3368,9 @@ class TestChainWalkConsumesNoPermits:
         db_name: str, hook=None,
     ) -> dict:
         """Build the 4-item chain and drive it THROUGH ``_finalize_inflight``."""
-        s = await _prefix_scene_upto_finalize(
+        return await _walked_prefix_scene(
             git_repo, tmp_path, monkeypatch, db_name=db_name, advance_hook=hook,
         )
-        s['advanced'] = await s['worker']._finalize_inflight(s['entry'])
-        await asyncio.sleep(0)  # let every `_on_finalized` done-callback run
-        return s
 
     @_WALKED_PREFIX
     async def test_a_full_landing_leaves_the_pipeline_quiescent(self, walked_prefix: _WalkedPrefix) -> None:
