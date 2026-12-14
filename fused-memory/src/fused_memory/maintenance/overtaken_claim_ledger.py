@@ -194,6 +194,15 @@ def _judgment_record(row: sqlite3.Row) -> JudgmentRecord:
 
 
 @dataclass(frozen=True)
+class LedgeredVerdict:
+    """A claim's newest verdict: *prior* as the due rules read it, and *judgment*, the
+    whole row it was read from."""
+
+    prior: PriorJudgment
+    judgment: JudgmentRecord
+
+
+@dataclass(frozen=True)
 class AmendmentRow:
     claim: AmendmentClaim
     outcome: WriteOutcome
@@ -284,22 +293,33 @@ class OvertakenClaimsLedger:
         rows = self._conn.execute('SELECT * FROM judgments WHERE run_id = ? ORDER BY id', (run_id,))
         return tuple(_judgment_record(row) for row in rows)
 
-    def latest_verdict(self, key: ClaimKey) -> PriorJudgment | None:
+    def latest_verdict(self, key: ClaimKey) -> LedgeredVerdict | None:
         """The newest verdict for *key*; neither a failed judgment nor a dry run's verdict is one.
 
-        For an ``overtaken`` verdict it also says what became of its amendment
-        writes, the ``overtaken`` rows recorded at or after the verdict: a run
-        stamps its judgments and its writes with the same instant.
+        For an ``overtaken`` verdict its prior also says what became of its
+        amendment writes, the ``overtaken`` rows recorded at or after the
+        verdict: a run stamps its judgments and its writes with the same instant.
         """
-        record = self.latest_verdict_record(key)
-        if record is None or record.verdict is None:
+        row = self._conn.execute(
+            f'SELECT * FROM judgments WHERE {_KEY_MATCH} '
+            'AND verdict IS NOT NULL '
+            'AND run_id NOT IN (SELECT run_id FROM runs WHERE dry_run = 1) '
+            'ORDER BY judged_at DESC, id DESC LIMIT 1',
+            _key_values(key),
+        ).fetchone()
+        judgment = None if row is None else _judgment_record(row)
+        if judgment is None or judgment.verdict is None:
             return None
-        prior = PriorJudgment(verdict=record.verdict, seen=record.seen, judged_at=record.judged_at)
-        if record.verdict is not ClaimVerdict.OVERTAKEN:
-            return prior
+        prior = PriorJudgment(verdict=judgment.verdict, seen=judgment.seen, judged_at=judgment.judged_at)
+        if judgment.verdict is ClaimVerdict.OVERTAKEN:
+            prior = self._with_unlanded_write(key, prior)
+        return LedgeredVerdict(prior=prior, judgment=judgment)
+
+    def _with_unlanded_write(self, key: ClaimKey, prior: PriorJudgment) -> PriorJudgment:
+        """*prior*, saying what it calls for if its amendment was tried and did not land."""
         outcomes = [
             row.outcome for row in self.write_rows(key)
-            if row.claim is AmendmentClaim.OVERTAKEN and row.recorded_at >= record.judged_at
+            if row.claim is AmendmentClaim.OVERTAKEN and row.recorded_at >= prior.judged_at
         ]
         if not outcomes or any(outcome in LANDED_OUTCOMES for outcome in outcomes):
             return prior
@@ -308,17 +328,6 @@ class OvertakenClaimsLedger:
             unlanded=_UNLANDED[outcomes[-1]],
             failed_writes=outcomes.count(WriteOutcome.FAILED),
         )
-
-    def latest_verdict_record(self, key: ClaimKey) -> JudgmentRecord | None:
-        """The whole judgment :meth:`latest_verdict` reads for *key*."""
-        row = self._conn.execute(
-            f'SELECT * FROM judgments WHERE {_KEY_MATCH} '
-            'AND verdict IS NOT NULL '
-            'AND run_id NOT IN (SELECT run_id FROM runs WHERE dry_run = 1) '
-            'ORDER BY judged_at DESC, id DESC LIMIT 1',
-            _key_values(key),
-        ).fetchone()
-        return None if row is None else _judgment_record(row)
 
     def record_unfinished(self, ref: str, at: datetime) -> None:
         with self._conn:

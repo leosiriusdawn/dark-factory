@@ -71,6 +71,13 @@ class UnlandedWrite(StrEnum):
     REJUDGE = 'rejudge'
 
 
+class WriteRetry(StrEnum):
+    """What becomes of an ``overtaken`` verdict whose write is to be retried."""
+
+    DUE = 'due'
+    GIVEN_UP = 'given_up'
+
+
 @dataclass(frozen=True)
 class ClaimKey:
     """One judged claim: a note, a kind and its subject.
@@ -100,6 +107,15 @@ class PriorJudgment:
     judged_at: datetime
     unlanded: UnlandedWrite | None = None
     failed_writes: int = 0
+
+    def __post_init__(self) -> None:
+        if self.unlanded is not None and self.verdict is not ClaimVerdict.OVERTAKEN:
+            raise ValueError(
+                'only an overtaken verdict has an unlanded write; got '
+                f'verdict={self.verdict!r} unlanded={self.unlanded!r}',
+            )
+        if self.failed_writes < 0:
+            raise ValueError(f'a count of failed writes, got failed_writes={self.failed_writes!r}')
 
 
 @dataclass(frozen=True)
@@ -225,14 +241,15 @@ def file_marker_due(
     return prior is None or prior.unlanded is UnlandedWrite.REJUDGE or newest.sha != prior.seen
 
 
-def write_retry_due(*, prior: PriorJudgment | None, max_write_attempts: int) -> bool:
-    """The verdict's amendment is to be written again: its write did not land and has
-    failed fewer than *max_write_attempts* times."""
-    return (
-        prior is not None
-        and prior.unlanded is UnlandedWrite.RETRY
-        and prior.failed_writes < max_write_attempts
-    )
+def write_retry(*, prior: PriorJudgment | None, max_write_attempts: int) -> WriteRetry | None:
+    """Whether a verdict whose write did not land and is to be retried is written again,
+    which it is while that write has failed fewer than *max_write_attempts* times, or
+    given up; ``None`` for a verdict whose write is not to be retried."""
+    if prior is None or prior.unlanded is not UnlandedWrite.RETRY:
+        return None
+    if prior.failed_writes < max_write_attempts:
+        return WriteRetry.DUE
+    return WriteRetry.GIVEN_UP
 
 
 @dataclass(frozen=True)

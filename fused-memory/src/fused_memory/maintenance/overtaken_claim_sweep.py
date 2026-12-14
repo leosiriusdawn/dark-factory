@@ -72,14 +72,14 @@ from fused_memory.maintenance.overtaken_claim_candidates import (
     FileClaim,
     PriorJudgment,
     TaskClaim,
-    UnlandedWrite,
+    WriteRetry,
     cap_oldest_first,
     file_claims,
     file_marker_due,
     file_marker_may_be_due,
     task_claims,
     task_link_due,
-    write_retry_due,
+    write_retry,
 )
 from fused_memory.maintenance.overtaken_claim_file_history import (
     FileHistory,
@@ -88,6 +88,7 @@ from fused_memory.maintenance.overtaken_claim_file_history import (
 from fused_memory.maintenance.overtaken_claim_ledger import (
     AmendmentClaim,
     JudgmentRecord,
+    LedgeredVerdict,
     OvertakenClaimsLedger,
     WriteOutcome,
 )
@@ -497,36 +498,44 @@ async def _reopen(
 _Seen = JudgedTaskFacts | JudgedCommit
 
 
+def _prior(latest: LedgeredVerdict | None) -> PriorJudgment | None:
+    return None if latest is None else latest.prior
+
+
 def _unlanded(
-    run: _Run, claim: Claim, prior: PriorJudgment | None, seen: Callable[[JudgmentRecord], _Seen],
+    run: _Run, claim: Claim, latest: LedgeredVerdict | None, seen: Callable[[JudgmentRecord], _Seen],
 ) -> _Retry | _GivenUp | None:
     """The earlier overtaken verdict on *claim* to write again, or given up; *seen* rebuilds
     what its judge saw from its ledgered judgment."""
-    if write_retry_due(prior=prior, max_write_attempts=run.settings.max_write_attempts):
-        record = run.ledger.latest_verdict_record(claim.key)
-        if record is None:
-            raise LookupError(f'{claim.key}: the verdict to write again is not in the ledger')
-        return _Retry(
-            claim=claim,
-            judged=JudgedInput(
-                key=claim.key, note_sha256=record.note_sha256, seen=seen(record),
-                sentence=record.sentence,
-            ),
-            judge=AdjudicatorIdentity(model=record.model, prompt_sha256=record.prompt_sha256),
-        )
-    if prior is not None and prior.unlanded is UnlandedWrite.RETRY:
+    if latest is None:
+        return None
+    retry = write_retry(prior=latest.prior, max_write_attempts=run.settings.max_write_attempts)
+    if retry is None:
+        return None
+    if retry is WriteRetry.GIVEN_UP:
         return _GivenUp(claim.key)
-    return None
+    judgment = latest.judgment
+    return _Retry(
+        claim=claim,
+        judged=JudgedInput(
+            key=claim.key, note_sha256=judgment.note_sha256, seen=seen(judgment),
+            sentence=judgment.sentence,
+        ),
+        judge=AdjudicatorIdentity(model=judgment.model, prompt_sha256=judgment.prompt_sha256),
+    )
 
 
-def _due_task(run: _Run, claim: TaskClaim, view: TaskFactsView | None) -> _DueTask | _Retry | _GivenUp | None:
+def _classify_task(
+    run: _Run, claim: TaskClaim, view: TaskFactsView | None,
+) -> _DueTask | _Retry | _GivenUp | None:
+    """The claim, if due to be judged, written again or given up."""
     found = _found(view)
     if found is None or found.status is None or found.status not in TERMINAL:
         return None
-    prior = run.ledger.latest_verdict(claim.key)
+    latest = run.ledger.latest_verdict(claim.key)
     due = task_link_due(
         status=found.status,
-        prior=prior,
+        prior=_prior(latest),
         last_unfinished_at=run.ledger.last_unfinished_at(claim.ref),
     )
     if due:
@@ -536,21 +545,22 @@ def _due_task(run: _Run, claim: TaskClaim, view: TaskFactsView | None) -> _DueTa
             task_title=found.title or '',
         )
     return _unlanded(
-        run, claim, prior,
-        lambda record: JudgedTaskFacts(status=record.seen, finished_how=record.finished_how),
+        run, claim, latest,
+        lambda judgment: JudgedTaskFacts(status=judgment.seen, finished_how=judgment.finished_how),
     )
 
 
-async def _due_file(run: _Run, claim: FileClaim, root: Path) -> _DueFile | _Retry | _GivenUp | None:
-    """The claim, if due to be judged or written again; git is asked only when some commit
-    could make it due to be judged."""
-    prior = run.ledger.latest_verdict(claim.key)
+async def _classify_file(run: _Run, claim: FileClaim, root: Path) -> _DueFile | _Retry | _GivenUp | None:
+    """The claim, if due to be judged, written again or given up; git is asked only when
+    some commit could make it due to be judged."""
+    latest = run.ledger.latest_verdict(claim.key)
     after = claim.note.created_at
     unlanded = _unlanded(
-        run, claim, prior, lambda record: JudgedCommit(project_root=root, after=after, sha=record.seen),
+        run, claim, latest, lambda judgment: JudgedCommit(project_root=root, after=after, sha=judgment.seen),
     )
     if unlanded is not None:
         return unlanded
+    prior = _prior(latest)
     rejudge_after_days = run.settings.rejudge_after_days
     if not file_marker_may_be_due(prior=prior, now=run.now, rejudge_after_days=rejudge_after_days):
         return None
@@ -567,7 +577,7 @@ async def _select_due(
 ) -> _Selection:
     found: list[_Found] = [
         item for claim in _all_task_claims(notes)
-        if (item := _due_task(run, claim, facts.get(claim.ref))) is not None
+        if (item := _classify_task(run, claim, facts.get(claim.ref))) is not None
     ]
     unread: list[_Unread] = []
     rootless: dict[str, int] = {}
@@ -581,7 +591,7 @@ async def _select_due(
             continue
         for claim in claims:
             try:
-                found_file = await _due_file(run, claim, root)
+                found_file = await _classify_file(run, claim, root)
             except FileHistoryUnavailable as exc:
                 unread.append(_Unread(project_id, claim.path, str(exc)))
                 continue
