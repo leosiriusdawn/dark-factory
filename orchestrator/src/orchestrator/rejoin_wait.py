@@ -93,6 +93,9 @@ class RejoinWaitPass:
         if self.escalations.has_open_l1(overdue.task_id, category=CATEGORY):
             return
         row = await self._read_row(overdue.task_id)
+        if self.holds.stamp_owned(overdue.task_id) is None:
+            logger.info('Rejoin wait: the hold of task %s ended while its row was read; no L1 filed', overdue.task_id)
+            return
         esc = _escalation(self.escalations.make_id(overdue.task_id), overdue, row)
         self.escalations.submit(esc)
         if self.event_store is not None:

@@ -210,6 +210,26 @@ async def test_an_unread_status_files_nothing_and_releases_nothing(
     assert scene.held() == scene.keys
 
 
+@pytest.mark.asyncio
+async def test_a_task_started_while_its_row_is_read_is_left_without_an_alarm(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_row = scene.statuses.get_task
+
+    async def _started_meanwhile(task_id: str, /) -> dict | None:
+        row = await read_row(task_id)
+        assert scene.scheduler.release_restored_hold(task_id)
+        close_wait_alarms(scene.escalations, task_id, request_id=_REQUEST_ID)
+        return row
+
+    monkeypatch.setattr(scene.statuses, 'get_task', _started_meanwhile)
+
+    await scene.wait_pass().run_pass()
+
+    assert scene.filed() == []
+    assert scene.store.fetch_events_by_type('escalation_created') == []
+
+
 _ROW_FACTS_DEFECT = 'review:10216:3c908316d848'
 _BEAT = '2026-12-09T05:00:00+00:00'
 
