@@ -34,8 +34,8 @@ def test_config_rejects_a_bad_pair_naming_the_field_and_values(
 
     message = str(caught.value)
     assert 'verify_host_battery' in message
-    assert str(floor) in message
-    assert str(readmit) in message
+    assert f'floor_percent={floor}' in message
+    assert f'readmit_percent={readmit}' in message
 
 
 @pytest.mark.parametrize(('floor', 'readmit'), [(50, 50), (0, 0), (0, 100), (100, 100)])
