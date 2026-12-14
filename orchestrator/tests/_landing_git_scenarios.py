@@ -25,6 +25,10 @@ residual the producer accepts: a multi-commit branch squash-merged onto main.
 :func:`build_reseeded_ancestor_tip` is a false positive it must refuse: a
 reseeded tip that one later, unrelated main commit matches by subject alone.
 
+Each builder also has a run-shared scene template (``*_SCENE``): a fresh
+repository with the ``chore: initial commit`` README commit, then the builder.
+:func:`landing_scene` copies one and hands back its :class:`Scenario`.
+
 Both isolation guards from ``_orch_helpers`` are applied to every repository
 (esc-3072-3): ``assert_isolated_git_repo`` runs BEFORE any subprocess, so a
 rejected root writes nothing anywhere, and ``git_env_with_ceiling`` caps git's
@@ -36,9 +40,11 @@ enclosing dark-factory checkout.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from _git_fixtures import GitScene, RepoSeed, copy_scene
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 
 TASK_ID = '4647'
@@ -51,6 +57,9 @@ OTHER_PATH = 'pkg/helper.py'
 
 #: The commit identity every repository :meth:`LandingRepo.init` creates holds.
 REPO_IDENTITY = (('user.email', 'test@test.com'), ('user.name', 'Test'))
+
+#: The one commit every landing repository starts from, before any builder runs.
+INITIAL_COMMIT_SEED = RepoSeed(files=(('README.md', '# Test\n'),), message='chore: initial commit')
 
 
 def numbered_lines(prefix: str, count: int, *, start: int = 0) -> str:
@@ -513,3 +522,58 @@ def rewind_landing(sc: Scenario) -> str:
     sc.landed_sha = None
     sc.refresh()
     return repo.sha('main')
+
+
+@dataclass(frozen=True)
+class LandingFacts:
+    """A built :class:`Scenario`'s refs and metadata, as a scene template records them."""
+
+    branch: str
+    branch_tip_sha: str
+    branch_base_sha: str
+    main_sha: str
+    landed_sha: str | None
+    work_paths: tuple[str, ...]
+    metadata: dict[str, object]
+
+
+def _landing_scene(name: str, build: Callable[[LandingRepo], Scenario]) -> GitScene[LandingFacts]:
+    async def build_scene(root: Path) -> LandingFacts:
+        repo = LandingRepo.init(root)
+        repo.commit(INITIAL_COMMIT_SEED.message, dict(INITIAL_COMMIT_SEED.files))
+        sc = build(repo)
+        return LandingFacts(
+            branch=sc.branch, branch_tip_sha=sc.branch_tip_sha,
+            branch_base_sha=sc.branch_base_sha, main_sha=sc.main_sha,
+            landed_sha=sc.landed_sha, work_paths=sc.work_paths, metadata=dict(sc.metadata),
+        )
+
+    return GitScene(name=f'landing-{name}', build=build_scene, facts=LandingFacts)
+
+
+MERGED_LANDING_SCENE = _landing_scene('merged', build_merged_landing)
+REBASED_LANDING_SCENE = _landing_scene('rebased', build_rebased_landing)
+SYNC_MERGE_BRANCH_SCENE = _landing_scene('sync-merge', build_sync_merge_branch)
+NO_OP_LANDING_SCENE = _landing_scene('no-op', build_no_op_landing)
+DEGENERATE_BRANCH_SCENE = _landing_scene('degenerate', build_degenerate_branch)
+UNLANDED_BRANCH_SCENE = _landing_scene('unlanded', build_unlanded_branch)
+SQUASHED_LANDING_SCENE = _landing_scene('squashed', build_squashed_landing)
+RESEEDED_ANCESTOR_TIP_SCENE = _landing_scene('reseeded-ancestor-tip', build_reseeded_ancestor_tip)
+MAIN_MERGED_ONLY_BRANCH_SCENE = _landing_scene(
+    'main-merged-only', build_main_merged_only_branch,
+)
+LANDING_THEN_MAIN_MERGED_BACK_SCENE = _landing_scene(
+    'landing-then-main-merged-back', build_landing_then_main_merged_back,
+)
+
+
+def landing_scene(dest: Path, scene: GitScene[LandingFacts]) -> Scenario:
+    """A private copy of *scene* at an absent or empty *dest*, as the :class:`Scenario` its builder returned."""
+    copy = copy_scene(dest, scene)
+    facts = copy.facts
+    return Scenario(
+        repo=LandingRepo(copy.root), branch=facts.branch,
+        branch_tip_sha=facts.branch_tip_sha, branch_base_sha=facts.branch_base_sha,
+        main_sha=facts.main_sha, landed_sha=facts.landed_sha,
+        work_paths=facts.work_paths, metadata=dict(facts.metadata),
+    )
