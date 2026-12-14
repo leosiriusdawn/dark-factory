@@ -23,6 +23,8 @@ provenance of the studies they cite, not live counts.
 
 > **Amended 2026-12-14** (task 13936, Leo ruling 2026-12-13 on reify esc-7700-1): § Reify seam contract restates Reify's side against reify main as landed.
 
+> **Amended 2026-12-14** (task 11446): the tree tier of a project whose test leg is not pytest needs a test-count attestation from that leg; see § Admission and § Reify seam contract.
+
 ## Goal
 
 A verify replays a recorded green verdict for every **unit** whose inputs are
@@ -307,9 +309,11 @@ shared.
 ### Admission — when a green may be recorded
 
 Only a unit whose run finished `rc=0`, not timed out, not TRIVIAL, not produced under
-`flake_suppression`, whose junit `tests=` equals its collected count (the truncation
+`flake_suppression`, whose reported test count equals its selected count (the truncation
 hole 5492 closes at the gate; the recorder checks the same property), under mode
-`log` or `on`. Units of a module flagged `verify_cache: never` (the repo-wide guard
+`log` or `on`. A pytest leg's counts are its junit `tests=` and pytest's collected
+tally; a test leg that is not pytest has counts only when it attests them
+(`orchestrator/src/orchestrator/verify_cache/attested_counts.py`, task 11446). Units of a module flagged `verify_cache: never` (the repo-wide guard
 module, § δ) are never recorded and never hit. Tests marked `repo_state` are never
 recorded (§ per-test).
 
@@ -785,9 +789,11 @@ Invariants:
 
 ### Reify seam contract (owned here; implemented by the reify PRD that ι triggers)
 
-The tree tier needs nothing from Reify: the orchestrator keys the whole verify on
-the merge tree OID, the rendered spec and the toolchain fingerprint, and replays
-or runs. The per-step tier is Reify code and is out of scope here; what this PRD
+The tree tier needs one thing from Reify: its test leg writing the test-count
+attestation (`orchestrator/src/orchestrator/verify_cache/attested_counts.py`), filed
+as a Reify task (task 11446). Without it the test leg is never admitted, so no tree
+green is recorded. Otherwise the orchestrator keys the whole verify on the merge tree
+OID, the rendered spec and the toolchain fingerprint, and replays or runs. The per-step tier is Reify code and is out of scope here; what this PRD
 fixes is the seam, so neither side can drift (Leo, 2026-09-19, option 2).
 
 **Reify's side as landed** (measured against reify main `5e6222540b`, 2026-12-14):

@@ -6947,6 +6947,19 @@ blocker. `orchestrator verify-cache status` shows the switch meanwhile
 The registry is derived state in its own sqlite file; deleting it is a cold
 start, not a data loss.
 
+### A test leg that is not pytest
+
+A test leg's green, and so the tree's, is recorded only when the leg's test
+counts are known and agree. A pytest leg gets its counts from the injected junit
+report and pytest's own tally. Any other test leg (Reify's `verify.sh`) must
+attest them: it writes the JSON described in
+`orchestrator/src/orchestrator/verify_cache/attested_counts.py` to the path in
+`$DF_VERIFY_TEST_COUNTS`. The variable is offered only when the leg has a
+planned report (a full-breadth merge, or a task verify with an attempt) and the
+role's cache mode is not `off`. Without an attestation the test unit's admission
+reads `test counts unknown`, and the tree's `units neither admitted nor
+replayed`.
+
 ### Pointer table
 
 | Item | Disposition |
