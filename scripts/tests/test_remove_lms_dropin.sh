@@ -41,8 +41,8 @@
 # Running it BY HAND does not take that lock; expect to slow (not break) a
 # concurrent verify if you do.  A by-hand run SIGKILLed before its
 # `trap cleanup EXIT` fires strands the default template's unit and drop-in
-# in $XDG_RUNTIME_DIR/systemd/user, a tmpfs cleared at logout or reboot; the
-# wrapper's prune reaps that residue sooner, after _STALE_AFTER_S.
+# in $XDG_RUNTIME_DIR/systemd/user, a tmpfs; the wrapper's prune reaps that
+# residue after _STALE_AFTER_S.
 #
 # Usage: scripts/tests/test_remove_lms_dropin.sh
 #        LMS_SELFTEST_TEMPLATE='lms-dropin-selftest-<unique>@' scripts/tests/test_remove_lms_dropin.sh
