@@ -54,6 +54,12 @@ _COLUMNS = (
 )
 
 
+def _require_keys(task_id: str, keys: frozenset[str]) -> frozenset[str]:
+    if not keys:
+        raise ValueError(f'resume row for task {task_id}: keys must be non-empty, got []')
+    return keys
+
+
 @dataclass(frozen=True)
 class ResumeRow:
     task_id: str
@@ -64,11 +70,7 @@ class ResumeRow:
     restored_not_started: bool
 
     def __post_init__(self) -> None:
-        if not self.keys:
-            raise ValueError(
-                f'resume row for task {self.task_id}: keys must be non-empty, '
-                f'got {sorted(self.keys)!r}',
-            )
+        _require_keys(self.task_id, self.keys)
         if self.first_started_at.utcoffset() is None:
             raise ValueError(
                 f'resume row for task {self.task_id}: first_started_at must be '
@@ -151,53 +153,61 @@ class ResumeRecord:
         apply_full_durability_pragmas_sync(conn, busy_timeout_ms=5000)
         return conn
 
-    def _write(self, sql: str, params: tuple) -> None:
+    def _write(self, *statements: tuple[str, tuple]) -> None:
+        """Run *statements* in one transaction."""
         conn = self._connect()
         try:
             with conn:
-                conn.execute(sql, params)
+                for sql, params in statements:
+                    conn.execute(sql, params)
         finally:
             conn.close()
 
     def record_held(self, task_id: str, keys: Iterable[str]) -> None:
-        """Create the task's row (first start now, no stops, unmarked) or replace its keys."""
-        held = frozenset(keys)
-        if not held:
-            raise ValueError(f'record_held for task {task_id}: keys must be non-empty')
+        """Create the task's row (first start now, no stops, unmarked) or replace its keys.
+
+        A row another schema version wrote is replaced whole, so every column
+        of a row is its stamped version's.
+        """
+        held = _require_keys(task_id, frozenset(keys))
         self._write(
-            f'INSERT INTO resume_rows ({_COLUMNS}) VALUES (?, ?, ?, 0, ?, 0, ?) '
-            'ON CONFLICT(task_id) DO UPDATE SET '
-            'keys=excluded.keys, lock_depth=excluded.lock_depth',
             (
-                task_id, _stored_keys(held), _stored_instant(self._now()),
-                self._lock_depth, self._schema_version,
+                'DELETE FROM resume_rows WHERE task_id=? AND schema_version<>?',
+                (task_id, self._schema_version),
+            ),
+            (
+                f'INSERT INTO resume_rows ({_COLUMNS}) VALUES (?, ?, ?, 0, ?, 0, ?) '
+                'ON CONFLICT(task_id) DO UPDATE SET '
+                'keys=excluded.keys, lock_depth=excluded.lock_depth',
+                (
+                    task_id, _stored_keys(held), _stored_instant(self._now()),
+                    self._lock_depth, self._schema_version,
+                ),
             ),
         )
 
     def record_restored(self, row: ResumeRow, *, unclean_stop: bool) -> None:
         """Write an old row back marked restored-not-started, one more stop if *unclean_stop*."""
-        self._write(
+        self._write((
             f'INSERT OR REPLACE INTO resume_rows ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, 1, ?)',
             (
                 row.task_id, _stored_keys(row.keys), _stored_instant(row.first_started_at),
                 row.unclean_stops + (1 if unclean_stop else 0), row.lock_depth,
                 self._schema_version,
             ),
-        )
+        ))
 
     def record_started(self, task_id: str) -> None:
-        self._write(
-            'UPDATE resume_rows SET restored_not_started=0 WHERE task_id=?', (task_id,),
-        )
+        self._write(('UPDATE resume_rows SET restored_not_started=0 WHERE task_id=?', (task_id,)))
 
     def record_released(self, task_id: str, *, shutting_down: bool) -> None:
         """Remove the task's row, unless the release is part of the process shutting down."""
         if shutting_down:
             return
-        self._write('DELETE FROM resume_rows WHERE task_id=?', (task_id,))
+        self._write(('DELETE FROM resume_rows WHERE task_id=?', (task_id,)))
 
     def record_outcome(self, task_id: str) -> None:
-        self._write('UPDATE resume_rows SET unclean_stops=0 WHERE task_id=?', (task_id,))
+        self._write(('UPDATE resume_rows SET unclean_stops=0 WHERE task_id=?', (task_id,)))
 
     def take_rows_for_restart(self) -> list[ResumeRow]:
         """Every row, oldest first start first, read and cleared in one transaction.

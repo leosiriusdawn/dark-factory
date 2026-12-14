@@ -114,6 +114,32 @@ class TestRecordHeld:
         assert row.lock_depth == 3
         assert row.keys == frozenset({'pkg/a/x'})
 
+    def test_a_write_over_a_row_of_another_schema_version_replaces_the_row_whole(
+        self, tmp_path: Path,
+    ) -> None:
+        clock = _Clock()
+        other = _record(tmp_path, clock, schema_version=SCHEMA_VERSION + 1)
+        other.record_restored(
+            _row('A', unclean_stops=2, first_started_at=_T0 - timedelta(hours=3)),
+            unclean_stop=False,
+        )
+        clock.advance(30)
+
+        _record(tmp_path, clock).record_held('A', frozenset({'pkg/refined'}))
+
+        assert _take(tmp_path) == [_row(
+            'A', keys=frozenset({'pkg/refined'}), first_started_at=_T0 + timedelta(minutes=30),
+        )]
+
+    def test_refuses_empty_keys_as_a_row_does(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError) as from_row:
+            _row(keys=frozenset())
+        with pytest.raises(ValueError) as from_record_held:
+            _record(tmp_path).record_held('A', frozenset())
+
+        assert str(from_record_held.value) == str(from_row.value)
+        assert _take(tmp_path) == []
+
 
 class TestRecordReleased:
     def test_release_removes_the_row(self, tmp_path: Path) -> None:
