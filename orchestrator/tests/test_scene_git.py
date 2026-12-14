@@ -14,7 +14,7 @@ from _orch_helpers import count_git_spawns
 from _scene_git import SCENE_BRANCH_GIT_SPAWNS, git, task_branch_worktree
 from _workflow_helpers import _make_git_ops
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 FILES = {'src/feature.py': 'VALUE = 1\n', 'notes.md': '# notes\n'}
 
