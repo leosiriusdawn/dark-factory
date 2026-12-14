@@ -661,12 +661,14 @@ class _ClaimScene(NamedTuple):
     wait: RejoinWaitPass
 
 
-def _claim_scene(tmp_path: Path, *, status: str) -> _ClaimScene:
-    """A real Scheduler over a task store holding task _TID as *status*, applying its writes."""
+def _claim_scene(tmp_path: Path, *, status: str, others: list[dict] | None = None) -> _ClaimScene:
+    """A real Scheduler over a task store holding task _TID as *status*, and *others*, applying its writes."""
     h = merge_lane_harness_factory(tmp_path)()
     h.config.psi_admission = PsiAdmissionConfig(enabled=False)
     store = EventStore(tmp_path / 'runs.db', 'run-test')
-    session = AppliedWritesTaskStoreSession([make_task(_TID, 'medium', _FILES, status=status)])
+    session = AppliedWritesTaskStoreSession(
+        [make_task(_TID, 'medium', _FILES, status=status), *(others or [])],
+    )
     scheduler = Scheduler(h.config, event_store=store, mcp_session=session)
     h.scheduler = scheduler
     h.event_store = store
@@ -784,9 +786,11 @@ class TestAStampOwnerOutlivesARefusedClaim:
         assert claim.holds.stamp_owned_ids() == []
 
 
-async def _request_owned_pending_claim_scene(tmp_path: Path) -> tuple[_ClaimScene, _Restorable]:
+async def _request_owned_pending_claim_scene(
+    tmp_path: Path, others: list[dict] | None = None,
+) -> tuple[_ClaimScene, _Restorable]:
     """A claim scene whose task, pending again, holds the hold its unfinished request restored."""
-    claim = _claim_scene(tmp_path, status='in-progress')
+    claim = _claim_scene(tmp_path, status='in-progress', others=others)
     request = _Restorable(result=asyncio.get_running_loop().create_future())
     await claim.holds.restore([request])
     claim.session.set_status(_TID, 'pending')
@@ -813,6 +817,7 @@ class TestARequestSettledUnderAClaimEndsItsHold:
         _during_the_claims_confirmation(claim, fail_and_settle)
 
         await _refused_claim(claim)
+        assert _TID in scheduler.held_task_ids()
         await h._run_rejoin_wait_pass()
 
         assert claim.session.row(_TID)['status'] == 'blocked'
@@ -842,6 +847,34 @@ class TestARequestSettledUnderAClaimEndsItsHold:
         assert _TID not in _held(claim.scene.scheduler)
         assert not claim.holds.holds(_TID, request.request_id)
         assert claim.holds.stamp_owned(_TID) is None
+        assert len(_event_data(claim.scene.store, 'lock_released', _TID)) == 1
+
+    @pytest.mark.defect(_SETTLED_UNDER_CLAIM_DEFECT)
+    async def test_a_pass_whose_status_read_fails_still_releases_the_settled_hold(
+        self, tmp_path: Path,
+    ) -> None:
+        other_tid, other_files = '41', ['c.py']
+        claim, request = await _request_owned_pending_claim_scene(
+            tmp_path, others=[make_task(other_tid, 'medium', other_files, status='pending')],
+        )
+
+        async def end_request() -> None:
+            claim.holds.release(_TID, request.request_id)
+
+        _during_the_claims_confirmation(claim, end_request)
+        claim.session.failing = {'get_task'}
+        await _refused_claim(claim)
+        claim.session.failing = set()
+        other = _stamp('mr-other', other_files)
+        await claim.holds.restore_from_stamps([(other_tid, other)])
+        reads = claim.session.count('get_statuses')
+        claim.session.failing = {'get_statuses'}
+
+        await claim.wait.run_pass()
+
+        assert claim.session.count('get_statuses') == reads + 1
+        assert claim.holds.stamp_owned(other_tid) == other
+        assert _TID not in _held(claim.scene.scheduler)
         assert len(_event_data(claim.scene.store, 'lock_released', _TID)) == 1
 
     async def test_a_request_ended_during_a_confirmed_claim_leaves_the_workflow_its_locks(
