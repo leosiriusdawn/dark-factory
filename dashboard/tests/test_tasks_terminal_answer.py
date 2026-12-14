@@ -24,7 +24,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from _canned_mcp import CannedMCP
-from _dashboard_helpers import bug_warnings, node_path
+from _dashboard_helpers import bug_warnings
+from _data_js_node import run_data_js_driver
 from shared.task_statuses import TERMINAL
 
 from dashboard.data.datum import DatumState
@@ -150,21 +151,14 @@ def _terminal_get_tasks(calls):
     ]
 
 
-# The REAL client's on-demand path, run over a body handed in on stdin. The
-# four scripts load in index.html's order because each later one destructures
-# an earlier one at module scope, and `document` stays undefined on purpose: data.js
-# starts polling only in a real browser document, so without one it loads
-# inert (dashboard/tests/js/_data_loader.mjs::loadDataJs records why).
+# The REAL client's on-demand path, run over a body handed in on stdin, against
+# data.js as _data_js_node.run_data_js_driver loads it. `document` stays
+# undefined on purpose: data.js starts polling only in a real browser document,
+# so without one it loads inert (dashboard/tests/js/_data_loader.mjs::loadDataJs
+# records why).
 _ON_DEMAND_CLIENT = r"""
-const fs = require('fs');
-const path = require('path');
-const [redux, project] = process.argv.slice(1);
+const [project] = args;
 const body = JSON.parse(fs.readFileSync(0, 'utf8'));
-globalThis.window = { dispatchEvent() {} };
-require(path.join(redux, 'poll_scope.js'));
-require(path.join(redux, 'endpoint_staleness.js'));
-require(path.join(redux, 'datum.js'));
-const api = require(path.join(redux, 'data.js'));
 api.requestOnDemand('terminal', project, {
   state: api.createPollState(),
   deps: { fetchImpl: () => Promise.resolve({ ok: true, json: async () => body }), now: () => 1 },
@@ -178,19 +172,8 @@ api.requestOnDemand('terminal', project, {
 def _request_on_demand(body, project):
     """``(outcome, datum)`` from data.js's REAL ``requestOnDemand`` over *body*."""
     import json
-    import subprocess
-    from pathlib import Path
 
-    redux = Path(__file__).parent.parent / 'src' / 'dashboard' / 'static' / 'redux'
-    result = subprocess.run(
-        [node_path(), '-e', _ON_DEMAND_CLIENT, str(redux), project],
-        input=json.dumps(body), capture_output=True, text=True, timeout=60,
-    )
-    assert result.returncode == 0, (
-        f'the client driver exited {result.returncode}\n'
-        f'--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}'
-    )
-    applied = json.loads(result.stdout)
+    applied = run_data_js_driver(_ON_DEMAND_CLIENT, project, stdin=json.dumps(body))
     return applied['outcome'], applied['datum']
 
 
