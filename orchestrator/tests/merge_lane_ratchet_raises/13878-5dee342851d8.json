@@ -1,0 +1,18 @@
+{
+  "task_id": "13878",
+  "reason": "Net-additive (task 13878): orchestrator/tests/conftest.py gains _production_durability_when_marked, the autouse opt-out that lets a production_durability test see shared.sqlite_durability.DURABILITY_TRIAD while the session runs under SCRATCH. Its one branch (marked or not) is the same marker opt-out shape as its sibling hermetic fixtures, such as _no_unexpected_exit_contract_violation and _hermetic_psi_reader. _patch_unless_marked cannot absorb it: that helper monkeypatches a module attribute, and this selection goes through the public use_durability context manager.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/tests/conftest.py",
+      "baseline": 60,
+      "current": 61
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6440,
+      "current": 6441
+    }
+  ]
+}
