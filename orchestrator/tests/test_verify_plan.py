@@ -65,6 +65,8 @@ from orchestrator.verify import _is_conftest as _legacy_is_conftest
 from orchestrator.verify import _is_test_file as _legacy_is_test_file
 from orchestrator.verify_cmd import (
     ToolKind,
+    applied_worker_count,
+    apply_pytest_numprocesses,
     parse_config_command,
     render,
     with_junitxml,
@@ -3470,6 +3472,59 @@ class TestVersionPinSurvivesPrefixScoping:
         """
         cmd = scope_prefix_to_keyword('npx pyright-foo', 'pyright', [_ESC_3805_FILE])
         assert render(cmd) == f'npx pyright {_ESC_3805_FILE}'
+
+
+_ROOT_RUN_XDIST_TEST_COMMAND = (
+    'uv run --project shared pytest tests/scripts/ --tb=short -q --timeout=300 -n auto --dist loadgroup'
+)
+_ROOT_RUN_XDIST_FLAGS = ('--tb=short', '-q', '--timeout=300', '-n', 'auto', '--dist', 'loadgroup')
+_ROOT_RUN_FILES = ['tests/scripts/test_a.py', 'tests/scripts/test_b.py']
+
+
+class TestPytestScopingKeepsTheModulesFlags:
+    """Task 14032: a FILE_SCOPED pytest run is the module's own command, retargeted.
+
+    A root-run module whose pyproject addopts carry no ``-n`` gets its xdist
+    flags from argv alone, so truncating at ``pytest`` ran it serially.
+    """
+
+    def test_a_root_run_command_keeps_every_flag(self):
+        cmd = scope_prefix_to_keyword(_ROOT_RUN_XDIST_TEST_COMMAND, 'pytest', _ROOT_RUN_FILES)
+        assert (cmd.raw, cmd.tool, cmd.uv_project, cmd.cwd_rel) == (None, ToolKind.PYTEST, 'shared', None)
+        assert cmd.base_flags == _ROOT_RUN_XDIST_FLAGS
+        assert cmd.targets == tuple(_ROOT_RUN_FILES)
+        assert render(cmd) == (
+            'uv run --project shared pytest --tb=short -q --timeout=300 -n auto --dist loadgroup '
+            'tests/scripts/test_a.py tests/scripts/test_b.py'
+        )
+
+    def test_a_cwd_shifted_command_keeps_its_flags_and_promotes_its_project(self):
+        cmd = scope_prefix_to_keyword(
+            'uv run --directory mymod pytest tests/ --tb=short -q --timeout=300', 'pytest', ['mymod/tests/test_x.py'],
+        )
+        assert render(cmd) == 'uv run --project mymod pytest --tb=short -q --timeout=300 mymod/tests/test_x.py'
+
+    def test_the_task_role_worker_cap_wins_and_loadgroup_survives(self):
+        scoped = scope_prefix_to_keyword(_ROOT_RUN_XDIST_TEST_COMMAND, 'pytest', _ROOT_RUN_FILES)
+        capped = apply_pytest_numprocesses(scoped, '8')
+        assert ('--dist', 'loadgroup') in zip(capped.base_flags, capped.base_flags[1:], strict=False)
+        assert applied_worker_count(capped.base_flags) == '8'
+
+    def test_the_task_role_production_floor_keeps_the_modules_flags(self):
+        mc = ModuleConfig(
+            prefix='orchestrator',
+            test_command='uv run --directory orchestrator pytest tests/ -n auto --dist loadgroup',
+            lint_command='uv run --directory orchestrator ruff check src/',
+        )
+        reader, list_py_under = _guard_family_seams()
+        plan = derive_verify_plan(
+            SOURCE_ONLY_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
+        )
+        run = _run_for(plan, 'orchestrator', 'pytest:')
+        assert run is not None
+        assert run.scope_kind is ScopeKind.FILE_SCOPED
+        assert run.cmd is not None
+        assert run.cmd.base_flags == ('-n', 'auto', '--dist', 'loadgroup')
 
 
 #: A repo-shaped tree: the root and two subprojects each carry pytest config.
