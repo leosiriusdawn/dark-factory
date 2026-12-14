@@ -231,10 +231,19 @@ def _logged_start_and_exit(tmp_path: Path) -> tuple[list[str], list[str]]:
     return start.split(), exit_.split()
 
 
+NO_TIMEOUT_SET = pytest.mark.parametrize(
+    'ambient', [{}, {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: ''}], ids=['absent', 'empty'],
+)
+
+
 class TestTheRenderedWrapper:
     @pytest.fixture
     def wrapper(self, tmp_path: Path) -> Path:
         return _installed_wrapper(tmp_path, _roster(tmp_path))
+
+    @pytest.fixture
+    def wrapper_with_no_timeout_default(self, tmp_path: Path) -> Path:
+        return _installed_wrapper(tmp_path, _roster(tmp_path, wrapper_env={'SPACED': 'a b'}))
 
     @staticmethod
     def _call(tmp_path: Path, wrapper: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -297,21 +306,30 @@ class TestTheRenderedWrapper:
         assert 'rc=3' in exit_
 
     def test_a_dispatched_timeout_is_the_one_logged(self, tmp_path: Path, wrapper: Path) -> None:
-        self._call(tmp_path, wrapper, 'verify-merge', **{WATCHDOG_HEARTBEAT_TIMEOUT_ENV: '90.0'})
+        self._call(tmp_path, wrapper, 'verify-merge', **{WATCHDOG_HEARTBEAT_TIMEOUT_ENV: '45.0'})
         start, exit_ = _logged_start_and_exit(tmp_path)
-        assert 'watchdog_heartbeat_timeout_secs=90.0' in start
-        assert 'watchdog_heartbeat_timeout_secs=90.0' in exit_
+        assert 'watchdog_heartbeat_timeout_secs=45.0' in start
+        assert 'watchdog_heartbeat_timeout_secs=45.0' in exit_
 
-    @pytest.mark.parametrize('ambient', [{}, {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: ''}], ids=['absent', 'empty'])
+    @NO_TIMEOUT_SET
     def test_with_no_timeout_set_the_log_names_the_codes_derived_default(
-        self, tmp_path: Path, ambient: dict[str, str],
+        self, tmp_path: Path, wrapper_with_no_timeout_default: Path, ambient: dict[str, str],
     ) -> None:
-        wrapper = _installed_wrapper(tmp_path, _roster(tmp_path, wrapper_env={'SPACED': 'a b'}))
-        self._call(tmp_path, wrapper, 'verify-merge', **ambient)
+        self._call(tmp_path, wrapper_with_no_timeout_default, 'verify-merge', **ambient)
         start, exit_ = _logged_start_and_exit(tmp_path)
         derived = f'watchdog_heartbeat_timeout_secs={float(WATCHDOG_HEARTBEAT_TIMEOUT_SECS)!r}'
         assert derived in start
         assert derived in exit_
+
+    @NO_TIMEOUT_SET
+    def test_the_logged_default_never_reaches_the_childs_environment(
+        self, tmp_path: Path, wrapper_with_no_timeout_default: Path, ambient: dict[str, str],
+    ) -> None:
+        child_env = self._call(
+            tmp_path, wrapper_with_no_timeout_default, ORCH_GATE_BIN='/usr/bin/env', **ambient,
+        ).stdout.splitlines()
+        timeout_lines = [line for line in child_env if line.startswith(f'{WATCHDOG_HEARTBEAT_TIMEOUT_ENV}=')]
+        assert timeout_lines == [f'{name}={value}' for name, value in ambient.items()]
 
 
 class TestRenderRefuses:
