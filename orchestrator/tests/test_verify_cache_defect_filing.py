@@ -1069,3 +1069,44 @@ class TestCostClassCadence:
         description = fake.task(str(outcome.task_id))['description']
         assert 'Tests affected: 1 (7.5 s summed)' in description
         assert 'Spec: plans/verify-result-cache-prd-a7-per-test.md A7.4.' in description
+
+
+class TestSettled:
+    """FilingState.settled is the filer's contract for which rows an instrument must offer again."""
+
+    def test_a_row_is_settled_once_a_task_carries_its_key_or_the_curator_dropped_it(self) -> None:
+        assert {state: state.settled for state in FilingState} == {
+            FilingState.FILED: True,
+            FilingState.ALREADY_KEYED: True,
+            FilingState.DROPPED: True,
+            FilingState.HELD: False,
+            FilingState.NOT_YET_FILED: False,
+            FilingState.AWAITING_TICKET: False,
+        }
+
+    @pytest.mark.asyncio
+    async def test_the_filed_row_is_settled_and_the_row_over_the_cap_is_not(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        larger, smaller = _largest(_numbered_rows(2), 2)
+
+        with fake.serve() as server:
+            filed = await file_rows(
+                server.url, [smaller, larger], cap=1, since_last_filing_hours=WINDOW_HOURS, run=_run(tmp_path, T0),
+            )
+
+        settled = {outcome.key: outcome.state.settled for outcome in filed.outcomes}
+        assert settled == {_key(larger): True, _key(smaller): False}
+
+    @pytest.mark.asyncio
+    async def test_a_ticket_freed_for_resubmission_is_not_settled(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = _numbered_rows(1)[0]
+        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'server_restart'})
+
+        with fake.serve() as server:
+            filed = await file_rows(
+                server.url, [row], cap=1, since_last_filing_hours=WINDOW_HOURS, run=_run(tmp_path, T0),
+            )
+
+        [outcome] = filed.outcomes
+        assert (outcome.state, outcome.state.settled) == (FilingState.NOT_YET_FILED, False)
