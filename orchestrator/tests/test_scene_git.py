@@ -34,7 +34,7 @@ async def test_builds_a_one_commit_branch_checked_out_in_the_named_worktree(tmp_
     assert set(git(repo, 'diff', '--name-only', 'main', 'task/feat').splitlines()) == set(FILES)
     for rel, text in FILES.items():
         assert git(repo, 'show', f'task/feat:{rel}') + '\n' == text
-    assert git(repo, 'log', '-1', '--format=%s', 'task/feat') == 'Add feature'
+    assert git(repo, 'show', '-s', '--format=%s', 'task/feat') == 'Add feature'
     assert git(worktree, 'status', '--porcelain') == ''
 
 
