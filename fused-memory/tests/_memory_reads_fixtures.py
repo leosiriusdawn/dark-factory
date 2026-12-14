@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -15,6 +15,7 @@ from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.routing.router import ReadRouter
 from fused_memory.services.memory_reads import MemoryReads
 from fused_memory.services.write_journal import WriteJournal
+from fused_memory.utils.referent_resolution import DeclaredLink
 
 #: A name get_nodes_by_exact_name resolves; any other name falls to the fuzzy branch.
 EXACT_NAME_PREFIX = 'Task '
@@ -22,6 +23,10 @@ EXACT_NAME_PREFIX = 'Task '
 
 async def _no_planned_uuids(group_id: str) -> set[str]:
     return set()
+
+
+async def _no_declared_links(episode_uuids: Sequence[str]) -> Mapping[str, tuple[DeclaredLink, ...]]:
+    return {uuid: () for uuid in episode_uuids}
 
 
 def build_memory_reads(
@@ -34,8 +39,10 @@ def build_memory_reads(
     planned_uuids: Callable[[str], Awaitable[set[str]]] | None = None,
     recon_ledger: Any = None,
     recon_journal: Any = None,
+    declared_links: Callable[[Sequence[str]], Awaitable[Mapping[str, tuple[DeclaredLink, ...]]]] | None = None,
 ) -> MemoryReads:
-    """MemoryReads over *graphiti* and *mem0*; the router defaults to one over *config*, the journal to a spec'd AsyncMock, the planned set to empty."""
+    """MemoryReads over *graphiti* and *mem0*; the router defaults to one over *config*, the journal to a spec'd AsyncMock,
+    the planned set to empty, and every episode's declared links to none."""
     return MemoryReads(
         graphiti=graphiti,
         mem0=mem0,
@@ -45,6 +52,7 @@ def build_memory_reads(
         recon_ledger=recon_ledger,
         recon_journal=recon_journal,
         planned_uuids=_no_planned_uuids if planned_uuids is None else planned_uuids,
+        declared_links=_no_declared_links if declared_links is None else declared_links,
     )
 
 

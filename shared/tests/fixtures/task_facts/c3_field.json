@@ -7,6 +7,9 @@
         "ref": "dark_factory:3651",
         "binding": "structural",
         "result_ids": ["r-1"],
+        "links": [
+          {"result_id": "r-1", "binding": "structural", "relation": "blocker", "reading": "blocker cleared"}
+        ],
         "lookup": "found",
         "status": "done",
         "title": "Bind recalled results to the tasks they are about",
@@ -17,6 +20,10 @@
         "ref": "dark_factory:9261",
         "binding": "structural",
         "result_ids": ["r-1", "r-2"],
+        "links": [
+          {"result_id": "r-1", "binding": "structural", "relation": "fix", "reading": "fix not landed"},
+          {"result_id": "r-2", "binding": "mentioned", "relation": null, "reading": null}
+        ],
         "lookup": "found",
         "status": "pending",
         "title": "Render the live task status block",
@@ -30,6 +37,9 @@
         "ref": "dark_factory:4725",
         "binding": "structural",
         "result_ids": ["r-2"],
+        "links": [
+          {"result_id": "r-2", "binding": "structural", "relation": "cause", "reading": null}
+        ],
         "lookup": "found",
         "status": "done",
         "title": "Date the exact-path graph edges",
@@ -37,15 +47,34 @@
         "finished": {"how": "found_on_main", "commit": null}
       },
       {
+        "ref": "dark_factory:5120",
+        "binding": "structural",
+        "result_ids": ["r-4"],
+        "links": [
+          {"result_id": "r-4", "binding": "structural", "relation": "relevant", "reading": null}
+        ],
+        "lookup": "found",
+        "status": "cancelled",
+        "title": "Retire the legacy recall annotator",
+        "waits_on": [],
+        "finished": null
+      },
+      {
         "ref": "dark_factory:77",
         "binding": "structural",
         "result_ids": ["r-3"],
+        "links": [
+          {"result_id": "r-3", "binding": "structural", "relation": "fix", "reading": null}
+        ],
         "lookup": "no_such_task"
       },
       {
         "ref": "reify:132",
         "binding": "structural",
         "result_ids": ["r-3"],
+        "links": [
+          {"result_id": "r-3", "binding": "structural", "relation": null, "reading": null}
+        ],
         "lookup": "could_not_check",
         "reason": "project not registered"
       },
@@ -53,6 +82,9 @@
         "ref": "dark_factory:3127",
         "binding": "mentioned",
         "result_ids": ["r-1"],
+        "links": [
+          {"result_id": "r-1", "binding": "mentioned", "relation": null, "reading": null}
+        ],
         "lookup": "found",
         "status": "done",
         "title": "Move retries into the caller",
@@ -63,12 +95,18 @@
         "ref": "dark_factory:78",
         "binding": "mentioned",
         "result_ids": ["r-2"],
+        "links": [
+          {"result_id": "r-2", "binding": "mentioned", "relation": null, "reading": null}
+        ],
         "lookup": "no_such_task"
       },
       {
         "ref": "dark_factory:79",
         "binding": "mentioned",
         "result_ids": ["r-3"],
+        "links": [
+          {"result_id": "r-3", "binding": "mentioned", "relation": null, "reading": null}
+        ],
         "lookup": "could_not_check",
         "reason": "task store read failed: OSError: gone"
       }
@@ -78,8 +116,9 @@
     "results_not_scanned": 2
   },
   "groups": [
-    ["done", ["3651 (merged 8ca12d33a1)", "4725 (found on main)"]],
-    ["pending", ["9261, waits on 3057 (pending), reify:12 (in-progress)"]],
+    ["done", ["3651 (merged 8ca12d33a1) (declared blocker: blocker cleared)", "4725 (found on main) (declared cause)"]],
+    ["pending", ["9261 (declared fix: fix not landed), waits on 3057 (pending), reify:12 (in-progress)"]],
+    ["cancelled", ["5120 (declared relevant)"]],
     ["mentioned in the text only, check the title", ["3127 (done)"]],
     ["no such task", ["77", "78"]],
     ["could not check", ["reify:132 (project not registered)", "79 (task store read failed: OSError: gone)"]],

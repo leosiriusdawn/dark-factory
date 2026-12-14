@@ -17,8 +17,17 @@ produce from it.
   renderer's own formatting.
 - `project_id` is the project the block is rendered for, so its own tasks are
   labelled by their bare id.
+- Each task entry's `links` holds one link per result id, in `result_ids`
+  order: the result's `binding`, the `relation` its writer declared (or
+  `null`), and that relation's `reading` of the task's live status (or `null`),
+  as `plans/fused-recall-relations-and-routes-prd.md` C3 specifies. A found
+  structural item's line carries each declaration after its finish and before
+  its waits; other lines carry none.
+- Relation coverage: the links declare every relation word at least once, so
+  each package's test that the fixture's words equal its own `Relation` enum
+  fails if either package adds, drops or respells a word alone.
 
-Three tests read it:
+These tests read it:
 
 - `orchestrator/tests/test_live_task_status.py::TestRenderAgreesWithFusedMemory`
   renders it with the orchestrator's
@@ -29,6 +38,11 @@ Three tests read it:
 - `fused-memory/tests/server/test_task_facts_reply.py::TestFixtureMatchesTheProducer`
   checks that its entries carry exactly the keys `task_facts_field` emits for
   each lookup kind, so a serialiser rename cannot leave it stale.
+- `fused-memory/tests/middleware/test_recall_annotation.py::TestRenderAgreesWithTheOrchestrator`
+  also checks every link's reading against `relation_reading`, and the
+  relation words against fused-memory's `Relation`;
+  `orchestrator/tests/test_live_task_status.py::TestParseLinks` checks them
+  against the orchestrator's `Relation`.
 
 The two packages cannot import each other, so this file is where their
 agreement is stated once. Changing it means changing both renderers, with

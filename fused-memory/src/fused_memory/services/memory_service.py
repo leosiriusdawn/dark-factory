@@ -116,7 +116,7 @@ from fused_memory.services.memory_metadata_policy import (
     stamp_unverified_claim,
 )
 from fused_memory.services.memory_mutations import DescendantScan, MemoryMutations
-from fused_memory.services.memory_reads import MemoryReads
+from fused_memory.services.memory_reads import DeclaredLinksNotOpen, MemoryReads
 from fused_memory.services.overreach_shadow import (
     OverreachShadow,
     open_overreach_shadow,
@@ -152,6 +152,7 @@ from fused_memory.services.write_journal import (
 )
 from fused_memory.utils.referent_resolution import (
     Declaration,
+    DeclaredLink,
     parse_declaration,
     resolve_referents,
 )
@@ -309,6 +310,7 @@ class MemoryService:
             recon_ledger=recon_ledger,
             recon_journal=recon_journal,
             planned_uuids=self._planned_uuids,
+            declared_links=self._declared_links,
         )
         # One detector per process, so its window accumulates across writes;
         # hence the storm-tuning config leaves are restart-only.
@@ -423,14 +425,17 @@ class MemoryService:
         """Open only what search, count_memories_by_metadata and get_memories_by_metadata need.
 
         Runs no Graphiti startup maintenance, starts no durable write queue and
-        opens the planned registry read-only, unless one is already wired, which
-        it keeps as initialize() does. It does NOT make the service
+        opens the planned and declared link registries read-only, unless one is
+        already wired, which it keeps as initialize() does; a registry whose file
+        is absent stays None. It does NOT make the service
         write-proof: mem0 writes would still reach Qdrant.
         """
         await self._graphiti.initialize(skip_maintenance=True)
 
         if self.planned_episode_registry is None:
             self.planned_episode_registry = await self._open_planned_registry_read_only()
+        if self.declared_link_registry is None:
+            self.declared_link_registry = await self._open_declared_link_registry_read_only()
 
         logger.info('MemoryService initialized for reads')
 
@@ -449,6 +454,17 @@ class MemoryService:
             logger.warning(
                 'no planned episode registry under %s; search will filter no '
                 'planned-only Graphiti edges',
+                data_dir,
+            )
+            return None
+
+    async def _open_declared_link_registry_read_only(self) -> DeclaredLinkRegistry | None:
+        data_dir = self.config.queue.data_dir
+        try:
+            return await DeclaredLinkRegistry.open_read_only(data_dir)
+        except FileNotFoundError:
+            logger.warning(
+                'no declared link registry under %s; graph search hits will carry no declared links',
                 data_dir,
             )
             return None
@@ -1903,6 +1919,12 @@ class MemoryService:
         if registry is None:
             return set()
         return await registry.get_planned_uuids(group_id)
+
+    async def _declared_links(self, episode_uuids: Sequence[str]) -> Mapping[str, tuple[DeclaredLink, ...]]:
+        registry = self.declared_link_registry
+        if registry is None:
+            raise DeclaredLinksNotOpen('declared link registry not open')
+        return await registry.links_for_episodes(episode_uuids)
 
     async def search(
         self,
