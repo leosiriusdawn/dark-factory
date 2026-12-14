@@ -943,7 +943,10 @@ verify_admission_slots_dir: "/tmp/df-verify-slots-1000-dark_factory"
 #     guarded by tests/scripts/test_merge_gate_parallelism_config.py.
 #   - At merge, verify_env's PYTEST_XDIST_AUTO_NUM_WORKERS (below) is
 #     authoritative: verify.py re-pins an ini literal to it as a CLI `-n`
-#     (Leo 2026-09-17, esc-5204-1).
+#     (Leo 2026-09-17, esc-5204-1). That holds for every merge test leg, and
+#     per `&&` segment for a chained leg such as
+#     merge_gate_history_test_command
+#     (orchestrator/src/orchestrator/verify_worker_pin.py::pin_ini_literal_worker_count).
 #
 # GREEN-TIER hot-reloadable (RELOADABLE_FIELDS, config.py:5250): reverting to
 # "auto" (or deleting this key) uncaps the task/background legs of the `-n auto`
@@ -1016,7 +1019,8 @@ verify_use_cgroup_scope: true
 # workers depending on that accident. This is the MERGE test leg's worker
 # count: an `-n auto` leg resolves through it, and verify.py re-pins an
 # ini-literal leg (orchestrator, fused-memory: task 3589's `-n 8`) to this
-# value as a CLI `-n` (see verify_admission_pytest_n above). Pinned at 16, the
+# value as a CLI `-n`, including each such segment of a chained leg (the
+# history leg; see verify_admission_pytest_n above). Pinned at 16, the
 # physical-core count and the wall-clock optimum of 3589's loaded-host ladder;
 # it is NOT a merge throttle. Task/background legs are untouched: their explicit
 # `-n 8` beats this (the env var only feeds `-n auto`). This overlays LAST in
