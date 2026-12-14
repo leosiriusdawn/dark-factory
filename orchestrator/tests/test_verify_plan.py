@@ -3532,6 +3532,12 @@ class TestPytestScopingKeepsTheModulesFlags:
         assert cmd.targets == ('a/test_x.py',)
         assert '10' not in render(cmd)
 
+    def test_a_cwd_shifted_config_file_flag_truncates_as_before(self):
+        cmd = scope_prefix_to_keyword(
+            'uv run --directory mymod pytest tests/ -c pyproject.toml', 'pytest', ['mymod/tests/test_x.py'],
+        )
+        assert render(cmd) == 'uv run --project mymod pytest mymod/tests/test_x.py'
+
 
 #: A repo-shaped tree: the root and two subprojects each carry pytest config.
 _CONFIG_TREE = {

@@ -583,6 +583,22 @@ class TestRetargetablePytestParse:
     def test_a_command_with_no_structured_pytest_parse_is_refused(self, raw: str):
         assert retargetable_pytest_parse(raw) is None
 
+    @pytest.mark.parametrize('flag', [
+        '-c pyproject.toml', '--config-file=pyproject.toml', '--rootdir=.', '--confcutdir=.',
+        '--ignore=tests/slow', '--ignore-glob=*slow*', '--basetemp=tmp', '--junitxml=out.xml', '--log-file=log.txt',
+    ])
+    def test_a_cwd_shifted_command_with_a_path_valued_flag_is_refused(self, flag: str):
+        assert retargetable_pytest_parse(f'uv run --directory mymod pytest tests/ {flag}') is None
+
+    def test_a_leading_cd_is_a_cwd_shift_too(self):
+        assert retargetable_pytest_parse('cd mymod && uv run pytest tests/ -c pyproject.toml') is None
+
+    def test_a_path_valued_flag_is_kept_with_no_cwd_shift(self):
+        raw = 'uv run --project shared pytest tests/scripts/ --ignore=tests/scripts/slow'
+        parsed = retargetable_pytest_parse(raw)
+        assert parsed == parse_config_command(raw)
+        assert parsed is not None and parsed.base_flags == ('--ignore=tests/scripts/slow',)
+
 
 class TestStripCwd:
     """strip_cwd(cmd) clears cwd_rel, unifying the leading-cd and --directory forms."""
