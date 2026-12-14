@@ -2156,9 +2156,12 @@ async def _make_gate_scene(
             'head_merge_commit': head_merge_commit, **kw,
         }
         scene.built.append(record)
-        record['result'] = await real_build(
-            git_ops_, members, head_merge_commit, **kw,
-        )
+        with pytest.MonkeyPatch.context() as build_mp:
+            spawned = count_git_spawns(build_mp)
+            record['result'] = await real_build(
+                git_ops_, members, head_merge_commit, **kw,
+            )
+            record['spawns'] = spawned()
         return record['result']
 
     monkeypatch.setattr(merge_queue, 'build_chain', _recording_build)
@@ -2223,6 +2226,7 @@ class _Deep16RemoteRound:
     build_ms: int | None
     head_mc: str
     built_members: tuple[tuple[str, ...], ...]
+    build_spawns: int
     tip_descends_from_head_rc: int
     lane_acquires: tuple[tuple, ...]
     lane_releases: tuple[tuple, ...]
@@ -2254,6 +2258,7 @@ async def _deep16_remote_round(scratch: Path, mp: pytest.MonkeyPatch) -> _Deep16
         build_ms=chain.build_ms,
         head_mc=rec['head_mc'],
         built_members=tuple(tuple(r.task_id for r in b['members']) for b in scene.built),
+        build_spawns=sum(b['spawns'] for b in scene.built),
         tip_descends_from_head_rc=rc,
         lane_acquires=tuple(scene.lane_acquires),
         lane_releases=tuple(scene.lane_releases),
@@ -2522,6 +2527,7 @@ class TestRow11TimeoutMargin:
             f'a real build must stamp a positive integer build_ms, got '
             f'{round_.build_ms!r}'
         )
+        print('MEASURE build_spawns', round_.build_spawns, len(round_.links))
         assert round_.build_ms < 30_000, (
             f'a 15-link build took {round_.build_ms} ms against a '
             f'{deadline} s deadline — the margin '
