@@ -628,7 +628,17 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   `wrapper_env` defaults, logs a START and an EXIT line (to
   `~/.local/state/orchestrator/wrapper.log`, rolled to `wrapper.log.1` once it
   passes 4 MiB, so it stays bounded), and runs the
-  Dark-Factory checkout's venv entry point.
+  Dark-Factory checkout's venv entry point. Both log lines name
+  `watchdog_heartbeat_timeout_secs=<v>`, the window that call ran with: the
+  dispatched value, else the `wrapper_env` default, else the code's derived
+  default (`orchestrator/src/orchestrator/verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS`,
+  rendered in). A value that is not a positive number is logged as given,
+  though that call ran with the derived default
+  (`orchestrator/src/orchestrator/cli.py::_env_float`). The EXIT line also
+  carries `rc=<rc>`. A host's log gains the
+  field at its next `provision_verify_host.sh <host>` run; until then
+  `check_verify_host.py`'s wrapper row reports the installed wrapper as
+  differing from a fresh render.
   **The shim contract (task 6565).** The run line is
   `"${ORCH_GATE_BIN:-<df_checkout_path>/.venv/bin/orchestrator}" "$@"`.
   The dispatcher prefixes every remote `orchestrator` call with
