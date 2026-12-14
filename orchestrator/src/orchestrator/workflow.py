@@ -130,6 +130,7 @@ from orchestrator.artifacts import (
     recorded_reviewer_fingerprint,
     verdict_minted_under,
 )
+from orchestrator.base_staleness import BaseStaleness, measure_base_staleness
 from orchestrator.branch_base import own_work_base
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
 from orchestrator.branch_stack import (
@@ -11837,20 +11838,11 @@ class TaskWorkflow:
         """
         assert self.worktree is not None and self.artifacts is not None
 
-        old_base = self.artifacts.read_base_commit()
-        if not old_base:
+        staleness = await self._recorded_base_staleness()
+        if staleness is None:
             return None
-
-        current_main = await self.git_ops.get_main_sha()
-        if current_main == old_base:
-            return None
-
-        if not await self.git_ops.is_ancestor(old_base, current_main):
-            return None  # unexpected topology — skip
-
-        changed_files = await self.git_ops.get_changed_files(
-            old_base, current_main,
-        )
+        old_base, current_main = staleness.base, staleness.main
+        changed_files = list(staleness.changed_files)
 
         # Commit any uncommitted work before rebasing.  ``commit()`` no-ops
         # on a clean tree so verify-phase callers (which always run on a
@@ -11889,7 +11881,7 @@ class TaskWorkflow:
         is_first = self.metrics.inter_iteration_rebases == 0
         self.metrics.inter_iteration_rebases += 1
 
-        distance = await self.git_ops.get_rebase_distance(old_base, current_main)
+        distance = staleness.distance_commits
         cohort = classify_rebase_cohort(
             distance, is_first, self.config.rebase_reseed_distance_threshold,
         )
@@ -11956,6 +11948,52 @@ class TaskWorkflow:
                 'cohort': rebase_notice['cohort'],
             },
         )
+
+    async def _recorded_base_staleness(self) -> BaseStaleness | None:
+        assert self.artifacts is not None
+        return await measure_base_staleness(
+            self.git_ops,
+            self.artifacts.read_base_commit() or '',
+            [mc.prefix for mc in self._module_configs],
+        )
+
+    async def _measure_verify_base_staleness(self) -> BaseStaleness | None:
+        """How far the base the last verify ran on trails main, or None when it does not.
+
+        None also when ``config.rebase_before_verify`` is off, or when the
+        measurement fails: staleness is advisory and never breaks the loop.
+        """
+        if not self.config.rebase_before_verify:
+            return None
+        try:
+            return await self._recorded_base_staleness()
+        except Exception:
+            logger.warning(
+                'Task %s: base staleness measurement failed; treating the base as current',
+                self.task_id, exc_info=True,
+            )
+            return None
+
+    def _log_stale_base_reverify(self, staleness: BaseStaleness, verify_attempt: int) -> None:
+        assert self.artifacts is not None
+        harness_files = list(staleness.harness_files_rebase_delivers)
+        summary = (
+            f'Main changed {", ".join(harness_files)} since the verify base '
+            f'({staleness.base[:8]} -> {staleness.main[:8]}); verify re-runs on a '
+            'rebased base before any debugger'
+        )
+        self.artifacts.append_iteration_log({
+            'iteration': verify_attempt,
+            'agent': 'orchestrator',
+            'event': 'stale_base_reverify',
+            'old_base': staleness.base,
+            'main': staleness.main,
+            'distance_commits': staleness.distance_commits,
+            'harness_files': harness_files,
+            'source': 'orchestrator',
+            'summary': summary,
+        })
+        logger.info('Task %s: %s', self.task_id, summary)
 
     async def _run_scoped_verification_with_infra_retry(
         self,
@@ -12169,10 +12207,17 @@ class TaskWorkflow:
             )
 
     async def _verify_debugfix_loop(self) -> WorkflowOutcome:
-        """Run verification, invoke debugger on failures."""
+        """Run verification, invoke debugger on failures.
+
+        A failure on a base main has since moved past re-verifies once on a
+        rebased base when main changed a rebase-delivered harness file, and
+        otherwise reaches the debugger's briefing as staleness; see
+        orchestrator/src/orchestrator/base_staleness.py.
+        """
         assert self.worktree is not None and self.artifacts is not None
         verify_attempt = 0
         prior_causes: list[PriorAttemptCause] = []
+        stale_base_reverified = False
 
         while True:
             # Fix 3: rebase onto main BEFORE each verify (including the first).
@@ -12209,6 +12254,16 @@ class TaskWorkflow:
                     self._task_verify, self.task_id, verify_attempt + 1,
                 )
                 return WorkflowOutcome.DONE
+
+            staleness = await self._measure_verify_base_staleness()
+            if (
+                staleness is not None
+                and staleness.rebase_changes_verify_harness
+                and not stale_base_reverified
+            ):
+                stale_base_reverified = True
+                self._log_stale_base_reverify(staleness, verify_attempt)
+                continue
 
             verify_attempt += 1
 
@@ -12323,6 +12378,7 @@ class TaskWorkflow:
                 attempt=verify_attempt,
                 max_attempts=self.config.max_verify_attempts,
                 prior_causes=tuple(prior_causes),
+                base_staleness=staleness,
             )
 
             async def build_prompt(
