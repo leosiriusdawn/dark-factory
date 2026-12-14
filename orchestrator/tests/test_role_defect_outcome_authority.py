@@ -1,6 +1,6 @@
 """Which dispatched roles' tool lists grant or deny the two defect-record tools.
 
-No role grants ``record_defect_outcome`` and every role denies it;
+No role in ``ROLES`` grants ``record_defect_outcome`` and every one denies it;
 ``declare_defect`` is granted to exactly the roles that declare a defect off
 the planning path.
 
@@ -20,9 +20,10 @@ DEBUGGER, STEWARD and SIMPLE_TASK (leaf ε). ARCHITECT declares through the plan
 instead, and reviewers, judges and the merger never declare.
 
 ``allowed_tools`` is a permission allow list, so the denial is a
-``disallowed_tools`` entry on every role
+``disallowed_tools`` entry on every role in ``ROLES``
 (``orchestrator/src/orchestrator/agents/roles.py::_NO_DEFECT_OUTCOME_WRITE``),
-which removes the tool from the session; the deny test pins it.
+which removes the tool from a claude-backend session (the codex backend drops
+MCP deny specs); the deny test pins it.
 """
 
 from fnmatch import fnmatchcase
@@ -30,9 +31,12 @@ from fnmatch import fnmatchcase
 import pytest
 
 from orchestrator.agents.roles import ROLES
-from orchestrator.defect_record_writes import DECLARE_DEFECT_TOOL
+from orchestrator.defect_record_writes import (
+    DECLARE_DEFECT_TOOL,
+    RECORD_DEFECT_OUTCOME_TOOL,
+)
 
-RECORD_DEFECT_OUTCOME = 'mcp__fused-memory__record_defect_outcome'
+RECORD_DEFECT_OUTCOME = 'mcp__fused-memory__' + RECORD_DEFECT_OUTCOME_TOOL
 DECLARE_DEFECT = 'mcp__fused-memory__' + DECLARE_DEFECT_TOOL
 
 #: The roles that declare defects, closures and retirements off the planning path.

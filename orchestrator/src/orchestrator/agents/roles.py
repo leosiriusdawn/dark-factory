@@ -45,6 +45,7 @@ from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_R
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
+from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
 from orchestrator.routing import RoleDefaults
@@ -453,7 +454,7 @@ _NO_TASK_STATUS_WRITE = ['mcp__fused-memory__set_task_status']
 # A defect's proof and ruling are recorded only by the orchestrator workflow and
 # non-dispatched writers (plans/defect-tests-prd.md decision 7), so every role,
 # steward included, is denied this.
-_NO_DEFECT_OUTCOME_WRITE = ['mcp__fused-memory__record_defect_outcome']
+_NO_DEFECT_OUTCOME_WRITE = ['mcp__fused-memory__' + RECORD_DEFECT_OUTCOME_TOOL]
 
 # --- Verdict-tools stdio server (PRD task β, task 2482) ---
 # The server registers exactly one submit_* tool per --verdict-role
