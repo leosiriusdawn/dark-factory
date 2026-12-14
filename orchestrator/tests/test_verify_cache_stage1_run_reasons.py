@@ -92,6 +92,7 @@ def _block(digest: str = enumeration_digest(ENUMERATION)) -> ScheduleRunReasons:
     return ScheduleRunReasons(digest, encode_run_reasons(CODES))
 
 
+@pytest.mark.medium
 class TestRead:
     def test_a_matching_block_maps_each_test_file_of_the_tree_to_its_code(self, repo: FixtureRepo, head: str) -> None:
         git = GitCli(repo.checkout)
