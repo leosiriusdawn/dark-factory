@@ -11,7 +11,14 @@ import hashlib
 from pathlib import Path
 
 import pytest
-from _merge_deep_scene import BranchEdit, _create_branch_editing, create_branches
+from _merge_deep_scene import (
+    BranchEdit,
+    _create_branch_editing,
+    _deep,
+    _scene,
+    create_branches,
+    lane_requests,
+)
 from _merge_deep_scene import git_repo as git_repo
 from _orch_helpers import count_git_spawns
 
@@ -121,3 +128,46 @@ class TestCreateBranchEditing:
         assert await _git(git_repo, 'symbolic-ref', 'HEAD') == 'refs/heads/main'
         assert await _git(git_repo, 'status', '--porcelain') == ''
         assert cost <= 3, f'_create_branch_editing made {cost} git spawns'
+
+
+class TestLaneRequests:
+    async def test_each_request_carries_a_clean_registered_worktree_of_its_branch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        repo = scene.git_ops.project_root
+        main = await _git(repo, 'rev-parse', 'main')
+
+        reqs = await lane_requests(scene, 'A', 'B', awaited_by_workflow=True)
+
+        assert list(reqs) == ['A', 'B']
+        listed = await _git(repo, 'worktree', 'list', '--porcelain')
+        registered = {
+            Path(line.removeprefix('worktree ')) for line in listed.splitlines()
+            if line.startswith('worktree ')
+        }
+        for name, req in reqs.items():
+            branch = f'task/{name}'
+            tip = await _git(repo, 'rev-parse', branch)
+            assert req.task_id == name
+            assert req.branch.full_name == branch
+            assert req.awaited_by_workflow is True
+            assert req.worktree in registered, (name, registered)
+            assert await _git(req.worktree, 'rev-parse', 'HEAD') == tip
+            assert await _git(req.worktree, 'status', '--porcelain') == ''
+            assert await _git(repo, 'rev-parse', f'{tip}^1') == main
+            assert await _git(repo, 'rev-list', '--count', f'main..{branch}') == '1'
+            assert (await _git(repo, 'diff', '--name-only', main, branch)).splitlines() == [
+                f'{name}.txt',
+            ]
+            assert await _git(repo, 'rev-parse', f'{branch}:{name}.txt') == _blob_id(f'{name}\n')
+            assert await _git(repo, 'log', '-1', '--format=%B', branch) == f'{name}: own work'
+
+    async def test_n_requests_cost_one_worktree_add_each_plus_one_branch_batch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        spawns = count_git_spawns(monkeypatch)
+        names = tuple('ABCDEF')
+        await lane_requests(scene, *names)
+        assert spawns() <= len(names) + 2, f'{len(names)} requests made {spawns()} git spawns'
