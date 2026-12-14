@@ -336,7 +336,11 @@ apply, and keeps a ledger at `data/reconciliation/overtaken_claims.db`.
 
 - Each (note, kind, task or path) is judged once. A `task_link` is judged again only if the task was seen
   unfinished in between. A `file_marker` that got `overtaken` is never judged again; one that got `holds`
-  or `unclear` is judged again only after a further commit and no sooner than 30 days later.
+  or `unclear` is judged again only after a further commit and no sooner than 30 days later. An
+  `overtaken` verdict whose write a writing run tried and did not land stays due (task 13915): after
+  `failed` or `withheld` the same verdict is written again with no judge call, up to
+  `max_write_attempts` failed writes, and after `stale_input` (or a changed judge identity) the claim is
+  judged again.
 - Skipped: a note replaced by a newer one (`x_superseded_by`); the adjudicator's own amendments.
 - "After the note was created" uses the record's creation time, which amending never changes.
 - A note that is itself a child of another note is judged on its own text; grouping is one level deep, so
