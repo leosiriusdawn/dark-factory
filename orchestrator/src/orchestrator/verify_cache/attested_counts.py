@@ -48,15 +48,15 @@ def attestation_path(report: Path) -> Path:
 def read_attestation(path: Path) -> AttestedCounts | None:
     """The counts attested at *path*; None when it is absent, and None with a warning when it is malformed. Never raises."""
     try:
-        text = path.read_text(encoding='utf-8')
+        data = path.read_bytes()
     except FileNotFoundError:
         return None
     except OSError as exc:
         logger.warning('test-count attestation %s is unreadable: %s: %s', path, type(exc).__name__, exc)
         return None
     try:
-        return _decode(json.loads(text))
-    except (TypeError, ValueError) as exc:
+        return _decode(json.loads(data.decode('utf-8')))
+    except (TypeError, ValueError, RecursionError) as exc:
         logger.warning('test-count attestation %s is malformed: %s: %s', path, type(exc).__name__, exc)
         return None
 
