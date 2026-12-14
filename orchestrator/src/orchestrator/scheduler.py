@@ -1632,6 +1632,7 @@ class Scheduler:
         'starvation',
         'empty_candidate_gate',
         'psi_gate',
+        'select_main_health_fix',
         'select_start_first',
         'select_pins',
         'select_timed_gates',
@@ -7669,8 +7670,9 @@ class Scheduler:
         docs/prds/dispatch-admission-load-cap.md).
 
         Reads: none on ctx. Writes: ``ctx.psi_hold``. Computed ONCE per
-        tick, before every dispatch loop (start-first, pinned, timed-gate,
-        scored), so a single hold decision governs all four (DA-D5 parity) and ``len(self._dispatched)``
+        tick, before every dispatch loop (main-health fix, start-first,
+        pinned, timed-gate, scored), so a single hold decision governs all
+        five (DA-D5 parity) and ``len(self._dispatched)``
         is read before this tick's own dispatch can mutate it (stable floor
         comparison). Runs after the empty-candidate short-circuit so an idle
         tick never pays for a PSI read. Always continues.
@@ -7729,10 +7731,9 @@ class Scheduler:
         heavy candidate skipped this tick.
 
         Per-tick dedup lives on ``ctx.dispatch_deferred_emitted`` (promoted
-        from a ``nonlocal`` closure variable so ``_phase_select_start_first``,
-        ``_phase_select_pins``, ``_phase_select_timed_gates`` and
-        ``_phase_select_scored`` — separate
-        phase methods — share the SAME once-per-tick decision/event).
+        from a ``nonlocal`` closure variable so every ``select_*`` phase of
+        ``_TICK_PHASE_ORDER`` — separate phase methods — shares the SAME
+        once-per-tick decision/event).
         """
         if ctx.dispatch_deferred_emitted:
             return
@@ -7885,8 +7886,34 @@ class Scheduler:
         """
         return await self._dispatch_first_admitted(ctx, timed_gates(ctx.candidates))
 
+    async def _phase_select_main_health_fix(self, ctx: TickContext) -> object:
+        """Start the main-health-fix pin ahead of the start-first step (task 13854).
+
+        Reads: ``ctx.candidates``, ``ctx.overrides``, ``ctx.scope``,
+        ``ctx.psi_hold``, ``ctx.dropped_at_confirmation``.  Writes: none on
+        ctx.  Members are the pass's candidates that are a main-health fix and
+        that :meth:`OverrideStore.pin_main_health_fix` pinned, in pin order.  A
+        refused member is passed over with nothing recorded, and the pin phase
+        then handles it as before.  A scope other than ANY skips the phase.
+        Rationale: OPERATIONS.md §"Start-first step".
+        """
+        if ctx.scope is not DispatchScope.ANY:
+            return _CONTINUE
+        pins = {
+            tid: row for tid, row in ctx.overrides.items()
+            if row.pinned and row.source is OverrideSource.MAIN_HEALTH_FIX
+        }
+        members = sorted(
+            (
+                task for task in ctx.candidates
+                if str(task.get('id', '')) in pins and is_main_health_fix(task)
+            ),
+            key=lambda task: pins[str(task.get('id', ''))].pin_order or 0,
+        )
+        return await self._dispatch_first_admitted(ctx, members)
+
     async def _phase_select_start_first(self, ctx: TickContext) -> object:
-        """Start a task whose restored hold waits for a start ahead of every pin and every scored candidate (task 13821).
+        """Start a task whose restored hold waits for a start ahead of every pin but the main-health-fix pin, and ahead of every scored candidate (task 13821).
 
         Reads: ``ctx.candidates``, ``ctx.scope``, ``ctx.psi_hold``,
         ``ctx.dropped_at_confirmation``, and the scheduler's own restored holds
@@ -8758,8 +8785,9 @@ class Scheduler:
         """Find next eligible task under the value/h scoring model.
 
         The start order is the ``select_*`` phases of ``_TICK_PHASE_ORDER``:
-        a task whose restored hold waits for a start goes first
-        (``_phase_select_start_first``), then pinned tasks, then timed gates
+        the main-health-fix pin goes first (``_phase_select_main_health_fix``),
+        then a task whose restored hold waits for a start
+        (``_phase_select_start_first``), then the other pinned tasks, then timed gates
         (orchestrator/timed_gates.py), then candidates in
         ``_score_candidates()`` order: tier base is dominant, and age + CPM
         (+ continuity) bonuses order tasks within a tier.
