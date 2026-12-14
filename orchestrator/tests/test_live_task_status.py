@@ -17,6 +17,7 @@ from _task_facts_helpers import (
     LIVE_UNAVAILABLE,
     found_task,
     no_such_task,
+    result_link,
     task_facts_field,
     unchecked_task,
 )
@@ -26,6 +27,8 @@ from orchestrator.agents.live_task_status import (
     FactsUnavailable,
     LiveTaskFacts,
     Lookup,
+    Relation,
+    ResultLink,
     TaskRef,
     TaskStatusEntry,
     combine_task_facts,
@@ -180,6 +183,68 @@ class TestParseMalformed:
         assert facts.malformed is True
         assert facts.reason.startswith(MALFORMED), facts.reason
         assert offending in facts.reason.removeprefix(MALFORMED), facts.reason
+
+
+def _one_entry(value: object) -> TaskStatusEntry:
+    (entry,) = _parsed(value).tasks
+    return entry
+
+
+def _malformed_reason(value: object) -> str:
+    facts = parse_task_facts(value)
+    assert isinstance(facts, FactsUnavailable) and facts.malformed, facts
+    return facts.reason
+
+
+class TestParseLinks:
+    """Each entry's per-result links (plans/fused-recall-relations-and-routes-prd.md C3, D3)."""
+
+    def test_links_parse_in_order(self):
+        entry = _one_entry(task_facts_field(found_task(status='pending', links=[
+            result_link('r-1', relation='fix', reading='fix not landed'),
+            result_link('r-2', binding='mentioned'),
+        ])))
+
+        assert entry.links == (
+            ResultLink('r-1', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),
+            ResultLink('r-2', Binding.MENTIONED, None, None),
+        )
+
+    def test_an_entry_without_links_parses_and_renders_as_before(self):
+        field = task_facts_field(found_task(status='pending', title='T'))
+
+        assert _one_entry(field).links == ()
+        assert _lines(field) == [LIVE_HEADER, '- pending: 3651 "T"']
+
+    def test_an_unknown_key_inside_a_link_is_ignored(self):
+        link = {**result_link('r-1', relation='cause'), 'weight': 3}
+
+        assert _one_entry(task_facts_field(found_task(links=[link]))).links == (
+            ResultLink('r-1', Binding.STRUCTURAL, Relation.CAUSE, None),
+        )
+
+    @pytest.mark.parametrize(('link', 'key', 'offending'), [
+        (result_link('r-1', relation='hinders'), 'relation', "'hinders'"),
+        (result_link('r-1', binding='inferred'), 'binding', "'inferred'"),
+        ({**result_link(), 'result_id': 7}, 'result_id', '7'),
+        (result_link('r-1', reading='fix landed'), 'reading', "'fix landed'"),
+    ], ids=['unknown-relation', 'unknown-binding', 'non-string-result-id', 'reading-without-relation'])
+    def test_a_malformed_link_names_its_path_and_value(self, link, key, offending):
+        reason = _malformed_reason(task_facts_field(found_task(), found_task('dark_factory:9', links=[
+            result_link('r-0'), link,
+        ])))
+
+        assert f'tasks[1].links[1].{key}' in reason
+        assert offending in reason
+
+    def test_the_relation_words(self):
+        assert [relation.value for relation in Relation] == ['blocker', 'cause', 'fix', 'relevant']
+
+    def test_the_shared_fixture_declares_exactly_these_relation_words(self):
+        tasks = json.loads(_FIXTURE.read_text())['task_facts']['tasks']
+        declared = {link['relation'] for entry in tasks for link in entry['links']} - {None}
+
+        assert declared == {relation.value for relation in Relation}
 
 
 def _render(value: object, *, project_id: str = PROJECT, own_task_id: str | None = None) -> str:
