@@ -6587,6 +6587,10 @@ class SpeculativeMergeWorker:
         """The operator clear (escalation tool ``clear_verify_host_quarantine``): :meth:`HostQuarantine.clear`."""
         return await self._host_quarantine.clear(name)
 
+    async def sweep_verify_hosts(self) -> None:
+        """One reprobe-loop iteration, run now: :meth:`HostQuarantine.sweep` at the worker clock's now."""
+        await self._host_quarantine.sweep(self._clock.now())
+
     # ── owned-worktree liveness ledger ───────────────────────────────────
 
     def _register_owned_merge_worktree(self, wt: Path | None) -> None:
@@ -10018,13 +10022,13 @@ class SpeculativeMergeWorker:
 
         Runs independently of the merger/verifier loops so it fires even when
         those are idle.  Wakes every ``_reprobe_interval_s`` seconds and runs
-        one :meth:`HostQuarantine.sweep`, which fault-isolates each of its
-        steps, so a probe bug can neither crash the worker nor disable the
-        other steps.
+        one :meth:`sweep_verify_hosts`, whose :meth:`HostQuarantine.sweep`
+        fault-isolates each of its steps, so a probe bug can neither crash the
+        worker nor disable the other steps.
         """
         while self._running:
             await self._clock.sleep(self._reprobe_interval_s)
-            await self._host_quarantine.sweep(self._clock.now())
+            await self.sweep_verify_hosts()
 
     # ── supervisor (task 1857) ───────────────────────────────────────────
 
