@@ -38,6 +38,7 @@ from _pyright_import_fixtures import (
     PARTIALLY_PROVISIONED_TYPE_OUTPUT,
     unresolved_import_lines,
 )
+from _uv_index_failure_fixtures import UV_INDEX_FETCH_FAILURE_SPECIMENS
 
 from orchestrator import verify_classify
 from orchestrator.verify_categories import (
@@ -3128,6 +3129,27 @@ class TestInterpreterMisresolutionClassifiesEnvTransient:
         member is introduced; ENV_TRANSIENT already carries precisely this policy.
         """
         assert FailureCategory.ENV_TRANSIENT in INFRA_TRANSIENT_CATEGORIES
+
+
+class TestUvIndexFetchFailureIsEnvTransient:
+    """uv failing to reach its package index classifies ENV_TRANSIENT, tool-blind.
+
+    Task 13904 / esc-460-5: the failure happens before the leg's tool runs,
+    so it says nothing about the branch. Every grounded uv 0.11.6 rendering
+    (miette inline URL, miette wrapped URL, anyhow ``Caused by:``) is crossed
+    with every ToolKind, because guard 3 runs before per-tool dispatch.
+    """
+
+    @pytest.mark.parametrize('tool', ALL_TOOL_KINDS)
+    @pytest.mark.parametrize(
+        'text',
+        [pytest.param(text, id=name) for name, text in UV_INDEX_FETCH_FAILURE_SPECIMENS],
+    )
+    def test_uv_index_fetch_failure_is_env_transient(self, tool: ToolKind, text: str):
+        assert (
+            verify_classify.classify_failure(tool, 1, text, False)
+            == FailureCategory.ENV_TRANSIENT
+        )
 
 
 # ---------------------------------------------------------------------------
