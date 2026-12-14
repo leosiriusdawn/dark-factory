@@ -321,7 +321,7 @@ def _group_lines(
         elif fact.lookup is Lookup.COULD_NOT_CHECK:
             unchecked.append(f'{label} ({fact.reason})')
         elif bound.binding is Binding.STRUCTURAL:
-            by_status.setdefault(str(fact.status), []).append(_found_item(fact, project))
+            by_status.setdefault(str(fact.status), []).append(_found_item(bound, fact, project))
         else:
             mentioned.append(f'{_titled(label, fact.title)} ({fact.status})')
     for status, items in by_status.items():
@@ -335,8 +335,8 @@ def _group_lines(
             yield _line(heading, items)
 
 
-def _found_item(fact: TaskFacts, project: str) -> str:
-    item = _titled(_label(fact.ref, project), fact.title) + _finished(fact)
+def _found_item(bound: BoundTask, fact: TaskFacts, project: str) -> str:
+    item = _titled(_label(fact.ref, project), fact.title) + _finished(fact) + _declared(bound.links, fact)
     if fact.waits_on:
         waits = ', '.join(f'{_label(ref, project)} ({status})' for ref, status in fact.waits_on)
         item += f', waits on {waits}'
@@ -350,6 +350,16 @@ def _finished(fact: TaskFacts) -> str:
     if fact.finished_commit:
         parts.append(fact.finished_commit[:10])
     return f' ({" ".join(parts)})' if parts else ''
+
+
+def _declared(links: Sequence[ResultLink], fact: TaskFacts) -> str:
+    """' (declared R: reading)' or ' (declared R)' per distinct relation, in link order."""
+    relations = dict.fromkeys(link.relation for link in links if link.relation is not None)
+    parts: list[str] = []
+    for relation in relations:
+        reading = relation_reading(relation, fact)
+        parts.append(f' (declared {relation}: {reading})' if reading is not None else f' (declared {relation})')
+    return ''.join(parts)
 
 
 def _titled(label: str, title: str | None) -> str:
