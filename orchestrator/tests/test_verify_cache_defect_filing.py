@@ -1053,6 +1053,53 @@ class TestCostClassCadence:
         assert _key(row) in fake.task(target)['metadata']['x_finding_key']
         assert len(fake.calls('submit_task')) == 1
 
+    @pytest.mark.parametrize('resolved', [
+        {'status': 'refused', 'reason': 'premise_cancelled'}, {'status': 'failed', 'reason': 'worker_dead'},
+    ], ids=['refused', 'failed'])
+    @pytest.mark.asyncio
+    async def test_a_dropped_growth_key_lapses_one_filing_interval_after_the_drop(
+        self, tmp_path: Path, resolved: dict[str, str],
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        fake.script_next_ticket(_key(row), resolved)
+
+        with fake.serve() as server:
+            dropped = await self._file(server.url, [row], self._cadence_run(tmp_path, T0, 'week-1'))
+            still_dropped = await self._file(
+                server.url, [row], self._cadence_run(tmp_path, T0 + timedelta(hours=self.CADENCE_HOURS - 1), 'mid'),
+            )
+            submits_while_dropped = len(fake.calls('submit_task'))
+            lapsed = await self._file(
+                server.url, [row], self._cadence_run(tmp_path, T0 + timedelta(hours=self.CADENCE_HOURS), 'week-2'),
+            )
+
+        assert [outcome.state for outcome in dropped.outcomes] == [FilingState.DROPPED]
+        assert [outcome.state for outcome in still_dropped.outcomes] == [FilingState.DROPPED]
+        assert submits_while_dropped == 1
+        assert [outcome.state for outcome in lapsed.outcomes] == [FilingState.FILED]
+        assert len(fake.calls('submit_task')) == 2
+        assert _key(row) not in read_run_record(tmp_path, Instrument.COST_CLASS_CADENCE).dropped
+
+    @pytest.mark.asyncio
+    async def test_a_lapsed_drop_reads_as_not_yet_filed_when_the_lookup_is_unanswered(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        fake.script_next_ticket(_key(row), {'status': 'refused', 'reason': 'premise_cancelled'})
+        with fake.serve() as server:
+            await self._file(server.url, [row], self._cadence_run(tmp_path, T0, 'week-1'))
+        assert _key(row) in read_run_record(tmp_path, Instrument.COST_CLASS_CADENCE).dropped
+
+        with refused_port() as port:
+            filed = await self._file(
+                f'http://127.0.0.1:{port}', [row],
+                self._cadence_run(tmp_path, T0 + timedelta(hours=self.CADENCE_HOURS), 'week-2'),
+            )
+
+        [outcome] = filed.outcomes
+        assert (outcome.state, outcome.state.settled) == (FilingState.NOT_YET_FILED, False)
+        assert _key(row) not in read_run_record(tmp_path, Instrument.COST_CLASS_CADENCE).dropped
+
     @pytest.mark.asyncio
     async def test_a_report_key_only_a_done_task_carries_stays_keyed(self, tmp_path: Path) -> None:
         fake = FakeTaskServer()
