@@ -103,7 +103,10 @@ from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     scrub_secret_env as scrub_secret_env,
 )
-from shared.sqlite_durability import Durability, use_durability  # noqa: E402
+from shared.sqlite_durability import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    Durability,
+    use_durability,
+)
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
