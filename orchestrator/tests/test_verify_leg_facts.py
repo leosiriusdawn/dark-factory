@@ -264,6 +264,7 @@ class TestAttestedCounts:
         assert await _full_merge_test_counts(tmp_path, f'pytest {suite} -q -p no:cacheprovider') == (2, 2)
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:11446:4d473cd069a2')
     async def test_an_outer_verify_s_attestation_path_never_reaches_a_leg(self, tmp_path, monkeypatch):
         outer = tmp_path / 'outer.counts.json'
         monkeypatch.setenv(TEST_COUNTS_ENV, str(outer))
