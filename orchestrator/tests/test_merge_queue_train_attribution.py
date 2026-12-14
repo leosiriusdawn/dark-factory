@@ -74,7 +74,7 @@ def _make_host(git_ops: MagicMock) -> MagicMock:
     host.halt_for_wip = MagicMock()
     host.unhalt_wip = MagicMock()
     host._abandon_outcome = MagicMock(return_value=MergeOutcome('blocked', reason='abandoned'))
-    host._ensure_host_allocator = MagicMock(return_value=HostAllocator([]))
+    host.ensure_host_allocator = MagicMock(return_value=HostAllocator([]))
     return host
 
 

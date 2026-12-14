@@ -1367,7 +1367,7 @@ class _TrainMergeHost(Protocol):
     def _abandon_outcome(self, task_id: str, count: int) -> MergeOutcome: ...
 
     # ── verify hosts ──────────────────────────────────────────────────────
-    def _ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator: ...
+    def ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator: ...
     def bench_unavailable_runner(self, name: str, exc: RunnerUnavailable) -> None: ...
     async def _cancel_and_release_tracked(self, lease: HostLease | None) -> bool: ...
     async def _teardown_verify_task(
@@ -3093,7 +3093,7 @@ class _TrainVerifyHost:
         A train of more than ``_TRAIN_REMOTE_VERIFY_MAX_MEMBERS`` members takes
         only the local slot. No free slot leaves the train unleased on local.
         """
-        allocator = worker._ensure_host_allocator(req.config)
+        allocator = worker.ensure_host_allocator(req.config)
         factory = functools.partial(placeholder_local_runner, merge_wt, req, worker._verifier)
         if len(req.member_task_ids) > _TRAIN_REMOTE_VERIFY_MAX_MEMBERS:
             lease = allocator.acquire_local(factory)
@@ -3668,7 +3668,7 @@ class _WorkerDocsLandingPorts:
         self._worker = worker
         self._req = req
         self._started = started_monotonic
-        self._allocator = worker._ensure_host_allocator(req.config)
+        self._allocator = worker.ensure_host_allocator(req.config)
         self._branch_tip: str | None = None
 
     async def lease_local_host(self) -> HostLease:
@@ -6373,12 +6373,12 @@ class SpeculativeMergeWorker:
     # ── β host allocator ──────────────────────────────────────────────────
 
     def ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator:
-        """Build the worker-lifetime HostAllocator now, from *config*, if not yet built.
+        """The lane's public build-or-fetch of its worker-lifetime HostAllocator, from *config*.
 
-        The harness's seam (task 6670): it calls this before the first merge
-        so a task-path bench lands on a managed host, with the unreachability
-        thresholds read from *config*, and ``task_held_by`` shows in the
-        snapshot.  Idempotent; see :meth:`_ensure_host_allocator`.
+        The harness calls it before the first merge (task 6670) so a task-path
+        bench lands on a managed host, with the unreachability thresholds read
+        from *config*, and ``task_held_by`` shows in the snapshot.  Idempotent;
+        it forwards to :meth:`_ensure_host_allocator`.
         """
         return self._ensure_host_allocator(config)
 
@@ -6586,6 +6586,10 @@ class SpeculativeMergeWorker:
     async def clear_host_quarantine(self, name: str) -> dict[str, Any]:
         """The operator clear (escalation tool ``clear_verify_host_quarantine``): :meth:`HostQuarantine.clear`."""
         return await self._host_quarantine.clear(name)
+
+    async def sweep_verify_hosts(self) -> None:
+        """One reprobe-loop iteration, run now: :meth:`HostQuarantine.sweep` at the worker clock's now."""
+        await self._host_quarantine.sweep(self._clock.now())
 
     # ── owned-worktree liveness ledger ───────────────────────────────────
 
@@ -10018,13 +10022,13 @@ class SpeculativeMergeWorker:
 
         Runs independently of the merger/verifier loops so it fires even when
         those are idle.  Wakes every ``_reprobe_interval_s`` seconds and runs
-        one :meth:`HostQuarantine.sweep`, which fault-isolates each of its
-        steps, so a probe bug can neither crash the worker nor disable the
-        other steps.
+        one :meth:`sweep_verify_hosts`, whose :meth:`HostQuarantine.sweep`
+        fault-isolates each of its steps, so a probe bug can neither crash the
+        worker nor disable the other steps.
         """
         while self._running:
             await self._clock.sleep(self._reprobe_interval_s)
-            await self._host_quarantine.sweep(self._clock.now())
+            await self.sweep_verify_hosts()
 
     # ── supervisor (task 1857) ───────────────────────────────────────────
 

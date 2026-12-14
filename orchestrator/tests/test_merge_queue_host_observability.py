@@ -41,12 +41,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import FakeClock, lane_scene_config
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeResult
+from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.types import (
     InflightStatus,
     LandingCandidate,
@@ -56,6 +57,7 @@ from orchestrator.merge_lane.types import (
     RecoveryEvidence,
 )
 from orchestrator.merge_lane.worker import (
+    PRODUCTION_CLOCK,
     DecidedItem,
     InflightEntry,
     ItemLifecycleState,
@@ -222,6 +224,7 @@ def _real_worker(
     *,
     remotes: list[str] | None = None,
     escalation_queue: _FakeEscalationQueue | EscalationQueue | None = None,
+    clock: ClockPort = PRODUCTION_CLOCK,
 ):
     """Bare worker + a REAL HostAllocator sharing its HostQuarantine's set.
 
@@ -229,7 +232,7 @@ def _real_worker(
     genuine for these tests to mean anything.
     """
     q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-    worker = SpeculativeMergeWorker(git_ops, q, escalation_queue=escalation_queue)
+    worker = SpeculativeMergeWorker(git_ops, q, escalation_queue=escalation_queue, clock=clock)
     runners = [_FakeRemoteRunner(n) for n in (remotes if remotes is not None else ['laptop'])]
     alloc = worker._host_quarantine.allocator_over(runners)
     worker._host_allocator = alloc
@@ -461,12 +464,12 @@ class TestSnapshotHostsBlock:
         The literal acceptance clause: `1/2 hosts` is never again ambiguous
         between "quarantined" and "not asked for".
         """
+        now = 2000.0
         worker, alloc, runners = _real_worker(
-            git_ops, escalation_queue=_FakeEscalationQueue(),
+            git_ops, escalation_queue=_FakeEscalationQueue(), clock=FakeClock(time=now),
         )
         _adopt_alarm_thresholds(worker, git_ops, after_n=3, after_secs=5.0)
 
-        now = 2000.0
         lease = alloc.acquire_remote()
         assert lease is not None and lease.name == 'laptop'
         await alloc.quarantine_and_release(lease)
@@ -481,7 +484,7 @@ class TestSnapshotHostsBlock:
 
         # Host comes back: health() → True.
         runners['laptop'].health = AsyncMock(return_value=True)
-        await worker._host_quarantine.sweep(now)
+        await worker.sweep_verify_hosts()
 
         after = _by_name(worker.snapshot())['laptop']
         assert after['quarantined'] is False
@@ -786,7 +789,7 @@ def _logged_heartbeat(worker: SpeculativeMergeWorker, caplog) -> str:
 
 async def _reprobe(worker: SpeculativeMergeWorker) -> None:
     """Run one reprobe sweep of *worker*'s benched hosts now."""
-    await worker._host_quarantine.sweep(time.time())
+    await worker.sweep_verify_hosts()
 
 
 def _worker_with_events(
@@ -796,12 +799,13 @@ def _worker_with_events(
     *,
     queue: asyncio.Queue[MergeRequest] | None = None,
     escalation_queue: _FakeEscalationQueue | None = None,
+    clock: ClockPort = PRODUCTION_CLOCK,
 ):
     """A worker persisting events to sqlite, managing local + a fake 'laptop'."""
     event_store = EventStore(db_path=tmp_path / f'{name}.db', run_id=f'{name}-test')
     q = queue if queue is not None else asyncio.Queue()
     worker = SpeculativeMergeWorker(
-        git_ops, q, event_store=event_store, escalation_queue=escalation_queue,
+        git_ops, q, event_store=event_store, escalation_queue=escalation_queue, clock=clock,
     )
     worker._heartbeat_interval_s = _HEARTBEAT_INTERVAL_S
     runners = [_FakeRemoteRunner('laptop')]
@@ -954,13 +958,14 @@ class TestHeartbeatDegradation:
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, tmp_path: Path, caplog,
     ) -> None:
         """After the host recovers, the next heartbeat is clean again."""
+        now = 3000.0
         worker, alloc, runner, db_path = _worker_with_events(
             git_ops, tmp_path, 'deg7', escalation_queue=_FakeEscalationQueue(),
+            clock=FakeClock(time=now),
         )
         _adopt_alarm_thresholds(worker, git_ops, after_n=3, after_secs=5.0)
         self._add_local_inflight(worker, config, git_repo)
 
-        now = 3000.0
         lease = alloc.acquire_remote()
         assert lease is not None and lease.name == 'laptop'
         await alloc.quarantine_and_release(lease)
@@ -971,7 +976,7 @@ class TestHeartbeatDegradation:
         assert 'DEGRADED' in _hb_message(caplog)
 
         runner.health = AsyncMock(return_value=True)
-        await worker._host_quarantine.sweep(now)
+        await worker.sweep_verify_hosts()
 
         caplog.clear()
         # The rate limit is `now - _last_heartbeat_at < _heartbeat_interval_s`,
@@ -1045,7 +1050,7 @@ class TestUnreachableAlarmNamesTheProbeTarget:
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), escalation_queue=escalations, deployed_sha=TEST_DEPLOYED_SHA,
         )
-        worker._ensure_host_allocator(lane_scene_config(
+        worker.ensure_host_allocator(lane_scene_config(
             git_repo, git_config,
             verify_runners=[VerifyRunnerConfig(
                 name='laptop', ssh_host='leo-laptop', git_remote='laptop',
