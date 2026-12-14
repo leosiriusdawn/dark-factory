@@ -30,6 +30,7 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.remote_gate import GateIdentity, GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import WORKER_DEATH_SUMMARY_MARKER, VerifyResult
@@ -146,6 +147,13 @@ class _Scene:
 @pytest.fixture
 def scene(tmp_path: Path) -> _Scene:
     return _Scene(tmp_path)
+
+
+async def _start_and_stop(worker: SpeculativeMergeWorker) -> None:
+    running = asyncio.create_task(worker.run())
+    await asyncio.sleep(0)
+    await worker.stop()
+    await running
 
 
 def _spec() -> MergeVerifySpec:
@@ -342,19 +350,38 @@ async def test_a_restarted_process_resolves_the_skew_l1s_its_predecessor_left_op
     ]
 
     restarted = _Scene(tmp_path, hosts=hosts)
-    running = asyncio.create_task(restarted.worker.run())
-    try:
-        for _ in range(500):
-            if not restarted.open_l1s():
-                break
-            await asyncio.sleep(0.01)
-    finally:
-        await restarted.worker.stop()
-        await running
+    await _start_and_stop(restarted.worker)
 
     assert restarted.open_l1s() == []
     restarted.bench('gate')
     assert restarted.host()['sticky'] is False
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_process_resolves_the_unreachable_l1s_its_predecessor_left_open(
+    tmp_path: Path,
+):
+    """A restart resets the transport bench too; the resolution names the restart, not a recovery."""
+    hosts = (_HOST, 'desktop')
+    before = _Scene(tmp_path, hosts=hosts)
+    for host in hosts:
+        for _ in range(3):
+            before.bench('transport', host=host)
+    sentinels = ['__verify_host_unreachable__desktop', f'__verify_host_unreachable__{_HOST}']
+    assert sorted(esc.task_id for esc in before.open_l1s()) == sentinels
+    assert {esc.category for esc in before.open_l1s()} == {'verify_host_unreachable'}
+
+    restarted = _Scene(tmp_path, hosts=hosts)
+    await _start_and_stop(restarted.worker)
+
+    assert restarted.open_l1s() == []
+    for sentinel in sentinels:
+        [record] = restarted.escalations.get_by_task(sentinel)
+        assert record.status == 'resolved'
+        assert record.resolved_by == 'orchestrator-verify-host-monitor'
+        assert 'restart' in record.resolution
+        assert not [e for e in RecoveryEvidence if e.value in record.resolution]
+    assert restarted.events.of(EventType.verify_host_recovered) == []
 
 
 @pytest.mark.asyncio
