@@ -11210,10 +11210,13 @@ def create_mcp_server(
         the client defect filer (``client-feed/src/client_feed/filer.py``,
         which calls it from ``client-feed/src/client_feed/filer_tools.py``)
         (``plans/defect-tests-prd.md`` decision 7); interactive sessions are
-        Leo's trust domain and are not machine-guarded. No dispatched role
-        grants it, and every role denies it through ``disallowed_tools``
+        Leo's trust domain and are not machine-guarded. No role in
+        ``orchestrator.agents.roles.ROLES`` grants it, and every one denies it
+        through ``disallowed_tools``
         (``orchestrator/src/orchestrator/agents/roles.py::_NO_DEFECT_OUTCOME_WRITE``,
         pinned by ``orchestrator/tests/test_role_defect_outcome_authority.py``).
+        That deny removes the tool on the claude backend only: the codex
+        backend drops MCP deny specs.
         """
         agent_id, _ = _resolve_identity(agent_id, None, ctx)
         if err := _reject_if_ticket_id('task_id', task_id):
