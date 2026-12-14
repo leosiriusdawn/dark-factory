@@ -186,7 +186,7 @@ def _artifact_path(profile: ReembedProfile, out: Path) -> Path:
 
 
 async def _run_backup(args: Namespace, seams: Seams) -> int:
-    out = _artifact_path(args.profile, args.out)
+    out = await asyncio.to_thread(_artifact_path, args.profile, args.out)
     async with seams.open_context(args.profile) as context:
         report = await run_backup(context.config, context.registry, context.stores, out=out)
     print(report.render_text())
