@@ -486,10 +486,84 @@ under heavy concurrent verify load the store can miss legs. That covers:
   were written and none parsed, ships no outcomes: its verdict stands, its
   run key has no `verify_run` row, and the dispatcher logs one WARNING.
 
-Nothing else writes rows yet: on-main probes, the history leg
+Among verifies nothing else writes rows yet: on-main probes, the history leg
 (`merge_lane/history_leg.py`), the merge-lane gates that call
 `run_verification` directly, and the CLI `verify-merge` path. Their absence
-from the store is not evidence a verify did not run.
+from the store is not evidence a verify did not run. The one writer that is
+not a verify is an agent's own pytest runs in its worktree, below.
+
+#### Agent worktree sessions (stage `worktree`, task 12334)
+
+**What writes it.** Every agent dispatch through `TaskWorkflow._invoke`, of
+every task role and on every backend, records each pytest session the agent
+runs in its task worktree, gated by `record_agent_pytest_runs` (green tier,
+default true; false is the kill switch, applied from the next invocation).
+Steward, harness, `review_checkpoint`, `dry_run_unblock` and eval dispatches
+do not go through `_invoke` and record nothing.
+
+**How the recorder loads.** `invoke_agent(pytest_record_dir=...)` gives every
+spawn `shared/src/shared/agent_pytest_recording.py::with_agent_pytest_recording`:
+`DF_AGENT_PYTEST_RECORD_DIR` names the record dir, and
+`shared/src/shared/_pytest_agent_recorder/` is appended to `PYTHONPATH`. That
+directory holds the plugin module and a `df_agent_pytest_recorder-1.dist-info`
+whose `pytest11` entry point pytest autoloads, under whatever interpreter the
+agent runs, a worktree without a `.venv` included. Consequences:
+
+- An agent that replaces `PYTHONPATH` (`PYTHONPATH=. pytest`), runs
+  `python -I`, or sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD` records nothing,
+  silently; its run is otherwise unchanged.
+- At default verbosity a recorded session's `plugins:` header line names
+  `df-agent-pytest-recorder-1`. That is the only output difference (`-q`
+  prints no header).
+- `pip list` or `pip freeze` run under an agent env lists the recorder too.
+
+**What it records.** Per session: the args, the invocation dir and rootdir
+(worktree-relative), `HEAD`, the tracked files that differ from it at session
+start, and the exit status. Per test: the outcome, folded over its phases in
+verify's order (a failed call is `fail`, a failed setup or teardown `error`),
+and a failed collector as an `error` of its own node id. Not recorded:
+
+- a pytest session nested in another (the recording session removes its own
+  env from `os.environ` at configure, so its tests and their children see an
+  unrecorded run's env, and a session with `PYTEST_CURRENT_TEST` set never
+  records);
+- xdist workers (the controller records what they report);
+- verify's own runs (`verify.py::_target_subprocess_env` strips the env, so
+  `orchestrator verify` run in an agent shell does not record as the agent);
+- a session whose git toplevel is not the worktree.
+
+**Where the files live.** `<worktree>/.task/agent-pytest/<invocation key>/<run_key>.jsonl`,
+one per session, plus `write-errors.jsonl` when the recorder could not write
+(it never fails or prints in the agent's run; the orchestrator logs one
+WARNING per line at ingestion). `orchestrator/src/orchestrator/agent_pytest_runs.py`
+ingests the dir as the last step of the invocation and removes it once every
+session is stored. An invocation the orchestrator never saw end leaves its dir
+until worktree teardown.
+
+**How it is stored.** A session is a `verify_run` with stage `worktree`,
+runner `local`, `attempt` 0, `base_sha`, `chain_task_ids` and
+`dispatch_reason` NULL, `sha` the session's `HEAD`, and `recorded_at` the
+session's start, plus one `worktree_session` row. Its `leg` is its rootdir,
+or `__global__` at the worktree top. A worktree run ran exactly the tests the
+agent selected, so a test's absence from it means "not run", never "passed",
+and a dirty tree means its `sha` is not what ran: read `dirty_files`.
+
+```bash
+# One task's agent sessions and what failed in each
+sqlite3 -readonly data/orchestrator/verify_outcomes.db "
+SELECT r.recorded_at, s.agent_role, s.agent_session_id, r.sha, s.dirty_files, s.args,
+       s.exit_status, n.node_id, np.outcome, np.exc_type, np.message
+FROM worktree_session s JOIN verify_run r ON r.id = s.run
+LEFT JOIN test_non_passing np ON np.run = r.id LEFT JOIN test_node n ON n.id = np.test
+WHERE r.task_id = '12334' ORDER BY r.recorded_at, np.id;"
+```
+
+**What it costs.** Measured 2026-12-14 on CPython 3.13.9, pytest 9.0.3, xdist
+3.8.0: `python -m pytest -q -p no:cacheprovider` over one file of 5 trivial
+tests, 20 runs alternating with and without the spawn env, took a median
+1036 ms plain and 1053 ms recorded, 17 ms more per session. Of that, the two
+git calls at session start take a median 6.1 ms (`rev-parse`) and 6.0 ms
+(`diff`).
 
 **The wire cost.** A passing or skipped case crosses as a `[node id,
 seconds]` pair, a failure or error as a full row with its exception type and
@@ -504,12 +578,13 @@ rows off the event loop, then drops the outcomes from the result it returns.
 
 | Table | One row per | Key |
 |---|---|---|
-| `verify_run` | recorded verify run: `stage`, `runner` (`local` or a remote runner's name), `task_id`, `attempt` (1 for a merge verify), `sha` (the verified commit), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `dispatch_reason` (below), `recorded_at` (its first leg) | `run_key` (unique), `id` |
+| `verify_run` | recorded verify run: `stage` (`task`, `merge`, or `worktree` for an agent's own session), `runner` (`local` or a remote runner's name), `task_id`, `attempt` (1 for a merge verify), `sha` (the verified commit), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `dispatch_reason` (below), `recorded_at` (its first leg) | `run_key` (unique), `id` |
 | `test_file` | test file, repo-relative path | `id`; `path` unique |
 | `test_node` | test, repo-relative pytest node id, its `file` and `function` (the node id without its `[param]` suffix) | `id`; `node_id` unique |
 | `test_day` | test × UTC day × stage × runner × leg, with summed counters | `(test, day, stage, runner, leg)` |
 | `test_file_run` | test file × run × leg, with summed counters | `(file, run, leg)` |
 | `test_non_passing` | failing or erroring execution: `leg`, `segment`, `outcome`, `exc_type`, `message` (first line, at most 500 chars) | `id` |
+| `worktree_session` | stage `worktree` run: `agent_session_id`, `agent_role`, `args` (JSON array), `invocation_dir`, `rootdir` (worktree-relative, `.` at the top), `dirty_files` (JSON array; NULL when git could not say), `exit_status` (NULL when the session never finished) | `run` (a `verify_run.id`) |
 
 `leg` is the leg's module prefix (`orchestrator`, `tests/scripts`, …), or
 `__global__` for a leg with none. `segment` is the segment label of a
@@ -536,11 +611,18 @@ with `(r.dispatch_reason IS NULL OR r.dispatch_reason NOT IN ('cross_check',
 'red_confirm'))`. `test_day` has no run column, so its per-day aggregate
 cannot be split by reason: its `local` rows include the re-runs.
 
+A worktree run's `dispatch_reason` is NULL, because no dispatcher chose where
+an agent's own run ran, so that filter admits it: a verdict count must also
+exclude `r.stage = 'worktree'`. `test_day` carries `stage` in its key, so its
+worktree rows separate cleanly.
+
 **Counters.** `executions` counts every testcase, skips included; `failures`,
 `errors` and `skips` count those outcomes; `seconds` sums junit time (setup,
 call and teardown). A test that fails and then errors in teardown is one
 `fail` execution carrying both testcases' seconds. Only `fail` and `error` are
 non-passing and get a `test_non_passing` row; skips are counted, never listed.
+For a worktree run, `seconds` sums the setup, call and teardown report
+durations pytest gave the recorder, not junit time.
 A file-run is green when no leg of that run failed or errored it. That green
 covers only the tests the run executed: tests the per-test verify cache
 replayed, and tests a failed-only retry or a narrow merge gate left out, are
