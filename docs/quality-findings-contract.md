@@ -433,7 +433,7 @@ Rows the caller holds are not filed: the report holds rows under the user's
 home until the home switch (H2) has landed. The cost-class cadence's cap is 3
 per 144 hours, a window shorter than its week.
 
-**Tickets**, by `skills/_shared/ticket-failure-handling.md`, with two
+**Tickets**, by `skills/_shared/ticket-failure-handling.md`, with three
 departures, marked below, because a lane command runs again and again with
 no reader to hand a ticket to:
 
@@ -442,7 +442,10 @@ no reader to hand a ticket to:
   union is written with `update_task(metadata_mode='merge')`, because
   `additive` keeps an old scalar value.
 - `refused` or `cancelled`: dropped in the run record and never submitted
-  again.
+  again. Departure: `cost-class-cadence` forgets a dropped key, this one or
+  a dropped `failed` below, one filing interval after the drop. Its
+  re-measured growth is a new finding, and the curator's refusal applied to
+  the old measurement.
 - `failed`: `server_restart` or `unknown_ticket` is resubmitted once, so a
   key is submitted at most twice. Any other reason is dropped. Departure:
   `unknown_ticket` is resubmitted at any resolve, not only when a second

@@ -66,20 +66,29 @@ class Instrument(StrEnum):
         return _INSTRUMENT_FACTS[self].refiles_done
 
     @property
+    def drops_lapse(self) -> bool:
+        """Whether a dropped key is forgotten once a filing interval has passed since the drop, so a later
+        measurement may file it."""
+        return _INSTRUMENT_FACTS[self].drops_lapse
+
+    @property
     def spec(self) -> str:
         return _INSTRUMENT_FACTS[self].spec
 
 
 class _InstrumentFacts(NamedTuple):
     refiles_done: bool
+    drops_lapse: bool
     spec: str
 
 
 _VERIFY_CACHE_SPEC = 'plans/verify-result-cache-prd-a7-per-test.md A7.4'
 _INSTRUMENT_FACTS = {
-    Instrument.REPORT: _InstrumentFacts(refiles_done=False, spec=_VERIFY_CACHE_SPEC),
-    Instrument.CENSUS: _InstrumentFacts(refiles_done=False, spec=_VERIFY_CACHE_SPEC),
-    Instrument.COST_CLASS_CADENCE: _InstrumentFacts(refiles_done=True, spec='docs/test-cost-classes.md'),
+    Instrument.REPORT: _InstrumentFacts(refiles_done=False, drops_lapse=False, spec=_VERIFY_CACHE_SPEC),
+    Instrument.CENSUS: _InstrumentFacts(refiles_done=False, drops_lapse=False, spec=_VERIFY_CACHE_SPEC),
+    Instrument.COST_CLASS_CADENCE: _InstrumentFacts(
+        refiles_done=True, drops_lapse=True, spec='docs/test-cost-classes.md',
+    ),
 }
 
 
@@ -600,6 +609,8 @@ async def file_rows(
     with _sole_attempt(run):
         record = read_run_record(run.project_root, run.instrument)
         window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
+        if run.instrument.drops_lapse:
+            record = _without_lapsed_drops(record, window)
         async with open_mcp_client() as client:
             server = _TaskServer.for_run(client, base_url, run)
             lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
@@ -609,6 +620,12 @@ async def file_rows(
                 filed = _unanswered(keyed, record, lookup.failure)
         _write_record(run, replace(record, last_attempt=_attempt_record(run, filed, lookup.calls, window)))
     return filed
+
+
+def _without_lapsed_drops(record: RunRecord, window: _Window) -> RunRecord:
+    """*record* without the keys dropped a whole filing interval ago, which a later measurement may file again."""
+    kept = {key: entry for key, entry in record.dropped.items() if not window.a_full_interval_since(entry.at)}
+    return replace(record, dropped=kept)
 
 
 @contextmanager
@@ -942,7 +959,10 @@ class _Window:
 
     @property
     def is_open(self) -> bool:
-        return self.reopens_at is None or self.at >= self.reopens_at
+        return self.last_filing_at is None or self.a_full_interval_since(self.last_filing_at)
+
+    def a_full_interval_since(self, moment: datetime) -> bool:
+        return moment + timedelta(hours=self.since_last_filing_hours) <= self.at
 
     def select(self, fileable: Sequence[str], keyed: Mapping[str, DefectRow]) -> tuple[str, ...]:
         """Up to the cap of *fileable*, largest summed test time first, while the window is open."""

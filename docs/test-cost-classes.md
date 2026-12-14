@@ -278,7 +278,9 @@ Notable growth becomes a finding, one per verify module:
 
 A module's growth is measured from the newest baseline at which its growth
 settled: filed, keyed by a task, or dropped by the curator
-(`FilingState.settled`, contract §13). Growth not yet settled is recorded
+(`FilingState.settled`, contract §13). A dropped finding's key lapses one
+filing window (144 h) after the drop, so the module's later growth is filed
+again rather than muted. Growth not yet settled is recorded
 with its base date in
 `<main checkout>/data/cost_class_baseline/unsettled-growth.json`. That covers
 growth over the cap, a shut window, an unanswered lookup, a ticket still open
