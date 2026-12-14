@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS judgments (
     sentence TEXT NOT NULL,
     failure TEXT,
     failure_detail TEXT NOT NULL,
-    judged_at TEXT NOT NULL
+    judged_at TEXT NOT NULL,
+    finished_how TEXT
 );
 CREATE INDEX IF NOT EXISTS judgments_by_key
     ON judgments (project_id, note_id, kind, subject);
@@ -120,6 +121,11 @@ CREATE INDEX IF NOT EXISTS writes_by_key ON writes (project_id, note_id, kind, s
 CREATE INDEX IF NOT EXISTS writes_by_parent ON writes (project_id, parent_id);
 """
 
+#: Columns added after a ledger file may first have been created, each with its declaration.
+_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ('judgments', 'finished_how', 'TEXT'),
+)
+
 _KEY_MATCH = 'project_id = ? AND note_id = ? AND kind = ? AND subject = ?'
 
 
@@ -136,7 +142,11 @@ def _key_values(key: ClaimKey) -> tuple[str, str, str, str]:
 
 @dataclass(frozen=True)
 class JudgmentRecord:
-    """One claim's judgment: exactly one of a verdict and a typed failure label."""
+    """One claim's judgment: exactly one of a verdict and a typed failure label.
+
+    *finished_how* is set for a task link only: how the task finished, as the
+    judge saw it.
+    """
 
     key: ClaimKey
     seen: str
@@ -148,6 +158,7 @@ class JudgmentRecord:
     sentence: str = ''
     failure: AdjudicationFailure | None = None
     failure_detail: str = ''
+    finished_how: str | None = None
 
     def __post_init__(self) -> None:
         if (self.verdict is None) == (self.failure is None):
@@ -169,6 +180,7 @@ def _judgment_record(row: sqlite3.Row) -> JudgmentRecord:
         sentence=row['sentence'],
         failure=None if row['failure'] is None else AdjudicationFailure(row['failure']),
         failure_detail=row['failure_detail'],
+        finished_how=row['finished_how'],
     )
 
 
@@ -190,7 +202,15 @@ class OvertakenClaimsLedger:
         apply_full_durability_pragmas_sync(self._conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        self._add_missing_columns()
         self._conn.commit()
+
+    def _add_missing_columns(self) -> None:
+        """Bring a ledger file created before a column was added up to the schema."""
+        for table, column, declared in _ADDED_COLUMNS:
+            present = {row['name'] for row in self._conn.execute(f'PRAGMA table_info({table})')}
+            if column not in present:
+                self._conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declared}')
 
     def close(self) -> None:
         self._conn.close()
@@ -238,14 +258,15 @@ class OvertakenClaimsLedger:
             self._conn.execute(
                 'INSERT INTO judgments (run_id, project_id, note_id, kind, subject, seen, '
                 'note_sha256, model, prompt_sha256, verdict, sentence, failure, '
-                'failure_detail, judged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'failure_detail, judged_at, finished_how) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     run_id, *_key_values(record.key), record.seen, record.note_sha256,
                     record.model, record.prompt_sha256,
                     None if record.verdict is None else record.verdict.value,
                     record.sentence,
                     None if record.failure is None else record.failure.value,
-                    record.failure_detail, _stamp(record.judged_at),
+                    record.failure_detail, _stamp(record.judged_at), record.finished_how,
                 ),
             )
 
@@ -256,20 +277,21 @@ class OvertakenClaimsLedger:
 
     def latest_verdict(self, key: ClaimKey) -> PriorJudgment | None:
         """The newest verdict for *key*; neither a failed judgment nor a dry run's verdict is one."""
+        record = self.latest_verdict_record(key)
+        if record is None or record.verdict is None:
+            return None
+        return PriorJudgment(verdict=record.verdict, seen=record.seen, judged_at=record.judged_at)
+
+    def latest_verdict_record(self, key: ClaimKey) -> JudgmentRecord | None:
+        """The whole judgment :meth:`latest_verdict` reads for *key*."""
         row = self._conn.execute(
-            f'SELECT verdict, seen, judged_at FROM judgments WHERE {_KEY_MATCH} '
+            f'SELECT * FROM judgments WHERE {_KEY_MATCH} '
             'AND verdict IS NOT NULL '
             'AND run_id NOT IN (SELECT run_id FROM runs WHERE dry_run = 1) '
             'ORDER BY judged_at DESC, id DESC LIMIT 1',
             _key_values(key),
         ).fetchone()
-        if row is None:
-            return None
-        return PriorJudgment(
-            verdict=ClaimVerdict(row['verdict']),
-            seen=row['seen'],
-            judged_at=datetime.fromisoformat(row['judged_at']),
-        )
+        return None if row is None else _judgment_record(row)
 
     def record_unfinished(self, ref: str, at: datetime) -> None:
         with self._conn:
