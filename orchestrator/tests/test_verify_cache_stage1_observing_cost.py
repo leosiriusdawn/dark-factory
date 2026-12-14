@@ -73,6 +73,21 @@ class TestNoProducer:
         assert not [line for line in lines if 'pooled' in line or LOWER_BOUND in line]
 
 
+    def test_with_no_module_completed_in_both_passes_of_any_pair_it_is_unproduced_not_unreadable(
+        self, tmp_path: Path,
+    ) -> None:
+        store = ObservationStore(tmp_path / 'store')
+        plain_pass_at(store, HEAD, STARTED, ['alpha'])
+        _observed(store, DAY, {'beta': CpuTimes(2.0, 0.0)})
+
+        figure = observing_cost(_observed_passes(store), store)
+
+        assert figure == Unproduced('an observed pass and its nearest plain pass with a module completed in both')
+        lines = list(observing_cost_lines(figure))
+        assert lines[1].startswith(f'  {STATE_TEXT[SectionState.NO_PRODUCER]}')
+        assert not [line for line in lines if STATE_TEXT[SectionState.INPUT_UNREADABLE] in line]
+
+
 class TestOnePair:
     def test_each_module_completed_in_both_compares_user_and_system_cpu(self, tmp_path: Path) -> None:
         store = ObservationStore(tmp_path / 'store')

@@ -86,7 +86,7 @@ def observing_cost(
         for name, cost in common:
             modules[name] = modules.get(name, _NONE) + cost
     if not pairs:
-        return InputUnreadable('the observed and plain passes', 'no module completed in both passes of any pair')
+        return Unproduced('an observed pass and its nearest plain pass with a module completed in both')
     pooled = sum(modules.values(), _NONE)
     return ObservingCostFigure(
         dict(sorted(modules.items())), ModuleCost(pairs, pooled.observed_cpu, pooled.plain_cpu), pairs,
