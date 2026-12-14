@@ -791,7 +791,7 @@ Invariants:
 
 The tree tier needs one thing from Reify: its test leg writing the test-count
 attestation (`orchestrator/src/orchestrator/verify_cache/attested_counts.py`), filed
-as a Reify task (task 11446). Without it the test leg is never admitted, so no tree
+as reify task 11975 (from dark-factory task 11446). Without it the test leg is never admitted, so no tree
 green is recorded. Otherwise the orchestrator keys the whole verify on the merge tree
 OID, the rendered spec and the toolchain fingerprint, and replays or runs. The per-step tier is Reify code and is out of scope here; what this PRD
 fixes is the seam, so neither side can drift (Leo, 2026-09-19, option 2).

@@ -6955,8 +6955,9 @@ report and pytest's own tally. Any other test leg (Reify's `verify.sh`) must
 attest them: it writes the JSON described in
 `orchestrator/src/orchestrator/verify_cache/attested_counts.py` to the path in
 `$DF_VERIFY_TEST_COUNTS`. The variable is offered only when the leg has a
-planned report (a full-breadth merge, or a task verify with an attempt) and the
-role's cache mode is not `off`. Without an attestation the test unit's admission
+planned report (a full-breadth merge, or a task verify with an attempt), the
+role's cache mode is not `off`, and the leg runs as one command (a task verify
+splits an `&&` chain into segments, which are not offered it). Without an attestation the test unit's admission
 reads `test counts unknown`, and the tree's `units neither admitted nor
 replayed`.
 

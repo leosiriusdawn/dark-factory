@@ -8995,7 +8995,8 @@ async def run_verification(
             cmd = _with_junitxml_str(cmd, str(junit.leg_path))
             assert cmd is not None  # None only when the input is None; guarded above
             if in_verify_cache and cmd is uninstrumented:
-                # Not pytest: the leg may attest its counts (verify_cache/attested_counts.py).
+                # Not instrumented (no --junitxml injected): the leg may attest its counts
+                # (verify_cache/attested_counts.py).
                 leg_env = {**leg_env, TEST_COUNTS_ENV: str(attestation_path(junit.leg_path))}
         # After the junitxml injection and before the `-n` cap and the
         # governance wrap, for the same opaque-after-governance reason.
