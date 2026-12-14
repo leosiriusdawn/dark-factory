@@ -79,6 +79,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/_lane_scene_reads.py': (
         "landed_task_files reads only the repo root its caller passes, a lane scene's tmp_path repo"
     ),
+    'orchestrator/tests/_task_verify_red_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_atomic_train_merge.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_branch_base.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_branch_stack.py': _SEEDS_ITS_OWN_REPO,
