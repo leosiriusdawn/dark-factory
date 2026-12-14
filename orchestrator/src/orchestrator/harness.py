@@ -179,6 +179,7 @@ from orchestrator.fleet_heartbeat import (
     build_heartbeat_payload,
     is_bare_unit_name,
     resolve_fleet_dir,
+    verify_host_benches,
     write_heartbeat,
 )
 from orchestrator.fm_retry import is_fm_null_sentinel
@@ -13510,6 +13511,7 @@ class Harness:
                 deployed_sha=(
                     None if self._deployed_sha is None else self._deployed_sha.to_wire()
                 ),
+                verify_host_benches=self._benched_verify_hosts(),
             )
             await asyncio.to_thread(write_heartbeat, resolve_fleet_dir(), unit, payload)
         except Exception:
@@ -13525,6 +13527,12 @@ class Harness:
                     unit,
                     exc_info=True,
                 )
+
+    def _benched_verify_hosts(self) -> list[dict[str, Any]]:
+        """The merge worker's benched verify hosts for the heartbeat (task 9050); [] with no worker."""
+        if self._merge_worker is None:
+            return []
+        return verify_host_benches(self._merge_worker.snapshot().get('hosts', ()))
 
     def _announce_deployed_sha(self) -> None:
         """Log the deployed sha; warn and emit an event when it is flagged (6565 D1).
