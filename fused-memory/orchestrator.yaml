@@ -51,10 +51,11 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 #
 # (1a) THIS IS AN `-n 8` FIGURE, VALID ONLY WHILE THAT HOLDS. Task and
 # background legs get `-n <verify_admission_pytest_n>` appended (repo-root
-# dark-factory-orchestrator.yaml, "8" today), which overrides
-# fused-memory/pyproject.toml addopts' `-n auto`; the summaries record
-# load.xdist.n_flag="8". Task 3473's W (439.80s) was a hand run of the verbatim
-# test_command, so it ran at `-n auto` (16 or 32 workers) — exactly why it
+# dark-factory-orchestrator.yaml, "8" today); the summaries record
+# load.xdist.n_flag="8". Since task 3589 fused-memory/pyproject.toml addopts
+# carry the same `-n 8`, so these legs still run 8 workers and the figure
+# stands without a re-measure. Task 3473's W (439.80s) was a hand run of the
+# verbatim test_command, then at `-n auto` (16 or 32 workers) — exactly why it
 # under-sized this leg. A change to that knob, or to addopts' `-n` or dist mode,
 # INVALIDATES this measurement rather than merely shifting it: re-measure, do
 # not scale the number below.

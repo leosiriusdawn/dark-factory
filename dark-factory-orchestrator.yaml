@@ -929,21 +929,26 @@ verify_admission_slots_dir: "/tmp/df-verify-slots-1000-dark_factory"
 # re-paraphrasing what follows: several copies of one rationale drift apart
 # silently, which is the same failure this key's guard test exists to prevent.
 #
-# REACHES ROLES {task, background} ONLY. `merge` is deliberately never
-# -n-capped: it bypasses admission slot-counting and is latency-critical
-# (verify.py gates the cap on `role in {'task','background'}`).
+# THIS KNOB REACHES ROLES {task, background} ONLY. `merge` is deliberately
+# never capped by it: merge bypasses admission slot-counting and is
+# latency-critical (verify.py gates the cap on `role in {'task','background'}`).
+# Merge is still affected by the addopts literal; the layering below says how.
 #
-# INTERIM, PENDING TASK 3589 — do NOT close 3589 on the back of this. 3589 puts
-# `-n 8` in `addopts` (orchestrator/pyproject.toml, fused-memory/pyproject.toml)
-# and thereby ALSO covers merge verifies, the offline lane, and agent-initiated
-# pytest inside the implement phase — none of which this knob reaches, since it
-# lives entirely inside verify.py and nothing outside it is touched. When 3589
-# lands, reconcile the two to the same value and state in that commit which
-# layer is authoritative.
+# LAYERING SINCE TASK 3589 — which layer is authoritative where:
+#   - addopts `-n 8` (orchestrator/pyproject.toml, fused-memory/pyproject.toml)
+#     is the cap for every pytest run outside verify: the offline lane, agent
+#     shells, a bare local `pytest`.
+#   - THIS knob is authoritative over verify's task/background legs, applied as
+#     a CLI `-n` on top of addopts. While numeric it must equal that literal,
+#     guarded by tests/scripts/test_merge_gate_parallelism_config.py.
+#   - At merge, verify_env's PYTEST_XDIST_AUTO_NUM_WORKERS (below) is
+#     authoritative: verify.py re-pins an ini literal to it as a CLI `-n`
+#     (Leo 2026-09-17, esc-5204-1).
 #
 # GREEN-TIER hot-reloadable (RELOADABLE_FIELDS, config.py:5250): reverting to
-# "auto" (or deleting this key) restores the previous behaviour instantly, with
-# no restart and no code change.
+# "auto" (or deleting this key) uncaps the task/background legs of the `-n auto`
+# members instantly, with no restart and no code change; orchestrator and
+# fused-memory then run at their addopts literal.
 #
 # MEASURED BASIS FOR 8, from task 3589's loaded-host ladder:
 #   - vs n=16: ~108% wall clock at ~61% of CPU-seconds and ~50% of RAM.
@@ -1003,13 +1008,15 @@ verify_admission_priority_age_secs: 3600
 # Restart tier: not in RELOADABLE_FIELDS, so it goes live at the next redeploy.
 verify_use_cgroup_scope: true
 
-# Pin `-n auto` for every verify subprocess (task 3589's residual, operator
-# decision Leo 2026-09-08). pytest-xdist resolves `-n auto` via psutil physical
-# cores (16) when psutil is importable and via sched_getaffinity (32) when it is
-# not; psutil is only a `sampler` dependency, so it lands in a cold worktree's
-# .venv only through `uv sync --all-packages`. The MERGE test leg carries no `-n`
-# (it is deliberately exempt from verify_admission_pytest_n, see above) and so
-# ran 16 or 32 workers depending on that accident. This pins it at 16, the
+# Pin `-n auto` for every verify subprocess (operator decision Leo
+# 2026-09-08). pytest-xdist resolves `-n auto` via psutil physical cores (16)
+# when psutil is importable and via sched_getaffinity (32) when it is not;
+# psutil is only a `sampler` dependency, so it lands in a cold worktree's .venv
+# only through `uv sync --all-packages`, and an unpinned merge leg ran 16 or 32
+# workers depending on that accident. This is the MERGE test leg's worker
+# count: an `-n auto` leg resolves through it, and verify.py re-pins an
+# ini-literal leg (orchestrator, fused-memory: task 3589's `-n 8`) to this
+# value as a CLI `-n` (see verify_admission_pytest_n above). Pinned at 16, the
 # physical-core count and the wall-clock optimum of 3589's loaded-host ladder;
 # it is NOT a merge throttle. Task/background legs are untouched: their explicit
 # `-n 8` beats this (the env var only feeds `-n auto`). This overlays LAST in

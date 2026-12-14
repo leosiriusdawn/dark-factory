@@ -21,12 +21,15 @@ Three facts this module pins, none of which any other test covers:
 3. The cap NEVER reaches ``merge`` — deliberately, because merge bypasses
    admission slot-counting and is latency-critical.
 
-RETUNE OR ROLLBACK IS EXACTLY TWO EDITS IN ONE COMMIT: the yaml value and
-``EXPECTED_COMMITTED_PYTEST_N`` below, which are two halves of one decision.
-Nothing else has to move — INCLUDING a rollback all the way to ``'auto'``.
-The role test derives its expectation from the LOADED config and asserts the
-NO-OP contract (no ``-n`` injected at all) whenever that value is the
-``''``/``'auto'`` sentinel, so both regimes stay covered and stay green.
+A ROLLBACK TO ``'auto'`` IS EXACTLY TWO EDITS IN ONE COMMIT: the yaml value
+and ``EXPECTED_COMMITTED_PYTEST_N`` below, which are two halves of one
+decision. The role test derives its expectation from the LOADED config and
+asserts the NO-OP contract (no ``-n`` injected at all) whenever that value is
+the ``''``/``'auto'`` sentinel, so both regimes stay covered and stay green. A
+retune to ANOTHER NUMERAL also moves the orchestrator and fused-memory addopts
+literal (task 3589), which
+``tests/scripts/test_merge_gate_parallelism_config.py::test_task_3589_members_pin_a_literal_worker_count_matching_the_cap``
+holds equal to a numeric knob.
 
 ``_load_committed_config`` is module-local rather than shared with
 ``test_warm_lane_bash_bucket_placement``: that copy takes no constructor
@@ -54,13 +57,14 @@ DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
 
 #: The value the committed yaml is expected to carry.
 #:
-#: TWO-EDIT RETUNE: to change or roll back the deployed cap, move this literal
-#: in the SAME COMMIT as the yaml value — they are two halves of one decision,
-#: and a commit moving only one of them is the failure this constant exists to
-#: make loud. Rolling back means setting BOTH to ``'auto'`` (or deleting the
-#: yaml key and setting this to ``'auto'``); the role tests below cover that
-#: no-op regime too, so no third edit is needed. Rationale for the value lives
-#: in the yaml comment block, not here.
+#: Move this literal in the SAME COMMIT as the yaml value — they are two halves
+#: of one decision, and a commit moving only one of them is the failure this
+#: constant exists to make loud. Rolling back means setting BOTH to ``'auto'``
+#: (or deleting the yaml key and setting this to ``'auto'``); the role tests
+#: below cover that no-op regime too, so no third edit is needed. A retune to
+#: another numeral is a third edit: the orchestrator and fused-memory addopts
+#: literal moves with it (see the module docstring). Rationale for the value
+#: lives in the yaml comment block, not here.
 EXPECTED_COMMITTED_PYTEST_N = '8'
 
 #: Bound on ``_inner_pytest_cmd``'s unwrap loop — high enough for every nesting
@@ -274,7 +278,8 @@ async def test_committed_cap_never_reaches_the_merge_role(monkeypatch, tmp_path)
     assert '-n' not in tokens, (
         f"merge's test leg must NEVER be -n-capped — it bypasses admission "
         f'slot-counting and is latency-critical — but the inner argv was '
-        f'{tokens!r}. (Closing this gap is task 3589\'s job, via the pyproject '
-        f'addopts layer, NOT this knob: verify.py gates the cap on '
+        f'{tokens!r}. (Merge\'s worker count is verify_env\'s '
+        f'PYTEST_XDIST_AUTO_NUM_WORKERS, which verify.py re-pins over an '
+        f'ini-literal -n (task 3589), NOT this knob: verify.py gates the cap on '
         f"role in {{'task','background'}}.)"
     )
