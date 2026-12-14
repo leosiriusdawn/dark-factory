@@ -2129,6 +2129,59 @@ class TestTheJudgeEndpointOnOneRealConfig:
         assert after.call_args.kwargs['api_key'] == 'sk-plan-proxy'
 
 
+class TestTheJudgeRouteProbe:
+    """`probe_judge_route`: one judge-shaped call on the judge's own route, real socket."""
+
+    @staticmethod
+    def _service(server: Any, key: str) -> types.SimpleNamespace:
+        return _judge_svc(
+            judge_api_url=server.base_url, judge_api_key=key,
+            judge_reasoning_effort='low',
+            judge_timeout_seconds=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_answering_route_takes_one_judge_shaped_call(self) -> None:
+        key = f'sk-probe-{uuid.uuid4().hex}'
+        with mock_openai_server() as server:
+            server.set_response('/responses', responses_body('{}'))
+            service = self._service(server, key)
+
+            assert await judge_module.probe_judge_route(
+                service.config, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+            ) is None
+
+            requests = server.requests
+            assert [r['path'] for r in requests] == ['/v1/responses']
+            headers = {k.lower(): v for k, v in requests[0]['headers'].items()}
+            assert headers['authorization'] == f'Bearer {key}'
+            body = requests[0]['json_body']
+            assert body['model'] == service.config.write_triage.judge_model
+            assert body['reasoning'] == {'effort': 'low'}
+
+    @pytest.mark.asyncio
+    async def test_a_route_answering_503_raises_the_providers_error(self) -> None:
+        with mock_openai_server() as server:
+            server.set_response_sequence(
+                '/responses', [(503, {'error': {'message': 'server_is_overloaded'}})],
+            )
+            with pytest.raises(openai.InternalServerError):
+                await judge_module.probe_judge_route(
+                    self._service(server, 'sk-probe').config, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+                )
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(reason="the caller's probe deadline expiring is the behaviour under test")
+    async def test_the_callers_timeout_bounds_the_call_not_the_judge_budget(self) -> None:
+        with mock_openai_server() as server:
+            server.stall('/responses')
+            with pytest.raises(TimeoutError):
+                await judge_module.probe_judge_route(
+                    self._service(server, 'sk-probe').config, timeout=0.05,
+                )
+            server.release_event.set()
+
+
 class TestTheVerdictCarriesTheCallsUsage:
     """The provider's per-call usage rides on the verdict, so a write can be priced.
 
