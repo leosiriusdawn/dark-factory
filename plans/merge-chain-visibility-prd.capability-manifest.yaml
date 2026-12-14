@@ -1,5 +1,6 @@
 # Machine-readable twin of merge-chain-visibility-prd.capability-manifest.md
-# Pointers resolved against main fd3f84d7ed (2026-11-18); cited by symbol, never by line.
+# α's pointers resolved against main fd3f84d7ed (2026-11-18). β, γ and ε's were re-resolved against main
+# 84b4e51535 (2026-12-14) for the PRD's revision 5 (gate task 11059). Cited by symbol, never by line.
 prd: plans/merge-chain-visibility-prd.md
 schema_version: 1
 signal_leaves: ["γ", "ε"]
@@ -59,20 +60,20 @@ tasks:
           reason: "Rendering states pinned by L3, L4 and the jsdom states; the flag text is interim (γ replaces it), so a text grep would pin a copy γ retires."
   - label: "β"
     task_id: 10759
-    title: "Record merge-chain rounds and isolations as events"
-    note: "Fix at decompose: ChainDepthBasis lives in orchestrator merge_verify_facts.py on 8528's branch and shared never imports orchestrator, so β moves the enum into shared (one home) for merge_chain.py's basis field."
+    title: "Record merge-chain rounds as events"
+    note: "Revision 5 (2026-12-14): rounds only. What follows a red round is BatchState's record (PRD D30); the ChainDepthBasis move of the first decompose is withdrawn (D32)."
     capabilities:
-      - name: "depth-policy"
-        binding: "producer:task-8528 upstream (ChainDepthBasis with no_estimate and pass_estimate only, ChainDepthReason, choose_depth, _is_code_verdict, chain_policy.py; suspect search removed by Leo's esc-8528-11 ruling, 2026-11-18)"
+      - name: "batch-plan"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_rule.py::plan_members` `grep:orchestrator/src/orchestrator/merge_lane/batch_rule.py::RulePlan` `grep:orchestrator/src/orchestrator/merge_lane/types.py::InflightEntry` wired: a dispatch's planned members and their kinds ride on the in-flight entry as rule_plan and chain_plan (tasks 11053 and 11055, done)"
         verdict: PASS
-      - name: "unchained-mark"
-        binding: "`grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._retire_item` clears the mark set in _run_inflight_verify's red-tip arm (tasks 10617, 10723, done); an isolation is the members one red tip marks"
+      - name: "verdict-evidence-and-observation-id"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._take_verdict` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._record_verdict` `grep:orchestrator/src/orchestrator/merge_lane/observation.py::write_merge_observation` `grep:shared/src/shared/merge_evidence.py::VerdictFacts` wired: every verdict of a dispatched entry mints an observation id and carries its evidence class (task 11049, done)"
         verdict: PASS
-      - name: "red-tip-and-finally-sites-settled-first"
-        binding: "producer:task-10624 upstream; producer:task-10721 upstream (same worker.py sites: red-tip exit, _run_inflight_verify's finally, _deep_chain_placement)"
+      - name: "follow-up-owned-by-batch-state"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::red_batch_route` wired: a red batch begins a scan or takes the fallback under the observation id (tasks 11051 and 11052, done); β records none of it"
         verdict: PASS
       - name: "exit-sites"
-        binding: "`grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._deep_chain_placement` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._run_inflight_verify` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._tear_down_inflight_entry` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_chain_prefix` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._void_and_remerge` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_rebased_or_park_gate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_landed_by_successor` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_inflight` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._end_chain_reservation` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._expire_chain_reservations` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.stop` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._advance_candidate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::_HALT_ADVANCE_RESULTS`"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._build_planned_chain` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._tear_down_inflight_entry` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_chain_prefix` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._void_and_remerge` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_rebased_or_park_gate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_landed_by_successor` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_inflight` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._end_chain_reservation` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._expire_chain_reservations` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.stop` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._end_inflight_verifies` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._advance_candidate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._land_advanced_candidate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._candidate_after_gate` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._admit_gate_attempt` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._dispatch_rebased_head` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._cancel_adopted_verify` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::_HALT_ADVANCE_RESULTS` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._take_verdict` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._settle_chain` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_abandoned` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_operator_halt` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._abort_no_progress` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_verify_error` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_runner_unavailable` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._on_lane_unavailable` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._cap_out_contended_lane` `grep:orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._start_verify`"
         verdict: PASS
       - name: "abort-causes"
         binding: "`grep:orchestrator/src/orchestrator/merge_lane/verify_cancellation.py::VerifyCancelCause` `grep:orchestrator/src/orchestrator/verify_runner.py::RunnerUnavailable` `grep:orchestrator/src/orchestrator/git_ops.py::MergeVerifyLeaseContended`"
@@ -84,28 +85,28 @@ tasks:
         binding: "`grep:orchestrator/src/orchestrator/event_store.py::EventStore.fetch_events_by_type_all_runs` `grep:orchestrator/src/orchestrator/event_store.py::EventStore.emit` `grep:orchestrator/src/orchestrator/event_store.py::EventStore.__init__` (emit never raises; the constructor creates a missing store)"
         verdict: PASS
       - name: "lifetime-budget-sources"
-        binding: "`grep:orchestrator/src/orchestrator/verify.py::merge_verify_command_budget_secs` `grep:orchestrator/src/orchestrator/config.py::MergeDeepConfig.chain_build_timeout_secs` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_CAS_RETRIES` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_TIMEOUTS` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES`"
+        binding: "`grep:orchestrator/src/orchestrator/verify.py::merge_verify_command_budget_secs` `grep:orchestrator/src/orchestrator/config.py::MergeDeepConfig.chain_build_timeout_secs` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_CAS_RETRIES` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_TIMEOUTS` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.MAX_POST_MERGE_VERIFY_NARROWED_RETRIES`"
         verdict: PASS
       - name: "public-fault-seams-for-lane-scenes"
-        binding: "`grep:orchestrator/tests/_merge_lane_fakes.py::make_lane` `grep:orchestrator/tests/test_merge_speculation.py::_AdvanceFailingGitOps`"
+        binding: "`grep:orchestrator/tests/_merge_lane_fakes.py::make_lane` `grep:orchestrator/tests/_merge_lane_fakes.py::pinned_batch_size` `grep:orchestrator/tests/_merge_lane_fakes.py::TreeScanRunner` `grep:orchestrator/tests/test_merge_speculation.py::_AdvanceFailingGitOps`"
         verdict: PASS
       - name: "ratchet-raise-home"
         binding: "`grep:orchestrator/tests/merge_lane_ratchet_raises`"
         verdict: PASS
-      - name: "chain-depth-basis-in-shared"
-        binding: "built here: ChainDepthBasis moves from orchestrator merge_verify_facts.py (8528) into shared/src/shared/merge_chain.py; merge_verify_facts.py imports it"
-        verdict: PASS
-        delivered_check:
-          kind: grep
-          pattern: "^class ChainDepthBasis"
-          paths: ["shared/src/shared/merge_chain.py"]
-          expect: present
       - name: "round-records"
         binding: "built here: shared/src/shared/merge_chain.py frozen records with to_event_data/from_event_data"
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "^class (ChainRoundStarted|ChainRoundSettled|ChainIsolationSettled|ChainRecordRejected)\\b"
+          pattern: "^class (ChainRoundStarted|ChainRoundSettled|ChainRecordRejected)\\b"
+          paths: ["shared/src/shared/merge_chain.py"]
+          expect: present
+      - name: "settled-record-carries-observation-id"
+        binding: "built here: ChainRoundSettled.observation_id, the join key to the lane's own rows (PRD D7)"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "observation_id"
           paths: ["shared/src/shared/merge_chain.py"]
           expect: present
       - name: "ledger"
@@ -117,19 +118,19 @@ tasks:
           paths: ["orchestrator/src/orchestrator/merge_lane/chain_rounds.py"]
           expect: present
       - name: "chain-event-types"
-        binding: "built here: merge_chain_round_started, merge_chain_round_settled, merge_chain_isolation_settled, merge_chain_record_rejected in EventType wherever it lives at dispatch"
+        binding: "built here: merge_chain_round_started, merge_chain_round_settled, merge_chain_record_rejected in EventType wherever it lives at dispatch"
         verdict: PASS
         delivered_check:
           kind: grep
           pattern: "merge_chain_record_rejected"
           paths: ["orchestrator/src/orchestrator/event_store.py", "shared/src/shared/run_events.py"]
           expect: present
-      - name: "merge-verify-carries-chain-ids"
-        binding: "built here: MergeVerifyDispatchFacts gains chain_id and origin_chain_id"
+      - name: "merge-verify-carries-chain-id"
+        binding: "built here: MergeVerifyDispatchFacts gains chain_id"
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "origin_chain_id"
+          pattern: "chain_id"
           paths: ["orchestrator/src/orchestrator/merge_verify_facts.py"]
           expect: present
       - name: "audit-script"
@@ -155,33 +156,47 @@ tasks:
   - label: "γ"
     task_id: 10761
     title: "Serve the round view in the merge snapshot and render it"
+    note: "Revision 5 (2026-12-14): no unchained_mark and no chain_policy block; the queue labels read the lane's batch state and the round view is a top-level rounds[] (PRD D31, D21)."
     capabilities:
       - name: "ledger-round-lookup"
-        binding: "producer:task-β upstream (ChainRounds.round_of, chain_id on ChainResult)"
+        binding: "producer:task-β upstream (ChainRounds.round_of, chain_id on InflightEntry)"
         verdict: PASS
       - name: "live-panel-and-fixture"
         binding: "producer:task-α upstream (data/merge_chains.py, merge_chains.jsx, shared/tests/fixtures/merge_queue_snapshot_chain.json)"
         verdict: PASS
-      - name: "policy-state"
-        binding: "producer:task-8528 upstream (merge_lane/chain_policy.py::ChainPolicyState, depth_table)"
+      - name: "batch-state-and-rates-on-the-snapshot"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState.alone_reason` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState.in_scan` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState.cleared_at` `grep:orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState.rebuilt_ok` `grep:orchestrator/src/orchestrator/merge_evidence_config.py::MergeEvidenceConfig` wired: snapshot serves entries[].cleared_at, .alone, .in_scan and top-level evidence and rates (tasks 11051, 11052 and 11053, done)"
         verdict: PASS
       - name: "snapshot-and-in-flight-derivation"
-        binding: "`grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.snapshot` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._verifies_in_flight` `grep:orchestrator/src/orchestrator/merge_lane/types.py::VerifyInFlight`"
+        binding: "`grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.snapshot` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._verifies_in_flight` `grep:orchestrator/src/orchestrator/merge_lane/types.py::VerifyInFlight` `grep:orchestrator/src/orchestrator/merge_lane/chain_reservation.py::ChainReservations.holds`"
         verdict: PASS
       - name: "entry-normalizer-drops-new-keys"
         binding: "`grep:dashboard/src/dashboard/data/merge_queue.py::_normalize_entry` keeps six keys and no request_id today; γ widens it or carries the keys in the projection"
         verdict: PASS
-      - name: "unchained-mark-on-the-wire"
-        binding: "built here: entries[].unchained_mark and entries[].chain"
+      - name: "alone-reason-on-the-wire"
+        binding: "built here: entries[].alone_reason and entries[].chain"
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "unchained_mark"
+          pattern: "alone_reason"
           paths: ["orchestrator/src/orchestrator/merge_lane/worker.py"]
           expect: present
-      - name: "controller-line-on-the-wire"
-        binding: "built here: top-level chain_policy from ChainPolicyState.wire (2026-12-13: task 11055 removed merge_lane/chain_policy.py with the depth table, so its grep check was dropped; plans/merge-pool-batches-prd.md theta revises this capability)"
+      - name: "round-view-on-the-wire"
+        binding: "built here: top-level rounds[] with members, kinds, decided, phase and build_deadline_ts"
         verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "build_deadline_ts"
+          paths: ["orchestrator/src/orchestrator/merge_lane/worker.py", "orchestrator/src/orchestrator/merge_lane/types.py"]
+          expect: present
+      - name: "controller-line-on-the-wire"
+        binding: "built here: top-level batching with enabled, max_fresh and max_total"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "batching"
+          paths: ["orchestrator/src/orchestrator/merge_lane/worker.py"]
+          expect: present
       - name: "fixture-regenerator"
         binding: "built here: orchestrator/tests/test_merge_queue_snapshot_chain_fixture.py"
         verdict: PASS
@@ -191,11 +206,11 @@ tasks:
           paths: ["orchestrator/tests/test_merge_queue_snapshot_chain_fixture.py"]
           expect: present
       - name: "dashboard-reads-round-view"
-        binding: "built here: the projection reads unchained_mark and chain_policy"
+        binding: "built here: the projection reads rounds[], alone_reason, in_scan, cleared_at and batching"
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "unchained_mark"
+          pattern: "alone_reason"
           paths: ["dashboard/src/dashboard/data/"]
           expect: present
       - name: "task-id-flag-retired"
@@ -208,13 +223,14 @@ tasks:
   # esc-8528-11: 8528 has no bisect rounds. Task 10760 cancelled; its three delivered checks retired with it.
   - label: "ε"
     task_id: 10762
-    title: "Show chain rounds and isolations in a Chain rounds panel"
+    title: "Show chain rounds in a Chain rounds panel"
+    note: "Revision 5 (2026-12-14): rounds only; what follows a red round is not read (PRD D30)."
     capabilities:
       - name: "runs-read-model"
         binding: "producer:task-9852 upstream (shared/src/shared/runs_read/merge_lane.py, OUTCOME_FAMILY, OutcomeFamily, contract rows); producer:task-9800 upstream (shared.runs_read RunsQuery, orchestrator/tests/test_runs_read_contract.py)"
         verdict: PASS
       - name: "round-records-and-events"
-        binding: "producer:task-β upstream (shared/src/shared/merge_chain.py from_event_data, the four event types)"
+        binding: "producer:task-β upstream (shared/src/shared/merge_chain.py from_event_data, the three event types)"
         verdict: PASS
       - name: "live-panel-current-shape"
         binding: "producer:task-γ upstream (data/merge_chains.py, merge_chains.jsx)"
