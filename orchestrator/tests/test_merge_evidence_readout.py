@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 from _batch_state_scene import (
+    HoldingTreeVerifier,
     deep_scene,
     first_call,
     first_verdict,
@@ -530,3 +531,79 @@ class TestRulePlanFigures:
         assert expected[-1] == '  plan differs from the verified batch: 1'
         assert sum(int(line.split('  n ')[1].split()[0]) for line in expected[:-1]) >= 2
         assert out['predicted pass against verdict'] == expected
+
+
+def torn_down_lines(observations: list[Row], cancels: list[Row]) -> list[str]:
+    """Per own-member count: cascade-cancelled seconds over verified plus cancelled seconds, from the rows' wire fields."""
+    total: defaultdict[int, float] = defaultdict(float)
+    torn: defaultdict[int, float] = defaultdict(float)
+    verifies: Counter[int] = Counter()
+    not_recorded = 0
+    for row in observations:
+        if row['data']['tree'] is not None:
+            size = own_count(row['data'])
+            total[size] += row['data']['facts']['duration_secs']
+            verifies[size] += 1
+    for row in cancels:
+        data = row['data']
+        if data.get('batch_size') is None:
+            not_recorded += 1
+        elif data['elapsed_ms'] is not None:
+            total[data['batch_size']] += data['elapsed_ms'] / 1000
+            verifies[data['batch_size']] += 1
+            torn[data['batch_size']] += data['elapsed_ms'] / 1000 if data['cause'] == 'cascade' else 0.0
+    lines = [
+        f'  {size} own members: {torn[size]:.1f}s of {total[size]:.1f}s torn down '
+        f'({f"{torn[size] / total[size]:.2f}" if total[size] else "-"}), n {verifies[size]}'
+        for size in sorted(total)
+    ]
+    return lines + ([f'  size not recorded: {not_recorded}'] if not_recorded else [])
+
+
+@pytest.mark.asyncio
+class TestTornDownAndCutShort:
+    async def test_a_cascade_tears_down_the_stacked_batch_and_its_seconds_count_by_its_size(self, tmp_path, capsys):
+        """The head A1, A2 verifies held on a remote while B1, B2 verifies on it locally, held; the head is red."""
+        scene = deep_scene(tmp_path, chain_cap=2)
+        requests = {name: await task_request(scene, name) for name in ('A1', 'A2', 'B1', 'B2')}
+        verifier = HoldingTreeVerifier(
+            red_with('A2'), hold=lambda files: {'A1.txt', 'A2.txt', 'B1.txt', 'B2.txt'} <= files,
+        )
+        head_entered, release_head = asyncio.Event(), asyncio.Event()
+        remote = TreeKeyedRemote(
+            'ahead-host', scene.config.project_root, verdict=red_with('A2'),
+            hold=lambda files: {'A1.txt', 'A2.txt'} <= files and 'B1.txt' not in files,
+            release=release_head, entered=head_entered,
+        )
+        async with running(scene, verifier, speculation_depth=2, remote_runners=[remote]) as run:
+            run.put(*requests.values())
+            await run.run.reaches(head_entered, label="the head's verify held on the remote")
+            await run.run.reaches(verifier.entered, label="the stacked batch's verify held locally")
+            release_head.set()
+            statuses = {name: (await run.run.outcome(request)).status for name, request in requests.items()}
+        assert statuses == {'A1': 'done', 'A2': 'blocked', 'B1': 'done', 'B2': 'done'}
+
+        out = await readout_of_scene(scene, capsys)
+
+        now = last_row_at(scene.events_db) + timedelta(minutes=1)
+        cancels = scene_rows(scene.events_db, EventType.merge_verify_cancelled, now)
+        assert ('cascade', 2) in [(row['data']['cause'], row['data']['batch_size']) for row in cancels]
+        observations = scene_rows(scene.events_db, EventType.merge_observation, now)
+        assert out['verify time torn down behind a red batch, by batch size'] == torn_down_lines(observations, cancels)
+
+    async def test_a_build_cut_short_by_a_conflict_is_counted_by_its_reason(self, tmp_path, capsys):
+        """Three are reserved; B and C both add ``shared.txt``, so the third link conflicts with the second."""
+        scene = deep_scene(tmp_path, chain_cap=3)
+        requests = [
+            await task_request(scene, 'A'),
+            await branch_merge_request(scene.git_ops, scene.config, 'B', filename='shared.txt'),
+            await branch_merge_request(scene.git_ops, scene.config, 'C', filename='shared.txt'),
+        ]
+        async with running(scene, TreeKeyedVerifier(lambda files: passes().result)) as run:
+            run.put(*requests)
+            for request in requests:
+                await run.run.outcome(request)
+
+        out = await readout_of_scene(scene, capsys)
+
+        assert out['builds cut short'] == ['  1 of 1 chained builds cut short', '    conflict: 1']
