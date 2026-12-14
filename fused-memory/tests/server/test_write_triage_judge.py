@@ -2545,7 +2545,7 @@ class TestJudgeWriteOpenAIArm:
                 decision=_decision('m1'),
                 candidates=[_result('m1', 0.80)],
             )
-        assert verdict == expected
+        assert verdict == expected._replace(attempts=1)
 
     @pytest.mark.asyncio
     async def test_the_verdict_names_the_candidate_the_model_chose(self) -> None:
@@ -2559,7 +2559,7 @@ class TestJudgeWriteOpenAIArm:
                 decision=_decision('m0'),
                 candidates=[_result('m0', 0.90), _result('m1', 0.89), _result('m2', 0.88)],
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm2')
+        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm2', attempts=1)
 
     @pytest.mark.asyncio
     async def test_an_id_trimmed_off_the_rendered_slate_is_refused(self) -> None:
@@ -2725,7 +2725,7 @@ class TestTheChatArmServesCompatEndpoints:
                 content='c', project_id='p',
                 decision=_decision('m1'), candidates=candidates,
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm1')
+        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm1', attempts=1)
         client.chat.completions.create.assert_awaited_once()
         client.responses.create.assert_not_awaited()
         assert client.chat.completions.create.call_args.kwargs == {
@@ -2840,7 +2840,7 @@ class TestJudgeWriteAnthropicArm:
                 decision=_decision('m1'),
                 candidates=[_result('m1', 0.80)],
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_CONTESTED, 'm1')
+        assert verdict == TriageJudgeVerdict(OUTCOME_CONTESTED, 'm1', attempts=1)
 
     @pytest.mark.asyncio
     async def test_the_system_prompt_goes_via_the_system_parameter(self) -> None:
@@ -2900,7 +2900,7 @@ class TestJudgeWriteAnthropicArm:
                 decision=_decision('m1'),
                 candidates=[_result('m1', 0.80)],
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_RESTATED, 'm1')
+        assert verdict == TriageJudgeVerdict(OUTCOME_RESTATED, 'm1', attempts=1)
 
 
 class TestTheClientIsReleased:
