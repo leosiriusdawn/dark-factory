@@ -369,10 +369,10 @@ def _hit(nodeid: str, test: RecordedUnit) -> PerTestHit:
 
 def _wholly_replayed(module: RecordedUnit, verdict: PerTestVerdict) -> bool:
     """Whether the module leg ran green with every test it collected replayed: the
-    plugin reported no test running, listed or not, and junit, when the leg wrote
-    one, counted none."""
+    plugin reported no test running, listed or not, and the leg's report, when it
+    wrote one, counted none."""
     leg = module.leg
     return (
         module.unit.outcome in GREEN_OUTCOMES and not verdict.outcomes and verdict.ran_unlisted == 0
-        and leg is not None and leg.junit_tests in (None, 0)
+        and leg is not None and leg.reported_tests in (None, 0)
     )

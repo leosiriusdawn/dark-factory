@@ -9866,8 +9866,8 @@ def _leg_runs(
         LegRun(verify_evidence.module_leg_name(prefix, check.label), LegResult(
             leg=verify_evidence.Leg(check.label), rc=check.rc, timed_out=check.timed_out,
             trivial=False, flake_suppressed=False, never_cache=never_cache,
-            junit_tests=junit_testcases if check.label == verify_evidence.Leg.TEST else None,
-            collected=(
+            reported_tests=junit_testcases if check.label == verify_evidence.Leg.TEST else None,
+            selected_tests=(
                 pytest_reported_when_complete(check.output)
                 if check.label == verify_evidence.Leg.TEST else None
             ),
