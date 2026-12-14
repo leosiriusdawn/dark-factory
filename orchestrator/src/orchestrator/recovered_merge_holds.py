@@ -81,6 +81,13 @@ _Owner = _RequestOwner | _StampOwner
 
 
 @dataclass(frozen=True)
+class _SettledRequest:
+    """A recovered request that settled while a claim was on its task's restored hold; the hold is released once that claim is refused."""
+
+    request_id: str
+
+
+@dataclass(frozen=True)
 class OverdueRejoin:
     """A stamp-owned hold whose task has waited longer than the rejoin wait bound for its dispatch."""
 
@@ -129,7 +136,7 @@ class RecoveredMergeHolds:
         self._tasks = tasks
         self._lock_depth = lock_depth
         self._event_store = event_store
-        self._owners: dict[str, _Owner] = {}
+        self._owners: dict[str, _Owner | _SettledRequest] = {}
 
     def holds(self, task_id: str, request_id: str) -> bool:
         """True while *task_id*'s locks are this request's restored hold, never again once it was dispatched."""
@@ -139,10 +146,24 @@ class RecoveredMergeHolds:
         )
 
     def release(self, task_id: str, request_id: str) -> None:
-        """End this request's restored hold; a task dispatched since keeps whatever its workflows left."""
+        """End this request's restored hold; a task dispatched since keeps whatever its workflows left.
+
+        Under a claim still being confirmed, the hold ends at the first
+        :meth:`release_settled` after that claim is refused.
+        """
         if self._owners.get(task_id) != _RequestOwner(request_id):
             return
-        self._release_owned(task_id)
+        if not self._release_owned(task_id) and task_id in self._owners:
+            self._owners[task_id] = _SettledRequest(request_id)
+
+    def release_settled(self) -> None:
+        """End each hold whose request settled under a claim, once no claim is on it; a confirmed claim keeps its workflow's locks."""
+        for tid, owner in list(self._owners.items()):
+            if isinstance(owner, _SettledRequest) and self._release_owned(tid):
+                logger.info(
+                    'Task %s: released the hold of recovered merge request %s after '
+                    'the claim it settled under was refused', tid, owner.request_id,
+                )
 
     def hand_to_stamp(self, task_id: str, request_id: str, stamp: RejoinStamp) -> None:
         """Make *stamp* the owner of this request's restored hold, which it keeps until the task is dispatched."""

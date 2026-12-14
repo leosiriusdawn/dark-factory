@@ -64,6 +64,7 @@ class RejoinWaitPass:
 
     async def run_pass(self) -> None:
         self.holds.forget_ended()
+        self.holds.release_settled()
         statuses = await self._read_statuses()
         if statuses is None:
             return
