@@ -21,7 +21,6 @@ from _topic_anchor_payloads import TOPIC, canonical_payload
 from fused_memory.memory_metadata import declaration, stamp_declaration
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.grouped_read import _promoted_parent
 from fused_memory.services.declared_link_registry import DeclaredLinkRegistry
 from fused_memory.services.topic_anchor import apply_topic_anchor
 from fused_memory.utils.canonical_labels import Referent
@@ -200,10 +199,3 @@ class TestOtherNoteBuilders:
 
         [pin] = [result for result in window if result.topic_anchored]
         assert pin.declared_links == (_link('9', Relation.BLOCKER),)
-
-    def test_a_promoted_parent_carries_its_declaration(self):
-        meta = _stamped(_link('9', Relation.CAUSE), data='the parent body', category='observations_and_summaries')
-
-        parent = _promoted_parent('p1', {'content': 'the parent body', 'metadata': meta})
-
-        assert parent.declared_links == (_link('9', Relation.CAUSE),)

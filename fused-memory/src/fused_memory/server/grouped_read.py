@@ -50,11 +50,7 @@ from fused_memory.config.schema import WriteTriageConfig
 
 # The experimental-key prefix, composed rather than re-spelled — see
 # CONTESTED_METADATA_KEY below.
-from fused_memory.memory_metadata import (
-    EXPERIMENTAL_KEY_PREFIX,
-    SUPERSEDED_BY_METADATA_KEY,
-    declaration,
-)
+from fused_memory.memory_metadata import EXPERIMENTAL_KEY_PREFIX, SUPERSEDED_BY_METADATA_KEY
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult, mem0_hit_attribution
 from fused_memory.utils.async_utils import gather_collect
@@ -480,7 +476,6 @@ def _promoted_parent(parent_id: str, record: Mapping[str, Any]) -> MemoryResult:
         metadata=custom,
         created_at=created_at if isinstance(created_at, str) else None,
         **mem0_hit_attribution(managed, custom),
-        declared_links=declaration(custom).task_links,
     )
 
 
