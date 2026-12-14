@@ -167,8 +167,11 @@ class TestWorktreeGone:
         checkout.mkdir()
         (checkout / '.git').write_text(f'gitdir: {module_git_dir}\n')
 
-        with pytest.raises(NotADirectoryError):
+        with pytest.raises(CheckoutRootError) as raised:
             worktree_gone(checkout / '_merge-never000', git_dir=checkout / '.git')
+
+        assert raised.value.checkout is not None
+        assert raised.value.checkout.resolve() == checkout.resolve()
 
     def test_unrelated_registration_does_not_count(self, git_repo: Path) -> None:
         _add_worktree(git_repo, '_merge-other222', 'y')

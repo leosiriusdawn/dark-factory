@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from shared.project_layout import main_checkout_of
+from shared.project_layout import CheckoutRootError, main_checkout_of
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.types import EscalationRecord, InflightEntry
@@ -75,9 +75,18 @@ def _registered_with_git(path: Path, git_dir: Path) -> bool:
 
 
 def _worktree_registry(git_dir: Path) -> Path:
-    if git_dir.is_file():
-        git_dir = main_checkout_of(git_dir.parent) / '.git'
-    return git_dir / 'worktrees'
+    if not git_dir.is_file():
+        return git_dir / 'worktrees'
+    checkout = main_checkout_of(git_dir.parent)
+    main_git_dir = checkout / '.git'
+    if not main_git_dir.is_dir():
+        raise CheckoutRootError(
+            f'{git_dir} leads to {checkout}, whose .git is not a directory '
+            f'(a submodule or a separate git dir), so no worktree registry '
+            f'can be located behind it',
+            checkout=checkout,
+        )
+    return main_git_dir / 'worktrees'
 
 
 @dataclass(frozen=True)
