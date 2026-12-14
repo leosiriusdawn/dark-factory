@@ -1988,6 +1988,8 @@ test("tab_memory_evals.jsx::MemoryEvalMetricRow names a metric whose values disa
   assert.equal(tr.querySelectorAll('[data-testid="memory-eval-trend-chart"]').length, 0, 'a misaligned trend was drawn');
   const mismatch = oneByTestId(tr, 'memory-eval-trend-mismatch').textContent;
   assert.match(mismatch, /\b3\b\D+\b2\b/, `the mismatch must name both counts, runs first: ${mismatch}`);
+  const footers = [...tr.querySelectorAll('div')].map(div => div.textContent).filter(text => /\bpts\b/.test(text));
+  assert.deepEqual(footers, ['2 pts'], 'the footer must count the values the trend states read, not the run_stamps');
 });
 
 // ── Decision 12: the filed cell (task_row_cells.js::filedCellState) ──

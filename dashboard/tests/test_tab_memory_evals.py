@@ -2379,9 +2379,9 @@ def test_empty_trend_is_a_named_state_not_an_empty_chart_box(
     #     sample" are DIFFERENT FACTS about the metric, and collapsing them
     #     would tell an operator that a measured-but-empty metric had never
     #     run.  A separate mismatch arm is required one payload shape further
-    #     out: labels and values are PARALLEL arrays (memory_evals.py:955,993),
-    #     so a disagreement makes every other sentence this cell could produce
-    #     untrustworthy.
+    #     out: the eval's run_stamps and the metric's values are index-aligned
+    #     (memory_evals.py::_build_eval, ::_metric_fields), so a disagreement
+    #     makes every other sentence this cell could produce untrustworthy.
     #
     #     `memory-eval-trend-gaps` was RENAMED to `memory-eval-trend-all-gaps`
     #     (task 3490) because its meaning NARROWED, from "the series has at
@@ -2401,7 +2401,7 @@ def test_empty_trend_is_a_named_state_not_an_empty_chart_box(
             f'the trend cell must render a `data-testid="{testid}"` arm. The '
             'five states — drawn chart (INCLUDING a holed series, drawn by the '
             'hole-aware primitive with its gaps disclosed), unrenderable kind, '
-            'labels/values length disagreement, no runs yet, and not one run '
+            'run_stamps/values length disagreement, no runs yet, and not one run '
             'produced a sample — must be structurally distinguishable, so a '
             'rewording cannot silently collapse two of them into one.'
         )
@@ -2442,22 +2442,16 @@ def test_empty_trend_is_a_named_state_not_an_empty_chart_box(
     )
 
     # (e) ONE series count feeds every disclosure in this cell.  Measuring the
-    #     state from `trend.values` while the footer counts `trend.labels` lets
-    #     a payload where the two disagree render the mutually contradictory
-    #     pair "no runs yet — nothing to chart" next to "N pts": the same
-    #     reads-as-a-bug outcome this state was added to prevent, moved one
-    #     line down.
+    #     state from `trend.values` while the footer counts the card's
+    #     run_stamps lets a payload where the two disagree render the mutually
+    #     contradictory pair "no runs yet — nothing to chart" next to "N pts":
+    #     the same reads-as-a-bug outcome this state was added to prevent,
+    #     moved one line down.  The footer's count over a misaligned series is
+    #     render-tested in jsx_render.test.mjs.
     assert re.search(r'\{\s*' + re.escape(points_local) + r'\s*\}', row_body), (
         f'the series-length local `{points_local}` never reaches a bare '
         '`{<local>}` render position, so the footer count is derived from some '
         'OTHER measurement than the one the trend states are gated on.'
-    )
-    stray = re.search(r'\{[^{}]*trend\.labels[^{}]*\.length[^{}]*\}', row_body)
-    assert stray is None, (
-        f'a render expression still counts `trend.labels` directly: '
-        f'{stray.group(0)!r}. Every count in this cell must read the single '
-        f'`{points_local}` local, or a labels/values disagreement prints two '
-        'contradictory sentences side by side.'
     )
 
     # ...and the disagreement itself is NAMED rather than silently reconciled
@@ -2466,9 +2460,10 @@ def test_empty_trend_is_a_named_state_not_an_empty_chart_box(
         r'const\s+(\w+)\s*=\s*[^;\n]*\.length\s*!==\s*[^;\n]*;', row_body
     )
     assert mismatch_decl is not None, (
-        'MemoryEvalMetricRow never compares the labels and values lengths. They '
-        'are parallel arrays built from one `runs` list server-side '
-        '(memory_evals.py:955,993); a payload where they disagree is malformed, '
+        "MemoryEvalMetricRow never compares its card's run_stamps length with "
+        "the metric's values length. They are index-aligned, built from one "
+        '`runs` list server-side (memory_evals.py::_build_eval, '
+        '::_metric_fields); a payload where they disagree is malformed, '
         'and nothing this cell says about the series would be trustworthy.'
     )
     mismatch_local = mismatch_decl.group(1)
