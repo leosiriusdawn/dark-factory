@@ -365,12 +365,17 @@ class TestApply:
         assert applied.merge_screen.manifest is None
 
     def test_the_hosts_merge_lane_screen_leaves_survive(self, tmp_path: Path):
+        host_screen = MergeScreenConfig(timeout_secs=42.0, chain_timeout_secs=7.0, error_streak_alarm=9)
+        host_leaves = host_screen.model_dump(exclude={'manifest'})
+        default_leaves = MergeScreenConfig().model_dump(exclude={'manifest'})
+        assert all(host_leaves[leaf] != default_leaves[leaf] for leaf in default_leaves), host_leaves
+
         applied, _ = apply_task_verify_spec(
-            _host_config(tmp_path, merge_screen=MergeScreenConfig(timeout_secs=42.0)),
+            _host_config(tmp_path, merge_screen=host_screen),
             _spec(merge_screen_manifest='scripts/merge_screen.yaml'),
         )
 
-        assert applied.merge_screen.timeout_secs == 42.0
+        assert applied.merge_screen.model_dump(exclude={'manifest'}) == host_leaves
 
     def test_global_command_is_applied_when_set(self, tmp_path: Path):
         spec = _spec(

@@ -109,6 +109,8 @@ def test_a_remote_task_role_plan_runs_the_dispatchers_screen(
 ) -> None:
     dispatcher_config = shipped_config(monkeypatch)
     files, screen, widened = _dispatcher_scope(dispatcher_config, touched, owner)
+    assert screen.checks
+    assert screen.notes == ()
     spec = build_task_verify_spec(
         dispatcher_config, widened, files,
         force_workspace=False, attempt_id=1, task_id='13954', tip_sha='a' * 40,
@@ -125,8 +127,6 @@ def test_a_remote_task_role_plan_runs_the_dispatchers_screen(
         list_py_under=worktree_py_lister(REPO_ROOT), screen=host_screen,
     )
 
-    assert screen.checks
-    assert screen.notes == ()
     uncovered = [
         (module, node_id)
         for module, node_ids in screen.node_ids_by_module.items()
