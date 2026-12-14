@@ -23,12 +23,15 @@ from __future__ import annotations
 
 import pathlib
 import re
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import pytest
+import pytest_asyncio
+from _shared_baseline import SharedOutcome
 from _verify_config_corpus import DF_CONFIG_PATH, load_config_scalar
 
 from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
+from orchestrator.verify import VerifyResult
 from orchestrator.verify_cmd import (
     ChainSegment,
     parse_config_command,
@@ -925,6 +928,35 @@ class TestRunVerificationSegmentChainedTestWiring:
         assert len([c for c in calls if 'pyright' in c['cmd']]) == 1
 
 
+_DriverOutcome = tuple[VerifyResult, list[dict], list]
+#: The xdist_group of each class whose tests share one driver run, so the run is built once per group.
+_CAPPED_RUN_GROUP = 'TestSegmentsAreDashNCapped'
+_RECOVERING_RUN_GROUP = 'TestTheSerialRecoveryRoundTripStaysUncapped'
+_ARCHIVING_RUN_GROUP = 'TestSegmentedTaskLegsArchivePerSegmentJunit'
+
+
+class _DriverRun(NamedTuple):
+    """This test's own copy of the one driver run its class's tests share."""
+
+    result: VerifyResult
+    calls: list[dict]
+    runs: list
+    directory: pathlib.Path
+
+
+class _ArchivedRun(NamedTuple):
+    """This test's own copy of the default archiving run its class's tests share."""
+
+    result: VerifyResult
+    calls: list[dict]
+    archive_root: pathlib.Path
+
+
+def _runs_per_role(tmp_path_factory: pytest.TempPathFactory, name: str) -> dict[str, tuple[SharedOutcome[_DriverOutcome], pathlib.Path]]:
+    """An empty shared outcome and its directory for each segmented-path role."""
+    return {role: (SharedOutcome(), tmp_path_factory.mktemp(f'{name}_{role}')) for role in ('task', 'background')}
+
+
 class TestSegmentsAreDashNCapped:
     """An operator's configured `-n` cap must reach each SEGMENT (task 3478).
 
@@ -964,6 +996,21 @@ class TestSegmentsAreDashNCapped:
         'verify_admission_enabled': True,
         'verify_admission_pytest_n': '4',
     }
+
+    @pytest.fixture
+    def role(self) -> str:
+        return 'task'
+
+    @pytest.fixture(scope='class')
+    def capped_runs(self, tmp_path_factory):
+        return _runs_per_role(tmp_path_factory, 'capped')
+
+    @pytest_asyncio.fixture
+    async def capped_run(self, capped_runs, role) -> _DriverRun:
+        """``_run_capped`` in *role* with its default arguments, run once per class by the first test that asks."""
+        outcome, directory = capped_runs[role]
+        result, calls, runs = await outcome.get(lambda: self._run_capped(directory, role=role))
+        return _DriverRun(result, calls, runs, directory)
 
     @staticmethod
     async def _run_capped(tmp_path, *, role: str = 'task', **overrides):
@@ -1018,10 +1065,11 @@ class TestSegmentsAreDashNCapped:
     def _segment_cmds(cls, calls: list) -> list[str]:
         return [cls._unwrap_nice(_without_cost_report(c['cmd'])) for c in calls if 'pytest' in c['cmd']]
 
+    @pytest.mark.xdist_group(_CAPPED_RUN_GROUP)
     @pytest.mark.real_verify_admission
     @pytest.mark.parametrize('role', ['task', 'background'])
     @pytest.mark.asyncio
-    async def test_every_structured_segment_carries_the_cap(self, tmp_path, role):
+    async def test_every_structured_segment_carries_the_cap(self, capped_run, role):
         """Both gated roles, because both reach the segmented path.
 
         'background' is in the cap's ``role in {'task','background'}`` gate
@@ -1029,16 +1077,15 @@ class TestSegmentsAreDashNCapped:
         'task' would let a future narrowing of the gate to one role pass
         unnoticed.
         """
-        _result, calls, _runs = await self._run_capped(tmp_path, role=role)
-
-        cmds = self._segment_cmds(calls)
+        cmds = self._segment_cmds(capped_run.calls)
         assert len(cmds) == len(_fleet_segments())
         for cmd in cmds:
             assert '-n 4' in cmd, f'segment was not -n capped under role={role}: {cmd}'
 
+    @pytest.mark.xdist_group(_CAPPED_RUN_GROUP)
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
-    async def test_the_cockpit_subshell_is_capped_inside_its_parens(self, tmp_path):
+    async def test_the_cockpit_subshell_is_capped_inside_its_parens(self, capped_run):
         """The mixed-chain segment degrades CORRECTLY, not merely gracefully.
 
         This clause — ``( [ -d cockpit ] || exit 0; cd cockpit && uv run
@@ -1050,9 +1097,7 @@ class TestSegmentsAreDashNCapped:
         """
         import subprocess
 
-        _result, calls, _runs = await self._run_capped(tmp_path)
-
-        cockpit = next(c for c in self._segment_cmds(calls) if 'cockpit' in c)
+        cockpit = next(c for c in self._segment_cmds(capped_run.calls) if 'cockpit' in c)
         assert cockpit.rstrip().endswith(')'), f'subshell must close last: {cockpit}'
         assert '-n 4' in cockpit
         syntax = subprocess.run(
@@ -1060,21 +1105,22 @@ class TestSegmentsAreDashNCapped:
         )
         assert syntax.returncode == 0, f'segment is not valid bash:\n{cockpit}\n{syntax.stderr}'
 
+    @pytest.mark.xdist_group(_CAPPED_RUN_GROUP)
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
-    async def test_the_3338_segmentation_contract_is_untouched(self, tmp_path):
+    async def test_the_3338_segmentation_contract_is_untouched(self, capped_run):
         """Capping must not disturb segment count, order or per-segment cwd."""
-        _result, calls, _runs = await self._run_capped(tmp_path)
         segments = _fleet_segments()
 
-        test_calls = [c for c in calls if 'pytest' in c['cmd']]
+        test_calls = [c for c in capped_run.calls if 'pytest' in c['cmd']]
         assert len(test_calls) == len(segments)
-        assert [c['cwd'] for c in test_calls] == [tmp_path / s.cwd_rel for s in segments]
+        assert [c['cwd'] for c in test_calls] == [capped_run.directory / s.cwd_rel for s in segments]
         assert len({c['log_path'] for c in test_calls}) == len(segments)
 
+    @pytest.mark.xdist_group(_CAPPED_RUN_GROUP)
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
-    async def test_check_run_cmd_is_still_the_unrewritten_chain(self, tmp_path):
+    async def test_check_run_cmd_is_still_the_unrewritten_chain(self, capped_run):
         """CheckRun.cmd stays the operator's configured chain, uncapped.
 
         Same treatment the nice prefix and cpu-governance already get: an
@@ -1082,9 +1128,7 @@ class TestSegmentsAreDashNCapped:
         command that feeds _persist_attempt_logs/_build_summary_payload/
         _summarize_checks.
         """
-        _result, _calls, runs = await self._run_capped(tmp_path)
-
-        assert _test_run_entry(runs)['cmd'] == _FLEET_TEST_COMMAND
+        assert _test_run_entry(capped_run.runs)['cmd'] == _FLEET_TEST_COMMAND
 
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
@@ -1146,6 +1190,21 @@ class TestTheSerialRecoveryRoundTripStaysUncapped:
     # the round trip under test.
     _XDIST_VANISHED = "ModuleNotFoundError: No module named 'xdist'"
 
+    @pytest.fixture
+    def role(self) -> str:
+        return 'task'
+
+    @pytest.fixture(scope='class')
+    def recovering_runs(self, tmp_path_factory):
+        return _runs_per_role(tmp_path_factory, 'recovering')
+
+    @pytest_asyncio.fixture
+    async def recovering_run(self, recovering_runs, role) -> _DriverRun:
+        """``_run_recovering`` in *role*, run once per class by the first test that asks."""
+        outcome, directory = recovering_runs[role]
+        result, calls, runs = await outcome.get(lambda: self._run_recovering(directory, role=role))
+        return _DriverRun(result, calls, runs, directory)
+
     @classmethod
     async def _run_recovering(cls, tmp_path, *, role: str = 'task'):
         """Drive the REAL env-transient recovery, capped, segmented.
@@ -1199,10 +1258,11 @@ class TestTheSerialRecoveryRoundTripStaysUncapped:
         assert segments is not None, 'the serialised chain must still be segmentable'
         return [_as_the_test_leg_runs_it(s.command) for s in segments]
 
+    @pytest.mark.xdist_group(_RECOVERING_RUN_GROUP)
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
     async def test_recovery_segments_are_byte_identical_to_the_uncapped_serial_chain(
-        self, tmp_path,
+        self, recovering_run,
     ):
         """The strong form: the cap contributes NOTHING to the recovery pass.
 
@@ -1213,18 +1273,18 @@ class TestTheSerialRecoveryRoundTripStaysUncapped:
         argv-equivalent instead of byte-identical.
         """
         n_segments = len(_fleet_segments())
-        result, calls, _runs = await self._run_recovering(tmp_path)
 
-        cmds = TestSegmentsAreDashNCapped._segment_cmds(calls)
+        cmds = TestSegmentsAreDashNCapped._segment_cmds(recovering_run.calls)
         assert len(cmds) == 2 * n_segments, (
             f'expected one capped pass then one recovery pass, got {len(cmds)} spawns'
         )
-        assert cmds[n_segments:] == self._recovery_chain_segments(tmp_path)
-        assert result.passed is True, 'the serial recovery must actually recover'
+        assert cmds[n_segments:] == self._recovery_chain_segments(recovering_run.directory)
+        assert recovering_run.result.passed is True, 'the serial recovery must actually recover'
 
+    @pytest.mark.xdist_group(_RECOVERING_RUN_GROUP)
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
-    async def test_the_first_pass_is_capped_so_the_round_trip_is_not_vacuous(self, tmp_path):
+    async def test_the_first_pass_is_capped_so_the_round_trip_is_not_vacuous(self, recovering_run):
         """Guards the test above from going green for the wrong reason.
 
         If the cap ever stopped applying at all, the recovery assertions would
@@ -1234,18 +1294,18 @@ class TestTheSerialRecoveryRoundTripStaysUncapped:
         being dead.
         """
         n_segments = len(_fleet_segments())
-        _result, calls, _runs = await self._run_recovering(tmp_path)
 
-        first_pass = TestSegmentsAreDashNCapped._segment_cmds(calls)[:n_segments]
+        first_pass = TestSegmentsAreDashNCapped._segment_cmds(recovering_run.calls)[:n_segments]
         assert len(first_pass) == n_segments
         for cmd in first_pass:
             assert '-n 4' in cmd, f'first-pass segment was not -n capped: {cmd}'
 
+    @pytest.mark.xdist_group(_RECOVERING_RUN_GROUP)
     @pytest.mark.real_verify_admission
     @pytest.mark.parametrize('role', ['task', 'background'])
     @pytest.mark.asyncio
     async def test_no_recovery_segment_loses_no_xdist_or_gains_a_worker_flag(
-        self, tmp_path, role,
+        self, recovering_run, role,
     ):
         """The two halves of the guard, stated directly and per gated role.
 
@@ -1257,9 +1317,8 @@ class TestTheSerialRecoveryRoundTripStaysUncapped:
         import shlex
 
         n_segments = len(_fleet_segments())
-        _result, calls, _runs = await self._run_recovering(tmp_path, role=role)
 
-        for cmd in TestSegmentsAreDashNCapped._segment_cmds(calls)[n_segments:]:
+        for cmd in TestSegmentsAreDashNCapped._segment_cmds(recovering_run.calls)[n_segments:]:
             assert 'no:xdist' in cmd, f'recovery segment lost its serial marker: {cmd}'
             tokens = shlex.split(cmd)
             assert '-n' not in tokens, f'recovery segment gained an xdist worker flag: {cmd}'
@@ -1946,6 +2005,17 @@ class TestSegmentedTaskLegsArchivePerSegmentJunit:
     archived.
     """
 
+    @pytest.fixture(scope='class')
+    def archiving_holder(self, tmp_path_factory):
+        return SharedOutcome(), tmp_path_factory.mktemp('archiving')
+
+    @pytest_asyncio.fixture
+    async def archiving_run(self, archiving_holder) -> _ArchivedRun:
+        """``_run_archiving`` with its default arguments, run once per class by the first test that asks."""
+        outcome, directory = archiving_holder
+        result, calls, archive_root = await outcome.get(lambda: self._run_archiving(directory))
+        return _ArchivedRun(result, calls, archive_root)
+
     @staticmethod
     async def _run_archiving(tmp_path, *, blow_budget_after=None):
         """Drive the segmented fallback with an archive, every segment writing
@@ -2005,11 +2075,10 @@ class TestSegmentedTaskLegsArchivePerSegmentJunit:
             (archive_root / '3338').glob(f'attempt-1.__fallback__.{label}.junit-*.xml.gz'),
         )
 
+    @pytest.mark.xdist_group(_ARCHIVING_RUN_GROUP)
     @pytest.mark.asyncio
-    async def test_every_structured_segment_writes_its_own_report(self, tmp_path):
-        _result, calls, _archive = await self._run_archiving(tmp_path)
-
-        targets = {c['segment']: _segment_junit_target(c['cmd']) for c in calls}
+    async def test_every_structured_segment_writes_its_own_report(self, archiving_run):
+        targets = {c['segment']: _segment_junit_target(c['cmd']) for c in archiving_run.calls}
         assert len(targets) == len(_fleet_segments())
         # Measured: the cockpit subshell parses raw-retained, which
         # with_junitxml leaves untouched rather than risk a mis-scoped injection.
@@ -2019,13 +2088,13 @@ class TestSegmentedTaskLegsArchivePerSegmentJunit:
             f'two segments were handed one report path: {targets}'
         )
 
+    @pytest.mark.xdist_group(_ARCHIVING_RUN_GROUP)
     @pytest.mark.asyncio
-    async def test_each_segment_that_wrote_a_report_is_archived_as_itself(self, tmp_path):
+    async def test_each_segment_that_wrote_a_report_is_archived_as_itself(self, archiving_run):
         import gzip
 
-        _result, calls, archive_root = await self._run_archiving(tmp_path)
-
-        wrote = [c['segment'] for c in calls if _segment_junit_target(c['cmd'])]
+        archive_root = archiving_run.archive_root
+        wrote = [c['segment'] for c in archiving_run.calls if _segment_junit_target(c['cmd'])]
         assert set(wrote) == {s.label for s in _fleet_segments()} - {_cockpit_segment().label}
         for label in wrote:
             archived = self._archived(archive_root, label)
@@ -2054,11 +2123,10 @@ class TestSegmentedTaskLegsArchivePerSegmentJunit:
         )
         assert self._archived(archive_root, last) == []
 
+    @pytest.mark.xdist_group(_ARCHIVING_RUN_GROUP)
     @pytest.mark.asyncio
-    async def test_task_path_attribution_is_unchanged(self, tmp_path):
-        result, _calls, _archive = await self._run_archiving(tmp_path)
-
-        assert result.failing_test_ids is None
+    async def test_task_path_attribution_is_unchanged(self, archiving_run):
+        assert archiving_run.result.failing_test_ids is None
 
     @pytest.mark.asyncio
     async def test_a_task_path_segmented_run_does_not_warn_about_junit(

@@ -6,7 +6,7 @@ named ``test_row_<N>_<scenario>``.
 Rows 12-14 and 25 are marked ``large``, off the gate, by the gate 12872 ruling
 (option B): they are the slowest rows, each driving real offline-lane audit
 passes. The other rows spawn nested pytest sessions too, through a ``pytest``
-shim under ``tmp_path`` that the cost-class plugin reads as a temp-root fake;
+shim under the session's temp root that the cost-class plugin reads as a fake;
 they stay ``medium`` by that ruling, not because docs/test-cost-classes.md
 classes them so. Every row runs, from ``orchestrator/``, with
 ``pytest -m "large or not large" tests/test_verify_cache_integration_gate.py``."""
@@ -14,13 +14,16 @@ classes them so. Every row runs, from ``orchestrator/``, with
 from __future__ import annotations
 
 import math
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 import pytest_asyncio
 from _offline_lane_red_path_fixtures import COMMIT_SPAWNS, DRIVE_BOUND_SECS, SETUP_SPAWNS
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, required_timeout_secs
+from _shared_baseline import BaselineSlot
 from _verify_cache_fixtures import (
     LOG_MODES,
     ON_MODES,
@@ -50,6 +53,10 @@ from orchestrator.verify_runner import RunnerUnavailable
 pytestmark = [pytest.mark.medium, pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)]
 
 _NEVER_UNITS = frozenset(module_units(NEVER_MODULE))
+#: The rows that start from the one recorded gate at the seed HEAD, built once per worker.
+_BASELINE_GROUP = 'verify_cache_gate_baseline'
+#: The rows that start from recorded tests and then a recorded gate at the seed HEAD.
+_TESTS_BASELINE_GROUP = 'verify_cache_gate_tests_baseline'
 _ALL_LEGS = {'test', 'lint', 'type'}
 _PYRIGHT_INPUT = 'toolchain.tool.pyright@package-lock.json'
 
@@ -86,9 +93,58 @@ async def gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace
     return await GateWorkspace.build(tmp_path, monkeypatch)
 
 
+class Recorded(NamedTuple):
+    """A gate workspace restored to a baseline, and the verify result that built that baseline."""
+
+    gate: GateWorkspace
+    baseline: VerifyResult
+
+
+@pytest.fixture(scope='module')
+def gate_baseline_slot(tmp_path_factory: pytest.TempPathFactory) -> BaselineSlot[VerifyResult]:
+    return BaselineSlot(tmp_path_factory.mktemp('gate_baseline'))
+
+
+@pytest.fixture(scope='module')
+def gate_tests_baseline_slot(tmp_path_factory: pytest.TempPathFactory) -> BaselineSlot[VerifyResult]:
+    return BaselineSlot(tmp_path_factory.mktemp('gate_tests_baseline'))
+
+
+@pytest_asyncio.fixture
+async def recorded(gate_baseline_slot: BaselineSlot[VerifyResult], monkeypatch: pytest.MonkeyPatch) -> Recorded:
+    """The workspace at the seed HEAD after one recorded gate, and that gate's result."""
+    async def build(root: Path) -> VerifyResult:
+        GateWorkspace.seed(root)
+        return await (await GateWorkspace.attach(root, monkeypatch)).recorded_gate()
+
+    return await _checkout(gate_baseline_slot, build, monkeypatch)
+
+
+@pytest_asyncio.fixture
+async def tests_recorded(
+    gate_tests_baseline_slot: BaselineSlot[VerifyResult], monkeypatch: pytest.MonkeyPatch,
+) -> Recorded:
+    """The workspace at the seed HEAD after recording its tests and then one recorded gate, and that gate's result."""
+    async def build(root: Path) -> VerifyResult:
+        GateWorkspace.seed(root)
+        gate = await GateWorkspace.attach(root, monkeypatch)
+        await gate.record_tests()
+        return await gate.recorded_gate()
+
+    return await _checkout(gate_tests_baseline_slot, build, monkeypatch)
+
+
+async def _checkout(
+    slot: BaselineSlot[VerifyResult], build: Callable[[Path], Awaitable[VerifyResult]], monkeypatch: pytest.MonkeyPatch,
+) -> Recorded:
+    baseline = await slot.checkout(build)
+    return Recorded(await GateWorkspace.attach(slot.directory, monkeypatch), baseline)
+
+
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_1_first_gate_records(gate):
-    result = await gate.merge()
+async def test_row_1_first_gate_records(recorded):
+    gate, result = recorded
 
     assert result.passed, result.summary
     units = units_by_id(result)
@@ -103,9 +159,10 @@ async def test_row_1_first_gate_records(gate):
     assert set(row_units(row)) == set(units) >= KEYED_UNITS | _NEVER_UNITS
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_2_disjoint_change_replays(gate):
-    first = await gate.merge()
+async def test_row_2_disjoint_change_replays(recorded):
+    gate, first = recorded
     assert first.passed, first.summary
     first_legs = gate.leg_runs()
     (first_row,) = gate.events()
@@ -124,9 +181,10 @@ async def test_row_2_disjoint_change_replays(gate):
     assert gate.leg_runs() < first_legs
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_3_dep_change_misses(gate):
-    await gate.recorded_gate()
+async def test_row_3_dep_change_misses(recorded):
+    gate, _ = recorded
     gate.commit('alpha/src/alpha/a.py', 'def f():\n    return 1  # edited\n')
 
     result = await gate.merge()
@@ -134,9 +192,10 @@ async def test_row_3_dep_change_misses(gate):
     _every_keyed_unit_ran(gate, result)
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_4_root_input_change_misses_all(gate):
-    first = await gate.recorded_gate()
+async def test_row_4_root_input_change_misses_all(recorded):
+    gate, first = recorded
     gate.touch_uv_lock()
 
     result = await gate.merge()
@@ -150,9 +209,10 @@ async def test_row_4_root_input_change_misses_all(gate):
         }
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_5_toolchain_change_misses_all(gate):
-    await gate.recorded_gate()
+async def test_row_5_toolchain_change_misses_all(recorded):
+    gate, _ = recorded
     gate.bump_pyright('1.1.401')
 
     bumped = await gate.merge()
@@ -161,9 +221,10 @@ async def test_row_5_toolchain_change_misses_all(gate):
     assert {inputs[_PYRIGHT_INPUT] for inputs in _key_inputs(bumped).values()} == {'1.1.401'}
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_5_an_interpreter_change_alone_misses_all(gate):
-    first = await gate.recorded_gate()
+async def test_row_5_an_interpreter_change_alone_misses_all(recorded):
+    gate, first = recorded
     gate.repin('3.13.10.final.0')
 
     result = await gate.merge()
@@ -201,9 +262,11 @@ async def test_row_6_spec_hash_separates_roles(gate):
     assert _moved_inputs(_key_inputs(scoped)[_ALPHA_LINT], _key_inputs(full)[_ALPHA_LINT]) == {'spec'}
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_9_log_mode_runs_anyway(gate):
-    recorded = await gate.entries(await gate.recorded_gate())
+async def test_row_9_log_mode_runs_anyway(recorded):
+    gate, first = recorded
+    entries = await gate.entries(first)
     gate.commit('beta/src/beta/__init__.py', 'B = 2\n')
 
     result = await gate.merge(LOG_MODES)
@@ -212,13 +275,14 @@ async def test_row_9_log_mode_runs_anyway(gate):
     units = units_by_id(result)
     for unit_id in module_units('alpha'):
         assert units[unit_id].outcome is UnitOutcome.WOULD_HIT
-        assert units[unit_id].evidence_event_id == recorded[unit_id].evidence_event_id
+        assert units[unit_id].evidence_event_id == entries[unit_id].evidence_event_id
     assert gate.ran_legs('alpha') == _ALL_LEGS
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_9_a_log_mode_verdict_comes_from_the_run_not_the_entry(gate):
-    await gate.recorded_gate()
+async def test_row_9_a_log_mode_verdict_comes_from_the_run_not_the_entry(recorded):
+    gate, _ = recorded
     gate.flag('alpha', 'red')
 
     result = await gate.merge(LOG_MODES)
@@ -227,9 +291,10 @@ async def test_row_9_a_log_mode_verdict_comes_from_the_run_not_the_entry(gate):
     assert units_by_id(result)[_ALPHA_TEST].outcome is UnitOutcome.RAN_RED
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_10_registry_unavailable(gate):
-    await gate.recorded_gate()
+async def test_row_10_registry_unavailable(recorded):
+    gate, _ = recorded
 
     with gate.locked_registry() as locked:
         result = await gate.merge_unrecorded(locked)
@@ -243,18 +308,23 @@ async def test_row_10_registry_unavailable(gate):
         assert gate.ran_legs(module) == _ALL_LEGS, module
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_11_guard_module_never_hits(gate):
-    never_recorded = [*sorted(_NEVER_UNITS), keys.TREE_UNIT_ID]
-    for gate_number in (1, 2):
-        result = await gate.merge()
+async def test_row_11_guard_module_never_hits(recorded):
+    gate, first = recorded
+    await _guard_module_ran_unrecorded(gate, first)
 
-        assert result.passed, result.summary
-        units = units_by_id(result)
-        assert {units[unit_id].outcome for unit_id in _NEVER_UNITS} == {UnitOutcome.RAN_GREEN}, gate_number
-        assert gate.ran_legs(NEVER_MODULE) == _ALL_LEGS, gate_number
-        assert await gate.registry.candidates(never_recorded, per_unit=16) == (), gate_number
-    assert {units[unit_id].outcome for unit_id in KEYED_UNITS} == {UnitOutcome.CACHE_HIT}
+    second = await gate.merge()
+
+    await _guard_module_ran_unrecorded(gate, second)
+    assert {units_by_id(second)[unit_id].outcome for unit_id in KEYED_UNITS} == {UnitOutcome.CACHE_HIT}
+
+
+async def _guard_module_ran_unrecorded(gate: GateWorkspace, result: VerifyResult) -> None:
+    assert result.passed, result.summary
+    assert {units_by_id(result)[unit_id].outcome for unit_id in _NEVER_UNITS} == {UnitOutcome.RAN_GREEN}
+    assert gate.ran_legs(NEVER_MODULE) == _ALL_LEGS
+    assert await gate.registry.candidates([*sorted(_NEVER_UNITS), keys.TREE_UNIT_ID], per_unit=16) == ()
 
 
 _KILL_SWITCH_TASK_FILES = ['alpha/tests/test_alpha.py', 'beta/tests/test_beta.py']
@@ -313,10 +383,10 @@ async def test_row_8_truncated_session_not_recorded(gate):
 _ALPHA_C = 'alpha/src/alpha/c.py'
 
 
+@pytest.mark.xdist_group(_TESTS_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_15_covered_file_change_reruns_only_dependents(gate):
-    await gate.record_tests()
-    await gate.recorded_gate()
+async def test_row_15_covered_file_change_reruns_only_dependents(tests_recorded):
+    gate, _ = tests_recorded
     (recording_row,) = gate.events()
     gate.commit('alpha/src/alpha/b.py', 'def g():\n    return 2  # edited\n')
 
@@ -328,10 +398,10 @@ async def test_row_15_covered_file_change_reruns_only_dependents(gate):
     assert replayed_tests(result, 'alpha')['t1'] == recording_row['id']
 
 
+@pytest.mark.xdist_group(_TESTS_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_16_observed_repo_read_keyed(gate):
-    await gate.record_tests()
-    await gate.recorded_gate()
+async def test_row_16_observed_repo_read_keyed(tests_recorded):
+    gate, _ = tests_recorded
     gate.commit('alpha/src/alpha/b.py', 'def g():\n    return 2  # edited\n')
     decided_test_by_test = await gate.merge()
     assert decided_test_by_test.passed, decided_test_by_test.summary
@@ -346,10 +416,10 @@ async def test_row_16_observed_repo_read_keyed(gate):
     assert {'t1', 't2'} <= set(replayed_tests(result, 'alpha'))
 
 
+@pytest.mark.xdist_group(_TESTS_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_18_new_test_always_runs(gate):
-    await gate.record_tests()
-    await gate.recorded_gate()
+async def test_row_18_new_test_always_runs(tests_recorded):
+    gate, _ = tests_recorded
     gate.add_new_test()
 
     result = await gate.merge()
@@ -423,10 +493,12 @@ async def test_row_21_remote_green_recorded_then_replayed_and_consumed(gate):
         assert (recorded[unit_id].evidence_event_id, recorded[unit_id].sha) == (row['id'], merge_sha)
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_22a_local_green_replays_on_a_remote_whose_keyed_inputs_agree(gate):
+async def test_row_22a_local_green_replays_on_a_remote_whose_keyed_inputs_agree(recorded):
     """Mutation check: keying each unit by the checkout that verified it (verify_cache/toolchain.py::read_toolchain) turns this red."""
-    recorded = await gate.entries(await gate.recorded_gate())
+    gate, first = recorded
+    entries = await gate.entries(first)
     gate.commit(*_BETA_EDIT)
     merge_sha = head_of(gate.repo)
 
@@ -436,14 +508,15 @@ async def test_row_22a_local_green_replays_on_a_remote_whose_keyed_inputs_agree(
     units = units_by_id(result)
     for unit_id in module_units('alpha'):
         assert units[unit_id].outcome is UnitOutcome.CACHE_HIT
-        assert units[unit_id].evidence_event_id == recorded[unit_id].evidence_event_id
+        assert units[unit_id].evidence_event_id == entries[unit_id].evidence_event_id
     assert not gate.ran_legs('alpha')
-    assert _entry_ids(await gate.registry.consumed_for(merge_sha)) == _alpha_entry_ids(recorded)
+    assert _entry_ids(await gate.registry.consumed_for(merge_sha)) == _alpha_entry_ids(entries)
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_22b_local_green_misses_on_a_remote_whose_interpreter_differs(gate):
-    await gate.recorded_gate()
+async def test_row_22b_local_green_misses_on_a_remote_whose_interpreter_differs(recorded):
+    gate, _ = recorded
     gate.commit(*_BETA_EDIT)
     merge_sha = head_of(gate.repo)
 
@@ -456,9 +529,11 @@ async def test_row_22b_local_green_misses_on_a_remote_whose_interpreter_differs(
     assert len(await gate.registry.candidates([_ALPHA_TEST], per_unit=16)) == 2
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_23_log_role_runs_every_unit_on_the_remote_and_consumes_nothing(gate):
-    recorded = await gate.entries(await gate.recorded_gate())
+async def test_row_23_log_role_runs_every_unit_on_the_remote_and_consumes_nothing(recorded):
+    gate, first = recorded
+    entries = await gate.entries(first)
     gate.commit(*_BETA_EDIT)
     merge_sha = head_of(gate.repo)
     logging_role = _REMOTE_ON.model_copy(update={'merge_mode': CacheMode.LOG})
@@ -473,14 +548,16 @@ async def test_row_23_log_role_runs_every_unit_on_the_remote_and_consumes_nothin
     units = row_units(row)
     for unit_id in module_units('alpha'):
         assert units[unit_id]['outcome'] == 'would_hit'
-        assert units[unit_id]['evidence_event_id'] == recorded[unit_id].evidence_event_id == local_row['id']
+        assert units[unit_id]['evidence_event_id'] == entries[unit_id].evidence_event_id == local_row['id']
     assert await gate.registry.consumed_for(merge_sha) == ()
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.asyncio
-async def test_row_24_green_evicted_between_ship_and_answer_is_no_verdict_and_never_reshipped(gate):
+async def test_row_24_green_evicted_between_ship_and_answer_is_no_verdict_and_never_reshipped(recorded):
     """Mutation check: verify_cache/remote_view.py::RemoteCache.settle skipping its consume_replayed re-read turns this red."""
-    evicted = (await gate.entries(await gate.recorded_gate()))[_ALPHA_TEST]
+    gate, first = recorded
+    evicted = (await gate.entries(first))[_ALPHA_TEST]
     gate.commit(*_BETA_EDIT)
     remote = gate.add_remote_host()
 
@@ -530,15 +607,17 @@ def _audit_row_timeout(*, passes: int, verifies: int) -> int:
 
 
 @pytest.fixture
-def lane(gate: GateWorkspace) -> GateLane:
-    return GateLane.build(gate)
+def lane(recorded: Recorded) -> GateLane:
+    return GateLane.build(recorded.gate)
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.large
 @pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=2))
 @pytest.mark.asyncio
-async def test_row_12_audit_leak_evicts_and_files_fix_task(gate, lane):
-    leaked = (await gate.entries(await gate.recorded_gate()))[_ALPHA_TEST]
+async def test_row_12_audit_leak_evicts_and_files_fix_task(recorded, lane):
+    gate, first = recorded
+    leaked = (await gate.entries(first))[_ALPHA_TEST]
     gate.flag('alpha', 'red')
     landing, l1 = await gate.land()
     assert landing.passed, landing.summary
@@ -558,12 +637,13 @@ async def test_row_12_audit_leak_evicts_and_files_fix_task(gate, lane):
         assert named in fix_task['details'], fix_task['details']
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.large
 @pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=5))
 @pytest.mark.asyncio
-async def test_row_13_streak_disables_and_files_l2(gate, lane):
+async def test_row_13_streak_disables_and_files_l2(recorded, lane):
     """Mutation check: verify_cache/audit.py::_next_state never tripping the disable turns this red."""
-    await gate.recorded_gate()
+    gate, _ = recorded
     gate.flag('alpha', 'red')
     await gate.land()
     await lane.audit_pass()
@@ -585,21 +665,22 @@ async def test_row_13_streak_disables_and_files_l2(gate, lane):
     _ran_under_the_kill_switch(gate, await gate.merge())
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.large
 @pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=2))
 @pytest.mark.asyncio
-async def test_row_14_non_attributable_audit_red(gate, lane):
-    await gate.recorded_gate()
+async def test_row_14_non_attributable_audit_red(recorded, lane):
+    gate, _ = recorded
     gate.commit('alpha/src/alpha/a.py', 'def f():\n    return 1  # edited\n')
     landing, _l1 = await gate.land()
     _every_keyed_unit_ran(gate, landing)
-    recorded = await gate.entries(landing)
-    assert set(recorded) >= KEYED_UNITS
+    entries = await gate.entries(landing)
+    assert set(entries) >= KEYED_UNITS
     gate.control.write_text('red\n')
 
     await lane.audit_pass()
 
-    assert await gate.entries(landing) == recorded
+    assert await gate.entries(landing) == entries
     state = await gate.registry.policy_state()
     assert (state.streak, state.disabled_until) == (0, None)
     assert lane.blockers() == []
@@ -609,16 +690,18 @@ async def test_row_14_non_attributable_audit_red(gate, lane):
 
     (fix_task,) = lane.filed
     assert 'test_control' in fix_task['details'], fix_task['details']
-    assert not [entry.key for entry in recorded.values() if entry.key in fix_task['details']], fix_task['details']
+    assert not [entry.key for entry in entries.values() if entry.key in fix_task['details']], fix_task['details']
 
 
+@pytest.mark.xdist_group(_BASELINE_GROUP)
 @pytest.mark.large
 @pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=2))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('leg', [Leg.LINT, Leg.TYPE])
-async def test_row_25_audit_leak_on_a_lint_or_type_leg_evicts_and_files_fix_task(gate, lane, leg):
+async def test_row_25_audit_leak_on_a_lint_or_type_leg_evicts_and_files_fix_task(recorded, lane, leg):
+    gate, first = recorded
     unit = module_leg_name('alpha', leg)
-    leaked = (await gate.entries(await gate.recorded_gate()))[unit]
+    leaked = (await gate.entries(first))[unit]
     gate.leg_flag(leg, 'red')
     landing, l1 = await gate.land()
     assert landing.passed, landing.summary
