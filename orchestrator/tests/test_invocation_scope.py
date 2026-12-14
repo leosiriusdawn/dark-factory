@@ -88,6 +88,7 @@ def test_invocation_scope_is_frozen() -> None:
     pytest.raises(dataclasses.FrozenInstanceError, setattr, scope, 'sandboxed', True)
 
 
+@pytest.mark.usefixtures('code_default_config')
 @pytest.mark.parametrize('role', list(ROLES.values()), ids=list(ROLES))
 def test_no_role_carries_claude_md_under_the_default_config(tmp_path: Path, role) -> None:
     config = OrchestratorConfig(project_root=tmp_path)
