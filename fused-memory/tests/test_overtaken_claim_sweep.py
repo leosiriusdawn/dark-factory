@@ -15,6 +15,8 @@ injected clock.
 from __future__ import annotations
 
 import json
+import sqlite3
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,9 @@ from fused_memory.config.schema import OvertakenClaimsConfig, OvertakenClaimsWri
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
 from fused_memory.maintenance.overtaken_claim_adjudicator import (
     AdjudicatorIdentity,
+    ClaimAdjudicator,
+    ClaimInput,
+    ClaimJudgment,
     FileMarkerItem,
     TaskLinkItem,
     configured_claim_adjudicator,
@@ -91,6 +96,25 @@ class RecordingHistory:
         return await self._git.patch_since(root, path, after, field_chars)
 
 
+class BrokenAdjudicator:
+    """The configured judge's identity, with a judging call that raises *error*."""
+
+    def __init__(self, error: Exception) -> None:
+        self._configured = configured_claim_adjudicator(SHADOW, ask=ScriptedAsker())
+        self._error = error
+
+    @property
+    def identity(self) -> AdjudicatorIdentity:
+        return self._configured.identity
+
+    @property
+    def invocation_run_id(self) -> str | None:
+        return None
+
+    async def __call__(self, inputs: Sequence[ClaimInput], **_hooks: Any) -> list[ClaimJudgment]:
+        raise self._error
+
+
 class RecordingFiler:
     def __init__(self) -> None:
         self.alarms: list[Alarm] = []
@@ -144,11 +168,13 @@ class Sweeper:
         calibration: Path | None = None,
         filer: RecordingFiler | None = None,
         now: datetime = NOW,
+        clock: Callable[[], datetime] | None = None,
         dry_run: bool = False,
         history: FileHistory | None = None,
+        adjudicate: ClaimAdjudicator | None = None,
     ) -> SweepReport:
         return await run_sweep(
-            adjudicate=configured_claim_adjudicator(config, ask=asker or ScriptedAsker()),
+            adjudicate=adjudicate or configured_claim_adjudicator(config, ask=asker or ScriptedAsker()),
             server=ClaimsServer(self.harness.recording_tool_caller(self.calls)),
             census=self.harness.census(),
             history=history or GitFileHistory(),
@@ -159,7 +185,7 @@ class Sweeper:
             ),
             filer=filer or RecordingFiler(),
             report_path=self.report_path,
-            now=now,
+            clock=clock or (lambda: now),
         )
 
     def tools(self, name: str) -> list[dict[str, Any]]:
@@ -383,6 +409,35 @@ class TestIdentityChanged:
         assert row.outcome is WriteOutcome.WITHHELD
         assert filer.anchors == [WRITES_WITHHELD_ANCHOR]
         assert report.document['standing']['task_link'] == 'identity_unmatched'
+
+
+class TestRunRecord:
+    @pytest.mark.asyncio
+    async def test_the_report_records_when_the_run_finished(self, harness, sweeper):
+        await _blocker_on_done_task(harness)
+        readings = [NOW, NOW + timedelta(minutes=40)]
+
+        report = await sweeper.run(clock=lambda: readings.pop(0) if len(readings) > 1 else readings[0])
+
+        assert report.document['started_at'] == NOW.isoformat()
+        assert report.document['finished_at'] == (NOW + timedelta(minutes=40)).isoformat()
+
+    @pytest.mark.asyncio
+    async def test_a_run_that_breaks_still_replaces_the_report_marked_incomplete(self, harness, sweeper):
+        await _blocker_on_done_task(harness)
+        await sweeper.run()
+        await _blocker_on_done_task(harness, text='A second lane waits on its blocker.')
+
+        with pytest.raises(sqlite3.OperationalError):
+            await sweeper.run(
+                adjudicate=BrokenAdjudicator(sqlite3.OperationalError('database is locked')),
+                now=NOW + timedelta(days=1),
+            )
+
+        report = sweeper.report()
+        assert report['complete'] is False
+        assert report['started_at'] == (NOW + timedelta(days=1)).isoformat()
+        assert report['aborted'] == 'OperationalError: database is locked'
 
 
 class TestCap:

@@ -291,7 +291,7 @@ async def _sweep(args: argparse.Namespace, config: FusedMemoryConfig, env: Overt
                         settings=command.settings,
                         filer=AlarmFiler(str(command.home_root)),
                         report_path=env.report_path_for(config),
-                        now=command.now,
+                        clock=env.now,
                     )
         finally:
             ledger.close()

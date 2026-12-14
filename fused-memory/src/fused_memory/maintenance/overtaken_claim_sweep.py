@@ -11,6 +11,9 @@ Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7. A sweep:
 7. writes an amendment for each ``overtaken`` verdict whose kind may write;
 8. finishes the run, files its alarms and replaces the one run report.
 
+A run that raises after it began still replaces the report, marked
+incomplete with the error, and stays unfinished in the ledger.
+
 It files no run-report escalation: the alarms are this mechanism's only route
 to a human. A read that gets no answer is listed in the report and leaves
 the run incomplete; it is never taken for "nothing there".
@@ -317,13 +320,15 @@ async def run_sweep(
     settings: SweepSettings,
     filer: AlarmSink,
     report_path: Path,
-    now: datetime,
+    clock: Callable[[], datetime],
 ) -> SweepReport:
     """Judge the due claims of *settings*' projects, write what may be written, and report.
 
-    A census that cannot list a project raises ``CensusFailed`` before the run
-    is begun in *ledger*.
+    *clock* is read once as the run starts, the instant its judgments and
+    writes are stamped with, and once as it finishes. A census that cannot
+    list a project raises ``CensusFailed`` before the run is begun in *ledger*.
     """
+    now = clock()
     notes = {project: await census.declaring_notes(project) for project in settings.projects}
     run_id = ledger.begin_run(started_at=now, dry_run=settings.dry_run)
     run = _Run(server, history, ledger, settings, run_id, now)
@@ -333,12 +338,17 @@ async def run_sweep(
         )
         for kind in ClaimKind
     }
-    outcome = await _judge_and_write(run, adjudicate, notes, standings)
-    ledger.finish_run(
-        run.run_id, finished_at=now, counts=outcome.counts(), backlog=outcome.capped.backlog,
-    )
+    try:
+        outcome = await _judge_and_write(run, adjudicate, notes, standings)
+        finished_at = clock()
+        ledger.finish_run(
+            run.run_id, finished_at=finished_at, counts=outcome.counts(), backlog=outcome.capped.backlog,
+        )
+    except Exception as exc:
+        _write_report(report_path, _aborted_document(run, adjudicate, exc))
+        raise
     filed = [(alarm, filer(alarm)) for alarm in _alarms(run, outcome, standings, adjudicate.identity)]
-    document = _document(run, adjudicate, standings, outcome, filed)
+    document = _document(run, adjudicate, standings, outcome, filed, finished_at)
     return SweepReport(
         run_id=run.run_id,
         document=MappingProxyType(document),
@@ -621,13 +631,7 @@ def _judgment_entry(item: _Prepared, judgment: ClaimJudgment, write: WriteResult
     }
 
 
-def _document(
-    run: _Run,
-    adjudicate: ClaimAdjudicator,
-    standings: Mapping[ClaimKind, KindStanding],
-    outcome: _Outcome,
-    filed: Sequence[tuple[Alarm, str | None]],
-) -> dict[str, Any]:
+def _run_header(run: _Run, adjudicate: ClaimAdjudicator) -> dict[str, Any]:
     identity = adjudicate.identity
     return {
         'run_id': run.run_id,
@@ -636,6 +640,30 @@ def _document(
         'projects': list(run.settings.projects),
         'identity': {'model': identity.model, 'prompt_sha256': identity.prompt_sha256},
         'invocation_run_id': adjudicate.invocation_run_id,
+        'ledger': str(run.ledger.db_path),
+    }
+
+
+def _aborted_document(run: _Run, adjudicate: ClaimAdjudicator, error: Exception) -> dict[str, Any]:
+    return {
+        **_run_header(run, adjudicate),
+        'aborted': f'{type(error).__name__}: {error}',
+        'complete': False,
+    }
+
+
+def _document(
+    run: _Run,
+    adjudicate: ClaimAdjudicator,
+    standings: Mapping[ClaimKind, KindStanding],
+    outcome: _Outcome,
+    filed: Sequence[tuple[Alarm, str | None]],
+    finished_at: datetime,
+) -> dict[str, Any]:
+    return {
+        **_run_header(run, adjudicate),
+        'finished_at': finished_at.isoformat(),
+        'aborted': None,
         'standing': {kind.value: standings[kind].standing.value for kind in ClaimKind},
         'counts': outcome.counts(),
         'backlog': {kind.value: outcome.capped.backlog[kind] for kind in ClaimKind},
@@ -653,7 +681,6 @@ def _document(
             for alarm, escalation_id in filed
         ],
         'complete': outcome.complete,
-        'ledger': str(run.ledger.db_path),
     }
 
 

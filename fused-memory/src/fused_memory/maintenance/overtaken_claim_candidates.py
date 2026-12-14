@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from qdrant_client.models import Filter, IsEmptyCondition, PayloadField
 from shared.memory_supersession import SUPERSEDED_BY_METADATA_KEY
@@ -139,11 +139,20 @@ class FileClaim:
 
 
 Claim = TaskClaim | FileClaim
+_SomeClaim = TypeVar('_SomeClaim', TaskClaim, FileClaim)
+
+
+def _once_per_key(claims: Iterable[_SomeClaim]) -> tuple[_SomeClaim, ...]:
+    """*claims* with each key kept at its first appearance: a stored list may repeat a subject."""
+    kept: dict[ClaimKey, _SomeClaim] = {}
+    for claim in claims:
+        kept.setdefault(claim.key, claim)
+    return tuple(kept.values())
 
 
 def task_claims(note: DeclaringNote) -> tuple[TaskClaim, ...]:
     """The note's ``blocker`` and ``fix`` links; any other relation claims nothing a finish overtakes."""
-    return tuple(
+    return _once_per_key(
         TaskClaim(
             note=note,
             ref=qualified_referent(link.referent, project_id=note.project_id).node_name,
@@ -155,7 +164,7 @@ def task_claims(note: DeclaringNote) -> tuple[TaskClaim, ...]:
 
 
 def file_claims(note: DeclaringNote) -> tuple[FileClaim, ...]:
-    return tuple(FileClaim(note=note, path=path) for path in note.declaration.file_paths)
+    return _once_per_key(FileClaim(note=note, path=path) for path in note.declaration.file_paths)
 
 
 def task_link_due(

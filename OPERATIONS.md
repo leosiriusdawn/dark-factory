@@ -7475,7 +7475,10 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   Each run replaces one report,
   `data/reconciliation/overtaken_claims_report.json`, which lists every
   judgment with its verdict and sentence, the standing, the counts, the
-  backlog, what could not be read and the alarms filed. No run-report
+  backlog, what could not be read and the alarms filed. A run that raises
+  after it began still replaces the report, with `complete: false` and the
+  error under `aborted`; its ledger row stays unfinished, and the process
+  exits 1 with the traceback. No run-report
   escalation is filed. A sweep started while another runs is refused: the
   first holds `overtaken_claims.lock` in the same directory.
 - **Alarms.** These are the job's only route to a human. Each is filed at

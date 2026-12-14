@@ -175,6 +175,17 @@ class TestClaims:
         assert [c.key.subject for c in claims] == ['src/a.py', 'docs/b.md']
         assert {c.key.kind for c in claims} == {ClaimKind.FILE_MARKER}
 
+    def test_a_repeated_task_or_path_makes_one_claim(self):
+        note = _note(_declared(
+            ('1', Relation.BLOCKER), ('2', Relation.FIX), ('1', Relation.BLOCKER),
+            paths=('src/a.py', 'docs/b.md', 'src/a.py'),
+        ))
+
+        assert [(c.ref, c.relation) for c in task_claims(note)] == [
+            (f'{PROJECT}:1', Relation.BLOCKER), (f'{PROJECT}:2', Relation.FIX),
+        ]
+        assert [c.path for c in file_claims(note)] == ['src/a.py', 'docs/b.md']
+
 
 JUDGED_AT = datetime(2026, 11, 10, tzinfo=UTC)
 
