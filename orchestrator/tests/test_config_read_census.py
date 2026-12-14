@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import ast
+from types import MappingProxyType
 
 import pytest
-from _config_read_census import CENSUS_NAMES, census_of, dynamic_config_access
+from _config_read_census import CENSUS_NAMES, ConfigReadCensus, census_of, dynamic_config_access
 
 from orchestrator import task_verify_spec
 
@@ -47,3 +48,15 @@ def test_census_names_cover_fields_and_public_members() -> None:
     assert {'module_configs_or_empty', 'effective_verify_env'} <= CENSUS_NAMES
     private = sorted(name for name in CENSUS_NAMES if name.startswith(('_', 'model_')))
     assert not private, private
+
+
+def test_census_compares_its_reads_with_a_set_of_names() -> None:
+    census = ConfigReadCensus(
+        reads=MappingProxyType({'scope_cargo': ('m::f',), 'verify_env': ('m::g',)}),
+        dynamic_access=(),
+        visited_modules=frozenset({'m'}),
+    )
+    names = {'verify_env', 'lock_depth'}
+    assert census.read_outside(names) == ('scope_cargo',)
+    assert census.unread_among(names) == ('lock_depth',)
+    assert census.read_among(names) == ('verify_env',)

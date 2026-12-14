@@ -41,6 +41,7 @@ from types import MappingProxyType
 
 import pytest
 from _config_fidelity_probe import ROUTES, CarriedProbe, load_host_config, on_every_route
+from _config_fidelity_reasons import ADMISSION, CGROUP_MEMORY_LIMITS, CGROUP_SHAPING, FAN_OUT_CAP
 from _config_read_census import CENSUS_NAMES, ConfigReadCensus, census_of
 
 from orchestrator import verify, verify_runner
@@ -71,15 +72,6 @@ _GLOBAL_COMMANDS_FROM_HOST = (
     'Carried as spec.global_verify_command only when the spec has no verify_commands and the '
     'dispatcher has a global command. The force_workspace route with a non-empty module set ends '
     "in run_verification(module_config=None), which runs the host's own globals."
-)
-_FAN_OUT_CAP = 'A fan-out cap: it bounds how many module verifies run at once, never which ones run.'
-_ADMISSION = (
-    'Verify admission scheduling: it decides when a run starts and at what priority, never what it selects.'
-)
-_CGROUP_SHAPING = 'cgroup CPU shaping: it weights the run against other work and leaves its commands alone.'
-_CGROUP_MEMORY_LIMITS = (
-    'cgroup memory limits: MemoryHigh only slows a run and a MemoryMax kill leaves a killed leg '
-    'with no passing verdict, so no value turns a failing verify green.'
 )
 _FAILS_CLOSED_TIMEOUT = (
     'A timeout only ends a run timed_out, which the merge path fails closed: the scoped verify does '
@@ -160,8 +152,8 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         'runs the same command over the same tree at CANON (PRD decisions 5 and 6), under the '
         'standing rule that a cache never changes a verdict.',
     ),
-    'max_concurrent_module_verifies': Classified(Fidelity.MERGE_NEUTRAL, _FAN_OUT_CAP),
-    'merge_verify_max_concurrent_modules': Classified(Fidelity.MERGE_NEUTRAL, _FAN_OUT_CAP),
+    'max_concurrent_module_verifies': Classified(Fidelity.MERGE_NEUTRAL, FAN_OUT_CAP),
+    'merge_verify_max_concurrent_modules': Classified(Fidelity.MERGE_NEUTRAL, FAN_OUT_CAP),
     'project_root': Classified(
         Fidelity.MERGE_NEUTRAL, "The host's own checkout, read only to tag the cgroup scope."
     ),
@@ -193,23 +185,23 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         'reads it and plans exactly as under the kill switch. At task role, '
         "TaskVerifySpec.merge_screen_manifest carries the dispatcher's manifest (task 13954).",
     ),
-    'verify_admission_background_promote_secs': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
-    'verify_admission_enabled': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
-    'verify_admission_nice_background': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
-    'verify_admission_nice_merge': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
-    'verify_admission_nice_task': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
-    'verify_admission_order': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
-    'verify_admission_priority_age_secs': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
+    'verify_admission_background_promote_secs': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
+    'verify_admission_enabled': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
+    'verify_admission_nice_background': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
+    'verify_admission_nice_merge': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
+    'verify_admission_nice_task': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
+    'verify_admission_order': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
+    'verify_admission_priority_age_secs': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
     'verify_admission_pytest_n': Classified(
-        Fidelity.MERGE_NEUTRAL, f'{_ADMISSION} It changes xdist parallelism, never test selection.'
+        Fidelity.MERGE_NEUTRAL, f'{ADMISSION} It changes xdist parallelism, never test selection.'
     ),
-    'verify_admission_slots_dir': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
-    'verify_admission_task_slots': Classified(Fidelity.MERGE_NEUTRAL, _ADMISSION),
-    'verify_cgroup_cpu_weight_background': Classified(Fidelity.MERGE_NEUTRAL, _CGROUP_SHAPING),
-    'verify_cgroup_cpu_weight_merge': Classified(Fidelity.MERGE_NEUTRAL, _CGROUP_SHAPING),
-    'verify_cgroup_cpu_weight_task': Classified(Fidelity.MERGE_NEUTRAL, _CGROUP_SHAPING),
-    'verify_cgroup_memory': Classified(Fidelity.MERGE_NEUTRAL, _CGROUP_MEMORY_LIMITS),
-    'verify_use_cgroup_scope': Classified(Fidelity.MERGE_NEUTRAL, _CGROUP_SHAPING),
+    'verify_admission_slots_dir': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
+    'verify_admission_task_slots': Classified(Fidelity.MERGE_NEUTRAL, ADMISSION),
+    'verify_cgroup_cpu_weight_background': Classified(Fidelity.MERGE_NEUTRAL, CGROUP_SHAPING),
+    'verify_cgroup_cpu_weight_merge': Classified(Fidelity.MERGE_NEUTRAL, CGROUP_SHAPING),
+    'verify_cgroup_cpu_weight_task': Classified(Fidelity.MERGE_NEUTRAL, CGROUP_SHAPING),
+    'verify_cgroup_memory': Classified(Fidelity.MERGE_NEUTRAL, CGROUP_MEMORY_LIMITS),
+    'verify_use_cgroup_scope': Classified(Fidelity.MERGE_NEUTRAL, CGROUP_SHAPING),
     'verify_clock_stop_enabled': Classified(Fidelity.MERGE_NEUTRAL, _FAILS_CLOSED_TIMEOUT),
     'verify_clock_stop_heartbeat_idle_max': Classified(Fidelity.MERGE_NEUTRAL, _FAILS_CLOSED_TIMEOUT),
     'verify_clock_stop_marker_heartbeat': Classified(Fidelity.MERGE_NEUTRAL, _FAILS_CLOSED_TIMEOUT),
@@ -257,19 +249,19 @@ def _merge_path_census() -> ConfigReadCensus:
 
 
 def test_every_merge_path_config_read_is_classified() -> None:
-    reads = _merge_path_census().reads
-    unclassified = sorted(set(reads) - set(MERGE_PATH_CONFIG_READS))
+    census = _merge_path_census()
+    unclassified = census.read_outside(MERGE_PATH_CONFIG_READS)
     assert not unclassified, (
         'The merge path reads OrchestratorConfig names this file does not classify. '
         'Add a MERGE_PATH_CONFIG_READS row for each one. If the host value can decide '
         'the verdict, classify it HOST_DECIDING, file a narrow follow-up, and cite its '
         'key in follow_ups:\n'
-        + '\n'.join(f'  {name}: read at {", ".join(reads[name])}' for name in unclassified)
+        + '\n'.join(f'  {name}: read at {", ".join(census.reads[name])}' for name in unclassified)
     )
 
 
 def test_every_classified_row_is_still_read() -> None:
-    stale = sorted(set(MERGE_PATH_CONFIG_READS) - set(_merge_path_census().reads))
+    stale = _merge_path_census().unread_among(MERGE_PATH_CONFIG_READS)
     assert not stale, (
         f'These MERGE_PATH_CONFIG_READS rows are no longer read on the merge path; delete them: {stale}'
     )
@@ -309,7 +301,7 @@ def test_every_host_deciding_row_names_its_follow_up() -> None:
 def test_unread_candidates_stay_unread() -> None:
     unknown = sorted(set(UNREAD_CANDIDATES) - CENSUS_NAMES)
     assert not unknown, f'UNREAD_CANDIDATES names no OrchestratorConfig field or public member: {unknown}'
-    now_read = sorted(set(UNREAD_CANDIDATES) & set(_merge_path_census().reads))
+    now_read = _merge_path_census().read_among(UNREAD_CANDIDATES)
     assert not now_read, (
         f'These unread candidates are now read on the merge path; move each into '
         f'MERGE_PATH_CONFIG_READS and classify it: {now_read}'

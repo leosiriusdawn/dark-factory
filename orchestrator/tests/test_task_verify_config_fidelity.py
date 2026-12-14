@@ -41,6 +41,7 @@ from types import MappingProxyType
 
 import pytest
 from _config_fidelity_probe import ROUTES, CarriedProbe, load_host_config, on_every_route
+from _config_fidelity_reasons import ADMISSION, CGROUP_MEMORY_LIMITS, CGROUP_SHAPING, FAN_OUT_CAP
 from _config_read_census import CENSUS_NAMES, ConfigReadCensus, census_of
 
 from orchestrator import task_verify_run, verify
@@ -73,15 +74,6 @@ _GLOBAL_COMMANDS_FROM_HOST = (
     'with no globals ships none, so the host fills them.'
 )
 _MERGE_ROLE_ONLY = "Every read is gated on role == 'merge', so a task-role verify never takes the host's value."
-_FAN_OUT_CAP = 'A fan-out cap: it bounds how many module verifies run at once, never which ones run.'
-_ADMISSION = (
-    'Verify admission scheduling: it decides when a run starts and at what priority, never what it selects.'
-)
-_CGROUP_SHAPING = 'cgroup CPU shaping: it weights the run against other work and leaves its commands alone.'
-_CGROUP_MEMORY_LIMITS = (
-    'cgroup memory limits: MemoryHigh only slows a run and a MemoryMax kill leaves a killed leg '
-    'with no passing verdict, so no value turns a failing verify green.'
-)
 _FAILS_CLOSED_TIMEOUT = (
     'A timeout only ends a run timed_out, which does not pass, and run_task_verify_on_worktree '
     'returns the scoped verdict as it is.'
@@ -193,25 +185,25 @@ TASK_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         "The host's project_id, read only to name the cgroup slice and stamp a command's resource "
         'record: it places and labels the run and leaves its commands alone.',
     ),
-    'max_concurrent_module_verifies': Classified(Fidelity.TASK_NEUTRAL, _FAN_OUT_CAP),
-    'merge_verify_max_concurrent_modules': Classified(Fidelity.TASK_NEUTRAL, _FAN_OUT_CAP),
-    'verify_admission_background_promote_secs': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
-    'verify_admission_enabled': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
-    'verify_admission_nice_background': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
-    'verify_admission_nice_merge': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
-    'verify_admission_nice_task': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
-    'verify_admission_order': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
-    'verify_admission_priority_age_secs': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
+    'max_concurrent_module_verifies': Classified(Fidelity.TASK_NEUTRAL, FAN_OUT_CAP),
+    'merge_verify_max_concurrent_modules': Classified(Fidelity.TASK_NEUTRAL, FAN_OUT_CAP),
+    'verify_admission_background_promote_secs': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
+    'verify_admission_enabled': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
+    'verify_admission_nice_background': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
+    'verify_admission_nice_merge': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
+    'verify_admission_nice_task': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
+    'verify_admission_order': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
+    'verify_admission_priority_age_secs': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
     'verify_admission_pytest_n': Classified(
-        Fidelity.TASK_NEUTRAL, f'{_ADMISSION} It changes xdist parallelism, never test selection.'
+        Fidelity.TASK_NEUTRAL, f'{ADMISSION} It changes xdist parallelism, never test selection.'
     ),
-    'verify_admission_slots_dir': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
-    'verify_admission_task_slots': Classified(Fidelity.TASK_NEUTRAL, _ADMISSION),
-    'verify_cgroup_cpu_weight_background': Classified(Fidelity.TASK_NEUTRAL, _CGROUP_SHAPING),
-    'verify_cgroup_cpu_weight_merge': Classified(Fidelity.TASK_NEUTRAL, _CGROUP_SHAPING),
-    'verify_cgroup_cpu_weight_task': Classified(Fidelity.TASK_NEUTRAL, _CGROUP_SHAPING),
-    'verify_cgroup_memory': Classified(Fidelity.TASK_NEUTRAL, _CGROUP_MEMORY_LIMITS),
-    'verify_use_cgroup_scope': Classified(Fidelity.TASK_NEUTRAL, _CGROUP_SHAPING),
+    'verify_admission_slots_dir': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
+    'verify_admission_task_slots': Classified(Fidelity.TASK_NEUTRAL, ADMISSION),
+    'verify_cgroup_cpu_weight_background': Classified(Fidelity.TASK_NEUTRAL, CGROUP_SHAPING),
+    'verify_cgroup_cpu_weight_merge': Classified(Fidelity.TASK_NEUTRAL, CGROUP_SHAPING),
+    'verify_cgroup_cpu_weight_task': Classified(Fidelity.TASK_NEUTRAL, CGROUP_SHAPING),
+    'verify_cgroup_memory': Classified(Fidelity.TASK_NEUTRAL, CGROUP_MEMORY_LIMITS),
+    'verify_use_cgroup_scope': Classified(Fidelity.TASK_NEUTRAL, CGROUP_SHAPING),
     'verify_clock_stop_enabled': Classified(Fidelity.TASK_NEUTRAL, _FAILS_CLOSED_TIMEOUT),
     'verify_clock_stop_heartbeat_idle_max': Classified(Fidelity.TASK_NEUTRAL, _FAILS_CLOSED_TIMEOUT),
     'verify_clock_stop_marker_heartbeat': Classified(Fidelity.TASK_NEUTRAL, _FAILS_CLOSED_TIMEOUT),
@@ -260,19 +252,19 @@ def _task_path_census() -> ConfigReadCensus:
 
 
 def test_every_task_path_config_read_is_classified() -> None:
-    reads = _task_path_census().reads
-    unclassified = sorted(set(reads) - set(TASK_PATH_CONFIG_READS))
+    census = _task_path_census()
+    unclassified = census.read_outside(TASK_PATH_CONFIG_READS)
     assert not unclassified, (
         'The remote task path reads OrchestratorConfig names this file does not classify. '
         'Add a TASK_PATH_CONFIG_READS row for each one. If the host value can decide '
         'the verdict, classify it HOST_DECIDING, file a narrow follow-up, and cite its '
         'key in follow_ups:\n'
-        + '\n'.join(f'  {name}: read at {", ".join(reads[name])}' for name in unclassified)
+        + '\n'.join(f'  {name}: read at {", ".join(census.reads[name])}' for name in unclassified)
     )
 
 
 def test_every_classified_row_is_still_read() -> None:
-    stale = sorted(set(TASK_PATH_CONFIG_READS) - set(_task_path_census().reads))
+    stale = _task_path_census().unread_among(TASK_PATH_CONFIG_READS)
     assert not stale, (
         f'These TASK_PATH_CONFIG_READS rows are no longer read on the remote task path; delete them: {stale}'
     )
@@ -311,7 +303,7 @@ def test_every_host_deciding_row_names_its_follow_up() -> None:
 def test_unread_candidates_stay_unread() -> None:
     unknown = sorted(set(UNREAD_CANDIDATES) - CENSUS_NAMES)
     assert not unknown, f'UNREAD_CANDIDATES names no OrchestratorConfig field or public member: {unknown}'
-    now_read = sorted(set(UNREAD_CANDIDATES) & set(_task_path_census().reads))
+    now_read = _task_path_census().read_among(UNREAD_CANDIDATES)
     assert not now_read, (
         f'These unread candidates are now read on the remote task path; move each into '
         f'TASK_PATH_CONFIG_READS and classify it: {now_read}'

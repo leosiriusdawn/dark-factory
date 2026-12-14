@@ -19,7 +19,7 @@ from __future__ import annotations
 import ast
 import functools
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import FunctionType, MappingProxyType
@@ -51,6 +51,15 @@ class ConfigReadCensus:
     reads: Mapping[str, tuple[str, ...]]
     dynamic_access: tuple[str, ...]
     visited_modules: frozenset[str]
+
+    def read_outside(self, names: Collection[str]) -> tuple[str, ...]:
+        return tuple(sorted(set(self.reads) - set(names)))
+
+    def unread_among(self, names: Collection[str]) -> tuple[str, ...]:
+        return tuple(sorted(set(names) - set(self.reads)))
+
+    def read_among(self, names: Collection[str]) -> tuple[str, ...]:
+        return tuple(sorted(set(names) & set(self.reads)))
 
 
 def _module_path(module: str) -> Path | None:
