@@ -240,11 +240,15 @@ class ChainBuild:
 
     @classmethod
     def of(cls, plan: ChainPlan | None, chain: ChainResult | None) -> ChainBuild:
-        """The build of a dispatch that reserved *plan* and built *chain*; a chain with no plan reserved what it built."""
+        """The build of a dispatch that reserved *plan* and built *chain*.
+
+        A dispatch with no plan reserved what it built. A planned build that
+        fell back to the adjacent verify built the owner alone, with no reason:
+        the builder does not hand one back. A build beyond its plan raises.
+        """
         built = 1 if chain is None else 1 + len(chain.links)
-        reserved = 1 if plan is None else plan.depth
         return cls(
-            reserved=max(reserved, built), built=built,
+            reserved=built if plan is None else plan.depth, built=built,
             truncated_reason=None if chain is None else chain.truncated_reason,
         )
 

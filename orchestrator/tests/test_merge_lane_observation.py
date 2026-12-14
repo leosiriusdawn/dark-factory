@@ -8,6 +8,7 @@ the facts read are the ones the flake gate writes.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,14 @@ from orchestrator.merge_lane.observation import (
     verdict_facts,
 )
 from orchestrator.merge_lane.rule_rates import start_rates
-from orchestrator.merge_lane.types import MergeOutcome
+from orchestrator.merge_lane.types import (
+    ChainPlan,
+    ChainResult,
+    ChainTruncationReason,
+    MergeOutcome,
+    MergeRequest,
+    QueuedBranch,
+)
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult, confirm_merge_verify_flake_suppressible
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
@@ -585,6 +593,49 @@ class TestChainBuild:
 
         assert build.to_wire() == {'reserved': 3, 'built': 2, 'truncated_reason': 'conflict'}
         assert ChainBuild.from_wire(build.to_wire(), 'chain_build') == build
+
+
+async def _chain_plan(tmp_path: Path, links: int) -> ChainPlan:
+    """A plan reserving *links* requests behind the dispatching one: depth ``1 + links``."""
+    config = _config(tmp_path)
+    return ChainPlan(
+        links=tuple(
+            MergeRequest(
+                task_id=f'link-{i}', branch=QueuedBranch.parse(f'task/link-{i}', 'task/'), worktree=tmp_path,
+                pre_rebased=False, task_files=None, module_configs=[], config=config,
+                result=asyncio.get_running_loop().create_future(),
+            )
+            for i in range(links)
+        ),
+        base='b' * 40, verify_is_local=True,
+    )
+
+
+def _built(links: int, reason: ChainTruncationReason | None = None) -> ChainResult:
+    return ChainResult(links=[(f'link-{i}', f'm{i}') for i in range(links)], tip='t' * 40, truncated_reason=reason)
+
+
+@pytest.mark.asyncio
+class TestChainBuildOf:
+    async def test_a_build_cut_short_carries_its_reason(self, tmp_path: Path) -> None:
+        assert ChainBuild.of(await _chain_plan(tmp_path, 2), _built(1, 'conflict')) == ChainBuild(
+            reserved=3, built=2, truncated_reason='conflict',
+        )
+
+    async def test_a_plan_that_fell_back_to_the_adjacent_verify_built_the_owner_alone(self, tmp_path: Path) -> None:
+        assert ChainBuild.of(await _chain_plan(tmp_path, 1), None) == ChainBuild(
+            reserved=2, built=1, truncated_reason=None,
+        )
+
+    async def test_a_chain_with_no_plan_reserved_what_it_built(self) -> None:
+        assert ChainBuild.of(None, _built(2)) == ChainBuild(reserved=3, built=3, truncated_reason=None)
+
+    async def test_no_plan_and_no_chain_is_the_owner_alone(self) -> None:
+        assert ChainBuild.of(None, None) == ChainBuild(reserved=1, built=1, truncated_reason=None)
+
+    async def test_a_build_beyond_its_plan_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(ChainBuildViolation, match='reserved=2, built=3'):
+            ChainBuild.of(await _chain_plan(tmp_path, 1), _built(2))
 
 
 class TestOwnMembers:

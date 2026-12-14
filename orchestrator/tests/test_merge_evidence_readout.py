@@ -645,3 +645,21 @@ class TestTornDownAndCutShort:
         out = await readout_of_scene(scene, capsys)
 
         assert out['builds cut short'] == ['  1 of 1 chained builds cut short', '    conflict: 1']
+
+    async def test_a_build_whose_first_link_conflicts_falls_back_with_no_reason_recorded(self, tmp_path, capsys):
+        """Two are reserved and both add ``shared.txt``: the build merges no link and the owner verifies alone."""
+        scene = deep_scene(tmp_path, chain_cap=2)
+        requests = [
+            await branch_merge_request(scene.git_ops, scene.config, name, filename='shared.txt') for name in ('A', 'B')
+        ]
+        async with running(scene, TreeKeyedVerifier(lambda files: passes().result)) as run:
+            run.put(*requests)
+            for request in requests:
+                await run.run.outcome(request)
+
+        out = await readout_of_scene(scene, capsys)
+
+        now = last_row_at(scene.events_db) + timedelta(minutes=1)
+        builds = [row['data']['chain_build'] for row in scene_rows(scene.events_db, EventType.merge_observation, now)]
+        assert {'reserved': 2, 'built': 1, 'truncated_reason': None} in builds
+        assert out['builds cut short'] == ['  1 of 1 chained builds cut short', '    no reason recorded: 1']
