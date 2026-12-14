@@ -196,6 +196,7 @@ from orchestrator.reserve_dispatch_hold import (
 )
 from orchestrator.restored_hold import RestoredHold, RestoredHoldKind, start_first_order
 from orchestrator.resume_record import ResumeRecord
+from orchestrator.resume_row_faults import ResumeRowFaults
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
 from orchestrator.scheduler_reads import (
@@ -1667,8 +1668,13 @@ class Scheduler:
     ):
         self.config = config
         # The resume record (plans/resume-interrupted-tasks-prd.md 5.1), kept
-        # by _sync_resume_row alone; None writes no rows.
+        # by _sync_resume_row alone; None writes no rows.  Its fault streak
+        # reads the late attribute-injected escalation_queue at call time.
         self._resume_record = resume_record
+        self._resume_row_faults = ResumeRowFaults(
+            escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+        )
         self._shutting_down = False
         # Constructor-injected Harness callback bundle (task 2235).  Omitting
         # callbacks= collapses to an all-None SchedulerCallbacks so bare-
@@ -9783,22 +9789,27 @@ class Scheduler:
         has no row: its merge journal or rejoin stamp restores it.  A task left
         holding nothing loses its row unless the process is shutting down.
         Total, since it runs inside the lock table's mutators: a fault is
-        logged, never raised, so a row write cannot strand locks.
+        logged and counted toward the fault streak's L1, never raised, so a
+        row write cannot strand locks.
         """
-        if self._resume_record is None:
+        record = self._resume_record
+        if record is None:
             return
         try:
             if not keys:
-                self._resume_record.record_released(task_id, shutting_down=self._shutting_down)
+                record.record_released(task_id, shutting_down=self._shutting_down)
             elif task_id in self._dispatched:
-                self._resume_record.record_held(task_id, keys)
+                record.record_held(task_id, keys)
             else:
-                self._resume_record.record_released(task_id, shutting_down=False)
-        except Exception:
+                record.record_released(task_id, shutting_down=False)
+        except Exception as error:
             logger.warning(
                 'resume record: could not sync the row of task %s holding %s',
                 task_id, sorted(keys), exc_info=True,
             )
+            self._resume_row_faults.note_failure(task_id, record.db_path, error)
+        else:
+            self._resume_row_faults.note_success()
 
     # --- Public liveness accessors (task 2235, W10-α) ---
     # Replace the Harness's direct reach-ins into Scheduler-private liveness

@@ -17,6 +17,7 @@ from typing import NamedTuple
 
 import pytest
 from _task_store_session import AppliedWritesTaskStoreSession
+from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
@@ -24,6 +25,7 @@ from orchestrator.module_charter import derive_modules
 from orchestrator.overrides import OverrideStore
 from orchestrator.restored_hold import RestoredHoldKind
 from orchestrator.resume_record import ResumeRecord, ResumeRow
+from orchestrator.resume_row_faults import RESUME_ROW_FAULT_SENTINEL, RESUME_ROW_FAULT_STREAK_LIMIT
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import Scheduler, TaskAssignment
 
@@ -297,3 +299,30 @@ async def test_a_failing_record_never_fails_a_lock_change(
         and 'resume' in record.getMessage().lower()
         for record in caplog.records if record.name == 'orchestrator.scheduler'
     )
+
+
+async def test_a_record_that_keeps_failing_files_one_l1_until_a_write_lands(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path, [_row('10')])
+    queue = EscalationQueue(tmp_path / 'esc')
+    rig.scheduler.escalation_queue = queue
+    rig.db.chmod(0o444)
+
+    assert await rig.start() == '10'
+    for n in range(RESUME_ROW_FAULT_STREAK_LIMIT - 1):
+        widened = rig.keys('10', [f'lib/m{n}.py'])
+        acquisition = await rig.scheduler.acquire_uncontested(
+            '10', sorted(widened), reason='implement_scope_expanded',
+        )
+        assert acquisition.acquired == tuple(sorted(widened))
+
+    [l1] = queue.get_by_task(RESUME_ROW_FAULT_SENTINEL, status='pending')
+    assert 'task 10' in l1.detail
+
+    for store_file in rig.db.parent.glob(f'{rig.db.name}*'):
+        store_file.chmod(0o644)
+    rig.scheduler.release('10')
+
+    assert queue.get_by_task(RESUME_ROW_FAULT_SENTINEL, status='pending') == []
+    assert rig.rows() == {}
