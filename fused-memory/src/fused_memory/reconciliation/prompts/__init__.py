@@ -5,6 +5,7 @@ import inspect
 import logging
 from collections.abc import Mapping
 
+from fused_memory.content_amend_contract import PARENT_CONTENT_FROZEN_NOTE
 from fused_memory.models.reconciliation import FINDING_SEVERITY_VALUES, FindingSeverity
 from fused_memory.recon_state.recon_self_model import (
     ENTITY_STANDING_DECISIONS_HEADING,
@@ -49,7 +50,8 @@ PREFER THIS over delete + re-add when consolidating a cluster: delete + re-add m
 new UUID and strands any task metadata citing the old one. Call with `store="mem0"` \
 (`store="graphiti"` is rejected — use `update_edge` instead) and a non-empty `reason` \
 whenever you pass `content`; the record payload goes in `metadata_patch` — `metadata` is \
-the causation envelope and is never stored on the record.
+the causation envelope and is never stored on the record. """ + PARENT_CONTENT_FROZEN_NOTE + """ \
+Pass `redaction=true` only to cut a secret or a leaked fragment out of the stored text.
 - `mcp__fused-memory__redact_episode_content` — in-place replacement of ONE episode's raw \
 content. NON-destructive: the episode's extracted edges are deliberately left untouched.
 - `mcp__fused-memory__delete_episode` — IRREVERSIBLE. Removes only the episode node: \
@@ -412,11 +414,16 @@ failed pass. The amend-in-place-then-delete sequence is right only for supersedi
 SINGLE record: amend the SURVIVOR in place FIRST with `mcp__fused-memory__update_memory`, \
 which preserves its id — see the tool listing above for why that matters — and only \
 THEN delete the redundant entry, naming the survivor via `replacement_memory_id`. Never \
-delete and re-add the survivor.
+delete and re-add the survivor. If the survivor has children its amend is refused; then \
+do NOT delete the redundant entry: write the merged text as a new memory with \
+`mcp__fused-memory__add_memory`, its `metadata.supersedes` naming the survivor and the \
+redundant entry.
 (e) **Leaked fragment in a Mem0 record** (e.g. a serialized tool-call tail appended to the \
-stored text): amend the record in place with `mcp__fused-memory__update_memory`, which \
-keeps its id. `content` is the record's current text, copied verbatim, with the fragment \
-cut out entirely; the substantive claim is unchanged, so no marker is needed. """
+stored text): amend the record in place with `mcp__fused-memory__update_memory` and \
+`redaction=true`, which keeps its id and is accepted even on a record that has children. \
+`content` is the record's current text, copied verbatim, with the fragment removed and \
+nothing added: a trailing fragment is simply cut, while one that sits mid-text is \
+replaced by `[REDACTED: leaked tool-call fragment]` rather than cut silently. """
     f"""`reason` \
 describes the removal in words, e.g. `{LEAKED_FRAGMENT_CLEANUP_REASON}`. To be more \
 specific, add the tag kinds and parameter names actually present in THAT record's \

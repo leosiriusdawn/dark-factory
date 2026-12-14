@@ -2080,13 +2080,14 @@ class MemoryService:
         causation_id: str | None = None,
         emit_event: bool = False,
         _source: str = 'mcp_tool',
+        redaction: bool = False,
     ) -> dict:
         return await self._memory_mutations.update_memory(
             memory_id=memory_id, project_id=project_id, content=content,
             metadata_patch=metadata_patch, metadata_delete_keys=metadata_delete_keys,
             metadata_mode=metadata_mode, reason=reason, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id, emit_event=emit_event,
-            _source=_source,
+            _source=_source, redaction=redaction,
         )
 
     async def update_edge(

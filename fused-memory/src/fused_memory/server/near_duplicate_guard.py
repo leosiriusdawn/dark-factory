@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from shared.task_statuses import ACTIVE, TERMINAL
 
+from fused_memory.content_amend_contract import PARENT_CONTENT_FROZEN_NOTE
 from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.server.guard_excerpt import excerpt_fields
@@ -65,7 +66,8 @@ _NEAR_DUPLICATE_HINT = (
     'that record in place with update_memory(memory_id=<matched_memory_id>, '
     "store='mem0', project_id=..., content=<merged text>, reason=...) — which "
     'preserves its id, unlike delete-then-re-add. If the content is genuinely '
-    "distinct, override with metadata={'allow_near_duplicate': True}."
+    "distinct, override with metadata={'allow_near_duplicate': True}. "
+    + PARENT_CONTENT_FROZEN_NOTE
 )
 
 # Fallback hint for a topic-cluster soft-block when the matched cluster carries
@@ -80,7 +82,8 @@ _TOPIC_CLUSTER_DEFAULT_HINT = (
     'reason=...) and deleting the ones it subsumes, or, when this block carries '
     'a `gate`, add context to that open task, instead of accumulating another paraphrased '
     'restatement. If the content is genuinely distinct, override with '
-    "metadata={'allow_near_duplicate': True}."
+    "metadata={'allow_near_duplicate': True}. "
+    + PARENT_CONTENT_FROZEN_NOTE
 )
 
 

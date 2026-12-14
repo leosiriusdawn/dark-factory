@@ -16,6 +16,12 @@ from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     split_managed_metadata,
 )
+from fused_memory.content_amend_contract import (
+    is_removal_only,
+    parent_content_amend_refused,
+    redaction_adds_text,
+    removed_char_count,
+)
 from fused_memory.memory_metadata import DECLARED_LINK_KEYS, ParentHasChildrenError
 from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.models.enums import SourceStore
@@ -149,6 +155,23 @@ def _without_declared_links(
 
 def _with_ignored_keys(result: dict[str, Any], ignored_keys: list[str]) -> dict[str, Any]:
     return {**result, 'ignored_metadata_keys': ignored_keys} if ignored_keys else result
+
+
+def _log_parent_redaction(
+    memory_id: str,
+    children: DescendantScan,
+    *,
+    removed_chars: int,
+    agent_id: str | None,
+    reason: str | None,
+) -> None:
+    """The WARNING audit line for an admitted redaction of a record that has children."""
+    logger.warning(
+        'update_memory: redaction of parent memory %s cutting %d character(s), '
+        'with %s%d child record(s) %s, by agent %r: %s',
+        memory_id, removed_chars, 'at least ' if children.truncated else '',
+        len(children.ids), ', '.join(children.ids), agent_id, reason,
+    )
 
 
 class MemoryMutations:
@@ -770,6 +793,36 @@ class MemoryMutations:
                 label, project_id, storm['count'],
             )
 
+    async def _gate_content_amend(
+        self,
+        memory_id: str,
+        *,
+        project_id: str,
+        before: str,
+        after: str,
+        redaction: bool,
+        agent_id: str | None,
+        reason: str | None,
+    ) -> dict | None:
+        """Gate a content amend of *memory_id*: the refusal it earns, or None to let it land.
+
+        A redaction of a record that has children is admitted and audited.
+        """
+        if redaction and not is_removal_only(before, after):
+            return redaction_adds_text(memory_id)
+        children = await self.list_child_ids(memory_id, project_id=project_id)
+        if not (children.ids or children.truncated):
+            return None
+        if not redaction:
+            return parent_content_amend_refused(
+                memory_id, children.ids, truncated=children.truncated,
+            )
+        _log_parent_redaction(
+            memory_id, children, removed_chars=removed_char_count(before, after),
+            agent_id=agent_id, reason=reason,
+        )
+        return None
+
     async def update_memory(
         self,
         memory_id: str,
@@ -784,6 +837,7 @@ class MemoryMutations:
         causation_id: str | None = None,
         emit_event: bool = False,
         _source: str = 'mcp_tool',
+        redaction: bool = False,
     ) -> dict:
         """Amend a Mem0 record's content and/or patch its metadata IN PLACE.
 
@@ -848,6 +902,17 @@ class MemoryMutations:
         reads them, and named under ``ignored_metadata_keys`` in the result. A
         call left with nothing to write returns ``status='unchanged'`` without
         a backend write.
+
+        A PARENT'S TEXT IS FROZEN (task 7163). A content amend of a record
+        that has children is refused before validation and journaling, and the
+        refusal is RETURNED as ``ParentContentAmendRefused`` naming the
+        children and the supersede remedy, like ``MemoryNotFound``. Metadata-only
+        updates are unaffected. *redaction* is the one escape: content that only
+        cuts text out of the stored text (``RedactionAddsText`` otherwise, on
+        any record) lands even on a parent, logged at WARNING and journaled
+        with ``redaction`` and ``redaction_removed_chars`` and without the
+        ``content_before`` pre-image it removes. Rationale: the "a parent's
+        text is frozen" addendum in ``plans/mem0-in-place-update-decision.md``.
         """
         metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
             metadata_patch, metadata_delete_keys,
@@ -888,6 +953,13 @@ class MemoryMutations:
                 'content_amended': False,
                 'metadata_patched': False,
             }, ignored_keys)
+        if content is not None:
+            refusal = await self._gate_content_amend(
+                memory_id, project_id=project_id, before=existing.get('content') or '',
+                after=content, redaction=redaction, agent_id=agent_id, reason=reason,
+            )
+            if refusal is not None:
+                return refusal
 
         # The FULL raw Qdrant payload — mem0-owned keys and custom provenance
         # keys alike. Copied so the arms below can compute a delta against it
@@ -979,7 +1051,16 @@ class MemoryMutations:
             # to diff against, which is exactly the forensic evidence a
             # silent-rewrite alarm exists to make reachable. Truncated at 200
             # like `content`, same convention update_edge uses for `fact`.
-            params['content_before'] = (existing.get('content') or '')[:200]
+            # A redaction is the exception: its pre-image is the secret being
+            # removed, and params is also the backend row payload. It journals
+            # the scale of the cut instead, which carries none of the text.
+            if redaction:
+                params['redaction'] = True
+                params['redaction_removed_chars'] = removed_char_count(
+                    existing.get('content') or '', content,
+                )
+            else:
+                params['content_before'] = (existing.get('content') or '')[:200]
 
         async with self._journaled_op(
             'update_memory', params, source=_source, project_id=project_id,
