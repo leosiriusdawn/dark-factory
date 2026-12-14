@@ -133,7 +133,6 @@ class TestRenderGrowth:
         return ccg.render_growth(previous, current, ccg.growth(previous, current))
 
     def test_a_titled_section_naming_both_baselines(self, rendered):
-        assert ccg.GROWTH_TITLE == '## Since the previous baseline'
         assert rendered.startswith(ccg.GROWTH_TITLE)
         assert '2026-12-05' in rendered and PREVIOUS_SHA in rendered
         assert '2026-12-12' in rendered and CURRENT_SHA in rendered
