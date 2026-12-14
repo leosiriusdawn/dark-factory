@@ -23,6 +23,7 @@ from _fm_helpers import lease_dir_fixture as lease_dir_fixture
 from _fm_helpers import load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
 from _fm_sockets import has_pending_connection, refused_port, silent_listener
+from _mock_openai_server import mock_openai_server, responses_body
 from shared.lane_probe import OUTAGE_EXIT_STATUS
 
 from fused_memory.config.falkordb_endpoints import (
@@ -408,3 +409,69 @@ def test_live_stores_and_models_pass_every_check_silently(lease_dir: Path) -> No
     result = run_probe(lease_dir=lease_dir)
 
     assert (result.returncode, result.stdout) == (0, ''), result.stderr
+
+
+JUDGE_KEY = 'sk-plan-' + 'j' * 40
+
+
+def judge_route_env(url: str) -> dict[str, str]:
+    return {'OPENAI_PLAN_PROXY_URL': url, 'OPENAI_PLAN_PROXY_KEY': JUDGE_KEY}
+
+
+def judge_route_answering(lease_dir: Path, status: int) -> subprocess.CompletedProcess[str]:
+    with mock_openai_server() as server:
+        server.set_response_sequence('/responses', [(status, {'error': {'message': 'canned'}})])
+        return run_probe('write-triage-judge', lease_dir=lease_dir, env=judge_route_env(server.base_url))
+
+
+def test_an_answering_judge_route_passes_and_was_asked_as_the_judge_asks(lease_dir: Path) -> None:
+    write_triage = FusedMemoryConfig().write_triage
+    with mock_openai_server() as server:
+        server.set_response('/responses', responses_body('{}'))
+        result = run_probe('write-triage-judge', lease_dir=lease_dir, env=judge_route_env(server.base_url))
+        requests = server.requests_to('/responses')
+
+    assert (result.returncode, result.stdout) == (0, ''), result.stderr
+    assert len(requests) == 1
+    headers = {k.lower(): v for k, v in requests[0]['headers'].items()}
+    assert headers['authorization'] == f'Bearer {JUDGE_KEY}'
+    assert requests[0]['json_body']['model'] == write_triage.judge_model
+    assert requests[0]['json_body']['reasoning'] == {'effort': write_triage.judge_reasoning_effort}
+
+
+@pytest.mark.parametrize(
+    ('status', 'cause'),
+    [
+        (502, 'InternalServerError'),
+        (503, 'InternalServerError'),
+        (429, 'RateLimitError'),
+        (401, 'AuthenticationError'),
+    ],
+)
+def test_a_judge_route_that_cannot_serve_is_an_outage_named_by_its_error_type(
+    lease_dir: Path, status: int, cause: str,
+) -> None:
+    result = judge_route_answering(lease_dir, status)
+
+    assert_names_dependency(result, f'write-triage-judge: complete: {cause}')
+    assert JUDGE_KEY not in result.stdout + result.stderr
+
+
+def test_an_unreachable_judge_route_is_an_outage_naming_the_judge(lease_dir: Path) -> None:
+    with refused_port() as port:
+        result = run_probe(
+            'write-triage-judge', lease_dir=lease_dir, env=judge_route_env(f'http://127.0.0.1:{port}/v1'),
+        )
+
+    assert result.returncode == OUTAGE_EXIT_STATUS, result.stderr
+    [line] = result.stdout.splitlines()
+    assert line.startswith('write-triage-judge: complete: ')
+
+
+@pytest.mark.parametrize('status', [400, 404])
+def test_a_judge_route_refusing_the_probes_own_request_is_a_broken_probe(lease_dir: Path, status: int) -> None:
+    result = judge_route_answering(lease_dir, status)
+
+    assert result.returncode not in (0, OUTAGE_EXIT_STATUS), result.stderr
+    assert result.stdout == ''
+    assert f'HTTP {status}' in result.stderr
