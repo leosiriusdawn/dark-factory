@@ -485,9 +485,16 @@ def verify_seconds(rows: EvidenceRows) -> list[tuple[int, float, bool]]:
 
 
 def torn_down(rows: EvidenceRows) -> list[str]:
-    """Per batch size, the verify seconds a head-failure cascade cancelled over all verify seconds spent at that size."""
+    """Per batch size, the verify seconds a head-failure cascade cancelled over all verify seconds spent at that size.
+
+    With no cancel of a recorded size the torn-down seconds are unknown, not zero, so no share is printed.
+    """
     if not rows.cancels:
         return no_rows('merge_verify_cancelled')
+    not_recorded = sum(1 for row in rows.cancels if row.record.batch_size is None)
+    unsized = [f'{INDENT}size not recorded: {not_recorded}'] if not_recorded else []
+    if not_recorded == len(rows.cancels):
+        return no_rows('sized merge_verify_cancelled') + unsized
     spent = verify_seconds(rows)
     lines = []
     for size in sorted({size for size, _secs, _torn in spent}):
@@ -498,8 +505,7 @@ def torn_down(rows: EvidenceRows) -> list[str]:
             f'{INDENT}{size} own members: {torn:.1f}s of {total:.1f}s torn down '
             f'({f"{torn / total:.2f}" if total else "-"}), n {len(of_size)}'
         )
-    not_recorded = sum(1 for row in rows.cancels if row.record.batch_size is None)
-    return lines + ([f'{INDENT}size not recorded: {not_recorded}'] if not_recorded else [])
+    return lines + unsized
 
 
 def builds_cut_short(rows: EvidenceRows) -> list[str]:

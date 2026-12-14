@@ -42,6 +42,12 @@ from _scripts_loader import load_script
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.observation import read_merge_observation
+from orchestrator.merge_lane.verify_cancellation import (
+    VerifyCancel,
+    VerifyCancelCause,
+    VerifyDurationWindow,
+    merge_verify_cancelled_data,
+)
 
 readout = load_script('merge_evidence_readout.py', '_merge_evidence_readout_under_test')
 mlt = load_script('merge_lane_throughput.py', '_merge_lane_throughput_beside_the_readout')
@@ -519,7 +525,9 @@ class TestRulePlanFigures:
         observations = scene_rows(scene.events_db, EventType.merge_observation, now)
         planned = [row['data'] for row in observations if row['data']['rule_plan'] is not None]
         assert len(planned) >= 3
-        rates = read_merge_observation(planned[-1]).rule_plan.rates
+        newest_plan = read_merge_observation(planned[-1]).rule_plan
+        assert newest_plan is not None
+        rates = newest_plan.rates
         assert out['rates'] == [
             f'  defect_rate {rates.defect_rate:.3f} (n {rates.n.defect_rate})',
             f'  cleared_defect_rate {rates.cleared_defect_rate:.3f} (n {rates.n.cleared_defect_rate})',
@@ -590,6 +598,36 @@ class TestTornDownAndCutShort:
         assert ('cascade', 2) in [(row['data']['cause'], row['data']['batch_size']) for row in cancels]
         observations = scene_rows(scene.events_db, EventType.merge_observation, now)
         assert out['verify time torn down behind a red batch, by batch size'] == torn_down_lines(observations, cancels)
+
+    async def test_with_no_cancel_of_a_recorded_size_no_share_is_printed(self, tmp_path, capsys):
+        """A batch of 2 passes; then the one cancel a parked gate's shutdown teardown writes.
+
+        worker.py's parked-gate teardown builds its VerifyCancel directly, so its
+        row records no batch size, as every row written before batch_size was
+        recorded does. No lane scene reaches that teardown, so the row is written
+        through the writer's own data function and the store's emit, as the
+        worker's _emit_verify_cancelled does: it is the decoder's input, not a
+        seeded figure.
+        """
+        scene = deep_scene(tmp_path, chain_cap=2)
+        requests = [await task_request(scene, name) for name in ('A1', 'A2')]
+        async with running(scene, TreeKeyedVerifier(lambda files: passes().result)) as run:
+            run.put(*requests)
+            statuses = [(await run.run.outcome(request)).status for request in requests]
+        assert statuses == ['done', 'done']
+        assert not scene_rows(scene.events_db, EventType.merge_verify_cancelled, datetime.now(UTC) + timedelta(minutes=1))
+        unsized = VerifyCancel(VerifyCancelCause.SHUTDOWN, started_at=0.0, host='local')
+        scene.events('parked-gate').emit(
+            EventType.merge_verify_cancelled, task_id=requests[0].task_id, phase='merge',
+            data=merge_verify_cancelled_data(unsized, now=30.0, window=VerifyDurationWindow(maxlen=8)),
+        )
+
+        out = await readout_of_scene(scene, capsys)
+
+        assert out['batch sizes'] == ['  2 own members: 1']
+        assert out['verify time torn down behind a red batch, by batch size'] == [
+            no_rows_line('sized merge_verify_cancelled'), '  size not recorded: 1',
+        ]
 
     async def test_a_build_cut_short_by_a_conflict_is_counted_by_its_reason(self, tmp_path, capsys):
         """Three are reserved; B and C both add ``shared.txt``, so the third link conflicts with the second."""
