@@ -77,7 +77,7 @@ class FixtureRepo:
         """Commit *files* on a branch off the checkout's branch a day before *at*, then land it with a --no-ff merge
         dated *at*; the merge commit's sha."""
         main = git(self.checkout, 'symbolic-ref', '--short', 'HEAD')
-        branch = f'side-{git(self.checkout, "rev-list", "--count", "HEAD")}'
+        branch = f'side-{git(self.checkout, "rev-parse", "--short", "HEAD")}'
         git(self.checkout, 'checkout', '-q', '-b', branch)
         self._stage(files)
         _git_at(self.checkout, at - timedelta(days=1), *_IDENTITY, 'commit', '-q', '-m', f'{message} (branch)')

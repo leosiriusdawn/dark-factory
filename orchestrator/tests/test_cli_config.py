@@ -113,8 +113,7 @@ def test_loading_with_no_config_fails_as_pass_config_does(monkeypatch):
     assert len(received) == 1
 
 
-def test_the_loader_loads_the_config_given(monkeypatch, tmp_path: Path):
-    monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
+def test_the_loader_loads_the_config_given(tmp_path: Path):
     config_file = tmp_path / 'dark-factory-orchestrator.yaml'
     config_file.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
     received: list = []
