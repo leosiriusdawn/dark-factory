@@ -212,7 +212,7 @@ class TestReportCheckNotYet:
         assert run_report_check(checkout) == os.EX_TEMPFAIL == CHECK_EXITS[CheckAnswer.NOT_YET]
         comments, note = _note(capsys.readouterr().out)
         assert note['answer'] == 'not yet'
-        assert condition.value in note['missing'], note
+        assert note['missing'] == [condition.value], note
         assert comments
         return note
 
@@ -244,7 +244,7 @@ class TestReportCheckNotYet:
     @pytest.mark.asyncio
     async def test_no_f1_attempt_yet(self, repo: FixtureRepo, capsys: pytest.CaptureFixture[str]) -> None:
         _write_report(repo.checkout, filing=FilingNotAttempted('F1 refused the rows'))
-        self._not_yet(repo.checkout, ReportCondition.FILING_ATTEMPTED, capsys)
+        self._not_yet(repo.checkout, ReportCondition.LOOKUP_ANSWERED, capsys)
 
     @pytest.mark.asyncio
     async def test_an_interrupted_newest_filing_is_not_hidden_by_an_older_attempt(
@@ -252,9 +252,10 @@ class TestReportCheckNotYet:
     ) -> None:
         await _answered_attempt(repo.checkout)
         _write_report(repo.checkout, filing=FilingInterrupted('OSError: disk full'))
-        self._not_yet(repo.checkout, ReportCondition.FILING_ATTEMPTED, capsys)
+        self._not_yet(repo.checkout, ReportCondition.LOOKUP_ANSWERED, capsys)
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:13333:a04ffd1c3bfe')
     async def test_an_unanswered_lookup_carries_its_failure(
         self, repo: FixtureRepo, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -267,7 +268,8 @@ class TestReportCheckNotYet:
         finding = report_check(repo.checkout)
 
         assert any(failure in reason for reason in finding.reasons), finding.reasons
-        self._not_yet(repo.checkout, ReportCondition.ROWS_TICKETED, capsys)
+        note = self._not_yet(repo.checkout, ReportCondition.LOOKUP_ANSWERED, capsys)
+        assert ReportCondition.ROWS_TICKETED.value not in note['missing']
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
