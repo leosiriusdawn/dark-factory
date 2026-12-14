@@ -31,7 +31,7 @@ import merge_lane_throughput as mlt
 from merge_lane_throughput import _parse_ts, _series
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
-from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict
+from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanOutcome
 from orchestrator.merge_lane.observation import MergeObservationRecord, read_merge_observation
 from orchestrator.merge_lane.scan_lane import MergeScanRecord, read_merge_scan
 from orchestrator.merge_lane.verify_cancellation import (
@@ -75,6 +75,10 @@ class EvidenceRows:
 
     def changes_of(self, *changes: RowChange) -> list[Stamped[ChangeRow]]:
         return [row for row in self.changes if row.record.change in changes]
+
+    def observation_of(self, observation_id: str) -> MergeObservationRecord | None:
+        found = [row.record for row in self.observations if row.record.observation_id == observation_id]
+        return found[-1] if found else None
 
     def scan_of(self, observation_id: str) -> MergeScanRecord | None:
         """The newest merge_scan row of *observation_id*."""
@@ -289,14 +293,25 @@ def settled_something(scan: MergeScanRecord) -> bool:
     )
 
 
+def verify_host(rows: EvidenceRows, observation_id: str) -> str:
+    observation = rows.observation_of(observation_id)
+    return 'observation not read' if observation is None else observation.facts.host
+
+
 def scans_that_settled_nothing(rows: EvidenceRows) -> list[str]:
-    """Scans that neither convicted nor cleared a member, by how they ended."""
+    """Scans that neither convicted nor cleared a member, by how they ended; those that reproduced nothing by verify host."""
     if not rows.scans:
         return no_rows('merge_scan')
     unsettled = [row.record for row in rows.scans if not settled_something(row.record)]
     lines = [f'{INDENT}{len(unsettled)} of {len(rows.scans)} scans']
     if unsettled:
         lines += [f'{INDENT}by outcome:', *tally(Counter(scan_route(scan) for scan in unsettled))]
+    hosts = Counter(
+        verify_host(rows, scan.observation_id) for scan in unsettled
+        if scan.verdict is not None and scan.verdict.outcome is ScanOutcome.NOT_REPRODUCED
+    )
+    if hosts:
+        lines += [f'{INDENT}not reproduced, by verify host:', *tally(hosts)]
     return lines
 
 
