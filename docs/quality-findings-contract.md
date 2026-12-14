@@ -455,6 +455,14 @@ A submitted key stays in the run record until a lookup finds it on a task.
 A key waiting to be resubmitted holds no ticket, so it also leaves once its
 row is gone.
 
+**Settled.** A row's outcome is settled once a task carries its key or the
+curator dropped it (`FilingState.settled`: filed, already keyed, dropped).
+Until then the instrument must offer the row again, because the filer
+follows a ticket only while it is live, and a key waiting to be resubmitted
+leaves the record once its row is gone. The verify-cache instruments' rows
+recur on their own. The cost-class cadence keeps its unsettled rows itself
+(`docs/test-cost-classes.md`, "The weekly cadence").
+
 **The lookup.** Every attempt looks up the keys of all its rows, held ones
 included, and of every ticket in its run record. It calls the task server
 even when it has nothing to file. An attempt whose lookup was not answered

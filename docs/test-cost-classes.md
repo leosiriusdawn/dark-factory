@@ -229,7 +229,8 @@ the JSON's `_README`.
 The offline-lane entry `cost-class-cadence` runs
 `scripts/cost_class_cadence.py --every-days 7` at main's head on every lane
 pass. It measures when the newest weekly baseline is seven days old, or when
-there is none, and otherwise exits at once. It is a report. Leo's ruling of
+there is none. Otherwise it only offers again any growth not yet settled
+(below). It is a report. Leo's ruling of
 2026-12-13 on gate 8399 refuses no landing for it, and any future refusal
 would count tests per module × class, never seconds (Leo, 2026-12-06).
 
@@ -242,9 +243,11 @@ committed `orchestrator/tests/cost_class_baseline.json` stays task 8404's
 2026-12-05 snapshot.
 
 The previous baseline is the newest earlier record in that directory. Before
-there is one, it is the committed JSON, which seeds the first comparison. If
-the previous baseline cannot be read, the week's report says why and nothing
-is compared.
+there is one, it is the committed JSON: the first due run copies it into the
+history under its own date, and that copy is the previous. If the previous
+baseline cannot be read, the week's report says why and nothing is compared.
+A module whose growth has not yet settled is compared from that growth's own
+base instead (below).
 
 A cell, one module × class, is notable when it grew by at least 60 s per pass
 and by at least 10% of its previous case-seconds. Growth from a zero cell
@@ -267,12 +270,27 @@ Notable growth becomes a finding, one per verify module:
   below 30 s, `medium` from 30 s and `high` from 300 s.
 - Its tests are the grown cells' costliest tests now.
 - At most 3 are filed per 144 hours, largest growth first. That window is
-  shorter than the week, so each weekly run finds it open, and growth that
-  persists past the cap is filed in a later week.
+  shorter than the week, so each weekly run finds it open.
 - A finding whose every carrying task is done is filed again, with
   `x_supersedes_task` naming the newest of those tasks. The weekly
   re-measurement is the re-verification that contract §8 step 1c asks for.
   Any other status still blocks it.
+
+A module's growth is measured from the newest baseline at which its growth
+settled: filed, keyed by a task, or dropped by the curator
+(`FilingState.settled`, contract §13). Growth not yet settled is recorded
+with its base date in
+`<main checkout>/data/cost_class_baseline/unsettled-growth.json`. That covers
+growth over the cap, a shut window, an unanswered lookup, a ticket still open
+or freed for resubmission, and a filing that did not start. Such growth is
+offered again on every lane pass until it settles. At the next due run it is
+compared from its base, and the week's `.md` shows it in a "Growth not yet
+settled, since <date>" section.
+
+A run that offered growth and could not file it exits 3: the filing did not
+start or raised, or the task server did not answer the key lookup. So a
+lasting failure reaches the lane's red path. Exit 2 still means the cadence
+could not run.
 
 Since task 8398 moved `large` and `host` off the gate, the gate's junit no
 longer times them. Their weekly cells therefore read zero until the offline
