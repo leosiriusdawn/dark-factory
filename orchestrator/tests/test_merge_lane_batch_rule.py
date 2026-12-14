@@ -414,7 +414,8 @@ class TestRulePlanWire:
             defect_rate=0.14, cleared_defect_rate=0.01, unscannable_share=0.15,
             scan_tree_cost=0.05, n=self._COUNTS,
         )
-        return plan_members(Candidate('front', _NEW), TestPlanMembers._WAITING, rates, caps=_CAPS, scanning=True)
+        waiting = (Candidate('c1', _CLEARED), Candidate('n1', _NEW), Candidate('c2', _CLEARED))
+        return plan_members(Candidate('front', _NEW), waiting, rates, caps=_CAPS, scanning=True)
 
     def test_a_plan_decodes_from_its_own_wire_form(self) -> None:
         plan = self._plan()

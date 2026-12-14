@@ -30,7 +30,7 @@ from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
-from orchestrator.merge_lane.batch_rule import RateCounts, Rates
+from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeRun
 from orchestrator.merge_lane.observation import write_merge_observation
 from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
@@ -148,11 +148,7 @@ def observations(scene: RestartScene, task_id: str) -> list[dict[str, Any]]:
 
 def recorded_rates(wire: dict[str, Any]) -> Rates:
     """The rates a ``rule_plan`` row records, as the rule reads them."""
-    return Rates(
-        defect_rate=wire['defect_rate'], cleared_defect_rate=wire['cleared_defect_rate'],
-        unscannable_share=wire['unscannable_share'], scan_tree_cost=wire['scan_tree_cost'],
-        n=RateCounts(**wire['n']),
-    )
+    return Rates.from_wire(wire, 'rule_plan.rates')
 
 
 def seed_scanned_trees(scene: RestartScene, *, trees: int, tree_secs: float, verify_secs: float) -> None:
