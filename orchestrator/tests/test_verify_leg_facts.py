@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from orchestrator.verify import (
     run_scoped_verification,
     run_verification,
 )
+from orchestrator.verify_cache.attested_counts import TEST_COUNTS_ENV, TEST_COUNTS_SCHEMA
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.policy import LegResult
 from orchestrator.verify_cache.recorder import CacheRecord, LegRun
@@ -217,6 +219,52 @@ class TestLegFacts:
         assert 'cache_record' not in wire
         assert rebuilt.cache_record is None
         assert rebuilt == result
+
+
+def _attesting(selected: int, reported: int) -> str:
+    """A shell command writing a test-count attestation to the path the orchestrator offers it."""
+    counts = json.dumps({'schema': TEST_COUNTS_SCHEMA, 'selected': selected, 'reported': reported})
+    return f'printf %s {shlex.quote(counts)} > "${TEST_COUNTS_ENV}"'
+
+
+async def _full_merge_test_counts(worktree: Path, test_command: str) -> tuple[int | None, int | None]:
+    module = ModuleConfig(prefix='alpha', test_command=test_command, lint_command=None, type_check_command=None)
+    config = OrchestratorConfig(merge_verify_breadth='full')
+
+    result = await run_verification(worktree, config, module, role='merge', in_verify_cache=True)
+
+    assert result.passed, result.test_output
+    assert result.cache_record is not None
+    (test_leg,) = result.cache_record.legs
+    return test_leg.leg.reported_tests, test_leg.leg.selected_tests
+
+
+class TestAttestedCounts:
+    @pytest.mark.asyncio
+    async def test_a_non_pytest_test_leg_s_attestation_is_its_counts(self, tmp_path):
+        assert await _full_merge_test_counts(tmp_path, _attesting(selected=3, reported=3)) == (3, 3)
+
+    @pytest.mark.asyncio
+    async def test_an_earlier_run_s_attestation_is_never_read_as_a_later_run_s(self, tmp_path):
+        await _full_merge_test_counts(tmp_path, _attesting(selected=3, reported=3))
+
+        assert await _full_merge_test_counts(tmp_path, 'true') == (None, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures('pytest_on_path')
+    async def test_a_pytest_leg_is_not_offered_the_attestation(self, tmp_path):
+        counts = json.dumps({'schema': TEST_COUNTS_SCHEMA, 'selected': 9, 'reported': 9})
+        suite = tmp_path / 'suite'
+        suite.mkdir()
+        (suite / 'test_two.py').write_text(
+            'import os\nfrom pathlib import Path\n\n\n'
+            'def test_a():\n'
+            f'    if {TEST_COUNTS_ENV!r} in os.environ:\n'
+            f'        Path(os.environ[{TEST_COUNTS_ENV!r}]).write_text({counts!r})\n\n\n'
+            'def test_b():\n    pass\n'
+        )
+
+        assert await _full_merge_test_counts(tmp_path, f'pytest {suite} -q -p no:cacheprovider') == (2, 2)
 
 
 def _module(prefix: str) -> ModuleConfig:

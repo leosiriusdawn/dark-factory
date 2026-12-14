@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import shlex
 from pathlib import Path
 from typing import NamedTuple
 
@@ -34,6 +36,7 @@ from _verify_cache_fixtures import (
 
 from orchestrator.config import ModuleConfig, VerifyCacheConfig
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.attested_counts import TEST_COUNTS_ENV, TEST_COUNTS_SCHEMA
 from orchestrator.verify_cache.keys import TREE_UNIT_ID, UnitKey
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
@@ -334,7 +337,30 @@ class TestFanOutSeam:
 
     @pytest.mark.usefixtures('seam')
     @pytest.mark.asyncio
-    async def test_a_plan_less_gate_whose_test_leg_is_not_pytest_never_records_its_tree(
+    async def test_a_plan_less_gate_whose_non_pytest_test_leg_attests_its_counts_records_its_tree(
+        self, repo, access, registry, markers,
+    ):
+        counts = json.dumps({'schema': TEST_COUNTS_SCHEMA, 'selected': 1, 'reported': 1})
+        config = cache_config(
+            repo, test_command=f'echo global:test >> {markers} && printf %s {shlex.quote(counts)} > "${TEST_COUNTS_ENV}"',
+            lint_command=f'echo global:lint >> {markers}', type_check_command=f'echo global:type >> {markers}',
+        )
+        result = await merge_gate(repo, config, [], access)
+        assert result.passed, result.summary
+        assert result.cache_record is not None
+
+        outcome = await record_greens(
+            registry, result.cache_record, flake_suppressed=False,
+            evidence=VerifyEvidenceRef(41, 'r', 'sha-first', True),
+        )
+
+        recorded = {entry.unit_id for entry in outcome.recorded}
+        assert {module_leg_name(None, Leg.TEST), TREE_UNIT_ID} <= recorded, outcome.reason
+        assert 'tree: a passing verdict whose every unit was admitted or replayed' in outcome.reason
+
+    @pytest.mark.usefixtures('seam')
+    @pytest.mark.asyncio
+    async def test_a_plan_less_gate_whose_non_pytest_test_leg_attests_nothing_never_records_its_tree(
         self, repo, access, registry, markers,
     ):
         config = cache_config(
