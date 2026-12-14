@@ -61,13 +61,12 @@ class TestCreateBranches:
         assert set(shas) == set(_EDITS)
         for branch, edit in _EDITS.items():
             assert shas[branch] == await _git(git_repo, 'rev-parse', branch)
-            assert await _git(git_repo, 'rev-list', '--count', f'main..{branch}') == '1'
-            assert await _git(git_repo, 'rev-parse', f'{branch}^1') == main
+            assert await _git(git_repo, 'rev-parse', f'{branch}^@') == main
             changed = await _git(git_repo, 'diff', '--name-only', main, branch)
             assert changed.splitlines() == [edit.filename], branch
             blob = await _git(git_repo, 'rev-parse', f'{branch}:{edit.filename}')
             assert blob == _blob_id(edit.content), branch
-            assert await _git(git_repo, 'log', '-1', '--format=%B', branch) == edit.message
+            assert await _git(git_repo, 'show', '-s', '--format=%B', branch) == edit.message
 
     async def test_a_named_base_is_the_parent(self, git_repo: Path) -> None:
         await create_branches(git_repo, {'task/base': BranchEdit('b.txt', 'b\n', 'base')})
@@ -125,7 +124,7 @@ class TestCreateBranchEditing:
 
         assert sha == await _git(git_repo, 'rev-parse', 'task/7')
         assert await _git(git_repo, 'rev-parse', f'{sha}^1') == side
-        assert await _git(git_repo, 'log', '-1', '--format=%B', sha) == 'Edit seven.txt in task/7'
+        assert await _git(git_repo, 'show', '-s', '--format=%B', sha) == 'Edit seven.txt in task/7'
         assert await _git(git_repo, 'rev-parse', f'{sha}:seven.txt') == _blob_id('seven\n')
         assert await _git(git_repo, 'symbolic-ref', 'HEAD') == 'refs/heads/main'
         assert await _git(git_repo, 'status', '--porcelain') == ''
@@ -157,13 +156,12 @@ class TestLaneRequests:
             assert req.worktree in registered, (name, registered)
             assert await _git(req.worktree, 'rev-parse', 'HEAD') == tip
             assert await _git(req.worktree, 'status', '--porcelain') == ''
-            assert await _git(repo, 'rev-parse', f'{tip}^1') == main
-            assert await _git(repo, 'rev-list', '--count', f'main..{branch}') == '1'
+            assert await _git(repo, 'rev-parse', f'{tip}^@') == main
             assert (await _git(repo, 'diff', '--name-only', main, branch)).splitlines() == [
                 f'{name}.txt',
             ]
             assert await _git(repo, 'rev-parse', f'{branch}:{name}.txt') == _blob_id(f'{name}\n')
-            assert await _git(repo, 'log', '-1', '--format=%B', branch) == f'{name}: own work'
+            assert await _git(repo, 'show', '-s', '--format=%B', branch) == f'{name}: own work'
 
     async def test_n_requests_cost_one_worktree_add_each_plus_one_branch_batch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
