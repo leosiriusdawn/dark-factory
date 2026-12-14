@@ -460,6 +460,12 @@ class _AloneChange:
             scanning=wire.field(row, '', 'scanning', bool),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(
+            self.CHANGE, red_set=self.red_set, scanning=self.scanning, request_ids=self.request_ids,
+            alone_reason=self.reason,
+        )
+
     def apply(self, tables: _Tables) -> None:
         _send_alone(tables, self.request_ids, Alone(reason=self.reason, red_set=self.red_set))
 
@@ -485,6 +491,9 @@ class _UnclearedChange:
             scanning=wire.field(row, '', 'scanning', bool),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, red_set=self.red_set, scanning=self.scanning, request_ids=self.request_ids)
+
     def apply(self, tables: _Tables) -> None:
         _unclear(tables, self.request_ids)
 
@@ -509,6 +518,9 @@ class _ClearedChange:
             kind=wire.member(Kind, row, '', 'kind'),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, kind=self.kind, request_ids=(self.request_id,), tip=self.tip)
+
     def apply(self, tables: _Tables) -> None:
         tables.cleared[self.request_id] = self.tip
 
@@ -527,6 +539,9 @@ class _OutcomeChange:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> _OutcomeChange:
         return cls(request_id=wire.field(row, '', 'request_id', str), kind=wire.member(Kind, row, '', 'kind'))
+
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, kind=self.kind, request_ids=(self.request_id,))
 
     def apply(self, tables: _Tables) -> None:
         return None
@@ -565,6 +580,9 @@ class _BlockedChange:
             released=tuple(wire.strings(row, '', 'released')),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, kind=self.kind, red_set=self.red_set, request_ids=(self.request_id,))
+
     def apply(self, tables: _Tables) -> None:
         for request_id in self.released:
             tables.alone.pop(request_id, None)
@@ -582,6 +600,9 @@ class _ForgottenChange:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> _ForgottenChange:
         return cls(request_id=wire.field(row, '', 'request_id', str))
+
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, request_ids=(self.request_id,))
 
     def apply(self, tables: _Tables) -> None:
         for table in (tables.alone, tables.cleared, tables.releases, tables.convictions):
@@ -611,6 +632,9 @@ class _LapsedChange:
             tip=wire.field(row, '', 'tip', str, optional=True),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, request_ids=(self.request_id,), tip=self.tip)
+
     def apply(self, tables: _Tables) -> None:
         tables.convictions.pop(self.request_id, None)
 
@@ -626,6 +650,12 @@ class _ScanBegunChange:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> _ScanBegunChange:
         return cls(scan=_scan_from_wire(wire.field(row, '', 'scan', dict), 'scan'))
+
+    def read(self) -> ChangeRow:
+        return ChangeRow(
+            self.CHANGE, request_ids=tuple(m.request_id for m in self.scan.members),
+            observation_id=self.scan.observation_id,
+        )
 
     def apply(self, tables: _Tables) -> None:
         tables.scans[self.scan.observation_id] = self.scan
@@ -657,6 +687,9 @@ class _ScanAppliedChange:
             verdict=verdict,
             evidence={rid: _evidence_from_wire(raw, f'evidence.{rid}') for rid, raw in raw_evidence.items()},
         )
+
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, observation_id=self.observation_id)
 
     def apply(self, tables: _Tables) -> None:
         scan = tables.scans.pop(self.observation_id, None)
@@ -694,6 +727,9 @@ class _ScanAbandonedChange:
     def from_row(cls, row: Mapping[str, Any]) -> _ScanAbandonedChange:
         return cls(observation_id=wire.field(row, '', 'observation_id', str))
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, observation_id=self.observation_id)
+
     def apply(self, tables: _Tables) -> None:
         scan = tables.scans.pop(self.observation_id, None)
         if scan is not None:
@@ -720,11 +756,6 @@ def _decode_change(data: object) -> _Change:
     return _CHANGES[wire.member(RowChange, row, '', 'change')](row)
 
 
-_KIND_CHANGES = (_ClearedChange, _OutcomeChange, _BlockedChange)
-_RED_SET_CHANGES = (_AloneChange, _UnclearedChange, _BlockedChange)
-_FALLBACK_CHANGES = (_AloneChange, _UnclearedChange)
-
-
 @dataclass(frozen=True)
 class ChangeRow:
     """A ``merge_batch_state`` row read back: its change and the fields other modules read of it.
@@ -732,25 +763,26 @@ class ChangeRow:
     ``kind`` is the kind the request had, on a cleared, outcome or blocked row.
     ``red_set`` is the row's red set, on an alone, uncleared or blocked row.
     ``scanning`` is whether scanning was on, on an alone or uncleared row (a
-    batch sent to the fallback). A field the change does not carry is None.
+    batch sent to the fallback). ``request_ids`` are the requests the row
+    changes: a scan's members on a scan_begun row, none on a scan's end.
+    ``tip`` is the tip of a cleared or lapsed row, ``observation_id`` the
+    scan's on a scan row, ``alone_reason`` the reason of an alone row. A
+    field the change does not carry is None.
     """
 
     change: RowChange
-    kind: Kind | None
-    red_set: str | None
-    scanning: bool | None
+    kind: Kind | None = None
+    red_set: str | None = None
+    scanning: bool | None = None
+    request_ids: tuple[str, ...] = ()
+    tip: str | None = None
+    observation_id: str | None = None
+    alone_reason: AloneReason | None = None
 
 
 def read_change_row(data: object) -> ChangeRow:
     """One ``merge_batch_state`` row, decoded as the rebuild decodes it; ``MergeEvidenceDecodeError`` names a bad field."""
-    change = _decode_change(data)
-    fallback = change if isinstance(change, _FALLBACK_CHANGES) else None
-    return ChangeRow(
-        change=change.CHANGE,
-        kind=change.kind if isinstance(change, _KIND_CHANGES) else None,
-        red_set=change.red_set if isinstance(change, _RED_SET_CHANGES) else None,
-        scanning=None if fallback is None else fallback.scanning,
-    )
+    return _decode_change(data).read()
 
 
 def _apply(tables: _Tables, row: Mapping[str, Any]) -> None:
