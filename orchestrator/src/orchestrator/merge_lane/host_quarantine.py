@@ -37,11 +37,13 @@ from orchestrator.merge_lane.liveness import (
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.types import (
     UNTRACKED_HOST_WIRE,
+    BenchKind,
     RecoveryEvidence,
     _HostUnavailability,
     quarantine_class,
 )
-from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
+from orchestrator.remote_gate import GateIdentityPair
+from orchestrator.verify_host_power import BatteryPolicy, HostPowerGate
 from orchestrator.verify_hosts import build_remote_runners
 from orchestrator.verify_runner import HostAllocator, RunnerUnavailable
 
@@ -141,6 +143,9 @@ class HostQuarantine:
         # {runner name: configured ssh_host}, the target the unreachability
         # alarm names (task 5290); set alongside the knobs above.
         self._runner_ssh_targets: Mapping[str, str] = {}
+        # Task 9050: the battery admission gate, set by adopt_config; None
+        # reads no battery, so bare-worker tests keep today's behaviour.
+        self._power_gate: HostPowerGate | None = None
         # Rate-limit state for the reprobe sweep's "still unreachable" record
         # (task 3043 amend).  {host: (last_info_at, last_streak, sweeps_seen)}.
         # A host that is permanently gone stays tracked forever and the sweep
@@ -196,7 +201,7 @@ class HostQuarantine:
         return build_remote_runners(config, cwd, deployed_sha=self._deployed_sha)
 
     def adopt_config(self, config: OrchestratorConfig) -> None:
-        """Adopt *config*'s alarm thresholds and the ssh targets the alarm names.
+        """Adopt *config*'s alarm thresholds, the ssh targets the alarm names, and the battery gate.
 
         The worker calls it when it builds its allocator, so operator config
         drives production while the ``__init__`` defaults keep bare-worker
@@ -207,6 +212,7 @@ class HostQuarantine:
             config.verify_host_unreachable_escalate_after_secs
         )
         self._runner_ssh_targets = _ssh_targets_by_runner(config)
+        self._power_gate = HostPowerGate(BatteryPolicy.of(config.verify_host_battery))
 
     # ── reads ────────────────────────────────────────────────────────────
 
@@ -244,7 +250,7 @@ class HostQuarantine:
 
     def _record_runner_unavailable(
         self, host: str, reason: str, now: float, *,
-        kind: RunnerUnavailableKind = 'transport', identity: GateIdentityPair | None = None,
+        kind: BenchKind = 'transport', identity: GateIdentityPair | None = None,
     ) -> bool:
         """Record one RunnerUnavailable of *kind* for *host* and return whether to escalate.
 
@@ -252,11 +258,11 @@ class HostQuarantine:
         increments ``streak`` on each subsequent call.  ``first_unavailable_at``
         is fixed to the first-call timestamp so duration can be computed later.
 
-        A 'skew'-class *kind* (:func:`quarantine_class`) sets the entry's kind,
-        reason and identity, and when it opens a skew bench it counts toward
-        the host's sticky bound (:meth:`_open_skew_bench`).  A 'transport' RU
-        never downgrades a skew entry: it refreshes the reason of a transport
-        entry only.
+        Any kind but 'transport' sets the entry's kind, reason and identity; a
+        'skew'-class *kind* (:func:`quarantine_class`) that opens a skew bench
+        counts toward the host's sticky bound (:meth:`_open_skew_bench`).  A
+        'transport' RU never downgrades a skew or power entry: it refreshes the
+        reason of a transport entry only.
 
         Returns whether the caller should alarm: the entry's
         :meth:`_HostUnavailability.alarm_due` against this lane's streak and
@@ -268,8 +274,8 @@ class HostQuarantine:
             host, _HostUnavailability(streak=0, first_unavailable_at=now, reason=reason),
         )
         entry.streak += 1
-        if quarantine_class(kind) == 'skew':
-            if quarantine_class(entry.kind) == 'ru':
+        if kind != 'transport':
+            if quarantine_class(kind) == 'skew' and quarantine_class(entry.kind) != 'skew':
                 self._open_skew_bench(host, entry)
             entry.kind, entry.reason, entry.identity = kind, reason, identity
         elif quarantine_class(entry.kind) == 'ru':
@@ -318,9 +324,9 @@ class HostQuarantine:
 
     def quarantine_unreachable(
         self, host: str, reason: str, now: float, *,
-        kind: RunnerUnavailableKind = 'transport', identity: GateIdentityPair | None = None,
+        kind: BenchKind = 'transport', identity: GateIdentityPair | None = None,
     ) -> None:
-        """Quarantine *host* for a RunnerUnavailable of *kind* AND record it (tasks 3043, 6565).
+        """Quarantine *host* for a bench of *kind* AND record it (tasks 3043, 6565, 9050).
 
         The ONE chokepoint every RunnerUnavailable bench goes through, so the
         design-D6 policy (:func:`quarantine_class`, :func:`escalation_policy`,
@@ -557,8 +563,8 @@ class HostQuarantine:
     async def sweep(self, now: float) -> None:
         """One reprobe sweep: the worker's reprobe loop runs it every reprobe interval.
 
-        Three steps: the tracker-driven :meth:`_reprobe_quarantined_hosts`
-        first, then :meth:`_reprobe_untracked_parked_slots`, the backstop for
+        Four steps: :meth:`_bench_draining_hosts`, the battery watch, first;
+        the tracker-driven :meth:`_reprobe_quarantined_hosts` next, then :meth:`_reprobe_untracked_parked_slots`, the backstop for
         PARKED hosts with no tracker entry, then the at-most-hourly
         :meth:`_reap_idle_gates`, which also checks each host's reaper still
         completes its runs.
@@ -567,6 +573,10 @@ class HostQuarantine:
         swallowed (same pattern as the worker's heartbeat loop), so a probe
         bug can neither crash the worker nor disable the other steps.
         """
+        try:
+            await self._bench_draining_hosts(now)
+        except Exception:
+            logger.exception('bench_draining_hosts: unexpected error in loop')
         try:
             await self._reprobe_quarantined_hosts(now)
         except Exception:
@@ -579,6 +589,30 @@ class HostQuarantine:
             await self._reap_idle_gates(self._clock.now())
         except Exception:
             logger.exception('reap_idle_gates: unexpected error in loop')
+
+    async def _bench_draining_hosts(self, now: float) -> None:
+        """Bench each admitted remote whose battery drains below the floor, as 'power' (task 9050).
+
+        A host already benched is the reprobe's to judge.  A host the battery
+        read cannot reach is left alone: the dispatch path still finds a
+        transport failure as before.  An in-flight verify is never cancelled.
+        """
+        gate = self._power_gate
+        allocator = self._host_allocator()
+        if gate is None or allocator is None:
+            return
+        for name in allocator.host_names:
+            runner = allocator.remote_runner(name)
+            if runner is None or name in self._runner_unavailable or allocator.is_quarantined(name):
+                continue
+            try:
+                reason = await gate.admission_refusal(name, runner)
+            except RunnerUnavailable:
+                continue
+            if reason is not None:
+                self.quarantine_unreachable(name, reason, now, kind='power')
+                logger.info('power watch: verify host %r benched, it takes no new verify: %s',
+                            name, reason)
 
     async def _reprobe_quarantined_hosts(self, now: float) -> None:
         """Probe each RU-**tracked** remote host and re-engage it on recovery.
@@ -716,15 +750,43 @@ class HostQuarantine:
         # recovery path, avoiding a spurious open→immediate-resolve L1.
         evidence = await self.probe_host(name, runner)
         if evidence is not None:
-            await self._readmit_benched_host(allocator, name, runner, now, evidence=evidence)
+            await self._readmit_if_battery_allows(allocator, name, entry, runner, now, evidence)
         else:
             self._note_host_still_out(name, entry, now)
+
+    async def _readmit_if_battery_allows(
+        self, allocator: HostAllocator, name: str, entry: _HostUnavailability, runner: Any,
+        now: float, evidence: RecoveryEvidence,
+    ) -> None:
+        """Readmit a host whose probe passed, unless its battery has not recharged (task 9050).
+
+        The hysteresis every automatic readmission passes: a host back on ssh
+        but still low is held as a 'power' bench with its current reading.  A
+        host the battery read cannot reach stays out as it was benched.
+        """
+        try:
+            refusal = None if self._power_gate is None else (
+                await self._power_gate.readmission_refusal(name, runner)
+            )
+        except RunnerUnavailable:
+            self._note_host_still_out(name, entry, now)
+            return
+        if refusal is None:
+            await self._readmit_benched_host(allocator, name, runner, now, evidence=evidence)
+            return
+        if quarantine_class(entry.kind) == 'power':
+            entry.reason = refusal
+        else:
+            self.quarantine_unreachable(name, refusal, now, kind='power')
+        self._note_host_still_out(name, self._runner_unavailable[name], now)
 
     async def probe_host(self, name: str, runner: Any) -> RecoveryEvidence | None:
         """The evidence that tracked host *name* has recovered, or None (design D6, task 5290).
 
-        An 'ru' bench answers ``runner.health()`` (``ssh true``), giving
-        ``SSH_HEALTH_PROBE``.  A 'skew' bench answers ``runner.ensure_gate()``
+        A 'power' bench issues no probe of its own and gives
+        ``BATTERY_RECOVERED``: the readmission's battery read is its probe,
+        opening ssh first (task 9050).  An 'ru' bench answers
+        ``runner.health()`` (``ssh true``), giving ``SSH_HEALTH_PROBE``.  A 'skew' bench answers ``runner.ensure_gate()``
         — publish, build or reuse the gate, handshake — giving ``ENSURE_GATE``,
         so a host only comes back once it can run this dispatcher's gate.  A
         sticky bench is never probed: it waits for an operator clear or a
@@ -733,7 +795,10 @@ class HostQuarantine:
         entry = self._runner_unavailable[name]
         if entry.sticky:
             return None
-        if quarantine_class(entry.kind) == 'ru':
+        bench_class = quarantine_class(entry.kind)
+        if bench_class == 'power':
+            return RecoveryEvidence.BATTERY_RECOVERED
+        if bench_class == 'ru':
             return await self._ssh_health_evidence(runner)
         try:
             await runner.ensure_gate(event_store=self._event_store())
