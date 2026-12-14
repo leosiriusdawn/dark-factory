@@ -5,10 +5,12 @@ permit census and durable-tier readers that the deep integration gate, deep
 landing, deep dispatch (γ) and build-chain (β) modules used to carry as clones:
 test_merge_queue_deep_integration_gate.py, test_merge_queue_deep_landing.py,
 test_merge_queue_deep_dispatch.py and test_merge_queue_build_chain.py.
-The live-lane scenes serve the reservation, dispatch and unchained-mark modules.
-Membership is decided by comparing their ASTs, docstrings stripped and the
-worker-module alias normalised: a helper lives here when its consumers' copies
-were one body, or had drifted apart only by accident.
+Membership has two grounds.  A CLONE lives here when its consumers' copies,
+compared as ASTs with docstrings stripped and the worker-module alias
+normalised, were one body or had drifted apart only by accident.  A SCENE
+BUILDER lives here when several deep modules build their scenes through it:
+the batched branch writer (``BranchEdit``/``create_branches``) and the
+live-lane scene the reservation, dispatch and unchained-mark modules drive.
 test_merge_deep_scene_dedup.py guards the single-sourcing.  Greek letters
 (β, γ, δ, η1) and "PRD decision #N" refer to plans/deep-merge-ahead-prd.md.
 
@@ -41,10 +43,10 @@ import json
 import sqlite3
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Generic, Literal, TypedDict, TypeVar
+from typing import Any, Literal, TypedDict
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
@@ -61,7 +63,7 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _merge_queue_harness import finalize_through_gate
-from _orch_helpers import MERGE_RESULT_TIMEOUT, count_git_spawns
+from _orch_helpers import MERGE_RESULT_TIMEOUT
 from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
@@ -207,12 +209,14 @@ def _make_req(
     git_repo: Path,
     *,
     lane: Literal['normal', 'high'] = 'normal',
+    **identity: Any,
 ) -> MergeRequest:
     """Build a minimal MergeRequest with a fresh event-loop future.
 
     CAUTION: builds its future via ``asyncio.get_running_loop()``, so this can
     ONLY be called from inside an async test — never at module/fixture scope.
-    *branch* is the BARE suffix (``'101'``), not the prefixed name.
+    *branch* is the BARE suffix (``'101'``), not the prefixed name; *identity*
+    passes any further MergeRequest field through.
     """
     return MergeRequest(
         task_id=task_id,
@@ -224,6 +228,7 @@ def _make_req(
         config=config,
         result=asyncio.get_running_loop().create_future(),
         lane=lane,
+        **identity,
     )
 
 
@@ -363,7 +368,9 @@ async def create_branches(
     contains; any existing branch raises before anything is written.
     """
     refs = [f'refs/heads/{branch}' for branch in edits]
-    _, listed, _ = await _run(['git', 'for-each-ref', '--format=%(refname)', *refs], cwd=repo)
+    rc, listed, err = await _run(['git', 'for-each-ref', '--format=%(refname)', *refs], cwd=repo)
+    if rc != 0:
+        raise RuntimeError(f'create_branches: for-each-ref {refs} rc={rc}: {err}')
     existing = sorted(set(listed.split()) & set(refs))
     if existing:
         raise RuntimeError(f'create_branches: branches already exist: {existing}')
@@ -1060,7 +1067,8 @@ def _vouching(row: dict) -> tuple[object, object, object]:
 
 
 def _canary_predicate_items_per(
-    merge_verify_data: list[dict], merge_finalized_data: list[dict],
+    merge_verify_data: Sequence[Mapping[str, Any]],
+    merge_finalized_data: Sequence[Mapping[str, Any]],
 ) -> float | None:
     """η1's ``items_per`` statistic, transcribed from the SHIPPED predicate.
 
@@ -1100,17 +1108,17 @@ _LANE_POLL_SECS = 0.005
 
 
 @dataclass
-class _Scene:
+class LiveLaneScene:
     git_ops: GitOps
     config: OrchestratorConfig
     events: EventStore
     lane_releases: list[tuple]
 
 
-def _scene(
+def live_lane_scene(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
     merge_deep: MergeDeepConfig, **overrides: Any,
-) -> _Scene:
+) -> LiveLaneScene:
     """A scene whose batches are pinned at *merge_deep*'s chain cap (at least two),
     unless *overrides* name ``merge_evidence``."""
     repo = seed_repo(tmp_path / 'repo', _LANE_SEED)
@@ -1123,7 +1131,7 @@ def _scene(
         'the operational yaml merged into the scene config: '
         f'{config.merge_deep!r} != {merge_deep!r}'
     )
-    return _Scene(
+    return LiveLaneScene(
         git_ops=GitOps(_LANE_GIT, repo),
         config=config,
         events=EventStore(db_path=tmp_path / 'events.db', run_id='deep-reservation'),
@@ -1131,7 +1139,7 @@ def _scene(
     )
 
 
-def _deep(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepConfig:
+def deep_config(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepConfig:
     """Deep chains switched on by *chain_cap* and bounded at that many items by
     the one-row depth table ``[(0.0, chain_cap)]``."""
     return MergeDeepConfig(
@@ -1140,7 +1148,7 @@ def _deep(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepC
     )
 
 
-async def lane_requests(scene: _Scene, *names: str, **identity: Any) -> dict[str, MergeRequest]:
+async def lane_requests(scene: LiveLaneScene, *names: str, **identity: Any) -> dict[str, MergeRequest]:
     """A request per name, its branch one commit on main adding ``<name>.txt``.
 
     Every request gets a registered worktree at the path ``GitOps.create_worktree``
@@ -1158,22 +1166,11 @@ async def lane_requests(scene: _Scene, *names: str, **identity: Any) -> dict[str
         rc, _, err = await _run(['git', 'worktree', 'add', str(worktree), f'{prefix}{name}'], cwd=repo)
         if rc != 0:
             raise RuntimeError(f'lane_requests: worktree add {name!r} rc={rc}: {err}')
-        requests[name] = MergeRequest(
-            task_id=name,
-            branch=QueuedBranch.parse(name, prefix),
-            worktree=worktree,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=scene.config,
-            result=asyncio.get_running_loop().create_future(),
-            lane='normal',
-            **identity,
-        )
+        requests[name] = _make_req(name, name, scene.config, worktree, **identity)
     return requests
 
 
-async def lane_request(scene: _Scene, name: str, **identity: Any) -> MergeRequest:
+async def lane_request(scene: LiveLaneScene, name: str, **identity: Any) -> MergeRequest:
     """One :func:`lane_requests` request, for a request made mid-scene."""
     return (await lane_requests(scene, name, **identity))[name]
 
@@ -1188,11 +1185,11 @@ def _reservations(lane: MergeLane) -> list[dict[str, Any]]:
     return lane.snapshot()['chain_reservations']
 
 
-async def _landed_task_files(scene: _Scene) -> list[str]:
+async def _landed_task_files(scene: LiveLaneScene) -> list[str]:
     return await landed_task_files(scene.git_ops.project_root)
 
 
-def _verify_events_for(scene: _Scene, task_ids: set[str]) -> list[dict[str, Any]]:
+def _verify_events_for(scene: LiveLaneScene, task_ids: set[str]) -> list[dict[str, Any]]:
     return [
         event for event in scene.events.fetch_events_by_type(EventType.merge_verify)
         if event.get('task_id') in task_ids
@@ -1200,7 +1197,7 @@ def _verify_events_for(scene: _Scene, task_ids: set[str]) -> list[dict[str, Any]
 
 
 @dataclass
-class _Lane:
+class LiveLane:
     lane: MergeLane
     queue: asyncio.Queue[Any]
     clock: FakeClock
@@ -1212,10 +1209,10 @@ class _Lane:
 
 
 @contextlib.asynccontextmanager
-async def _running(
-    scene: _Scene, *, verifier: FakeVerifier, remotes: list[FakeRemoteRunner],
+async def running_live_lane(
+    scene: LiveLaneScene, *, verifier: FakeVerifier, remotes: list[FakeRemoteRunner],
     speculation_depth: int, stop_timeout: float = 60.0, clock: FakeClock | None = None,
-) -> AsyncIterator[_Lane]:
+) -> AsyncIterator[LiveLane]:
     queue: asyncio.Queue[Any] = asyncio.Queue()
     clock = healthy_verify_clock() if clock is None else clock
     lane = make_lane(
@@ -1224,76 +1221,10 @@ async def _running(
         event_store=scene.events, merge_evidence=scene.config.merge_evidence,
     )
     async with running_lane(lane, stop_timeout=stop_timeout) as lane_run:
-        yield _Lane(lane, queue, clock, lane_run)
+        yield LiveLane(lane, queue, clock, lane_run)
 
 
-async def _lane_time_passes(run: _Lane, secs: float) -> None:
+async def _lane_time_passes(run: LiveLane, secs: float) -> None:
     """Let the running lane's loops carry its clock *secs* on."""
     start = run.clock.monotonic()
     await lane_until(lambda: run.clock.monotonic() > start + secs, label=f'{secs}s of lane time')
-
-
-# ── shared scenes ────────────────────────────────────────────────────────────
-
-
-_Outcome = TypeVar('_Outcome')
-
-#: A scene build: ``(scratch_dir, monkeypatch) -> frozen outcome``.
-SceneBuild = Callable[[Path, pytest.MonkeyPatch], Awaitable[_Outcome]]
-
-
-@dataclass(frozen=True)
-class Shared(Generic[_Outcome]):
-    """A memoised build's *outcome*, the git spawns the build made, and whether
-    this get is the one that ran it."""
-
-    outcome: _Outcome
-    build_spawns: int
-    built_here: bool
-
-
-class SharedScenes:
-    """Build each scene once per worker process; its readers get frozen facts,
-    never live scene objects.
-
-    Co-locate a scene's readers with ``pytest.mark.xdist_group(<scene name>)``
-    so ``--dist loadgroup`` builds it once.  The build runs inside the first
-    reader's test, under that test's function-scoped autouse fixtures, with a
-    monkeypatch of its own that is undone before any reader sees the outcome.
-    """
-
-    def __init__(self) -> None:
-        self._built: dict[SceneBuild[Any], tuple[Any, int]] = {}
-
-    async def get(
-        self, build: SceneBuild[_Outcome], tmp_path_factory: pytest.TempPathFactory,
-    ) -> Shared[_Outcome]:
-        if build in self._built:
-            outcome, spawns = self._built[build]
-            return Shared(outcome, spawns, built_here=False)
-        with pytest.MonkeyPatch.context() as mp:
-            spawned = count_git_spawns(mp)
-            outcome = await build(tmp_path_factory.mktemp(build.__name__), mp)
-            spawns = spawned()
-        self._built[build] = (outcome, spawns)
-        return Shared(outcome, spawns, built_here=True)
-
-
-
-@dataclass
-class SpawnCharge:
-    """The git spawns a test is charged for shared builds it read but did not run.
-
-    A reader of a memoised outcome makes no spawns of its own, so a spawn
-    budget charges it the build's count: a blind counting seam still charges 0.
-    """
-
-    spawns: int = 0
-
-    def charged(self, shared: Shared[_Outcome]) -> _Outcome:
-        if not shared.built_here:
-            self.spawns += shared.build_spawns
-        return shared.outcome
-
-
-SHARED_SCENES = SharedScenes()

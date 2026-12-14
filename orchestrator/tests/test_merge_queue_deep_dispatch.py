@@ -61,8 +61,6 @@ from _merge_deep_scene import (
     _placed_facts,
     _record_inflight_verifies,
     _rev_parse,
-    _running,
-    _scene,
     _shared_txt_with,
     _spy_chain_lane_release,
     _spy_post_merge_verify,
@@ -70,7 +68,9 @@ from _merge_deep_scene import (
     _worktree_names,
     create_editing_branches,
     lane_requests,
+    live_lane_scene,
     place_and_build,
+    running_live_lane,
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import queued_in_lane, queued_request_ids
@@ -2418,7 +2418,7 @@ class TestPolicyRow7ARedChainMarksItsMembers:
     async def test_each_member_verifies_alone_and_the_lane_chains_again(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        scene = _scene(
+        scene = live_lane_scene(
             tmp_path, monkeypatch, merge_deep=_row7_deep(), merge_evidence=pinned_batch_size(4),
         )
         reqs = await lane_requests(scene, *'ABCDEFGHI')
@@ -2427,7 +2427,7 @@ class TestPolicyRow7ARedChainMarksItsMembers:
             sequence=[fails(category='test', summary='the 4-chain is red')],
         )
 
-        async with _running(
+        async with running_live_lane(
             scene, verifier=verifier, remotes=[], speculation_depth=2,
             clock=real_paced_verify_clock(),
         ) as run:

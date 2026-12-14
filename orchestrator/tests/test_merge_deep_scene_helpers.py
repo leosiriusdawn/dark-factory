@@ -7,22 +7,24 @@ shifts every consumer at once.  Every read here is a public git read.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import sys
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 from _merge_deep_scene import (
     BranchEdit,
-    SharedScenes,
     _create_branch_editing,
-    _deep,
-    _scene,
     create_branches,
+    deep_config,
     lane_requests,
+    live_lane_scene,
 )
 from _merge_deep_scene import git_repo as git_repo
 from _orch_helpers import count_git_spawns
+from _shared_scenes import Shared, SharedScenes, SpawnCharge, frozen_record
 
 from orchestrator.git_ops import _run
 
@@ -135,7 +137,7 @@ class TestLaneRequests:
     async def test_each_request_carries_a_clean_registered_worktree_of_its_branch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        scene = live_lane_scene(tmp_path, monkeypatch, merge_deep=deep_config())
         repo = scene.git_ops.project_root
         main = await _git(repo, 'rev-parse', 'main')
 
@@ -166,7 +168,7 @@ class TestLaneRequests:
     async def test_n_requests_cost_one_worktree_add_each_plus_one_branch_batch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        scene = live_lane_scene(tmp_path, monkeypatch, merge_deep=deep_config())
         spawns = count_git_spawns(monkeypatch)
         names = tuple('ABCDEF')
         await lane_requests(scene, *names)
@@ -187,11 +189,16 @@ def _counted(build):
     return counted_build, calls
 
 
-async def _three_git_spawns(scratch: Path, mp: pytest.MonkeyPatch) -> object:
+@dataclasses.dataclass(frozen=True)
+class _Fact:
+    value: object
+
+
+async def _three_git_spawns(scratch: Path, mp: pytest.MonkeyPatch) -> _Fact:
     await _git(scratch, 'init', '-q')
     await _git(scratch, 'status', '--porcelain')
     await _git(scratch, 'rev-parse', '--git-dir')
-    return object()
+    return _Fact(scratch)
 
 
 class TestSharedScenes:
@@ -212,14 +219,14 @@ class TestSharedScenes:
     async def test_a_patch_made_through_the_build_monkeypatch_is_undone_on_return(
         self, tmp_path_factory: pytest.TempPathFactory,
     ) -> None:
-        async def patching(scratch: Path, mp: pytest.MonkeyPatch) -> str:
+        async def patching(scratch: Path, mp: pytest.MonkeyPatch) -> _Fact:
             mp.setattr(sys.modules[__name__], '_PATCHED_BY_A_BUILD', 'patched')
             await _git(scratch, 'init', '-q')
-            return _PATCHED_BY_A_BUILD
+            return _Fact(_PATCHED_BY_A_BUILD)
 
         shared = await SharedScenes().get(patching, tmp_path_factory)
 
-        assert shared.outcome == 'patched'
+        assert shared.outcome == _Fact('patched')
         assert _PATCHED_BY_A_BUILD == 'original'
 
     async def test_the_scratch_dir_is_the_factorys_not_the_first_readers(
@@ -246,3 +253,52 @@ class TestSharedScenes:
             with pytest.raises(ValueError, match='the scene broke'):
                 await scenes.get(build, tmp_path_factory)
         assert len(calls) == 2
+
+    @pytest.mark.parametrize('outcome', [
+        pytest.param('a string', id='not-a-dataclass'),
+        pytest.param(_Fact([1]), id='a-list-inside'),
+        pytest.param(_Fact((_Fact({'k': 1}),)), id='a-dict-nested-in-a-tuple'),
+        pytest.param(_Fact(MappingProxyType({'k': [1]})), id='a-list-behind-a-proxy'),
+    ])
+    async def test_an_outcome_a_reader_could_mutate_is_refused_and_not_memoised(
+        self, outcome: object, tmp_path_factory: pytest.TempPathFactory,
+    ) -> None:
+        async def build(scratch: Path, mp: pytest.MonkeyPatch) -> object:
+            return outcome
+
+        scenes = SharedScenes()
+        build, calls = _counted(build)
+        for _ in range(2):
+            with pytest.raises(TypeError):
+                await scenes.get(build, tmp_path_factory)
+        assert len(calls) == 2
+
+    async def test_frozen_records_and_tuples_are_shared(
+        self, tmp_path_factory: pytest.TempPathFactory,
+    ) -> None:
+        fact = _Fact((frozen_record({'rows': [{'k': 1}], 'ids': {'a'}}), frozenset({1})))
+
+        async def build(scratch: Path, mp: pytest.MonkeyPatch) -> _Fact:
+            return fact
+
+        shared = await SharedScenes().get(build, tmp_path_factory)
+
+        assert shared.outcome is fact
+
+
+class TestSpawnCharge:
+    async def test_the_get_that_ran_the_build_is_charged_nothing(self) -> None:
+        charge = SpawnCharge()
+        fact = _Fact('built')
+
+        assert charge.charged(Shared(fact, build_spawns=7, built_here=True)) is fact
+        assert charge.spawns == 0
+
+    async def test_each_reader_get_is_charged_the_build_and_charges_accumulate(self) -> None:
+        charge = SpawnCharge()
+        fact = _Fact('built')
+
+        assert charge.charged(Shared(fact, build_spawns=7, built_here=False)) is fact
+        assert charge.spawns == 7
+        charge.charged(Shared(_Fact('other'), build_spawns=5, built_here=False))
+        assert charge.spawns == 12

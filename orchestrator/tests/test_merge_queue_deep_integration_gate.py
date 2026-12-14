@@ -287,15 +287,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
 from _merge_deep_scene import (
     DEEP_SCENE_SEED,
-    SHARED_SCENES,
     StackedFrontier,
     _abort_hook_at,
     _add_recording_seed_to_repo,
@@ -335,6 +335,7 @@ from _orch_helpers import (
     count_git_spawns,
     spawn_budget_violation,
 )
+from _shared_scenes import SHARED_SCENES, frozen_record
 from shared.task_metadata import RetryLedger
 
 from orchestrator.event_store import EventType
@@ -2234,7 +2235,7 @@ class _Deep16RemoteRound:
     tip_descends_from_head_rc: int
     lane_acquires: tuple[tuple, ...]
     lane_releases: tuple[tuple, ...]
-    verify_rows: tuple[dict, ...]
+    verify_rows: tuple[Mapping[str, Any], ...]
     chain_build_timeout_secs: float
 
 
@@ -2266,7 +2267,7 @@ async def _deep16_remote_round(scratch: Path, mp: pytest.MonkeyPatch) -> _Deep16
         tip_descends_from_head_rc=rc,
         lane_acquires=tuple(scene.lane_acquires),
         lane_releases=tuple(scene.lane_releases),
-        verify_rows=tuple(_verify_rows(scene.db_path)),
+        verify_rows=tuple(frozen_record(row) for row in _verify_rows(scene.db_path)),
         chain_build_timeout_secs=scene.config.merge_deep.chain_build_timeout_secs,
     )
 
@@ -2381,8 +2382,9 @@ class TestDeepScaleBuild:
 #       verify are handed the SAME merge-verify cold budget; deep chaining
 #       does not silently reprice the verify in either direction.
 #   (b) MARGIN  — the build that produces that tree finishes inside its own
-#       (much smaller) deadline with orders of magnitude to spare, and stamps
-#       what it cost where η1's build-time reader can find it.
+#       (much smaller) deadline, pinned by its git spawns per link rather
+#       than by wall clock, and stamps what it cost where η1's build-time
+#       reader can find it.
 #   (c) CLEAN TIMEOUT — when a deep tip verify DOES time out, it degrades
 #       through the EXISTING timeout path and no new one: the loop-breaker
 #       counter advances, nothing lands, no blocked outcome is rendered for
@@ -2529,11 +2531,15 @@ class TestRow11TimeoutMargin:
             f'a real build must stamp a positive integer build_ms, got '
             f'{round_.build_ms!r}'
         )
+        assert round_.build_spawns > 0, (
+            'the 15-link build counted NO git spawns, so the per-link bound below '
+            'checks nothing: the counting seam around build_chain has gone blind'
+        )
         bound = len(round_.links) * _CHAIN_BUILD_SPAWNS_PER_LINK
         assert round_.build_spawns <= bound, (
-            f'a 15-link build made {round_.build_spawns} git spawns, over the linear '
-            f'bound {bound} ({_CHAIN_BUILD_SPAWNS_PER_LINK} per link) — the build '
-            f'went superlinear in depth and the margin this row asserts is going'
+            f'a 15-link build made {round_.build_spawns} git spawns: its per-link '
+            f'cost rose above {_CHAIN_BUILD_SPAWNS_PER_LINK} (bound {bound}). '
+            f'Re-measure it; superlinear growth in depth is the regression this guards'
         )
 
     @_DEEP16_REMOTE_ROUND
