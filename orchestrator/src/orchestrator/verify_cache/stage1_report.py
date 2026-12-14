@@ -707,7 +707,7 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
             'failed_unobserved_too': _unobserved_too(SectionState.COULD_NOT_READ, 0),
             'table_4': failed,
             **dict.fromkeys(
-                (*FIGURE_SECTION_NAMES, *AWAITING_PRODUCER_SECTIONS),
+                (*FIGURE_SECTION_NAMES, OBSERVING_COST_SECTION),
                 SectionRecord(SectionState.COULD_NOT_READ, 0, None, None),
             ),
         }
@@ -753,6 +753,7 @@ def _same_key_name(variant: KeyVariant, kind: SampleKind) -> str:
 
 FIGURE_SECTION_NAMES = (
     *(_key_held_name(variant) for variant in KeyVariant),
+    *(_key_held_by_reason_name(variant) for variant in KeyVariant),
     *(_same_key_name(variant, kind) for variant in KeyVariant for kind in SampleKind),
     'blocked_at_load',
     'load_records',
@@ -760,13 +761,22 @@ FIGURE_SECTION_NAMES = (
 )
 """The run record's figure sections besides table_4, by name."""
 
+REPORT_SECTION_NAMES = (
+    'table_1',
+    'table_2',
+    'table_3',
+    'failed_unobserved_too',
+    'table_4',
+    *FIGURE_SECTION_NAMES,
+    OBSERVING_COST_SECTION,
+)
+"""Every section a run record holds, whatever the run could read; the reader refuses a record with any other set."""
+
 
 def _figure_sections(figures: Figures | FiguresNotMeasured) -> dict[str, SectionRecord]:
     """Table 4 and each figure: its state and the rows it prints; the figures' own lines carry their measures."""
-    by_reason_names = tuple(_key_held_by_reason_name(variant) for variant in KeyVariant)
     if isinstance(figures, FiguresNotMeasured):
-        names = ('table_4', *FIGURE_SECTION_NAMES, *by_reason_names)
-        return dict.fromkeys(names, SectionRecord(figures.state, 0, None, None))
+        return dict.fromkeys(('table_4', *FIGURE_SECTION_NAMES), SectionRecord(figures.state, 0, None, None))
     named: dict[str, object] = {
         'table_4': figures.widest_key_table,
         **{_key_held_name(variant): figure for variant, figure in figures.key_held.items()},
@@ -892,6 +902,7 @@ def _decode_report_record(record: object) -> NewestReport:
     if at.tzinfo is None:
         raise ValueError(f'at {record["at"]!r} carries no offset')
     sections = _typed(record['sections'], dict, 'sections')
+    _check_section_names(sections)
     return NewestReport(
         at=at,
         run_id=_typed(record['run_id'], str, 'run_id'),
@@ -901,6 +912,13 @@ def _decode_report_record(record: object) -> NewestReport:
         },
         filing=_decode_filing(_typed(record['filing'], dict, 'filing')),
     )
+
+
+def _check_section_names(sections: Mapping[object, object]) -> None:
+    missing = [name for name in REPORT_SECTION_NAMES if name not in sections]
+    unexpected = [name for name in sections if name not in REPORT_SECTION_NAMES]
+    if missing or unexpected:
+        raise ValueError(f'the sections lack {missing} and hold unexpected {unexpected}')
 
 
 def _decode_filing(filing: dict[str, object]) -> FilingSummary:

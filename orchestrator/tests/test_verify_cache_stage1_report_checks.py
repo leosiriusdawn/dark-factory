@@ -45,7 +45,7 @@ from orchestrator.verify_cache.stage1.capstone_anchor import (
 )
 from orchestrator.verify_cache.stage1_report import (
     AWAITING_PRODUCER_SECTIONS,
-    FIGURE_SECTION_NAMES,
+    REPORT_SECTION_NAMES,
     FilingAttempted,
     FilingInterrupted,
     FilingNotAttempted,
@@ -71,8 +71,6 @@ from orchestrator.verify_cache.stage1_states import SectionState
 pytestmark = pytest.mark.medium
 
 RAN_AT = datetime(2026, 12, 14, 6, 0, tzinfo=UTC)
-R1_NAMES = ('table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4')
-EVERY_SECTION = (*R1_NAMES, *FIGURE_SECTION_NAMES, *AWAITING_PRODUCER_SECTIONS)
 NOTHING_FILED = Filed((), server_answered=True, lookup_failure=None, submitted=0)
 ATTEMPTED_NOTHING = FilingAttempted(NOTHING_FILED)
 
@@ -104,7 +102,7 @@ def _write_report(
         default = SectionState.NO_PRODUCER if name in AWAITING_PRODUCER_SECTIONS else SectionState.MEASURED
         return states.get(name, default)
 
-    sections = {name: SectionRecord(state_of(name), 0, None, None) for name in EVERY_SECTION}
+    sections = {name: SectionRecord(state_of(name), 0, None, None) for name in REPORT_SECTION_NAMES}
     ReportRunRecord(
         at=RAN_AT,
         run_id='verify-cache-report-1',
@@ -293,12 +291,12 @@ class TestReportCheckNotYet:
     async def test_a_long_list_of_unmeasured_sections_is_shortened_and_counted_to_fit_the_note(
         self, repo: FixtureRepo, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _write_report(repo.checkout, dict.fromkeys(EVERY_SECTION, SectionState.INPUT_UNREADABLE))
+        _write_report(repo.checkout, dict.fromkeys(REPORT_SECTION_NAMES, SectionState.INPUT_UNREADABLE))
         await _answered_attempt(repo.checkout)
         note = self._not_yet(repo.checkout, ReportCondition.SECTIONS_MEASURED, capsys)
         assert note['more'] > 0
-        assert len(note['unmeasured']) + note['more'] == len(EVERY_SECTION)
-        assert note['unmeasured'] == list(EVERY_SECTION[: len(note['unmeasured'])])
+        assert len(note['unmeasured']) + note['more'] == len(REPORT_SECTION_NAMES)
+        assert note['unmeasured'] == list(REPORT_SECTION_NAMES[: len(note['unmeasured'])])
 
 
 class TestReportCheckUnreadable:

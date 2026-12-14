@@ -119,6 +119,8 @@ from orchestrator.verify_cache.stage1_figures import (
 from orchestrator.verify_cache.stage1_report import (
     AWAITING_PRODUCER_SECTIONS,
     EXIT_COULD_NOT_READ,
+    FIGURE_SECTION_NAMES,
+    REPORT_SECTION_NAMES,
     FilingAttempted,
     FilingInterrupted,
     FilingKind,
@@ -1509,6 +1511,13 @@ class TestRecordFormat4:
     def test_the_sections_allowed_to_await_their_producer_are_the_r3_sections(self) -> None:
         assert set(AWAITING_PRODUCER_SECTIONS) == set(R3_SECTIONS)
 
+    def test_the_figure_sections_name_every_figure_section_split_by_run_reason_included(self) -> None:
+        assert set(FIGURE_SECTION_NAMES) == {*FIGURE_SECTIONS, *BY_REASON_SECTIONS}
+
+    def test_the_record_s_section_names_are_every_section_each_once(self) -> None:
+        assert len(REPORT_SECTION_NAMES) == len(set(REPORT_SECTION_NAMES))
+        assert set(REPORT_SECTION_NAMES) == {*R1_SECTIONS, *FIGURE_SECTIONS, *R3_SECTIONS}
+
     @pytest.mark.parametrize(
         ('filing', 'kind'),
         [
@@ -1584,3 +1593,22 @@ class TestReadReportRecord:
         record['sections']['table_1']['state'] = 'perhaps'
         path.write_text(json.dumps(record))
         assert isinstance(read_report_record(layout.checkout), ReportRecordUnreadable)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('edit', ['missing', 'unexpected'])
+    async def test_a_record_without_exactly_the_writer_s_sections_reads_as_unreadable_naming_them(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str], edit: str,
+    ) -> None:
+        await _report(layout, server_url, capsys)
+        path = report_record_path(layout.checkout)
+        record = json.loads(path.read_text())
+        if edit == 'missing':
+            name = BY_REASON_SECTIONS[0]
+            del record['sections'][name]
+        else:
+            name = 'table_9'
+            record['sections'][name] = record['sections']['table_1']
+        path.write_text(json.dumps(record))
+        unreadable = read_report_record(layout.checkout)
+        assert isinstance(unreadable, ReportRecordUnreadable), unreadable
+        assert name in unreadable.reason
