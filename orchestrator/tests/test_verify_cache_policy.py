@@ -188,7 +188,7 @@ class TestDecideAgainstAShippedView:
 
 _CLEAN_TEST_LEG = policy.LegResult(
     leg=Leg.TEST, rc=0, timed_out=False, trivial=False, flake_suppressed=False,
-    junit_tests=5, collected=5, never_cache=False,
+    reported_tests=5, selected_tests=5, never_cache=False,
 )
 _TASK_LOG = VerifyCacheConfig(task_mode=CacheMode.LOG)
 
@@ -198,7 +198,15 @@ class TestAdmissible:
         admission = policy.admissible(_TASK_LOG, 'task', _CLEAN_TEST_LEG)
 
         assert admission.admitted is True
-        assert admission.reason
+        assert 'reported 5 of 5 selected tests' in admission.reason
+
+    def test_a_test_leg_that_reported_fewer_tests_than_it_selected_is_refused_naming_both(self):
+        short = dataclasses.replace(_CLEAN_TEST_LEG, reported_tests=3, selected_tests=5)
+
+        admission = policy.admissible(_TASK_LOG, 'task', short)
+
+        assert admission.admitted is False
+        assert 'reported 3 tests but selected 5' in admission.reason
 
     def test_an_off_role_records_nothing(self):
         admission = policy.admissible(_TASK_LOG, 'merge', _CLEAN_TEST_LEG)
@@ -212,10 +220,10 @@ class TestAdmissible:
         ({'rc': 1}, ('1',)),
         ({'timed_out': True}, ('timed out',)),
         ({'flake_suppressed': True}, ('flake',)),
-        ({'junit_tests': 3}, ('3', '5')),
-        ({'junit_tests': 7}, ('7', '5')),
-        ({'junit_tests': None}, ('None',)),
-        ({'collected': None}, ('None',)),
+        ({'reported_tests': 3}, ('3', '5')),
+        ({'reported_tests': 7}, ('7', '5')),
+        ({'reported_tests': None}, ('None',)),
+        ({'selected_tests': None}, ('None',)),
     ])
     def test_a_leg_that_is_not_a_clean_green_is_refused_naming_why(self, changed, named):
         admission = policy.admissible(_TASK_LOG, 'task', dataclasses.replace(_CLEAN_TEST_LEG, **changed))
@@ -225,6 +233,6 @@ class TestAdmissible:
             assert word in admission.reason
 
     def test_a_lint_leg_needs_no_junit_counts(self):
-        lint = dataclasses.replace(_CLEAN_TEST_LEG, leg=Leg.LINT, junit_tests=None, collected=None)
+        lint = dataclasses.replace(_CLEAN_TEST_LEG, leg=Leg.LINT, reported_tests=None, selected_tests=None)
 
         assert policy.admissible(_TASK_LOG, 'task', lint).admitted is True

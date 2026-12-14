@@ -58,7 +58,7 @@ def clean_leg(leg: Leg, **overrides: Any) -> LegResult:
     """A leg every admission rule admits, but for *overrides*."""
     fields: dict[str, Any] = {
         'leg': leg, 'rc': 0, 'timed_out': False, 'trivial': False, 'flake_suppressed': False,
-        'junit_tests': 2 if leg is Leg.TEST else None, 'collected': 2 if leg is Leg.TEST else None,
+        'reported_tests': 2 if leg is Leg.TEST else None, 'selected_tests': 2 if leg is Leg.TEST else None,
         'never_cache': False, **overrides,
     }
     return LegResult(**fields)

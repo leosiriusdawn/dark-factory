@@ -81,7 +81,7 @@ class TestRecordGreens:
             LegRun('module:alpha:test', clean_leg(Leg.TEST)),
             LegRun('module:alpha:lint', clean_leg(Leg.LINT, rc=1)),
             LegRun('module:alpha:type', clean_leg(Leg.TYPE, timed_out=True)),
-            LegRun('module:beta:test', clean_leg(Leg.TEST, collected=3)),
+            LegRun('module:beta:test', clean_leg(Leg.TEST, selected_tests=3)),
         )
         ran = (ran_unit(unit_ids[0]), ran_unit(unit_ids[1], 1), ran_unit(unit_ids[2]), ran_unit(unit_ids[3]))
         _units, record = replay.settle(ran, legs)

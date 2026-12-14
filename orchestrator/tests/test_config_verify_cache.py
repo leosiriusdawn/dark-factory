@@ -99,7 +99,7 @@ class TestEnvForcesOff:
         view = registry.RegistryView({(key.unit_id, key.key): entry}, registry.PolicyState())
         clean_green = policy.LegResult(
             leg=Leg.TEST, rc=0, timed_out=False, trivial=False, flake_suppressed=False,
-            junit_tests=3, collected=3, never_cache=False,
+            reported_tests=3, selected_tests=3, never_cache=False,
         )
         assert policy.decide(_BOTH_ON, 'merge', key, view, never_cache=False, now=now).decision is policy.Decision.HIT
 

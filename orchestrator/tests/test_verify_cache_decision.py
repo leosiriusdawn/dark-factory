@@ -352,7 +352,7 @@ class TestFanOutSeam:
 
         test_unit = module_leg_name(None, Leg.TEST)
         assert outcome.recorded == ()
-        assert f'refused [{test_unit}: test counts unknown: junit_tests=None collected=None]' in outcome.reason
+        assert f'refused [{test_unit}: test counts unknown: reported_tests=None selected_tests=None]' in outcome.reason
         assert f'tree: units neither admitted nor replayed: {test_unit}' in outcome.reason
 
     @pytest.mark.usefixtures('seam')

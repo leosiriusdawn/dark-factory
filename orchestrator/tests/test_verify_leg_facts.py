@@ -41,7 +41,7 @@ def pytest_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _leg(leg: Leg = Leg.TEST, *, rc: int = 0) -> LegResult:
     return LegResult(
         leg=leg, rc=rc, timed_out=False, trivial=False, flake_suppressed=False,
-        junit_tests=None, collected=None, never_cache=False,
+        reported_tests=None, selected_tests=None, never_cache=False,
     )
 
 
@@ -141,11 +141,11 @@ class TestLegFacts:
         assert record.legs == (
             LegRun('module:alpha:test', LegResult(
                 leg=Leg.TEST, rc=0, timed_out=False, trivial=False, flake_suppressed=False,
-                junit_tests=None, collected=None, never_cache=True,
+                reported_tests=None, selected_tests=None, never_cache=True,
             )),
             LegRun('module:alpha:lint', LegResult(
                 leg=Leg.LINT, rc=1, timed_out=False, trivial=False, flake_suppressed=False,
-                junit_tests=None, collected=None, never_cache=True,
+                reported_tests=None, selected_tests=None, never_cache=True,
             )),
         )
 
@@ -175,7 +175,7 @@ class TestLegFacts:
         assert result.passed, result.test_output
         assert result.cache_record is not None
         (test_leg,) = result.cache_record.legs
-        assert (test_leg.leg.junit_tests, test_leg.leg.collected) == (2, 2)
+        assert (test_leg.leg.reported_tests, test_leg.leg.selected_tests) == (2, 2)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('beta_recorded', [True, False])
