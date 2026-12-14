@@ -142,9 +142,9 @@ function MemoryEvalVerdict({ entry, onOpenEscalation }) {
 }
 
 // ── One metric: its own row, then one row per item verdict ──
-function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
+function MemoryEvalMetricRow({ metric, runStamps, onOpenEscalation }) {
   const m = metric;
-  const trend = m.trend || { labels: [], values: [] };
+  const trend = m.trend || { values: [] };
   const Chart = ME_CHART_BY_TAG[chartForKind(m.kind)] || null;
   // `gaps` counts the runs this metric has NO USABLE SAMPLE for, which is two
   // kinds of thing at once, and every sentence below has to be true of both:
@@ -175,19 +175,19 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
   //
   // `points` is the ONE series count in this row — the chart gate, the gap
   // disclosure and the footer all read it.  Measuring the state from
-  // trend.values and the footer from trend.labels would let a payload where
-  // they disagree render the contradictory pair "no runs yet" next to "N pts",
+  // trend.values and the footer from the eval's run_stamps would let a payload
+  // where they disagree render the contradictory pair "no runs yet" next to "N pts",
   // which is exactly the reads-as-a-bug outcome the no-runs state was added to
   // prevent, one line further down.
-  const labels = trend.labels || [];
   const points = (trend.values || []).length;
-  // labels and values are PARALLEL arrays — one entry per run, both built from
-  // the same `runs` list server-side (memory_evals.py:955,993).  A payload
-  // where they disagree cannot be reconciled here: neither length is more
-  // authoritative, the chart would be drawn against a `span` title derived from
-  // the other array, and the gap message would print "1 of 0 runs".  It gets
-  // its own named state rather than a silently-picked winner.
-  const seriesMismatch = labels.length !== points;
+  // The eval's run_stamps and this metric's values are index-aligned — one
+  // entry per run, both built from one runs list server-side
+  // (memory_evals.py::_build_eval, ::_metric_fields).  A payload where they
+  // disagree cannot be reconciled here: neither length is more authoritative,
+  // the chart would be drawn against a `span` title derived from the other
+  // array, and the gap message would print "1 of 0 runs".  It gets its own
+  // named state rather than a silently-picked winner.
+  const seriesMismatch = runStamps.length !== points;
   // A holed series IS drawn (task 3490).  charts.jsx delegates its scale and
   // path math to spark_path.js, which excludes non-finite samples from the
   // extrema, keeps index-based x positions so the axis does not shift under a
@@ -215,8 +215,8 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
   // into a ratio.
   const plotted = points - gaps;
   const plottable = Chart && plotted > 0 && !seriesMismatch;
-  const span = labels.length
-    ? `${labels[0]} → ${labels[labels.length - 1]}`
+  const span = runStamps.length
+    ? `${runStamps[0]} → ${runStamps[runStamps.length - 1]}`
     : 'no runs';
   // `own` judges the metric as a whole and renders in this row; each of
   // `items` judges one tripwire item and gets a row of its own below.
@@ -260,9 +260,10 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
                 (task 3490).
               * unknown kind — a RENDERING gap; the payload passes the value
                 through verbatim and files an `unknown_kind` issue for it.
-              * length disagreement — a MALFORMED payload: labels and values are
-                parallel arrays, so nothing else this cell could say about the
-                series would be trustworthy. Named, never silently reconciled
+              * length disagreement — a MALFORMED payload: the eval's
+                run_stamps and this metric's values are index-aligned, so
+                nothing else this cell could say about the series would be
+                trustworthy. Named, never silently reconciled
                 by picking one length over the other.
               * no runs — the metric simply has NOT BEEN MEASURED yet.
               * not one usable sample — the metric HAS run, but no run came
@@ -283,7 +284,7 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
         {plottable
           ? (
             /* The title accounts for the BREAKS in the drawn line, where they
-               appear. `span` (the labels-derived first→last range) is what it
+               appear. `span` (the run_stamps-derived first→last range) is what it
                says on its own; a holed series adds how many of those runs
                produced no USABLE sample, so the discontinuities are explained
                on hover rather than left to read as a rendering fault. "Usable"
@@ -316,7 +317,7 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
                   style={{ fontSize: 10, color: 'var(--fg-3)' }}
                   data-testid="memory-eval-trend-mismatch"
                 >
-                  no chart — {labels.length} run labels but {points} samples
+                  no chart — {runStamps.length} run labels but {points} samples
                 </span>
               )
               : points === 0
@@ -349,7 +350,7 @@ function MemoryEvalMetricRow({ metric, onOpenEscalation }) {
                   )
                   : null}
         {/* Footer count reads `points`, the SAME local the states above are
-            derived from — never the labels array's own length, which would
+            derived from — never the run_stamps array's own length, which would
             contradict the no-runs state whenever the two arrays disagree.
 
             The footer states COUNTS, not verdicts about the chart. The states
@@ -606,6 +607,7 @@ function MemoryEvalCard({ ev, onOpenEscalation }) {
               <MemoryEvalMetricRow
                 key={m.metric_id}
                 metric={m}
+                runStamps={ev.run_stamps || []}
                 onOpenEscalation={onOpenEscalation}
               />
             ))}
