@@ -151,7 +151,8 @@ class TestGraphHits:
         assert hit.declared_links == ()
         assert hit.entities == ['Task 9', 'Redis']
         assert not results.degraded
-        assert results.declared_links_unavailable.startswith(UNREADABLE), results.declared_links_unavailable
+        reason = results.declared_links_unavailable
+        assert reason is not None and reason.startswith(UNREADABLE), reason
 
     @pytest.mark.asyncio
     async def test_a_corrupt_registry_file_leaves_the_hits_and_names_the_fault(self, mock_config, tmp_path):
@@ -168,7 +169,8 @@ class TestGraphHits:
 
         [hit] = results
         assert (hit.declared_links, hit.entities) == ((), ['Task 9', 'Redis'])
-        assert results.declared_links_unavailable.startswith(UNREADABLE), results.declared_links_unavailable
+        reason = results.declared_links_unavailable
+        assert reason is not None and reason.startswith(UNREADABLE), reason
 
     @pytest.mark.asyncio
     async def test_declared_links_never_reach_a_results_wire_shape(self, mock_config, registry):

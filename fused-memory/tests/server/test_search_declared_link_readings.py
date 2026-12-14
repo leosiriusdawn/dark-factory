@@ -96,9 +96,9 @@ class TestB9ADeclaredFixReadsLive:
         assert _entry(before, task_id)['links'] == [{**fix, 'reading': 'fix not landed'}]
         assert _entry(after, task_id)['links'] == [{**fix, 'reading': 'fix landed'}]
         assert [r['content'] for r in after['results']] == [r['content'] for r in before['results']]
-        rendered = render_live_task_status(
-            reported_task_facts(after), project_id=PROJECT, own_task_id=None,
-        )
+        facts = reported_task_facts(after)
+        assert facts is not None
+        rendered = render_live_task_status(facts, project_id=PROJECT, own_task_id=None)
         assert '(declared fix: fix landed)' in rendered, rendered
         first_search, _ = await _search_rows(journal)
         assert first_search['readings'] == {'fix not landed': 1}

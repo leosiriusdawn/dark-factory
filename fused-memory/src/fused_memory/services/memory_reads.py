@@ -394,7 +394,7 @@ class MemoryReads:
         causation_id: str | None = None,
         include_planned: bool = False,
         anchor_topics: bool = True,
-    ) -> list[MemoryResult]:
+    ) -> SearchResults:
         """Search the routed stores concurrently and fuse their hits by rank.
 
         ``include_planned=False`` drops edges and memories from planning episodes;
