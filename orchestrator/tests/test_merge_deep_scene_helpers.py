@@ -194,6 +194,11 @@ class _Fact:
     value: object
 
 
+@dataclasses.dataclass
+class _Unfrozen:
+    value: object
+
+
 async def _three_git_spawns(scratch: Path, mp: pytest.MonkeyPatch) -> _Fact:
     await _git(scratch, 'init', '-q')
     await _git(scratch, 'status', '--porcelain')
@@ -259,6 +264,8 @@ class TestSharedScenes:
         pytest.param(_Fact([1]), id='a-list-inside'),
         pytest.param(_Fact((_Fact({'k': 1}),)), id='a-dict-nested-in-a-tuple'),
         pytest.param(_Fact(MappingProxyType({'k': [1]})), id='a-list-behind-a-proxy'),
+        pytest.param(_Unfrozen(1), id='an-unfrozen-dataclass'),
+        pytest.param(_Fact(_Unfrozen(1)), id='an-unfrozen-dataclass-inside'),
     ])
     async def test_an_outcome_a_reader_could_mutate_is_refused_and_not_memoised(
         self, outcome: object, tmp_path_factory: pytest.TempPathFactory,
