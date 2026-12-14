@@ -354,8 +354,8 @@ class TestFanOutSeam:
             evidence=VerifyEvidenceRef(41, 'r', 'sha-first', True),
         )
 
-        recorded = {entry.unit_id for entry in outcome.recorded}
-        assert {module_leg_name(None, Leg.TEST), TREE_UNIT_ID} <= recorded, outcome.reason
+        assert {entry.unit_id for entry in outcome.recorded} == {TREE_UNIT_ID}, outcome.reason
+        assert 'refused []' in outcome.reason
         assert 'tree: a passing verdict whose every unit was admitted or replayed' in outcome.reason
 
     @pytest.mark.usefixtures('seam')

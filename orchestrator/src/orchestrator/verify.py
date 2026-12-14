@@ -139,6 +139,12 @@ from orchestrator.verify_admission_record import (
     plan_request,
 )
 from orchestrator.verify_cache import per_test
+from orchestrator.verify_cache.attested_counts import (
+    TEST_COUNTS_ENV,
+    AttestedCounts,
+    attestation_path,
+    read_attestation,
+)
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
 from orchestrator.verify_cache.per_test import PerTestDecisions
 from orchestrator.verify_cache.policy import LegResult
@@ -3833,9 +3839,10 @@ def _clear_junit_report(junit_path: Path) -> None:
 
     The sibling collection map goes with it, so a run that writes no map (mode
     off, or a crash) never leaves a predecessor's map beside a fresh junit, to
-    be archived as this run's.
+    be archived as this run's. So does the leg's test-count attestation, never
+    to be read as this run's counts (verify_cache/attested_counts.py).
     """
-    for path in (junit_path, collection_map_path(junit_path)):
+    for path in (junit_path, collection_map_path(junit_path), attestation_path(junit_path)):
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
@@ -8982,8 +8989,12 @@ async def run_verification(
             # re-run — so clearing here is once per pytest run, which is the
             # granularity the report's ownership actually has.
             _clear_junit_report(junit.leg_path)
+            uninstrumented = cmd
             cmd = _with_junitxml_str(cmd, str(junit.leg_path))
             assert cmd is not None  # None only when the input is None; guarded above
+            if in_verify_cache and cmd is uninstrumented:
+                # Not pytest: the leg may attest its counts (verify_cache/attested_counts.py).
+                leg_env = {**leg_env, TEST_COUNTS_ENV: str(attestation_path(junit.leg_path))}
         # After the junitxml injection and before the `-n` cap and the
         # governance wrap, for the same opaque-after-governance reason.
         if inject_defect_plugin and chain_segments is None:
@@ -9750,6 +9761,10 @@ async def run_verification(
     owned_reports = junit.reports_to_archive(attempt.test.segments)
     if junit.kind == 'cost' and in_verify_cache:
         junit_testcases = await _junit_testcases_of(owned_reports)
+    attested = (
+        await asyncio.to_thread(read_attestation, attestation_path(junit.leg_path))
+        if in_verify_cache and junit.leg_path is not None else None
+    )
     # The report dies with its worktree; the LOG archival above is gated on
     # `not passed`, this deliberately is not. The gzip runs off the event
     # loop, which also carries the scheduler, the MCP server and the merge
@@ -9806,7 +9821,7 @@ async def run_verification(
         ),
         cache_record=CacheRecord(
             role=role, modes=config.verify_cache,
-            legs=_leg_runs(attempt.checks, module_config, junit_testcases=junit_testcases),
+            legs=_leg_runs(attempt.checks, module_config, junit_testcases=junit_testcases, attested=attested),
         ) if in_verify_cache else None,
         junit_reports=tuple(
             JunitReportRef(report, module_prefix, segment_label) for report, segment_label in owned_reports
@@ -9857,23 +9872,38 @@ async def _junit_testcases_of(reports: list[tuple[Path, str | None]]) -> int | N
 
 
 def _leg_runs(
-    checks: Iterable[CheckRun], module_config: ModuleConfig | None, *, junit_testcases: int | None,
+    checks: Iterable[CheckRun], module_config: ModuleConfig | None, *,
+    junit_testcases: int | None, attested: AttestedCounts | None,
 ) -> tuple[LegRun, ...]:
-    """What each check that ran says about recording its green (verify_cache/policy.py::LegResult)."""
+    """What each check that ran says about recording its green (verify_cache/policy.py::LegResult).
+
+    The test leg's counts come from one source: its attestation when it wrote
+    one, else its junit testcases and pytest's own tally.
+    """
     never_cache = module_config is not None and module_config.verify_cache == 'never'
     prefix = module_config.prefix if module_config is not None else None
-    return tuple(
-        LegRun(verify_evidence.module_leg_name(prefix, check.label), LegResult(
+    runs: list[LegRun] = []
+    for check in checks:
+        if check.cmd is None:
+            continue
+        reported, selected = _test_counts(check, junit_testcases=junit_testcases, attested=attested)
+        runs.append(LegRun(verify_evidence.module_leg_name(prefix, check.label), LegResult(
             leg=verify_evidence.Leg(check.label), rc=check.rc, timed_out=check.timed_out,
             trivial=False, flake_suppressed=False, never_cache=never_cache,
-            reported_tests=junit_testcases if check.label == verify_evidence.Leg.TEST else None,
-            selected_tests=(
-                pytest_reported_when_complete(check.output)
-                if check.label == verify_evidence.Leg.TEST else None
-            ),
-        ))
-        for check in checks if check.cmd is not None
-    )
+            reported_tests=reported, selected_tests=selected,
+        )))
+    return tuple(runs)
+
+
+def _test_counts(
+    check: CheckRun, *, junit_testcases: int | None, attested: AttestedCounts | None,
+) -> tuple[int | None, int | None]:
+    """*check*'s (reported, selected) test counts; (None, None) for a lint or type leg."""
+    if check.label != verify_evidence.Leg.TEST:
+        return None, None
+    if attested is not None:
+        return attested.reported, attested.selected
+    return junit_testcases, pytest_reported_when_complete(check.output)
 
 
 def _aggregate_failing_ids_by_module(
