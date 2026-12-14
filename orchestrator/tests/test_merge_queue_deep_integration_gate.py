@@ -314,6 +314,7 @@ from _merge_deep_scene import (
     _spy_advance_main,
     _spy_chain_lane_release,
     _StubRemoteAllocator,
+    create_editing_branches,
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import lanes_by_task, queued_in_lane
@@ -2099,9 +2100,10 @@ async def _make_gate_scene(
     git_ops = _make_git_ops(repo, size=2)
     config = _make_config(repo, chain_cap=chain_cap)
     content = branch_content or {}
-    for tid in (*heads, *followers):
-        filename, body = content.get(tid, (f'f{tid}.txt', f'edit-{tid}\n'))
-        await _create_branch_editing(repo, f'task/{tid}', filename, body)
+    await create_editing_branches(repo, [
+        (f'task/{tid}', *content.get(tid, (f'f{tid}.txt', f'edit-{tid}\n')))
+        for tid in (*heads, *followers)
+    ])
     db_path = tmp_path / db_name
     store = EventStore(db_path, f'run-{db_name}')
     # The scoped verdict is stated through the INJECTED port, so the seam has

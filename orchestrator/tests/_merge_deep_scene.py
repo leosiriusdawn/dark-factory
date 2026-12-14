@@ -41,7 +41,7 @@ import json
 import sqlite3
 import tempfile
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -345,6 +345,11 @@ class BranchEdit:
     content: str
     message: str
 
+    @classmethod
+    def editing(cls, branch: str, filename: str, content: str) -> BranchEdit:
+        """The edit :func:`_create_branch_editing` commits, message included."""
+        return cls(filename, content, f'Edit {filename} in {branch}')
+
 
 async def create_branches(
     repo: Path, edits: Mapping[str, BranchEdit], *, base: str = 'main',
@@ -381,6 +386,17 @@ async def create_branches(
     return {branch: marks[f':{mark}'] for mark, branch in enumerate(edits, start=1)}
 
 
+async def create_editing_branches(
+    repo: Path, edits: Iterable[tuple[str, str, str]], *, base: str = 'main',
+) -> dict[str, str]:
+    """:func:`create_branches` over ``(branch, filename, content)`` triples, each
+    committed as :meth:`BranchEdit.editing` writes it."""
+    return await create_branches(
+        repo, {branch: BranchEdit.editing(branch, fn, body) for branch, fn, body in edits},
+        base=base,
+    )
+
+
 async def _create_branch_editing(
     repo: Path,
     branch_name: str,
@@ -394,8 +410,7 @@ async def _create_branch_editing(
     ``_make_req`` takes the bare suffix (``'101'``).  Ends with *base_branch*
     checked out.
     """
-    edit = BranchEdit(filename, content, f'Edit {filename} in {branch_name}')
-    shas = await create_branches(repo, {branch_name: edit}, base='HEAD')
+    shas = await create_editing_branches(repo, [(branch_name, filename, content)], base='HEAD')
     await _run(['git', 'checkout', base_branch], cwd=repo)
     return shas[branch_name]
 

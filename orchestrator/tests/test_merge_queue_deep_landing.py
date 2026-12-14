@@ -74,7 +74,6 @@ from _merge_deep_scene import (
     _abort_hook_at,
     _canary_predicate_items_per,
     _CapturingEventStore,
-    _create_branch_editing,
     _drain_residue,
     _ephemeral_merge_wt,
     _event_rows,
@@ -96,6 +95,7 @@ from _merge_deep_scene import (
     _spy_advance_main,
     _spy_chain_lane_release,
     _vouching,
+    create_editing_branches,
     place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
@@ -641,9 +641,10 @@ class TestTipPassAdoptionSignal:
         """
         git_ops = _make_git_ops(git_repo, size=2)
         config = _make_config(git_repo, chain_cap=6)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for tid, fn in (('102', 'b.txt'), ('103', 'c.txt')):
-            await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
+        await create_editing_branches(git_repo, [
+            ('task/101', 'a.txt', 'edit-101\n'),
+            *((f'task/{tid}', fn, f'edit-{tid}\n') for tid, fn in (('102', 'b.txt'), ('103', 'c.txt'))),
+        ])
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         store = _CapturingEventStore()
         worker = _make_worker(
@@ -845,6 +846,16 @@ shared.txt line 5), not with the head, is what makes that hazard real here.
 """
 
 
+#: The five prefix branches: 102 and 105 both edit ``shared.txt`` line 5.
+_PREFIX_SCENE_BRANCHES = (
+    ('task/101', 'a.txt', 'edit-101\n'),
+    ('task/102', 'shared.txt', _shared_txt_with(5, 'from-102')),
+    ('task/103', 'c.txt', 'edit-103\n'),
+    ('task/104', 'd.txt', 'edit-104\n'),
+    ('task/105', 'shared.txt', _shared_txt_with(5, 'from-105')),
+)
+
+
 async def _prefix_scene_upto_finalize(
     git_repo: Path, tmp_path: Path, monkeypatch, *,
     db_name: str = 'delta-walk.db', advance_hook=None, tip_green: bool = True,
@@ -871,15 +882,7 @@ async def _prefix_scene_upto_finalize(
 
     git_ops = _make_git_ops(git_repo, size=2)
     config = _make_config(git_repo, chain_cap=6)
-    await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-    await _create_branch_editing(
-        git_repo, 'task/102', 'shared.txt', _shared_txt_with(5, 'from-102'),
-    )
-    await _create_branch_editing(git_repo, 'task/103', 'c.txt', 'edit-103\n')
-    await _create_branch_editing(git_repo, 'task/104', 'd.txt', 'edit-104\n')
-    await _create_branch_editing(
-        git_repo, 'task/105', 'shared.txt', _shared_txt_with(5, 'from-105'),
-    )
+    await create_editing_branches(git_repo, _PREFIX_SCENE_BRANCHES)
     head_mc = await _merge_commit_off_main(git_repo, 'task/101', '101')
     main_sha = await _rev_parse(git_repo, 'main')
 
@@ -1773,15 +1776,8 @@ async def _head_and_prefix_scene(
         if git_config is not None else _make_git_ops(git_repo, size=2)
     )
     config = _make_config(git_repo, git_config, chain_cap=6)
-    await _create_branch_editing(git_repo, 'task/100', 'h.txt', 'edit-100\n')
-    await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-    await _create_branch_editing(
-        git_repo, 'task/102', 'shared.txt', _shared_txt_with(5, 'from-102'),
-    )
-    await _create_branch_editing(git_repo, 'task/103', 'c.txt', 'edit-103\n')
-    await _create_branch_editing(git_repo, 'task/104', 'd.txt', 'edit-104\n')
-    await _create_branch_editing(
-        git_repo, 'task/105', 'shared.txt', _shared_txt_with(5, 'from-105'),
+    await create_editing_branches(
+        git_repo, [('task/100', 'h.txt', 'edit-100\n'), *_PREFIX_SCENE_BRANCHES],
     )
     main_sha = await _rev_parse(git_repo, 'main')
     head_mc = await _merge_commit_off_main(git_repo, 'task/100', '100')
@@ -3527,8 +3523,9 @@ async def _make_delta_scene(
 
     git_ops = _make_git_ops(repo, size=2)
     config = _make_config(repo, chain_cap=chain_cap).model_copy(update=config_updates or {})
-    for tid in (*heads, *_DELTA_E2E_FOLLOWERS):
-        await _create_branch_editing(repo, f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n')
+    await create_editing_branches(repo, [
+        (f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n') for tid in (*heads, *_DELTA_E2E_FOLLOWERS)
+    ])
     db_path = tmp_path / db_name
     store = EventStore(db_path, f'run-{db_name}')
     queue: asyncio.Queue = asyncio.Queue()

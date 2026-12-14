@@ -47,7 +47,6 @@ from _merge_deep_scene import (
     _add_recording_seed_to_repo,
     _CapturingEventStore,
     _count_spec_lane_acquires,
-    _create_branch_editing,
     _ephemeral_merge_wt,
     _fail_verify_result,
     _fake_pass_runner,
@@ -69,6 +68,7 @@ from _merge_deep_scene import (
     _spy_post_merge_verify,
     _StubRemoteAllocator,
     _worktree_names,
+    create_editing_branches,
     lane_requests,
     place_and_build,
 )
@@ -490,9 +490,10 @@ class TestDeepChainPlacementBuild:
         """
         git_ops = _make_git_ops(git_repo)
         config = _make_config(git_repo, chain_cap=chain_cap)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for task_id, filename, content in queued:
-            await _create_branch_editing(git_repo, f'task/{task_id}', filename, content)
+        await create_editing_branches(git_repo, [
+            ('task/101', 'a.txt', 'edit-101\n'),
+            *((f'task/{task_id}', filename, content) for task_id, filename, content in queued),
+        ])
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         worker = _make_worker(git_ops, merge_evidence=config.merge_evidence, clock=clock)
         worker._intake.replace_lane('normal', [
@@ -1002,9 +1003,10 @@ class TestRunInflightVerifyChainRedirect:
         """:meth:`_fixture`'s scene, then the buffered link requests by task id."""
         git_ops = _make_git_ops(git_repo, size=2)
         config = _make_config(git_repo, chain_cap=chain_cap)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for tid, fn in (('102', 'b.txt'), ('103', 'c.txt')):
-            await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
+        await create_editing_branches(git_repo, [
+            ('task/101', 'a.txt', 'edit-101\n'),
+            *((f'task/{tid}', fn, f'edit-{tid}\n') for tid, fn in (('102', 'b.txt'), ('103', 'c.txt'))),
+        ])
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         worker = _make_worker(git_ops, merge_evidence=config.merge_evidence)
         links = {tid: _make_req(tid, tid, config, git_repo) for tid in ('102', '103')}
@@ -1551,9 +1553,10 @@ class TestDeepTipVerifyNeverAdopts:
         """
         git_ops = _make_git_ops(git_repo, size=2)
         config = _make_config(git_repo, chain_cap=6)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for tid, fn in (('102', 'b.txt'), ('103', 'c.txt')):
-            await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
+        await create_editing_branches(git_repo, [
+            ('task/101', 'a.txt', 'edit-101\n'),
+            *((f'task/{tid}', fn, f'edit-{tid}\n') for tid, fn in (('102', 'b.txt'), ('103', 'c.txt'))),
+        ])
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         worker = _make_worker(git_ops, merge_evidence=config.merge_evidence)
         queued_reqs = [_make_req(tid, tid, config, git_repo) for tid in ('102', '103')]
@@ -1902,9 +1905,11 @@ async def _make_deep_scene(
     """
     git_ops = _make_git_ops(repo, size=2)
     config = _make_config(repo, chain_cap=chain_cap)
-    await _create_branch_editing(repo, 'task/101', 'a.txt', 'edit-101\n')
-    for tid in (*_DEEP_QUEUE, *(t for c in range(1, cohorts) for t in _cohort_task_ids(c))):
-        await _create_branch_editing(repo, f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n')
+    queued = (*_DEEP_QUEUE, *(t for c in range(1, cohorts) for t in _cohort_task_ids(c)))
+    await create_editing_branches(repo, [
+        ('task/101', 'a.txt', 'edit-101\n'),
+        *((f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n') for tid in queued),
+    ])
     head = await _merge_commit_off_main(repo, 'task/101', '101')
     store = _CapturingEventStore()
     worker = _make_worker(git_ops, merge_evidence=config.merge_evidence)
