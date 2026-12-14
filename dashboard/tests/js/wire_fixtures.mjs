@@ -372,8 +372,13 @@ export function memoryEvalEscalation(id, overrides = {}) {
   };
 }
 
+// The run axis memoryEvalCard gives an eval unless told otherwise: one stamp
+// per run, oldest first, as data/memory_evals.py::_build_eval emits run_stamps.
+export const MEMORY_EVAL_RUN_STAMPS = ['20260704T031500Z', '20260705T031500Z'];
+
 // One metric row, as data/memory_evals.py::_build_metric_row emits it: one
-// unjudged, unlinked verdict entry unless overridden.
+// unjudged, unlinked verdict entry unless overridden. Its trend values are
+// index-aligned to its eval's run_stamps.
 export function memoryEvalMetric(overrides = {}) {
   return {
     metric_id: 'canonical-in-top-5',
@@ -383,7 +388,7 @@ export function memoryEvalMetric(overrides = {}) {
     n: 30,
     denominator: 30,
     direction: 'lower_is_worse',
-    trend: { labels: ['20260704T031500Z', '20260705T031500Z'], values: [0.9, 0.9] },
+    trend: { values: [0.9, 0.9] },
     value: null,
     limit_ref: null,
     run_stamp: null,
@@ -408,10 +413,9 @@ export function memoryEvalVerdict(overrides = {}) {
 }
 
 // One eval card, as data/memory_evals.py::_build_eval emits it, over the run
-// axis of its first metric's trend: fresh, untruncated, with no limits
-// artifact. memoryEvalsPayload copies the run's storm_escape onto it.
-export function memoryEvalCard(evalId, metrics) {
-  const runStamps = metrics[0]?.trend.labels ?? [];
+// axis `runStamps`: fresh, untruncated, with no limits artifact.
+// memoryEvalsPayload copies the run's storm_escape onto it.
+export function memoryEvalCard(evalId, metrics, runStamps = MEMORY_EVAL_RUN_STAMPS) {
   return {
     eval_id: evalId,
     latest_run_stamp: runStamps.at(-1) ?? null,

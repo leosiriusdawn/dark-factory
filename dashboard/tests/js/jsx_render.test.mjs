@@ -1944,7 +1944,7 @@ test("tab_memory_evals.jsx::MemoryEvalsSection renders a tripwire's item verdict
     }),
     memoryEvalMetric({
       metric_id: TRIPWIRE, kind: 'tripwire', rule_kind: 'tripwire', value: 1, limit_ref: limitRef,
-      trend: { labels: ['20260704T031500Z', '20260705T031500Z'], values: [1, 1] },
+      trend: { values: [1, 1] },
       verdicts: [
         memoryEvalVerdict({
           item: 't-alpha', verdict: 'alarm', verdict_detail: "Item 't-alpha' newly fails and is not grandfathered.",
@@ -1965,6 +1965,29 @@ test("tab_memory_evals.jsx::MemoryEvalsSection renders a tripwire's item verdict
   assertItemsNamed(rows.filter(row => row.metric.metric_id === TRIPWIRE));
   assert.equal(occurrences(container.textContent, limitRef), 1, "the tripwire's limit_ref renders once");
   assert.ok(rows[1].tr.textContent.includes(limitRef), 'limit_ref renders on the metric row, not an item row');
+});
+
+const THREE_RUN_STAMPS = ['20260701T031500Z', '20260702T031500Z', '20260703T031500Z'];
+
+// The one metric row of a card over THREE_RUN_STAMPS whose metric carries `values`.
+function mountMetricOverThreeRuns(t, values) {
+  const metrics = [memoryEvalMetric({ trend: { values } })];
+  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics, THREE_RUN_STAMPS)] });
+  const { container } = mountMemoryEvals(t, payload);
+  return metricRowElements(container, metrics)[0].tr;
+}
+
+test("tab_memory_evals.jsx::MemoryEvalMetricRow draws a metric's trend over its eval card's run_stamps", t => {
+  const tr = mountMetricOverThreeRuns(t, [0.9, 0.8, 0.9]);
+  const chart = oneByTestId(tr, 'memory-eval-trend-chart');
+  assert.equal(chart.title, `${THREE_RUN_STAMPS[0]} → ${THREE_RUN_STAMPS[2]}`);
+});
+
+test("tab_memory_evals.jsx::MemoryEvalMetricRow names a metric whose values disagree with its card's run_stamps", t => {
+  const tr = mountMetricOverThreeRuns(t, [0.9, 0.8]);
+  assert.equal(tr.querySelectorAll('[data-testid="memory-eval-trend-chart"]').length, 0, 'a misaligned trend was drawn');
+  const mismatch = oneByTestId(tr, 'memory-eval-trend-mismatch').textContent;
+  assert.match(mismatch, /\b3\b\D+\b2\b/, `the mismatch must name both counts, runs first: ${mismatch}`);
 });
 
 // ── Decision 12: the filed cell (task_row_cells.js::filedCellState) ──

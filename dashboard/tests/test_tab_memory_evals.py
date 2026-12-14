@@ -1330,13 +1330,19 @@ def test_tab_memory_evals_renders_eval_cards_and_trends(
         "tab_memory_evals.jsx must render each eval's `metrics` list."
     )
 
-    # (f) the trend renders from the PARALLEL-ARRAY shape, holes intact
-    assert 'trend.labels' in code, (
-        'the trend must be rendered from `trend.labels` (the payload ships two '
-        'index-aligned parallel arrays, not point objects).'
+    # (f) the trend renders over the eval's ONE run axis, holes intact
+    assert re.search(r'\bev\.run_stamps\b', code), (
+        "the trend's x-axis must be read from the eval card's `run_stamps`. "
+        'Anchored to `ev.`: a bare `run_stamps` substring is answered by '
+        '`baseline_run_stamps`.'
+    )
+    assert 'trend.labels' not in code, (
+        'the payload no longer ships a per-metric `trend.labels`; it was a copy '
+        "of the eval's `run_stamps`, which is the one run axis on the wire."
     )
     assert 'trend.values' in code, (
-        'the trend must be rendered from `trend.values`.'
+        "the trend must be rendered from `trend.values`, index-aligned to the "
+        "eval's `run_stamps`."
     )
     # The invariant is NO SILENT DROPPING, not "no null handling".  DETECTING
     # holes — counting them, testing `=== null`, gating the chart on the count —
