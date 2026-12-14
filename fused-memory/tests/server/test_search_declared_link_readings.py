@@ -7,7 +7,7 @@ orchestrator's own parser and renderer over the reply.
 
 from __future__ import annotations
 
-import json
+import logging
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -20,10 +20,12 @@ from orchestrator.agents.live_task_status import render_live_task_status
 from orchestrator.agents.memory_recall import reported_task_facts
 
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services import memory_reads
 from fused_memory.services.declared_link_registry import DeclaredLinkRegistry
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_resolution import DeclaredLink, Relation
+from server.journal_rows import search_rows
 from server.notes_store_harness import NotesStore
 from server.task_facts_harness import task_facts_store_fixture
 
@@ -60,15 +62,6 @@ def _entry(reply: dict[str, Any], task_id: str) -> dict[str, Any]:
     return entry
 
 
-async def _search_rows(journal: WriteJournal) -> list[dict[str, Any]]:
-    db = journal._require_access().connection
-    async with db.execute(
-        "SELECT result_summary FROM write_ops WHERE operation = 'search' ORDER BY created_at",
-    ) as cursor:
-        rows = await cursor.fetchall()
-    return [json.loads(row[0] or '{}') for row in rows]
-
-
 class TestB9ADeclaredFixReadsLive:
     @pytest.mark.asyncio
     async def test_the_reading_follows_the_task_and_the_note_never_changes(
@@ -100,11 +93,11 @@ class TestB9ADeclaredFixReadsLive:
         assert facts is not None
         rendered = render_live_task_status(facts, project_id=PROJECT, own_task_id=None)
         assert '(declared fix: fix landed)' in rendered, rendered
-        first_search, _ = await _search_rows(journal)
-        assert first_search['readings'] == {'fix not landed': 1}
+        first_search, _ = await search_rows(journal)
+        assert first_search['result_summary']['readings'] == {'fix not landed': 1}
 
 
-async def _graph_search(store: TaskFactsStore, service: Any, backend: Any, task_id: str) -> dict[str, Any]:
+async def _graph_search(store: TaskFactsStore, service: Any, backend: Any) -> dict[str, Any]:
     backend.client.search = AsyncMock(return_value=[
         entity_edge('e1', 'n-task', 'n-r', group=PROJECT, fact='Leo reviewed the wiring', episodes=['ep1']),
     ])
@@ -114,18 +107,36 @@ async def _graph_search(store: TaskFactsStore, service: Any, backend: Any, task_
 class TestB13AGraphHitsDeclaredLinks:
     @pytest.mark.asyncio
     async def test_an_unreadable_registry_keeps_the_structural_binding_and_says_so(
-        self, store: TaskFactsStore, mock_config, make_backend, build_memory_service,
+        self, store: TaskFactsStore, mock_config, make_backend, build_memory_service, tmp_path,
     ):
         task_id = await store.add('Wire the reply')
+        registry = DeclaredLinkRegistry(data_dir=tmp_path / 'declared')
+        await registry.initialize()
+        await registry.close()
         backend = backend_over(mock_config, make_backend, name_graph({'n-task': f'Task {task_id}', 'n-r': 'Redis'}), group=PROJECT)
-        service = build_memory_service(mock_config, graphiti=backend)
+        service = build_memory_service(mock_config, graphiti=backend, declared_link_registry=registry)
 
-        reply = await _graph_search(store, service, backend, task_id)
+        reply = await _graph_search(store, service, backend)
 
         entry = _entry(reply, task_id)
         assert entry['binding'] == 'structural'
         assert entry['links'] == [{'result_id': 'e1', 'binding': 'structural', 'relation': None, 'reading': None}]
         assert reply['task_facts']['declared_links_unavailable'].startswith(UNREADABLE)
+
+    @pytest.mark.asyncio
+    async def test_no_registry_wired_is_named_in_the_reply_without_a_warning(
+        self, store: TaskFactsStore, mock_config, make_backend, build_memory_service, caplog,
+    ):
+        task_id = await store.add('Wire the reply')
+        backend = backend_over(mock_config, make_backend, name_graph({'n-task': f'Task {task_id}', 'n-r': 'Redis'}), group=PROJECT)
+        service = build_memory_service(mock_config, graphiti=backend)
+
+        with caplog.at_level(logging.WARNING, logger=memory_reads.__name__):
+            reply = await _graph_search(store, service, backend)
+
+        assert _entry(reply, task_id)['binding'] == 'structural'
+        assert reply['task_facts']['declared_links_unavailable'] == f'{UNREADABLE}declared link registry not open'
+        assert [r for r in caplog.records if r.name == memory_reads.__name__] == []
 
     @pytest.mark.asyncio
     async def test_a_readable_registry_gives_the_graph_hit_its_reading(
@@ -144,7 +155,7 @@ class TestB13AGraphHitsDeclaredLinks:
             )
             service = build_memory_service(mock_config, graphiti=backend, declared_link_registry=registry)
 
-            reply = await _graph_search(store, service, backend, task_id)
+            reply = await _graph_search(store, service, backend)
         finally:
             await registry.close()
 
