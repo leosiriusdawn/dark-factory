@@ -6481,8 +6481,10 @@ def _target_subprocess_env(
     minus the orchestrator's ``ORCH_*``
     control-plane namespace (``_ORCH_ENV_PREFIX`` — so an ambient, leaked
     ``ORCH_CONFIG_PATH`` can't make a snapshot-era test load the production
-    config; task 2957), and minus the venv ``bin`` dir on PATH, so the target's
-    toolchain resolves the target's OWN .venv.  Then injects
+    config; task 2957), minus an enclosing verify's ``TEST_COUNTS_ENV`` (a
+    leg sees an attestation path only when THIS verify offers one, through
+    *extra*; task 11446), and minus the venv ``bin`` dir on PATH, so the
+    target's toolchain resolves the target's OWN .venv.  Then injects
     ``PYTHONUNBUFFERED=1`` (the partial-log invariant — see ``_run_cmd``) and
     finally overlays *extra* (the caller's ``_resolve_verify_env`` result:
     ``DF_VERIFY_ROLE`` plus reify's ``RUSTC_WRAPPER`` / ``CARGO_*`` / jobserver
@@ -6514,7 +6516,7 @@ def _target_subprocess_env(
     env = {
         k: v
         for k, v in without_account_pool(without_python_env_selection(os.environ)).items()
-        if not k.startswith(_ORCH_ENV_PREFIX)
+        if not k.startswith(_ORCH_ENV_PREFIX) and k != TEST_COUNTS_ENV
     }
     env['PYTHONUNBUFFERED'] = '1'
     # This assignment's POSITION is load-bearing, not incidental: it must stay
