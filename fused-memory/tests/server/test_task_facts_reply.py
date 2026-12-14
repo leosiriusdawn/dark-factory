@@ -43,6 +43,10 @@ async def _field(
     )
 
 
+def _bare_link(result_id: str, binding: str) -> dict[str, Any]:
+    return {'result_id': result_id, 'binding': binding, 'relation': None, 'reading': None}
+
+
 class RaisingReader:
     async def get_task_facts(self, ids: Sequence[str], project_root: str) -> Mapping[str, TaskFactsRow]:
         raise RuntimeError('store is down')
@@ -75,11 +79,13 @@ async def test_structural_and_mentioned_tasks_carry_their_live_facts(store: Task
         'tasks': [
             {
                 'ref': f'{PROJECT}:{pending}', 'binding': 'structural', 'result_ids': ['g1'],
+                'links': [_bare_link('g1', 'structural')],
                 'lookup': 'found', 'status': 'pending', 'title': 'Wire the reply',
                 'waits_on': [{'ref': f'{PROJECT}:{blocker}', 'status': 'pending'}], 'finished': None,
             },
             {
                 'ref': f'{PROJECT}:{done}', 'binding': 'mentioned', 'result_ids': ['m1'],
+                'links': [_bare_link('m1', 'mentioned')],
                 'lookup': 'found', 'status': 'done', 'title': 'Ship the fix',
                 'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
             },
@@ -113,7 +119,10 @@ async def test_an_id_the_store_lacks_is_no_such_task_with_no_facts(store: TaskFa
     reply = await _field(store, [_note('m1', 'Task 4242 was filed')], store.backend)
 
     assert reply['tasks'] == [
-        {'ref': f'{PROJECT}:4242', 'binding': 'mentioned', 'result_ids': ['m1'], 'lookup': 'no_such_task'},
+        {
+            'ref': f'{PROJECT}:4242', 'binding': 'mentioned', 'result_ids': ['m1'],
+            'links': [_bare_link('m1', 'mentioned')], 'lookup': 'no_such_task',
+        },
     ]
 
 
@@ -183,11 +192,13 @@ class TestWrittenTaskFacts:
             'tasks': [
                 {
                     'ref': f'{PROJECT}:{declared_task}', 'binding': 'structural', 'result_ids': ['m1', 'm2'],
+                    'links': [_bare_link('m1', 'structural'), _bare_link('m2', 'structural')],
                     'lookup': 'found', 'status': 'pending', 'title': 'Wire the reply',
                     'waits_on': [], 'finished': None,
                 },
                 {
                     'ref': f'{PROJECT}:{named}', 'binding': 'mentioned', 'result_ids': ['m1', 'm2'],
+                    'links': [_bare_link('m1', 'mentioned'), _bare_link('m2', 'mentioned')],
                     'lookup': 'found', 'status': 'done', 'title': 'Ship the fix',
                     'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
                 },
@@ -207,7 +218,7 @@ class TestWrittenTaskFacts:
         assert without_read_at(reply)['tasks'] == [
             {
                 'ref': 'reify:132', 'binding': 'structural', 'result_ids': ['m1'],
-                'lookup': 'could_not_check', 'reason': 'project not registered',
+                'links': [_bare_link('m1', 'structural')], 'lookup': 'could_not_check', 'reason': 'project not registered',
             },
         ]
 
@@ -484,7 +495,7 @@ class TestTaskFactsByRef:
         )
 
         field_entries = {
-            entry['ref']: {key: value for key, value in entry.items() if key not in ('binding', 'result_ids')}
+            entry['ref']: {key: value for key, value in entry.items() if key not in ('binding', 'result_ids', 'links')}
             for entry in field['tasks']
         }
         assert {entry['ref']: entry for entry in by_ref['tasks']} == field_entries

@@ -13,7 +13,13 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from fused_memory.middleware.recall_annotation import BoundTask, TaskBindings, bind_tasks
+from fused_memory.middleware.recall_annotation import (
+    BoundTask,
+    ResultLink,
+    TaskBindings,
+    bind_tasks,
+    relation_reading,
+)
 from fused_memory.middleware.task_facts import (
     NO_TASK_STORE,
     Lookup,
@@ -24,7 +30,7 @@ from fused_memory.middleware.task_facts import (
 )
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.utils.referent_resolution import resolve_referents
+from fused_memory.utils.referent_resolution import parse_declaration
 
 logger = logging.getLogger(__name__)
 
@@ -81,14 +87,17 @@ async def task_facts_field(
     project_id: str,
     reader: TaskFactsReader | None,
     known_projects: Mapping[str, str],
+    declared_links_unavailable: str | None = None,
 ) -> dict[str, Any]:
     """The live facts of the tasks *results* are about or mention, as the C3 JSON value.
 
     ``{'unavailable': reason}`` when no task store is configured or the join
-    itself faulted; never raises.
+    itself faulted; never raises. *declared_links_unavailable* is why the
+    results' declared links could not be read, reported at the top level.
     """
     return await _contained_field(
         lambda: results, project_id=project_id, reader=reader, known_projects=known_projects,
+        declared_links_unavailable=declared_links_unavailable,
     )
 
 
@@ -166,6 +175,7 @@ async def _contained_field(
     project_id: str,
     reader: TaskFactsReader | None,
     known_projects: Mapping[str, str],
+    declared_links_unavailable: str | None = None,
 ) -> dict[str, Any]:
     if reader is None:
         return {'unavailable': NO_TASK_STORE}
@@ -175,22 +185,28 @@ async def _contained_field(
         facts = await read_task_facts(
             [bound.ref for bound in bindings.tasks], reader=reader, known_projects=known_projects,
         )
-        return _serialize(bindings, facts, read_at)
+        return _serialize(bindings, facts, read_at, declared_links_unavailable)
     except Exception as exc:
         logger.warning('task facts join failed', exc_info=True)
         return {'unavailable': f'task facts join failed: {type(exc).__name__}: {exc}'}
 
 
 def _serialize(
-    bindings: TaskBindings, facts: Mapping[TaskRef, TaskFacts], read_at: datetime,
+    bindings: TaskBindings,
+    facts: Mapping[TaskRef, TaskFacts],
+    read_at: datetime,
+    declared_links_unavailable: str | None,
 ) -> dict[str, Any]:
-    return {
+    field: dict[str, Any] = {
         'read_at': read_at.isoformat(timespec='seconds'),
         'tasks': [_task_entry(bound, facts[bound.ref]) for bound in bindings.tasks],
         'ambiguous': list(bindings.ambiguous),
         'omitted_tasks': bindings.omitted_tasks,
         'results_not_scanned': bindings.results_not_scanned,
     }
+    if declared_links_unavailable is not None:
+        field['declared_links_unavailable'] = declared_links_unavailable
+    return field
 
 
 def _task_entry(bound: BoundTask, fact: TaskFacts) -> dict[str, Any]:
@@ -198,7 +214,18 @@ def _task_entry(bound: BoundTask, fact: TaskFacts) -> dict[str, Any]:
         'ref': _ref(bound.ref),
         'binding': bound.binding.value,
         'result_ids': list(bound.result_ids),
+        'links': [_link_entry(link, fact) for link in bound.links],
         **task_facts_entry(fact),
+    }
+
+
+def _link_entry(link: ResultLink, fact: TaskFacts) -> dict[str, Any]:
+    reading = relation_reading(link.relation, fact)
+    return {
+        'result_id': link.result_id,
+        'binding': link.binding.value,
+        'relation': None if link.relation is None else link.relation.value,
+        'reading': None if reading is None else reading.value,
     }
 
 
@@ -260,20 +287,15 @@ def _written_results(
     metadata: Mapping[str, Any] | None,
     project_id: str,
 ) -> list[MemoryResult]:
-    """One result per written id (one with id '' when the reply names none), its entities the declared tasks.
+    """One result per written id (one with id '' when the reply names none), declaring the declared task links.
 
-    The join reads only id, content, entities and metadata, so ``source_store`` is a placeholder.
+    The join reads only id, content, metadata and declared links, so ``source_store`` is a placeholder.
     """
-    entities = [] if declared is None else [
-        referent.node_name
-        for referent in resolve_referents(
-            declared=declared, metadata=None, content=None, group_id=project_id,
-        ).referents
-    ]
+    declared_links = () if declared is None else parse_declaration(declared, group_id=project_id).task_links
     return [
         MemoryResult(
             id=written_id, content=content, source_store=SourceStore.mem0,
-            metadata=dict(metadata or {}), entities=entities,
+            metadata=dict(metadata or {}), declared_links=declared_links,
         )
         for written_id in (written_ids or [''])
     ]

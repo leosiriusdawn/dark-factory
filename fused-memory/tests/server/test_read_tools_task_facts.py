@@ -76,6 +76,7 @@ class TestSearch:
 
         assert reply['task_facts']['tasks'] == [{
             'ref': f'{PROJECT}:{task_id}', 'binding': 'mentioned', 'result_ids': ['m1'],
+            'links': [{'result_id': 'm1', 'binding': 'mentioned', 'relation': None, 'reading': None}],
             'lookup': 'found', 'status': 'done', 'title': 'Ship the fix',
             'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
         }]
@@ -210,6 +211,7 @@ class TestGetEntityByUuid:
 
         assert reply['task_facts']['tasks'] == [{
             'ref': f'{PROJECT}:{task_id}', 'binding': 'structural', 'result_ids': ['n1'],
+            'links': [{'result_id': 'n1', 'binding': 'structural', 'relation': None, 'reading': None}],
             'lookup': 'found', 'status': 'done', 'title': 'Wire the reply',
             'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
         }]
