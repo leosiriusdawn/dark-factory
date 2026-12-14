@@ -212,6 +212,9 @@ class TestSeverity:
         (DefectTable.FAILS_ONLY_UNDER_OBSERVATION, 300.0, Severity.HIGH),
         (DefectTable.CENSUS_WORKING_DIRECTORY, 1.0, Severity.HIGH),
         (DefectTable.CENSUS_HOME_AND_GIT, 1.0, Severity.HIGH),
+        (DefectTable.COST_CLASS_GROWTH, 29.9, Severity.LOW),
+        (DefectTable.COST_CLASS_GROWTH, 30.0, Severity.MEDIUM),
+        (DefectTable.COST_CLASS_GROWTH, 300.0, Severity.HIGH),
     ])
     def test_the_time_band_is_raised_to_the_table_floor(
         self, table: DefectTable, seconds: float, severity: Severity,
@@ -239,7 +242,24 @@ class TestInstrument:
             'kind:fails-only-under-observation',
             'kind:census-working-directory',
             'kind:census-home-and-git',
+            'kind:cost-class-growth',
         ]
+
+    def test_the_growth_table_belongs_to_the_cost_class_cadence(self) -> None:
+        assert DefectTable.COST_CLASS_GROWTH.instrument is Instrument.COST_CLASS_CADENCE
+        assert Instrument.COST_CLASS_CADENCE.value == 'cost-class-cadence'
+
+    def test_only_the_cadence_files_a_key_again_after_its_task_is_done(self) -> None:
+        assert {i: i.refiles_done for i in Instrument} == {
+            Instrument.REPORT: False, Instrument.CENSUS: False, Instrument.COST_CLASS_CADENCE: True,
+        }
+
+    def test_each_instrument_names_its_spec(self) -> None:
+        assert {i: i.spec for i in Instrument} == {
+            Instrument.REPORT: 'plans/verify-result-cache-prd-a7-per-test.md A7.4',
+            Instrument.CENSUS: 'plans/verify-result-cache-prd-a7-per-test.md A7.4',
+            Instrument.COST_CLASS_CADENCE: 'docs/test-cost-classes.md',
+        }
 
     def test_the_run_record_is_one_file_per_instrument_under_data(self, tmp_path: Path) -> None:
         assert run_record_path(tmp_path, Instrument.REPORT) == (
@@ -894,3 +914,158 @@ class TestUnticketed:
 
         assert str(unticketed) in str(raised.value)
         assert 'submitted=2' in str(raised.value)
+
+
+class TestCostClassCadence:
+    """The cadence re-files a growth key whose every carrying task is done (contract §8 step 1c)."""
+
+    CADENCE_CAP = 3
+    CADENCE_HOURS = 144
+
+    @staticmethod
+    def _growth_row(module: str = 'orchestrator', seconds: float = 120.0) -> DefectRow:
+        return DefectRow(
+            site=CodeSite(module),
+            table=DefectTable.COST_CLASS_GROWTH,
+            tests=(f'{module}/tests/test_slow.py::test_slow', f'{module}/tests/test_slower.py::test_slower'),
+            seconds=seconds,
+            statement=f'{module} medium grew from 1000.0 s to {1000.0 + seconds:.1f} s per pass',
+        )
+
+    @staticmethod
+    def _cadence_run(tmp_path: Path, at: datetime, run_id: str = 'cost-class-cadence-1') -> FilingRun:
+        return FilingRun(
+            project_root=tmp_path, instrument=Instrument.COST_CLASS_CADENCE, run_id=run_id, at=at, area_rule=RULE,
+        )
+
+    async def _file(self, url: str, rows: Sequence[DefectRow], run: FilingRun) -> Filed:
+        return await file_rows(url, rows, cap=self.CADENCE_CAP, since_last_filing_hours=self.CADENCE_HOURS, run=run)
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_growth_row_is_filed_superseding_nothing(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._cadence_run(tmp_path, T0))
+
+        [outcome] = filed.of(FilingState.FILED)
+        assert outcome.task_id is not None
+        task = fake.task(outcome.task_id)
+        assert task['metadata'] == {
+            'x_finding_key': [_key(row)], 'x_finding_run': 'cost-class-cadence-1', 'source': 'cost-class-cadence',
+        }
+        assert task['title'] == 'Test cost grew: orchestrator'
+
+    @pytest.mark.asyncio
+    async def test_a_key_only_a_done_task_carries_is_filed_superseding_it(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        older = fake.seed('done', {'x_finding_key': [_key(row)]})
+        newest = fake.seed('done', {'x_finding_key': [_key(row)]})
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._cadence_run(tmp_path, T0))
+
+        [outcome] = filed.of(FilingState.FILED)
+        assert outcome.task_id not in (None, older, newest)
+        task = fake.task(str(outcome.task_id))
+        assert task['metadata']['x_supersedes_task'] == newest
+        assert task['title'] == f'Test cost grew: orchestrator (supersedes task {newest})'
+
+    @pytest.mark.parametrize('open_first', [True, False], ids=['open-then-done', 'done-then-open'])
+    @pytest.mark.asyncio
+    async def test_a_key_a_done_and_an_open_task_carry_is_keyed_by_the_open_one(
+        self, tmp_path: Path, open_first: bool,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        if open_first:
+            open_task = fake.seed('pending', {'x_finding_key': [_key(row)]})
+            fake.seed('done', {'x_finding_key': [_key(row)]})
+        else:
+            fake.seed('done', {'x_finding_key': [_key(row)]})
+            open_task = fake.seed('pending', {'x_finding_key': [_key(row)]})
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._cadence_run(tmp_path, T0))
+
+        [keyed] = filed.of(FilingState.ALREADY_KEYED)
+        assert keyed.task_id == open_task
+        assert fake.calls('submit_task') == ()
+
+    @pytest.mark.parametrize('status', ['cancelled', 'deferred', 'blocked'])
+    @pytest.mark.asyncio
+    async def test_a_key_any_other_status_carries_stays_keyed(self, tmp_path: Path, status: str) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        carrier = fake.seed(status, {'x_finding_key': [_key(row)]})
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._cadence_run(tmp_path, T0))
+
+        [keyed] = filed.of(FilingState.ALREADY_KEYED)
+        assert keyed.task_id == carrier
+        assert fake.calls('submit_task') == ()
+
+    @pytest.mark.asyncio
+    async def test_a_filed_growth_task_once_done_is_filed_again_at_the_next_window(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+
+        with fake.serve() as server:
+            first = await self._file(server.url, [row], self._cadence_run(tmp_path, T0, 'week-1'))
+            [filed_first] = first.of(FilingState.FILED)
+            assert filed_first.task_id is not None
+            first_ticket = read_run_record(tmp_path, Instrument.COST_CLASS_CADENCE).tickets[_key(row)].ticket
+            fake.set_status(filed_first.task_id, 'done')
+            second = await self._file(
+                server.url, [row], self._cadence_run(tmp_path, T0 + timedelta(hours=self.CADENCE_HOURS), 'week-2'),
+            )
+
+        [filed_second] = second.of(FilingState.FILED)
+        assert filed_second.task_id not in (None, filed_first.task_id)
+        assert fake.task(str(filed_second.task_id))['metadata']['x_supersedes_task'] == filed_first.task_id
+        entry = read_run_record(tmp_path, Instrument.COST_CLASS_CADENCE).tickets[_key(row)]
+        assert (entry.submits, entry.ticket != first_ticket) == (1, True)
+        assert len(fake.created_tasks()) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_report_key_only_a_done_task_carries_stays_keyed(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = _row()
+        done = fake.seed('done', {'x_finding_key': [_key(row)]})
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, [row], _run(tmp_path, T0))
+
+        [keyed] = filed.of(FilingState.ALREADY_KEYED)
+        assert keyed.task_id == done
+        assert fake.calls('submit_task') == ()
+
+    @pytest.mark.asyncio
+    async def test_a_growth_description_uses_its_tables_labels_and_spec(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row(seconds=120.0)
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._cadence_run(tmp_path, T0))
+
+        [outcome] = filed.of(FilingState.FILED)
+        description = fake.task(str(outcome.task_id))['description']
+        assert 'Costliest tests now: 2 (120.0 s of growth per pass)' in description
+        assert 'docs/test-cost-classes.md' in description
+        assert 'Tests affected' not in description and 'A7.4' not in description
+
+    @pytest.mark.asyncio
+    async def test_a_report_description_keeps_its_labels_and_spec(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = _row(seconds=7.5)
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, [row], _run(tmp_path, T0))
+
+        [outcome] = filed.of(FilingState.FILED)
+        description = fake.task(str(outcome.task_id))['description']
+        assert 'Tests affected: 1 (7.5 s summed)' in description
+        assert 'Spec: plans/verify-result-cache-prd-a7-per-test.md A7.4.' in description
