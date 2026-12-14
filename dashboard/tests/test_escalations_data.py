@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from _escalation_rows import escalation_record
 from shared.testing_virtual_clock import virtual_clock_test
 
 pytestmark = pytest.mark.medium
@@ -234,14 +235,10 @@ NOW = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
 def _record(esc_id: str, task_id: str = '1', level: int = 0, status: str = 'pending',
             worktree: str | None = None) -> dict:
     """One escalation as the server writes it — parseable by the corpus walk."""
-    from escalation.models import Escalation
-
-    return Escalation(
-        id=esc_id, task_id=task_id, agent_role='implementer', severity='blocking',
-        category='design_concern', summary=f'summary of {esc_id}',
-        timestamp='2026-09-01T00:00:00+00:00', status=status, level=level,
-        worktree=worktree,
-    ).to_dict()
+    return escalation_record(
+        esc_id, task_id=task_id, timestamp='2026-09-01T00:00:00+00:00', status=status,
+        level=level, worktree=worktree,
+    )
 
 
 def _put(directory: Path, record: dict, *, archived: bool = False) -> Path:
@@ -529,18 +526,15 @@ class TestRowsShipOnlyWhatTheTabRenders:
     })
 
     def _heavy_record(self) -> dict:
-        from escalation.models import Escalation
-
-        return Escalation(
-            id='esc-7700-1', task_id='7700', agent_role='implementer', severity='blocking',
-            category='design_concern', summary='needs a ruling',
+        return escalation_record(
+            'esc-7700-1', task_id='7700', summary='needs a ruling',
             timestamp='2026-09-01T00:00:00+00:00', detail='x' * 3000,
             suggested_action='expand_scope', worktree='/w/7700', workflow_state='execute',
             dedupe_count=5, dedupe_children=['esc-a-1', 'esc-b-1'],
             triage_note='verified on main', options=['A: shrink', 'B: raise'],
             evidence=[{'observation': 'red', 'measured_at': 'HEAD=abc', 'ref': 'rerun#1'}],
             root_cause='the list ships the record',
-        ).to_dict()
+        )
 
     def test_a_row_holds_exactly_the_rendered_fields(self, tmp_path):
         primary = tmp_path / 'primary'

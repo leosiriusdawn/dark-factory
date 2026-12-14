@@ -14,8 +14,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pytest
+from _escalation_rows import escalation_record
 from _served_reads import forget_served_reads
-from escalation.models import Escalation
 
 from dashboard.config import DashboardConfig
 
@@ -27,12 +27,8 @@ def _forget_route_reads():
     forget_served_reads()
 
 
-def _record(esc_id: str, **extra) -> dict:
-    return Escalation(
-        id=esc_id, task_id='3', agent_role='implementer', severity='blocking',
-        category='design_concern', summary=f'summary of {esc_id}',
-        timestamp='2026-09-01T00:00:00+00:00', **extra,
-    ).to_dict()
+def _record(esc_id: str, **fields) -> dict:
+    return escalation_record(esc_id, task_id='3', timestamp='2026-09-01T00:00:00+00:00', **fields)
 
 
 def _put(directory: Path, record: dict, *, archived: bool = False) -> None:

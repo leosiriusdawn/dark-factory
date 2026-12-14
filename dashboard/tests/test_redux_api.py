@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+from _escalation_rows import escalation_queue_row
 
 from dashboard.data import burndown, census, redux_api
 from dashboard.data.datum import (
@@ -2052,15 +2053,9 @@ def _views(queue_pending: int = 0, open_in_history: int = 0) -> dict:
     }
 
 
-def _esc_row(esc_id: str = 'esc-1-1', **extra) -> dict:
-    """A ``build_escalation_queues`` row: the record's ``to_dict()`` plus its owning project."""
-    from escalation.models import Escalation
-
-    record = Escalation(
-        id=esc_id, task_id='1', agent_role='implementer', severity='blocking',
-        category='design_concern', summary='oops',
-    ).to_dict()
-    return {**record, 'project': 'projA', 'project_root': '/p/projA', **extra}
+def _esc_row(esc_id: str = 'esc-1-1', **fields) -> dict:
+    """A ``build_escalation_queues`` row of projA."""
+    return escalation_queue_row(esc_id, summary='oops', **fields)
 
 
 def _queues(*rows: dict, skipped: list | None = None) -> dict:
