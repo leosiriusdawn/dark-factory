@@ -15,8 +15,9 @@ config there.  Field classification (the task-5295 audit pattern):
   dispatcher's ``verify_task_tests_only_selection``, docs/tests-only-task-selection.md),
   ``merge_screen_manifest`` (the dispatcher's ``merge_screen.manifest``, None
   being its kill switch; replaces the host's either way, task 13954).
-  Each carried config read is a SPEC_CARRIED row, proved by a probe, in
-  ``orchestrator/tests/test_task_verify_config_fidelity.py::TASK_PATH_CONFIG_READS``.
+  ``orchestrator/tests/test_task_verify_config_fidelity.py::TASK_PATH_CONFIG_READS``
+  classifies every config read these fields come from; each SPEC_CARRIED row
+  there is proved by a probe.
 - IDENTITY: ``attempt_id``, ``task_id``, ``tip_sha`` (the pushed ref's target).
 - HOST-SHAPED, deliberately absent: role (the type is the role) and base_sha.
   Every OrchestratorConfig read on the remote task leg that the spec does not
