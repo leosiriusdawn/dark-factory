@@ -124,6 +124,10 @@ def _depends_on_nothing(_dependent: str, _dependency: str) -> bool:
     return False
 
 
+def _observe_nothing(_task_id: str, _keys: frozenset[str]) -> None:
+    return None
+
+
 def one_holder_per_key(held_by_task: Mapping[str, Iterable[str]]) -> dict[str, str]:
     """``{key: task_id}`` from ``{task_id: keys}``: a key several tasks hold names only the last one iterated."""
     return {key: task_id for task_id, keys in held_by_task.items() for key in keys}
@@ -148,13 +152,16 @@ class ModuleLockTable:
         wall_time_source: Callable[[], datetime] | None = None,
         attempts: AttemptView | None = None,
         depends_on: Callable[[str, str], bool] | None = None,
+        on_held_change: Callable[[str, frozenset[str]], None] | None = None,
     ):
         self._limits: dict[str, int] = {}
-        self._held: dict[str, set[str]] = {}  # task_id -> set of held modules
+        # task_id -> set of held modules; written only by _write_held.
+        self._held: dict[str, set[str]] = {}
         # task_id -> the edges of its live attempt, ordered by built-on attempt.
         self._edges: dict[str, tuple[Edge, ...]] = {}
         self._attempts: AttemptView = attempts if attempts is not None else AttemptRegister()
         self._depends_on = depends_on if depends_on is not None else _depends_on_nothing
+        self._on_held_change = on_held_change if on_held_change is not None else _observe_nothing
         # normalized_module -> LIFO stack of (owner_task_id, priority_rank).
         # Top = last element = the ACTIVE reservation.  Preemption by an entry
         # with a smaller _ParkKey PUSHES (shadows) the top entry instead of
@@ -1149,6 +1156,20 @@ class ModuleLockTable:
         """Return True if task_id currently holds any module locks."""
         return task_id in self._held
 
+    def _write_held(self, task_id: str, keys: set[str] | None) -> None:
+        """The one writer of ``_held``, which then tells ``on_held_change`` the task's keys.
+
+        ``None`` removes the entry (no write when there is none); an empty set
+        keeps a keyless entry.  The observer hears every write, including one
+        that leaves the keys as they were.
+        """
+        if keys is None:
+            if self._held.pop(task_id, None) is None:
+                return
+        else:
+            self._held[task_id] = keys
+        self._on_held_change(task_id, frozenset(keys or ()))
+
     def try_acquire(
         self,
         task_id: str,
@@ -1209,7 +1230,7 @@ class ModuleLockTable:
         ):
             return False
 
-        self._held[task_id] = self._held.get(task_id, set()) | set(normalized)
+        self._write_held(task_id, self._held.get(task_id, set()) | set(normalized))
         if named:
             self._edges[task_id] = named
         logger.info(f'Task {task_id} acquired locks: {normalized}')
@@ -1324,7 +1345,8 @@ class ModuleLockTable:
         none), the same shape as ``release_subset``.
         """
         self._edges.pop(task_id, None)
-        released = sorted(self._held.pop(task_id, set()))
+        released = sorted(self._held.get(task_id, ()))
+        self._write_held(task_id, None)
         if released:
             logger.info(f'Task {task_id} released locks: {released}')
         return released
@@ -1343,9 +1365,7 @@ class ModuleLockTable:
         to_drop = {normalize_lock(m, depth) for m in modules} & held
         if not to_drop:
             return []
-        held.difference_update(to_drop)
-        if not held:
-            del self._held[task_id]
+        self._write_held(task_id, (held - to_drop) or None)
         released = sorted(to_drop)
         logger.info(f'Task {task_id} released subset: {released}')
         return released
@@ -1364,10 +1384,9 @@ class ModuleLockTable:
         (``Scheduler.put_back``), which withdraws through here and announces the
         withdrawn keys' ``lock_released`` itself.
         """
-        held = self._held.pop(task_id, set())
+        held = self._held.get(task_id, set())
         kept = held & set(keep)
-        if kept:
-            self._held[task_id] = kept
+        self._write_held(task_id, kept or None)
         withdrawn = sorted(held - kept)
         self._edges.pop(task_id, None)
         logger.info(f'Task {task_id} withdrew its acquire: {withdrawn}')
@@ -1387,7 +1406,7 @@ class ModuleLockTable:
         if not self._admits(task_id, new_modules, built_on=self._requester_built_on(task_id)):
             return False
 
-        self._held.setdefault(task_id, set()).update(new_modules)
+        self._write_held(task_id, current | set(new_modules))
         logger.info(f'Task {task_id} expanded locks: {new_modules}')
         return True
 
