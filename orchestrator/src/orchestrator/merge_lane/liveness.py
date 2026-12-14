@@ -849,13 +849,6 @@ def _alarm_verify_host_skew(
     ))
 
 
-def _resolve_verify_host_skew(escalation_queue: Any, host: str, resolution: str) -> bool:
-    """Resolve *host*'s pending skew records with *resolution*; return whether one was open."""
-    if escalation_queue is None:
-        return False
-    return bool(_resolve_pending_alarm(escalation_queue, _verify_host_skew_sentinel(host), resolution))
-
-
 def _clear_verify_host_skew(
     escalation_queue: Any,
     event_store: Any,
@@ -883,21 +876,35 @@ def _clear_verify_host_skew(
     )
 
 
-def _clear_verify_host_skew_of_an_earlier_process(
+def _clear_bench_alarms_of_an_earlier_process(
     escalation_queue: Any, host: str, *, code_sha: str | None,
 ) -> None:
-    """Resolve a skew L1 that a previous orchestrator process left open for *host*.
+    """Resolve the unreachability and skew L1s (and promoted L2s) an earlier process left open.
 
     A restart clears every bench, sticky ones included (design D6): this
-    process starts with no bench and no skew count, so an L1 still open is
-    about a bench that no longer exists.  If the cause survives, this
-    process benches the host again and files a fresh L1.
+    process starts with no bench, no RunnerUnavailable tracker entry and no
+    skew count, so an open bench L1 is about a bench that no longer exists.
+    If the cause survives, this process benches the host again and files a
+    fresh L1.  Nothing observed the host recover, so this emits no
+    verify_host_recovered event.  None-safe on *escalation_queue*.
     """
-    _resolve_verify_host_skew(
-        escalation_queue, host,
-        f'Orchestrator restarted at {code_sha}; the skew bench of {host!r} from the '
-        'previous process is cleared (a restart resets every bench).  A new L1 '
-        'follows if the cause survives.',
+    if escalation_queue is None:
+        return
+
+    def restart_text(bench: str, follows_if: str) -> str:
+        return (
+            f'Orchestrator restarted at {code_sha}; the {bench} bench of {host!r} from the '
+            'previous process is cleared (a restart resets every bench).  A new L1 '
+            f'follows if {follows_if}.'
+        )
+
+    _resolve_pending_alarm(
+        escalation_queue, _verify_host_unreachable_sentinel(host),
+        restart_text('unreachability', f'{host!r} is still unreachable'),
+    )
+    _resolve_pending_alarm(
+        escalation_queue, _verify_host_skew_sentinel(host),
+        restart_text('skew', 'the cause survives'),
     )
 
 

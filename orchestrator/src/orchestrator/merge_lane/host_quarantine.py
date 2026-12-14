@@ -32,8 +32,8 @@ from orchestrator.merge_lane.gate_reaper_watch import GateReaperWatch
 from orchestrator.merge_lane.liveness import (
     _alarm_verify_host_skew,
     _alarm_verify_host_unreachable,
+    _clear_bench_alarms_of_an_earlier_process,
     _clear_verify_host_skew,
-    _clear_verify_host_skew_of_an_earlier_process,
     _clear_verify_host_unreachable,
 )
 from orchestrator.merge_lane.ports import ClockPort
@@ -1009,20 +1009,20 @@ class HostQuarantine:
         return {**result, 'cleared': True}
 
     def clear_bench_alarms_of_an_earlier_process(self) -> None:
-        """Resolve the skew L1s a previous process left open for this lane's verify hosts.
+        """Resolve the unreachability and skew L1s an earlier process left open on this lane's hosts.
 
         A restart clears every bench (design D6), so at start no bench of
-        this process exists yet and any open skew L1 is its predecessor's.
+        this process exists yet and any open bench L1 is its predecessor's.
         Covers the hosts named in config (``verify_hosts``); fault-isolated,
         since a queue error must never stop the worker starting.
         """
         for host in self._verify_hosts:
             try:
-                _clear_verify_host_skew_of_an_earlier_process(
+                _clear_bench_alarms_of_an_earlier_process(
                     self._escalation_queue(), host, code_sha=self._deployed_code_sha(),
                 )
             except Exception:
-                logger.exception('could not resolve the earlier skew L1 of host %r', host)
+                logger.exception('could not resolve the earlier bench L1s of host %r', host)
 
     async def _reprobe_untracked_parked_slots(self) -> None:
         """Free PARKED hosts the tracker sweep cannot see; tracked ones stay its job."""
