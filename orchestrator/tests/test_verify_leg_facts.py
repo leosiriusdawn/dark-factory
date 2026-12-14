@@ -253,18 +253,39 @@ class TestAttestedCounts:
     @pytest.mark.asyncio
     @pytest.mark.usefixtures('pytest_on_path')
     async def test_a_pytest_leg_is_not_offered_the_attestation(self, tmp_path):
-        counts = json.dumps({'schema': TEST_COUNTS_SCHEMA, 'selected': 9, 'reported': 9})
         suite = tmp_path / 'suite'
         suite.mkdir()
         (suite / 'test_two.py').write_text(
-            'import os\nfrom pathlib import Path\n\n\n'
-            'def test_a():\n'
-            f'    if {TEST_COUNTS_ENV!r} in os.environ:\n'
-            f'        Path(os.environ[{TEST_COUNTS_ENV!r}]).write_text({counts!r})\n\n\n'
+            'import os\n\n\n'
+            f'def test_a():\n    assert {TEST_COUNTS_ENV!r} not in os.environ\n\n\n'
             'def test_b():\n    pass\n'
         )
 
         assert await _full_merge_test_counts(tmp_path, f'pytest {suite} -q -p no:cacheprovider') == (2, 2)
+
+    @pytest.mark.asyncio
+    async def test_an_outer_verify_s_attestation_path_never_reaches_a_leg(self, tmp_path, monkeypatch):
+        outer = tmp_path / 'outer.counts.json'
+        monkeypatch.setenv(TEST_COUNTS_ENV, str(outer))
+        module = ModuleConfig(
+            prefix='alpha', test_command=None,
+            lint_command=f'test -z "${{{TEST_COUNTS_ENV}+set}}"', type_check_command=None,
+        )
+
+        result = await run_verification(
+            tmp_path, OrchestratorConfig(merge_verify_breadth='full'), module, role='merge', in_verify_cache=True,
+        )
+
+        assert result.passed, result.lint_output
+        assert not outer.exists()
+
+    @pytest.mark.asyncio
+    async def test_an_offered_leg_attests_to_its_own_path_not_an_outer_verify_s(self, tmp_path, monkeypatch):
+        outer = tmp_path / 'outer.counts.json'
+        monkeypatch.setenv(TEST_COUNTS_ENV, str(outer))
+
+        assert await _full_merge_test_counts(tmp_path, _attesting(selected=3, reported=3)) == (3, 3)
+        assert not outer.exists()
 
 
 def _module(prefix: str) -> ModuleConfig:
