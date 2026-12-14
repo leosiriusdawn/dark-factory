@@ -125,26 +125,35 @@ def test_a_content_conflict_records_no_verify_failure() -> None:
     assert recorded_verify_failure(outcome, RejoinKind.CONTENT_CONFLICT) is None
 
 
-def test_a_red_verify_stamp_without_a_recorded_failure_replays_its_reason_alone() -> None:
-    replayed = merge_entry(_stamp_of(RejoinKind.RED_VERIFY)).repair_first
+def test_a_red_verify_stamp_without_a_recorded_failure_replays_its_reason_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_rejoin'):
+        replayed = merge_entry(_stamp_of(RejoinKind.RED_VERIFY)).repair_first
 
     assert replayed is not None
     assert replayed.reason == _RED_REASON
     assert (replayed.failure_category, replayed.failure_cause_hint) == ('', '')
     assert replayed.disposition is MergeFailureDisposition.INDETERMINATE
+    assert caplog.records == []
 
 
-def test_an_unknown_recorded_disposition_replays_as_indeterminate() -> None:
+def test_an_unknown_recorded_disposition_replays_as_indeterminate(caplog: pytest.LogCaptureFixture) -> None:
     stamp = _stamp_of(
         RejoinKind.RED_VERIFY,
         verify_failure=RecordedVerifyFailure(category='pytest', cause_hint='t', disposition='a_newer_verdict'),
     )
 
-    replayed = merge_entry(stamp).repair_first
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_rejoin'):
+        replayed = merge_entry(stamp).repair_first
 
     assert replayed is not None
     assert replayed.disposition is MergeFailureDisposition.INDETERMINATE
     assert (replayed.failure_category, replayed.failure_cause_hint) == ('pytest', 't')
+    [warning] = caplog.records
+    assert warning.levelno == logging.WARNING
+    assert 'mr-red' in warning.getMessage()
+    assert 'a_newer_verdict' in warning.getMessage()
 
 
 def test_a_content_conflict_stamp_enters_the_merge_phase_directly() -> None:

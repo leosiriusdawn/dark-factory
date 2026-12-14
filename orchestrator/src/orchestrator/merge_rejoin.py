@@ -97,14 +97,20 @@ def _replayed_red_verify(stamp: RejoinStamp) -> MergeOutcome:
         block_category=MergeBlockCategory.POST_MERGE_VERIFY,
         failure_category=recorded.category,
         failure_cause_hint=recorded.cause_hint,
-        disposition=_parsed_disposition(recorded.disposition),
+        disposition=_parsed_disposition(recorded.disposition, request_id=stamp.request_id),
     )
 
 
-def _parsed_disposition(value: str) -> MergeFailureDisposition:
+def _parsed_disposition(value: str, *, request_id: str) -> MergeFailureDisposition:
+    """*value* as a disposition: INDETERMINATE when empty (a stamp written before dispositions were recorded) or unknown, which is logged."""
     try:
         return MergeFailureDisposition(value)
     except ValueError:
+        if value:
+            logger.warning(
+                'Rejoin stamp from %s records disposition %r, which this reader does not know; '
+                'replaying it as %s', request_id, value, MergeFailureDisposition.INDETERMINATE.value,
+            )
         return MergeFailureDisposition.INDETERMINATE
 
 
