@@ -84,7 +84,11 @@ from orchestrator.verify_cache.observation_store import (
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.source_model import RULE_VERSION
-from orchestrator.verify_cache.stage1.capstone_anchor import ANCHOR_AFTER_LIVE, CONFIG_FILE, NoAnchor
+from orchestrator.verify_cache.stage1.capstone_anchor import (
+    ANCHOR_AFTER_LIVE,
+    CONFIG_FILE,
+    NoAnchor,
+)
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
 from orchestrator.verify_cache.stage1.observing_cost import LOWER_BOUND, OBSERVING_COST_HEADING
@@ -1488,8 +1492,8 @@ class TestCapstoneAnchorLine:
         assert 'could not read main' in line
 
 
-@pytest.mark.asyncio
 class TestRecordFormat4:
+    @pytest.mark.asyncio
     async def test_the_record_is_format_4_with_every_r3_section_and_the_filing_s_kind_and_unticketed(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -1514,12 +1518,12 @@ class TestRecordFormat4:
         ],
         ids=['not-attempted', 'interrupted', 'attempted'],
     )
-    async def test_each_filing_outcome_names_its_kind(self, filing: FilingOutcome, kind: FilingKind) -> None:
+    def test_each_filing_outcome_names_its_kind(self, filing: FilingOutcome, kind: FilingKind) -> None:
         assert filing.kind is kind
 
 
-@pytest.mark.asyncio
 class TestReadReportRecord:
+    @pytest.mark.asyncio
     async def test_it_reads_back_the_newest_run_exactly_as_written(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -1542,6 +1546,7 @@ class TestReadReportRecord:
             written['filing']['submitted'], written['filing']['unticketed'],
         )
 
+    @pytest.mark.asyncio
     async def test_a_not_attempted_filing_reads_back_with_its_kind(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -1569,6 +1574,7 @@ class TestReadReportRecord:
         assert unreadable.path == path
         assert str(path) in unreadable.describe()
 
+    @pytest.mark.asyncio
     async def test_a_section_in_a_state_no_writer_uses_reads_as_unreadable(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
