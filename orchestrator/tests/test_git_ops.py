@@ -13,6 +13,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -205,15 +206,66 @@ MERGED_README_EDIT_SCENE = _merged_scene(
     'readme-edit', (('README.md', '# Merged from branch\n'), ('new_file.py', 'x = 1\n')),
 )
 
+@dataclass(frozen=True)
+class ThreeMergedFacts:
+    """Three task branches off one main, each merged by merge_to_main in turn; none advanced."""
+
+    branches: tuple[str, ...]
+    files: tuple[str, ...]
+    merge_commits: tuple[str, ...]
+
+
+async def _build_three_merged(root: Path) -> ThreeMergedFacts:
+    build_repo(root, README_SEED)
+    git_ops = GitOps(_default_git_config(), root)
+    branches = ('merged-a', 'merged-b', 'merged-c')
+    files = tuple(f'{branch.replace("-", "_")}.py' for branch in branches)
+    merge_commits = []
+    for branch, filename in zip(branches, files, strict=True):
+        worktree_info = await git_ops.create_worktree(branch)
+        (worktree_info.path / filename).write_text(f'{branch} = True\n')
+        await git_ops.commit(worktree_info.path, f'Add {filename}')
+        result = await git_ops.merge_to_main(worktree_info.path, branch)
+        assert result.success and result.merge_commit
+        merge_commits.append(result.merge_commit)
+    return ThreeMergedFacts(branches=branches, files=files, merge_commits=tuple(merge_commits))
+
+
+THREE_MERGED_SCENE = GitScene(
+    name='git-ops-three-merged', build=_build_three_merged, facts=ThreeMergedFacts,
+)
+
+
+SceneFacts = TypeVar('SceneFacts')
+
+
+class SceneOps:
+    """Copies a scene into the test's repo dir and puts a GitOps (*config*, default git_config) on it."""
+
+    def __init__(self, dest: Path, git_config: GitConfig) -> None:
+        self._dest = dest
+        self._git_config = git_config
+
+    def __call__(
+        self, scene: GitScene[SceneFacts], config: GitConfig | None = None,
+    ) -> tuple[GitOps, SceneFacts]:
+        copied = copy_scene(self._dest, scene)
+        return GitOps(config or self._git_config, copied.root), copied.facts
+
+
+@pytest.fixture
+def scene_ops(tmp_path: Path, git_config: GitConfig) -> SceneOps:
+    return SceneOps(tmp_path / 'repo', git_config)
+
+
 CopyMerged = Callable[..., Merged]
 
 
 @pytest.fixture
-def copy_merged(tmp_path: Path, git_config: GitConfig) -> CopyMerged:
-    """Make tmp_path/'repo' a private copy of a merged scene, with a GitOps (*config*, default git_config) on it."""
+def copy_merged(scene_ops: SceneOps) -> CopyMerged:
+    """A private copy of a merged scene (default MERGED_SCENE), with a GitOps (*config*) on it."""
     def copy(scene: GitScene[MergedFacts] = MERGED_SCENE, config: GitConfig | None = None) -> Merged:
-        copied = copy_scene(tmp_path / 'repo', scene)
-        return Merged(GitOps(config or git_config, copied.root), copied.facts)
+        return Merged(*scene_ops(scene, config))
 
     return copy
 
@@ -313,17 +365,44 @@ REMERGE_SCENE = GitScene(
     facts=RemergeFacts,
 )
 
+@dataclass(frozen=True)
+class LandedFacts:
+    """task/<branch> merged, advanced onto main, then its worktree and branch cleaned up."""
+
+    branch: str
+    merge_commit: str
+
+
+async def _build_landed_and_deleted(root: Path) -> LandedFacts:
+    build_repo(root, README_SEED)
+    git_ops = GitOps(_default_git_config(), root)
+    tid = '10'
+    wt_info = await git_ops.create_worktree(tid)
+    (wt_info.path / f'task_{tid}.py').write_text(f'task_{tid} = True\n')
+    await git_ops.commit(wt_info.path, f'Add task {tid}')
+    result = await git_ops.merge_to_main(wt_info.path, tid)
+    assert result.success and result.merge_commit and result.merge_worktree
+    assert (await git_ops.advance_main(result.merge_commit)).result == 'advanced'
+    await git_ops.cleanup_merge_worktree(result.merge_worktree)
+    await git_ops.cleanup_worktree(wt_info.path, tid)
+    return LandedFacts(branch=tid, merge_commit=result.merge_commit)
+
+
+LANDED_AND_DELETED_SCENE = GitScene(
+    name='git-ops-landed-and-deleted', build=_build_landed_and_deleted, facts=LandedFacts,
+)
+
 CopyRemerge = Callable[[], Remerge]
 
 
 @pytest.fixture
-def copy_remerge(tmp_path: Path, git_config: GitConfig) -> CopyRemerge:
-    """Make tmp_path/'repo' a private copy of REMERGE_SCENE, with a GitOps on it."""
+def copy_remerge(scene_ops: SceneOps) -> CopyRemerge:
+    """A private copy of REMERGE_SCENE, with a GitOps on it."""
     def copy() -> Remerge:
-        copied = copy_scene(tmp_path / 'repo', REMERGE_SCENE)
-        return Remerge(GitOps(git_config, copied.root), copied.facts)
+        return Remerge(*scene_ops(REMERGE_SCENE))
 
     return copy
+
 
 
 async def _setup_repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
@@ -1181,27 +1260,16 @@ class TestWorktreeLifecycle:
         await git_ops.cleanup_merge_worktree(result.merge_worktree)
         assert not result.merge_worktree.exists()
 
-    async def test_advance_main_rejects_non_ancestor(self, git_ops: GitOps):
+    async def test_advance_main_rejects_non_ancestor(self, copy_remerge: CopyRemerge):
         """advance_main rejects a SHA that isn't a descendant of main."""
-        # Use a commit from a branch that hasn't been merged
-        worktree_info = await git_ops.create_worktree('orphan')
-        (worktree_info.path / 'orphan.py').write_text('x = 1\n')
-        await git_ops.commit(worktree_info.path, 'Orphan commit')
+        # The scene committed on branch B off the original main and advanced
+        # main to A's merge; B's branch commit was never landed.
+        scene = copy_remerge()
+        git_ops = scene.git_ops
 
-        # Advance main to a different commit first
-        worktree_info2 = await git_ops.create_worktree('advance-first')
-        (worktree_info2.path / 'first.py').write_text('y = 1\n')
-        await git_ops.commit(worktree_info2.path, 'First commit')
-        result = await git_ops.merge_to_main(worktree_info2.path, 'advance-first')
-        assert result.success
-        assert result.merge_commit is not None
-        assert result.merge_worktree is not None
-        await git_ops.advance_main(result.merge_commit)
-        await git_ops.cleanup_merge_worktree(result.merge_worktree)
-
-        # Now the orphan branch's commit is NOT a descendant of new main
+        # The unmerged branch's commit is NOT a descendant of new main
         _, orphan_sha, _ = await _run(
-            ['git', 'rev-parse', 'HEAD'], cwd=worktree_info.path,
+            ['git', 'rev-parse', 'HEAD'], cwd=scene.branch_b_worktree,
         )
         assert (await git_ops.advance_main(orphan_sha)).result == 'not_descendant'
 
@@ -2032,7 +2100,6 @@ class TestAdvanceMainDivergenceWarning:
                 branch=merge_b.facts.branch_b,
             )
 
-
         assert result.result == 'advanced'
 
         # No divergence WARNING: live ref == M^2, nothing moved.
@@ -2502,7 +2569,6 @@ class TestWorkingTreeSync:
                 merge_result.merge_worktree,
                 branch=merged.facts.branch,
                 expected_main='0' * 40,  # force CAS failure
-
             )
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
 
@@ -3049,7 +3115,6 @@ class TestWorkingTreeSync:
         await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
         assert result.result == 'advanced'
 
-
         # Merged file landed on main
         assert (git_ops.project_root / 'disjoint_merge_file.py').exists()
 
@@ -3065,7 +3130,7 @@ class TestWorkingTreeSync:
             'pre-existing human stash entry must survive the merge worker untouched'
         )
 
-    async def test_overlapping_advances_never_contend_for_the_park_ref(self, git_ops: GitOps):
+    async def test_overlapping_advances_never_contend_for_the_park_ref(self, scene_ops: SceneOps):
         """Two in-process advances over a dirty main checkout run one after the other.
 
         The merge worker has two main writers (the verifier's CAS and a
@@ -3073,14 +3138,8 @@ class TestWorkingTreeSync:
         second find the first's MERGE_PARK_REF ('stash_failed', which halts the
         queue) or its index.lock ('park_lock_contended').
         """
-        merges = []
-        for branch, filename in (('overlap-a', 'overlap_a.py'), ('overlap-b', 'overlap_b.py')):
-            worktree_info = await git_ops.create_worktree(branch)
-            (worktree_info.path / filename).write_text('x = 1\n')
-            await git_ops.commit(worktree_info.path, f'Add {filename}')
-            merged = await git_ops.merge_to_main(worktree_info.path, branch)
-            assert merged.success and merged.merge_commit is not None
-            merges.append(merged.merge_commit)
+        git_ops, merged = scene_ops(THREE_MERGED_SCENE)
+        merges = merged.merge_commits[:2]
         wip_content = '# overlapping WIP\n'
         (git_ops.project_root / 'README.md').write_text(wip_content)
 
@@ -3208,7 +3267,6 @@ class TestWorkingTreeSync:
             cwd=git_ops.project_root,
         )
 
-
         # Dirty a tracked file to arm the park attempt.
         (git_ops.project_root / 'README.md').write_text('# WIP racing a stale park ref\n')
 
@@ -3266,15 +3324,10 @@ class TestAdvanceMainConflictMarkerGate:
         )
 
     async def test_advance_main_still_advances_clean_merge(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """Companion case: a clean merge commit (no markers) still advances normally."""
-        wt = await git_ops.create_worktree('marker-gate-clean-advance')
-        (wt.path / 'clean.py').write_text('x = 1\n')
-        await git_ops.commit(wt.path, 'Add clean file')
-        merge_result = await git_ops.merge_to_main(wt.path, 'marker-gate-clean-advance')
-        assert merge_result.success
-        assert merge_result.merge_commit is not None
+        git_ops, merge_result = merged.git_ops, merged
 
         result = await git_ops.advance_main(merge_result.merge_commit)
         if merge_result.merge_worktree:
@@ -4056,31 +4109,17 @@ class TestFindMergeMarker:
     """
 
     async def test_returns_merge_sha_when_branch_deleted_with_marker(
-        self, git_ops: GitOps
+        self, scene_ops: SceneOps,
     ):
         """find_merge_marker returns the merge commit SHA when the branch was
         merged to main and then deleted via cleanup_worktree.
 
-        Real git fixture: create_worktree → commit → merge_to_main → advance_main
+        Real git scene: create_worktree → commit → merge_to_main → advance_main
         → cleanup_merge_worktree → cleanup_worktree (branch deleted), then assert
         the returned SHA matches the merge commit SHA.
         """
-        tid = 'mm-1'
-        wt_info = await git_ops.create_worktree(tid)
-        assert wt_info is not None
-        (wt_info.path / f'{tid}.py').write_text(f'{tid} = True\n')
-        await git_ops.commit(wt_info.path, f'Add {tid}')
-
-        result = await git_ops.merge_to_main(wt_info.path, tid)
-        assert result.success
-        assert result.merge_commit is not None
-        assert result.merge_worktree is not None
-
-        adv = await git_ops.advance_main(result.merge_commit)
-        assert adv.result == 'advanced'
-
-        await git_ops.cleanup_merge_worktree(result.merge_worktree)
-        await git_ops.cleanup_worktree(wt_info.path, tid)
+        git_ops, result = scene_ops(LANDED_AND_DELETED_SCENE)
+        tid = result.branch
 
         # Branch is now deleted — find_merge_marker should find the merge commit
         marker_sha = await git_ops.find_merge_marker(f'task/{tid}')
@@ -4115,7 +4154,7 @@ class TestFindMergeMarker:
         assert result is None
 
     async def test_substring_safety_task_1_does_not_match_task_10(
-        self, git_ops: GitOps
+        self, scene_ops: SceneOps,
     ):
         """Substring safety: merging task/10 writes 'Merge task/10 into main'.
         find_merge_marker('task/1') must NOT match this commit.
@@ -4123,23 +4162,9 @@ class TestFindMergeMarker:
         A marker's subject must EQUAL 'Merge task/1 into main', which
         'Merge task/10 into main' does not.
         """
-        # Merge task/10 and delete branch
-        tid = '10'
-        wt_info = await git_ops.create_worktree(tid)
-        assert wt_info is not None
-        (wt_info.path / f'task_{tid}.py').write_text(f'task_{tid} = True\n')
-        await git_ops.commit(wt_info.path, f'Add task {tid}')
-
-        result = await git_ops.merge_to_main(wt_info.path, tid)
-        assert result.success
-        assert result.merge_commit is not None
-        assert result.merge_worktree is not None
-
-        adv = await git_ops.advance_main(result.merge_commit)
-        assert adv.result == 'advanced'
-
-        await git_ops.cleanup_merge_worktree(result.merge_worktree)
-        await git_ops.cleanup_worktree(wt_info.path, tid)
+        # The scene merged task/10 and deleted the branch
+        git_ops, landed = scene_ops(LANDED_AND_DELETED_SCENE)
+        assert landed.branch == '10'
 
         # task/10 branch is deleted; merge marker 'Merge task/10 into main' exists
         # find_merge_marker('task/1') must NOT find it
@@ -4170,7 +4195,7 @@ class TestFindMergeMarker:
         assert result is None
 
     async def test_returns_single_sha_when_branch_reopened_with_two_merges(
-        self, git_ops: GitOps
+        self, scene_ops: SceneOps,
     ):
         """find_merge_marker returns exactly one 40-char SHA in the re-opened-task
         scenario described in the function's own docstring: a task branch is merged,
@@ -4181,25 +4206,10 @@ class TestFindMergeMarker:
         corrupting done_provenance={'commit': marker_sha} in harness reconcile.
         The newest marker must win, as a single SHA.
         """
-        tid = 'reopened-1'
-
-        # --- Iteration 1 ---
-        wt_info = await git_ops.create_worktree(tid)
-        assert wt_info is not None
-        (wt_info.path / f'iter1_{tid}.py').write_text(f'iter1_{tid} = True\n')
-        await git_ops.commit(wt_info.path, 'Add iter1')
-
-        result1 = await git_ops.merge_to_main(wt_info.path, tid)
-        assert result1.success
-        assert result1.merge_commit is not None
-        assert result1.merge_worktree is not None
-
-        adv1 = await git_ops.advance_main(result1.merge_commit)
-        assert adv1.result == 'advanced'
-
-        await git_ops.cleanup_merge_worktree(result1.merge_worktree)
-        await git_ops.cleanup_worktree(wt_info.path, tid)
-        first_sha = result1.merge_commit
+        # --- Iteration 1: the scene merged, advanced and deleted the branch ---
+        git_ops, iteration1 = scene_ops(LANDED_AND_DELETED_SCENE)
+        tid = iteration1.branch
+        first_sha = iteration1.merge_commit
 
         # --- Iteration 2 (same tid — branch was deleted, so this is a fresh branch) ---
         wt_info2 = await git_ops.create_worktree(tid)
@@ -8083,13 +8093,10 @@ class TestFindInflightMergeWorktree:
         return wt_info
 
     async def test_returns_worktree_path_for_matching_branch(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """find_inflight_merge_worktree returns the _merge-* path for a matching branch."""
-        branch = 'findme'
-        wt_info = await self._make_branch_with_commit(git_ops, branch)
-        result = await git_ops.merge_to_main(wt_info.path, branch)
-        assert result.success, f'merge_to_main failed: {result}'
+        git_ops, result, branch = merged.git_ops, merged, merged.facts.branch
 
         try:
             found = await git_ops.find_inflight_merge_worktree(branch)
@@ -8107,19 +8114,16 @@ class TestFindInflightMergeWorktree:
         assert found is None
 
     async def test_returns_none_for_subject_mismatch(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """Returns None when a _merge-* worktree exists but for a DIFFERENT branch.
 
         Specifically 'X0' must NOT match a query for 'X' — guards against
         substring-safety issues.
         """
-        branch_x0 = 'prefixbranch0'
-        branch_x = 'prefixbranch'
-
-        wt_info = await self._make_branch_with_commit(git_ops, branch_x0)
-        result = await git_ops.merge_to_main(wt_info.path, branch_x0)
-        assert result.success, f'merge_to_main failed: {result}'
+        git_ops, result = merged.git_ops, merged
+        branch_x0 = merged.facts.branch
+        branch_x = branch_x0[:-1]
 
         try:
             # Searching for 'prefixbranch' must NOT match the 'prefixbranch0' worktree
@@ -8239,16 +8243,6 @@ class TestReclaimWorktreeBuildArtifacts:
 # ---------------------------------------------------------------------------
 
 
-async def _get_merge_commit(git_ops: GitOps, branch_name: str, filename: str) -> str:
-    """Helper: create a feature branch, commit a file, merge to main, return merge_commit."""
-    wt_info = await git_ops.create_worktree(branch_name)
-    (wt_info.path / filename).write_text(f'{branch_name} = True\n')
-    await git_ops.commit(wt_info.path, f'Add {filename}')
-    result = await git_ops.merge_to_main(wt_info.path, branch_name)
-    assert result.success and result.merge_commit
-    return result.merge_commit
-
-
 def test_git_config_persistent_merge_worktree_knobs():
     """GitConfig knobs for the persistent warm merge-verify worktree feature.
 
@@ -8305,15 +8299,13 @@ class TestPersistentMergeWorktree:
         )
 
     async def test_reset_persistent_merge_worktree_create_once(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """reset_persistent_merge_worktree creates worktree on first call.
 
         Step 3 (RED): method/property absent today — test must fail before impl.
         """
-        merge_commit = await _get_merge_commit(
-            git_ops, 'warm-create-1', 'warm_create.py',
-        )
+        git_ops, merge_commit = merged.git_ops, merged.merge_commit
 
         warm_path = await git_ops.reset_persistent_merge_worktree(merge_commit)
 
@@ -8341,7 +8333,7 @@ class TestPersistentMergeWorktree:
     # ------------------------------------------------------------------
 
     async def test_reset_persistent_merge_worktree_reset_in_place(
-        self, git_ops: GitOps,
+        self, scene_ops: SceneOps,
     ):
         """reset_persistent_merge_worktree resets in-place on a second call.
 
@@ -8355,9 +8347,8 @@ class TestPersistentMergeWorktree:
         Step 5 (RED): reset-in-place branch not yet implemented.
         """
         # --- First reset: create at merge_commit A ---
-        merge_commit_a = await _get_merge_commit(
-            git_ops, 'warm-reset-a', 'warm_a.py',
-        )
+        git_ops, merged = scene_ops(THREE_MERGED_SCENE)
+        merge_commit_a = merged.merge_commits[0]
         warm_path = await git_ops.reset_persistent_merge_worktree(merge_commit_a)
         assert warm_path.exists()
 
@@ -8369,10 +8360,8 @@ class TestPersistentMergeWorktree:
         stray_txt = warm_path / 'stray.txt'
         stray_txt.write_text('stray untracked\n')
 
-        # --- Second reset: create a different merge_commit B ---
-        merge_commit_b = await _get_merge_commit(
-            git_ops, 'warm-reset-b', 'warm_b.py',
-        )
+        # --- Second reset: a different merge_commit B ---
+        merge_commit_b = merged.merge_commits[1]
         warm_path_b = await git_ops.reset_persistent_merge_worktree(merge_commit_b)
 
         # Same single registered path
@@ -8404,12 +8393,13 @@ class TestPersistentMergeWorktree:
             f'HEAD should be B={merge_commit_b[:8]}, got {head_sha.strip()[:8]}'
         )
 
-        # Source reflects B: warm_b.py present, warm_a.py absent
-        assert (warm_path_b / 'warm_b.py').exists(), (
-            'warm_b.py (B commit) should be present in warm worktree'
+        # Source reflects B: B's file present, A's file absent
+        file_a, file_b = merged.files[:2]
+        assert (warm_path_b / file_b).exists(), (
+            f'{file_b} (B commit) should be present in warm worktree'
         )
-        assert not (warm_path_b / 'warm_a.py').exists(), (
-            'warm_a.py (A commit) should NOT be present after reset to B'
+        assert not (warm_path_b / file_a).exists(), (
+            f'{file_a} (A commit) should NOT be present after reset to B'
         )
 
         # target/cache.bin STILL EXISTS (target/ retained → warm)
@@ -8427,16 +8417,14 @@ class TestPersistentMergeWorktree:
     # ------------------------------------------------------------------
 
     async def test_cleanup_merge_worktree_noop_on_persistent_path(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """cleanup_merge_worktree is a no-op on _merge-verify (warm survives).
 
         Step 7 (RED): cleanup removes the fixed path today — must fail before
         the no-op guard is added in step-8.
         """
-        merge_commit = await _get_merge_commit(
-            git_ops, 'warm-cleanup-1', 'warm_cleanup.py',
-        )
+        git_ops, merge_commit = merged.git_ops, merged.merge_commit
         warm_path = await git_ops.reset_persistent_merge_worktree(merge_commit)
         assert warm_path.exists()
 
@@ -8524,15 +8512,13 @@ class TestPersistentMergeWorktree:
     # Step 9 — _iter_merge_worktrees exempts _merge-verify
     # ------------------------------------------------------------------
 
-    async def test_prune_skips_persistent_worktree(self, git_ops: GitOps):
+    async def test_prune_skips_persistent_worktree(self, merged: Merged):
         """prune_stale_merge_worktrees removes ephemeral but NOT _merge-verify.
 
         Step 9 (RED): prune force-removes _merge-verify today.
         """
         # Register the warm worktree
-        merge_commit = await _get_merge_commit(
-            git_ops, 'warm-prune-1', 'warm_prune.py',
-        )
+        git_ops, merge_commit = merged.git_ops, merged.merge_commit
         warm_path = await git_ops.reset_persistent_merge_worktree(merge_commit)
         assert warm_path.exists()
 
@@ -8563,21 +8549,19 @@ class TestPersistentMergeWorktree:
         )
 
     async def test_find_inflight_never_returns_persistent_path(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """find_inflight_merge_worktree never returns _merge-verify.
 
         Step 9 (RED): _iter_merge_worktrees doesn't yet skip _merge-verify.
         """
         # Register the warm worktree at some merge commit
-        merge_commit = await _get_merge_commit(
-            git_ops, 'warm-inflight-1', 'warm_inflight.py',
-        )
+        git_ops, merge_commit = merged.git_ops, merged.merge_commit
         warm_path = await git_ops.reset_persistent_merge_worktree(merge_commit)
         assert warm_path.exists()
 
         # find_inflight_merge_worktree(any branch) must never return warm_path
-        result = await git_ops.find_inflight_merge_worktree('warm-inflight-1')
+        result = await git_ops.find_inflight_merge_worktree(merged.facts.branch)
         assert result != warm_path, (
             'find_inflight_merge_worktree must never return _merge-verify'
         )
@@ -8587,7 +8571,7 @@ class TestPersistentMergeWorktree:
     # ------------------------------------------------------------------
 
     async def test_reset_persistent_merge_worktree_multi_artifact_dirs(
-        self, git_config: GitConfig, git_repo: Path,
+        self, git_config: GitConfig, scene_ops: SceneOps,
     ):
         """Multi-dir reap_build_artifact_dirs: ALL configured dirs retained.
 
@@ -8602,12 +8586,10 @@ class TestPersistentMergeWorktree:
         cfg = git_config.model_copy(
             update={'reap_build_artifact_dirs': ['build', 'dist']}
         )
-        multi_ops = GitOps(cfg, git_repo)
+        multi_ops, merged = scene_ops(THREE_MERGED_SCENE, cfg)
 
         # Create warm worktree at merge_commit_a
-        merge_commit_a = await _get_merge_commit(
-            multi_ops, 'multi-dir-a', 'multi_a.py',
-        )
+        merge_commit_a = merged.merge_commits[0]
         warm_path = await multi_ops.reset_persistent_merge_worktree(merge_commit_a)
         assert warm_path.exists()
 
@@ -8623,10 +8605,8 @@ class TestPersistentMergeWorktree:
         stray_txt = warm_path / 'stray.txt'
         stray_txt.write_text('stray untracked\n')
 
-        # Create a second merge_commit_b and reset in place
-        merge_commit_b = await _get_merge_commit(
-            multi_ops, 'multi-dir-b', 'multi_b.py',
-        )
+        # A second merge_commit_b: reset in place
+        merge_commit_b = merged.merge_commits[1]
         await multi_ops.reset_persistent_merge_worktree(merge_commit_b)
 
         # BOTH configured build-artifact dirs must survive (warm retained)
@@ -8699,7 +8679,7 @@ class TestPersistentOfflineDeepWorktree:
     # ------------------------------------------------------------------
 
     async def test_reset_persistent_offline_deep_worktree_create_once_and_prune_exempt(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """reset_persistent_offline_deep_worktree creates on first call; prune-exempt.
 
@@ -8709,9 +8689,7 @@ class TestPersistentOfflineDeepWorktree:
 
         Step 5 (RED): method absent today — test must fail before impl.
         """
-        merge_commit = await _get_merge_commit(
-            git_ops, 'offline-deep-create-1', 'offline_deep_create.py',
-        )
+        git_ops, merge_commit = merged.git_ops, merged.merge_commit
 
         warm_path = await git_ops.reset_persistent_offline_deep_worktree(merge_commit)
 
@@ -8764,7 +8742,7 @@ class TestPersistentOfflineDeepWorktree:
     # ------------------------------------------------------------------
 
     async def test_reset_persistent_offline_deep_worktree_reset_in_place_retains_own_target(
-        self, git_ops: GitOps,
+        self, scene_ops: SceneOps,
     ):
         """reset_persistent_offline_deep_worktree resets in-place on a second call.
 
@@ -8781,9 +8759,8 @@ class TestPersistentOfflineDeepWorktree:
         currently hits create-once self-heal / raises or mis-behaves).
         """
         # --- First reset: create at merge_commit A ---
-        merge_commit_a = await _get_merge_commit(
-            git_ops, 'offline-deep-reset-a', 'offline_deep_a.py',
-        )
+        git_ops, merged = scene_ops(THREE_MERGED_SCENE)
+        merge_commit_a = merged.merge_commits[0]
         warm_path = await git_ops.reset_persistent_offline_deep_worktree(merge_commit_a)
         assert warm_path.exists()
 
@@ -8795,10 +8772,8 @@ class TestPersistentOfflineDeepWorktree:
         stray_txt = warm_path / 'stray.txt'
         stray_txt.write_text('stray untracked\n')
 
-        # --- Second reset: create a different merge_commit B ---
-        merge_commit_b = await _get_merge_commit(
-            git_ops, 'offline-deep-reset-b', 'offline_deep_b.py',
-        )
+        # --- Second reset: a different merge_commit B ---
+        merge_commit_b = merged.merge_commits[1]
         warm_path_b = await git_ops.reset_persistent_offline_deep_worktree(merge_commit_b)
 
         # Same single registered path
@@ -8830,12 +8805,13 @@ class TestPersistentOfflineDeepWorktree:
             f'HEAD should be B={merge_commit_b[:8]}, got {head_sha.strip()[:8]}'
         )
 
-        # Source reflects B: offline_deep_b.py present, offline_deep_a.py absent
-        assert (warm_path_b / 'offline_deep_b.py').exists(), (
-            'offline_deep_b.py (B commit) should be present in warm worktree'
+        # Source reflects B: B's file present, A's file absent
+        file_a, file_b = merged.files[:2]
+        assert (warm_path_b / file_b).exists(), (
+            f'{file_b} (B commit) should be present in warm worktree'
         )
-        assert not (warm_path_b / 'offline_deep_a.py').exists(), (
-            'offline_deep_a.py (A commit) should NOT be present after reset to B'
+        assert not (warm_path_b / file_a).exists(), (
+            f'{file_a} (A commit) should NOT be present after reset to B'
         )
 
         # target/cache.bin STILL EXISTS (target/ retained -> self-warming)
@@ -8862,7 +8838,7 @@ class TestPersistentOfflineDeepWorktree:
     # ------------------------------------------------------------------
 
     async def test_cleanup_merge_worktree_noop_on_offline_deep_path(
-        self, git_ops: GitOps,
+        self, merged: Merged,
     ):
         """cleanup_merge_worktree is a no-op on _offline-deep (it survives).
 
@@ -8872,9 +8848,7 @@ class TestPersistentOfflineDeepWorktree:
         persistent_merge_worktree_path, so the offline-deep path would be
         force-removed.
         """
-        merge_commit = await _get_merge_commit(
-            git_ops, 'offline-deep-cleanup-1', 'offline_deep_cleanup.py',
-        )
+        git_ops, merge_commit = merged.git_ops, merged.merge_commit
         warm_path = await git_ops.reset_persistent_offline_deep_worktree(merge_commit)
         assert warm_path.exists()
 
@@ -8957,12 +8931,9 @@ class TestAcquireHostVerifyWorktree:
     Step-5 (RED): method absent today — AttributeError.
     """
 
-    async def test_knob_off_returns_ephemeral(
-        self, git_config: GitConfig, git_repo: Path,
-    ):
+    async def test_knob_off_returns_ephemeral(self, merged: Merged):
         """Knob OFF: returns an ephemeral _merge-<uuid> path, NOT the fixed warm path."""
-        ops = GitOps(git_config, git_repo)
-        merge_sha = await _get_merge_commit(ops, 'knob-off-a', 'knob_off_a.py')
+        ops, merge_sha = merged.git_ops, merged.merge_commit
 
         wt = await ops.acquire_host_verify_worktree(merge_sha)
         try:
@@ -8980,17 +8951,18 @@ class TestAcquireHostVerifyWorktree:
             await ops.cleanup_merge_worktree(wt)
 
     async def test_knob_on_every_n_0_returns_warm_path(
-        self, git_config: GitConfig, git_repo: Path,
+        self, git_config: GitConfig, scene_ops: SceneOps,
     ):
         """Knob ON, every_n=0 (disabled): consecutive calls return the same fixed warm path."""
         cfg = git_config.model_copy(update={
             'persistent_merge_worktree': True,
             'persistent_merge_worktree_safety_valve_every_n': 0,
         })
-        ops = GitOps(cfg, git_repo)
+        ops, merged = scene_ops(THREE_MERGED_SCENE, cfg)
+        git_repo = ops.project_root
         warm_path = ops.persistent_merge_worktree_path
 
-        sha1 = await _get_merge_commit(ops, 'warm-call1', 'warm_call1.py')
+        sha1 = merged.merge_commits[0]
         wt1 = await ops.acquire_host_verify_worktree(sha1)
         assert wt1.resolve() == warm_path.resolve(), (
             f'First call with knob ON must return warm path; got: {wt1}'
@@ -9002,7 +8974,7 @@ class TestAcquireHostVerifyWorktree:
         cache_file = target_dir / 'cache.bin'
         cache_file.write_bytes(b'\xde\xad\xbe\xef')
 
-        sha2 = await _get_merge_commit(ops, 'warm-call2', 'warm_call2.py')
+        sha2 = merged.merge_commits[1]
         wt2 = await ops.acquire_host_verify_worktree(sha2)
         assert wt2.resolve() == warm_path.resolve(), (
             f'Second call must also return the same warm path; got: {wt2}'
@@ -9029,17 +9001,18 @@ class TestAcquireHostVerifyWorktree:
         )
 
     async def test_knob_on_every_n_1_always_uses_ephemeral(
-        self, git_config: GitConfig, git_repo: Path,
+        self, git_config: GitConfig, copy_merged: CopyMerged,
     ):
         """Knob ON, every_n=1: every call is safety-valve-due → ephemeral, warm NOT created."""
         cfg = git_config.model_copy(update={
             'persistent_merge_worktree': True,
             'persistent_merge_worktree_safety_valve_every_n': 1,
         })
-        ops = GitOps(cfg, git_repo)
+        merged = copy_merged(config=cfg)
+        ops = merged.git_ops
         warm_path = ops.persistent_merge_worktree_path
 
-        sha = await _get_merge_commit(ops, 'valve-n1', 'valve_n1.py')
+        sha = merged.merge_commit
         wt = await ops.acquire_host_verify_worktree(sha)
         try:
             assert wt.resolve() != warm_path.resolve(), (
@@ -9052,25 +9025,23 @@ class TestAcquireHostVerifyWorktree:
             await ops.cleanup_merge_worktree(wt)
 
     async def test_knob_on_every_n_3_call3_uses_ephemeral(
-        self, git_config: GitConfig, git_repo: Path,
+        self, git_config: GitConfig, scene_ops: SceneOps,
     ):
         """Knob ON, every_n=3: calls 1 and 2 → warm; call 3 → ephemeral (valve due)."""
         cfg = git_config.model_copy(update={
             'persistent_merge_worktree': True,
             'persistent_merge_worktree_safety_valve_every_n': 3,
         })
-        ops = GitOps(cfg, git_repo)
+        ops, merged = scene_ops(THREE_MERGED_SCENE, cfg)
         warm_path = ops.persistent_merge_worktree_path
 
-        sha1 = await _get_merge_commit(ops, 'valve-n3-a', 'valve_n3_a.py')
+        sha1, sha2, sha3 = merged.merge_commits
         wt1 = await ops.acquire_host_verify_worktree(sha1)
         assert wt1.resolve() == warm_path.resolve(), 'Call 1 must use warm path'
 
-        sha2 = await _get_merge_commit(ops, 'valve-n3-b', 'valve_n3_b.py')
         wt2 = await ops.acquire_host_verify_worktree(sha2)
         assert wt2.resolve() == warm_path.resolve(), 'Call 2 must use warm path'
 
-        sha3 = await _get_merge_commit(ops, 'valve-n3-c', 'valve_n3_c.py')
         wt3 = await ops.acquire_host_verify_worktree(sha3)
         try:
             assert wt3.resolve() != warm_path.resolve(), (
