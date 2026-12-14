@@ -1240,8 +1240,8 @@ def retargetable_pytest_parse(raw: str) -> VerifyCmd | None:
     if parsed.cwd_rel is not None and any(map(_names_a_cwd_relative_path_flag, parsed.base_flags)):
         return None
     tokens = shlex.split(raw)
-    after_head = tokens[len(tokens) - len(parsed.base_flags) - len(parsed.targets):]
-    if _a_target_may_be_an_unbound_flags_value(after_head):
+    after_pytest = tokens[_peel_wrappers(tokens).head + 1:]
+    if _a_target_may_be_an_unbound_flags_value(after_pytest):
         return None
     return parsed
 
@@ -1304,8 +1304,17 @@ def _parse_chain(raw: str, tokens: list[str]) -> VerifyCmd:
     return VerifyCmd(tool=ToolKind.OPAQUE, raw=raw)
 
 
-def _parse_single_segment(raw: str, tokens: list[str]) -> VerifyCmd:
-    """Decompose a single-segment (non-chained) command into a VerifyCmd."""
+@dataclass(frozen=True)
+class _PeeledWrappers:
+    """What a segment's leading ``cd <dir> &&`` and ``uv run`` wrapper say, and where its tool head starts."""
+
+    cwd_rel: str | None
+    uv_project: str | None
+    head: int
+
+
+def _peel_wrappers(tokens: list[str]) -> _PeeledWrappers:
+    """Peel *tokens*' leading ``cd <dir> &&`` and ``uv run [--project X] [--directory X]`` wrapper."""
     idx = 0
     cwd_rel: str | None = None
 
@@ -1339,13 +1348,18 @@ def _parse_single_segment(raw: str, tokens: list[str]) -> VerifyCmd:
                 idx += 2
             else:
                 break
+    return _PeeledWrappers(cwd_rel=cwd_rel, uv_project=uv_project, head=idx)
 
-    rest = tokens[idx:]
+
+def _parse_single_segment(raw: str, tokens: list[str]) -> VerifyCmd:
+    """Decompose a single-segment (non-chained) command into a VerifyCmd."""
+    peeled = _peel_wrappers(tokens)
+    rest = tokens[peeled.head:]
 
     # A chain operator anywhere in what's left (beyond the single leading
     # cd/uv-run peeled above) means *raw* is a multi-segment command, not one
     # tool invocation — classify by scanning the ORIGINAL, unpeeled tokens.
-    # The speculative cwd_rel/uv_project computed above are discarded: a
+    # The speculative cwd_rel/uv_project peeled above are discarded: a
     # raw-retained chain carries no structured fields, only `tool` + `raw`.
     if any(tok in _CHAIN_OPERATOR_TOKENS for tok in rest):
         return _parse_chain(raw, tokens)
@@ -1419,8 +1433,8 @@ def _parse_single_segment(raw: str, tokens: list[str]) -> VerifyCmd:
 
     return VerifyCmd(
         tool=tool,
-        uv_project=uv_project,
-        cwd_rel=cwd_rel,
+        uv_project=peeled.uv_project,
+        cwd_rel=peeled.cwd_rel,
         base_flags=base_flags,
         targets=targets,
         wrappers=wrappers,
