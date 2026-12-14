@@ -36,7 +36,11 @@ import verify_host_observe
 import verify_host_reference
 import yaml
 from orchestrator.config import GitConfig, VerifyRunnerConfig
-from orchestrator.verify_cancel import SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL
+from orchestrator.verify_cancel import (
+    SSH_SERVER_ALIVE_COUNT_MAX,
+    SSH_SERVER_ALIVE_INTERVAL,
+    WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
+)
 from orchestrator.verify_host_roster_file import (
     Roster,
     RosterFileError,
@@ -210,6 +214,7 @@ def render_wrapper(spec: HostSpec) -> str:
             f'export {name}=${{{name}:-{shlex.quote(value)}}}' for name, value in spec.wrapper_env.items()
         ),
         '@@DF_CHECKOUT_PATH@@': spec.df_checkout_path,
+        '@@DEFAULT_WATCHDOG_HEARTBEAT_TIMEOUT_SECS@@': repr(float(WATCHDOG_HEARTBEAT_TIMEOUT_SECS)),
     }
     found = set(_TEMPLATE_TOKEN.findall(template))
     if found != values.keys():
