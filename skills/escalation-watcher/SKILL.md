@@ -1356,9 +1356,10 @@ switches on and off. Three behavioural shifts:
    - **One exception: a pre-authorised gate.** A milestone gate that passes the check in
      "Pre-authorised gate spawn" is spawned in AFK posture exactly as when attended. Leo ruled the
      session before he left, so the "needs a human in the session" premise does not hold for it.
-     Nothing else in this shift is relaxed: a gate that fails the check, or whose spawned session
-     has ended with the gate still pending, stays pending + digest + DecisionRecord like any other
-     item left pending (see "After the spawn" in "Pre-authorised gate spawn").
+     Nothing else in this shift is relaxed: a gate that fails the check, whose spawn failed over
+     its launch spec, or whose spawned session has ended with the gate still pending, stays
+     pending + digest + DecisionRecord like any other item left pending (see "After the spawn" in
+     "Pre-authorised gate spawn").
 
 3. **Batch into a digest, don't ping per-item.** Reminding "every 3-5 cycles" is noise when nobody is
    reading. Maintain a single rolling manifest at `<project_root>/data/escalations/afk-digest.md`
@@ -2320,8 +2321,12 @@ comes from `cd "$DARK_FACTORY_ROOT" && .venv/bin/python scripts/check_run_comple
 A `milestone_gate` (filed by the deterministic runner) whose task Leo pre-authorised to run in its
 own session. The key is task metadata, read with `mcp__fused-memory__get_task`, never the
 escalation's summary or detail: `x_preauthorised_spawn = {ruled_by: 'human', ruled_on: '<date>',
-ruling_ref: '<repo path>::<section>', prompt_from: 'description'}`. A sentence in the gate's prose
-authorises nothing; only the key does (INV-11).
+ruling_ref: '<repo path>::<section>', prompt_from: 'description'}`. It may also carry two optional
+fields, the spawned session's launch spec: `model`, any value `skills/spawn/SKILL.md` accepts for
+`CLAUDE_SPAWN_MODEL` (an alias or a full model id), and `effort`, one of the levels it lists for
+`CLAUDE_SPAWN_EFFORT` (today `low`, `medium`, `high`, `xhigh` and `max`; check line 5 reads the
+list there, not this copy). A sentence in the gate's prose authorises nothing, a typed launch spec
+such as `/spawn (fable, x-high) ...` written there included; only the key does (INV-11).
 
 **Spawned already?** Read the record with `mcp__escalation__get_escalation`. If its `triage_note`
 has a line starting `x_preauthorised_spawn_launched:`, a session was already spawned for this
@@ -2345,6 +2350,20 @@ the digest names the failing line:
    ruling, meaning it records Leo's authorisation of this task's spawn. Read the section; an
    absent file, absent heading or a section that does not mention the ruling fails.
 4. The task's description is non-empty.
+5. If the key carries `model` or `effort`, all three of these hold. A key with neither field
+   passes this line.
+   - `effort`, when present, comes with `model` (on the T3 lane the spawn script refuses an effort
+     without a model), and is one of the levels `skills/spawn/SKILL.md` §Arguments lists for
+     `effort`. Read that list, which `skills/spawn/spawn-claude.sh::require_a_known_effort`
+     enforces, not the copy above.
+   - `model` is one token of letters, digits, `.`, `_` and `-` (`[A-Za-z0-9._-]+`). The spawn
+     script splices it unquoted into the launch command, so a space or a shell metacharacter
+     would change that command.
+   - The `ruling_ref` section names that launch spec: the key's model, and its effort when the
+     key carries one. Read it loosely, as one spec spelled two ways: Leo's `(fable, x-high)`
+     matches `model: fable, effort: xhigh`, and an alias matches its full model id. A section
+     that names no spec, or another one, fails: the key's spec must be the one Leo ruled, not one
+     added to the key afterwards.
 
 You judge nothing past the check. Whether the work is right, safe or worth doing is the spawned
 session's call. Nor does any other "Always ask" class bite on what the description asks for
@@ -2382,11 +2401,16 @@ that still asks.
    `CLAUDE_SPAWN_ESCALATION_ID=<escalation_id>` and `CLAUDE_SPAWN_TASK_ID=<task_id>`, which stamp
    the registry record's `escalation_id` and `task_id` fields that "Spawned already?" and "After
    the spawn" find it by; and `CLAUDE_SPAWN_SELF_EXIT=1`, so the session ends itself once its work
-   is done (on the T3 lane that is `CLAUDE_SPAWN_T3_END=archive`).
+   is done (on the T3 lane that is `CLAUDE_SPAWN_T3_END=archive`). When the key carries `model`,
+   also set `CLAUDE_SPAWN_MODEL=<model>`, and when it carries `effort`, `CLAUDE_SPAWN_EFFORT=<effort>`,
+   verbatim from the key. When it carries neither, set neither: the session runs at the spawn
+   skill's defaults, as before.
 3. Append `<esc-id>` to the exclude-file, so the next scan does not re-fire on the pending gate.
 4. Record the spawn in the digest: `afk-digest.md` when AFK, the brief's Standing footer when
-   attended. Name the escalation id, task id and `ruling_ref`. While the session runs, write no
-   "ask Leo" line and no DecisionRecord for it. In the sitting it is a `standing` of kind `owned`
+   attended. Name the escalation id, task id and `ruling_ref`, and the model and effort the session
+   was launched with when the key gave them. While the session runs, write no "ask Leo" line and
+   no DecisionRecord for it, except for a thread launched at another effort (see "A spawn that
+   fails over the launch spec" below). In the sitting it is a `standing` of kind `owned`
    (`scripts/sitting/preparation.py::STANDING_KINDS`), owner the spawn's registry slug, release
    predicate `escalation_closed` on this escalation's id.
 5. At a stop, name it in the handover's In flight section, as its own paragraph: escalation id,
@@ -2413,6 +2437,31 @@ the Standing footer), then ask Leo about the gate under "Always ask": a numbered
 attended; the digest plus a DecisionRecord via `write-decision` when AFK. Carry the session's
 stated escape reason (`action_needed`). An absent `result.md` says the session left no reason.
 Never spawn it again: a re-run is Leo's call.
+
+**A spawn that fails over the launch spec.** The host may not offer the key's `model` or `effort`.
+Not every such failure exits: on the tmux and terminal-emulator lanes a model the CLI rejects only
+at request time can leave the session open, and the rules above cover that like any session. When
+the `/spawn` does exit non-zero over the spec, write its error down before anything else, since a
+compaction or a handover drops it from context and the path above would then report only that the
+session left no reason. Append one line to the triage note with `stamp_triage`, built as in step 1
+(the existing note verbatim, then the line), as one line of sorted JSON:
+`x_preauthorised_spawn_failed: {"at": "<date -u +%FT%TZ>", "error": "<the error's first line>", "exit": <code>}`.
+Name the same first line in the step 4 digest entry. A successor that finds that line handles the
+gate here, by the case its error names, not by the path above. Then:
+- **Nothing was launched**: exit `2` (an unknown effort), `145` (a T3 refusal), or `127` naming no
+  running thread (T3 does not offer the model or the effort). The marker is stamped and there is
+  no session, the same state as a crash between the stamp and the spawn. Clear the standing first,
+  as above, then take the gate to Leo under "Always ask" with the error carried verbatim.
+- **A thread was launched at another effort**: a T3 exit `127` naming a thread that is still
+  running. T3 listed no capability answer, so the launch went ahead unchecked and the read-back
+  differed (`skills/spawn/SKILL.md` "T3 lane" → Effort). A session exists, running outside the
+  spec the key authorised, and it can still resume the gate itself. The completed background task
+  is not its end: track the thread as in flight like any other spawn, by its record. Ask Leo now,
+  without waiting for it to end, naming the thread and carrying the error verbatim. Never archive
+  the thread: stopping or keeping it is Leo's call.
+
+Either way the watcher never spawns again, at this spec or any other, and never drops the launch
+spec to make a spawn succeed: the key authorised that spec, and no other.
 
 **Never resolve the gate.** The spawned session resumes it on success, or leaves it pending for
 Leo at its own escape row. A second spawn is ruled out under "Spawned already?".
