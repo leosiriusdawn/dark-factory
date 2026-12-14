@@ -22,6 +22,7 @@ from shared.finding_key import finding_key, normalise_anchor
 from shared.mcp_envelope import write_failure_reason
 from shared.mcp_post import call_mcp_tool, open_mcp_client
 from shared.safe_io import atomic_write_text, load_json_or_warn
+from shared.task_statuses import TaskStatus
 
 from orchestrator.curator_submit import submit_task_batch
 
@@ -48,7 +49,6 @@ _NO_REPLY = 'no tool reply; see the shared.mcp_post / shared.mcp_envelope warnin
 
 _T = TypeVar('_T')
 
-_DONE = 'done'
 _CHILD_PREFIX = 'child:'
 _RESERVED_PREFIXES = ('slug:', _CHILD_PREFIX)
 
@@ -773,10 +773,10 @@ class _TaskServer:
 
 
 class _Carrier(NamedTuple):
-    """A task carrying a finding key, as the lookup returned it."""
+    """A task carrying a finding key, as the lookup returned it; status None when it named none the store knows."""
 
     task_id: str
-    status: str
+    status: TaskStatus | None
 
 
 @dataclass(frozen=True)
@@ -814,7 +814,18 @@ def _found_carriers(answer: _Answer) -> tuple[tuple[_Carrier, ...], str | None]:
     results = answer.reply.get('results')
     if not isinstance(results, list) or not all(isinstance(r, dict) and 'task_id' in r for r in results):
         return (), f'find_tasks_by_metadata answered without a results list: {str(answer.reply)[:200]}'
-    return tuple(_Carrier(str(result['task_id']), str(result.get('status'))) for result in results), None
+    return tuple(_Carrier(str(result['task_id']), _status(result.get('status'))) for result in results), None
+
+
+def _status(value: object) -> TaskStatus | None:
+    """*value* as a task status; None when it is absent, not a string or unknown, which keeps the key as any
+    status but done does."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return TaskStatus(value)
+    except ValueError:
+        return None
 
 
 def _keeper(carriers: Sequence[_Carrier], refiles_done: bool) -> str | None:
@@ -822,12 +833,12 @@ def _keeper(carriers: Sequence[_Carrier], refiles_done: bool) -> str | None:
     does not refile done keys, the first carrier of any status."""
     if not refiles_done:
         return carriers[0].task_id if carriers else None
-    return next((carrier.task_id for carrier in carriers if carrier.status != _DONE), None)
+    return next((carrier.task_id for carrier in carriers if carrier.status is not TaskStatus.DONE), None)
 
 
 def _superseded(carriers: Sequence[_Carrier]) -> str | None:
     """The newest done task a re-filed key supersedes: the lookup lists carriers by ascending task id."""
-    done = [carrier.task_id for carrier in carriers if carrier.status == _DONE]
+    done = [carrier.task_id for carrier in carriers if carrier.status is TaskStatus.DONE]
     return done[-1] if done else None
 
 

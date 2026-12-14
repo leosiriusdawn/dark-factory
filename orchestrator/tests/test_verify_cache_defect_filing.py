@@ -994,7 +994,7 @@ class TestCostClassCadence:
         assert keyed.task_id == open_task
         assert fake.calls('submit_task') == ()
 
-    @pytest.mark.parametrize('status', ['cancelled', 'deferred', 'blocked'])
+    @pytest.mark.parametrize('status', ['cancelled', 'deferred', 'blocked', 'not-a-status'])
     @pytest.mark.asyncio
     async def test_a_key_any_other_status_carries_stays_keyed(self, tmp_path: Path, status: str) -> None:
         fake = FakeTaskServer()
