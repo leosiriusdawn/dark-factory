@@ -114,15 +114,17 @@ const NARROWED_POLL_URLS = Object.freeze({
 });
 
 // Keys fetched on a USER ACTION rather than by the poll loop, each parameterised
-// by the one value its caller already holds. Four declared rows today:
+// by the one value its caller already holds. Five declared rows today:
 // `terminal`, through which tab_tasks.jsx and, via
 // task_snapshot.js::createTerminalWindowHooks, tabs.jsx::OrchTab fetch
 // `?terminal=<project>`; `taskProse`, a task's description/details
 // addressed by its row's own uid (`<project>/T-<id>`), which the Task Detail
 // pane reads for the selected task and the Escalations drawer for the linked
 // one; `quality`, the Quality tab's one read, addressed by the canonical
-// query qualityQuery builds; and `qualitySnapshotDiff`, one snapshot point's
-// instrument --diff text, addressed by the query snapshotDiffQuery builds.
+// query qualityQuery builds; `qualitySnapshotDiff`, one snapshot point's
+// instrument --diff text, addressed by the query snapshotDiffQuery builds;
+// and `escalationRecord`, one escalation's full record, which the Escalations
+// sidebar reads, addressed by the path suffix escalationAddress builds.
 //
 // A ROW CARRIES BUILDERS, NOT TEMPLATE STRINGS, and nothing re-derives either
 // one at a call site — a caller holds the parameter and asks for the row, so
@@ -183,6 +185,15 @@ const ON_DEMAND_KEYS = {
     fields: Object.freeze(['QUALITY_SNAPSHOT_DIFF']),
     retain: 8,
   },
+  // One escalation's full record, for the Escalations sidebar. PLAIN: the
+  // record is prose, not a measurement.
+  escalationRecord: {
+    url: address => '/api/v2/dashboard/escalation/' + address,
+    key: (address, field = 'ESCALATION_RECORD') => `${field}:${address}`,
+    spec: PLAIN,
+    fields: Object.freeze(['ESCALATION_RECORD']),
+    retain: 8,
+  },
 };
 
 // A task row's uid, `<project>/T-<id>`: the taskProse param. It restates
@@ -202,6 +213,14 @@ function qualityQuery({ project, window: landingWindow, module: moduleName }) {
 // The qualitySnapshotDiff param, in one fixed key order as qualityQuery's is.
 function snapshotDiffQuery({ project, point }) {
   return encodedQuery([['project', project], ['point', point]]);
+}
+
+// The escalationRecord param, the route's path suffix built once here: the
+// id, then the queue encoded as ONE segment. An opaque identity, never parsed
+// back. The queue is the ESCALATIONS subsection id, as escalation_focus.js
+// keys a focus.
+function escalationAddress({ queue, id }) {
+  return `${encodeURIComponent(id)}/${encodeURIComponent(queue)}`;
 }
 
 function encodedQuery(parts) {
@@ -1244,6 +1263,7 @@ const DF_DATA_LOADER_API = {
   taskUid,
   qualityQuery,
   snapshotDiffQuery,
+  escalationAddress,
   requestOnDemand,
   onDemandReceipt,
   REFRESH_OUTCOMES,
