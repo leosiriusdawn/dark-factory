@@ -1031,6 +1031,7 @@ class TestCostClassCadence:
         assert len(fake.created_tasks()) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:13851:3db5187bf0e1')
     async def test_a_superseding_ticket_still_pending_is_followed_at_the_next_attempt(self, tmp_path: Path) -> None:
         fake = FakeTaskServer()
         row = self._growth_row()
