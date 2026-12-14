@@ -63,18 +63,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import os
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
+from _git_fixtures import seed_repo
 from _merge_deep_scene import (
+    DEEP_SCENE_SEED,
     StackedFrontier,
     _abort_hook_at,
+    _add_recording_seed_to_repo,
     _canary_predicate_items_per,
     _CapturingEventStore,
-    _create_branch_editing,
     _drain_residue,
     _ephemeral_merge_wt,
     _event_rows,
@@ -96,6 +102,7 @@ from _merge_deep_scene import (
     _spy_advance_main,
     _spy_chain_lane_release,
     _vouching,
+    create_editing_branches,
     place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
@@ -132,6 +139,7 @@ from _orch_helpers import (
     spawn_budget_violation,
     wait_responsive,
 )
+from _shared_scenes import SHARED_SCENES, SpawnCharge, frozen_record
 from _verify_result_doubles import real_verify_result
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
@@ -181,17 +189,20 @@ def _within_spawn_budget(request, monkeypatch):
     test_spawn_budget_guard.py::TestDeepLandingModuleMarkers pins
     the marker/fixture pairing in BOTH directions.
 
-    A WIRE between two shared parts and nothing else: ``count_git_spawns``
-    is the instrument and ``spawn_budget_violation`` the verdict, both in
-    _orch_helpers.py, both also used by this file's counterpart in
+    A WIRE between shared parts: ``count_git_spawns`` is the instrument and
+    ``spawn_budget_violation`` the verdict, both in _orch_helpers.py, both
+    also used by this file's counterpart in
     test_merge_queue_deep_integration_gate.py.  Which seams are counted, and
     why both of them, is stated once at ``count_git_spawns``; a copy of that
-    instrument here is what would let the two budgets drift apart.
+    instrument here is what would let the two budgets drift apart.  It yields
+    a ``_shared_scenes.py::SpawnCharge``: a test reading a shared scene it did
+    not build is charged that build's spawns.
     """
     spawns = count_git_spawns(monkeypatch)
-    yield
+    charge = SpawnCharge()
+    yield charge
     violation = spawn_budget_violation(
-        spawns(), request.node.nodeid, budget=DEEP_LANDING_SCENE_BUDGET,
+        spawns() + charge.spawns, request.node.nodeid, budget=DEEP_LANDING_SCENE_BUDGET,
     )
     assert violation is None, violation
 
@@ -641,9 +652,10 @@ class TestTipPassAdoptionSignal:
         """
         git_ops = _make_git_ops(git_repo, size=2)
         config = _make_config(git_repo, chain_cap=6)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for tid, fn in (('102', 'b.txt'), ('103', 'c.txt')):
-            await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
+        await create_editing_branches(git_repo, [
+            ('task/101', 'a.txt', 'edit-101\n'),
+            *((f'task/{tid}', fn, f'edit-{tid}\n') for tid, fn in (('102', 'b.txt'), ('103', 'c.txt'))),
+        ])
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         store = _CapturingEventStore()
         worker = _make_worker(
@@ -845,6 +857,16 @@ shared.txt line 5), not with the head, is what makes that hazard real here.
 """
 
 
+#: The five prefix branches: 102 and 105 both edit ``shared.txt`` line 5.
+_PREFIX_SCENE_BRANCHES = (
+    ('task/101', 'a.txt', 'edit-101\n'),
+    ('task/102', 'shared.txt', _shared_txt_with(5, 'from-102')),
+    ('task/103', 'c.txt', 'edit-103\n'),
+    ('task/104', 'd.txt', 'edit-104\n'),
+    ('task/105', 'shared.txt', _shared_txt_with(5, 'from-105')),
+)
+
+
 async def _prefix_scene_upto_finalize(
     git_repo: Path, tmp_path: Path, monkeypatch, *,
     db_name: str = 'delta-walk.db', advance_hook=None, tip_green: bool = True,
@@ -871,15 +893,7 @@ async def _prefix_scene_upto_finalize(
 
     git_ops = _make_git_ops(git_repo, size=2)
     config = _make_config(git_repo, chain_cap=6)
-    await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-    await _create_branch_editing(
-        git_repo, 'task/102', 'shared.txt', _shared_txt_with(5, 'from-102'),
-    )
-    await _create_branch_editing(git_repo, 'task/103', 'c.txt', 'edit-103\n')
-    await _create_branch_editing(git_repo, 'task/104', 'd.txt', 'edit-104\n')
-    await _create_branch_editing(
-        git_repo, 'task/105', 'shared.txt', _shared_txt_with(5, 'from-105'),
-    )
+    await create_editing_branches(git_repo, _PREFIX_SCENE_BRANCHES)
     head_mc = await _merge_commit_off_main(git_repo, 'task/101', '101')
     main_sha = await _rev_parse(git_repo, 'main')
 
@@ -962,38 +976,174 @@ async def _prefix_scene_upto_finalize(
 
 
 
+async def _walked_prefix_scene(
+    git_repo: Path, tmp_path: Path, monkeypatch, *,
+    db_name: str = 'delta-walk.db', advance_hook=None, on_landed=None,
+) -> dict:
+    """:func:`_prefix_scene_upto_finalize`, then THROUGH ``_finalize_inflight``.
+
+    *on_landed*, when given, is installed as the worker's ``_on_merge_landed``
+    hook first; the event-loop turn after finalize lets every
+    ``_on_finalized`` done-callback run.
+    """
+    s = await _prefix_scene_upto_finalize(
+        git_repo, tmp_path, monkeypatch, db_name=db_name, advance_hook=advance_hook,
+    )
+    if on_landed is not None:
+        s['worker']._on_merge_landed = on_landed
+    s['advanced'] = await s['worker']._finalize_inflight(s['entry'])
+    await asyncio.sleep(0)
+    return s
+
+
+@dataclasses.dataclass(frozen=True)
+class _WalkedPrefix:
+    """What :func:`_prefix_scene_upto_finalize` plus ``_finalize_inflight`` did,
+    read once the walk's done-callbacks ran."""
+
+    advanced: bool
+    advance_calls: tuple[tuple[str, str | None], ...]
+    head_mc: str
+    main_sha: str
+    links: tuple[tuple[str, str], ...]
+    tip: str
+    chain_lane: Path | None
+    main_after: str
+    is_ancestor_of_main_rc: Mapping[str, int]
+    outcomes: Mapping[str, tuple[bool, str | None, int | None]]
+    finalized_rows: tuple[Mapping[str, Any], ...]
+    queued_in_all_lanes: tuple[str, ...]
+    queued_normal_request_ids: tuple[str, ...]
+    request_ids: Mapping[str, str]
+    states: Mapping[str, str | None]
+    truncator_events: tuple[str, ...]
+    permits_before_build: Mapping[str, Any]
+    permits_after_build: Mapping[str, Any]
+    permits_after_verify: Mapping[str, Any]
+    lane_releases: tuple[tuple, ...]
+    hook_calls: tuple[tuple[str, str, str], ...]
+    hook_diff_files: tuple[tuple[tuple[str, ...], Exception | None], ...]
+    drained_residue: frozenset[str]
+    quiescence_violation: str | None
+
+
+async def _walk_prefix(
+    scratch: Path, mp: pytest.MonkeyPatch, *, record_hook: bool,
+) -> _WalkedPrefix:
+    """The clean 4-item chain driven THROUGH finalize, as frozen facts.
+
+    The worker and event-store facts are taken the moment the walk returns,
+    before any awaited git read lets deferred work settle; the git reads come
+    next; the residue drain and the quiescence oracle mutate the worker, so
+    they run last and leave a fact behind.
+    """
+    repo = seed_repo(scratch / 'repo', DEEP_SCENE_SEED)
+    await _add_recording_seed_to_repo(repo)
+    seen: list[tuple[str, str, str]] = []
+
+    async def _hook(task_id, base_sha, head_sha):
+        seen.append((task_id, base_sha, head_sha))
+
+    s = await _walked_prefix_scene(repo, scratch, mp, on_landed=_hook if record_hook else None)
+    worker, chain, reqs = s['worker'], s['chain'], s['reqs']
+    outcomes = MappingProxyType({
+        tid: (
+            req.result.done(),
+            req.result.result().status if req.result.done() else None,
+            req.result.result().landed_via_chain if req.result.done() else None,
+        )
+        for tid, req in reqs.items()
+    })
+    queued_in_all_lanes = tuple(queued_in_lane(worker, ALL_LANES))
+    queued_normal_request_ids = tuple(queued_request_ids(worker, 'normal'))
+    states = MappingProxyType({tid: _state_of(worker, req.request_id) for tid, req in reqs.items()})
+    permits_after_verify = frozen_record(s['permits_after_verify'])
+    lane_releases = tuple(s['lane_releases'])
+    hook_calls = tuple(seen)
+    finalized_rows = tuple(frozen_record(row) for row in _finalized_rows(s['db_path']))
+    truncator_events = tuple(_events_for_task(s['db_path'], _DELTA_TRUNCATOR))
+
+    ancestry: dict[str, int] = {}
+    for sha in [s['head_mc'], *(mc for _tid, mc in chain.links)]:
+        ancestry[sha], _, _ = await _run(['git', 'merge-base', '--is-ancestor', sha, 'main'], cwd=repo)
+    main_after = await _rev_parse(repo, 'main')
+    diff_files = []
+    for _tid, base, head in hook_calls:
+        files, err = await s['git_ops'].get_merge_diff_files(base, head)
+        diff_files.append((tuple(files), err))
+
+    drained = frozenset(_drain_residue(worker))
+    worker._running = True
+    main_now = await _rev_parse(repo, 'main')
+    try:
+        _assert_quiescent(worker, main_now, [reqs[t] for t in ('101', *_DELTA_LINKS, _DELTA_TRUNCATOR)])
+        violation = None
+    except AssertionError as exc:
+        violation = str(exc)
+    return _WalkedPrefix(
+        advanced=s['advanced'],
+        advance_calls=tuple((c[0], c[1]) for c in s['adv']),
+        head_mc=s['head_mc'],
+        main_sha=s['main_sha'],
+        links=tuple(chain.links),
+        tip=chain.tip,
+        chain_lane=chain.lane,
+        main_after=main_after,
+        is_ancestor_of_main_rc=MappingProxyType(ancestry),
+        outcomes=outcomes,
+        finalized_rows=finalized_rows,
+        queued_in_all_lanes=queued_in_all_lanes,
+        queued_normal_request_ids=queued_normal_request_ids,
+        request_ids=MappingProxyType({tid: req.request_id for tid, req in reqs.items()}),
+        states=states,
+        truncator_events=truncator_events,
+        permits_before_build=frozen_record(s['permits_before_build']),
+        permits_after_build=frozen_record(s['permits_after_build']),
+        permits_after_verify=permits_after_verify,
+        lane_releases=lane_releases,
+        hook_calls=hook_calls,
+        hook_diff_files=tuple(diff_files),
+        drained_residue=drained,
+        quiescence_violation=violation,
+    )
+
+
+async def _walked_prefix(scratch: Path, mp: pytest.MonkeyPatch) -> _WalkedPrefix:
+    return await _walk_prefix(scratch, mp, record_hook=False)
+
+
+async def _walked_prefix_with_recording_hook(scratch: Path, mp: pytest.MonkeyPatch) -> _WalkedPrefix:
+    return await _walk_prefix(scratch, mp, record_hook=True)
+
+
+_WALKED_PREFIX = pytest.mark.xdist_group('walked-prefix')
+_WALKED_PREFIX_WITH_HOOK = pytest.mark.xdist_group('walked-prefix-recording-hook')
+
+
+@pytest_asyncio.fixture
+async def walked_prefix(
+    _within_spawn_budget: SpawnCharge, tmp_path_factory: pytest.TempPathFactory,
+) -> _WalkedPrefix:
+    return _within_spawn_budget.charged(await SHARED_SCENES.get(_walked_prefix, tmp_path_factory))
+
+
+@pytest_asyncio.fixture
+async def walked_prefix_with_hook(
+    _within_spawn_budget: SpawnCharge, tmp_path_factory: pytest.TempPathFactory,
+) -> _WalkedPrefix:
+    return _within_spawn_budget.charged(
+        await SHARED_SCENES.get(_walked_prefix_with_recording_hook, tmp_path_factory),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
 @pytest.mark.usefixtures('_within_spawn_budget')
 class TestInOrderCasWalk:
     """δ's walk: the whole verified PREFIX lands, in order, by CAS."""
 
-    async def _scene(
-        self, git_repo: Path, tmp_path: Path, monkeypatch, *, on_landed=None,
-    ):
-        """The clean 4-item chain, driven all the way THROUGH the finalize half.
-
-        :func:`_prefix_scene_upto_finalize` owns the build; this adds only the
-        ``_finalize_inflight`` call the walk hangs off, plus the event-loop
-        turn that lets every ``_on_finalized`` done-callback run.
-
-        *on_landed*, when given, is installed as the worker's
-        ``_on_merge_landed`` hook — the PRIMARY in-process trigger the harness
-        wires to ``_note_merge_all``, and the one downstream consumer of the
-        walk that reads a RANGE rather than a single sha.
-        """
-        s = await _prefix_scene_upto_finalize(
-            git_repo, tmp_path, monkeypatch, db_name='delta-walk.db',
-        )
-        if on_landed is not None:
-            s['worker']._on_merge_landed = on_landed
-        s['advanced'] = await s['worker']._finalize_inflight(s['entry'])
-        await asyncio.sleep(0)  # let every `_on_finalized` done-callback run
-        return s
-
-    async def test_advance_main_runs_once_per_chain_item_in_land_order(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX
+    async def test_advance_main_runs_once_per_chain_item_in_land_order(self, walked_prefix: _WalkedPrefix) -> None:
         """(a) One CAS per chain item, in LAND order — head first, then links.
 
         `chain.links` is a CONTIGUOUS PREFIX in land order precisely so this
@@ -1002,16 +1152,15 @@ class TestInOrderCasWalk:
         order — or skipping one — would break the in-order/frozen-prefix
         invariant every downstream base_sha is computed against.
         """
-        s = await self._scene(git_repo, tmp_path, monkeypatch)
+        w = walked_prefix
 
-        assert s['advanced'] is True
-        assert [c[0] for c in s['adv']] == [
-            s['head_mc'], *(mc for _tid, mc in s['chain'].links)
+        assert w.advanced is True
+        assert [c[0] for c in w.advance_calls] == [
+            w.head_mc, *(mc for _tid, mc in w.links)
         ]
 
-    async def test_each_expected_main_is_its_predecessors_merge_commit(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX
+    async def test_each_expected_main_is_its_predecessors_merge_commit(self, walked_prefix: _WalkedPrefix) -> None:
         """(b) The CAS chain is linear: main ← I1 ← I2 ← … ← Ik.
 
         `_frozen_base_chain` (merge_queue.py:11675) already encodes the
@@ -1019,25 +1168,21 @@ class TestInOrderCasWalk:
         can fire (a rebase would rewrite a link the tip verdict was rendered
         against, voiding the very evidence the walk is landing on).
         """
-        s = await self._scene(git_repo, tmp_path, monkeypatch)
-        link_shas = [mc for _tid, mc in s['chain'].links]
+        w = walked_prefix
+        link_shas = [mc for _tid, mc in w.links]
 
-        assert [c[1] for c in s['adv']] == [
-            s['main_sha'], s['head_mc'], *link_shas[:-1]
+        assert [c[1] for c in w.advance_calls] == [
+            w.main_sha, w.head_mc, *link_shas[:-1]
         ]
-        assert await _rev_parse(s['repo'], 'main') == s['chain'].tip
+        assert w.main_after == w.tip
         # Linear by construction, not merely by the recorded arguments: every
         # landed sha is an ancestor of main, in order.
-        for sha in [s['head_mc'], *link_shas]:
-            rc, _, _ = await _run(
-                ['git', 'merge-base', '--is-ancestor', sha, 'main'],
-                cwd=s['repo'],
-            )
+        for sha in [w.head_mc, *link_shas]:
+            rc = w.is_ancestor_of_main_rc[sha]
             assert rc == 0, f'{sha[:8]} is not an ancestor of the landed main'
 
-    async def test_every_landed_item_resolves_done_with_landed_via_chain(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX
+    async def test_every_landed_item_resolves_done_with_landed_via_chain(self, walked_prefix: _WalkedPrefix) -> None:
         """(c) The whole prefix resolves 'done', and the SHIPPED canary agrees.
 
         The canary arithmetic is what PINS the encoding: `items_per` must come
@@ -1045,33 +1190,31 @@ class TestInOrderCasWalk:
         chain items that lands all four must read 4.0 — a per-item constant k
         would read 16.0 and 1-indexed positions 10.0.
         """
-        s = await self._scene(git_repo, tmp_path, monkeypatch)
+        w = walked_prefix
         landed_ids = ['101', *_DELTA_LINKS]
 
         for tid in landed_ids:
-            req = s['reqs'][tid]
-            assert req.result.done(), f'task {tid} never resolved'
-            outcome = req.result.result()
-            assert outcome.status == 'done', f'task {tid}: {outcome.status}'
-            assert outcome.landed_via_chain == 1, (
+            done, status, landed_via_chain = w.outcomes[tid]
+            assert done, f'task {tid} never resolved'
+            assert status == 'done', f'task {tid}: {status}'
+            assert landed_via_chain == 1, (
                 f'task {tid} must carry its own 1 — the walk contributes k'
             )
 
-        rows = _finalized_rows(s['db_path'])
+        rows = list(w.finalized_rows)
         items_per = _canary_predicate_items_per(
             # ONE deep verify, of exactly this chain.  Synthesised rather than
             # read off a real `merge_verify` row because the emission of
             # `chain_items` is γ's claim, already pinned at
             # test_merge_queue_deep_dispatch.py; δ's claim is the NUMERATOR.
-            [{'chain_items': 1 + len(s['chain'].links), 'passed': True}], rows,
+            [{'chain_items': 1 + len(w.links), 'passed': True}], rows,
         )
         assert items_per == float(len(landed_ids)), (
             'the shipped predicate must read "items landed per deep verify run"'
         )
 
-    async def test_each_landed_link_leaves_the_queue_and_reaches_terminal(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX
+    async def test_each_landed_link_leaves_the_queue_and_reaches_terminal(self, walked_prefix: _WalkedPrefix) -> None:
         """(d) No request is BOTH landed and still queued.
 
         A link that lands but stays in its lane buffer would be re-picked by
@@ -1081,19 +1224,17 @@ class TestInOrderCasWalk:
         and ``snapshot()`` carries both: a landed link is absent from the
         census entirely, a still-queued one is present as ``'queued'``.
         """
-        s = await self._scene(git_repo, tmp_path, monkeypatch)
-        worker = s['worker']
+        w = walked_prefix
 
-        assert queued_in_lane(worker, ALL_LANES) == [_DELTA_TRUNCATOR], (
+        assert list(w.queued_in_all_lanes) == [_DELTA_TRUNCATOR], (
             'the truncator is the only thing still waiting for the merger'
         )
         for tid in ('101', *_DELTA_LINKS):
-            state = _state_of(worker, s['reqs'][tid].request_id)
+            state = w.states[tid]
             assert state is None, f'task {tid} left at {state!r} after landing'
 
-    async def test_the_truncated_item_gets_no_outcome_and_no_event(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX
+    async def test_the_truncated_item_gets_no_outcome_and_no_event(self, walked_prefix: _WalkedPrefix) -> None:
         """(e) ChainResult decision #4: the truncator is UNTOUCHED.
 
         Its conflict was with an UNLANDED predecessor (102's shared.txt edit),
@@ -1102,21 +1243,20 @@ class TestInOrderCasWalk:
         (and thence `consecutive_merge_thrash`) a deterministic false signature
         on every deep round.
         """
-        s = await self._scene(git_repo, tmp_path, monkeypatch)
-        trunc = s['reqs'][_DELTA_TRUNCATOR]
+        w = walked_prefix
+        trunc_done, _status, _via = w.outcomes[_DELTA_TRUNCATOR]
 
-        assert not trunc.result.done(), 'the truncator renders no outcome'
-        assert _events_for_task(s['db_path'], _DELTA_TRUNCATOR) == ['merge_queued'], (
+        assert not trunc_done, 'the truncator renders no outcome'
+        assert list(w.truncator_events) == ['merge_queued'], (
             'only its own enqueue event — the walk emits nothing for it'
         )
-        assert queued_request_ids(s['worker'], 'normal') == [trunc.request_id], (
+        assert list(w.queued_normal_request_ids) == [w.request_ids[_DELTA_TRUNCATOR]], (
             'it stays queued for its ordinary sequential path'
         )
 
 
-    async def test_on_merge_landed_reports_the_predecessor_as_base_sha(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX_WITH_HOOK
+    async def test_on_merge_landed_reports_the_predecessor_as_base_sha(self, walked_prefix_with_hook: _WalkedPrefix) -> None:
         """(review fix #2) The hook's range must be PREDECESSOR..own-merge-sha.
 
         In the walk, ``expected_main = landed_sha`` executes BEFORE the hook
@@ -1128,22 +1268,18 @@ class TestInOrderCasWalk:
         (merge_queue.py's ``item.base_sha``) has always been correct; the walk
         must match it.
         """
-        seen: list[tuple[str, str, str]] = []
-
-        async def _hook(task_id, base_sha, head_sha):
-            seen.append((task_id, base_sha, head_sha))
-
-        s = await self._scene(git_repo, tmp_path, monkeypatch, on_landed=_hook)
-        link_shas = [mc for _tid, mc in s['chain'].links]
+        w = walked_prefix_with_hook
+        seen = list(w.hook_calls)
+        link_shas = [mc for _tid, mc in w.links]
 
         assert [t for t, _, _ in seen] == [
-            '101', *(tid for tid, _ in s['chain'].links)
+            '101', *(tid for tid, _ in w.links)
         ]
-        assert [h for _, _, h in seen] == [s['head_mc'], *link_shas]
+        assert [h for _, _, h in seen] == [w.head_mc, *link_shas]
         # (c) head-path parity: chain item #1 reports the item's OWN base_sha,
         # and every link reports its predecessor's merge commit.
         assert [b for _, b, _ in seen] == [
-            s['main_sha'], s['head_mc'], *link_shas[:-1]
+            w.main_sha, w.head_mc, *link_shas[:-1]
         ]
         for tid, base, head in seen:
             assert base != head, (
@@ -1152,9 +1288,8 @@ class TestInOrderCasWalk:
                 f'changed-file list'
             )
 
-    async def test_the_reported_range_is_non_degenerate_by_its_consumer(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX_WITH_HOOK
+    async def test_the_reported_range_is_non_degenerate_by_its_consumer(self, walked_prefix_with_hook: _WalkedPrefix) -> None:
         """The stake, measured through the actual consumer.
 
         ``harness._note_merge_all`` runs
@@ -1166,15 +1301,10 @@ class TestInOrderCasWalk:
         loud-over-silent norm.  Each item in this scene edits a distinct file,
         so a correct range can never come back empty.
         """
-        seen: list[tuple[str, str, str]] = []
+        w = walked_prefix_with_hook
+        assert len(w.hook_diff_files) == len(w.hook_calls)
 
-        async def _hook(task_id, base_sha, head_sha):
-            seen.append((task_id, base_sha, head_sha))
-
-        s = await self._scene(git_repo, tmp_path, monkeypatch, on_landed=_hook)
-
-        for tid, base, head in seen:
-            files, err = await s['git_ops'].get_merge_diff_files(base, head)
+        for (tid, base, head), (files, err) in zip(w.hook_calls, w.hook_diff_files, strict=True):
             assert err is None, f'task {tid}: {err!r}'
             assert files, (
                 f'task {tid}: {base[:8]}..{head[:8]} reports NO changed files '
@@ -1196,7 +1326,7 @@ class TestInOrderCasWalk:
             called.append(task_id)
             raise RuntimeError('hook exploded')
 
-        s = await self._scene(git_repo, tmp_path, monkeypatch, on_landed=_boom)
+        s = await _walked_prefix_scene(git_repo, tmp_path, monkeypatch, on_landed=_boom)
 
         assert s['advanced'] is True
         assert called == ['101', *(tid for tid, _ in s['chain'].links)]
@@ -1773,15 +1903,8 @@ async def _head_and_prefix_scene(
         if git_config is not None else _make_git_ops(git_repo, size=2)
     )
     config = _make_config(git_repo, git_config, chain_cap=6)
-    await _create_branch_editing(git_repo, 'task/100', 'h.txt', 'edit-100\n')
-    await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-    await _create_branch_editing(
-        git_repo, 'task/102', 'shared.txt', _shared_txt_with(5, 'from-102'),
-    )
-    await _create_branch_editing(git_repo, 'task/103', 'c.txt', 'edit-103\n')
-    await _create_branch_editing(git_repo, 'task/104', 'd.txt', 'edit-104\n')
-    await _create_branch_editing(
-        git_repo, 'task/105', 'shared.txt', _shared_txt_with(5, 'from-105'),
+    await create_editing_branches(
+        git_repo, [('task/100', 'h.txt', 'edit-100\n'), *_PREFIX_SCENE_BRANCHES],
     )
     main_sha = await _rev_parse(git_repo, 'main')
     head_mc = await _merge_commit_off_main(git_repo, 'task/100', '100')
@@ -2653,6 +2776,50 @@ async def _adopt_head_only(
     return s
 
 
+@dataclasses.dataclass(frozen=True)
+class _AdoptedWarmHeadLanding:
+    """What :func:`_adopted_warm_head_scene` plus :func:`_adopt_and_land` did,
+    with only the passthrough release-router spy interposed."""
+
+    head_advance_call: tuple[str, str | None, Path | None]
+    head_mc: str
+    post_verify_wt: Path
+    pre_verify_wt: Path
+    threaded_is_dir: bool
+    released: tuple[tuple[Path | None, bool], ...]
+
+
+async def _adopted_warm_head_landing(
+    scratch: Path, mp: pytest.MonkeyPatch,
+) -> _AdoptedWarmHeadLanding:
+    repo = seed_repo(scratch / 'repo', DEEP_SCENE_SEED)
+    await _add_recording_seed_to_repo(repo)
+    s = await _adopted_warm_head_scene(repo, scratch, mp, db_name='delta-warm-head.db')
+    released = _spy_release_or_cleanup(s['worker'], mp)
+    await _adopt_and_land(s)
+    threaded = s['adv'][0][2]
+    return _AdoptedWarmHeadLanding(
+        head_advance_call=tuple(s['adv'][0]),
+        head_mc=s['head_mc'],
+        post_verify_wt=s['post_verify_wt'],
+        pre_verify_wt=s['head_item'].merge_wt,
+        threaded_is_dir=threaded is not None and threaded.is_dir(),
+        released=tuple(released),
+    )
+
+
+@pytest_asyncio.fixture
+async def adopted_warm_head_landing(
+    _within_spawn_budget: SpawnCharge, tmp_path_factory: pytest.TempPathFactory,
+) -> _AdoptedWarmHeadLanding:
+    return _within_spawn_budget.charged(
+        await SHARED_SCENES.get(_adopted_warm_head_landing, tmp_path_factory),
+    )
+
+
+_ADOPTED_WARM_HEAD_LANDING = pytest.mark.xdist_group('adopted-warm-head-landing')
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
 @pytest.mark.usefixtures('_within_spawn_budget')
@@ -2674,8 +2841,9 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
     corpse.
     """
 
+    @_ADOPTED_WARM_HEAD_LANDING
     async def test_advance_main_gets_the_live_post_verify_worktree(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, adopted_warm_head_landing: _AdoptedWarmHeadLanding,
     ) -> None:
         """The cwd threaded into ``advance_main`` must EXIST.
 
@@ -2685,19 +2853,16 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         directory.  A dead handle is therefore not a cosmetic wrong-path — it
         is a landing that cannot retry.
         """
-        s = await _adopted_warm_head_scene(
-            git_repo, tmp_path, monkeypatch, db_name='delta-warm-head.db',
-        )
-        await _adopt_and_land(s)
+        landing = adopted_warm_head_landing
 
-        head_call = s['adv'][0]
-        assert head_call[0] == s['head_mc'], 'staging: first advance is the head'
+        head_call = landing.head_advance_call
+        assert head_call[0] == landing.head_mc, 'staging: first advance is the head'
         threaded = head_call[2]
-        assert threaded == s['post_verify_wt'], (
+        assert threaded == landing.post_verify_wt, (
             f'the adopted head must land from the post-verify lane '
-            f'{s["post_verify_wt"]}, not the pre-verify handle {threaded}'
+            f'{landing.post_verify_wt}, not the pre-verify handle {threaded}'
         )
-        assert threaded is not None and threaded.is_dir(), (
+        assert landing.threaded_is_dir, (
             'advance_main was handed a cwd that does not exist — its retry '
             'loop would raise WorktreeMissing instead of rebasing'
         )
@@ -2720,8 +2885,9 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         )
         assert [offer for offer in offers if offer[0] == s['post_verify_wt']] == [(s['post_verify_wt'], None)]
 
+    @_ADOPTED_WARM_HEAD_LANDING
     async def test_the_release_router_gets_the_warm_lane_not_the_corpse(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, adopted_warm_head_landing: _AdoptedWarmHeadLanding,
     ) -> None:
         """Both halves of the routing bug, in one place.
 
@@ -2730,18 +2896,15 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         already removed — while the lane the verify ACTUALLY held never reaches
         the release path at all.
         """
-        s = await _adopted_warm_head_scene(
-            git_repo, tmp_path, monkeypatch, db_name='delta-warm-release.db',
-        )
-        released = _spy_release_or_cleanup(s['worker'], monkeypatch)
-        await _adopt_and_land(s)
+        landing = adopted_warm_head_landing
+        released = list(landing.released)
 
-        assert (s['post_verify_wt'], True) in released, (
-            f'the warm lane {s["post_verify_wt"]} must be released as WARM; '
+        assert (landing.post_verify_wt, True) in released, (
+            f'the warm lane {landing.post_verify_wt} must be released as WARM; '
             f'the release router only ever saw {released}'
         )
         assert not any(
-            wt == s['head_item'].merge_wt for wt, _ in released
+            wt == landing.pre_verify_wt for wt, _ in released
         ), (
             'the deregistered pre-verify ephemeral must not be handed to the '
             f'release router at all; saw {released}'
@@ -3198,21 +3361,8 @@ class TestRemoteCancelClearsTheHolderRendezvous:
 class TestChainWalkConsumesNoPermits:
     """A chain consumes no per-item speculation permits — only the head's."""
 
-    async def _landing_scene(
-        self, git_repo: Path, tmp_path: Path, monkeypatch, *,
-        db_name: str, hook=None,
-    ) -> dict:
-        """Build the 4-item chain and drive it THROUGH ``_finalize_inflight``."""
-        s = await _prefix_scene_upto_finalize(
-            git_repo, tmp_path, monkeypatch, db_name=db_name, advance_hook=hook,
-        )
-        s['advanced'] = await s['worker']._finalize_inflight(s['entry'])
-        await asyncio.sleep(0)  # let every `_on_finalized` done-callback run
-        return s
-
-    async def test_a_full_landing_leaves_the_pipeline_quiescent(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX
+    async def test_a_full_landing_leaves_the_pipeline_quiescent(self, walked_prefix: _WalkedPrefix) -> None:
         """(a) k+1 landings, then all six quiescence surfaces are green.
 
         The audits are gated on ``_running`` and on a REAL ``main_sha`` (both
@@ -3221,26 +3371,17 @@ class TestChainWalkConsumesNoPermits:
         behind — a stopped worker or an 'unknown' sha would make this pass
         vacuously instead of meaningfully.
         """
-        s = await self._landing_scene(
-            git_repo, tmp_path, monkeypatch, db_name='delta-conserve-full.db',
-        )
-        worker = s['worker']
-        landed = ['101', *_DELTA_LINKS]
+        w = walked_prefix
 
-        assert [c[0] for c in s['adv']] == [
-            s['head_mc'], *[mc for _tid, mc in s['chain'].links],
+        assert [c[0] for c in w.advance_calls] == [
+            w.head_mc, *[mc for _tid, mc in w.links],
         ], 'the whole prefix must have landed before conservation means anything'
 
-        # Asserted BEFORE the drain: a landed link that wrongly stayed buffered
-        # would show up here, not be quietly drained away.
-        assert _drain_residue(worker) == {_DELTA_TRUNCATOR}
+        # The drain ran before the quiescence oracle: a landed link that
+        # wrongly stayed buffered would show up here, not be quietly drained away.
+        assert w.drained_residue == {_DELTA_TRUNCATOR}
 
-        worker._running = True
-        main_now = await _rev_parse(git_repo, 'main')
-        _assert_quiescent(
-            worker, main_now,
-            [s['reqs'][t] for t in (*landed, _DELTA_TRUNCATOR)],
-        )
+        assert w.quiescence_violation is None, w.quiescence_violation
 
     async def test_a_stale_cas_partial_landing_leaves_the_pipeline_quiescent(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
@@ -3255,9 +3396,9 @@ class TestChainWalkConsumesNoPermits:
         """
         from orchestrator.git_ops import AdvanceOutcome
 
-        s = await self._landing_scene(
+        s = await _walked_prefix_scene(
             git_repo, tmp_path, monkeypatch, db_name='delta-conserve-abort.db',
-            hook=_abort_hook_at(3, outcome=AdvanceOutcome('cas_failed')),
+            advance_hook=_abort_hook_at(3, outcome=AdvanceOutcome('cas_failed')),
         )
         worker = s['worker']
 
@@ -3339,9 +3480,8 @@ class TestChainWalkConsumesNoPermits:
         assert after['spec_available'] + len(after['spec_live']) == after['spec_depth']
         assert after['cap_available'] + len(after['cap_live']) == after['cap_depth']
 
-    async def test_the_chain_build_and_verify_take_no_permits(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX
+    async def test_the_chain_build_and_verify_take_no_permits(self, walked_prefix: _WalkedPrefix) -> None:
         """(d) The permit census is unmoved by the BUILD half as well.
 
         β acquires a worktree lane for the build (``acquire_chain_build_lane``)
@@ -3349,21 +3489,18 @@ class TestChainWalkConsumesNoPermits:
         not have quietly changed that while teaching the tip to adopt.  Read
         across both halves: the build itself, and the whole verify that follows.
         """
-        s = await _prefix_scene_upto_finalize(
-            git_repo, tmp_path, monkeypatch, db_name='delta-conserve-build.db',
-        )
+        w = walked_prefix
 
-        assert s['permits_after_build'] == s['permits_before_build'], (
+        assert w.permits_after_build == w.permits_before_build, (
             'building a chain must not consume a permit — it takes a worktree '
             'lane and nothing else'
         )
-        assert s['permits_after_verify'] == s['permits_before_build'], (
+        assert w.permits_after_verify == w.permits_before_build, (
             'the tip verify must not consume a permit either'
         )
 
-    async def test_the_chain_lane_is_released_exactly_once_on_the_adopting_exit(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
-    ) -> None:
+    @_WALKED_PREFIX
+    async def test_the_chain_lane_is_released_exactly_once_on_the_adopting_exit(self, walked_prefix: _WalkedPrefix) -> None:
         """(e) ChainResult's EXACTLY-once lane contract, on δ's new exit.
 
         γ shipped three exits through the release in ``_run_inflight_verify``'s
@@ -3371,11 +3508,9 @@ class TestChainWalkConsumesNoPermits:
         the same lane to two concurrent chain builds; a skipped one would
         starve the pool a lane per deep round.
         """
-        s = await self._landing_scene(
-            git_repo, tmp_path, monkeypatch, db_name='delta-conserve-lane.db',
-        )
+        w = walked_prefix
 
-        assert [lane for lane, _warm in s['lane_releases']] == [s['chain'].lane], (
+        assert [lane for lane, _warm in w.lane_releases] == [w.chain_lane], (
             'the adopting exit must return the chain lane exactly once'
         )
 
@@ -3527,8 +3662,9 @@ async def _make_delta_scene(
 
     git_ops = _make_git_ops(repo, size=2)
     config = _make_config(repo, chain_cap=chain_cap).model_copy(update=config_updates or {})
-    for tid in (*heads, *_DELTA_E2E_FOLLOWERS):
-        await _create_branch_editing(repo, f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n')
+    await create_editing_branches(repo, [
+        (f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n') for tid in (*heads, *_DELTA_E2E_FOLLOWERS)
+    ])
     db_path = tmp_path / db_name
     store = EventStore(db_path, f'run-{db_name}')
     queue: asyncio.Queue = asyncio.Queue()

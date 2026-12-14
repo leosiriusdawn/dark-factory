@@ -47,10 +47,10 @@ from _merge_deep_scene import (
     _add_recording_seed_to_repo,
     _CapturingEventStore,
     _count_spec_lane_acquires,
-    _create_branch_editing,
     _ephemeral_merge_wt,
     _fail_verify_result,
     _fake_pass_runner,
+    _landed_task_files,
     _local_lease,
     _make_config,
     _make_git_ops,
@@ -66,7 +66,11 @@ from _merge_deep_scene import (
     _spy_post_merge_verify,
     _StubRemoteAllocator,
     _worktree_names,
+    create_editing_branches,
+    lane_requests,
+    live_lane_scene,
     place_and_build,
+    running_live_lane,
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import queued_in_lane, queued_request_ids
@@ -78,10 +82,6 @@ from _merge_lane_fakes import (
     real_paced_verify_clock,
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
-from test_merge_queue_deep_reservation import _landed_task_files as _reservation_landed
-from test_merge_queue_deep_reservation import _request as _reservation_request
-from test_merge_queue_deep_reservation import _running as _running_lane
-from test_merge_queue_deep_reservation import _scene as _reservation_scene
 
 from orchestrator.config import MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
@@ -490,9 +490,10 @@ class TestDeepChainPlacementBuild:
         """
         git_ops = _make_git_ops(git_repo)
         config = _make_config(git_repo, chain_cap=chain_cap)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for task_id, filename, content in queued:
-            await _create_branch_editing(git_repo, f'task/{task_id}', filename, content)
+        await create_editing_branches(git_repo, [
+            ('task/101', 'a.txt', 'edit-101\n'),
+            *((f'task/{task_id}', filename, content) for task_id, filename, content in queued),
+        ])
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         worker = _make_worker(git_ops, merge_evidence=config.merge_evidence, clock=clock)
         worker._intake.replace_lane('normal', [
@@ -1002,9 +1003,10 @@ class TestRunInflightVerifyChainRedirect:
         """:meth:`_fixture`'s scene, then the buffered link requests by task id."""
         git_ops = _make_git_ops(git_repo, size=2)
         config = _make_config(git_repo, chain_cap=chain_cap)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for tid, fn in (('102', 'b.txt'), ('103', 'c.txt')):
-            await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
+        await create_editing_branches(git_repo, [
+            ('task/101', 'a.txt', 'edit-101\n'),
+            *((f'task/{tid}', fn, f'edit-{tid}\n') for tid, fn in (('102', 'b.txt'), ('103', 'c.txt'))),
+        ])
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         worker = _make_worker(git_ops, merge_evidence=config.merge_evidence)
         links = {tid: _make_req(tid, tid, config, git_repo) for tid in ('102', '103')}
@@ -1551,9 +1553,10 @@ class TestDeepTipVerifyNeverAdopts:
         """
         git_ops = _make_git_ops(git_repo, size=2)
         config = _make_config(git_repo, chain_cap=6)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for tid, fn in (('102', 'b.txt'), ('103', 'c.txt')):
-            await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
+        await create_editing_branches(git_repo, [
+            ('task/101', 'a.txt', 'edit-101\n'),
+            *((f'task/{tid}', fn, f'edit-{tid}\n') for tid, fn in (('102', 'b.txt'), ('103', 'c.txt'))),
+        ])
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         worker = _make_worker(git_ops, merge_evidence=config.merge_evidence)
         queued_reqs = [_make_req(tid, tid, config, git_repo) for tid in ('102', '103')]
@@ -1902,9 +1905,11 @@ async def _make_deep_scene(
     """
     git_ops = _make_git_ops(repo, size=2)
     config = _make_config(repo, chain_cap=chain_cap)
-    await _create_branch_editing(repo, 'task/101', 'a.txt', 'edit-101\n')
-    for tid in (*_DEEP_QUEUE, *(t for c in range(1, cohorts) for t in _cohort_task_ids(c))):
-        await _create_branch_editing(repo, f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n')
+    queued = (*_DEEP_QUEUE, *(t for c in range(1, cohorts) for t in _cohort_task_ids(c)))
+    await create_editing_branches(repo, [
+        ('task/101', 'a.txt', 'edit-101\n'),
+        *((f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n') for tid in queued),
+    ])
     head = await _merge_commit_off_main(repo, 'task/101', '101')
     store = _CapturingEventStore()
     worker = _make_worker(git_ops, merge_evidence=config.merge_evidence)
@@ -2413,16 +2418,16 @@ class TestPolicyRow7ARedChainMarksItsMembers:
     async def test_each_member_verifies_alone_and_the_lane_chains_again(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        scene = _reservation_scene(
+        scene = live_lane_scene(
             tmp_path, monkeypatch, merge_deep=_row7_deep(), merge_evidence=pinned_batch_size(4),
         )
-        reqs = {name: await _reservation_request(scene, name) for name in 'ABCDEFGHI'}
+        reqs = await lane_requests(scene, *'ABCDEFGHI')
         verifier = FakeVerifier(
             scripts={'A': fails(category='test', summary='A breaks test_a')},
             sequence=[fails(category='test', summary='the 4-chain is red')],
         )
 
-        async with _running_lane(
+        async with running_live_lane(
             scene, verifier=verifier, remotes=[], speculation_depth=2,
             clock=real_paced_verify_clock(),
         ) as run:
@@ -2464,6 +2469,6 @@ class TestPolicyRow7ARedChainMarksItsMembers:
         reason = rows[again]['chain_depth_reason']
         assert (reason['basis'], reason['row'], reason['queue_depth']) == ('cost_rule', None, 5)
         assert {o.status for o in later.values()} == {'done'}
-        landed = await _reservation_landed(scene)
+        landed = await _landed_task_files(scene)
         assert sorted(landed[:3]) == ['B', 'C', 'D']
         assert landed[3:] == ['E', 'F', 'G', 'H', 'I']
