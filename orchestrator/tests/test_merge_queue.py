@@ -50,6 +50,7 @@ from _orch_helpers import (
 )
 from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
+from _scene_git import task_branch_worktree
 from _verify_result_doubles import fake_verify_result, real_verify_result
 
 from orchestrator.artifacts import TaskArtifacts
@@ -1871,10 +1872,14 @@ async def _make_branch_with_file(
     content: str,
 ) -> Path:
     """Create a worktree branch with one committed file and return its path."""
-    worktree = (await git_ops.create_worktree(branch_name)).path
-    (worktree / filename).write_text(content)
-    await git_ops.commit(worktree, f'Add {filename}')
-    return worktree
+    return await task_branch_worktree(
+        git_ops.project_root,
+        branch=f'{git_ops.config.branch_prefix}{branch_name}',
+        worktree=git_ops.worktree_base / branch_name,
+        files={filename: content},
+        message=f'Add {filename}',
+        base=git_ops.config.main_branch,
+    )
 
 
 def _cap_is_full(cap: asyncio.Semaphore, bound: int = 1) -> bool:
