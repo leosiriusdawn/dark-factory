@@ -1,6 +1,7 @@
 """A spec-carried probe's dispatcher and host configs, the module routes it runs on, and how the host loads its side."""
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,12 @@ class CarriedProbe:
 
 
 def load_host_config(root: Path, probe: CarriedProbe, monkeypatch: pytest.MonkeyPatch) -> OrchestratorConfig:
-    """The host's config as its own orchestrator loads it: its YAML, then its module discovery walk."""
+    """The host's config as its own orchestrator loads it: its YAML, then its module discovery walk.
+
+    A field the probe's host states loads from that YAML even where the suite pins it through an
+    ``ORCH_`` env var, which would otherwise outrank the YAML.
+    """
+    _lift_env_pins(probe.host, monkeypatch)
     for prefix in probe.host_module_prefixes:
         module_dir = root / prefix
         module_dir.mkdir(parents=True)
@@ -42,3 +48,10 @@ def load_host_config(root: Path, probe: CarriedProbe, monkeypatch: pytest.Monkey
     monkeypatch.setenv('ORCH_PROJECT_ROOT', str(root))
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
     return load_config(config_path)
+
+
+def _lift_env_pins(stated: Mapping[str, object], monkeypatch: pytest.MonkeyPatch) -> None:
+    pinned_fields = {f'orch_{field}' for field in stated}
+    for name in list(os.environ):
+        if name.lower().split('__', 1)[0] in pinned_fields:
+            monkeypatch.delenv(name)
