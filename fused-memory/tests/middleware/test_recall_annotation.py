@@ -22,6 +22,7 @@ from fused_memory.middleware.recall_annotation import (
     BoundTask,
     FactsUnavailable,
     Reading,
+    ResultLink,
     TaskBindings,
     bind_tasks,
     relation_reading,
@@ -30,8 +31,9 @@ from fused_memory.middleware.recall_annotation import (
 from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
+from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.clip_disclosure import fit_at_word
-from fused_memory.utils.referent_resolution import Relation
+from fused_memory.utils.referent_resolution import DeclaredLink, Relation
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -523,3 +525,92 @@ class TestRelationReading:
     @pytest.mark.parametrize('relation', [Relation.BLOCKER, Relation.FIX])
     def test_a_task_not_found_has_no_reading(self, relation, facts):
         assert relation_reading(relation, facts) is None
+
+
+def _declared(number: str, relation: Relation | None = None, *, project_id: str = '') -> DeclaredLink:
+    return DeclaredLink(Referent(number, project_id=project_id), relation)
+
+
+def _declaring(id: str, content: str, *links: DeclaredLink, entities: tuple[str, ...] = ()) -> MemoryResult:
+    return MemoryResult(
+        id=id, content=content, source_store=SourceStore.graphiti if entities else SourceStore.mem0,
+        entities=list(entities), declared_links=links,
+    )
+
+
+class TestDeclaredLinksBind:
+    """A result's declared links are the fourth structural source (fused-recall-relations PRD C3)."""
+
+    def test_a_declared_task_binds_structurally_with_its_relation(self):
+        bindings = _bind([_declaring('n1', 'The lane stays parked.', _declared('3651', Relation.FIX))])
+        [bound] = bindings.tasks
+        assert bound.ref == _local('3651')
+        assert bound.binding is Binding.STRUCTURAL
+        assert bound.links == (ResultLink('n1', Binding.STRUCTURAL, Relation.FIX),)
+
+    def test_b11_each_result_keeps_its_own_tie(self):
+        bindings = _bind([
+            _declaring('r1', 'The lane stays parked.', _declared('3651', Relation.FIX)),
+            _note('r2', 'Task 3651 is pending'),
+        ])
+        [bound] = bindings.tasks
+        assert bound.binding is Binding.STRUCTURAL
+        assert bound.links == (
+            ResultLink('r1', Binding.STRUCTURAL, Relation.FIX),
+            ResultLink('r2', Binding.MENTIONED, None),
+        )
+        assert bound.result_ids == ('r1', 'r2')
+
+    def test_a_result_that_declares_and_names_a_task_gives_one_structural_link(self):
+        bindings = _bind([_declaring('n1', 'Task 3651 is pending', _declared('3651', Relation.BLOCKER))])
+        [bound] = bindings.tasks
+        assert bound.links == (ResultLink('n1', Binding.STRUCTURAL, Relation.BLOCKER),)
+
+    def test_a_link_without_a_relation_is_structural_and_bare(self):
+        bindings = _bind([_declaring('n1', 'The lane stays parked.', _declared('3651'))])
+        [bound] = bindings.tasks
+        assert bound.links == (ResultLink('n1', Binding.STRUCTURAL, None),)
+
+    @pytest.mark.parametrize(('link', 'ref'), [
+        (_declared('12', project_id='reify'), TaskRef('reify', '12')),
+        (_declared('12', project_id='dark_factory'), TaskRef(PROJECT, '12')),
+        (_declared('12'), TaskRef(PROJECT, '12')),
+    ], ids=['foreign', 'own-project-spelled', 'bare'])
+    def test_the_declared_referent_names_its_project(self, link, ref):
+        assert _refs(_bind([_declaring('n1', 'Nothing named.', link)])) == [ref]
+
+    def test_a_graph_endpoint_and_a_declared_link_give_one_link_with_the_relation(self):
+        bindings = _bind([
+            _declaring('e1', 'Leo reviewed it', _declared('3651', Relation.CAUSE), entities=('Task 3651',)),
+        ])
+        [bound] = bindings.tasks
+        assert bound.links == (ResultLink('e1', Binding.STRUCTURAL, Relation.CAUSE),)
+
+
+class TestResultLinkInvariants:
+    def test_a_relation_on_a_mentioned_link_is_refused(self):
+        with pytest.raises(ValueError, match=r'relation only on a STRUCTURAL link.*mentioned.*fix'):
+            ResultLink('n1', Binding.MENTIONED, Relation.FIX)
+
+    def test_an_empty_result_id_is_refused(self):
+        with pytest.raises(ValueError, match=r'result_id'):
+            ResultLink('', Binding.STRUCTURAL, None)
+
+    def test_a_bound_task_needs_a_link(self):
+        with pytest.raises(ValueError, match=r'links is non-empty'):
+            BoundTask(_local('1'), ())
+
+    def test_a_bound_task_names_each_result_once(self):
+        links = (ResultLink('n1', Binding.STRUCTURAL, None), ResultLink('n1', Binding.MENTIONED, None))
+        with pytest.raises(ValueError, match=r"once.*'n1'"):
+            BoundTask(_local('1'), links)
+
+    @pytest.mark.parametrize(('bindings', 'expected'), [
+        ((Binding.MENTIONED,), Binding.MENTIONED),
+        ((Binding.MENTIONED, Binding.STRUCTURAL), Binding.STRUCTURAL),
+        ((Binding.STRUCTURAL, Binding.MENTIONED), Binding.STRUCTURAL),
+        ((Binding.MENTIONED, Binding.MENTIONED), Binding.MENTIONED),
+    ])
+    def test_a_bound_task_is_structural_iff_any_link_is(self, bindings, expected):
+        links = tuple(ResultLink(f'r{i}', binding, None) for i, binding in enumerate(bindings))
+        assert BoundTask(_local('1'), links).binding is expected
