@@ -450,6 +450,11 @@ _MEMORY_TOOLS = [
 # attack surface narrow.
 _NO_TASK_STATUS_WRITE = ['mcp__fused-memory__set_task_status']
 
+# A defect's proof and ruling are recorded only by the orchestrator workflow and
+# non-dispatched writers (plans/defect-tests-prd.md decision 7), so every role,
+# steward included, is denied this.
+_NO_DEFECT_OUTCOME_WRITE = ['mcp__fused-memory__record_defect_outcome']
+
 # --- Verdict-tools stdio server (PRD task β, task 2482) ---
 # The server registers exactly one submit_* tool per --verdict-role
 # invocation (judge -> submit_completion_verdict, merger ->
@@ -1140,7 +1145,7 @@ ARCHITECT = AgentRole(
         'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
         'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS, *_PREMISE_CORRECTION_TOOLS,
     ],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
@@ -1198,7 +1203,7 @@ IMPLEMENTER = AgentRole(
     name='implementer',
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=10.0,
     default_max_turns=80,
@@ -1246,7 +1251,7 @@ DEBUGGER = AgentRole(
     name='debugger',
     system_prompt=_debugger_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
@@ -1493,7 +1498,7 @@ def build_reviewer_role(
         name=f'reviewer_{name}',
         system_prompt=spec.in_code_constant,
         allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
-        disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+        disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
         default_model='sonnet',
         default_budget=2.0,
         default_max_turns=30,
@@ -1609,7 +1614,7 @@ reasoning, uncovered_plan_steps, substantive_work). Do not print the
 verdict as prose or JSON — the tool call is how your verdict is recorded.
 """,
     allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=0.50,
     default_max_turns=15,
@@ -1693,7 +1698,7 @@ git add -- .
 - If the conflict involves architectural changes where both sides restructured the same code differently, call `submit_merge_disposition(blocked=true, reason="<why>")` — don't attempt a creative merge.
 """ + _ESCALATION_INSTRUCTIONS,
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_VERDICT_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
@@ -2270,6 +2275,7 @@ STEWARD = AgentRole(
         'mcp__escalation__merge_status',
         *_STEWARD_MEMORY_TOOLS,
     ],
+    disallowed_tools=[*_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=100,
@@ -2397,7 +2403,7 @@ or expired tickets as a follow-up escalation):
         *_DEEP_REVIEW_TOOLS,
         ESCALATE_INFO_TOOL,
     ],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=15.0,
     default_max_turns=100,
@@ -2500,7 +2506,7 @@ SIMPLE_TASK = AgentRole(
         *_PLAN_CREATOR_TOOLS,
         *_PLAN_STATUS_TOOLS,
     ],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=2.50,
     default_max_turns=50,
