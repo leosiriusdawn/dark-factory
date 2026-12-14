@@ -18,6 +18,7 @@ from types import MappingProxyType
 from typing import TypeVar
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.run_reason_code import FileRunCode
 from orchestrator.verify_cache.keyed_pairs import (
     NO_MERGE_SHA,
     KeyedPass,
@@ -41,7 +42,12 @@ from orchestrator.verify_cache.landing_places import (
     UnreadableLanding,
     read_landings,
 )
-from orchestrator.verify_cache.merge_verified_trees import EventsUnreadable, MergeVerifies, NoEvents
+from orchestrator.verify_cache.merge_verified_trees import (
+    EventsUnreadable,
+    MergeVerifies,
+    MergeVerify,
+    NoEvents,
+)
 from orchestrator.verify_cache.observation_store import (
     StoredPass,
     TestRef,
@@ -58,6 +64,15 @@ from orchestrator.verify_cache.stage1.keying_run import (
     second_run_modules,
 )
 from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses
+from orchestrator.verify_cache.stage1.run_reasons import (
+    FileReasons,
+    MergeVerifyReasons,
+    NoBlock,
+    NoFileForTest,
+    Undecodable,
+    file_of,
+    read_run_reasons,
+)
 from orchestrator.verify_cache.stage1_states import (
     STATE_TEXT,
     FigureState,
@@ -211,9 +226,46 @@ class KeyHeldFigure:
     not_yet_keyed: int
 
 
-def key_held(records: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigure | FigureState:
-    held: list[_Counted] = []
-    widest: list[_Counted] = []
+@dataclass(frozen=True)
+class _Comparison:
+    """One sampled test compared at a merge verify with the window's previous readable tree."""
+
+    tree: TreeRef
+    ref: TestRef
+    seconds: float
+    keys: TestKeys
+    before: TestKeys
+    record: KeyedPass
+
+    def held(self, variant: KeyVariant) -> bool:
+        return variant.of(self.keys) == variant.of(self.before)
+
+
+@dataclass(frozen=True)
+class _Walk:
+    """Every comparison at a merge verify in the windows, the records they came from, and what was not compared."""
+
+    comparisons: tuple[_Comparison, ...]
+    contributing: tuple[KeyedPass, ...]
+    merge_verifies: int
+    not_yet_keyed: int
+    unreadable: tuple[str, ...]
+    any_verify: bool
+
+    def state(self) -> FigureState | None:
+        """The state of a figure over these comparisons when there are none to measure."""
+        if not self.any_verify:
+            return Unproduced('a merge verify in the window of a usable observed pass')
+        if not self.comparisons:
+            if self.not_yet_keyed:
+                return NotYetKeyed()
+            return InputUnreadable('the merge-verified trees', _no_comparison(self.unreadable))
+        return None
+
+
+def _walk(records: Sequence[KeyedWindow]) -> _Walk:
+    """Each merge verify compared with the previous readable tree of its window; none across a tree not yet keyed."""
+    comparisons: list[_Comparison] = []
     contributing: list[KeyedPass] = []
     merge_verifies = not_yet_keyed = 0
     unreadable: dict[str, None] = {}
@@ -237,28 +289,115 @@ def key_held(records: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigu
             if is_verify and previous is not None:
                 assert keyed.record is not None
                 seconds = keyed.record.sample.tests
-                both = [test for test in found.tests if test in previous.tests]
-                held.extend(
-                    _Counted(test, seconds[test], variant.of(found.tests[test]) == variant.of(previous.tests[test]))
-                    for test in both
-                )
-                widest.extend(_Counted(test, seconds[test], bool(found.tests[test].places)) for test in both)
+                both = [
+                    _Comparison(ref, test, seconds[test], found.tests[test], previous.tests[test], keyed.record)
+                    for test in found.tests if test in previous.tests
+                ]
+                comparisons.extend(both)
                 merge_verifies += bool(both)
                 compared_here = compared_here or bool(both)
             previous, waiting = found, False
         if compared_here:
             assert keyed.record is not None
             contributing.append(keyed.record)
-    if not any_verify:
-        return Unproduced('a merge verify in the window of a usable observed pass')
-    if not held:
-        if not_yet_keyed:
-            return NotYetKeyed()
-        return InputUnreadable('the merge-verified trees', _no_comparison(unreadable))
+    return _Walk(tuple(comparisons), tuple(contributing), merge_verifies, not_yet_keyed, tuple(unreadable), any_verify)
+
+
+def key_held(records: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigure | FigureState:
+    walk = _walk(records)
+    state = walk.state()
+    if state is not None:
+        return state
+    held = [_Counted(one.ref, one.seconds, one.held(variant)) for one in walk.comparisons]
+    widest = [_Counted(one.ref, one.seconds, bool(one.keys.places)) for one in walk.comparisons]
     return KeyHeldFigure(
-        variant, _shares(held, contributing), _shares(widest, contributing), len(contributing), merge_verifies,
-        tuple(unreadable), contributing[0].rule_version, not_yet_keyed,
+        variant, _shares(held, walk.contributing), _shares(widest, walk.contributing), len(walk.contributing),
+        walk.merge_verifies, walk.unreadable, walk.contributing[0].rule_version, walk.not_yet_keyed,
     )
+
+
+@dataclass(frozen=True)
+class KeyHeldByReasonFigure:
+    """The key-held figure split by each compared test's file's run reason at its merge verify. *merge_verifies*
+    counts those whose block decoded and gave a comparison; comparisons at a merge verify with no block, and of a
+    test whose file its block does not name, are counted apart; *undecodable* counts the merge verifies whose
+    block did not decode, by reason."""
+
+    variant: KeyVariant
+    held: Mapping[FileRunCode, ModuleShares]
+    merge_verifies: int
+    compared_without_block: int
+    compared_without_file: int
+    undecodable: Mapping[str, int]
+    rule_version: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'held', MappingProxyType(dict(self.held)))
+        object.__setattr__(self, 'undecodable', MappingProxyType(dict(self.undecodable)))
+
+
+def key_held_by_reason(
+    records: Sequence[KeyedWindow], variant: KeyVariant, reasons: Mapping[int, MergeVerifyReasons],
+) -> KeyHeldByReasonFigure | FigureState:
+    walk = _walk(records)
+    state = walk.state()
+    if state is not None:
+        return state
+    counted: dict[FileRunCode, list[_Counted]] = {}
+    contributing: list[KeyedPass] = []
+    decoded: set[int] = set()
+    counted_at: set[int] = set()
+    undecodable: dict[int, str] = {}
+    without_block = without_file = 0
+    for one in walk.comparisons:
+        event, found = _reasons_at(one.tree, reasons)
+        match found:
+            case NoBlock():
+                without_block += 1
+            case Undecodable(detail=detail):
+                undecodable[event] = detail
+            case FileReasons():
+                decoded.add(event)
+                resolved = file_of(one.ref, found)
+                if isinstance(resolved, NoFileForTest):
+                    without_file += 1
+                    continue
+                counted.setdefault(resolved.code, []).append(_Counted(one.ref, one.seconds, one.held(variant)))
+                counted_at.add(event)
+                if not any(record is one.record for record in contributing):
+                    contributing.append(one.record)
+    if not decoded and not undecodable:
+        return Unproduced("a merge verify's schedule block with each file's run reason")
+    if not counted:
+        details = '; '.join(dict.fromkeys(undecodable.values())) or "no compared test's file is named by its block"
+        return InputUnreadable("the merge verifies' schedule blocks", details)
+    by_reason: dict[str, int] = {}
+    for detail in undecodable.values():
+        by_reason[detail] = by_reason.get(detail, 0) + 1
+    return KeyHeldByReasonFigure(
+        variant,
+        {code: _shares(counted[code], contributing) for code in sorted(counted, key=run_code_label)},
+        len(counted_at),
+        without_block,
+        without_file,
+        by_reason,
+        contributing[0].rule_version,
+    )
+
+
+def _reasons_at(tree: TreeRef, reasons: Mapping[int, MergeVerifyReasons]) -> tuple[int, MergeVerifyReasons]:
+    if tree.event is None:
+        return -1, NoBlock()
+    return tree.event.event_id, reasons.get(tree.event.event_id, NoBlock())
+
+
+def run_code_label(code: FileRunCode) -> str:
+    """A run-reason category as the report prints it: the reason's value, and a VALUE file's extras."""
+    if code.reason is None:
+        return 'left out'
+    extras = [words for flag, words in ((code.bound_due, 'bound-due'), (code.rotation_turn, 'on its rotation turn'))
+              if flag]
+    return ', '.join([str(code.reason), *extras])
 
 
 def _keyed(record: KeyedPass | None, ref: TreeRef) -> KeyedTree | UnreadableTree | None:
@@ -268,7 +407,7 @@ def _keyed(record: KeyedPass | None, ref: TreeRef) -> KeyedTree | UnreadableTree
     return record.keyed(ref)
 
 
-def _no_comparison(unreadable: Mapping[str, None]) -> str:
+def _no_comparison(unreadable: Sequence[str]) -> str:
     return '; '.join(unreadable) or 'no sampled test was keyed at both a merge verify and the tree before it'
 
 
@@ -553,6 +692,7 @@ class Figures:
     progress: KeyingRun
     sample: SampleSpec
     key_held: Mapping[KeyVariant, KeyHeldFigure | FigureState]
+    key_held_by_reason: Mapping[KeyVariant, KeyHeldByReasonFigure | FigureState]
     same_key: Mapping[tuple[KeyVariant, SampleKind], SameKeyFigure | FigureState]
     blocked: BlockedAtLoadFigure | FigureState
     load_records: LoadRecordsFigure | FigureState
@@ -562,14 +702,16 @@ class Figures:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'key_held', MappingProxyType(dict(self.key_held)))
+        object.__setattr__(self, 'key_held_by_reason', MappingProxyType(dict(self.key_held_by_reason)))
         object.__setattr__(self, 'same_key', MappingProxyType(dict(self.same_key)))
 
 
 def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figures:
     """Advance the keying of *read*'s observed passes and measure the figures from what is kept."""
     observed = read.observed if isinstance(read, ReadPasses) else ()
+    git = GitCli(inputs.main_checkout)
     progress = advance(
-        observed, inputs.runs_db, inputs.tree, inputs.main_checkout, GitCli(inputs.main_checkout), inputs.keying,
+        observed, inputs.runs_db, inputs.tree, inputs.main_checkout, git, inputs.keying,
         now=inputs.now, main_ref=inputs.main_ref,
     )
     spec = SampleSpec(inputs.keying.files_per_module)
@@ -578,10 +720,18 @@ def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figu
     if not isinstance(progress, KeyingProgress):
         return _every_figure(progress, spec, NoUsablePass(_unusable_reasons(observed[-1])))
     records = _keyed_windows(observed, progress)
+    events_state = _events_state(progress, inputs.runs_db)
+    reasons = {} if events_state is not None else read_run_reasons(_window_merge_verifies(records), git)
     return Figures(
         progress=progress,
         sample=spec,
-        key_held={variant: _merge_verify_figure(progress, inputs.runs_db, records, variant) for variant in KeyVariant},
+        key_held={
+            variant: key_held(records, variant) if events_state is None else events_state for variant in KeyVariant
+        },
+        key_held_by_reason={
+            variant: key_held_by_reason(records, variant, reasons) if events_state is None else events_state
+            for variant in KeyVariant
+        },
         same_key={
             (variant, kind): same_key_different_inputs(records, variant, kind)
             for variant in KeyVariant for kind in SampleKind
@@ -596,7 +746,7 @@ def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figu
 
 def _every_figure(progress: KeyingRun, spec: SampleSpec, state: FigureState) -> Figures:
     return Figures(
-        progress, spec, dict.fromkeys(KeyVariant, state),
+        progress, spec, dict.fromkeys(KeyVariant, state), dict.fromkeys(KeyVariant, state),
         {(variant, kind): state for variant in KeyVariant for kind in SampleKind},
         state, state, state, state,
     )
@@ -629,16 +779,20 @@ def _unreadable_trees(records: Sequence[KeyedWindow]) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _merge_verify_figure(
-    progress: KeyingProgress, runs_db: Path, records: Sequence[KeyedWindow], variant: KeyVariant,
-) -> KeyHeldFigure | FigureState:
+def _events_state(progress: KeyingProgress, runs_db: Path) -> FigureState | None:
+    """The state of every figure read at the merge verifies when their events were not read; None when they were."""
     match progress.events:
         case NoEvents():
             return Unproduced(str(runs_db))
         case EventsUnreadable(error=error):
             return InputUnreadable(str(runs_db), error)
         case MergeVerifies():
-            return key_held(records, variant)
+            return None
+
+
+def _window_merge_verifies(records: Sequence[KeyedWindow]) -> list[MergeVerify]:
+    found = {ref.event.event_id: ref.event for keyed in records for ref in keyed.window.trees if ref.event is not None}
+    return list(found.values())
 
 
 def _landings_figure(
@@ -659,6 +813,7 @@ def _landings_figure(
 
 TABLE_4_HEADING = 'Table 4: On the widest key'
 KEY_HELD_HEADING = 'Key held at a merge verify'
+KEY_HELD_BY_REASON_HEADING = "Key held at a merge verify, by the schedule's run reason"
 SAME_KEY_HEADING = 'Same key, different inputs'
 BLOCKED_HEADING = 'Sampled tests blocked at load, in the newest usable observed pass'
 LOAD_RECORDS_HEADING = 'Load records that differ, in the newest usable observed pass'
@@ -683,6 +838,9 @@ def figure_lines(figures: Figures) -> Iterator[str]:
     for variant, held in figures.key_held.items():
         yield f'{KEY_HELD_HEADING}, {variant} key'
         yield from _figure_body(held, _key_held_lines)
+    for variant, split in figures.key_held_by_reason.items():
+        yield f'{KEY_HELD_BY_REASON_HEADING}, {variant} key'
+        yield from _figure_body(split, _key_held_by_reason_lines)
     for (variant, kind), same in figures.same_key.items():
         yield f'{SAME_KEY_HEADING}, {variant} key, {kind}'
         yield from _figure_body(same, _same_key_lines)
@@ -737,6 +895,18 @@ def _key_held_lines(figure: KeyHeldFigure) -> Iterator[str]:
     if figure.unreadable:
         yield f'  merge-verified trees that could not be read: {len(figure.unreadable)}'
     yield from _not_yet_keyed_line(figure.not_yet_keyed, 'merge verifies')
+
+
+def _key_held_by_reason_lines(figure: KeyHeldByReasonFigure) -> Iterator[str]:
+    yield f'  from {figure.merge_verifies} merge verifies with a schedule block, rule version {figure.rule_version}'
+    for code, shares in figure.held.items():
+        yield from _share_lines(f'held, {run_code_label(code)}', shares)
+    yield f'  compared at merge verifies with no schedule block: {figure.compared_without_block}'
+    if figure.compared_without_file:
+        yield f'  compared tests whose file the schedule block does not name: {figure.compared_without_file}'
+    if figure.undecodable:
+        yield f'  merge verifies whose schedule block could not be decoded: {sum(figure.undecodable.values())}'
+        yield from (f'    {count}: {reason}' for reason, count in figure.undecodable.items())
 
 
 def _same_key_lines(figure: SameKeyFigure) -> Iterator[str]:

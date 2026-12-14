@@ -1293,7 +1293,7 @@ class TestStateLines:
         }
         assert carrying
         assert all(heading.startswith(KEY_HELD_HEADING) for heading in carrying), carrying
-        assert len(carrying) == len(KeyVariant)
+        assert len(carrying) == len(figures.key_held) + len(figures.key_held_by_reason)
 
     def test_with_only_an_unusable_observed_pass_every_figure_prints_its_reasons(self, tmp_path: Path) -> None:
         scene = Scene.create(tmp_path)
