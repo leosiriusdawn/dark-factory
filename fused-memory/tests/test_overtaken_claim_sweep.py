@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Sequence
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -28,11 +29,13 @@ from _overtaken_claims_harness import (
     OTHER_PROJECT,
     PROJECT,
     ScriptedAsker,
+    commit_file,
     overtaken_claims_harness,
 )
 
 from fused_memory.config.schema import OvertakenClaimsConfig, OvertakenClaimsWrites
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
+from fused_memory.maintenance.link_heal_store import ToolCaller
 from fused_memory.maintenance.overtaken_claim_adjudicator import (
     AdjudicatorIdentity,
     ClaimAdjudicator,
@@ -48,7 +51,13 @@ from fused_memory.maintenance.overtaken_claim_alarms import (
     Alarm,
 )
 from fused_memory.maintenance.overtaken_claim_calibration import load_calibration
-from fused_memory.maintenance.overtaken_claim_candidates import ClaimKey, ClaimKind, ClaimVerdict
+from fused_memory.maintenance.overtaken_claim_candidates import (
+    ClaimKey,
+    ClaimKind,
+    ClaimVerdict,
+    DeclaringNote,
+    DeclaringNotesCensus,
+)
 from fused_memory.maintenance.overtaken_claim_file_history import FileHistory, GitFileHistory
 from fused_memory.maintenance.overtaken_claim_ledger import (
     LEDGER_FILENAME,
@@ -115,6 +124,19 @@ class BrokenAdjudicator:
         raise self._error
 
 
+class VanishingCensus:
+    """The harness census, deleting *note_id* from the store once it has listed it."""
+
+    def __init__(self, harness: Any, note_id: str) -> None:
+        self._harness = harness
+        self._note_id = note_id
+
+    async def declaring_notes(self, project_id: str) -> list[DeclaringNote]:
+        listed = await self._harness.census().declaring_notes(project_id)
+        self._harness.mem0.points.pop((PROJECT, self._note_id), None)
+        return listed
+
+
 class RecordingFiler:
     def __init__(self) -> None:
         self.alarms: list[Alarm] = []
@@ -172,21 +194,36 @@ class Sweeper:
         dry_run: bool = False,
         history: FileHistory | None = None,
         adjudicate: ClaimAdjudicator | None = None,
+        census: DeclaringNotesCensus | None = None,
+        failing_tool: str | None = None,
+        project_roots: Mapping[str, Path] | None = None,
     ) -> SweepReport:
         return await run_sweep(
             adjudicate=adjudicate or configured_claim_adjudicator(config, ask=asker or ScriptedAsker()),
-            server=ClaimsServer(self.harness.recording_tool_caller(self.calls)),
-            census=self.harness.census(),
+            server=ClaimsServer(self._tool_caller(failing_tool)),
+            census=census or self.harness.census(),
             history=history or GitFileHistory(),
             ledger=self.ledger,
             calibration_records=() if calibration is None else load_calibration(calibration),
             settings=SweepSettings.from_config(
-                config, dry_run=dry_run, project_roots={PROJECT: self.harness.repo},
+                config, dry_run=dry_run,
+                project_roots={PROJECT: self.harness.repo} if project_roots is None else project_roots,
             ),
             filer=filer or RecordingFiler(),
             report_path=self.report_path,
             clock=clock or (lambda: now),
         )
+
+    def _tool_caller(self, failing_tool: str | None) -> ToolCaller:
+        """The recording caller; a call to *failing_tool* raises as a dropped connection would."""
+        recording = self.harness.recording_tool_caller(self.calls)
+
+        async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+            if tool == failing_tool:
+                raise ConnectionError(f'the server dropped the {tool} call')
+            return await recording(tool, arguments)
+
+        return call
 
     def tools(self, name: str) -> list[dict[str, Any]]:
         return [arguments for tool, arguments in self.calls if tool == name]
@@ -438,6 +475,66 @@ class TestRunRecord:
         assert report['complete'] is False
         assert report['started_at'] == (NOW + timedelta(days=1)).isoformat()
         assert report['aborted'] == 'OperationalError: database is locked'
+
+
+class TestIncompleteRuns:
+    """A read that gets no answer is listed under ``unread`` and leaves the run incomplete."""
+
+    @pytest.mark.asyncio
+    async def test_a_root_with_no_main_leaves_its_file_claims_unread(self, harness, sweeper, tmp_path):
+        trunk_only = tmp_path / 'trunk-only'
+        trunk_only.mkdir()
+        subprocess.run(['git', 'init', '-q', '-b', 'trunk', str(trunk_only)], check=True)
+        commit_file(trunk_only, PATH, 'v2 header\n', T0 + timedelta(days=3))
+        harness.seed_note(FILE_TEXT, [{'kind': 'file', 'path': PATH}], created_at=T0)
+        asker = ScriptedAsker()
+
+        report = await sweeper.run(asker=asker, project_roots={PROJECT: trunk_only})
+
+        assert asker.items == []
+        [unread] = report.document['unread']
+        assert (unread['project_id'], unread['subject']) == (PROJECT, PATH)
+        assert 'main' in unread['reason']
+        assert not report.complete
+        assert report.document['complete'] is False
+
+    @pytest.mark.asyncio
+    async def test_task_facts_that_cannot_be_read_leave_the_links_unjudged(self, harness, sweeper):
+        await _blocker_on_done_task(harness)
+        asker = ScriptedAsker()
+
+        report = await sweeper.run(asker=asker, failing_tool='get_task_facts')
+
+        assert asker.items == []
+        [unread] = report.document['unread']
+        assert (unread['project_id'], unread['subject']) == (PROJECT, 'task facts')
+        assert 'ConnectionError' in unread['reason']
+        assert not report.complete
+
+    @pytest.mark.asyncio
+    async def test_a_project_with_no_root_counts_its_file_claims_unjudged(self, harness, sweeper):
+        harness.seed_note(FILE_TEXT, [{'kind': 'file', 'path': PATH}], created_at=T0)
+        harness.commit(PATH, 'v2 header\n', T0 + timedelta(days=3))
+        asker = ScriptedAsker()
+
+        report = await sweeper.run(asker=asker, project_roots={})
+
+        assert asker.items == []
+        assert report.document['file_markers_without_root'] == {PROJECT: 1}
+        assert report.document['unread'] == []
+
+    @pytest.mark.asyncio
+    async def test_a_note_deleted_after_the_census_is_skipped_not_judged(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        asker = ScriptedAsker()
+
+        report = await sweeper.run(asker=asker, census=VanishingCensus(harness, key.note_id))
+
+        assert asker.items == []
+        assert report.document['counts']['due'] == 1
+        assert report.document['counts']['judged'] == 0
+        assert sweeper.ledger.run_judgments(report.run_id) == ()
+        assert report.complete
 
 
 class TestCap:
