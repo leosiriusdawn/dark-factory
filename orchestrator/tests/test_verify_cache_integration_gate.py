@@ -377,7 +377,7 @@ async def test_row_8_truncated_session_not_recorded(gate):
     assert _ALPHA_TEST not in recorded
     assert await gate.registry.candidates([_ALPHA_TEST], per_unit=16) == ()
     assert set(module_units('beta')) <= recorded
-    assert _ALPHA_TEST in outcome.reason and 'collected' in outcome.reason, outcome.reason
+    assert _ALPHA_TEST in outcome.reason and 'selected' in outcome.reason, outcome.reason
 
 
 _ALPHA_C = 'alpha/src/alpha/c.py'

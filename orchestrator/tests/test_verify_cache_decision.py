@@ -31,6 +31,7 @@ from _verify_cache_fixtures import (
     units_by_id,
     use_real_legs,
 )
+from _verify_cache_units import attesting_command
 
 from orchestrator.config import ModuleConfig, VerifyCacheConfig
 from orchestrator.verify import VerifyResult
@@ -334,7 +335,29 @@ class TestFanOutSeam:
 
     @pytest.mark.usefixtures('seam')
     @pytest.mark.asyncio
-    async def test_a_plan_less_gate_whose_test_leg_is_not_pytest_never_records_its_tree(
+    async def test_a_plan_less_gate_whose_non_pytest_test_leg_attests_its_counts_records_its_tree(
+        self, repo, access, registry, markers,
+    ):
+        config = cache_config(
+            repo, test_command=f'echo global:test >> {markers} && {attesting_command(selected=1, reported=1)}',
+            lint_command=f'echo global:lint >> {markers}', type_check_command=f'echo global:type >> {markers}',
+        )
+        result = await merge_gate(repo, config, [], access)
+        assert result.passed, result.summary
+        assert result.cache_record is not None
+
+        outcome = await record_greens(
+            registry, result.cache_record, flake_suppressed=False,
+            evidence=VerifyEvidenceRef(41, 'r', 'sha-first', True),
+        )
+
+        assert {entry.unit_id for entry in outcome.recorded} == {TREE_UNIT_ID}, outcome.reason
+        assert 'refused []' in outcome.reason
+        assert 'tree: a passing verdict whose every unit was admitted or replayed' in outcome.reason
+
+    @pytest.mark.usefixtures('seam')
+    @pytest.mark.asyncio
+    async def test_a_plan_less_gate_whose_non_pytest_test_leg_attests_nothing_never_records_its_tree(
         self, repo, access, registry, markers,
     ):
         config = cache_config(
@@ -352,7 +375,7 @@ class TestFanOutSeam:
 
         test_unit = module_leg_name(None, Leg.TEST)
         assert outcome.recorded == ()
-        assert f'refused [{test_unit}: test counts unknown: junit_tests=None collected=None]' in outcome.reason
+        assert f'refused [{test_unit}: test counts unknown: reported_tests=None selected_tests=None]' in outcome.reason
         assert f'tree: units neither admitted nor replayed: {test_unit}' in outcome.reason
 
     @pytest.mark.usefixtures('seam')

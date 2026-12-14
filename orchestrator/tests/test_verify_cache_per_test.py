@@ -489,7 +489,7 @@ def _settled(
     keying: str = 'keyed every recorded test',
     **leg: int | None,
 ):
-    """Settle module alpha's test leg, run with exit status *rc* and *leg*'s junit counts, against *decided*."""
+    """Settle module alpha's test leg, run with exit status *rc* and *leg*'s test counts, against *decided*."""
     replay = merge_replay(
         {_MODULE_TEST: unit_decision(Decision.MISS, key=unit_key(_MODULE_TEST))},
         tests={'alpha': _settle_decisions(keying=keying, **decided)},
@@ -539,7 +539,7 @@ class TestSettle:
         every = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.HIT, 2, 12)}
         verdict = _verdict({f'{_A}1': (_key(1).key, 11), f'{_A}2': (_key(2).key, 12)}, {})
 
-        units, _record = _settled(every, verdict, junit_tests=0, collected=None)
+        units, _record = _settled(every, verdict, reported_tests=0, selected_tests=None)
 
         module = {unit.unit: unit for unit in units}[_MODULE_TEST]
         assert module.outcome is UnitOutcome.CACHE_HIT
@@ -547,12 +547,12 @@ class TestSettle:
         assert module.tests.hits == (PerTestHit(f'{_A}1', 11), PerTestHit(f'{_A}2', 12))
         assert module.replayed_through_tests
 
-    @pytest.mark.parametrize('junit_tests', [0, None])
-    def test_a_module_whose_every_listed_test_replayed_but_an_unlisted_one_ran_is_no_cache_hit(self, junit_tests):
+    @pytest.mark.parametrize('reported_tests', [0, None])
+    def test_a_module_whose_every_listed_test_replayed_but_an_unlisted_one_ran_is_no_cache_hit(self, reported_tests):
         every = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.HIT, 2, 12)}
         verdict = _verdict({f'{_A}1': (_key(1).key, 11), f'{_A}2': (_key(2).key, 12)}, {}, ran_unlisted=1)
 
-        units, _record = _settled(every, verdict, junit_tests=junit_tests, collected=None)
+        units, _record = _settled(every, verdict, reported_tests=reported_tests, selected_tests=None)
 
         assert {unit.unit: unit for unit in units}[_MODULE_TEST].outcome is UnitOutcome.RAN_GREEN
 
@@ -560,7 +560,7 @@ class TestSettle:
         every = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.HIT, 2, 12)}
         verdict = _verdict({f'{_A}1': (_key(1).key, 11), f'{_A}2': (_key(2).key, 12)}, {})
 
-        units, _record = _settled(every, verdict, junit_tests=None, collected=None)
+        units, _record = _settled(every, verdict, reported_tests=None, selected_tests=None)
 
         assert {unit.unit: unit for unit in units}[_MODULE_TEST].outcome is UnitOutcome.CACHE_HIT
 
@@ -598,7 +598,7 @@ class TestSettle:
         every = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.HIT, 2, 12)}
         verdict = _verdict({f'{_A}1': (_key(1).key, 11), f'{_A}2': (_key(2).key, 12)}, {})
 
-        units, _record = _settled(every, verdict, junit_tests=0, collected=None, keying='keyed 2 of 2')
+        units, _record = _settled(every, verdict, reported_tests=0, selected_tests=None, keying='keyed 2 of 2')
 
         reason = {unit.unit: unit for unit in units}[_MODULE_TEST].reason
         assert reason is not None
@@ -636,7 +636,7 @@ class TestRecordPerTestGreens:
         _units, record = _settled(
             {f't{n}': _decided(Decision.MISS, n) for n in tests},
             _verdict({}, {f'{_A}{n}': 'passed' for n in tests}),
-            junit_tests=300, collected=300,
+            reported_tests=300, selected_tests=300,
         )
         registry = _CountedWrites(tmp_path / 'r.db')
 
@@ -660,7 +660,7 @@ class TestRecordPerTestGreens:
         assert {f'test:{_A}1', _MODULE_TEST}.isdisjoint(recorded)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('leg', [{'junit_tests': 1, 'collected': 2}, {'rc': 1}])
+    @pytest.mark.parametrize('leg', [{'reported_tests': 1, 'selected_tests': 2}, {'rc': 1}])
     async def test_a_truncated_or_red_module_leg_records_no_test(self, tmp_path, leg):
         _units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'passed'}), **leg)
 
