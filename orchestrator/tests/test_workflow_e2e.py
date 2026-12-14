@@ -11,12 +11,14 @@ import asyncio
 import copy
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _replanning_review_stub import ReplanningReviewStub
+from _shared_baseline import SharedOutcome
 from _workflow_helpers import (
     PLAN,
     AgentStub,
@@ -231,143 +233,122 @@ def task_assignment() -> TaskAssignment:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _HappyPathFacts:
+    """What one PLAN -> DONE happy-path run left behind, as plain data."""
+
+    outcome: WorkflowOutcome
+    state: WorkflowState
+    statuses: tuple[str, ...]
+    agent_calls: tuple[str, ...]
+    main_lib_py: str
+    worktree_exists: bool
+    agent_invocations: int
+    total_cost_usd: float
+    execute_iterations: int
+
+
+_HAPPY_PATH: SharedOutcome[_HappyPathFacts] = SharedOutcome()
+
+
+async def _happy_path_facts(config, git_ops, task_assignment, monkeypatch) -> _HappyPathFacts:
+    """The facts of the one happy-path run TestHappyPath shares, run by the first test to ask under its own fixtures."""
+
+    async def run_scene() -> _HappyPathFacts:
+        stub = AgentStub()
+        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
+
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+        monkeypatch.setattr(
+            'orchestrator.workflow.run_scoped_verification',
+            AsyncMock(return_value=VerifyResult(
+                passed=True, test_output='', lint_output='',
+                type_output='', summary='All checks passed',
+            )),
+        )
+
+        outcome = (await workflow.run()).outcome
+
+        # update-ref doesn't update the working tree, so read main's lib.py via git show
+        _, main_lib_py, _ = await _run(
+            ['git', 'show', 'main:lib.py'], cwd=config.project_root,
+        )
+        return _HappyPathFacts(
+            outcome=outcome,
+            state=workflow.state,
+            statuses=tuple(scheduler.statuses['42']),
+            agent_calls=tuple(stub.calls),
+            main_lib_py=main_lib_py,
+            worktree_exists=(git_ops.worktree_base / '42').exists(),
+            agent_invocations=workflow.metrics.agent_invocations,
+            total_cost_usd=workflow.metrics.total_cost_usd,
+            execute_iterations=workflow.metrics.execute_iterations,
+        )
+
+    return await _HAPPY_PATH.get(run_scene)
+
+
 @pytest.mark.asyncio
+@pytest.mark.xdist_group('workflow-e2e-happy-path')
 class TestHappyPath:
-    """Full PLAN → EXECUTE → VERIFY → REVIEW → MERGE → DONE."""
+    """Full PLAN → EXECUTE → VERIFY → REVIEW → MERGE → DONE.
+
+    The first six tests assert facets of one identical run, shared through _HAPPY_PATH.
+    """
 
     async def test_single_task_completes(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
-        # Patch invoke_agent and run_verification
-        monkeypatch.setattr(
-            'orchestrator.workflow.invoke_agent', stub.invoke_agent
-        )
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='OK', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        outcome = (await workflow.run()).outcome
-
-        assert outcome == WorkflowOutcome.DONE
-        assert workflow.state == WorkflowState.DONE
+        assert facts.outcome == WorkflowOutcome.DONE
+        assert facts.state == WorkflowState.DONE
 
     async def test_status_transitions(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
         # Scheduler saw: in-progress → done
-        assert scheduler.statuses['42'] == ['in-progress', 'done']
+        assert facts.statuses == ('in-progress', 'done')
 
     async def test_agent_invocation_order(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, scheduler = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
         # Expected: architect, implementer, 1 comprehensive reviewer
-        assert stub.calls[0] == 'architect'
-        assert stub.calls[1] == 'implementer'
-        assert stub.calls[2] == 'reviewer_comprehensive'
+        assert facts.agent_calls[0] == 'architect'
+        assert facts.agent_calls[1] == 'implementer'
+        assert facts.agent_calls[2] == 'reviewer_comprehensive'
 
     async def test_code_appears_on_main_after_merge(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        outcome = (await workflow.run()).outcome
-        assert outcome == WorkflowOutcome.DONE
-
+        assert facts.outcome == WorkflowOutcome.DONE
         # Verify the farewell function is in main's git tree
-        # (update-ref doesn't update the working tree, so check via git show)
-        _, lib_content, _ = await _run(
-            ['git', 'show', 'main:lib.py'], cwd=config.project_root,
-        )
-        assert 'def farewell' in lib_content
-        assert 'Goodbye' in lib_content
+        assert 'def farewell' in facts.main_lib_py
+        assert 'Goodbye' in facts.main_lib_py
 
     async def test_worktree_cleaned_up_on_success(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
         # Worktree should be cleaned up
-        worktree_dir = git_ops.worktree_base / '42'
-        assert not worktree_dir.exists()
+        assert not facts.worktree_exists
 
     async def test_metrics_tracked(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = AgentStub()
-        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
-
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        await workflow.run()
+        facts = await _happy_path_facts(config, git_ops, task_assignment, monkeypatch)
 
         # 1 architect + 1 implementer + 1 reviewer = 3
-        assert workflow.metrics.agent_invocations == 3
-        assert workflow.metrics.total_cost_usd > 0
-        assert workflow.metrics.execute_iterations == 1
+        assert facts.agent_invocations == 3
+        assert facts.total_cost_usd > 0
+        assert facts.execute_iterations == 1
 
     async def test_workflow_success_path_passes_merge_sha_as_done_provenance(
         self, config, git_ops, task_assignment, monkeypatch
