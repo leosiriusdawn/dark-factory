@@ -127,7 +127,16 @@ class PowerProbeRunner(Protocol):
 
 
 async def read_host_power(runner: PowerProbeRunner) -> HostPower:
-    """The reached host's battery; RunnerUnavailable when it was not reached."""
+    """RunnerUnavailable means not reached; any other read failure is a PowerReadError."""
+    try:
+        return await _read_power_supply(runner)
+    except (RunnerUnavailable, PowerReadError):
+        raise
+    except Exception as exc:
+        raise PowerReadError(f'power_supply read failed: {type(exc).__name__}: {exc}') from exc
+
+
+async def _read_power_supply(runner: PowerProbeRunner) -> HostPower:
     run = await runner.env_probe_run()
     rc, stdout, stderr = await run(power_supply_argv())
     if rc != 0:
@@ -139,8 +148,9 @@ class HostPowerGate:
     """Whether a remote verify host's battery admits new work.
 
     An unreached host re-raises RunnerUnavailable. A reached host whose battery
-    cannot be read fails open: it is admitted, with one WARNING per host until
-    a good read re-arms it, because the laptop's own guard owns the hard floor.
+    cannot be read fails open: it is admitted, because the laptop's own guard
+    owns the hard floor. The first unreadable read of an episode logs a WARNING
+    and every repeat logs at DEBUG, until a good read re-arms the host.
     """
 
     def __init__(self, policy: BatteryPolicy) -> None:
@@ -168,22 +178,18 @@ class HostPowerGate:
     async def _read(self, host: str, runner: PowerProbeRunner) -> HostPower | None:
         try:
             power = await read_host_power(runner)
-        except RunnerUnavailable:
-            raise
         except PowerReadError as exc:
-            self._warn_once(host, f'{exc}', exc_info=False)
-            return None
-        except Exception as exc:
-            self._warn_once(host, f'{type(exc).__name__}: {exc}', exc_info=True)
+            self._log_unreadable(host, exc)
             return None
         self._warned.discard(host)
         return power
 
-    def _warn_once(self, host: str, detail: str, *, exc_info: bool) -> None:
+    def _log_unreadable(self, host: str, exc: PowerReadError) -> None:
         if host in self._warned:
+            logger.debug('verify host %s: battery still unreadable, admitting it (%s)', host, exc)
             return
         self._warned.add(host)
         logger.warning(
             'verify host %s: battery unreadable, admitting it regardless (%s)',
-            host, detail, exc_info=exc_info,
+            host, exc, exc_info=exc.__cause__ is not None,
         )
