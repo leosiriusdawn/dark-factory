@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import uuid
 
+import pytest
+
 from fused_memory.models.memory import MemoryCategory, MemoryResult, SourceStore
 from fused_memory.services.read_telemetry import (
     SEARCH_TELEMETRY_MAX_QUERY_CHARS,
@@ -569,3 +571,54 @@ class TestSummarizeTaskSearch:
         assert summary['results_logged'] == 2
         assert [hit['task_id'] for hit in summary['results']] == ['1', '2']
         assert summary['results_truncated'] is False
+
+
+def _link_entry(reading: object, result_id: str = 'r1') -> dict:
+    relation = None if reading is None else 'fix'
+    return {'result_id': result_id, 'binding': 'structural', 'relation': relation, 'reading': reading}
+
+
+def _task_facts(*links_per_task: list) -> dict:
+    return {
+        'read_at': '2026-12-14T15:00:00+00:00',
+        'tasks': [{'ref': f'dark_factory:{n}', 'links': links} for n, links in enumerate(links_per_task, start=1)],
+        'ambiguous': [], 'omitted_tasks': 0, 'results_not_scanned': 0,
+    }
+
+
+class TestSearchSummaryReadings:
+    """``readings``: how often a search reply showed each relation reading (relations PRD C3, gate theta)."""
+
+    def test_links_are_counted_by_reading(self):
+        field = _task_facts(
+            [_link_entry('fix not landed', 'r1'), _link_entry('fix not landed', 'r2')],
+            [_link_entry('blocker cleared'), _link_entry(None, 'r2')],
+        )
+
+        summary = summarize_search_results([_make_result()], task_facts=field)
+
+        assert summary['readings'] == {'fix not landed': 2, 'blocker cleared': 1}
+
+    def test_no_readings_count_to_an_empty_map(self):
+        assert summarize_search_results([], task_facts=_task_facts([_link_entry(None)]))['readings'] == {}
+
+    def test_an_unavailable_field_counts_nothing(self):
+        field = {'unavailable': 'no task store configured'}
+
+        assert summarize_search_results([], task_facts=field)['readings'] == {}
+
+    @pytest.mark.parametrize(('field', 'readings'), [
+        ({'tasks': 'none'}, {}),
+        ({'tasks': ['not an entry']}, {}),
+        ({'tasks': [{'links': 'none'}]}, {}),
+        ({'tasks': [{'links': ['not a link', _link_entry('fix landed')]}]}, {'fix landed': 1}),
+        ({'tasks': [{'links': [{'reading': 3}, {'reading': ''}, _link_entry('fix landed')]}]}, {'fix landed': 1}),
+    ], ids=['tasks-not-a-list', 'entry-not-a-dict', 'links-not-a-list', 'link-not-a-dict', 'reading-not-a-word'])
+    def test_a_malformed_part_is_skipped_rather_than_raising(self, field, readings):
+        assert summarize_search_results([], task_facts=field)['readings'] == readings
+
+    def test_without_task_facts_there_is_no_readings_key_and_the_version_holds(self):
+        summary = summarize_search_results([_make_result()])
+
+        assert 'readings' not in summary
+        assert summary['schema_version'] == SEARCH_TELEMETRY_SCHEMA_VERSION == 1
