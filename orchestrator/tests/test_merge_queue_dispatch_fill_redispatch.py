@@ -216,6 +216,7 @@ async def _running_lane(
     verifier: FakeVerifier | None = None,
     extra_remote_names: tuple[str, ...] = (),
     event_store: EventStore | None = None,
+    allocator_cls: type[HostAllocator] = HostAllocator,
 ) -> AsyncIterator[_Lane]:
     """Start a two-host lane with scripted verifies; stop it on the way out.
 
@@ -223,7 +224,8 @@ async def _running_lane(
     *verifier* replaces the default scripted ``FakeVerifier``, and each of
     *extra_remote_names* adds one more :func:`_hanging_remote` host behind
     ``remote_gate``; ``_Lane.remote`` stays the first remote. The lane writes
-    its events to *event_store* when one is given.
+    its events to *event_store* when one is given, and builds its host
+    allocator from *allocator_cls*.
 
     Teardown releases every gate before stopping, so a failing test leaves no
     verify hanging and no dangling task behind, and goes through
@@ -250,7 +252,9 @@ async def _running_lane(
     )
     remote_runner = remote(remote_gate)
     extras = [_hanging_remote(remote_gate, name) for name in extra_remote_names]
-    allocator = _inject_host_allocator(worker, remote_runner, *extras)
+    allocator = _inject_host_allocator(
+        worker, remote_runner, *extras, allocator_cls=allocator_cls,
+    )
     lane = _Lane(
         worker=worker, queue=queue, git_ops=git_ops, config=config,
         head_gate=head_gate, local_gate=local_gate, remote_gate=remote_gate,
@@ -964,6 +968,110 @@ class TestStopOutlastedByAFinishingHead:
                 await _assert_lane_finishes(lane)
             finally:
                 advance_gate.set()
+
+
+# ---------------------------------------------------------------------------
+# task 7664: a dispatch under way when stop() drains _inflight
+# ---------------------------------------------------------------------------
+
+
+class _HeldAcquireAllocator(HostAllocator):
+    """In a train-free lane the verify dispatch is acquire's only caller, so
+    holding acquire holds one dispatch, off every queue stop() drains and not
+    yet in flight."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.released = asyncio.Event()
+        self.released.set()
+        self.entered = asyncio.Event()
+
+    def hold(self) -> None:
+        self.released.clear()
+        self.entered.clear()
+
+    def release_hold(self) -> None:
+        self.released.set()
+
+    async def acquire(self, local_factory: Any, *, policy: Any) -> HostLease | None:
+        if not self.released.is_set():
+            self.entered.set()
+            await self.released.wait()
+        return await super().acquire(local_factory, policy=policy)
+
+
+def _held(lane: _Lane) -> _HeldAcquireAllocator:
+    assert isinstance(lane.allocator, _HeldAcquireAllocator)
+    return lane.allocator
+
+
+async def _stop_across_the_held_dispatch(lane: _Lane, request: MergeRequest) -> None:
+    """Start stop() while *request*'s dispatch is held, then let the dispatch
+    return: the request must still end with the shutdown outcome and leave
+    every host slot free."""
+    await lane.settle(
+        lambda: (
+            _held(lane).entered.is_set()
+            and lane.states().get(request.task_id) == 'dispatching'
+        ),
+        expected=f'{request.task_id} held mid-dispatch in acquire',
+        why='the held allocator parks the dispatch before it takes a host.',
+    )
+    stop_task = asyncio.ensure_future(lane.worker.stop())
+    # With nothing to drain, stop() runs past its _inflight drain to its
+    # shutdown wait without suspending.
+    await asyncio.sleep(0)
+    _held(lane).release_hold()
+    await stop_task
+
+    outcome = await wait_responsive(
+        request.result,
+        label=(
+            f'{request.task_id} dispatched across stop() -- appended to _inflight '
+            "after stop()'s drain, its merge() Future pending and its host lease held"
+        ),
+    )
+    assert (outcome.status, outcome.reason) == (
+        'blocked', MERGE_WORKER_SHUTDOWN_REASON,
+    ), f'{outcome!r}; {lane.observed()}'
+    await _assert_lane_finishes(lane)
+    assert lane.free_hosts() == 2, lane.observed()
+
+
+@pytest.mark.asyncio
+class TestADispatchUnderWayWhenStopDrains:
+    """Task 7664: an item inside its dispatch when stop() drains _inflight is
+    in no container that drain sees, so the dispatch's return must end it
+    rather than append it to a deque nothing will drain again."""
+
+    async def test_a_fresh_item_mid_dispatch_is_ended_with_the_shutdown_outcome(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
+        async with _running_lane(git_ops, config, allocator_cls=_HeldAcquireAllocator) as lane:
+            _held(lane).hold()
+            request = await lane.enqueue('held-fresh')
+            await _stop_across_the_held_dispatch(lane, request)
+
+    async def test_a_parked_item_mid_redispatch_is_ended_with_the_shutdown_outcome(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
+        async with _running_lane(git_ops, config, allocator_cls=_HeldAcquireAllocator) as lane:
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            await lane.allocator.quarantine_and_release(_remote_lease(lane))
+            local = lane.allocator.acquire_local(lambda: lane.remote)
+            assert local is not None
+            request = await lane.enqueue('held-parked')
+            await lane.settle(
+                lambda: lane.states().get('held-parked') == 'awaiting_host',
+                expected='held-parked parked awaiting_host',
+                why='no host is acquirable, so the dispatch attempt parks it.',
+            )
+
+            _held(lane).hold()
+            await lane.allocator.release(local)
+            await _stop_across_the_held_dispatch(lane, request)
 
 
 # ---------------------------------------------------------------------------
