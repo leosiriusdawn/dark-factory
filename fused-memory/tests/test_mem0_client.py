@@ -27,6 +27,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from fused_memory.backends.mem0_client import Mem0Backend, is_missing_collection_error
+from fused_memory.backends.mem0_history import HistoryEraseFailed
 from fused_memory.config.schema import Mem0BackendConfig
 from fused_memory.models.scope import Scope
 
@@ -3446,6 +3447,17 @@ class TestRedactErasesHistoryText:
         await Mem0Backend(mock_config).update('m1', 'other text', Scope(project_id='p'))
 
         assert redactable_instance.db.get_history('m1')[-1]['old_memory'] == _SECRET_TEXT
+
+    @pytest.mark.asyncio
+    async def test_an_erase_that_fails_after_the_update_raises(
+        self, mock_config, stub_qdrant, redactable_instance, tmp_path,
+    ):
+        redactable_instance.db.db_path = str(tmp_path / 'missing-dir' / 'history.db')
+
+        with pytest.raises(HistoryEraseFailed):
+            await Mem0Backend(mock_config).redact('m1', _REDACTED, Scope(project_id='p'))
+
+        assert redactable_instance.update_calls == [('m1', _REDACTED, None)]
 
 
 class TestNonDefaultDimsAgainstAnExistingCollection:
