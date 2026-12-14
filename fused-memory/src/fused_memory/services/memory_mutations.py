@@ -911,8 +911,10 @@ class MemoryMutations:
         cuts text out of the stored text (``RedactionAddsText`` otherwise, on
         any record) lands even on a parent, logged at WARNING and journaled
         with ``redaction`` and ``redaction_removed_chars`` and without the
-        ``content_before`` pre-image it removes. Rationale: the "a parent's
-        text is frozen" addendum in ``plans/mem0-in-place-update-decision.md``.
+        ``content_before`` pre-image it removes. A redaction writes through
+        ``Mem0Backend.redact``, which also erases the record's prior texts
+        from mem0's history DB. Rationale: the "a parent's text is frozen"
+        addendum in ``plans/mem0-in-place-update-decision.md``.
         """
         metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
             metadata_patch, metadata_delete_keys,
@@ -1053,7 +1055,8 @@ class MemoryMutations:
             # like `content`, same convention update_edge uses for `fact`.
             # A redaction is the exception: its pre-image is the secret being
             # removed, and params is also the backend row payload. It journals
-            # the scale of the cut instead, which carries none of the text.
+            # the scale of the cut instead, which carries none of the text,
+            # and Mem0Backend.redact erases the prior texts from mem0's history DB.
             if redaction:
                 params['redaction'] = True
                 params['redaction_removed_chars'] = removed_char_count(
@@ -1078,6 +1081,7 @@ class MemoryMutations:
                 # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
                 # mem0-owned keys are deliberately NOT forwarded because mem0
                 # restores or recomputes each of them itself.
+                write = self._mem0.redact if redaction else self._mem0.update
                 result_data = await journaled_backend_call(
                     self._write_journal,
                     write_op_id=op.write_op_id,
@@ -1085,9 +1089,7 @@ class MemoryMutations:
                     backend='mem0',
                     operation='update_memory',
                     payload=params,
-                    coro=self._mem0.update(
-                        memory_id, content, scope, metadata=new_custom,
-                    ),
+                    coro=write(memory_id, content, scope, metadata=new_custom),
                 )
                 result: dict[str, Any] = {
                     'status': 'updated',
