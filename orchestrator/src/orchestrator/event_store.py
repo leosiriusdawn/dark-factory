@@ -277,10 +277,12 @@ class EventType(StrEnum):
     # task_id-keyed, phase='merge'; emitted by
     # orchestrator/src/orchestrator/merge_lane/worker.py::
     # SpeculativeMergeWorker._teardown_verify_task.  data {elapsed_ms, fraction,
-    # cause, host} per orchestrator/src/orchestrator/merge_lane/
+    # cause, host, batch_size} per orchestrator/src/orchestrator/merge_lane/
     # verify_cancellation.py::merge_verify_cancelled_data: elapsed from the
     # entry's dispatch; fraction against the host's rolling median completed
-    # verify, null until that host has completed one in this process.
+    # verify, null until that host has completed one in this process;
+    # batch_size the entry's own member count (absent before task 11056).
+    # verify_cancellation.py::read_merge_verify_cancelled decodes it.
     merge_verify_cancelled = 'merge_verify_cancelled'
     # A merge-role scoped-verify red that the isolated-rerun-confirm gate
     # (verify.apply_merge_flake_suppression, PRD task α) demonstrated was a

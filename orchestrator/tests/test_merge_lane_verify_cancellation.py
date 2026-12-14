@@ -16,7 +16,7 @@ from shared.merge_evidence import MergeEvidenceDecodeError
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import MergeResult
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
+from orchestrator.merge_lane import tested_tree
 from orchestrator.merge_lane.types import InflightEntry, RealMergeItem
 from orchestrator.merge_lane.verify_cancellation import (
     RecordedDispatches,
@@ -147,11 +147,11 @@ def test_cause_vocabulary_is_closed() -> None:
     }
 
 
-def _member(name: str, *, own: bool) -> TreeMember:
-    return TreeMember(request_id=f'r-{name}', task_id=name, merge_commit=f'c-{name}', tip=f'tip-{name}', own=own)
+def _member(name: str, *, own: bool) -> tested_tree.TreeMember:
+    return tested_tree.TreeMember(request_id=f'r-{name}', task_id=name, merge_commit=f'c-{name}', tip=f'tip-{name}', own=own)
 
 
-def _entry(tmp_path: Path, tree: TestedTree | None) -> InflightEntry:
+def _entry(tmp_path: Path, tree: tested_tree.TestedTree | None) -> InflightEntry:
     """An entry verifying *tree*, started at 100.0 with no lease."""
     config = lane_scene_config(tmp_path, GitConfig())
     request = make_merge_request('o1', 'task/o1', tmp_path, config)
@@ -169,7 +169,8 @@ class TestTheCancelledBatchSize:
     def test_a_cancel_of_an_entry_counts_its_own_members(self, tmp_path: Path) -> None:
         built_on = tuple(_member(name, own=False) for name in ('b1', 'b2'))
         own = tuple(_member(name, own=True) for name in ('o1', 'o2', 'o3'))
-        entry = _entry(tmp_path, TestedTree(base_commit='c-b2', root_commit='c-main', members=built_on + own))
+        tree = tested_tree.TestedTree(base_commit='c-b2', root_commit='c-main', members=built_on + own)
+        entry = _entry(tmp_path, tree)
 
         assert VerifyCancel.of(VerifyCancelCause.CASCADE, entry).batch_size == 3
 
