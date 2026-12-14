@@ -431,9 +431,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_quality_sampler.py': 1,
     'dashboard/tests/test_tab_tasks_deferral.py': 1,
     'dashboard/tests/test_task_prose.py': 1,
-    'dashboard/tests/test_tasks_census_projection.py': 1,
     'dashboard/tests/test_tasks_read_record.py': 1,
-    'dashboard/tests/test_tasks_terminal_answer.py': 1,
     # escalation/tests
     'escalation/tests/test_server_chokepoint.py': 31,
     'escalation/tests/test_queue.py': 19,
