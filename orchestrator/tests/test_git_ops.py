@@ -4,6 +4,7 @@ import ast
 import asyncio
 import contextlib
 import fcntl
+import functools
 import json
 import logging
 import os
@@ -20,7 +21,15 @@ import pytest
 from _backdated_index_lock import REIFY_LOCK_AGE_S, index_lock_written_ago
 from _blocked_commit_fixture import commit_blocked_in_pre_commit_hook
 from _constructed_proc_table import add_git_process, empty_proc_table
-from _git_fixtures import README_SEED, GitScene, _git, build_repo, copy_scene, seed_repo
+from _git_fixtures import (
+    README_SEED,
+    GitScene,
+    SceneCopy,
+    _git,
+    build_repo,
+    copy_scene,
+    seed_repo,
+)
 from _orch_helpers import (
     NonIsolatedGitRepoError,
     assert_isolated_git_repo,
@@ -622,30 +631,44 @@ DEBUG_PORT_SCRIPT_SCENE = GitScene(
 
 
 
-async def _setup_repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
-    """Create a bare origin repo and a local clone for remote-fetch tests."""
-    origin = tmp_path / 'origin.git'
+@dataclass(frozen=True)
+class RemoteFacts:
+    """A bare origin repo seeded with README_SEED's main, and a local clone with an identity."""
+
+    origin: str
+    local: str
+
+
+async def _build_repo_with_remote(root: Path) -> RemoteFacts:
+    origin = root / 'origin.git'
     origin.mkdir()
     await _run(['git', 'init', '--bare', '-b', 'main'], cwd=origin)
 
-    # Seed origin via a temp non-bare repo
-    seed = seed_repo(tmp_path / 'seed')
+    # Seed origin via a temp non-bare repo, dropped once pushed
+    seed = build_repo(root / 'seed', README_SEED)
     await _run(['git', 'remote', 'add', 'origin', str(origin)], cwd=seed)
     await _run(['git', 'push', 'origin', 'main'], cwd=seed)
+    shutil.rmtree(seed)
 
     # Clone origin to local
-    local = tmp_path / 'local'
+    local = root / 'local'
     await _run(['git', 'clone', str(origin), str(local)])
     await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=local)
     await _run(['git', 'config', 'user.name', 'Test'], cwd=local)
 
-    return origin, local
+    return RemoteFacts(origin='origin.git', local='local')
+
+
+REMOTE_SCENE = GitScene(
+    name='git-ops-repo-with-remote', build=_build_repo_with_remote, facts=RemoteFacts,
+)
 
 
 @pytest.fixture
 def git_repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
     """Bare origin repo and a local clone with configured user (origin_path, local_path)."""
-    return asyncio.run(_setup_repo_with_remote(tmp_path))
+    remote = copy_scene(tmp_path / 'remote', REMOTE_SCENE)
+    return remote.root / remote.facts.origin, remote.root / remote.facts.local
 
 
 @pytest.fixture
@@ -4134,14 +4157,7 @@ class TestPushMain:
     ):
         """Unreachable remote returns 'error' — best-effort, never raises."""
         # Local repo with origin pointing at a path that does not exist
-        local = tmp_path / 'local'
-        local.mkdir()
-        await _run(['git', 'init', '-b', 'main'], cwd=local)
-        await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=local)
-        await _run(['git', 'config', 'user.name', 'Test'], cwd=local)
-        (local / 'README.md').write_text('# Test\n')
-        await _run(['git', 'add', '-A'], cwd=local)
-        await _run(['git', 'commit', '-m', 'Initial commit'], cwd=local)
+        local = seed_repo(tmp_path / 'local')
         await _run(
             ['git', 'remote', 'add', 'origin', str(tmp_path / 'does-not-exist')],
             cwd=local,
@@ -4634,6 +4650,34 @@ class TestMergeMarkerIsExactSubject:
         assert await git_ops._scan_merge_marker(branch) == expected
 
 
+@dataclass(frozen=True)
+class EquivalentSiblingFacts:
+    """*branch* adds fileA.py; main then commits byte-identical fileA.py itself, so neither is an ancestor."""
+
+    branch: str
+
+
+async def _build_equivalent_sibling(root: Path) -> EquivalentSiblingFacts:
+    build_repo(root, README_SEED)
+    branch = 'task/equiv-1'
+    _git(root, 'checkout', '-b', branch)
+    (root / 'fileA.py').write_text('x = 1\n')
+    _git(root, 'add', 'fileA.py')
+    _git(root, 'commit', '-m', 'Add fileA on branch')
+    _git(root, 'checkout', 'main')
+    (root / 'fileA.py').write_text('x = 1\n')
+    _git(root, 'add', 'fileA.py')
+    _git(root, 'commit', '-m', 'Add fileA independently on main')
+    return EquivalentSiblingFacts(branch=branch)
+
+
+EQUIVALENT_SIBLING_SCENE = GitScene(
+    name='git-ops-equivalent-sibling',
+    build=_build_equivalent_sibling,
+    facts=EquivalentSiblingFacts,
+)
+
+
 @pytest.mark.asyncio
 class TestBranchContentInMain:
     """Real-git tests for GitOps.branch_content_in_main (task 2313).
@@ -4647,7 +4691,7 @@ class TestBranchContentInMain:
     """
 
     async def test_true_for_content_equivalent_non_ancestor_landing(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """Branch edits fileA; main independently commits byte-identical
         fileA content (squash/rebase/manual-apply stand-in).  is_ancestor is
@@ -4655,27 +4699,8 @@ class TestBranchContentInMain:
         siblings off the same base) but branch_content_in_main must return
         True because every file the branch touched is byte-identical on main.
         """
-        branch = 'task/equiv-1'
-        rc, _, err = await _run(['git', 'checkout', '-b', branch], cwd=git_repo)
-        assert rc == 0, f'checkout {branch} failed: {err}'
-        (git_repo / 'fileA.py').write_text('x = 1\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(
-            ['git', 'commit', '-m', 'Add fileA on branch'], cwd=git_repo,
-        )
-        assert rc == 0, f'commit on {branch} failed: {err}'
-
-        rc, _, err = await _run(['git', 'checkout', 'main'], cwd=git_repo)
-        assert rc == 0, f'checkout main failed: {err}'
-        # Independently apply the IDENTICAL content directly on main — a
-        # distinct commit object (different parent/message/time), so the
-        # branch commit is NOT an ancestor of main even though content matches.
-        (git_repo / 'fileA.py').write_text('x = 1\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(
-            ['git', 'commit', '-m', 'Add fileA independently on main'], cwd=git_repo,
-        )
-        assert rc == 0, f'commit on main failed: {err}'
+        git_ops, sibling = scene_ops(EQUIVALENT_SIBLING_SCENE)
+        branch = sibling.branch
 
         assert await git_ops.is_ancestor(branch, 'main') is False, (
             'branch must NOT be an ancestor of main for this scenario'
@@ -4727,7 +4752,7 @@ class TestBranchContentInMain:
         assert await git_ops.branch_content_in_main(branch) is False
 
     async def test_true_despite_incomplete_work_when_touched_file_coincidentally_matches(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """Pins the accepted false-positive risk documented on this method
         (task 2313 review): the primitive only compares files *branch* has
@@ -4739,28 +4764,8 @@ class TestBranchContentInMain:
         this is the deliberate tradeoff, not a bug, and this test pins it so
         it can't silently change.
         """
-        branch = 'task/partial-1'
-        rc, _, err = await _run(['git', 'checkout', '-b', branch], cwd=git_repo)
-        assert rc == 0, f'checkout {branch} failed: {err}'
-        (git_repo / 'fileA.py').write_text('x = 1\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(
-            ['git', 'commit', '-m', 'Add fileA on branch (fileB still pending)'],
-            cwd=git_repo,
-        )
-        assert rc == 0, f'commit on {branch} failed: {err}'
-
-        rc, _, err = await _run(['git', 'checkout', 'main'], cwd=git_repo)
-        assert rc == 0, f'checkout main failed: {err}'
-        # main independently carries byte-identical fileA content for
-        # unrelated reasons — NOT because this task landed. fileB (the
-        # branch's remaining, un-landed work) never touched main at all.
-        (git_repo / 'fileA.py').write_text('x = 1\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(
-            ['git', 'commit', '-m', 'Add fileA independently on main'], cwd=git_repo,
-        )
-        assert rc == 0, f'commit on main failed: {err}'
+        git_ops, sibling = scene_ops(EQUIVALENT_SIBLING_SCENE)
+        branch = sibling.branch
 
         assert await git_ops.is_ancestor(branch, 'main') is False
         assert await git_ops.branch_content_in_main(branch) is True
@@ -4814,25 +4819,20 @@ class TestCommitEffectPresentInMain:
     """
 
     async def test_true_when_touched_paths_still_match_main(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """A fix commit lands directly on main and nothing later touches
         its paths — the commit's own touched file is trivially
         byte-identical at main HEAD (the commit IS main HEAD), so the
         effect is present.
         """
-        (git_repo / 'fileA.py').write_text('fixed\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'fix commit'], cwd=git_repo)
-        assert rc == 0, f'fix commit failed: {err}'
-        rc, fix_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
-        assert rc == 0, f'rev-parse failed: {err}'
-        fix_sha = fix_sha.strip()
+        git_ops, fixed = scene_ops(FIXED_SCENE)
+        fix_sha = fixed.sha
 
         assert await git_ops.commit_effect_present_in_main(fix_sha) is True
 
     async def test_false_when_later_commit_changes_touched_paths(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """The blind spot this primitive exists to catch: the fix commit is
         STILL an ancestor of main (it is never removed from history) but a
@@ -4846,18 +4846,8 @@ class TestCommitEffectPresentInMain:
         ``_EFFECT_SURVIVAL_*`` thresholds and the residual-risk note on
         commit_effect_present_in_main's docstring.
         """
-        (git_repo / 'fileA.py').write_text('fixed\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'fix commit'], cwd=git_repo)
-        assert rc == 0, f'fix commit failed: {err}'
-        rc, fix_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
-        assert rc == 0, f'rev-parse failed: {err}'
-        fix_sha = fix_sha.strip()
-
-        (git_repo / 'fileA.py').write_text('changed again\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'later commit'], cwd=git_repo)
-        assert rc == 0, f'later commit failed: {err}'
+        git_ops, fixed = scene_ops(FIXED_THEN_CHANGED_SCENE)
+        fix_sha = fixed.sha
 
         assert await git_ops.is_ancestor(fix_sha, 'main') is True, (
             'fix commit must still be an ancestor of main — this is the blind spot'
@@ -4939,7 +4929,7 @@ class TestCommitEffectPresentInMain:
         assert await git_ops.commit_effect_present_in_main(merge_sha) is False
 
     async def test_false_for_merge_commit_with_empty_branch_touched_set(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """A no-ff merge commit whose SECOND-PARENT branch nets ZERO
         content relative to its own fork point (it added a file, then
@@ -4949,27 +4939,8 @@ class TestCommitEffectPresentInMain:
         branch deliverable for main to have kept or lost, so the merge's
         "effect" cannot be confirmed present.
         """
-        rc, _, err = await _run(['git', 'checkout', '-b', 'branch'], cwd=git_repo)
-        assert rc == 0, f'checkout branch failed: {err}'
-        (git_repo / 'temp.py').write_text('temp\n')
-        await _run(['git', 'add', 'temp.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'add temp'], cwd=git_repo)
-        assert rc == 0, f'add temp failed: {err}'
-        (git_repo / 'temp.py').unlink()
-        await _run(['git', 'add', '-A'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'remove temp again'], cwd=git_repo)
-        assert rc == 0, f'remove temp failed: {err}'
-
-        rc, _, err = await _run(['git', 'checkout', 'main'], cwd=git_repo)
-        assert rc == 0, f'checkout main failed: {err}'
-        rc, _, err = await _run(
-            ['git', 'merge', '--no-ff', 'branch', '-m', 'Merge branch into main'],
-            cwd=git_repo,
-        )
-        assert rc == 0, f'merge failed: {err}'
-        rc, merge_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
-        assert rc == 0, f'rev-parse failed: {err}'
-        merge_sha = merge_sha.strip()
+        git_ops, merged = scene_ops(EMPTY_BRANCH_MERGE_SCENE)
+        merge_sha = merged.sha
 
         assert await git_ops.commit_effect_present_in_main(merge_sha) is False
 
@@ -5039,7 +5010,7 @@ class TestCommitEffectPresentInMain:
         assert await git_ops.commit_effect_present_in_main(merge_sha) is False
 
     async def test_detects_real_change_to_non_ascii_touched_path(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """Path-quoting regression: a touched path containing non-ASCII
         bytes comes back QUOTED/escaped from a plain ``--name-only``
@@ -5055,18 +5026,8 @@ class TestCommitEffectPresentInMain:
         the later commit here replaces the file's content wholesale, so
         survival is 0.0 under any threshold.
         """
-        (git_repo / 'café.py').write_text('fixed\n')
-        await _run(['git', 'add', 'café.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'fix commit'], cwd=git_repo)
-        assert rc == 0, f'fix commit failed: {err}'
-        rc, fix_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
-        assert rc == 0, f'rev-parse failed: {err}'
-        fix_sha = fix_sha.strip()
-
-        (git_repo / 'café.py').write_text('changed again\n')
-        await _run(['git', 'add', 'café.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'later commit'], cwd=git_repo)
-        assert rc == 0, f'later commit failed: {err}'
+        git_ops, fixed = scene_ops(NON_ASCII_FIXED_THEN_CHANGED_SCENE)
+        fix_sha = fixed.sha
 
         assert await git_ops.commit_effect_present_in_main(fix_sha) is False
 
@@ -5089,19 +5050,14 @@ class TestDescribeCommitEffectInMain:
     """
 
     async def test_present_for_non_merge_with_matching_paths(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """A commit that IS main HEAD: its touched paths trivially match, so
         present is True with no divergence and no failure code, and the
         anchor is the commit itself.
         """
-        (git_repo / 'fileA.py').write_text('fixed\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'fix commit'], cwd=git_repo)
-        assert rc == 0, f'fix commit failed: {err}'
-        rc, fix_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
-        assert rc == 0, f'rev-parse failed: {err}'
-        fix_sha = fix_sha.strip()
+        git_ops, fixed = scene_ops(FIXED_SCENE)
+        fix_sha = fixed.sha
 
         probe = await git_ops.describe_commit_effect_in_main(fix_sha)
 
@@ -5112,7 +5068,7 @@ class TestDescribeCommitEffectInMain:
         assert probe.anchor_sha == fix_sha
 
     async def test_names_diverged_path_for_non_merge(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """The one line that would have resolved both reported instances: a
         later commit fully replaces the touched file, so the probe not only
@@ -5128,18 +5084,8 @@ class TestDescribeCommitEffectInMain:
         95.4% of the corpus breaks byte-identity while their deliverables sit
         untouched at main.
         """
-        (git_repo / 'fileA.py').write_text('fixed\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'fix commit'], cwd=git_repo)
-        assert rc == 0, f'fix commit failed: {err}'
-        rc, fix_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
-        assert rc == 0, f'rev-parse failed: {err}'
-        fix_sha = fix_sha.strip()
-
-        (git_repo / 'fileA.py').write_text('changed again\n')
-        await _run(['git', 'add', 'fileA.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'later commit'], cwd=git_repo)
-        assert rc == 0, f'later commit failed: {err}'
+        git_ops, fixed = scene_ops(FIXED_THEN_CHANGED_SCENE)
+        fix_sha = fixed.sha
 
         probe = await git_ops.describe_commit_effect_in_main(fix_sha)
 
@@ -5249,34 +5195,16 @@ class TestDescribeCommitEffectInMain:
         assert probe.diverged_paths == ()
 
     async def test_empty_branch_merge_reports_failure_code(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """A merge whose branch nets ZERO content vs its own fork point has
         no deliverable to confirm — fail-safe absent under the distinct
         'empty_branch_merge' code, never conflated with paths_diverged.
         """
-        rc, _, err = await _run(['git', 'checkout', '-b', 'branch'], cwd=git_repo)
-        assert rc == 0, f'checkout branch failed: {err}'
-        (git_repo / 'temp.py').write_text('temp\n')
-        await _run(['git', 'add', 'temp.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'add temp'], cwd=git_repo)
-        assert rc == 0, f'add temp failed: {err}'
-        (git_repo / 'temp.py').unlink()
-        await _run(['git', 'add', '-A'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'remove temp again'], cwd=git_repo)
-        assert rc == 0, f'remove temp failed: {err}'
+        git_ops, merged = scene_ops(EMPTY_BRANCH_MERGE_SCENE)
+        merge_sha = merged.sha
 
-        rc, _, err = await _run(['git', 'checkout', 'main'], cwd=git_repo)
-        assert rc == 0, f'checkout main failed: {err}'
-        rc, _, err = await _run(
-            ['git', 'merge', '--no-ff', 'branch', '-m', 'Merge branch into main'],
-            cwd=git_repo,
-        )
-        assert rc == 0, f'merge failed: {err}'
-        rc, merge_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
-        assert rc == 0, f'rev-parse failed: {err}'
-
-        probe = await git_ops.describe_commit_effect_in_main(merge_sha.strip())
+        probe = await git_ops.describe_commit_effect_in_main(merge_sha)
 
         assert probe.present is False
         assert probe.failure == 'empty_branch_merge'
@@ -5301,25 +5229,15 @@ class TestDescribeCommitEffectInMain:
         assert probe.failure is None
 
     async def test_non_ascii_diverged_path_round_trips_unquoted(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """The ``-z``/``core.quotePath=false`` hardening must survive into
         the new OUTPUT parsing, not just the touched-set stage: a git-quoted
         ``caf\\303\\251.py`` rendered into an escalation is a diagnostic that
         misleads the human reading it.
         """
-        (git_repo / 'café.py').write_text('fixed\n')
-        await _run(['git', 'add', 'café.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'fix commit'], cwd=git_repo)
-        assert rc == 0, f'fix commit failed: {err}'
-        rc, fix_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
-        assert rc == 0, f'rev-parse failed: {err}'
-        fix_sha = fix_sha.strip()
-
-        (git_repo / 'café.py').write_text('changed again\n')
-        await _run(['git', 'add', 'café.py'], cwd=git_repo)
-        rc, _, err = await _run(['git', 'commit', '-m', 'later commit'], cwd=git_repo)
-        assert rc == 0, f'later commit failed: {err}'
+        git_ops, fixed = scene_ops(NON_ASCII_FIXED_THEN_CHANGED_SCENE)
+        fix_sha = fixed.sha
 
         probe = await git_ops.describe_commit_effect_in_main(fix_sha)
 
@@ -5427,6 +5345,87 @@ async def _land_branch(
     return sha.strip()
 
 
+@dataclass(frozen=True)
+class ProbedCommit:
+    """A history on main; *sha* is the commit a test probes."""
+
+    sha: str
+
+
+def _history_scene(
+    name: str, write_history: Callable[[Path], Awaitable[str]],
+) -> GitScene[ProbedCommit]:
+    """README_SEED, then *write_history*, which returns the commit a test probes."""
+    async def build(root: Path) -> ProbedCommit:
+        build_repo(root, README_SEED)
+        return ProbedCommit(sha=await write_history(root))
+
+    return GitScene(name=f'git-ops-history-{name}', build=build, facts=ProbedCommit)
+
+
+async def _fixed(root: Path, path: str, *, changed_later: bool) -> str:
+    """A 'fix commit' writing *path*, optionally replaced wholesale by a later commit."""
+    fix_sha = await _seed_on_main(root, {path: 'fixed\n'}, 'fix commit')
+    if changed_later:
+        await _seed_on_main(root, {path: 'changed again\n'}, 'later commit')
+    return fix_sha
+
+
+async def _empty_branch_merge(root: Path) -> str:
+    """A no-ff merge of a branch that added temp.py and removed it again."""
+    _git(root, 'checkout', '-b', 'branch')
+    (root / 'temp.py').write_text('temp\n')
+    await _commit_all(root, 'add temp')
+    (root / 'temp.py').unlink()
+    await _commit_all(root, 'remove temp again')
+    _git(root, 'checkout', 'main')
+    _git(root, 'merge', '--no-ff', 'branch', '-m', 'Merge branch into main')
+    rc, sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=root)
+    assert rc == 0, f'rev-parse failed: {err}'
+    return sha.strip()
+
+
+async def _landed_mod(root: Path) -> str:
+    """mod.py seeded with 40 lines, then a landing appending 40 more."""
+    await _seed_on_main(root, {'mod.py': _numbered('base', 40)}, 'seed mod')
+    return await _land_branch(
+        root, '8001', {'mod.py': _numbered('base', 40) + _numbered('added', 40)},
+    )
+
+
+async def _reverted_mod(root: Path) -> str:
+    """mod.py seeded with 10 lines, a landing adding 40, then main reverting them."""
+    await _seed_on_main(root, {'mod.py': _numbered('base', 10)}, 'seed mod')
+    merge_sha = await _land_branch(
+        root, '1175', {'mod.py': _numbered('base', 10) + _numbered('deliverable', 40)},
+    )
+    (root / 'mod.py').write_text(_numbered('base', 10))
+    await _commit_all(root, 'revert the deliverable')
+    return merge_sha
+
+
+async def _deleted_obsolete(root: Path) -> str:
+    """obsolete.py seeded with 12 lines, then a landing whose whole effect deletes it."""
+    await _seed_on_main(root, {'obsolete.py': _numbered('old', 12)}, 'seed obsolete')
+    return await _land_branch(root, '7002', deletes=('obsolete.py',))
+
+
+FIXED_SCENE = _history_scene(
+    'fixed', functools.partial(_fixed, path='fileA.py', changed_later=False),
+)
+FIXED_THEN_CHANGED_SCENE = _history_scene(
+    'fixed-then-changed', functools.partial(_fixed, path='fileA.py', changed_later=True),
+)
+NON_ASCII_FIXED_THEN_CHANGED_SCENE = _history_scene(
+    'non-ascii-fixed-then-changed',
+    functools.partial(_fixed, path='café.py', changed_later=True),
+)
+EMPTY_BRANCH_MERGE_SCENE = _history_scene('empty-branch-merge', _empty_branch_merge)
+LANDED_MOD_SCENE = _history_scene('landed-mod', _landed_mod)
+REVERTED_MOD_SCENE = _history_scene('reverted-mod', _reverted_mod)
+DELETED_OBSOLETE_SCENE = _history_scene('deleted-obsolete', _deleted_obsolete)
+
+
 @pytest.mark.asyncio
 class TestCommitEffectSurvival:
     """Threshold line-SURVIVAL replaces byte-identity (task 3116 part b).
@@ -5497,7 +5496,7 @@ class TestCommitEffectSurvival:
         )
 
     async def test_genuine_revert_is_still_rejected(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """A real revert must still be caught — this is the task-1175 hole.
 
@@ -5507,13 +5506,8 @@ class TestCommitEffectSurvival:
         ``'paths_diverged'`` (which since part (b) means only "byte-identity
         broken" — a much weaker, no-longer-decisive fact).
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 10)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '1175',
-            {'mod.py': _numbered('base', 10) + _numbered('deliverable', 40)},
-        )
-        (git_repo / 'mod.py').write_text(_numbered('base', 10))
-        await _commit_all(git_repo, 'revert the deliverable')
+        git_ops, landed = scene_ops(REVERTED_MOD_SCENE)
+        merge_sha = landed.sha
 
         probe = await git_ops.describe_commit_effect_in_main(merge_sha)
 
@@ -5617,7 +5611,7 @@ class TestCommitEffectSurvival:
         )
 
     async def test_probe_carries_the_structured_survival_facts(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """The probe must carry WHY, not just THAT.
 
@@ -5638,13 +5632,8 @@ class TestCommitEffectSurvival:
         prose-asserts-an-unimplemented-behaviour defect this task exists to
         remove.
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 10)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '4242',
-            {'mod.py': _numbered('base', 10) + _numbered('deliverable', 40)},
-        )
-        (git_repo / 'mod.py').write_text(_numbered('base', 10))
-        await _commit_all(git_repo, 'revert the deliverable')
+        git_ops, landed = scene_ops(REVERTED_MOD_SCENE)
+        merge_sha = landed.sha
 
         probe = await git_ops.describe_commit_effect_in_main(merge_sha)
 
@@ -5845,15 +5834,14 @@ class TestCommitEffectSurvivalVacuousCases:
         assert probe.vacuous_paths == ('mod.py',)
 
     async def test_file_deletion_holds_then_is_resurrected(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """A branch whose deliverable IS a file removal.  Zero added lines, so
         the pre-b3 code measured nothing at all here.
         """
-        await _seed_on_main(
-            git_repo, {'obsolete.py': _numbered('old', 12)}, 'seed obsolete',
-        )
-        merge_sha = await _land_branch(git_repo, '7002', deletes=('obsolete.py',))
+        git_ops, landed = scene_ops(DELETED_OBSOLETE_SCENE)
+        merge_sha = landed.sha
+        git_repo = git_ops.project_root
 
         probe = await git_ops.describe_commit_effect_in_main(merge_sha)
         assert probe.present is True, 'the file is still gone at main'
@@ -6094,7 +6082,7 @@ class TestCommitEffectSurvivalVacuousCases:
         assert 'obsolete.py' in probe.vacuous_paths
 
     async def test_probe_distinguishes_a_vacuous_decision_from_a_survival_one(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """The probe is rendered verbatim into the escalation a human reads,
         so it must never present a survival ratio it did not compute.
@@ -6104,10 +6092,9 @@ class TestCommitEffectSurvivalVacuousCases:
         names the paths the vacuous arm decided, and uses a failure code
         distinct from the survival path's 'effect_not_survived'.
         """
-        await _seed_on_main(
-            git_repo, {'obsolete.py': _numbered('old', 12)}, 'seed obsolete',
-        )
-        merge_sha = await _land_branch(git_repo, '7006', deletes=('obsolete.py',))
+        git_ops, landed = scene_ops(DELETED_OBSOLETE_SCENE)
+        merge_sha = landed.sha
+        git_repo = git_ops.project_root
         (git_repo / 'obsolete.py').write_text(_numbered('old', 12))
         await _commit_all(git_repo, 'resurrect the deleted file')
 
@@ -6166,17 +6153,14 @@ class TestCommitEffectProbeMemo:
     """
 
     async def test_repeat_probe_at_same_main_head_issues_git_work_once(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """(a) Two consecutive probes for the same commit at the same main
         HEAD return EQUAL probes, and the second issues no git work beyond the
         single HEAD resolution the key requires.
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 40)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '8001',
-            {'mod.py': _numbered('base', 40) + _numbered('added', 40)},
-        )
+        git_ops, landed = scene_ops(LANDED_MOD_SCENE)
+        merge_sha = landed.sha
 
         with _git_command_spy() as recorded:
             first = await git_ops.describe_commit_effect_in_main(merge_sha)
@@ -6195,7 +6179,7 @@ class TestCommitEffectProbeMemo:
         )
 
     async def test_main_head_advance_invalidates_and_can_flip_the_verdict(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """(b) THE correctness core: the memo must not survive the HEAD
         movement that changes the answer.
@@ -6206,11 +6190,9 @@ class TestCommitEffectProbeMemo:
         forever, which is strictly worse than no memo: it would hand the
         dispatch gate a landing verdict for a deliverable that is gone.
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 40)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '8002',
-            {'mod.py': _numbered('base', 40) + _numbered('added', 40)},
-        )
+        git_ops, landed = scene_ops(LANDED_MOD_SCENE)
+        merge_sha = landed.sha
+        git_repo = git_ops.project_root
 
         before = await git_ops.describe_commit_effect_in_main(merge_sha)
         assert before.present is True
@@ -6234,7 +6216,7 @@ class TestCommitEffectProbeMemo:
         assert warm == [['git', 'rev-parse', 'main']]
 
     async def test_memo_drops_entries_keyed_on_a_superseded_main_head(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """The memo is BOUNDED: a HEAD advance invalidates every entry keyed
         on the old sha, so they are dropped rather than accumulated.
@@ -6243,11 +6225,9 @@ class TestCommitEffectProbeMemo:
         probes on every 15s tick; an unbounded dict keyed on a moving HEAD is
         a slow leak that never gets collected.
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 40)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '8003',
-            {'mod.py': _numbered('base', 40) + _numbered('added', 40)},
-        )
+        git_ops, landed = scene_ops(LANDED_MOD_SCENE)
+        merge_sha = landed.sha
+        git_repo = git_ops.project_root
 
         await git_ops.describe_commit_effect_in_main(merge_sha)
         old_main = await git_ops.get_main_sha()
@@ -6295,7 +6275,7 @@ class TestCommitEffectProbeMemo:
         assert (await git_ops.describe_commit_effect_in_main(lost_sha)).present is False
 
     async def test_bool_wrapper_shares_the_memo_with_the_probe(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """(d) The decision call (the bool) and the reject-path enrichment
         call (the probe) together cost ONE computation.
@@ -6304,11 +6284,8 @@ class TestCommitEffectProbeMemo:
         enrich-with-the-probe split free — without a shared memo that split
         would double the cost of the gate's hottest check.
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 40)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '8006',
-            {'mod.py': _numbered('base', 40) + _numbered('added', 40)},
-        )
+        git_ops, landed = scene_ops(LANDED_MOD_SCENE)
+        merge_sha = landed.sha
 
         with _git_command_spy() as recorded:
             probe = await git_ops.describe_commit_effect_in_main(merge_sha)
@@ -6322,17 +6299,15 @@ class TestCommitEffectProbeMemo:
         )
 
     async def test_probe_reuses_a_memo_warmed_by_the_bool_wrapper(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """(d), other order: the bool warms the same memo the probe reads, so
         the enrichment call after a False decision is free too — which is the
         order landing_evidence actually uses.
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 40)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '8007',
-            {'mod.py': _numbered('base', 40) + _numbered('added', 40)},
-        )
+        git_ops, landed = scene_ops(LANDED_MOD_SCENE)
+        merge_sha = landed.sha
+        git_repo = git_ops.project_root
         (git_repo / 'mod.py').write_text(_numbered('base', 40))
         await _commit_all(git_repo, 'revert the deliverable on main')
 
@@ -6351,7 +6326,7 @@ class TestCommitEffectProbeMemo:
         )
 
     async def test_memo_is_per_instance_and_does_not_leak_across_gitops(
-        self, git_ops: GitOps, git_config: GitConfig, git_repo: Path,
+        self, scene_ops: SceneOps, git_config: GitConfig,
     ) -> None:
         """(e) The memo lives on the instance, not in a module global.
 
@@ -6359,11 +6334,9 @@ class TestCommitEffectProbeMemo:
         ``main_branch``, a different project_root — and answer for a
         repository it never measured.
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 40)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '8008',
-            {'mod.py': _numbered('base', 40) + _numbered('added', 40)},
-        )
+        git_ops, landed = scene_ops(LANDED_MOD_SCENE)
+        merge_sha = landed.sha
+        git_repo = git_ops.project_root
 
         warmed = await git_ops.describe_commit_effect_in_main(merge_sha)
         other = GitOps(git_config, git_repo)
@@ -6379,7 +6352,7 @@ class TestCommitEffectProbeMemo:
         )
 
     async def test_transient_git_failures_are_never_memoized(
-        self, git_ops: GitOps, git_repo: Path,
+        self, scene_ops: SceneOps,
     ) -> None:
         """A subprocess failure is NOT a repository fact and must not be
         pinned for the life of the current HEAD.
@@ -6390,11 +6363,8 @@ class TestCommitEffectProbeMemo:
         escalation — rather than a self-healing re-check.  Only verdicts
         derived from repository CONTENT may be cached.
         """
-        await _seed_on_main(git_repo, {'mod.py': _numbered('base', 40)}, 'seed mod')
-        merge_sha = await _land_branch(
-            git_repo, '8009',
-            {'mod.py': _numbered('base', 40) + _numbered('added', 40)},
-        )
+        git_ops, landed = scene_ops(LANDED_MOD_SCENE)
+        merge_sha = landed.sha
         original_run = _run
 
         async def flaky_run(cmd, cwd=None, **kwargs):
@@ -9929,24 +9899,41 @@ class TestStackTrainBranchesConflictEject:
 # reify's reference-transaction hook records the move as SANCTIONED.
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class RedMainFacts:
+    """main one 'bad merge' commit (_bad_merge.txt) beyond *target_sha*, the good tip to restore."""
+
+    target_sha: str
+    expected_main: str
+
+
+async def _build_red_main(root: Path) -> RedMainFacts:
+    build_repo(root, README_SEED)
+    rc, target_sha, err = await _run(['git', 'rev-parse', 'HEAD'], cwd=root)
+    assert rc == 0, f'rev-parse failed: {err}'
+    expected_main = await _seed_on_main(
+        root, {'_bad_merge.txt': 'simulated bad merge\n'}, 'Simulate bad merge on main',
+    )
+    return RedMainFacts(target_sha=target_sha.strip(), expected_main=expected_main)
+
+
+RED_MAIN_SCENE = GitScene(name='git-ops-red-main', build=_build_red_main, facts=RedMainFacts)
+
+
 @pytest.mark.asyncio
 class TestRecoverRedMain:
     """Tests for GitOps.recover_red_main — enforce-safe CAS recovery ref-move."""
 
-    async def _two_main_shas(self, repo: Path) -> tuple[str, str]:
-        """Return (target_sha, expected_main).
+    @pytest.fixture
+    def red_main(self, tmp_path: Path) -> SceneCopy[RedMainFacts]:
+        return copy_scene(tmp_path / 'repo', RED_MAIN_SCENE)
 
-        Makes one extra commit on main; the pre-commit HEAD is the 'good'
-        target to restore to, the new HEAD simulates the 'bad merge' to undo.
-        """
-        _, old, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
-        (repo / '_bad_merge.txt').write_text('simulated bad merge\n')
-        await _run(['git', 'add', '_bad_merge.txt'], cwd=repo)
-        await _run(['git', 'commit', '-m', 'Simulate bad merge on main'], cwd=repo)
-        _, new, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
-        return old.strip(), new.strip()
+    @pytest.fixture
+    def git_repo(self, red_main: SceneCopy[RedMainFacts]) -> Path:
+        """This class's repo is the red-main scene, on main."""
+        return red_main.root
 
-    async def test_recover_mark_before_update_ref(self, git_repo: Path):
+    async def test_recover_mark_before_update_ref(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """main_gate_mark_command fires immediately before the CAS update-ref call."""
         mark_cmd = 'echo recover-mark-test'
         ops = GitOps(
@@ -9958,7 +9945,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[tuple[list[str], object]] = []
@@ -10004,13 +9991,13 @@ class TestRecoverRedMain:
             f'expected_main (CAS old-value) not in update-ref args: {update_ref_cmd}'
         )
 
-    async def test_recover_no_mark_when_unset(self, git_repo: Path):
+    async def test_recover_no_mark_when_unset(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """With default GitConfig (main_gate_mark_command=None), no sh -c call is recorded."""
         ops = GitOps(
             GitConfig(main_branch='main', branch_prefix='task/', push_after_advance=False),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -10027,7 +10014,7 @@ class TestRecoverRedMain:
             f'Unexpected sh -c call with feature off; recorded: {recorded}'
         )
 
-    async def test_recover_unmarks_on_cas_failure(self, git_repo: Path):
+    async def test_recover_unmarks_on_cas_failure(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """main_gate_unmark_command fires after a failed update-ref, clearing the sentinel.
 
         Setup: GitOps with both mark and unmark set; patch _run to fail on
@@ -10047,7 +10034,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[tuple[list[str], object]] = []
@@ -10088,7 +10075,7 @@ class TestRecoverRedMain:
             f'commands: {commands}'
         )
 
-    async def test_recover_no_unmark_when_unmark_command_unset(self, git_repo: Path):
+    async def test_recover_no_unmark_when_unmark_command_unset(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """With main_gate_unmark_command=None, CAS failure returns 'cas_failed' without raising."""
         mark_cmd = 'echo recover-mark-only'
         ops = GitOps(
@@ -10101,7 +10088,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -10133,7 +10120,7 @@ class TestRecoverRedMain:
     # durable bypass must be engaged for exactly the CAS window and cleared on
     # every path.  These mirror the mark/unmark ordering tests above.
 
-    async def test_recover_bypass_engaged_before_update_ref(self, git_repo: Path):
+    async def test_recover_bypass_engaged_before_update_ref(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """main_gate_bypass_command fires IMMEDIATELY before the CAS update-ref (no mark)."""
         bypass_cmd = 'echo recover-bypass-engage'
         # A clear command is required alongside the bypass (GitConfig rejects
@@ -10150,7 +10137,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[tuple[list[str], object]] = []
@@ -10196,7 +10183,7 @@ class TestRecoverRedMain:
             f'expected_main (CAS old-value) not in update-ref args: {update_ref_cmd}'
         )
 
-    async def test_recover_bypass_cleared_after_success(self, git_repo: Path):
+    async def test_recover_bypass_cleared_after_success(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """main_gate_bypass_clear_command fires AFTER a successful update-ref."""
         bypass_cmd = 'echo recover-bypass-engage'
         clear_cmd = 'echo recover-bypass-clear'
@@ -10210,7 +10197,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -10240,7 +10227,7 @@ class TestRecoverRedMain:
         )
 
     async def test_recover_bypass_clear_nonzero_rc_logs_warning(
-        self, git_repo: Path, caplog,
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], caplog,
     ):
         """A non-zero clear rc is surfaced as a WARNING and does NOT change the result.
 
@@ -10261,7 +10248,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -10293,7 +10280,7 @@ class TestRecoverRedMain:
             f'{[r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]}'
         )
 
-    async def test_recover_bypass_cleared_on_cas_failure(self, git_repo: Path):
+    async def test_recover_bypass_cleared_on_cas_failure(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """bypass_clear STILL runs after a FAILED update-ref (both-paths clear via try/finally).
 
         This is the guarantee the mark's unmark does NOT provide: the durable
@@ -10311,7 +10298,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -10345,7 +10332,7 @@ class TestRecoverRedMain:
             f'(idx={update_ref_idx}); commands: {recorded}'
         )
 
-    async def test_recover_bypass_supersedes_mark(self, git_repo: Path):
+    async def test_recover_bypass_supersedes_mark(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """With BOTH mark AND bypass set (reify's real config), bypass supersedes mark.
 
         bypass runs; mark does NOT run (a written-but-unconsumed sentinel would
@@ -10369,7 +10356,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -10394,7 +10381,7 @@ class TestRecoverRedMain:
             f'commands: {recorded}'
         )
 
-    async def test_recover_mark_path_unchanged_when_bypass_unset(self, git_repo: Path):
+    async def test_recover_mark_path_unchanged_when_bypass_unset(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """With only mark set (bypass unset), the sanction-only mark path is unchanged.
 
         Backward-compat guard: mark still immediately precedes update-ref and no
@@ -10411,7 +10398,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -10441,7 +10428,7 @@ class TestRecoverRedMain:
             f'Only the mark sh -c should fire (no bypass/clear); got: {sh_c_cmds}'
         )
 
-    async def test_recover_syncs_working_tree_when_on_main(self, git_repo: Path):
+    async def test_recover_syncs_working_tree_when_on_main(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """After a successful move, read-tree fires when project_root is on main.
 
         Mirrors advance_main's post-advance sync (TestWorkingTreeSync).
@@ -10450,7 +10437,7 @@ class TestRecoverRedMain:
             GitConfig(main_branch='main', branch_prefix='task/', push_after_advance=False),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
         # git_repo starts on main (git init -b main in _git_fixtures.py::build_repo)
 
         original_run = _run
@@ -10468,13 +10455,13 @@ class TestRecoverRedMain:
             c[:3] == ['git', 'read-tree', '-u'] for c in recorded
         ), f'read-tree not called when on main; commands: {recorded}'
 
-    async def test_recover_skips_read_tree_when_not_on_main(self, git_repo: Path):
+    async def test_recover_skips_read_tree_when_not_on_main(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """read-tree is NOT called when project_root is not on main."""
         ops = GitOps(
             GitConfig(main_branch='main', branch_prefix='task/', push_after_advance=False),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         # Detach HEAD from main so symbolic-ref returns non-main
         await _run(['git', 'checkout', '--detach', expected_main], cwd=git_repo)
@@ -10497,7 +10484,7 @@ class TestRecoverRedMain:
             c[:3] == ['git', 'read-tree', '-u'] for c in recorded
         ), f'read-tree called when not on main; commands: {recorded}'
 
-    async def test_recover_returns_error_for_invalid_sha(self, git_repo: Path):
+    async def test_recover_returns_error_for_invalid_sha(self, git_repo: Path, red_main: SceneCopy[RedMainFacts]):
         """recover_red_main returns 'error' (not 'cas_failed') when SHA pre-validation fails.
 
         A typo'd or non-existent target_sha must route the operator to 'fix the
@@ -10513,7 +10500,7 @@ class TestRecoverRedMain:
             ),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
 
         original_run = _run
         recorded: list[list[str]] = []
@@ -10535,7 +10522,7 @@ class TestRecoverRedMain:
         )
 
     async def test_recover_warns_on_dirty_tree_when_on_main(
-        self, git_repo: Path, caplog,
+        self, git_repo: Path, red_main: SceneCopy[RedMainFacts], caplog,
     ):
         """recover_red_main emits a WARNING when the working tree is dirty and on main.
 
@@ -10548,8 +10535,8 @@ class TestRecoverRedMain:
             GitConfig(main_branch='main', branch_prefix='task/', push_after_advance=False),
             git_repo,
         )
-        target_sha, expected_main = await self._two_main_shas(git_repo)
-        # git_repo is on main; dirty a tracked file (committed in _two_main_shas)
+        target_sha, expected_main = red_main.facts.target_sha, red_main.facts.expected_main
+        # git_repo is on main; dirty a tracked file (committed by RED_MAIN_SCENE)
         (git_repo / '_bad_merge.txt').write_text('modified after commit — uncommitted WIP\n')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
