@@ -40,10 +40,11 @@ thing to the record as it did to the decision the record reports on.
 from __future__ import annotations
 
 import bisect
+import itertools
 import posixpath
 import re
 import shlex
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
@@ -273,21 +274,32 @@ def _split_pytest_args(rest: list[str]) -> tuple[tuple[str, ...], tuple[str, ...
     """
     base_flags: list[str] = []
     targets: list[str] = []
+    for unit in _pytest_argv_units(rest):
+        (base_flags if unit[0].startswith('-') else targets).extend(unit)
+    return tuple(base_flags), tuple(targets)
+
+
+def _pytest_argv_units(rest: Sequence[str]) -> Iterator[tuple[str, ...]]:
+    """*rest* in argv order as ``_split_pytest_args`` binds it: a ``(flag, value)`` pair or a single token."""
     i = 0
     n = len(rest)
     while i < n:
         tok = rest[i]
         if tok in _PYTEST_VALUE_FLAGS and i + 1 < n:
-            base_flags.append(tok)
-            base_flags.append(rest[i + 1])
+            yield (tok, rest[i + 1])
             i += 2
-        elif tok.startswith('-'):
-            base_flags.append(tok)
-            i += 1
         else:
-            targets.append(tok)
+            yield (tok,)
             i += 1
-    return tuple(base_flags), tuple(targets)
+
+
+def _a_target_may_be_an_unbound_flags_value(rest: Sequence[str]) -> bool:
+    """True when a target in *rest* directly follows a bare flag that is neither bound to a value nor ``=``-attached."""
+    return any(
+        len(prev) == 1 and prev[0].startswith('-') and '=' not in prev[0]
+        and len(unit) == 1 and not unit[0].startswith('-')
+        for prev, unit in itertools.pairwise(_pytest_argv_units(rest))
+    )
 
 
 # Unquoted tokens that mean *raw* is doing shell control flow beyond a plain
@@ -1190,9 +1202,18 @@ def parse_config_command(raw: str) -> VerifyCmd:
 
 
 def retargetable_pytest_parse(raw: str) -> VerifyCmd | None:
-    """*raw*'s parse when it is one structured pytest invocation whose targets can be replaced with every flag kept, else None."""
+    """*raw*'s parse when it is one structured pytest invocation whose targets can be replaced with every flag kept, else None.
+
+    A target directly after a bare flag the parse does not bind
+    (``_PYTEST_VALUE_FLAGS``) and that carries no ``=`` is refused, because
+    it may be that flag's value.
+    """
     parsed = parse_config_command(raw)
     if parsed.tool is not ToolKind.PYTEST or parsed.raw is not None:
+        return None
+    tokens = shlex.split(raw)
+    after_head = tokens[len(tokens) - len(parsed.base_flags) - len(parsed.targets):]
+    if _a_target_may_be_an_unbound_flags_value(after_head):
         return None
     return parsed
 
