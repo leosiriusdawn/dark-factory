@@ -1330,12 +1330,7 @@ def test_tab_memory_evals_renders_eval_cards_and_trends(
         "tab_memory_evals.jsx must render each eval's `metrics` list."
     )
 
-    # (f) the trend renders over the eval's ONE run axis, holes intact
-    assert re.search(r'\bev\.run_stamps\b', code), (
-        "the trend's x-axis must be read from the eval card's `run_stamps`. "
-        'Anchored to `ev.`: a bare `run_stamps` substring is answered by '
-        '`baseline_run_stamps`.'
-    )
+    # (f) the trend renders from trend.values, holes intact; its run axis (the card's run_stamps) is render-tested in jsx_render.test.mjs
     assert 'trend.labels' not in code, (
         'the payload no longer ships a per-metric `trend.labels`; it was a copy '
         "of the eval's `run_stamps`, which is the one run axis on the wire."
