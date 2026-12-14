@@ -2053,10 +2053,14 @@ def _views(queue_pending: int = 0, open_in_history: int = 0) -> dict:
 
 
 def _esc_row(esc_id: str = 'esc-1-1', **extra) -> dict:
-    return {
-        'id': esc_id, 'task_id': '1', 'level': 0, 'status': 'pending',
-        'summary': 'oops', 'project': 'projA', 'project_root': '/p/projA', **extra,
-    }
+    """A ``build_escalation_queues`` row: the record's ``to_dict()`` plus its owning project."""
+    from escalation.models import Escalation
+
+    record = Escalation(
+        id=esc_id, task_id='1', agent_role='implementer', severity='blocking',
+        category='design_concern', summary='oops',
+    ).to_dict()
+    return {**record, 'project': 'projA', 'project_root': '/p/projA', **extra}
 
 
 def _queues(*rows: dict, skipped: list | None = None) -> dict:

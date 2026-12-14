@@ -873,6 +873,26 @@ def shape_costs(
 _ESCALATION_CARD_FIELDS: tuple[str, ...] = ('id', 'title', 'status')
 """What ``tab_escalations.jsx::EscalationSidebar`` reads of a card; it reads the prose on demand from ``api/task_prose.py``."""
 
+_ESCALATION_ROW_FIELDS: tuple[str, ...] = (
+    'id', 'task_id', 'level', 'status', 'severity', 'summary', 'timestamp',
+    'category', 'agent_role', 'worktree', 'workflow_state', 'suggested_action',
+    'resolution', 'delivered_check_owner', 'dedupe_count', 'project',
+)
+"""What ``tab_escalations.jsx`` (table, filters, EscalationSidebar, checkOwnerPanel) reads of a row; the sidebar reads ``detail`` on demand from ``api/escalations.py``'s record route, and ``dedupe_count`` stands in for the ``dedupe_children`` id list."""
+
+
+def _projected(
+    row: Mapping[str, Any], fields: tuple[str, ...], where: str, kind: str,
+) -> dict[str, Any]:
+    """*row* cut to *fields*; a row lacking one is a wiring bug, raised as ``VALUE_CONTRACT`` naming *where*."""
+    missing = [key for key in fields if key not in row]
+    if missing:
+        raise DatumContractError(
+            DatumInvariant.VALUE_CONTRACT,
+            f'{where} lacks {kind} field(s) {missing}; it holds {sorted(row)}',
+        )
+    return {key: row[key] for key in fields}
+
 
 def _wire_card(card: object, field: str, served_at: datetime) -> dict[str, object]:
     """*card*, a ``tasks._shape_task`` row's Datum, wired at *served_at* as :data:`_ESCALATION_CARD_FIELDS`.
@@ -881,13 +901,7 @@ def _wire_card(card: object, field: str, served_at: datetime) -> dict[str, objec
     ``VALUE_CONTRACT``, naming *field* and the missing keys.
     """
     def project(row: Mapping[str, Any]) -> dict[str, Any]:
-        missing = [key for key in _ESCALATION_CARD_FIELDS if key not in row]
-        if missing:
-            raise DatumContractError(
-                DatumInvariant.VALUE_CONTRACT,
-                f'{field} lacks card field(s) {missing}; it holds {sorted(row)}',
-            )
-        return {key: row[key] for key in _ESCALATION_CARD_FIELDS}
+        return _projected(row, _ESCALATION_CARD_FIELDS, field, 'card')
 
     return _wire_served(card, field, served_at, project=project)
 
@@ -900,13 +914,15 @@ def shape_escalations(
 ) -> dict[str, Any]:
     """``{ESCALATIONS: {subsections, summary, views}, served_at}`` from ``build_escalation_queues``.
 
-    Each row keeps its escalation fields and ``project``, and gains ``task``:
-    its card from *cards* (keyed by ``(subsection id, escalation id)``),
-    projected to :data:`_ESCALATION_CARD_FIELDS` and wired at *served_at*.
+    Each row is projected to :data:`_ESCALATION_ROW_FIELDS` and gains
+    ``task``: its card from *cards* (keyed by ``(subsection id, escalation
+    id)``), projected to :data:`_ESCALATION_CARD_FIELDS` and wired at
+    *served_at*.
     Each subsection, and the top level, carries ``views``,
     every :class:`~dashboard.data.escalation_corpus.EscalationView` wired the
     same way. A row with no card or a missing view is a wiring bug and raises
-    ``DATUM_REQUIRED``; a card lacking a card field raises ``VALUE_CONTRACT``.
+    ``DATUM_REQUIRED``; a row lacking a row field, or a card lacking a card
+    field, raises ``VALUE_CONTRACT``.
 
     ``skipped`` (the queue's unreadable files) and ``summary.skipped_count``
     sit beside the counts they qualify (INV-2), copied so the payload never
@@ -918,7 +934,9 @@ def shape_escalations(
         label = sub.get('label')
         rows = [
             {
-                **{k: v for k, v in esc.items() if k != 'project_root'},
+                **_projected(
+                    esc, _ESCALATION_ROW_FIELDS, f"ESCALATIONS {label} {esc.get('id')}", 'row',
+                ),
                 'task': _wire_card(
                     cards.get((sub_id, esc.get('id'))),
                     f"ESCALATIONS {label} {esc.get('id')} task", served_at,

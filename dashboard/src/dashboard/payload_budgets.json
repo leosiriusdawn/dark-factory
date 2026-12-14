@@ -221,6 +221,11 @@
           "budget_bytes": 1600000,
           "task": "13885",
           "reason": "Measured 2026-12-14 against the live dashboard (127.0.0.1:8080): 1,009,207 bytes with no query. The headroom convention is applied to 1,276,034 bytes, the peak the chain's own check recorded at 2026-12-13 21:39Z (esc-13423-2, 1.06x the 1,200,000 budget), because the size tracks the pending-card count and swung from 1,276,034 to 1,009,207 within hours as cards were resolved. Dominant fields at the peak: ESCALATIONS.subsections[].escalations[].detail 46.3%, .dedupe_children 7.0%. Organic growth with the field mix unchanged; this raise is task 13885, and the shrink that brings the size back down is task 13886, which will lower this budget."
+        },
+        {
+          "budget_bytes": 260000,
+          "task": "13886",
+          "reason": "Lowered by task 13886, which projects each row to the fields the Escalations tab renders (redux_api.py::_ESCALATION_ROW_FIELDS) plus its task card. Dropped from the list: detail, which the sidebar now reads on demand from the per-escalation record route /api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}; dedupe_children, replaced by dedupe_count; triage_note, amendments, evidence, options, dedupe_fingerprint and every other unrendered record field. Measured 2026-12-14 14:27Z against the live dashboard (127.0.0.1:8080, still running main): 987,820 bytes with no query, 189 pending in 13 queues. That body projected offline as the shaper now does and re-serialized as Starlette does (re-serializing the unprojected body reproduced 987,820 exactly) is 155,172 bytes, -84.3%. The size tracks the pending-card count, so, following tasks 12324 and 13885, the headroom convention is applied to the peak-equivalent 200,446 bytes: 155,172 scaled by 1,276,034 / 987,820, the ratio of the 2026-12-13 21:39Z peak (esc-13423-2) to this reading. That ESTIMATE assumes the projected bytes per card held at the peak."
         }
       ]
     },
