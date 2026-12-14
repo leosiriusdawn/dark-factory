@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 from _git_fixtures import seed_repo
-from _orch_helpers import count_git_spawns
-from _scene_git import SCENE_BRANCH_GIT_SPAWNS, git, task_branch_worktree
+from _orch_helpers import NonIsolatedGitRepoError, count_git_spawns
+from _scene_git import SCENE_BRANCH_GIT_SPAWNS, git, gitops_task_branch, task_branch_worktree
 from _workflow_helpers import _make_git_ops
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -52,10 +52,7 @@ async def test_matches_the_create_worktree_and_commit_recipe(tmp_path: Path) -> 
     await production_ops.commit(production_wt, message)
 
     branch = f'{scene_ops.config.branch_prefix}{name}'
-    scene_wt = await task_branch_worktree(
-        scene_repo, branch=branch, worktree=scene_ops.worktree_base / name,
-        files=FILES, message=message,
-    )
+    scene_wt = await gitops_task_branch(scene_ops, name, FILES, message)
 
     assert git(production_wt, 'rev-parse', '--abbrev-ref', 'HEAD') == branch
     assert git(scene_wt, 'rev-parse', '--abbrev-ref', 'HEAD') == branch
@@ -70,6 +67,21 @@ async def test_matches_the_create_worktree_and_commit_recipe(tmp_path: Path) -> 
     assert git(production_repo, 'rev-parse', f'{branch}^1') == git(
         scene_repo, 'rev-parse', f'{branch}^1',
     ) == git(scene_repo, 'rev-parse', 'main')
+
+
+async def test_a_failed_add_is_retried_onto_the_branch_it_left_behind(tmp_path: Path) -> None:
+    repo = seed_repo(tmp_path / 'repo')
+    main_tip = git(repo, 'rev-parse', 'main')
+    git(repo, 'branch', 'task/feat', 'main')
+    worktree = repo / '.worktrees' / 'feat'
+
+    await task_branch_worktree(
+        repo, branch='task/feat', worktree=worktree, files=FILES, message='Add feature',
+    )
+
+    assert git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD') == 'task/feat'
+    assert git(repo, 'rev-parse', 'task/feat^1') == main_tip
+    assert set(git(repo, 'diff', '--name-only', 'main', 'task/feat').splitlines()) == set(FILES)
 
 
 async def test_one_call_costs_exactly_the_pinned_spawns(
@@ -94,7 +106,7 @@ async def test_refuses_a_directory_that_is_not_a_repo_root_before_any_spawn(
     not_a_repo.mkdir()
     spawns = count_git_spawns(monkeypatch)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(NonIsolatedGitRepoError):
         await task_branch_worktree(
             not_a_repo, branch='task/feat', worktree=not_a_repo / 'wt',
             files=FILES, message='Add feature',

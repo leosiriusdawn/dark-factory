@@ -50,7 +50,7 @@ from _orch_helpers import (
 )
 from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
-from _scene_git import task_branch_worktree
+from _scene_git import gitops_task_branch
 from _verify_result_doubles import fake_verify_result, real_verify_result
 
 from orchestrator.artifacts import TaskArtifacts
@@ -1901,17 +1901,10 @@ async def _make_branch_with_files(
 ) -> Path:
     """Create *git_ops*'s worktree branch holding one commit of *files*; return its path.
 
-    The scene GitOps.create_worktree plus commit would build, in a third of
-    the git spawns; tests whose claim is create_worktree or commit call them.
+    The scene GitOps.create_worktree plus commit would build; tests whose
+    claim is create_worktree or commit call them.
     """
-    return await task_branch_worktree(
-        git_ops.project_root,
-        branch=f'{git_ops.config.branch_prefix}{branch_name}',
-        worktree=git_ops.worktree_base / branch_name,
-        files=files,
-        message=message,
-        base=git_ops.config.main_branch,
-    )
+    return await gitops_task_branch(git_ops, branch_name, files, message)
 
 
 def _cap_is_full(cap: asyncio.Semaphore, bound: int = 1) -> bool:

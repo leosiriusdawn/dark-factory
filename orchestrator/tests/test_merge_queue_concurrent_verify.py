@@ -57,7 +57,7 @@ from _orch_helpers import (
     MERGE_RESULT_TIMEOUT,
     wait_responsive,
 )
-from _scene_git import task_branch_worktree
+from _scene_git import gitops_task_branch
 from _verify_result_doubles import (
     fail_open_records,
     format_fail_open_records,
@@ -131,14 +131,7 @@ async def _make_branch_with_file(
     content: str,
 ) -> Path:
     """Create a worktree branch with one committed file and return its path."""
-    return await task_branch_worktree(
-        git_ops.project_root,
-        branch=f'{git_ops.config.branch_prefix}{branch_name}',
-        worktree=git_ops.worktree_base / branch_name,
-        files={filename: content},
-        message=f'Add {filename}',
-        base=git_ops.config.main_branch,
-    )
+    return await gitops_task_branch(git_ops, branch_name, {filename: content}, f'Add {filename}')
 
 
 RemergeCall = tuple[str, RemergeClaim, SpeculativeItem]
