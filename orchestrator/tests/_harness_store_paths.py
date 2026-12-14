@@ -13,6 +13,7 @@ _HARNESS_STORE_FILENAMES = {
     'overrides_db_path': 'overrides.db',
     'park_eviction_requests_db_path': 'park_eviction_requests.db',
     'eligibility_clock_db_path': 'scheduler_eligibility.db',
+    'resume_record_db_path': 'resume_record.db',
 }
 
 

@@ -286,6 +286,7 @@ from orchestrator.reserve_work_class import (
     reserve_tier_names_escalation,
     reserve_tier_names_root_cause,
 )
+from orchestrator.resume_record import ResumeRecord
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.run_reports import HarnessReport, TaskReport
@@ -1739,6 +1740,7 @@ class Harness:
             override_store=OverrideStore.from_config(config),
             park_eviction_store=ParkEvictionRequestStore.from_config(config),
             eligibility_clock_store=EligibilityClockStore.from_config(config),
+            resume_record=ResumeRecord.from_config(config),
         )
         # --- Action-teardown suppression (task 1620, β Pair F / C3.2) ---
         # Counter of task_ids currently undergoing action-teardown (park/restart/abandon).
@@ -3511,6 +3513,7 @@ class Harness:
             # attribute its cancel to the drain rather than falling into the
             # unattributed residue bucket.
             self._draining = True
+            self.scheduler.note_shutting_down()
             # 4. Shutdown
             # 4a. Cancel any in-flight workflow tasks BEFORE shutting down
             # usage_gate — otherwise a cap-hit in a still-running agent can
