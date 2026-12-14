@@ -756,9 +756,11 @@ _VERIFY_WORKTREE_COLLATERAL_PATTERNS: list[re.Pattern[str]] = [
 # anyhow `Caused by:` links. Each pattern needs a `Failed to fetch:` link with
 # an http(s) URL and, later in the SAME contiguous chain, a network-cause link.
 # A status error after the fetch link (401, 404) is excluded on purpose:
-# a branch can cause it. Grounded samples are in
-# orchestrator/tests/_uv_index_failure_fixtures.py. Extend only on a new
-# grounded sample, per `_CARGO_CLI_ERROR_RE`'s discipline.
+# a branch can cause it. A leg that printed a FAILED verdict ran its tool, so
+# uv did not stop it: that verdict vetoes the arm (the ordering of
+# `_PYTEST_USAGE_ERROR_RE` in `_PYTEST_PATTERNS`, task 5580).
+# Grounded samples are in orchestrator/tests/_uv_index_failure_fixtures.py.
+# Extend only on a new grounded sample, per `_CARGO_CLI_ERROR_RE`'s discipline.
 _UV_NETWORK_CAUSE = r'(?:error sending request for url|client error \(Connect\)|operation timed out)'
 _UV_INDEX_UNREACHABLE_PATTERNS = (
     re.compile(
@@ -1081,7 +1083,9 @@ def _classify_environmental(
         return FailureCategory.ENV_TRANSIENT
     if is_interpreter_missing_workspace_packages(scoped):
         return FailureCategory.ENV_TRANSIENT
-    if _reports_uv_index_unreachable(scoped):
+    if _reports_uv_index_unreachable(scoped) and not (
+        _TEST_FAILURE_LEADING_RE.search(output) or _TEST_FAILURE_TRAILING_RE.search(output)
+    ):  # veto reads FULL output
         return FailureCategory.ENV_TRANSIENT
     # task 4212: sentinel half is gated on disposition
     # (`_has_fatal_slot_timeout_sentinel` above has the full grounding);
