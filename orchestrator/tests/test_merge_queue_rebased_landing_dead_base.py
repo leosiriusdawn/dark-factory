@@ -91,6 +91,8 @@ pytestmark = pytest.mark.medium
 
 _STOP_TIMEOUT = 30.0
 _SETTLE_TIMEOUT = 30.0
+#: A VERIFY_ABANDON_POLL_SECS slice far inside _SETTLE_TIMEOUT, so no test waits out the 10 s default.
+_FAST_POLL_SECS = 0.05
 
 
 @pytest.fixture
@@ -712,6 +714,7 @@ class TestRebasedHeadWaitsFirstForAHost:
         async with _running_lane(
             git_ops, verifier=verifier, event_store=store, speculation_depth=speculation_depth,
         ) as (lane, queue):
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             remote = _gated_runner(remote_release, name='remote-wh')
             allocator = _inject_two_host_allocator(
                 lane, remote, allocator_cls=_LocalSlotTakenOnceFreed,
@@ -1258,6 +1261,7 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
             await _land_docs_commit(git_repo, 'note2')
 
         async with _docs_scene(git_ops, config, a_gate_checks=[second_docs_move]) as scene:
+            scene.lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await _land_docs_commit(git_repo)
             outcome_b, invariants = await _land_rebased_a_then_b(scene)
 
@@ -1281,6 +1285,7 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
             await _land_empty_commit(git_repo)
 
         async with _docs_scene(git_ops, config, a_gate_checks=[history_only_move]) as scene:
+            scene.lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await _land_docs_commit(git_repo)
             outcome_b, invariants = await _land_rebased_a_then_b(scene)
 
