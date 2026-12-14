@@ -292,7 +292,7 @@ def merge_observation_data(
 
 @dataclass(frozen=True)
 class MergeObservationRecord:
-    """A ``merge_observation`` row read back; ``chain_build`` is None on a row written before it was recorded."""
+    """A ``merge_observation`` row read back; ``rule_plan`` and ``chain_build`` are None on a row written before each was recorded."""
 
     observation_id: str
     request_id: str
@@ -317,7 +317,7 @@ def read_merge_observation(data: object) -> MergeObservationRecord:
     """One ``merge_observation`` row, as ``merge_observation_data`` wrote it; ``MergeEvidenceDecodeError`` names a bad field."""
     row = wire.mapping(data, '')
     tree = wire.field(row, '', 'tree', dict, optional=True)
-    plan = wire.field(row, '', 'rule_plan', dict, optional=True)
+    plan = wire.field(row, '', 'rule_plan', dict, optional=True) if 'rule_plan' in row else None
     facts = wire.field(row, '', 'facts', dict)
     return MergeObservationRecord(
         observation_id=wire.field(row, '', 'observation_id', str),

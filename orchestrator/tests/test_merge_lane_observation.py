@@ -543,6 +543,15 @@ class TestReadMergeObservation:
 
         assert read_merge_observation(data).chain_build is None
 
+    def test_a_row_written_before_the_rule_plan_was_recorded_reads_with_none(self) -> None:
+        data = self._data()
+        del data['rule_plan'], data['chain_build']
+
+        record = read_merge_observation(data)
+
+        assert (record.rule_plan, record.chain_build) == (None, None)
+        assert record.tree == _built_on_tree()
+
     def test_a_row_without_a_tree_or_a_plan(self) -> None:
         record = read_merge_observation(self._data(with_tree_and_plan=False))
 

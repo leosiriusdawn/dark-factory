@@ -37,6 +37,7 @@ from orchestrator.merge_lane.observation import MergeObservationRecord, read_mer
 from orchestrator.merge_lane.scan_lane import MergeScanRecord, read_merge_scan
 from orchestrator.merge_lane.tested_tree import TreeMember
 from orchestrator.merge_lane.verify_cancellation import (
+    VerifyCancelCause,
     VerifyCancelRecord,
     read_merge_verify_cancelled,
 )
@@ -469,16 +470,47 @@ def cleared_later_culprit(rows: EvidenceRows) -> list[str]:
     return [f'{INDENT}{len(convicted)} of {len(cleared)} cleared' + (f': {", ".join(convicted)}' if convicted else '')]
 
 
+def verify_seconds(rows: EvidenceRows) -> list[tuple[int, float, bool]]:
+    """(own-member count, seconds, torn down by a cascade) of each verdict and each timed cancel whose size is recorded."""
+    verified = [
+        (size, row.record.facts.duration_secs, False)
+        for row in rows.observations if (size := own_member_count(row.record)) is not None
+    ]
+    cancelled = [
+        (cancel.batch_size, cancel.elapsed_ms / 1000, cancel.cause is VerifyCancelCause.CASCADE)
+        for cancel in (row.record for row in rows.cancels)
+        if cancel.batch_size is not None and cancel.elapsed_ms is not None
+    ]
+    return verified + cancelled
+
+
 def torn_down(rows: EvidenceRows) -> list[str]:
+    """Per batch size, the verify seconds a head-failure cascade cancelled over all verify seconds spent at that size."""
     if not rows.cancels:
         return no_rows('merge_verify_cancelled')
-    return []
+    spent = verify_seconds(rows)
+    lines = []
+    for size in sorted({size for size, _secs, _torn in spent}):
+        of_size = [(secs, torn) for at_size, secs, torn in spent if at_size == size]
+        total = sum(secs for secs, _torn in of_size)
+        torn = sum(secs for secs, was_torn in of_size if was_torn)
+        lines.append(
+            f'{INDENT}{size} own members: {torn:.1f}s of {total:.1f}s torn down '
+            f'({f"{torn / total:.2f}" if total else "-"}), n {len(of_size)}'
+        )
+    not_recorded = sum(1 for row in rows.cancels if row.record.batch_size is None)
+    return lines + ([f'{INDENT}size not recorded: {not_recorded}'] if not_recorded else [])
 
 
 def builds_cut_short(rows: EvidenceRows) -> list[str]:
-    if not any(row.record.chain_build is not None for row in rows.observations):
+    """Chained builds (two or more reserved) that merged fewer than they reserved, by why they stopped."""
+    builds = [row.record.chain_build for row in rows.observations if row.record.chain_build is not None]
+    if not builds:
         return no_rows('chain_build')
-    return []
+    chained = [build for build in builds if build.reserved >= 2]
+    cut = [build for build in chained if build.built < build.reserved]
+    reasons = Counter(build.truncated_reason or 'no reason recorded' for build in cut)
+    return [f'{INDENT}{len(cut)} of {len(chained)} chained builds cut short', *tally(reasons)]
 
 
 def queue_depth_by_day(rows: EvidenceRows) -> list[str]:
