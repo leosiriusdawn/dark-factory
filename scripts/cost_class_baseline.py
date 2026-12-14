@@ -276,6 +276,129 @@ def render_json(baseline: Baseline, *, measured_on: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Reading a baseline document back: the cells and provenance render_json wrote, rounded as written.
+
+@dataclass(frozen=True)
+class CellTotal:
+    """One module x class cell as a baseline document keeps it: its tests, their summed per-pass cost,
+    and the costliest of them."""
+
+    tests: int
+    case_seconds: float
+    top: tuple[PassCost, ...]
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """A baseline document read back: when and at which commit it was measured, the archive window
+    that priced it, and every module x every class cell."""
+
+    measured_on: str
+    measured_tree_sha: str
+    first: str | None
+    last: str | None
+    cells: Mapping[str, Mapping[CostClass, CellTotal]]
+
+
+_CLASS_BY_LABEL = MappingProxyType({cost_class.label: cost_class for cost_class in CostClass})
+
+
+def _malformed(path: str, problem: str) -> ValueError:
+    return ValueError(f'cost-class baseline: {path} {problem}')
+
+
+def _object(value: object, path: str) -> Mapping[str, object]:
+    if not isinstance(value, dict):
+        raise _malformed(path, f'is {value!r}, not an object')
+    return value
+
+
+def _get(document: Mapping[str, object], key: str, path: str) -> object:
+    if key not in document:
+        raise _malformed(f'{path}[{key!r}]', 'is missing')
+    return document[key]
+
+
+def _int(document: Mapping[str, object], key: str, path: str) -> int:
+    value = _get(document, key, path)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _malformed(f'{path}[{key!r}]', f'is {value!r}, not an integer')
+    return value
+
+
+def _float(document: Mapping[str, object], key: str, path: str) -> float:
+    value = _get(document, key, path)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _malformed(f'{path}[{key!r}]', f'is {value!r}, not a number')
+    return float(value)
+
+
+def _text(document: Mapping[str, object], key: str, path: str) -> str:
+    value = _get(document, key, path)
+    if not isinstance(value, str):
+        raise _malformed(f'{path}[{key!r}]', f'is {value!r}, not a string')
+    return value
+
+
+def _optional_text(document: Mapping[str, object], key: str, path: str) -> str | None:
+    return None if _get(document, key, path) is None else _text(document, key, path)
+
+
+def _list(document: Mapping[str, object], key: str, path: str) -> list[object]:
+    value = _get(document, key, path)
+    if not isinstance(value, list):
+        raise _malformed(f'{path}[{key!r}]', f'is {value!r}, not a list')
+    return value
+
+
+def _read_pass_cost(value: object, path: str) -> PassCost:
+    cost = _object(value, path)
+    return PassCost(
+        test=_text(cost, 'test', path), case_seconds=_float(cost, 'case_seconds', path),
+        runs=_int(cost, 'runs', path), total_s=_float(cost, 'total_s', path),
+    )
+
+
+def _read_cell(value: object, path: str) -> CellTotal:
+    cell = _object(value, path)
+    top = _list(cell, 'top', path)
+    return CellTotal(
+        tests=_int(cell, 'tests', path), case_seconds=_float(cell, 'case_seconds', path),
+        top=tuple(_read_pass_cost(cost, f"{path}['top'][{n}]") for n, cost in enumerate(top)),
+    )
+
+
+def _read_classes(value: object, path: str) -> MappingProxyType[CostClass, CellTotal]:
+    classes = _object(value, path)
+    unknown = sorted(set(classes) - set(_CLASS_BY_LABEL))
+    if unknown:
+        raise _malformed(path, f'carries unknown class labels {unknown} (known: {list(_CLASS_BY_LABEL)})')
+    return MappingProxyType({
+        cost_class: _read_cell(_get(classes, cost_class.label, path), f'{path}[{cost_class.label!r}]')
+        for cost_class in CostClass
+    })
+
+
+def read_snapshot(text: str) -> Snapshot:
+    """Read a document render_json wrote; a document of another schema, or with a missing, wrongly
+    typed or unknown field, is refused with a ValueError naming where."""
+    document = _object(json.loads(text), 'the document')
+    if (version := _get(document, 'schema_version', '')) != SCHEMA_VERSION:
+        raise _malformed('schema_version', f'is {version!r}, but this reader reads schema_version {SCHEMA_VERSION}')
+    evidence = _object(_get(document, 'evidence', ''), 'evidence')
+    modules = _object(_get(document, 'modules', ''), 'modules')
+    return Snapshot(
+        measured_on=_text(evidence, 'measured_on', 'evidence'),
+        measured_tree_sha=_text(evidence, 'measured_tree_sha', 'evidence'),
+        first=_optional_text(evidence, 'first', 'evidence'),
+        last=_optional_text(evidence, 'last', 'evidence'),
+        cells=MappingProxyType({
+            module: _read_classes(classes, f'modules[{module!r}]') for module, classes in modules.items()
+        }),
+    )
+
+
+# ---------------------------------------------------------------------------
 # The one-page summary.
 
 _REPORT_ONLY = (
