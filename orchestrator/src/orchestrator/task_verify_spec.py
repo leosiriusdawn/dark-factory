@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
 
+from pydantic import ValidationError
+
 from orchestrator.config import MergeScreenConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.verify_cache.remote_view import ShippedView
 from orchestrator.verify_selection import SelectorMode
@@ -99,6 +101,7 @@ class TaskVerifySpec:
         _require('verify_cache', self.verify_cache, _is_optional_view, 'a ShippedView or None')
         _require('tests_only_selection', self.tests_only_selection, _is_selector_mode, _SELECTOR_MODE_EXPECTED)
         _require('merge_screen_manifest', self.merge_screen_manifest, _is_optional_str, 'a str or None')
+        _require_screen_manifest_path(self.merge_screen_manifest)
         if not _FULL_SHA.fullmatch(self.tip_sha):
             raise ValueError(
                 f'TaskVerifySpec.tip_sha must be a full 40-hex lowercase SHA, '
@@ -110,6 +113,16 @@ class TaskVerifySpec:
 def _require(field: str, value: object, holds: Callable[[object], bool], expected: str) -> None:
     if not holds(value):
         raise _mistyped(field, expected, value)
+
+
+def _require_screen_manifest_path(manifest: str | None) -> None:
+    try:
+        MergeScreenConfig(manifest=manifest)
+    except ValidationError as error:
+        raise ValueError(
+            f'TaskVerifySpec.merge_screen_manifest must be a repo-relative path or None, '
+            f'got {manifest!r}'
+        ) from error
 
 
 def _mistyped(field: str, expected: str, value: object) -> TypeError:
