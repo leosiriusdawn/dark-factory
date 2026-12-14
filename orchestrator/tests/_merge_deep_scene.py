@@ -41,10 +41,10 @@ import json
 import sqlite3
 import tempfile
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Generic, Literal, TypedDict, TypeVar
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
@@ -61,7 +61,7 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _merge_queue_harness import finalize_through_gate
-from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, count_git_spawns, wait_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -1233,3 +1233,52 @@ async def _lane_time_passes(run: _Lane, secs: float) -> None:
     """Let the running lane's loops carry its clock *secs* on."""
     start = run.clock.monotonic()
     await lane_until(lambda: run.clock.monotonic() > start + secs, label=f'{secs}s of lane time')
+
+
+# ── shared scenes ────────────────────────────────────────────────────────────
+
+
+_Outcome = TypeVar('_Outcome')
+
+#: A scene build: ``(scratch_dir, monkeypatch) -> frozen outcome``.
+SceneBuild = Callable[[Path, pytest.MonkeyPatch], Awaitable[_Outcome]]
+
+
+@dataclass(frozen=True)
+class Shared(Generic[_Outcome]):
+    """A memoised build's *outcome*, the git spawns the build made, and whether
+    this get is the one that ran it."""
+
+    outcome: _Outcome
+    build_spawns: int
+    built_here: bool
+
+
+class SharedScenes:
+    """Build each scene once per worker process; its readers get frozen facts,
+    never live scene objects.
+
+    Co-locate a scene's readers with ``pytest.mark.xdist_group(<scene name>)``
+    so ``--dist loadgroup`` builds it once.  The build runs inside the first
+    reader's test, under that test's function-scoped autouse fixtures, with a
+    monkeypatch of its own that is undone before any reader sees the outcome.
+    """
+
+    def __init__(self) -> None:
+        self._built: dict[SceneBuild[Any], tuple[Any, int]] = {}
+
+    async def get(
+        self, build: SceneBuild[_Outcome], tmp_path_factory: pytest.TempPathFactory,
+    ) -> Shared[_Outcome]:
+        if build in self._built:
+            outcome, spawns = self._built[build]
+            return Shared(outcome, spawns, built_here=False)
+        with pytest.MonkeyPatch.context() as mp:
+            spawned = count_git_spawns(mp)
+            outcome = await build(tmp_path_factory.mktemp(build.__name__), mp)
+            spawns = spawned()
+        self._built[build] = (outcome, spawns)
+        return Shared(outcome, spawns, built_here=True)
+
+
+SHARED_SCENES = SharedScenes()
