@@ -15,6 +15,8 @@ The PRD row 42 scene (:func:`build_restack_scene`), oldest first:
 
 With ``conflicting=True``, d1 also rewrites p.txt's one line, which P's new
 tip rewrites differently, so replaying d1 onto P's new tip conflicts.
+:data:`RESTACK_SCENE` and :data:`CONFLICTING_RESTACK_SCENE` are the two
+variants as run-shared scene templates; :func:`copy_restack_scene` copies one.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from pathlib import Path
 
 import pytest
 from _git_fault_shim import fail_git
+from _git_fixtures import GitScene, copy_scene
 from _seed_script_stubs import seed_default_warm_base
 
 from orchestrator.artifacts import TaskArtifacts
@@ -78,7 +81,7 @@ def _git_config(*, warm_lane_pool: bool) -> GitConfig:
 
 
 async def _init_main(root: Path) -> None:
-    root.mkdir(parents=True)
+    root.mkdir(parents=True, exist_ok=True)
     await git(root, 'init', '-b', 'main')
     await _set_identity(root)
     await commit_files(root, {'base.txt': 'base\n'}, 'M0: initial')
@@ -189,3 +192,45 @@ async def build_restack_scene(git_ops: GitOps, *, conflicting: bool = False) -> 
     p_new = await commit_files(p_wt, {P_FILE: 'p rebuilt\n'}, "p1': write p.txt anew")
     main_tip = await commit_files(root, {MAIN_ONLY_FILE: 'm2\n'}, 'M2: main advances again')
     return RestackScene(git_ops=git_ops, p_old=p_old, p_new=p_new, main_tip=main_tip, d_tip=d_tip)
+
+
+@dataclass(frozen=True)
+class RestackFacts:
+    p_old: str
+    p_new: str
+    main_tip: str
+    d_tip: str
+
+
+async def _restack_facts(root: Path, *, conflicting: bool) -> RestackFacts:
+    scene = await build_restack_scene(await make_repo(root), conflicting=conflicting)
+    return RestackFacts(
+        p_old=scene.p_old, p_new=scene.p_new, main_tip=scene.main_tip, d_tip=scene.d_tip,
+    )
+
+
+async def _build_clean_restack(root: Path) -> RestackFacts:
+    return await _restack_facts(root, conflicting=False)
+
+
+async def _build_conflicting_restack(root: Path) -> RestackFacts:
+    return await _restack_facts(root, conflicting=True)
+
+
+RESTACK_SCENE = GitScene(
+    name='stacked-repo-restack', build=_build_clean_restack, facts=RestackFacts,
+)
+CONFLICTING_RESTACK_SCENE = GitScene(
+    name='stacked-repo-restack-conflicting', build=_build_conflicting_restack,
+    facts=RestackFacts,
+)
+
+
+def copy_restack_scene(dest: Path, scene: GitScene[RestackFacts]) -> RestackScene:
+    """A private copy of a restack scene at *dest*, with a cold GitOps on it."""
+    copy = copy_scene(dest, scene)
+    return RestackScene(
+        git_ops=GitOps(_git_config(warm_lane_pool=False), copy.root),
+        p_old=copy.facts.p_old, p_new=copy.facts.p_new,
+        main_tip=copy.facts.main_tip, d_tip=copy.facts.d_tip,
+    )
