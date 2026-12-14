@@ -7457,10 +7457,12 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   An allowed write first re-reads the task's facts (or the path's newest
   commit) and the note's text hash, and records `stale_input` with no write
   if either changed since the judgment. Otherwise it adds one amendment
-  through the server's `add_memory` tool, in the note's own category, with
-  `parent_id` the note, `kind: amendment`, `x_contested: true`,
-  `source: overtaken_claims` and agent id `overtaken-claims-adjudicator`; its
-  text is the judge's sentence. An amendment a crashed run already left is
+  through the server's `add_memory` tool. The amendment attaches to the note
+  itself, or to its parent when the note is a child (grouping is one level
+  deep), and takes that note's category. It carries `parent_id` naming that
+  note, `x_overtaken_note` naming the judged note, `kind: amendment`,
+  `x_contested: true`, `source: overtaken_claims` and agent id
+  `overtaken-claims-adjudicator`; its text is the judge's sentence. An amendment a crashed run already left is
   adopted, not repeated. When a task whose claim got an `overtaken` amendment
   is later seen unfinished, the next run with `writes.task_link` on adds a
   second amendment with a fixed sentence saying it was reopened, with no
