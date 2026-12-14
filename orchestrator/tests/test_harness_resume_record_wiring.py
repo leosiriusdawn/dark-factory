@@ -8,6 +8,7 @@ told in the same step.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -35,23 +36,27 @@ async def test_the_drain_tells_the_scheduler_before_any_workflow_is_cancelled(
         order.append('note_shutting_down')
         draining_when_told.append(h.draining)
 
-    drain = h._drain_live_workflows
-
-    async def recorded_drain() -> None:
-        order.append('drain')
-        await drain()
+    async def workflow() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            order.append('workflow_cancelled')
+            raise
 
     h.scheduler.finish_startup = MagicMock(side_effect=lambda: order.append('finish_startup'))
     h.scheduler.flush_state_snapshot = AsyncMock(side_effect=lambda: order.append('flush'))
     h.scheduler.note_shutting_down = MagicMock(side_effect=note_shutting_down)
-    monkeypatch.setattr(h, '_drain_live_workflows', recorded_drain)
+    slot = asyncio.create_task(workflow(), name='workflow-10')
+    await asyncio.sleep(0)
+    h._live_tasks.add(slot)
 
     await h.run(dry_run=True)
 
+    assert slot.cancelled()
     h.scheduler.note_shutting_down.assert_called_once_with()
     assert draining_when_told == [True]
     told = order.index('note_shutting_down')
-    assert order.index('finish_startup') < told < order.index('drain'), order
+    assert order.index('finish_startup') < told < order.index('workflow_cancelled'), order
     assert order[-1] == 'flush' and told < len(order) - 1, order
 
 
