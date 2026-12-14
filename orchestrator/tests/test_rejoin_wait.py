@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -301,3 +302,50 @@ class TestTheWaitAlarmIsClosedWhenTheTaskStarts:
 
 def test_without_an_escalation_queue_nothing_is_closed() -> None:
     assert close_wait_alarms(None, _TID, request_id=_REQUEST_ID) == []
+
+
+class TestAFailingQueueNeverStopsTheStart:
+    def test_an_alarm_that_fails_to_resolve_is_skipped_and_the_rest_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'escalations')
+        stuck, closable = _pending_record(queue, _TID), _pending_record(queue, _TID)
+        resolve = queue.resolve
+
+        def _resolve(escalation_id: str, *args, **kwargs):
+            if escalation_id == stuck.id:
+                raise OSError('queue dir unwritable')
+            return resolve(escalation_id, *args, **kwargs)
+
+        monkeypatch.setattr(queue, 'resolve', _resolve)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.rejoin_wait'):
+            closed = close_wait_alarms(queue, _TID, request_id=_REQUEST_ID)
+
+        assert closed == [closable.id]
+        record = queue.get(stuck.id)
+        assert record is not None and record.status == 'pending'
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert stuck.id in warning.getMessage()
+
+    def test_an_unreadable_queue_closes_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'escalations')
+        alarm = _pending_record(queue, _TID)
+        monkeypatch.setattr(queue, 'get_by_task', _raises(OSError('queue dir unreadable')))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.rejoin_wait'):
+            closed = close_wait_alarms(queue, _TID, request_id=_REQUEST_ID)
+
+        assert closed == []
+        record = queue.get(alarm.id)
+        assert record is not None and record.status == 'pending'
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert _TID in warning.getMessage()
+
+
+def _raises(error: Exception):
+    def _raise(*_args, **_kwargs):
+        raise error
+    return _raise

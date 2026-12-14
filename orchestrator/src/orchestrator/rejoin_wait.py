@@ -127,26 +127,36 @@ class RejoinWaitPass:
 def close_wait_alarms(
     escalations: EscalationQueue | None, task_id: str, *, request_id: str,
 ) -> list[str]:
-    """Resolve the pending L1s this pass filed for *task_id*, whose start consumed the stamp from *request_id*."""
+    """Resolve the pending L1s this pass filed for *task_id*, whose start consumed the stamp from *request_id*.
+
+    A queue that fails is logged and never raises: closing an alarm must not stop the start.
+    """
     if escalations is None:
         return []
-    closed: list[str] = []
-    for esc in escalations.get_by_task(task_id, status='pending', agent_role=AGENT_ROLE):
-        if esc.category != CATEGORY:
-            continue
-        try:
-            escalations.resolve(
-                esc.id,
-                f'Task {task_id} was started and consumed its merge_rejoin stamp from '
-                f'recovered merge request {request_id}.',
-                resolved_by=AGENT_ROLE,
-            )
-        except Exception:
-            logger.warning('Rejoin wait: could not close alarm %s of task %s', esc.id, task_id, exc_info=True)
-            continue
-        logger.info('Closed rejoin-wait alarm %s: task %s started', esc.id, task_id)
-        closed.append(esc.id)
-    return closed
+    try:
+        alarms = [
+            esc for esc in escalations.get_by_task(task_id, status='pending', agent_role=AGENT_ROLE)
+            if esc.category == CATEGORY
+        ]
+    except Exception:
+        logger.warning('Rejoin wait: could not read the alarms of task %s', task_id, exc_info=True)
+        return []
+    return [esc.id for esc in alarms if _closed(escalations, esc, request_id)]
+
+
+def _closed(escalations: EscalationQueue, esc: Escalation, request_id: str) -> bool:
+    try:
+        escalations.resolve(
+            esc.id,
+            f'Task {esc.task_id} was started and consumed its merge_rejoin stamp from '
+            f'recovered merge request {request_id}.',
+            resolved_by=AGENT_ROLE,
+        )
+    except Exception:
+        logger.warning('Rejoin wait: could not close alarm %s of task %s', esc.id, esc.task_id, exc_info=True)
+        return False
+    logger.info('Closed rejoin-wait alarm %s: task %s started', esc.id, esc.task_id)
+    return True
 
 
 def _row_lines(row: RowFacts | RowUnread) -> tuple[str, ...]:
