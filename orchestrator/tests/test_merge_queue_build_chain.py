@@ -36,7 +36,6 @@ import asyncio
 import logging
 import re
 from pathlib import Path
-from typing import Literal
 
 import pytest
 from _interrupt_points import expire_deadline_once
@@ -46,6 +45,7 @@ from _merge_deep_scene import (
     _create_branch_editing,
     _make_config,
     _make_git_ops,
+    _make_group_req,
     _make_req,
     _rev_parse,
     _shared_txt_with,
@@ -55,11 +55,9 @@ from _merge_deep_scene import git_repo as git_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _seed_script_stubs import BLOCKING_TARGET_MODE_SEED_SCRIPT, arm_seed_block
 
-from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.liveness import release_chain_build_lane
-from orchestrator.merge_lane.types import GroupMergeRequest, QueuedBranch
 from orchestrator.merge_lane.worker import (
     ItemLifecycleState,
     SpeculativeMergeWorker,
@@ -88,43 +86,6 @@ def _registry_states(worker: SpeculativeMergeWorker) -> dict[str, ItemLifecycleS
     key that disappears from the mapping.
     """
     return worker._lifecycle.non_terminal_items()
-
-
-def _make_group_req(
-    task_id: str,
-    branch: str,
-    config: OrchestratorConfig,
-    git_repo: Path,
-    *,
-    member_task_ids: list[str] | None = None,
-    lane: Literal['normal', 'high'] = 'normal',
-) -> GroupMergeRequest:
-    """Build a minimal GroupMergeRequest (train) for the truncation test."""
-    qb = QueuedBranch.parse(branch, config.git.branch_prefix)
-
-    async def _status_check(_ids: list[str]) -> dict[str, str]:
-        return {}
-
-    async def _mark_member_done(_tid: str, _sha: str) -> None:
-        return None
-
-    return GroupMergeRequest(
-        task_id=task_id,
-        branch=qb,
-        worktree=git_repo,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=asyncio.get_running_loop().create_future(),
-        lane=lane,
-        train_id=f'train-{task_id}',
-        member_task_ids=member_task_ids or [task_id],
-        tip_branch=qb,
-        tip_task_id=task_id,
-        status_check=_status_check,
-        mark_member_done=_mark_member_done,
-    )
 
 
 def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
@@ -778,6 +739,22 @@ class TestChainSnapshot:
 
         assert [r.task_id for r in worker.chain_snapshot()] == ['101']
 
+    async def test_a_train_is_not_a_candidate(self, git_repo: Path):
+        """A train lands through its own path, so the pool the rule sees skips it (PRD 6.5 Not candidates).
+
+        The plain requests on both sides stay, in pool order.
+        """
+        git_ops = _make_git_ops(git_repo)
+        config = _make_config(git_repo)
+        worker = _make_worker(git_ops)
+        worker._intake.replace_lane('normal', [
+            _make_req('101', '101', config, git_repo),
+            _make_group_req('199', '199', config, git_repo, member_task_ids=['198', '199']),
+            _make_req('103', '103', config, git_repo),
+        ])
+
+        assert [r.task_id for r in worker.chain_snapshot()] == ['101', '103']
+
 
 class TestChainSnapshotIsSync:
     """chain_snapshot is pure/synchronous — callable with no running loop.
@@ -823,8 +800,7 @@ class TestChainSnapshotIsSync:
 class TestBuildChainDegenerate:
     """Degenerate inputs return an empty ChainResult and touch ZERO worktrees.
 
-    The cap=0 case is the structural expression of α's kill switch at the
-    builder level: no worktree is provisioned and no git command runs.
+    No members given means no worktree is provisioned and no git command runs.
     """
 
     async def _assert_empty_and_untouched(
@@ -849,35 +825,6 @@ class TestBuildChainDegenerate:
             for lane in git_ops.spec_warm_lane_pool.lane_paths()
         )
 
-    async def test_cap_zero_is_the_kill_switch(self, git_repo: Path, monkeypatch):
-        """cap=0 (α's shipped default) provisions nothing and runs no git."""
-        from orchestrator.merge_lane.worker import build_chain
-
-        git_ops = _make_git_ops(git_repo)
-        config = _make_config(git_repo)
-        head = await _rev_parse(git_repo)
-        before = await _worktree_names(git_ops)
-        calls = _count_spec_lane_acquires(git_ops, monkeypatch)
-        snap = (_make_req('101', '101', config, git_repo),)
-
-        res = await build_chain(git_ops, snap, head, cap=0, target_depth=3)
-
-        await self._assert_empty_and_untouched(git_ops, res, head, before, calls)
-
-    async def test_target_depth_zero(self, git_repo: Path, monkeypatch):
-        from orchestrator.merge_lane.worker import build_chain
-
-        git_ops = _make_git_ops(git_repo)
-        config = _make_config(git_repo)
-        head = await _rev_parse(git_repo)
-        before = await _worktree_names(git_ops)
-        calls = _count_spec_lane_acquires(git_ops, monkeypatch)
-        snap = (_make_req('101', '101', config, git_repo),)
-
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=0)
-
-        await self._assert_empty_and_untouched(git_ops, res, head, before, calls)
-
     async def test_empty_queue_snapshot(self, git_repo: Path, monkeypatch):
         from orchestrator.merge_lane.worker import build_chain
 
@@ -886,22 +833,7 @@ class TestBuildChainDegenerate:
         before = await _worktree_names(git_ops)
         calls = _count_spec_lane_acquires(git_ops, monkeypatch)
 
-        res = await build_chain(git_ops, (), head, cap=6, target_depth=3)
-
-        await self._assert_empty_and_untouched(git_ops, res, head, before, calls)
-
-    async def test_negative_cap_is_treated_as_zero(self, git_repo: Path, monkeypatch):
-        """Defensive: α's validator is ge=0, but a direct call must not misbehave."""
-        from orchestrator.merge_lane.worker import build_chain
-
-        git_ops = _make_git_ops(git_repo)
-        config = _make_config(git_repo)
-        head = await _rev_parse(git_repo)
-        before = await _worktree_names(git_ops)
-        calls = _count_spec_lane_acquires(git_ops, monkeypatch)
-        snap = (_make_req('101', '101', config, git_repo),)
-
-        res = await build_chain(git_ops, snap, head, cap=-1, target_depth=3)
+        res = await build_chain(git_ops, (), head)
 
         await self._assert_empty_and_untouched(git_ops, res, head, before, calls)
 
@@ -923,7 +855,7 @@ class TestBuildChainDegenerate:
         monkeypatch.setattr(git_ops, 'acquire_spec_lane', _boom)
         snap = (_make_req('101', '101', config, git_repo),)
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=1)
+        res = await build_chain(git_ops, snap, head)
 
         assert res.links == []
         assert res.tip == head
@@ -931,8 +863,8 @@ class TestBuildChainDegenerate:
         assert res.lane_warm is False
         assert await _worktree_names(git_ops) == before
 
-    async def test_depth_is_clamped_to_snapshot_length(self, git_repo: Path):
-        """depth == min(len(snapshot), cap, target_depth) — a 1-item chain builds."""
+    async def test_a_walk_that_merges_every_member_reports_no_truncation(self, git_repo: Path):
+        """The depth is the number of members given; merging them all truncates nothing."""
         from orchestrator.merge_lane.liveness import release_chain_build_lane
         from orchestrator.merge_lane.worker import build_chain
 
@@ -942,12 +874,11 @@ class TestBuildChainDegenerate:
         head = await _rev_parse(git_repo)
         snap = (_make_req('101', '101', config, git_repo),)
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=99)
+        res = await build_chain(git_ops, snap, head)
 
         assert [tid for tid, _ in res.links] == ['101']
         assert res.depth == 1
         assert res.tip == res.links[0][1]
-        # A depth stop is not a truncation.
         assert res.truncated_at is None
         assert res.truncated_reason is None
         await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
@@ -986,7 +917,7 @@ class TestBuildChainClean:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        res = await build_chain(git_ops, snap, head)
 
         # Order and identity.
         assert [tid for tid, _ in res.links] == ['101', '102', '103']
@@ -1054,7 +985,7 @@ class TestBuildChainClean:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        res = await build_chain(git_ops, snap, head)
 
         assert [tid for tid, _ in res.links] == ['101', '102', '103']
         assert res.truncated_at is None
@@ -1064,8 +995,12 @@ class TestBuildChainClean:
         assert (res.lane / 'z.txt').read_text() == 'edit-100\n'
         await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
 
-    async def test_target_depth_stop_is_not_a_truncation(self, git_repo: Path):
-        """cap=6, target_depth=2 over a 3-item snapshot → first two, no truncation."""
+    async def test_members_that_are_not_adjacent_all_merge_in_the_order_given(self, git_repo: Path):
+        """The build merges the members it is given, not a prefix of a pool.
+
+        103 and 101 were never consecutive (102 is left out) and are given in
+        that order, so the chain is 103 then 101, and nothing truncates.
+        """
         from orchestrator.merge_lane.liveness import release_chain_build_lane
         from orchestrator.merge_lane.worker import build_chain
 
@@ -1073,36 +1008,20 @@ class TestBuildChainClean:
         config = _make_config(git_repo)
         await self._three_disjoint_branches(git_repo)
         head = await _rev_parse(git_repo)
-        snap = tuple(
-            _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
+        members = (
+            _make_req('103', '103', config, git_repo),
+            _make_req('101', '101', config, git_repo),
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=2)
+        res = await build_chain(git_ops, members, head)
 
-        assert [tid for tid, _ in res.links] == ['101', '102']
-        assert res.tip == res.links[1][1]
+        assert [tid for tid, _ in res.links] == ['103', '101']
+        assert res.link_request_ids == tuple(m.request_id for m in members)
         assert res.truncated_at is None
-        assert res.truncated_reason is None
-        await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
-
-    async def test_cap_stop_is_not_a_truncation(self, git_repo: Path):
-        """cap=2, target_depth=6 over a 3-item snapshot → first two, no truncation."""
-        from orchestrator.merge_lane.liveness import release_chain_build_lane
-        from orchestrator.merge_lane.worker import build_chain
-
-        git_ops = _make_git_ops(git_repo)
-        config = _make_config(git_repo)
-        await self._three_disjoint_branches(git_repo)
-        head = await _rev_parse(git_repo)
-        snap = tuple(
-            _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
-        )
-
-        res = await build_chain(git_ops, snap, head, cap=2, target_depth=6)
-
-        assert [tid for tid, _ in res.links] == ['101', '102']
-        assert res.truncated_at is None
-        assert res.truncated_reason is None
+        assert res.lane is not None
+        assert (res.lane / 'c.txt').read_text() == 'edit-103\n'
+        assert (res.lane / 'a.txt').read_text() == 'edit-101\n'
+        assert not (res.lane / 'b.txt').exists() or (res.lane / 'b.txt').read_text() != 'edit-102\n'
         await release_chain_build_lane(git_ops, res.lane, warm=res.lane_warm)
 
     async def test_each_link_records_the_branch_tip_it_merged(self, git_repo: Path):
@@ -1118,7 +1037,7 @@ class TestBuildChainClean:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        res = await build_chain(git_ops, snap, head)
 
         assert isinstance(res.link_tips, tuple)
         assert len(res.link_tips) == len(res.links)
@@ -1266,7 +1185,7 @@ class TestBuildChainTruncation:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        res = await build_chain(git_ops, snap, head)
 
         # The clean prefix only.
         assert [tid for tid, _ in res.links] == ['101']
@@ -1306,7 +1225,7 @@ class TestBuildChainTruncation:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        res = await build_chain(git_ops, snap, head)
 
         assert res.truncated_at == '102'
         assert all(not r.result.done() for r in snap)
@@ -1332,9 +1251,7 @@ class TestBuildChainTruncation:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         ])
 
-        res = await build_chain(
-            git_ops, worker.chain_snapshot(), head, cap=6, target_depth=3,
-        )
+        res = await build_chain(git_ops, worker.chain_snapshot(), head)
 
         assert res.truncated_at == '102'
         assert emitted == []
@@ -1357,9 +1274,7 @@ class TestBuildChainTruncation:
         buffers_before = {lane: worker._intake.buffered(lane) for lane in MERGE_LANES}
         lifecycle_before = _registry_states(worker)
 
-        res = await build_chain(
-            git_ops, worker.chain_snapshot(), head, cap=6, target_depth=3,
-        )
+        res = await build_chain(git_ops, worker.chain_snapshot(), head)
 
         assert res.truncated_at == '102'
         # Object identity AND order, not just equality.
@@ -1391,12 +1306,12 @@ class TestBuildChainTruncation:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         )
 
-        first = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        first = await build_chain(git_ops, snap, head)
         assert first.lane is not None
         tree_first = await _rev_parse(first.lane, f'{first.tip}^{{tree}}')
         await release_chain_build_lane(git_ops, first.lane, warm=first.lane_warm)
 
-        second = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        second = await build_chain(git_ops, snap, head)
         assert second.lane is not None
         tree_second = await _rev_parse(second.lane, f'{second.tip}^{{tree}}')
 
@@ -1436,7 +1351,7 @@ class TestBuildChainTruncation:
             _make_req('103', '103', config, git_repo),
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        res = await build_chain(git_ops, snap, head)
 
         assert [tid for tid, _ in res.links] == ['101']
         assert res.truncated_at == '199'
@@ -1471,7 +1386,7 @@ class TestBuildChainTruncation:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        res = await build_chain(git_ops, snap, head)
 
         assert [tid for tid, _ in res.links] == ['101']
         assert res.truncated_at == '102'
@@ -1512,7 +1427,7 @@ class TestBuildChainTruncation:
 
         snap = (_make_req('101', '101', config, git_repo),)
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=1)
+        res = await build_chain(git_ops, snap, head)
 
         assert res.links == []
         assert res.depth == 0
@@ -1588,7 +1503,7 @@ class TestBuildChainTruncation:
             _make_req(str(i), str(i), config, git_repo) for i in (101, 102, 103)
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=3)
+        res = await build_chain(git_ops, snap, head)
 
         assert [tid for tid, _ in res.links] == ['101']
         # The finding's core: 102 is NOT recorded as a link.
@@ -1626,7 +1541,7 @@ class TestBuildChainTruncation:
 
         snap = (_make_req('101', '101', config, git_repo),)
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=1)
+        res = await build_chain(git_ops, snap, head)
 
         assert res.links == []
         assert res.depth == 0
@@ -1689,7 +1604,7 @@ class TestBuildChainTruncation:
         )
 
         with pytest.raises(asyncio.CancelledError):
-            await build_chain(git_ops, snap, head, cap=6, target_depth=2)
+            await build_chain(git_ops, snap, head)
 
         assert seen == ['101', '102']
         # THE assertion: the lane went back to the pool rather than being
@@ -1834,7 +1749,7 @@ class TestMergeBranchIntoWorktreeRevParseGuard:
         )
 
         state = _fail_rev_parse_head(monkeypatch, after_merge=True)
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=2)
+        res = await build_chain(git_ops, snap, head)
 
         assert state['failed'] == 1
         # No link at all — and emphatically no ('101', '') phantom.
@@ -1893,7 +1808,7 @@ class TestBuildChainLaneBase:
             _make_req('102', '102', config, git_repo),
         )
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=2)
+        res = await build_chain(git_ops, snap, head)
 
         return git_ops, snap, head, res, acquires, merges
 
@@ -1961,7 +1876,7 @@ class TestBuildChainLaneBase:
         head = await _rev_parse(git_repo)
         snap = (_make_req('101', '101', config, git_repo),)
 
-        res = await build_chain(git_ops, snap, head, cap=6, target_depth=1)
+        res = await build_chain(git_ops, snap, head)
 
         assert [t for t, _ in res.links] == ['101']
         assert res.lane_warm is False
@@ -2008,7 +1923,7 @@ class TestBuildChainPhaseVisibility:
         caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
         git_ops, snap, head = await self._two_link_scene(git_repo)
 
-        res = await build_chain(git_ops, snap, head, cap=2, target_depth=2)
+        res = await build_chain(git_ops, snap, head)
 
         assert res.depth == 2
         [summary] = _merge_lane_messages(caplog, 'build_chain: depth=')
@@ -2033,7 +1948,7 @@ class TestBuildChainPhaseVisibility:
 
         with pytest.raises(TimeoutError):
             await expire_deadline_once(
-                build_chain(git_ops, snap, head, cap=2, target_depth=2),
+                build_chain(git_ops, snap, head),
                 block.wait_started(),
             )
 
@@ -2045,7 +1960,7 @@ class TestBuildChainPhaseVisibility:
         )
 
         block.disarm()
-        res = await build_chain(git_ops, snap, head, cap=2, target_depth=2)
+        res = await build_chain(git_ops, snap, head)
         assert res.depth == 2
         assert res.lane == git_ops.worktree_base / '_spec-0'
         assert res.lane_warm is True
@@ -2070,7 +1985,7 @@ class TestBuildChainPhaseVisibility:
 
         with pytest.raises(TimeoutError):
             await expire_deadline_once(
-                build_chain(git_ops, snap, head, cap=2, target_depth=2),
+                build_chain(git_ops, snap, head),
                 second_merge.wait(),
             )
 
@@ -2105,9 +2020,7 @@ class TestBuildChainLaneLocality:
     ):
         git_ops, snap, head, acquires = await self._one_link_scene(git_repo, monkeypatch)
 
-        res = await build_chain(
-            git_ops, snap, head, cap=1, target_depth=1, verify_is_local=False,
-        )
+        res = await build_chain(git_ops, snap, head, verify_is_local=False)
 
         assert [t for t, _ in res.links] == ['101']
         assert res.lane is not None and res.lane.name.startswith('_merge-')
@@ -2125,9 +2038,7 @@ class TestBuildChainLaneLocality:
     ):
         git_ops, snap, head, acquires = await self._one_link_scene(git_repo, monkeypatch)
 
-        res = await build_chain(
-            git_ops, snap, head, cap=1, target_depth=1, verify_is_local=True,
-        )
+        res = await build_chain(git_ops, snap, head, verify_is_local=True)
 
         assert [t for t, _ in res.links] == ['101']
         assert res.lane == git_ops.worktree_base / '_spec-0'

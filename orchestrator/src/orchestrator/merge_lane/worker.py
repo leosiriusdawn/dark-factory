@@ -75,12 +75,6 @@ from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
 from orchestrator.merge_lane.batch_state import AloneReason, BatchState
-from orchestrator.merge_lane.chain_policy import (
-    ChainPolicyState,
-    choose_depth,
-    on_tip_result,
-    seed_from_rows,
-)
 from orchestrator.merge_lane.chain_reservation import ChainReservations
 from orchestrator.merge_lane.coalesce_unwind import restore_pre_stack_tips
 from orchestrator.merge_lane.contained_entries import (
@@ -387,11 +381,6 @@ When the branch tip advances during verify (tip-advanced pathology), the worker
 auto-chains a gen-(n+1) MergeRequest for the delta.  After this many consecutive
 advances the chain is broken and the request is escalated to humans via a 'blocked'
 outcome using the :data:`POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX`.  Not configurable."""
-
-#: How many of the newest ``merge_verify`` rows seed the deep chain policy's
-#: pass-estimate window at start: room for the retry attempts and unsized rows
-#: orchestrator/src/orchestrator/merge_lane/chain_policy.py::seed_from_rows skips.
-CHAIN_POLICY_SEED_ROWS = 300
 
 _DEAD_BASE_COMMITS_CAP = 256
 """FIFO cap for the INV-3 dead-base ledger (``_dead_base_commits``).
@@ -2037,19 +2026,19 @@ async def classify_and_merge(
 
 async def build_chain(
     git_ops: GitOps,
-    queue_snapshot: Sequence[MergeRequest],
+    members: Sequence[MergeRequest],
     head_merge_commit: str,
     *,
-    cap: int,
-    target_depth: int,
     verify_is_local: bool = True,
 ) -> ChainResult:
-    """Speculatively merge a prefix of the queue onto the frozen head's tip.
+    """Speculatively merge *members* onto the dispatching item's merge commit.
 
-    Merges up to ``min(len(queue_snapshot), cap, target_depth)`` items, in
-    submission order, sequentially into ONE scratch worktree, truncating at
-    the first item that is refused (a train, or a branch stacked on an
-    unlanded base) or does not merge cleanly.  Mirrors the free-function
+    Merges every member it is given, in that order, sequentially into ONE
+    scratch worktree, truncating at the first member that is refused (a
+    train, or a branch stacked on an unlanded base) or does not merge
+    cleanly.  The members are what the placement chose from the pool (the
+    batch rule of ``plans/merge-pool-batches-prd.md`` 6.5, task 11055): in
+    pool order, and not necessarily adjacent in it.  Mirrors the free-function
     convention of :func:`classify_and_merge` (collaborators injected rather
     than reached for).
 
@@ -2065,14 +2054,9 @@ async def build_chain(
     zero-link result all mapped to "no chain this round" (today's adjacent
     verify) rather than to a failure.  The gate ALSO hoists α's kill switch
     above this call — at the shipped ``chain_cap`` default of 0 it returns
-    before the O(n) queue scan, so nothing here is reached at all, and
-    ``depth <= 0`` short-circuiting below is a second, independent guard
-    rather than the load-bearing one.
-
-    Note the UNIT CONVERSION at that seam: the caller's policy counts ITEMS
-    IN THE CHAIN (the dispatching item is #1) while ``cap``/``target_depth``
-    here count ADDITIONAL LINKS BEYOND ``head_merge_commit``, so the gate
-    passes ``d - 1`` for both.
+    before the O(n) queue scan, so nothing here is reached at all, and the
+    empty-members short circuit below is a second, independent guard rather
+    than the load-bearing one.
 
     Building a chain still LANDS nothing here.  A green tip's links land one
     layer up, by :meth:`SpeculativeMergeWorker._land_chain_prefix` (task 3186,
@@ -2110,21 +2094,13 @@ async def build_chain(
 
     Args:
         git_ops: Live :class:`~orchestrator.git_ops.GitOps` instance.
-        queue_snapshot: The unfrozen suffix in pick order, from
-            :meth:`SpeculativeMergeWorker.chain_snapshot`.
-        head_merge_commit: The base to stack on — the frozen prefix tip, from
-            :meth:`SpeculativeMergeWorker.frozen_prefix_tip` (which returns
-            ``main_sha`` when nothing is verifying).  The acquired lane is
+        members: The requests to merge, in the order to merge them: the
+            plan's links, the batch's members after the dispatching item.
+        head_merge_commit: The base to stack on — the dispatching item's
+            merge commit.  The acquired lane is
             confirmed to be checked out there before anything is merged;
             otherwise the result is empty with
             ``truncated_reason='lane_base_mismatch'``.
-        cap: Hard ceiling on the links: the depth *d* that
-            :func:`~orchestrator.merge_lane.chain_policy.choose_depth` chose
-            via :meth:`SpeculativeMergeWorker._deep_chain_placement`, minus
-            one (the plan's ``depth - 1``).  ``chain_cap`` bounds nothing here; it is only the kill
-            switch, read before this call.  Keyword-only, so a call site can
-            never transpose it with *target_depth*.
-        target_depth: How deep this round actually wants to go.
         verify_is_local: Whether the chain tip will be verified on this host,
             from the dispatch's host lease.  It decides which lane the chain is
             built in; see
@@ -2136,10 +2112,10 @@ async def build_chain(
         :func:`~orchestrator.merge_lane.liveness.release_chain_build_lane`; an
         empty result never holds one.
     """
-    depth = min(len(queue_snapshot), cap, target_depth)
-    if depth <= 0:
-        # Kill switch / nothing to do: return BEFORE touching git — no lane
-        # acquisition, no subprocess.
+    depth = len(members)
+    if depth == 0:
+        # Nothing to do: return BEFORE touching git — no lane acquisition, no
+        # subprocess.
         return ChainResult(links=[], tip=head_merge_commit)
 
     # Wall-clock for the whole build, reported on the summary line below; the
@@ -2148,12 +2124,12 @@ async def build_chain(
     started = time.monotonic()
 
     # Exactly one lane for the whole chain (invariant 2 above).  `config` is
-    # read off the snapshot rather than taken as a parameter: every
+    # read off the members rather than taken as a parameter: every
     # MergeRequest carries one, and that is the established idiom (see
     # merge_liveness._acquire_warm_verify_worktree).
     try:
         lane, warm = await acquire_chain_build_lane(
-            git_ops, queue_snapshot[0].config, head_merge_commit,
+            git_ops, members[0].config, head_merge_commit,
             verify_is_local=verify_is_local,
         )
     except BaseException as exc:
@@ -2170,7 +2146,7 @@ async def build_chain(
     truncated_at: str | None = None
     truncated_reason: ChainTruncationReason | None = None
     try:
-        chainable = queue_snapshot[:depth]
+        chainable = members
         lane_head = await _lane_head(lane)
         if lane_head != head_merge_commit:
             # Invariant 3.  No early return: the empty `links` takes the one
@@ -2181,7 +2157,7 @@ async def build_chain(
                 lane.name, lane_head, head_merge_commit, depth,
             )
             chainable = ()
-            truncated_at = queue_snapshot[0].task_id
+            truncated_at = members[0].task_id
             truncated_reason = 'lane_base_mismatch'
         for req in chainable:
             # ── DO NOT EMIT AN OUTCOME FOR `truncated_at` ────────────────
@@ -2200,8 +2176,7 @@ async def build_chain(
             # else.
             refusal = await _link_refusal(git_ops, req)
             if refusal is not None:
-                # Truncate rather than skip past it — see the contiguous-prefix
-                # note below.
+                # Truncate rather than skip past it — see the prefix note below.
                 truncated_at = req.task_id
                 truncated_reason = refusal
                 break
@@ -2209,11 +2184,10 @@ async def build_chain(
             # branch_prefix handling matches the sequential path exactly.
             res = await git_ops.merge_branch_into_worktree(lane, req.branch.bare_id)
             if not res.success or res.merge_commit is None:
-                # Truncate. Do NOT retry, and do NOT skip past this item to try
-                # later ones: the chain must be a contiguous PREFIX of the
-                # queue, because δ lands `links` in order through the existing
-                # CAS advance and a hole would break the in-order /
-                # frozen-prefix invariant.
+                # Truncate. Do NOT retry, and do NOT skip past this member to
+                # try later ones: the chain must be a PREFIX of the members,
+                # because δ lands `links` in order through the existing CAS
+                # advance and a hole would break the in-order invariant.
                 truncated_at = req.task_id
                 # Deliberately NOT collapsed into one reason: a textual
                 # conflict is an expected, benign chain outcome (the replay
@@ -4762,14 +4736,9 @@ def select_probe_depth(
 
 # ── deep merge-ahead (PRD γ, task 3185): the SECOND second-slot policy ───────
 #
-# Whether a dispatch may chain at all.  How deep it chains is
-# merge_lane/chain_policy.py; the stateful side is
-# SpeculativeMergeWorker._deep_chain_placement and _note_tip_result.
-
-
-def _is_code_verdict(out: object) -> bool:
-    """Whether a verify's result is a verdict about the code; a low-disk skip is not."""
-    return not (isinstance(out, MergeOutcome) and out.verify_skipped)
+# Whether a dispatch may chain at all.  Which requests ride with it is the
+# batch rule's (merge_lane/batch_rule.py, plans/merge-pool-batches-prd.md 6.5),
+# asked by SpeculativeMergeWorker._deep_chain_placement.
 
 
 def may_chain(*, speculative: bool, frontier_depth: int | None) -> bool:
@@ -4779,6 +4748,12 @@ def may_chain(*, speculative: bool, frontier_depth: int | None) -> bool:
     *frontier_depth* of ``None`` is unknown and never licenses a non-speculative chain.
     """
     return speculative or frontier_depth == 0
+
+
+def _rule_links(plan: RulePlan, snapshot: tuple[MergeRequest, ...]) -> tuple[MergeRequest, ...]:
+    """The requests of *snapshot* that *plan* batches behind its front, in pool order."""
+    by_id = {request.request_id: request for request in snapshot}
+    return tuple(by_id[member.request_id] for member in plan.members[1:])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -5700,10 +5675,6 @@ class SpeculativeMergeWorker:
         # speculative items (see _probe_verify_placement); a non-speculative
         # (head trust-anchor) dispatch never consumes a probe round.
         self._probe_round_counter: int = 0
-        # The deep policy's pass-estimate window (merge_lane/chain_policy.py).
-        # In memory only: seed_chain_policy() refills it from the event store
-        # at start, and _note_tip_result() appends each sized verdict.
-        self._chain_policy: ChainPolicyState = ChainPolicyState()
 
     # ── MQ-reliability kappa (task 2169): ItemLifecycle chokepoint helpers ──
     # register/transition/retire an item's lifecycle state + the lockstep
@@ -5934,8 +5905,8 @@ class SpeculativeMergeWorker:
 
         The tip-PASS exit used to be a third such caller and is NOT one any
         more: δ adopts there, because the cumulative tree that went green is a
-        verified SUPERSET of every contiguous-prefix member, so the whole
-        prefix lands through :meth:`_finalize_inflight`'s in-order CAS walk.
+        verified SUPERSET of every member of its chain, so the whole
+        chain lands through :meth:`_finalize_inflight`'s in-order CAS walk.
         A future edit that re-adds a requeue on that arm would double-land the
         prefix — queued AND landed is exactly what this recipe's three effects
         exist to make impossible.
@@ -6547,9 +6518,6 @@ class SpeculativeMergeWorker:
                 ),
                 build_planned_chain=lambda item, plan: self._build_planned_chain(item, plan),
                 decide_successor_base=lambda slot: self._decide_lookahead(slot.entry),
-                note_tip_result=lambda reason, depth, out: self._note_tip_result(
-                    reason, depth, out,
-                ),
                 note_verdict=self._note_verdict,
                 send_alone=lambda rid: self._batch_state.verify_alone(
                     [rid], red_set=None, reason=AloneReason.VERIFY_RAISED,
@@ -7034,8 +7002,8 @@ class SpeculativeMergeWorker:
         path, whereas ``build_chain`` performs real sequential ``git merge``es
         and truncates on actual textual conflict — a strictly stronger and
         more accurate test.  Applying clique-minimality would reorder the
-        chain away from pool order and break the contiguous in-order
-        prefix property δ's CAS walk depends on.
+        batch's members away from pool order, the order δ's CAS walk lands
+        them in.
 
         **Lane halts ARE honored**, unlike :meth:`unfrozen_suffix` (which
         reports the whole buffer region regardless): an item in a halted lane
@@ -7052,6 +7020,10 @@ class SpeculativeMergeWorker:
         twin invariant's second caveat: it holds item for item only while none
         of these is live. The docs lane is never chained: a docs-lane request
         lands alone on the main tip (task 10996), the twin invariant's third caveat.
+        Nor is a train (:class:`GroupMergeRequest`): it lands through its own
+        path with its member bookkeeping, never as a link, so it is not a
+        batch candidate (``plans/merge-pool-batches-prd.md`` 6.5, task 11055),
+        the twin invariant's fourth caveat.
 
         Returns the UNFROZEN suffix only (the lane buffers) — never
         frozen/in-flight items.  The frozen prefix is the immutable head that
@@ -7064,9 +7036,10 @@ class SpeculativeMergeWorker:
         )
 
     def _chainable(self, req: MergeRequest) -> bool:
-        """No other round owns *req*, its outcome is undecided, and it may verify chained."""
+        """*req* is no train, no other round owns it, its outcome is undecided, and it may verify chained."""
         return (
-            not self._chain_reservations.holds(req.request_id)
+            not isinstance(req, GroupMergeRequest)
+            and not self._chain_reservations.holds(req.request_id)
             and req.request_id not in self._coalescing_ids
             and not req.result.done()
             and not self._batch_state.alone(req.request_id)
@@ -7528,24 +7501,6 @@ class SpeculativeMergeWorker:
         n_failed = sum(1 for passed in self._recent_verify_outcomes if not passed)
         return n_failed / len(self._recent_verify_outcomes)
 
-    # ── deep merge-ahead chain policy (task 8528) ────────────────────────────
-    #
-    # The stateful side of merge_lane/chain_policy.py: these hold the live
-    # ChainPolicyState and do nothing else.
-
-    def _note_tip_result(
-        self,
-        reason: ChainDepthReason | None,
-        built_depth: int,
-        out: MergeOutcome | None,
-    ) -> None:
-        """Fold the verdict of one verify over *built_depth* items into the
-        chain policy, when the deep policy sized the round (*reason*, its
-        dispatch-time decision) and *out* is a verdict about the code."""
-        if reason is None or not _is_code_verdict(out):
-            return
-        self._chain_policy = on_tip_result(self._chain_policy, built_depth, out is None)
-
     @property
     def batch_state(self) -> BatchState:
         """The lane's batch state, read by the batch rule, the scans and tests (task 11051)."""
@@ -7556,22 +7511,6 @@ class SpeculativeMergeWorker:
         if self._merge_store is None:
             return set()
         return {record.request_id for record in self._merge_store.load()}
-
-    def seed_chain_policy(self) -> None:
-        """Fill the chain policy's pass-estimate window from the newest
-        ``merge_verify`` rows of every run; a no-op without an event store."""
-        if self._event_store is None:
-            return
-        try:
-            rows = self._event_store.fetch_recent_events_by_type(
-                EventType.merge_verify, limit=CHAIN_POLICY_SEED_ROWS,
-            )
-            self._chain_policy = seed_from_rows(row['data'] for row in rows)
-        except Exception:
-            logger.warning(
-                'merge_queue: seeding the deep chain policy failed; its window '
-                'starts empty', exc_info=True,
-            )
 
     def _available_built_depth(self) -> int:
         """Return the deepest already-built speculative cumulative stack depth.
@@ -7782,13 +7721,17 @@ class SpeculativeMergeWorker:
              re-chained into the same tree would ping-pong forever.  Sits
              AFTER the kill switch so the stock path still pays nothing, and
              BEFORE the queue scan so an alone request pays no O(n) walk either.
-          3. ``(d, reason) = choose_depth(...)``
-             (:mod:`~orchestrator.merge_lane.chain_policy`): the depth table
-             over the rolling pass estimate, bounded by the queue.
-             ``d < 2`` plans nothing.  ``snapshot`` is bound ONCE; its first
-             ``d - 1`` requests become the links of the :class:`ChainPlan`
-             the verify task builds, reserved here, synchronously, and the
-             reservation is what keeps them valid until the build (task 7824).
+          3. the batch rule (``plans/merge-pool-batches-prd.md`` 6.5,
+             :meth:`_rule_plan`) over the chainable pool: ``snapshot`` is
+             bound ONCE, and what :meth:`chain_snapshot` excludes is not a
+             candidate.  The rule picks the members, front first and then in
+             pool order, not necessarily adjacent; a plan with no member after
+             the front plans nothing, and a rule that raises plans nothing and
+             records no reason (B4: a free host and a dispatchable request
+             always dispatch).  The members after the front become the links
+             of the :class:`ChainPlan` the verify task builds, reserved here,
+             synchronously, and the reservation is what keeps them valid until
+             the build (task 7824).
 
         *verify_is_local* is the dispatch's host-lease locality.  It picks the
         lane the chain is built in (and its tip verified in): a warm ``_spec-``
@@ -7801,10 +7744,8 @@ class SpeculativeMergeWorker:
         (it must never pop, transition, or resolve). The chain's candidates are
         RESERVED from the snapshot to the round's end instead (task 7720,
         :mod:`~orchestrator.merge_lane.chain_reservation`), so no other consumer
-        takes one. This method touches neither
-        ``_verifier_queue`` nor ``_inflight`` nor the chain policy, which
-        changes only by a VERDICT (:meth:`_note_tip_result`), not by a dispatch
-        decision.
+        takes one. This method touches neither ``_verifier_queue`` nor
+        ``_inflight``.
 
         Returns:
             A :class:`DeepPlacement`.  A non-``None`` ``plan`` has its
@@ -7824,19 +7765,24 @@ class SpeculativeMergeWorker:
             # generic-exception path.
             return NO_DEEP_PLACEMENT
         snapshot = self.chain_snapshot()
-        d, reason = choose_depth(self._chain_policy, 1 + len(snapshot), deep.depth_table)
-        rule_plan = self._shadow_rule_plan(item, snapshot)
-        if d < 2:
+        rule_plan = self._rule_plan(item, snapshot)
+        if rule_plan is None:
+            return NO_DEEP_PLACEMENT
+        reason = ChainDepthReason.cost_rule(
+            pass_estimate=1 - rule_plan.rates.defect_rate, queue_depth=1 + len(snapshot),
+        )
+        links = _rule_links(rule_plan, snapshot)
+        if not links:
             return DeepPlacement(plan=None, depth_reason=reason, rule_plan=rule_plan)
-        plan = self._reserve_chain(item, snapshot, d, verify_is_local=verify_is_local)
+        plan = self._reserve_chain(item, links, verify_is_local=verify_is_local)
         return DeepPlacement(plan=plan, depth_reason=reason, rule_plan=rule_plan)
 
-    def _shadow_rule_plan(self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...]) -> RulePlan | None:
-        """The batch rule's plan for this dispatch, recorded in shadow beside the depth table's (task 11053).
+    def _rule_plan(self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...]) -> RulePlan | None:
+        """The batch rule's plan for this dispatch over *snapshot* (tasks 11053, 11055).
 
         A waiting request counts as cleared when the batch state holds a cleared
         tip for it; its branch is not read, because this placement is synchronous
-        (task 7824). A raise is logged and gives None: the shadow never steers a dispatch.
+        (task 7824). A raise is logged and gives None, so the dispatch goes alone (B4).
         """
         try:
             self._rate_window.refresh()
@@ -7851,25 +7797,20 @@ class SpeculativeMergeWorker:
                 caps=Caps.of(self._merge_evidence), scanning=self._scan_queue.scanning,
             )
         except Exception:
-            logger.exception('merge lane: the batch rule\'s shadow plan for %s raised', item.request.task_id)
+            logger.exception('merge lane: the batch rule\'s plan for %s raised', item.request.task_id)
             return None
 
     def _reserve_chain(
-        self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...], d: int,
+        self, item: RealMergeItem, links: tuple[MergeRequest, ...],
         *, verify_is_local: bool,
     ) -> ChainPlan | None:
-        """Plan a *d*-item chain from *item* over *snapshot* and reserve its
-        links provisionally; ``None`` when *item* has no merge commit."""
-        # UNIT CONVERSION. *d* counts ITEMS IN THE CHAIN, with the dispatching
-        # item as #1; build_chain counts ADDITIONAL LINKS BEYOND the base it is
-        # handed, and the base here IS the dispatching item's merge commit.
-        # Hence `d - 1`, which is >= 1 because the caller builds only at d >= 2.
-        #
-        # The base is the DISPATCHING ITEM's merge commit, never
-        # frozen_prefix_tip(): the chain must be a contiguous continuation of
-        # the queue THROUGH this item, and seeding at the frozen tip would skip
-        # it -- a hole that breaks the in-order prefix property δ's CAS walk
-        # depends on.
+        """Plan a chain of *links* behind *item* and reserve them provisionally;
+        ``None`` when *item* has no merge commit."""
+        # The links are the rule's members after the front, in pool order; the
+        # base is the DISPATCHING ITEM's merge commit, never
+        # frozen_prefix_tip(): the chain must run THROUGH this item, and seeding
+        # at the frozen tip would skip it -- a hole that breaks the in-order
+        # landing δ's CAS walk depends on.
         base = item.merge_result.merge_commit
         if base is None:
             # Unreachable in practice -- a RealMergeItem only exists for a
@@ -7878,7 +7819,7 @@ class SpeculativeMergeWorker:
             # than assert: this is the OPTIONAL deep path, and it must never be
             # the thing that crashes a dispatch.
             return None
-        plan = ChainPlan(links=snapshot[:d - 1], base=base, verify_is_local=verify_is_local)
+        plan = ChainPlan(links=links, base=base, verify_is_local=verify_is_local)
         self._chain_reservations.reserve_candidates(item.request, plan.links)
         return plan
 
@@ -7930,8 +7871,6 @@ class SpeculativeMergeWorker:
                     self._git_ops,
                     plan.links,
                     plan.base,
-                    cap=plan.depth - 1,
-                    target_depth=plan.depth - 1,
                     verify_is_local=plan.verify_is_local,
                 )
         except TimeoutError:
@@ -7963,7 +7902,7 @@ class SpeculativeMergeWorker:
             # already claimed its own expiry as TimeoutError, so nothing but an
             # external cancel can reach this frame as a CancelledError.
             logger.warning(
-                'deep chain build exceeded %.0fs for %s (target_depth=%d) -- '
+                'deep chain build exceeded %.0fs for %s (depth=%d) -- '
                 'falling back to the adjacent verify',
                 chain_build_timeout_secs, item.request.task_id, plan.depth,
             )
@@ -10346,7 +10285,6 @@ class SpeculativeMergeWorker:
         # Reset supervisor state for this invocation.
         self._live_loops = {'merger', 'verifier'}
         self._loops_finished.clear()
-        self.seed_chain_policy()
         self._batch_state.rebuild(self._recovered_request_ids())
         self._rate_window.refresh()
         self._scan_queue.start()
@@ -14437,11 +14375,10 @@ class SpeculativeMergeWorker:
         a green tip's links, and it runs only from :meth:`_finalize_inflight`'s PASS arm,
         only after chain item #1 is confirmed on main at *head_sha*.
 
-        SOUNDNESS.  ``links`` is a CONTIGUOUS PREFIX in land order
-        (``build_chain``'s decision-4 purity; :meth:`chain_snapshot`'s refusal
-        of clique-minimality), so every member's landed tree is a SUBSET of the
-        tip tree that just went green — each was verified, cumulatively, by the
-        one verify that passed.  Landing them in that same order, each CASing
+        SOUNDNESS.  ``links`` is a prefix of the members ``build_chain`` was
+        given, in land order (``build_chain``'s decision-4 purity), so every
+        member's landed tree is a SUBSET of the tip tree that just went green —
+        each was verified, cumulatively, by the one verify that passed.  Landing them in that same order, each CASing
         against its PREDECESSOR's merge commit, reproduces on main exactly the
         history the tip was built from.
 

@@ -34,7 +34,13 @@ from _live_merge_worker import (
     REAL_GIT_TRAIN_TIMEOUT,
     running_merge_worker,
 )
-from _merge_lane_fakes import FakeClock, FakeVerifier, hangs_until, lane_scene_config
+from _merge_lane_fakes import (
+    FakeClock,
+    FakeVerifier,
+    hangs_until,
+    lane_scene_config,
+    pinned_batch_size,
+)
 from _orch_helpers import make_placeholder_future, wait_responsive
 
 from orchestrator.merge_lane.landing_evidence import LandingEvidenceVerdict
@@ -2820,6 +2826,7 @@ async def _healthy_burst(
     worker = SpeculativeMergeWorker(
         git_ops, queue, event_store=es, train_callback_factory=factory,
         verifier=_first_verify_gated(gate_release, gate_entered),
+        merge_evidence=pinned_batch_size(max(config.merge_deep.chain_cap, 1)),
     )
 
     warm_req = _make_req('hm0', 'hm0', wt_warm, config)
@@ -3005,11 +3012,11 @@ class TestCoalesceAfterHealthyMerge:
         two candidates.  That is a healthy outcome, not a lost train: every
         item lands, through the chain, and no train forms.
         """
-        from orchestrator.config import DepthRow, MergeDeepConfig
+        from orchestrator.config import MergeDeepConfig
         from orchestrator.git_ops import _run
 
         deep_config = coalesce_config.model_copy(
-            update={'merge_deep': MergeDeepConfig(chain_cap=6, depth_table=[DepthRow(0.0, 6)])},
+            update={'merge_deep': MergeDeepConfig(chain_cap=6)},
         )
         async with _healthy_burst(git_ops, deep_config, tmp_path) as burst:
             all_reqs = {'hm0': burst.warm_req, **burst.follower_reqs}

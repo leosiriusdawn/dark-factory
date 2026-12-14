@@ -2231,10 +2231,10 @@ settles and cancels it at its ceiling (see "Deploying a knob flip" below).
 Ordinarily one merge verify covers one item. When the queue holds **two or
 more** mergeable items and `merge_deep.chain_cap > 0`, the second verify
 slot instead builds a **chain**: it claims one pooled `_spec-N` lane, merges
-the queued items onto the head in submission order inside that single lane
+the members the batch rule chose onto the head in pool order inside that single lane
 (truncating at the first textual conflict), verifies only the resulting
-**tip**, and on a pass CAS-lands the whole verified prefix in submission
-order. One passing verify can therefore land k items — and it is not a
+**tip**, and on a pass CAS-lands the whole verified prefix in that same
+(pool) order. One passing verify can therefore land k items — and it is not a
 statistical bet, because the suite that passed ran on the exact cumulative
 tree being landed.
 
@@ -2243,20 +2243,26 @@ more: `0` is off, and any positive value is on. It no longer bounds how deep
 a chain goes. The stock default is `0`. At `0` the gate can never open, so
 no chain code executes on any dispatch path and merging is byte-identical to
 pre-feature behaviour.
-Every `merge_deep` leaf, `depth_table` included, is green-tier
-hot-reloadable (see [§6](#6-config-reload-vs-restart)), so enabling,
-retuning and killing the feature are each one `reload_config` away — no
-restart, no drained queue.
+Every `merge_deep` leaf is green-tier hot-reloadable (see
+[§6](#6-config-reload-vs-restart)), so enabling and killing the feature are
+each one `reload_config` away — no restart, no drained queue.
 
-**Depth comes from the pass estimate, not a cap.** Cap staging is retired:
-task 3191 (promote the cap to 32) is cancelled, and task 3190 was superseded
-on 2026-11-17. Each round's depth is read off `merge_deep.depth_table`
-(shipped: one row per depth from 12, at an estimate of 0.992, down to 3, at 0.75; below the
-last row, one item; the rows and their derivation are in `plans/merge-lane-policy-prd.md` D7)
-against the rolling per-item pass estimate over the last 30 tip verdicts of
-the rounds the policy sized, and is never more than the queue holds. The
-window lives in memory and is seeded at worker start from the newest
-`merge_verify` rows.
+**Batch size comes from the cost rule.** The depth table and its
+pass-estimate window are removed (task 11055). The batch rule of
+`plans/merge-pool-batches-prd.md` 6.5
+(`orchestrator/src/orchestrator/merge_lane/batch_rule.py::plan_members`)
+sizes and fills each batch from the defect rates the lane fits to its own
+outcome rows (`merge_evidence.fit_rates`; `false` keeps the `start_*`
+rates), within `merge_evidence.max_fresh` new members and
+`merge_evidence.max_total` in all (12 and 24). Requests cleared by a culprit
+scan ride beside new ones, and the members keep pool order without being
+adjacent in it; a train, a request in scan or one that verifies alone is
+never a member. With scanning off (every project but dark_factory) the rule
+gives 7, 5, 4 and 3 new members at defect rates 0.05, 0.08, 0.14 and 0.20
+(D15). To pin a size, as a test or a canary may, set both start defect rates
+to 0, `fit_rates: false` and `max_fresh` = `max_total` = the size (B2): the
+batch is then that size, or what the queue holds, before and after a red
+batch.
 To learn whether chains are live on a unit, read that project's
 `dark-factory-orchestrator.yaml`.
 
@@ -2267,20 +2273,21 @@ chained nor offered as a link: its next verify covers its own tree alone. A
 passer lands and the bad item is blocked with its findings. The mark lasts
 until the task's request leaves the lane (landed, blocked or dropped), so a
 verify the cascade cancels or voids does not clear it. Requests that are not
-marked keep chaining at the table's depth. A chain verify that RAISES is not
+marked keep riding batches the rule sizes. A chain verify that RAISES is not
 a verdict: it marks its owner the same way (task 3185). Each `merge_verify`
-row's `chain_depth_reason` records the basis, the estimate, the table row
-and the queue depth; it is null when the policy did not size the round (a
-marked task, a dispatch that may not chain, the kill switch), and such a
-round does not feed the pass estimate.
+row's `chain_depth_reason` records basis `cost_rule`, `pass_estimate`
+(1 − the defect rate the rule sized at), `row` (always null, kept for the
+retired table's readers) and the queue depth; it is null when the rule did
+not size the round (a marked task, a dispatch that may not chain, the kill
+switch, a rule that raised).
 
 **What you do with it.** To stop chains on a live unit, set `chain_cap: 0`
 and `reload_config`; that is the whole intervention, and it takes effect on
-the next dispatch round. To judge whether to deepen or shallow the table,
+the next dispatch round. To judge how the batches the rule sizes perform,
 read the `--chains` report (see
 [§"Reading the merge-lane throughput baseline"](#reading-the-merge-lane-throughput-baseline)).
-The authoritative contracts are `plans/merge-lane-policy-prd.md` D6/D7 for
-depth and the failure policy, and `plans/deep-merge-ahead-prd.md` for the dispatch and
+The authoritative contracts are `plans/merge-pool-batches-prd.md` 6.5 for
+batch size and members, `plans/merge-lane-policy-prd.md` D6 for the failure policy, and `plans/deep-merge-ahead-prd.md` for the dispatch and
 landing invariants, truncate-at-conflict semantics and the stale-CAS abort;
 this section is the operator's summary of them, not a second copy.
 
@@ -3860,7 +3867,7 @@ write it.
   the throwaway-repo registry now lives at
   `tests/scripts/git_history_census.py::READS_ONLY_THROWAWAY_REPOS`. Green-tier
   for the same reason as `merge_gate_history_pure`.
-- `merge_deep.*`, including `chain_cap` and `depth_table` (deep merge-ahead
+- `merge_deep.*`, including `chain_cap` (deep merge-ahead
   chains — see
   [§"Deep merge-ahead chains"](#deep-merge-ahead-chains-merge_deepchain_cap);
   `chain_cap` is the feature's kill switch, `0` off). Green-tier on

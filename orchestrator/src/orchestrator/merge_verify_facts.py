@@ -62,33 +62,36 @@ class RemergeReason(StrEnum):
 
 
 class ChainDepthBasis(StrEnum):
-    """What the deep policy chose a verify's chain depth from."""
+    """What a verify's batch size was chosen from."""
 
-    #: The first depth-table row the rolling per-item pass estimate meets.
-    PASS_ESTIMATE = 'pass_estimate'
-    #: The window held no verdicts, so the first row applied.
-    NO_ESTIMATE = 'no_estimate'
+    #: The batch rule of plans/merge-pool-batches-prd.md 6.5 sized the batch.
+    COST_RULE = 'cost_rule'
 
 
 @dataclasses.dataclass(frozen=True)
 class ChainDepthReason:
-    """Why one dispatch verified the chain depth it did.
+    """Why one dispatch verified the batch it did.
 
-    *row* is the ``(min_pass_estimate, depth)`` row that applied, if any;
+    *pass_estimate* is the per-item pass chance the rule sized at;
     *queue_depth* counts the dispatching request and the chainable ones
-    queued behind it.
+    queued behind it. The wire form keeps a ``row`` key, always null, which
+    the retired depth table filled (plans/merge-pool-batches-prd.md 6.5 Recorded).
     """
 
     basis: ChainDepthBasis
-    pass_estimate: float | None
-    row: tuple[float, int] | None
+    pass_estimate: float
     queue_depth: int
+
+    @classmethod
+    def cost_rule(cls, *, pass_estimate: float, queue_depth: int) -> ChainDepthReason:
+        """The batch rule sized the batch at a per-item *pass_estimate*."""
+        return cls(basis=ChainDepthBasis.COST_RULE, pass_estimate=pass_estimate, queue_depth=queue_depth)
 
     def wire(self) -> dict[str, object]:
         return {
             'basis': self.basis.value,
             'pass_estimate': self.pass_estimate,
-            'row': None if self.row is None else list(self.row),
+            'row': None,
             'queue_depth': self.queue_depth,
         }
 

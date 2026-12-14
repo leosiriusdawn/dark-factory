@@ -1585,25 +1585,23 @@ class ChainResult:
     §Contract, task β).
 
     Returned by :func:`orchestrator.merge_lane.worker.build_chain`, which
-    sequentially merges queued items in submission order onto the frozen
-    head's merge commit inside ONE scratch worktree, truncating at the first
-    item refused or not merging cleanly.  Sibling of the ``classify_and_merge`` sum type
+    sequentially merges the members it is given, in their order, onto the
+    dispatching item's merge commit inside ONE scratch worktree, truncating
+    at the first member refused or not merging cleanly.  Sibling of the ``classify_and_merge`` sum type
     (:class:`MergedOk` / :class:`Decided`) — same family, one level up: those
     describe a single item's merge, this describes a whole speculative chain.
 
     Field semantics:
 
-    * ``links`` — ``(task_id, merge_commit)`` in LAND order.  A contiguous
-      PREFIX of the queue snapshot: never a subset with a hole, because δ
-      lands these in order through the existing CAS advance and a hole would
-      break the in-order / frozen-prefix invariant.
+    * ``links`` — ``(task_id, merge_commit)`` in LAND order.  A PREFIX of
+      the members the build was given, in their order: never a subset with a
+      hole, because δ lands these in order through the existing CAS advance
+      and a hole would break the in-order invariant.
     * ``tip`` — the SHA the chain ends at.  Equals ``head_merge_commit`` when
       ``links`` is empty, so a zero-link result still names a verifiable tip.
-    * ``truncated_at`` — ``task_id`` of the first item that did NOT chain, or
-      ``None``.  **A depth stop is NOT a truncation**: when the walk stopped
-      because it reached ``target_depth``/``cap``, or ran the whole snapshot
-      clean, ``truncated_at`` is ``None``.  On ``'lane_base_mismatch'`` it
-      names the snapshot's FIRST item, which was never attempted.
+    * ``truncated_at`` — ``task_id`` of the first member that did NOT chain,
+      or ``None`` when every member merged.  On ``'lane_base_mismatch'`` it
+      names the FIRST member, which was never attempted.
     * ``truncated_reason`` — ``'conflict'`` (genuine textual conflict — an
       expected, benign chain outcome), ``'train_request'`` (a
       :class:`GroupMergeRequest`, which ``_do_train_merge`` owns),
@@ -1707,8 +1705,8 @@ class DeepPlacement:
     """What the deep gate decided for one dispatch: the chain it planned and
     reserved, if any, and why the policy chose its depth (``None`` when it
     was not asked). The dispatch's verify task builds *plan*. *rule_plan* is
-    the batch rule's plan for the same dispatch, recorded in shadow (task
-    11053); ``None`` when the policy was not asked.
+    the batch rule's plan for the same dispatch, which *plan*'s links follow
+    (tasks 11053, 11055); ``None`` when the rule was not asked.
     """
 
     plan: ChainPlan | None
@@ -2292,9 +2290,9 @@ class InflightEntry:
                      and read there to defer the look-ahead decision to the
                      build; it holds only the reserved links. ``None`` when
                      the dispatch planned no chain.
-    rule_plan      : the batch rule's shadow plan for this dispatch, recorded
-                     on its ``merge_observation`` row; ``None`` when the deep
-                     policy was not asked (task 11053).
+    rule_plan      : the batch rule's plan for this dispatch, recorded
+                     on its ``merge_observation`` row; ``None`` when the rule
+                     was not asked (tasks 11053, 11055).
     successor_base_decided: done once this dispatch's planned chain build
                      returned, built or degraded, or once its verify task
                      ended first (task 12569); ``None`` when the dispatch

@@ -95,7 +95,6 @@ from _merge_deep_scene import (
     _shared_txt_with,
     _spy_advance_main,
     _spy_chain_lane_release,
-    _verify_row,
     _vouching,
     place_and_build,
 )
@@ -138,6 +137,7 @@ from _verify_result_doubles import real_verify_result
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps, _run
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as merge_queue
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftStateStore
@@ -240,6 +240,7 @@ def _make_worker(
     event_store: EventStore | None = None,
     queue: asyncio.Queue | None = None,
     remote_runners: list | None = None,
+    merge_evidence: MergeEvidenceConfig | None = None,
 ) -> SpeculativeMergeWorker:
     """Build a bare MergeLane for unit tests (no harness wiring).
 
@@ -248,7 +249,8 @@ def _make_worker(
     are the test's own: holding them is what lets a scene enqueue through the
     real ``enqueue_merge_request`` chokepoint and read the events the lane
     published, without reaching into the worker for either.  *remote_runners*
-    are the lane's remote verify hosts, none by default.
+    are the lane's remote verify hosts, none by default. *merge_evidence*
+    sizes its batches; a scene's ``_make_config`` pins it at the chain cap.
     """
     return MergeLane(
         git_ops,
@@ -256,6 +258,7 @@ def _make_worker(
         event_store=event_store,
         verifier=FakeVerifier() if verifier is None else verifier,
         remote_runners=remote_runners,
+        merge_evidence=merge_evidence,
     )
 
 
@@ -646,6 +649,7 @@ class TestTipPassAdoptionSignal:
         worker = _make_worker(
             git_ops, event_store=store,
             verifier=FakeVerifier(default=verdict),
+            merge_evidence=config.merge_evidence,
         )
         queued = [_make_req(tid, tid, config, git_repo) for tid in ('102', '103')]
         worker._intake.replace_lane('normal', queued)
@@ -741,48 +745,6 @@ class TestTipPassAdoptionSignal:
         assert all(st is LaneState.FREE for st in pool._lanes.values()), (
             'the lane must genuinely be back in the pool, not merely counted'
         )
-
-    async def test_tip_pass_still_feeds_the_chain_policy(
-        self, tmp_path: Path, git_repo: Path, monkeypatch,
-    ):
-        """(b) A green tip folds one pass over the BUILT chain, adoption or not.
-
-        Adoption must not disturb that feed, or a green deep round would stop
-        raising the pass estimate.  Read off the next dispatch's reason: over
-        a window of one failed lone verdict, a green 3-item tip leaves a pass
-        rate of 1/2 over a mean depth of 2.  One item folded for the chain
-        would give 0.5, and the chain folded twice 0.8405.
-        """
-        git_ops = _make_git_ops(git_repo, size=2)
-        config = _make_config(git_repo, chain_cap=6)
-        await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
-        for tid, fn in (('102', 'b.txt'), ('103', 'c.txt')):
-            await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
-        head = await _merge_commit_off_main(git_repo, 'task/101', '101')
-        store = EventStore(tmp_path / 'events.db', run_id='seed-run')
-        store.emit(
-            EventType.merge_verify, task_id='seed', data=_verify_row(False, merge_sha='seed'),
-        )
-        worker = _make_worker(git_ops, event_store=store)
-        worker.seed_chain_policy()
-        worker._intake.replace_lane('normal', [
-            _make_req(tid, tid, config, git_repo) for tid in ('102', '103')
-        ])
-        item = _make_item(
-            _make_req('101', '101', config, git_repo), head,
-            _ephemeral_merge_wt(git_ops, 'feed'),
-        )
-        placement = await place_and_build(worker, item)
-        chain = placement.chain
-        assert chain is not None and len(chain.links) == 2
-
-        await worker.verify_dispatch.run_inflight_verify(
-            item, _local_lease(), chain=chain, dispatch_facts=_placed_facts(placement),
-        )
-
-        reason = (await place_and_build(worker, item)).depth_reason
-        assert reason is not None
-        assert reason.pass_estimate == pytest.approx(0.5 ** (1 / 2))
 
     async def test_tip_fail_arm_is_byte_identical_to_gamma(
         self, git_repo: Path, monkeypatch,
@@ -927,6 +889,7 @@ async def _prefix_scene_upto_finalize(
     worker = _make_worker(
         git_ops, event_store=store, queue=queue,
         verifier=FakeVerifier(default=_tip_verdict(tip_green)),
+        merge_evidence=config.merge_evidence,
     )
 
     # Every request goes on through the REAL enqueue chokepoint: that is
@@ -1831,6 +1794,7 @@ async def _head_and_prefix_scene(
     verifier = _ParkOnceVerifier(park_verify_for or (), parked)
     worker = _make_worker(
         git_ops, event_store=store, queue=queue, verifier=verifier,
+        merge_evidence=config.merge_evidence,
     )
 
     reqs: dict[str, MergeRequest] = {}
@@ -3572,6 +3536,7 @@ async def _make_delta_scene(
         git_ops, event_store=store, queue=queue,
         verifier=FakeVerifier(sequence=[_tip_verdict(green) for green in script]),
         remote_runners=remote_runners,
+        merge_evidence=config.merge_evidence,
     )
     scene = _DeltaScene(git_ops, config, worker, repo, store, db_path, queue)
     await scene.enqueue((*heads, *_DELTA_E2E_FOLLOWERS))
@@ -3581,12 +3546,12 @@ async def _make_delta_scene(
 
     real_build = merge_queue.build_chain
 
-    async def _recording_build(git_ops_, queue_snapshot, head_merge_commit, **kw):
+    async def _recording_build(git_ops_, members, head_merge_commit, **kw):
         scene.built.append({
-            'queue_snapshot': tuple(queue_snapshot),
+            'members': tuple(members),
             'head_merge_commit': head_merge_commit, **kw,
         })
-        return await real_build(git_ops_, queue_snapshot, head_merge_commit, **kw)
+        return await real_build(git_ops_, members, head_merge_commit, **kw)
 
     monkeypatch.setattr(merge_queue, 'build_chain', _recording_build)
 

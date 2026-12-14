@@ -24,11 +24,13 @@ from _merge_lane_fakes import (
     TreeScanRunner,
     TreeVerdict,
     passes,
+    pinned_batch_size,
 )
 from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import RateCounts, Rates
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeRun
 from orchestrator.merge_lane.observation import write_merge_observation
 from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
@@ -39,6 +41,7 @@ __all__ = [
     'T',
     'fails_where',
     'observations',
+    'recorded_rates',
     'red_leg_on',
     'red_on',
     'scan_on',
@@ -56,8 +59,9 @@ _LEG_CATEGORY = {Leg.LINT: 'lint_error', Leg.TYPE: 'type_error'}
 _EVERY_ROW = 100_000
 
 
-def scan_on() -> MergeEvidenceConfig:
-    return MergeEvidenceConfig(scan='on')
+def scan_on(size: int = 4) -> MergeEvidenceConfig:
+    """Scanning on, every batch pinned at *size* members (``pinned_batch_size``; the deep scene's default cap)."""
+    return pinned_batch_size(size, scan='on')
 
 
 def _red_result(test_id: str, files: frozenset[str]) -> VerifyResult:
@@ -140,6 +144,15 @@ def observations(scene: RestartScene, task_id: str) -> list[dict[str, Any]]:
     """The data of every ``merge_observation`` row of a verify *task_id* owned, from every run, oldest first."""
     rows = scene.events('reader').fetch_events_after([EventType.merge_observation], 0, _EVERY_ROW)
     return [row['data'] for row in rows if row['task_id'] == task_id]
+
+
+def recorded_rates(wire: dict[str, Any]) -> Rates:
+    """The rates a ``rule_plan`` row records, as the rule reads them."""
+    return Rates(
+        defect_rate=wire['defect_rate'], cleared_defect_rate=wire['cleared_defect_rate'],
+        unscannable_share=wire['unscannable_share'], scan_tree_cost=wire['scan_tree_cost'],
+        n=RateCounts(**wire['n']),
+    )
 
 
 def seed_scanned_trees(scene: RestartScene, *, trees: int, tree_secs: float, verify_secs: float) -> None:

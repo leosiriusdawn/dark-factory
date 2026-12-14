@@ -186,6 +186,21 @@ def main_health_probe_spawned(outcome: MergeOutcome) -> bool:
     return MAIN_HEALTH_PROBE_PENDING_NOTE in outcome.reason
 
 
+def pinned_batch_size(size: int, **leaves: Any) -> MergeEvidenceConfig:
+    """Merge-evidence settings under which every batch the rule plans has up to *size* members.
+
+    plans/merge-pool-batches-prd.md 6.5 B2: with both start defect rates 0 and
+    ``fit_rates`` false the batch is as large as the caps and the waiting
+    requests allow, before and after a red batch, so ``max_fresh`` and
+    ``max_total`` of *size* pin it. *leaves* are any further
+    ``MergeEvidenceConfig`` fields the scene needs.
+    """
+    return MergeEvidenceConfig(
+        start_defect_rate=0, start_cleared_defect_rate=0, fit_rates=False,
+        max_fresh=size, max_total=size, **leaves,
+    )
+
+
 def lane_scene_config(
     project_root: Path, git: GitConfig, **overrides: Any,
 ) -> OrchestratorConfig:

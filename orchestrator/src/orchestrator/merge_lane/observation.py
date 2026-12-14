@@ -206,7 +206,7 @@ def merge_observation_data(
 ) -> dict[str, Any]:
     """The data of one ``merge_observation`` row: the verdict of *request_id*'s verify of *merge_commit*.
 
-    *rule_plan* is the batch rule's shadow plan for the dispatch, None when the deep policy was not asked.
+    *rule_plan* is the batch rule's plan for the dispatch, None when the rule was not asked.
     """
     return {
         'observation_id': observation_id,

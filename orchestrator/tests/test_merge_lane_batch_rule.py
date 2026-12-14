@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 
-from orchestrator.config import MergeDeepConfig
 from orchestrator.merge_lane.batch_rule import (
     BatchRuleViolation,
     Candidate,
@@ -287,8 +286,17 @@ class TestPlanBatchEqualsTheReference:
             assert (plan.new, plan.cleared) == expected, (front, waiting)
 
 
+#: Task 10920's depth table, (min_pass_estimate, depth) rows: the shipped
+#: merge_deep.depth_table until task 11055 removed it (plans/merge-lane-policy-prd.md
+#: D7, amended 2026-11-19). B1 says the rule reproduces it when each member verifies alone.
+_TASK_10920_DEPTH_TABLE = (
+    (0.992, 12), (0.990, 11), (0.988, 10), (0.984, 9), (0.979, 8),
+    (0.972, 7), (0.959, 6), (0.934, 5), (0.876, 4), (0.75, 3),
+)
+
+
 def _table_depth(pass_estimate: float) -> int:
-    return next(row.depth for row in MergeDeepConfig().depth_table if pass_estimate >= row.min_pass_estimate)
+    return next(depth for threshold, depth in _TASK_10920_DEPTH_TABLE if pass_estimate >= threshold)
 
 
 class TestPlanBatchSpecialCases:
@@ -296,7 +304,7 @@ class TestPlanBatchSpecialCases:
         def alone(n: int, p: float, costs: GoingCosts) -> float:
             return float(n)
 
-        thresholds = {row.min_pass_estimate for row in MergeDeepConfig().depth_table}
+        thresholds = {threshold for threshold, _depth in _TASK_10920_DEPTH_TABLE}
         checked = 0
         for i in range(751, 996):
             pass_estimate = i / 1000

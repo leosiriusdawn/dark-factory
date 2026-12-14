@@ -46,7 +46,7 @@ from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from _spec_lane_scene import until
 from _stacked_repo import rev_parse
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeResult, MergeVerifyLeaseHeld
 from orchestrator.merge_lane import MergeLane, MergeRequest
@@ -522,7 +522,7 @@ class TestADispatchBesideAnUnbuiltChainAnchorsOnItsTip:
         self, tmp_path: Path,
     ) -> None:
         scene = _scene(tmp_path, merge_deep=MergeDeepConfig(
-            chain_cap=0, depth_table=[DepthRow(0.0, 3)], chain_build_timeout_secs=300,
+            chain_cap=0, chain_build_timeout_secs=300,
             chain_reservation_timeout_secs=1e9,
         ))
         h, s, f1, f2 = [await scene.request(name) for name in ('H', 'S', 'F1', 'F2')]

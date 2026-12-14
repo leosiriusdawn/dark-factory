@@ -266,6 +266,10 @@ Leo ruled both. They pay whatever stage 2 decides, and no leaf of theirs waits f
 | B3 | `fused-memory/src/fused_memory/services/mem0_write_retry.py::Mem0RetryPolicy.__post_init__` | each field is named | a test pins that every field is still validated |
 | B4 | `orchestrator/tests/_orch_helpers.py::pydantic_spec` | it uses the value `inspect.getmembers` already returned | its users' tests pass |
 
+Note 2026-12-13, task 11055: `MergeDeepConfig._validate_depth_table` was removed with the depth table, so place B2
+no longer exists and its fixed-place pin in `orchestrator/tests/test_verify_cache_fallback_places_fixed.py` was
+dropped with it. B0, B1, B3 and B4 are unchanged.
+
 - One leaf, B, fixes all five and pins them in one test module (A7.20).
 - For every place: `source_model` no longer lists the function, and the fix does not move the lookup into
   a form the model cannot see either (`model_dump()`, `asdict`, `attrgetter`, `__getattribute__`).

@@ -116,85 +116,59 @@ class TestMergeVerifyDispatchFacts:
         )
 
 
-def _table_row_reason() -> ChainDepthReason:
-    return ChainDepthReason(
-        basis=ChainDepthBasis.PASS_ESTIMATE,
-        pass_estimate=0.95,
-        row=(0.93, 8),
-        queue_depth=12,
-    )
+def _cost_rule_reason() -> ChainDepthReason:
+    return ChainDepthReason.cost_rule(pass_estimate=0.86, queue_depth=6)
 
 
 class TestChainDepthReason:
-    def test_wire_of_a_table_row_choice(self) -> None:
-        wire = _table_row_reason().wire()
-        assert wire == {
-            'basis': 'pass_estimate',
-            'pass_estimate': 0.95,
-            'row': [0.93, 8],
-            'queue_depth': 12,
-        }
-        assert type(wire['basis']) is str
-
-    def test_wire_of_a_cold_window_has_no_estimate(self) -> None:
-        reason = ChainDepthReason(
-            basis=ChainDepthBasis.NO_ESTIMATE,
-            pass_estimate=None,
-            row=(0.93, 8),
-            queue_depth=3,
-        )
-        assert reason.wire() == {
-            'basis': 'no_estimate',
-            'pass_estimate': None,
-            'row': [0.93, 8],
-            'queue_depth': 3,
-        }
-
-    def test_wire_of_an_estimate_below_every_row_has_no_row(self) -> None:
-        reason = ChainDepthReason(
-            basis=ChainDepthBasis.PASS_ESTIMATE,
-            pass_estimate=0.5,
-            row=None,
-            queue_depth=5,
-        )
-        assert reason.wire() == {
-            'basis': 'pass_estimate',
-            'pass_estimate': 0.5,
-            'row': None,
-            'queue_depth': 5,
-        }
-
     def test_is_frozen(self) -> None:
         pytest.raises(
             dataclasses.FrozenInstanceError, setattr,
-            _table_row_reason(), 'queue_depth', 1,
+            _cost_rule_reason(), 'queue_depth', 1,
         )
+
+    def test_wire_of_the_cost_rules_choice_has_no_row(self) -> None:
+        wire = _cost_rule_reason().wire()
+        assert wire == {
+            'basis': 'cost_rule',
+            'pass_estimate': 0.86,
+            'row': None,
+            'queue_depth': 6,
+        }
+        assert type(wire['basis']) is str
 
 
 class TestChainDepthReasonOnTheRow:
     def test_with_chain_depth_reason_is_a_new_value(self) -> None:
         original = MergeVerifyDispatchFacts(runner_reason=RunnerReason.REMOTE_BUSY)
-        reasoned = original.with_chain_depth_reason(_table_row_reason())
+        reasoned = original.with_chain_depth_reason(_cost_rule_reason())
         assert reasoned is not original
         assert original.chain_depth_reason is None
-        assert reasoned.chain_depth_reason == _table_row_reason()
+        assert reasoned.chain_depth_reason == _cost_rule_reason()
         assert reasoned.runner_reason is RunnerReason.REMOTE_BUSY
 
     def test_event_fields_carry_the_wire_shape(self) -> None:
-        facts = MergeVerifyDispatchFacts().with_chain_depth_reason(_table_row_reason())
-        assert facts.event_fields()['chain_depth_reason'] == _table_row_reason().wire()
+        facts = MergeVerifyDispatchFacts().with_chain_depth_reason(_cost_rule_reason())
+        assert facts.event_fields()['chain_depth_reason'] == _cost_rule_reason().wire()
+
+    def test_event_fields_carry_the_cost_rules_reason(self) -> None:
+        reason = ChainDepthReason.cost_rule(pass_estimate=0.86, queue_depth=6)
+        facts = MergeVerifyDispatchFacts().with_chain_depth_reason(reason)
+        assert facts.event_fields()['chain_depth_reason'] == {
+            'basis': 'cost_rule', 'pass_estimate': 0.86, 'row': None, 'queue_depth': 6,
+        }
 
     def test_reason_survives_covering_and_retry(self) -> None:
         members = ChainMembers(('mr-a', 'mr-b'), ('101', '102'))
         facts = (
             MergeVerifyDispatchFacts(runner_reason=RunnerReason.PREFER_REMOTE_FREE)
-            .with_chain_depth_reason(_table_row_reason())
+            .with_chain_depth_reason(_cost_rule_reason())
             .covering(members)
             .as_retry()
         )
-        assert facts.chain_depth_reason == _table_row_reason()
+        assert facts.chain_depth_reason == _cost_rule_reason()
         assert facts.members == members
-        assert facts.event_fields()['chain_depth_reason'] == _table_row_reason().wire()
+        assert facts.event_fields()['chain_depth_reason'] == _cost_rule_reason().wire()
 
 
 class TestAnchorReasonOnTheRow:
@@ -242,6 +216,4 @@ class TestClosedVocabulary:
         }
 
     def test_chain_depth_basis_values(self) -> None:
-        assert {b.value for b in ChainDepthBasis} == {
-            'pass_estimate', 'no_estimate',
-        }
+        assert {b.value for b in ChainDepthBasis} == {'cost_rule'}

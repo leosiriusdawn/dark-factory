@@ -40,6 +40,7 @@ from _merge_lane_fakes import (
 from _scan_scene import (
     T,
     observations,
+    recorded_rates,
     red_leg_on,
     red_on,
     scan_on,
@@ -53,6 +54,7 @@ from shared.merge_evidence import Check, CheckKind
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeRequest
+from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
 from orchestrator.merge_lane.batch_state import BatchState
 from orchestrator.merge_lane.culprit_scan import (
     FailureEvidence,
@@ -482,3 +484,25 @@ class TestAutoOffByTheTreeCost:
         assert [row['observation_id'] for row in scan_rows(scene)] == ['earlier-red']
         assert len([e for e in escalations.filed if e.task_id == AUTO_OFF_TASK_ID]) == 1
         assert observations(scene, 'S')[0]['rule_plan']['scanning'] is False
+
+    async def test_with_scanning_off_a_batch_of_new_requests_is_smaller(self, tmp_path: Path) -> None:
+        """B3 at the rates the plan records (q near 0.14, the dear trees turning auto off):
+        a new front over five new requests takes four, where scanning on would take all six."""
+        scene = deep_scene(tmp_path, chain_cap=12)
+        seed_scanned_trees(scene, trees=20, tree_secs=1000.0, verify_secs=1000.0)
+        reqs = await _requests(scene, *_BATCH, 'B4', 'B5')
+        async with scanning(
+            scene, TreeKeyedVerifier(red_on(T)), scan_runner(scene),
+            merge_evidence=MergeEvidenceConfig(scan='auto'), escalation_queue=RecordingEscalations(open_once_filed=True),
+        ) as run:
+            run.put(*reqs.values())
+            statuses = await _statuses(run, reqs)
+
+        assert set(statuses.values()) == {'done'}
+        [row] = observations(scene, 'S')
+        assert row['rule_plan']['scanning'] is False
+        rates, caps = recorded_rates(row['rule_plan']['rates']), Caps.of(MergeEvidenceConfig())
+        waiting = [Kind.NEW] * 5
+        assert plan_batch(Kind.NEW, waiting, rates, caps=caps, scanning=True).new == 6
+        assert plan_batch(Kind.NEW, waiting, rates, caps=caps, scanning=False).new == 4
+        assert chain_items(scene, 'S') == [4]

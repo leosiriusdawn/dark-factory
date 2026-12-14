@@ -348,7 +348,7 @@ class InflightVerifyRun:
             await complete_despite_cancellation(self._release_on_exit())
         self._close_per_task_streaks()
         if self._chain is not None:
-            return await self._settle_chain(verdict.out)
+            return await self._settle_chain()
         return await self._settle_single(verdict.out)
 
     # ── the verify ──────────────────────────────────────────────────────
@@ -1003,22 +1003,20 @@ class InflightVerifyRun:
 
     # ── settling a verdict ──────────────────────────────────────────────
 
-    async def _settle_chain(self, out: MergeOutcome | None) -> InflightVerifyResult:
+    async def _settle_chain(self) -> InflightVerifyResult:
         """A tip verdict proves the CUMULATIVE tree, never one member's subset.
 
-        A green tip licenses landing the contiguous prefix in order, which
+        A green tip licenses landing the chain's links in order, which
         finalize's CAS walk does; this exit only says "adopt", tearing the
         now-redundant verifies of the entries its tree contains down here
         rather than waiting out their verdicts (tasks 3186, 10995). A red tip names no culprit, so it re-queues;
         what the batch state made of its members was settled with the verdict
         (``_take_verdict``). REQUEUED emits no merge_attempt, so deep fails
         cannot feed consecutive_merge_thrash.
-        The pass estimate is fed the BUILT depth on both arms.
         """
         lane, req, chain = self._lane, self._req, self._chain
         assert chain is not None
         chain_depth = 1 + len(chain.links)
-        lane.chain_planning.note_tip_result(self._dispatch_facts.chain_depth_reason, chain_depth, out)
         if self._chain_adopting:
             logger.info(
                 'Task %s: deep tip verify end (tip=%s, items=%d, passed=True) '
@@ -1041,10 +1039,8 @@ class InflightVerifyRun:
         return _requeued()
 
     async def _settle_single(self, out: MergeOutcome | None) -> InflightVerifyResult:
-        """Feed the pass estimate (a round the deep policy sized but did not
-        chain still counts), then pass with the warm shadow baseline, adopting
-        what the tree contains; fail; or report a low-disk skip."""
-        self._lane.chain_planning.note_tip_result(self._dispatch_facts.chain_depth_reason, 1, out)
+        """Pass with the warm shadow baseline, adopting what the tree
+        contains; fail; or report a low-disk skip."""
         task_id, merge = self._req.task_id, self._merge_commit[:8]
         if out is None:
             logger.info(f'Task {task_id}: verify end (merge={merge}, passed=True)')

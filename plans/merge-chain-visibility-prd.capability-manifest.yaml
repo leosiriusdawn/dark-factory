@@ -180,13 +180,8 @@ tasks:
           paths: ["orchestrator/src/orchestrator/merge_lane/worker.py"]
           expect: present
       - name: "controller-line-on-the-wire"
-        binding: "built here: top-level chain_policy from ChainPolicyState.wire"
+        binding: "built here: top-level chain_policy from ChainPolicyState.wire (2026-12-13: task 11055 removed merge_lane/chain_policy.py with the depth table, so its grep check was dropped; plans/merge-pool-batches-prd.md theta revises this capability)"
         verdict: PASS
-        delivered_check:
-          kind: grep
-          pattern: "def wire\\("
-          paths: ["orchestrator/src/orchestrator/merge_lane/chain_policy.py"]
-          expect: present
       - name: "fixture-regenerator"
         binding: "built here: orchestrator/tests/test_merge_queue_snapshot_chain_fixture.py"
         verdict: PASS

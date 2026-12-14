@@ -276,6 +276,14 @@ p. Each row now sits at the pass rate where its depth starts to cost less than t
 `orchestrator/tests/test_config_merge_deep.py` derives the thresholds from the formula, so a row cannot
 drift from it unnoticed.
 
+Amended 2026-12-13, task 11055 (plans/merge-pool-batches-prd.md task beta2, L2/L5): the depth table
+(`merge_deep.depth_table`) and its pass-estimate window, with the start-up seed, are removed. The cost rule of
+that PRD's 6.5 (`orchestrator/src/orchestrator/merge_lane/batch_rule.py::plan_members`) sizes and fills each
+batch, from fitted defect rates within the `merge_evidence` caps; with every member of a red batch verifying alone
+it gives this table (its invariant B1, pinned in `orchestrator/tests/test_merge_lane_batch_rule.py`, which carries
+the table above as data). `chain_cap` stays the kill switch. `chain_depth_reason` keeps its keys: `basis`
+`cost_rule`, `pass_estimate` 1 − the defect rate, `row` null.
+
 **D8. Direct commits meet the merge gate's checks before they land.** `hooks/project-checks` (main-only
 tier) gains two legs: (a) for every staged file, the per-module `lint_command` and `type_check` of the module
 the file maps to, taken from the same registry the merge gate reads

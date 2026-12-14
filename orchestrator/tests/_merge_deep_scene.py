@@ -44,10 +44,10 @@ from typing import Any, Literal, TypedDict
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import lane_scene_config, pinned_batch_size
 from _merge_queue_harness import finalize_through_gate
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import worker as _mq
@@ -57,6 +57,7 @@ from orchestrator.merge_lane.types import (
     CapPermit,
     ChainResult,
     DeepPlacement,
+    GroupMergeRequest,
     InflightEntry,
     InflightEntrySlot,
     ItemLifecycleState,
@@ -166,20 +167,16 @@ def _make_config(
 
     ``chain_cap`` defaults to 0 — α's shipped kill switch — so a test that wants
     the deep path must opt in explicitly, exactly as an operator would.  The cap
-    is only the switch; a *chain_cap* of 2 or more also pins the one-row depth
-    table ``[(0.0, chain_cap)]``, which bounds every chain at *chain_cap* items.
+    is only the switch; a *chain_cap* of 2 or more also pins the batch size at
+    *chain_cap* items (``pinned_batch_size``).
     """
+    extra = {'merge_evidence': pinned_batch_size(chain_cap)} if chain_cap >= 2 else {}
     return lane_scene_config(
         repo,
         git_config or _make_spec_git_config(),
-        merge_deep=_deep_config(chain_cap),
+        merge_deep=MergeDeepConfig(chain_cap=chain_cap),
+        **extra,
     )
-
-
-def _deep_config(chain_cap: int) -> MergeDeepConfig:
-    if chain_cap < 2:
-        return MergeDeepConfig(chain_cap=chain_cap)
-    return MergeDeepConfig(chain_cap=chain_cap, depth_table=[DepthRow(0.0, chain_cap)])
 
 
 # ── MergeRequest / item helpers ──────────────────────────────────────────────
@@ -209,6 +206,43 @@ def _make_req(
         config=config,
         result=asyncio.get_running_loop().create_future(),
         lane=lane,
+    )
+
+
+def _make_group_req(
+    task_id: str,
+    branch: str,
+    config: OrchestratorConfig,
+    git_repo: Path,
+    *,
+    member_task_ids: list[str] | None = None,
+    lane: Literal['normal', 'high'] = 'normal',
+) -> GroupMergeRequest:
+    """Build a minimal GroupMergeRequest (train); call it only from an async test, as ``_make_req``."""
+    qb = QueuedBranch.parse(branch, config.git.branch_prefix)
+
+    async def _status_check(_ids: list[str]) -> dict[str, str]:
+        return {}
+
+    async def _mark_member_done(_tid: str, _sha: str) -> None:
+        return None
+
+    return GroupMergeRequest(
+        task_id=task_id,
+        branch=qb,
+        worktree=git_repo,
+        pre_rebased=False,
+        task_files=None,
+        module_configs=[],
+        config=config,
+        result=asyncio.get_running_loop().create_future(),
+        lane=lane,
+        train_id=f'train-{task_id}',
+        member_task_ids=member_task_ids or [task_id],
+        tip_branch=qb,
+        tip_task_id=task_id,
+        status_check=_status_check,
+        mark_member_done=_mark_member_done,
     )
 
 
@@ -500,18 +534,6 @@ def _placed_facts(placement: DeepPlacement | BuiltPlacement) -> MergeVerifyDispa
     """The dispatch facts a real dispatch hands ``_run_inflight_verify``
     beside *placement*'s chain: the depth reason the policy placed it with."""
     return MergeVerifyDispatchFacts().with_chain_depth_reason(placement.depth_reason)
-
-
-def _verify_row(passed: bool, *, merge_sha: str, basis: str | None = 'no_estimate',
-                attempt: int = 0, chain_items: int = 1) -> dict:
-    """``merge_verify`` row data as the verify runner writes it."""
-    reason = None if basis is None else {
-        'basis': basis, 'pass_estimate': None, 'row': None, 'queue_depth': 1,
-    }
-    return {
-        'passed': passed, 'merge_sha': merge_sha, 'attempt': attempt,
-        'chain_items': chain_items, 'chain_depth_reason': reason,
-    }
 
 
 def _local_lease():

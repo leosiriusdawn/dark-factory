@@ -295,7 +295,6 @@ class _Ports:
             deep_chain_placement=self._deep_chain_placement,
             build_planned_chain=self._build_planned_chain,
             decide_successor_base=self._decide_successor_base,
-            note_tip_result=lambda reason, depth, out: self.record('note_tip_result', depth),
             note_verdict=self._note_verdict,
             send_alone=lambda rid: self.record('send_alone', rid),
             end_chain_reservation=lambda rid: self.record('end_chain_reservation', rid),
@@ -516,7 +515,6 @@ class TestRunInflightVerify:
         assert result.outcome is None and result.status is None
         assert result.merge_wt is not None and result.merge_wt.exists()
         assert dispatcher.verify_attempts() == 1
-        assert ('note_tip_result', 1) in scene.ports.calls
 
     async def test_a_categorised_failure_keeps_its_frozen_reason_prefix(self, scene: _Scene) -> None:
         verifier = FakeVerifier(fails(category='test_failure', summary='2 failed'))
@@ -1853,7 +1851,6 @@ class TestAPlannedChainBuildsInTheVerifyTask:
         assert [call['merge_sha'] for call in calls] == [item.merge_result.merge_commit]
         names = scene.ports.names()
         assert names.index('build_planned_chain') < names.index('decide_successor_base')
-        assert ('note_tip_result', 1) in scene.ports.calls
         assert entry.tree is not None
         assert entry.tree.members == (_owner_of(item, item.merged_branch_tip),)
 

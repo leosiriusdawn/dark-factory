@@ -30,6 +30,7 @@ from _merge_lane_fakes import (
     lane_scene_config,
     make_lane,
     merge_through_lane,
+    pinned_batch_size,
     raises,
     running_lane,
     times_out,
@@ -37,7 +38,7 @@ from _merge_lane_fakes import (
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from shared.merge_evidence import Check, CheckKind, Evidence, NoEvidence, VerdictFacts
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
+from orchestrator.config import GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
@@ -53,7 +54,7 @@ _GIT = GitConfig(
 )
 _DEEP = MergeDeepConfig(
     chain_cap=3, chain_build_timeout_secs=300,
-    chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
+    chain_reservation_timeout_secs=1e9,
 )
 _BATCHES = ('H', 'K', 'S', 'F1', 'F2')
 _FAILING_ID = 'tests/test_solo.py::test_breaks'
@@ -120,7 +121,7 @@ async def test_each_entrys_verdict_writes_one_row_with_its_tree(tmp_path: Path) 
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         git_ops, queue, verifier=FakeVerifier(), clock=healthy_verify_clock(),
-        speculation_depth=3,
+        speculation_depth=3, merge_evidence=pinned_batch_size(_DEEP.chain_cap),
         remote_runners=[head_host.runner, s_host.runner, spare.runner],
         event_store=store,
     )
