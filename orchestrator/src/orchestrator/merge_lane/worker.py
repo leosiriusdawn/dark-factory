@@ -9133,12 +9133,15 @@ class SpeculativeMergeWorker:
             live) is appended after the managed hosts with slot_state=None, so
             len(hosts) == occupancy.hosts_total + <orphan count> (equal in the
             steady state).  This is what makes an under-full `verifying N/M
-            hosts` line diagnosable; the five causes and their discriminators:
+            hosts` line diagnosable; the six causes and their discriminators:
               - RU-quarantined         : quarantine_class == 'ru' (auto-recovers
                                          via HostQuarantine.sweep)
               - skew-quarantined       : quarantine_class == 'skew' (re-probed by
                                          ensure-gate unless sticky; identity
                                          carries both gate identities)
+              - power-quarantined      : quarantine_class == 'power' (battery
+                                         discharging below the floor; readmitted
+                                         once recharged, task 9050)
               - divergence-quarantined : quarantine_class == 'divergence'
                                          (operator-cleared only)
               - leaked slot            : slot_state busy|parked with no matching
@@ -9914,7 +9917,7 @@ class SpeculativeMergeWorker:
         _deg_suffix = ''
         if _deg:
             # No `or <fallback>` on quarantine_class: HostQuarantine.host_states sets it
-            # to exactly 'ru', 'skew' or 'divergence' whenever quarantined is True (and
+            # to exactly 'ru', 'skew', 'power' or 'divergence' whenever quarantined is True (and
             # _deg filters on that), so a fallback would be unreachable dead code
             # that quietly papered over an invariant break. If the invariant ever
             # does break, the anomalous None renders as-is — visible, not cosmetic

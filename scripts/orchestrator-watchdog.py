@@ -2928,6 +2928,18 @@ def _render_code_sha(deployed_sha: object) -> str:
     return f"{deployed_sha['sha'][:12]}{flags}"
 
 
+def _unit_heartbeat(unit: str) -> dict | None:
+    """*unit*'s fleet heartbeat; None when the file is missing, unreadable, not JSON or not an object.
+
+    Raises when drain_check cannot be imported or the fleet dir cannot be
+    resolved; each caller degrades its own column or line for that.
+    """
+    drain_check = _import_drain_check()
+    return drain_check._read_heartbeat(
+        drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
+    )
+
+
 def _unit_code_sha(unit: str) -> str:
     """CODE-SHA for *unit*, read from its fleet heartbeat; 'unknown' on any read error.
 
@@ -2936,14 +2948,63 @@ def _unit_code_sha(unit: str) -> str:
     _classify_unit_heartbeat: an error degrades this one column, logged.
     """
     try:
-        drain_check = _import_drain_check()
-        heartbeat = drain_check._read_heartbeat(
-            drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
-        )
+        heartbeat = _unit_heartbeat(unit)
     except Exception as exc:
         logger.warning(f"_unit_code_sha({unit!r}): swallowed {exc!r}; returning 'unknown'")
         return "unknown"
     return _render_code_sha(None if heartbeat is None else heartbeat.get("deployed_sha"))
+
+
+def _unit_verify_host_benches(unit: str) -> list[dict]:
+    """The benched verify hosts *unit*'s fleet heartbeat reports (task 9050); [] when unknown.
+
+    A heartbeat without the field (a pre-9050 unit), and a heartbeat file
+    that is missing, unreadable or corrupt (:func:`_unit_heartbeat` reads
+    all three as None), report no benches, unlogged, as CODE-SHA reads
+    'none' for them.  An error resolving the heartbeat, or a field that is
+    not a list, degrades this one unit, logged.
+    """
+    try:
+        heartbeat = _unit_heartbeat(unit)
+    except Exception as exc:
+        logger.warning(f"_unit_verify_host_benches({unit!r}): swallowed {exc!r}; returning []")
+        return []
+    benches = None if heartbeat is None else heartbeat.get("verify_host_benches", [])
+    if benches is None:
+        return []
+    if not isinstance(benches, list):
+        logger.warning(
+            f"_unit_verify_host_benches({unit!r}): heartbeat carries no verify_host_benches "
+            f"list ({benches!r}); returning []"
+        )
+        return []
+    return [bench for bench in benches if isinstance(bench, dict)]
+
+
+_BENCH_REASON_MAX_CHARS = 160
+
+
+def _render_bench(bench: dict) -> str:
+    rendered = f"{bench.get('host')}={bench.get('quarantine_class')}"
+    reason = bench.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return rendered
+    first_line = reason.strip().splitlines()[0]
+    if len(first_line) > _BENCH_REASON_MAX_CHARS:
+        first_line = f"{first_line[:_BENCH_REASON_MAX_CHARS]}…"
+    return f"{rendered} ({first_line})"
+
+
+def _format_verify_host_benches(units: list[str]) -> list[str]:
+    """One VERIFY-HOST-BENCHES line per unit reporting benched verify hosts, or the one 'none' line."""
+    lines = []
+    for unit in units:
+        benches = _unit_verify_host_benches(unit)
+        if benches:
+            lines.append(
+                f"VERIFY-HOST-BENCHES {unit}: " + "; ".join(_render_bench(b) for b in benches)
+            )
+    return lines or ["VERIFY-HOST-BENCHES: none"]
 
 
 def report() -> int:
@@ -3009,6 +3070,12 @@ def report() -> int:
     operator actions. It is the only way to see, without hand-reading JSON,
     why the backstop and the coordinator are both declining to redeploy.
 
+    VERIFY-HOST-BENCHES (task 9050) is a fleet LINE printed right after
+    FLEET-LEASE, not a column, for the same reason: one line per unit whose
+    heartbeat reports benched verify hosts, each as ``host=class (reason)``,
+    or one ``none`` line. It answers "why is this verify host idle" (a
+    'power' bench is a laptop draining its battery) and is read-only too.
+
     Read-only: report() never writes the fleet-deploy clock file, never
     creates, rewrites or removes the in-flight lease, and issues zero mutating
     systemctl calls (I8). The lease clause is explicit because the producer's
@@ -3027,6 +3094,8 @@ def report() -> int:
         "before actually restarting a unit."
     )
     print(f"FLEET-LEASE: {_format_fleet_lease()}")
+    for line in _format_verify_host_benches(units):
+        print(line)
     print(
         f"{'UNIT':<50} {'START':<24} {'CODE-SHA':<14} {'NEWEST WATCHED COMMIT':<24} "
         f"{'RESTARTS':<20} {'VERDICT':<10} {'DEPLOY-AGE':<12} {'MERGE-IDLE':<12} "

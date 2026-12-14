@@ -78,6 +78,7 @@ from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
 from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
+from orchestrator.verify_host_battery_config import VerifyHostBatteryConfig
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
 from orchestrator.verify_selection import SelectorMode
 
@@ -6721,6 +6722,16 @@ class OrchestratorConfig(BaseSettings):
             'RemoteRunner.ensure_gate(); a sticky skew bench is not probed (task '
             '6565).  On a passing probe the host re-enters the live pool without '
             'an orchestrator restart.  Must be >= 1.'
+        ),
+    )
+    verify_host_battery: VerifyHostBatteryConfig = Field(
+        default_factory=VerifyHostBatteryConfig,
+        description=(
+            'When Lever C is on, a reached remote whose battery is Discharging below '
+            'floor_percent is benched (class power, no L1) and takes no new verify '
+            'until it reaches readmit_percent, or is Charging/Full at the floor or '
+            'above (task 9050).  Restart-only, like the unreachable-alarm thresholds '
+            'HostQuarantine.adopt_config captures with it.'
         ),
     )
     verify_task_host_policy: VerifyTaskHostPolicy = Field(

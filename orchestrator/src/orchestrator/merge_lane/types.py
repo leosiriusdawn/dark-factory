@@ -2603,26 +2603,37 @@ class VerifyInFlight:
         }
 
 
+# What benched a remote host: a RunnerUnavailable's kind, or 'power' for a
+# reached host whose battery is draining below the floor (task 9050), which is
+# never raised as a RunnerUnavailable.
+BenchKind = RunnerUnavailableKind | Literal['power']
+
 # How a benched remote host is held and re-probed (design D6): 'ru' hosts are
 # unreachable and come back when ``ssh true`` answers; 'skew' hosts were reached
-# but could not run the dispatcher's gate, and come back when ensure-gate passes.
-QuarantineClass = Literal['ru', 'skew']
+# but could not run the dispatcher's gate, and come back when ensure-gate passes;
+# 'power' hosts come back once their battery recharges (task 9050).
+QuarantineClass = Literal['ru', 'skew', 'power']
 
-# When a bench files its L1: at once, or on the 3-consecutive / 600 s ladder.
-EscalationTiming = Literal['immediate', 'ladder']
+# When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, or never.
+EscalationTiming = Literal['immediate', 'ladder', 'never']
 
 
-def quarantine_class(kind: RunnerUnavailableKind) -> QuarantineClass:
-    """The quarantine class of a RunnerUnavailable *kind* (design D6)."""
+def quarantine_class(kind: BenchKind) -> QuarantineClass:
+    """The quarantine class of a bench *kind* (design D6)."""
+    if kind == 'power':
+        return 'power'
     return 'ru' if kind == 'transport' else 'skew'
 
 
-def escalation_policy(kind: RunnerUnavailableKind, *, sticky: bool) -> EscalationTiming:
+def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
     """When a bench of *kind* files its L1 (design D6).
 
+    A power bench never does: the host is healthy and recovers on its own.
     A wire-shape skew is filed at once.  So is a sticky bench: it can no
     longer clear itself, so the ladder's wait would buy nothing.
     """
+    if kind == 'power':
+        return 'never'
     return 'immediate' if sticky or kind == 'wire_shape' else 'ladder'
 
 
@@ -2636,6 +2647,7 @@ class RecoveryEvidence(StrEnum):
     SSH_HEALTH_PROBE = 'ssh_health_probe'
     ENSURE_GATE = 'ensure_gate'
     OPERATOR_CLEAR = 'operator_clear'
+    BATTERY_RECOVERED = 'battery_recovered'
 
     def describe(self) -> str:
         """The clause an alarm resolution names this evidence with, led by its value."""
@@ -2650,6 +2662,9 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
         'and handshaken',
     RecoveryEvidence.OPERATOR_CLEAR:
         'an operator called clear_verify_host_quarantine; health was not probed',
+    RecoveryEvidence.BATTERY_RECOVERED:
+        'the host was reached and its battery read at the readmit level, '
+        'or charging at the floor or above, or could not be read (fail-open)',
 })
 
 
@@ -2664,31 +2679,41 @@ class _HostUnavailability:
     ------
     streak              : consecutive RunnerUnavailable count for this host.
     first_unavailable_at: time.time() of the first failure in this episode.
-    reason              : str(exc) from the RunnerUnavailable that set ``kind``.
-    kind                : what benched the host; a 'skew'-class kind is never
-                          downgraded to 'transport' within the episode.
+    reason              : why the host is out: str(exc) from the RunnerUnavailable
+                          that set ``kind``, or a 'power' bench's latest battery
+                          reading (or, once its read cannot reach it, since
+                          when it is unreachable).
+    kind                : what benched the host; a 'skew'- or 'power'-class kind
+                          is never downgraded to 'transport' within the episode.
     identity            : both gate identities, when a handshake mismatched.
     sticky              : no automatic readmit until an operator clear or a
                           restart (the second skew bench of one host and sha).
+    unreached_since     : when a 'power' bench's battery read first failed to
+                          reach the host, until a read reaches it again.
     """
 
     streak: int
     first_unavailable_at: float
     reason: str
-    kind: RunnerUnavailableKind = 'transport'
+    kind: BenchKind = 'transport'
     identity: GateIdentityPair | None = None
     sticky: bool = False
+    unreached_since: float | None = None
 
     def alarm_due(self, now: float, *, after_n: int, after_secs: float) -> bool:
         """THE definition of "this bench episode warrants an open alarm" (task 5290).
 
         The immediate :func:`escalation_policy`, the *after_n* streak ladder,
-        or *after_secs* of downtime when that gate is enabled (> 0).  The bench
-        site and every still-down reprobe sweep ask it, so a resolve issued
-        while it still holds is re-opened by the next sweep.
+        or *after_secs* of downtime when that gate is enabled (> 0); never for
+        a 'never' policy, so this is the one home of "a power bench files no
+        L1".  The bench site and every still-down reprobe sweep ask it, so a
+        resolve issued while it still holds is re-opened by the next sweep.
         """
+        policy = escalation_policy(self.kind, sticky=self.sticky)
+        if policy == 'never':
+            return False
         return (
-            escalation_policy(self.kind, sticky=self.sticky) == 'immediate'
+            policy == 'immediate'
             or critical_filing_gate(streak=self.streak, threshold=after_n)
             or (after_secs > 0 and now - self.first_unavailable_at >= after_secs)
         )

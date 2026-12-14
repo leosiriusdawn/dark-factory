@@ -1,0 +1,30 @@
+{
+  "task_id": "9050",
+  "reason": "review amendment: HostQuarantine re-checks a host's bench after each awaited battery read (a dispatch bench or operator clear during the read is kept), holds a power bench whose read cannot reach the host with an unreachable-since reason, and the reprobe skips hosts the battery watch benched in the same sweep",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 101,
+      "current": 108
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_readmit_if_battery_allows",
+      "baseline": 5,
+      "current": 8
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_reprobe_quarantined_hosts",
+      "baseline": 4,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6439,
+      "current": 6446
+    }
+  ]
+}
