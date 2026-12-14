@@ -552,14 +552,13 @@ class TestCli:
         assert '--check' in result.output and '--capstone-check' in result.output
 
     @pytest.mark.parametrize('flag', ['--check', '--capstone-check'])
-    def test_a_directory_in_no_checkout_prints_why_and_exits_1(
+    def test_a_directory_in_no_checkout_prints_why_and_ends_with_an_unreadable_note(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str,
     ) -> None:
         nowhere = tmp_path / 'nowhere'
         nowhere.mkdir()
 
-        result = self._invoke(monkeypatch, nowhere, flag)
+        note = self._answered(self._invoke(monkeypatch, nowhere, flag), 1)
 
-        assert result.exit_code == 1, result.output
-        lines = result.stdout.splitlines()
-        assert lines and all(line.startswith('# ') for line in lines), lines
+        assert note['answer'] == 'unreadable'
+        assert str(nowhere) in note['reason']

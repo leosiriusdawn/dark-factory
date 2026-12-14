@@ -694,13 +694,13 @@ def verify_cache_report_cmd(
         from orchestrator.verify_cache.stage1_report_checks import (
             run_capstone_check,
             run_report_check,
+            run_unreadable,
         )
 
         try:
             checkout = main_checkout_of(Path.cwd())
         except CheckoutRootError as exc:
-            say(f'no main checkout for {Path.cwd()}: {exc}')
-            sys.exit(1)
+            sys.exit(run_unreadable(f'no main checkout for {Path.cwd()}: {exc}'))
         if check:
             sys.exit(run_report_check(checkout))
         main_ref = GitConfig.model_fields['main_branch'].default

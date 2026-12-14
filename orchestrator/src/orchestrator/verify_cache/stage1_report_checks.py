@@ -121,6 +121,11 @@ def _print(finding: CheckFinding) -> int:
     return CHECK_EXITS[finding.answer]
 
 
+def run_unreadable(reason: str) -> int:
+    """Either check's answer when its records cannot even be found: *reason*, then the unreadable note."""
+    return _print(CheckFinding(CheckAnswer.UNREADABLE, (reason,)))
+
+
 # --- πR -----------------------------------------------------------------------------------------
 
 
