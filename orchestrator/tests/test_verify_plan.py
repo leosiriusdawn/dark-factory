@@ -3526,6 +3526,12 @@ class TestPytestScopingKeepsTheModulesFlags:
         assert run.cmd is not None
         assert run.cmd.base_flags == ('-n', 'auto', '--dist', 'loadgroup')
 
+    def test_a_target_that_may_be_an_unbound_flags_value_truncates_as_before(self):
+        cmd = scope_prefix_to_keyword('uv run --project shared pytest tests/ --durations 10', 'pytest', ['a/test_x.py'])
+        assert render(cmd) == 'uv run --project shared pytest a/test_x.py'
+        assert cmd.targets == ('a/test_x.py',)
+        assert '10' not in render(cmd)
+
 
 #: A repo-shaped tree: the root and two subprojects each carry pytest config.
 _CONFIG_TREE = {
