@@ -13039,23 +13039,13 @@ def test_report_degrades_one_unit_whose_bench_read_fails(
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
 ) -> None:
-    """A pre-9050 heartbeat (no field) and a read that raises each cost only that unit."""
-    import drain_check
-
+    """A pre-9050 heartbeat (no field) and a malformed field each cost only that unit."""
     benched, legacy, broken = (synthetic_unit(n) for n in ("benched", "legacy", "broken"))
     wdog, _, logged = _bench_report_scene(monkeypatch, tmp_path, {
         benched: {"verify_host_benches": [_POWER_BENCH]},
         legacy: {},
-        broken: {"verify_host_benches": [_POWER_BENCH]},
+        broken: {"verify_host_benches": "oops"},
     })
-    read_heartbeat = drain_check._read_heartbeat
-
-    def raising_for_broken(path: pathlib.Path) -> dict | None:
-        if path.name == f"{broken}.json":
-            raise OSError("heartbeat unreadable")
-        return read_heartbeat(path)
-
-    monkeypatch.setattr(drain_check, "_read_heartbeat", raising_for_broken)
 
     exit_code = wdog.report()
 
