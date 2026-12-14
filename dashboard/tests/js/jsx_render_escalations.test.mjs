@@ -216,8 +216,9 @@ test("tab_escalations.jsx::EscalationSidebar shows loading… until the linked t
 
   answer(proseResponse(window, uid, { description: 'why it exists', details: '' }));
   await settle(window);
-  assert.ok(dialog.textContent.includes('why it exists'), dialog.textContent);
-  assert.equal(dialog.textContent.includes('loading…'), false, dialog.textContent);
+  const linked = oneByTestId(dialog, 'esc-linked-task').textContent;
+  assert.ok(linked.includes('why it exists'), linked);
+  assert.equal(linked.includes('loading…'), false, linked);
 });
 
 test("tab_escalations.jsx::EscalationSidebar says the linked task's description could not be fetched when its taskProse read fails", async t => {
@@ -230,6 +231,118 @@ test("tab_escalations.jsx::EscalationSidebar says the linked task's description 
   const dialog = openSidebar(harness, linkedTaskRow(undefined));
   await settle(window);
 
-  assert.ok(dialog.textContent.includes(PROSE_UNAVAILABLE), dialog.textContent);
-  assert.equal(dialog.textContent.includes('loading…'), false, dialog.textContent);
+  const linked = oneByTestId(dialog, 'esc-linked-task').textContent;
+  assert.ok(linked.includes(PROSE_UNAVAILABLE), linked);
+  assert.equal(linked.includes('loading…'), false, linked);
+});
+
+// ── The sidebar's escalation detail (data.js::ON_DEMAND_KEYS.escalationRecord) ──
+// /escalations rows carry no detail, so the drawer reads the escalation's own
+// record on demand, addressed by its queue (the ESCALATIONS subsection id,
+// which escalationsPayload makes the project) and its id. The linked-task
+// prose read above stays pending here: these assertions are scoped to the
+// Detail section, and those to the linked-task section.
+
+const RECORD_ROW_ID = `esc-${PROSE_TASK}-1`;
+const RECORD_URL = `/api/v2/dashboard/escalation/${RECORD_ROW_ID}/${PROJECT}`;
+const DETAIL_UNAVAILABLE = 'The detail of this escalation could not be fetched.';
+
+// Answers RECORD_URL with `response`, a fetch Response or a promise of one.
+// Returns every url asked for.
+function stubRecordFetch(window, response) {
+  assert.equal(
+    window.DF_DATA_LOADER.ON_DEMAND_KEYS.escalationRecord.url(
+      window.DF_DATA_LOADER.escalationAddress({ queue: PROJECT, id: RECORD_ROW_ID }),
+    ),
+    RECORD_URL,
+    "the record stub must answer the url the sidebar's address builds",
+  );
+  return stubFetch(window, { [RECORD_URL]: response });
+}
+
+function recordResponse(row, detail) {
+  return { ok: true, status: 200, json: async () => ({ ESCALATION_RECORD: { ...row, detail } }) };
+}
+
+function recordRequests(asked) {
+  return asked.filter(url => url.startsWith('/api/v2/dashboard/escalation/'));
+}
+
+test("tab_escalations.jsx::EscalationSidebar renders the escalation's detail from its escalationRecord read", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  allowAsyncAct(window);
+  const row = linkedTaskRow(undefined);
+  assert.equal('detail' in row, false, 'the row itself must carry no detail');
+  const asked = stubRecordFetch(window, recordResponse(row, 'the whole story'));
+
+  const dialog = openSidebar(harness, row);
+  await settle(window);
+
+  assert.deepEqual(recordRequests(asked), [RECORD_URL]);
+  const detail = oneByTestId(dialog, 'esc-detail').textContent;
+  assert.ok(detail.includes('the whole story'), detail);
+});
+
+test("tab_escalations.jsx::EscalationSidebar shows loading… in the Detail section until the record read answers", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  allowAsyncAct(window);
+  const row = linkedTaskRow(undefined);
+  let answer;
+  stubRecordFetch(window, new Promise(resolve => { answer = resolve; }));
+
+  const dialog = openSidebar(harness, row);
+  await settle(window);
+  assert.ok(oneByTestId(dialog, 'esc-detail').textContent.includes('loading…'));
+
+  answer(recordResponse(row, 'the whole story'));
+  await settle(window);
+  const detail = oneByTestId(dialog, 'esc-detail').textContent;
+  assert.ok(detail.includes('the whole story'), detail);
+  assert.equal(detail.includes('loading…'), false, detail);
+});
+
+test("tab_escalations.jsx::EscalationSidebar says the escalation's detail could not be fetched when its record read fails", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  allowAsyncAct(window);
+  stubRecordFetch(window, { ok: false, status: 404, json: async () => ({ error: 'escalation_not_found' }) });
+
+  const dialog = openSidebar(harness, linkedTaskRow(undefined));
+  await settle(window);
+
+  const detail = oneByTestId(dialog, 'esc-detail').textContent;
+  assert.ok(detail.includes(DETAIL_UNAVAILABLE), detail);
+  assert.equal(detail.includes('loading…'), false, detail);
+});
+
+test('tab_escalations.jsx::EscalationSidebar renders no Detail section for a record whose detail is empty', async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  allowAsyncAct(window);
+  const row = linkedTaskRow(undefined);
+  const asked = stubRecordFetch(window, recordResponse(row, ''));
+
+  const dialog = openSidebar(harness, row);
+  await settle(window);
+
+  assert.deepEqual(recordRequests(asked), [RECORD_URL]);
+  assert.equal(dialog.querySelector('[data-testid="esc-detail"]'), null);
+  assert.equal(dialog.textContent.includes(DETAIL_UNAVAILABLE), false, dialog.textContent);
+});
+
+test("tab_escalations.jsx::EscalationSidebar shows a row's folded-duplicate count in its header, and none at zero", t => {
+  const foldedHarness = openWindow(t);
+  const folded = escalationRow({
+    id: RECORD_ROW_ID, taskId: PROSE_TASK, summary: 'needs a ruling', project: PROJECT, dedupeCount: 3,
+  });
+  const foldedDialog = openSidebar(foldedHarness, folded);
+  assert.ok(oneByTestId(foldedDialog, 'esc-dedupe-count').textContent.includes('3'));
+
+  const singleHarness = openWindow(t);
+  const single = escalationRow({ id: RECORD_ROW_ID, taskId: PROSE_TASK, summary: 'needs a ruling', project: PROJECT });
+  assert.equal(single.dedupe_count, 0);
+  const singleDialog = openSidebar(singleHarness, single);
+  assert.equal(singleDialog.querySelector('[data-testid="esc-dedupe-count"]'), null);
 });
