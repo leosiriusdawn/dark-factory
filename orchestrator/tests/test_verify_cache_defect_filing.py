@@ -1031,6 +1031,28 @@ class TestCostClassCadence:
         assert len(fake.created_tasks()) == 2
 
     @pytest.mark.asyncio
+    async def test_a_superseding_ticket_still_pending_is_followed_at_the_next_attempt(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        fake.seed('done', {'x_finding_key': [_key(row)]})
+        target = fake.seed('pending', {})
+        fake.script_next_ticket(
+            _key(row), {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'combined', 'task_id': target},
+        )
+
+        with fake.serve() as server:
+            first = await self._file(server.url, [row], self._cadence_run(tmp_path, T0, 'attempt-1'))
+            second = await self._file(
+                server.url, [row], self._cadence_run(tmp_path, T0 + timedelta(hours=1), 'attempt-2'),
+            )
+
+        assert [outcome.state for outcome in first.outcomes] == [FilingState.AWAITING_TICKET]
+        [filed] = second.of(FilingState.FILED)
+        assert filed.task_id == target
+        assert _key(row) in fake.task(target)['metadata']['x_finding_key']
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.asyncio
     async def test_a_report_key_only_a_done_task_carries_stays_keyed(self, tmp_path: Path) -> None:
         fake = FakeTaskServer()
         row = _row()

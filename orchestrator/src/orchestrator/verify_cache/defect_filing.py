@@ -647,9 +647,11 @@ async def _file(
     run: FilingRun,
 ) -> tuple[Filed, RunRecord]:
     """Settle recorded tickets, submit under the cap, resolve the new tickets; the record carries the old attempt."""
-    ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed), dropped=dict(record.dropped))
-    await _resolve(server, ledger.open_tickets(), ledger, run)
     refiles_done = run.instrument.refiles_done
+    ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed, refiles_done), dropped=dict(record.dropped))
+    await _resolve(server, ledger.open_tickets(), ledger, run)
+    if refiles_done:
+        ledger.forget_filed_as_done(found)
     standing = {
         key: _standing(key, row, _keeper(found.get(key, ()), refiles_done), ledger) for key, row in keyed.items()
     }
@@ -671,12 +673,15 @@ async def _file(
 
 
 def _in_flight(
-    tickets: Mapping[str, TicketEntry], found: Mapping[str, tuple[_Carrier, ...]], keyed: Mapping[str, DefectRow],
+    tickets: Mapping[str, TicketEntry],
+    found: Mapping[str, tuple[_Carrier, ...]],
+    keyed: Mapping[str, DefectRow],
+    refiles_done: bool,
 ) -> dict[str, TicketEntry]:
-    """The recorded entries still to follow: no task carries the key, and a ticket or a row to resubmit is left."""
+    """The recorded entries still to follow: no task keeps the key, and a ticket or a row to resubmit is left."""
     return {
         key: entry for key, entry in tickets.items()
-        if key not in found and (entry.ticket is not None or key in keyed)
+        if _keeper(found.get(key, ()), refiles_done) is None and (entry.ticket is not None or key in keyed)
     }
 
 
@@ -887,6 +892,14 @@ class _Ledger:
             self.tickets[key] = settlement.entry
         if settlement.dropped is not None:
             self.dropped[key] = settlement.dropped
+
+    def forget_filed_as_done(self, found: Mapping[str, tuple[_Carrier, ...]]) -> None:
+        """Forget each key whose recorded ticket filed a task now done, so the key may be filed again."""
+        for key, settlement in list(self.settled.items()):
+            done = {carrier.task_id for carrier in found.get(key, ()) if carrier.status is TaskStatus.DONE}
+            if settlement.state is FilingState.FILED and settlement.task_id in done:
+                del self.settled[key]
+                self.tickets.pop(key, None)
 
     def open_tickets(self) -> dict[str, str]:
         return {key: entry.ticket for key, entry in self.tickets.items() if entry.ticket is not None}
