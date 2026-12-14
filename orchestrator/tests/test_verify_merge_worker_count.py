@@ -139,13 +139,21 @@ async def _test_leg_argv(
     return _inner_pytest_argv(test_cmd)
 
 
-@pytest.fixture(autouse=True)
-def _no_ambient_auto_worker_count(monkeypatch):
+@pytest.fixture
+def _only_the_case_sets_the_knob(monkeypatch, tmp_path):
+    """Neither the ambient env nor the operational yaml supplies the knob.
+
+    The settings layer deep-merges a constructor ``verify_env`` dict into the
+    yaml's, so the yaml's own ``PYTEST_XDIST_AUTO_NUM_WORKERS`` would survive
+    a case's ``verify_env={}``.
+    """
     monkeypatch.delenv(_ENV_KEY, raising=False)
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(tmp_path / 'no-such-config.yaml'))
 
 
 @pytest.mark.real_verify_admission
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('_only_the_case_sets_the_knob')
 class TestMergeReEnforcesTheKnobOverAnIniLiteral:
     async def test_merge_runs_an_ini_literal_leg_at_the_knob(self, tmp_path):
         tokens = await _test_leg_argv(

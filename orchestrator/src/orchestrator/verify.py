@@ -182,6 +182,7 @@ from orchestrator.verify_cmd import (
     cargo_scope,
     carries_defect_plugin,
     govern_cpu,
+    override_ini_literal_worker_count,
     parse_config_command,
     render,
     reproject,
@@ -2886,6 +2887,43 @@ def _with_pytest_numprocesses_str(cmd: str | None, n: str) -> str | None:
         return None
     parsed = parse_config_command(cmd)
     rewritten = apply_pytest_numprocesses(parsed, n)
+    if rewritten is parsed:
+        return cmd
+    return render(rewritten)
+
+
+_XDIST_AUTO_WORKERS_ENV = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
+
+
+def _auto_worker_count(verify_env: 'Mapping[str, str] | None') -> str | None:
+    """The positive count ``-n auto`` resolves to in a leg's own subprocess env, else None.
+
+    Resolved through ``_target_subprocess_env``, as ``_xdist_workers`` does, so
+    an ambient value counts. An unset or non-numeric value is None: the leg
+    then runs at whatever its own config names.
+    """
+    value = _target_subprocess_env(dict(verify_env) if verify_env else None).get(
+        _XDIST_AUTO_WORKERS_ENV,
+    )
+    if value is None or not value.isdecimal() or int(value) <= 0:
+        return None
+    return value
+
+
+def _with_ini_worker_override_str(
+    cmd: str | None, n: str, *, invocation_dir: Path | None,
+) -> str | None:
+    """Pin ``-n <n>`` over an ini-literal worker count in *cmd*, via VerifyCmd.
+
+    ``verify_cmd.py::override_ini_literal_worker_count`` under the addopts
+    governing *invocation_dir* (read as ``_apply_serial_form`` reads them).
+    A no-op hands back *cmd* itself, byte-identical.
+    """
+    if cmd is None:
+        return None
+    parsed = parse_config_command(cmd)
+    ini_addopts = verify_plan.governing_addopts(parsed, _worktree_reader(invocation_dir))
+    rewritten = override_ini_literal_worker_count(parsed, ini_addopts, n)
     if rewritten is parsed:
         return cmd
     return render(rewritten)
@@ -8977,6 +9015,15 @@ async def run_verification(
         pytest_n_capped = (
             slot_gated and config.verify_admission_pytest_n not in {'', 'auto'}
         )
+        # Merge keeps the verify_env worker-count knob over an ini-literal
+        # `-n` (Leo 2026-09-17, esc-5204-1), applied after the cap at both
+        # sites below. Which layer governs where: the comment block above
+        # verify_admission_pytest_n in dark-factory-orchestrator.yaml.
+        merge_worker_count = (
+            _auto_worker_count(verify_env)
+            if role == 'merge' and label is LegSlot.TEST
+            else None
+        )
         # _with_pytest_numprocesses_str identity-checks the mutation before
         # rendering (mirrors _govern_cpu_str's `governed is parsed` guard
         # below), so a no-op leaves cmd byte-identical rather than
@@ -8993,6 +9040,9 @@ async def run_verification(
         # keeps the two paths from disagreeing if either gate ever widens.
         if pytest_n_capped:
             cmd = _with_pytest_numprocesses_str(cmd, config.verify_admission_pytest_n)
+            assert cmd is not None  # None only when the input is None; guarded above
+        if merge_worker_count is not None:
+            cmd = _with_ini_worker_override_str(cmd, merge_worker_count, invocation_dir=worktree)
             assert cmd is not None  # None only when the input is None; guarded above
         # Load stamp (task 3353, ruling D17): read the xdist facts off the
         # RENDERED command — post `-n` cap, post junitxml, PRE the governance
@@ -9163,6 +9213,11 @@ async def run_verification(
                         if pytest_n_capped:
                             capped = _with_pytest_numprocesses_str(
                                 reported, config.verify_admission_pytest_n,
+                            )
+                            assert capped is not None  # None only for a None input
+                        if merge_worker_count is not None:
+                            capped = _with_ini_worker_override_str(
+                                capped, merge_worker_count, invocation_dir=segment_cwd,
                             )
                             assert capped is not None  # None only for a None input
                         # Read at the unsegmented stamp's point, post-cap and
@@ -14229,7 +14284,7 @@ def _xdist_workers(cmd: str, verify_env: 'Mapping[str, str] | None') -> dict:
     try:
         auto_num_workers = _target_subprocess_env(
             dict(verify_env) if verify_env else None,
-        ).get('PYTEST_XDIST_AUTO_NUM_WORKERS')
+        ).get(_XDIST_AUTO_WORKERS_ENV)
         parsed = parse_config_command(cmd)
         if parsed.tool is ToolKind.PYTEST and parsed.raw is None:
             n_flag = applied_worker_count(parsed.base_flags)
