@@ -44,7 +44,7 @@ from fused_memory.maintenance.overtaken_claim_alarms import (
 )
 from fused_memory.maintenance.overtaken_claim_calibration import load_calibration
 from fused_memory.maintenance.overtaken_claim_candidates import ClaimKey, ClaimKind, ClaimVerdict
-from fused_memory.maintenance.overtaken_claim_file_history import GitFileHistory
+from fused_memory.maintenance.overtaken_claim_file_history import FileHistory, GitFileHistory
 from fused_memory.maintenance.overtaken_claim_ledger import (
     LEDGER_FILENAME,
     AmendmentClaim,
@@ -74,6 +74,21 @@ SHADOW = OvertakenClaimsConfig(projects=[PROJECT])
 WRITING = OvertakenClaimsConfig(projects=[PROJECT], writes=OvertakenClaimsWrites(task_link=True))
 
 Calls = list[tuple[str, dict[str, Any]]]
+
+
+class RecordingHistory:
+    """The real git history, recording the path of each newest-commit question."""
+
+    def __init__(self) -> None:
+        self._git = GitFileHistory()
+        self.asked: list[str] = []
+
+    async def newest_commit(self, root: Path, path: str, after: datetime) -> Any:
+        self.asked.append(path)
+        return await self._git.newest_commit(root, path, after)
+
+    async def patch_since(self, root: Path, path: str, after: datetime, field_chars: int) -> str:
+        return await self._git.patch_since(root, path, after, field_chars)
 
 
 class RecordingFiler:
@@ -130,12 +145,13 @@ class Sweeper:
         filer: RecordingFiler | None = None,
         now: datetime = NOW,
         dry_run: bool = False,
+        history: FileHistory | None = None,
     ) -> SweepReport:
         return await run_sweep(
             adjudicate=configured_claim_adjudicator(config, ask=asker or ScriptedAsker()),
             server=ClaimsServer(self.harness.recording_tool_caller(self.calls)),
             census=self.harness.census(),
-            history=GitFileHistory(),
+            history=history or GitFileHistory(),
             ledger=self.ledger,
             calibration_records=() if calibration is None else load_calibration(calibration),
             settings=SweepSettings.from_config(
@@ -313,6 +329,17 @@ class TestFileMarker:
 
         await sweeper.run(asker=asker, now=NOW + timedelta(days=2))
         assert len(asker.items) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_marker_that_cannot_be_due_asks_git_nothing(self, harness, sweeper):
+        harness.seed_note(FILE_TEXT, [{'kind': 'file', 'path': PATH}], created_at=T0)
+        harness.commit(PATH, 'v2 header\n', T0 + timedelta(days=3))
+        await sweeper.run()
+        history = RecordingHistory()
+
+        await sweeper.run(history=history, now=NOW + timedelta(days=1))
+
+        assert history.asked == []
 
 
 class TestStorm:

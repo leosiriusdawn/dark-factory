@@ -29,6 +29,7 @@ from fused_memory.maintenance.overtaken_claim_candidates import (
     cap_oldest_first,
     file_claims,
     file_marker_due,
+    file_marker_may_be_due,
     task_claims,
     task_link_due,
 )
@@ -248,6 +249,17 @@ class TestFileMarkerDue:
             newest=new_commit, prior=prior,
             now=JUDGED_AT + timedelta(days=30), rejudge_after_days=30,
         )
+
+    def test_whether_any_commit_could_make_it_due(self):
+        def may_be_due(prior: PriorJudgment | None, days_after_judged: int) -> bool:
+            return file_marker_may_be_due(
+                prior=prior, now=JUDGED_AT + timedelta(days=days_after_judged), rejudge_after_days=30,
+            )
+
+        assert may_be_due(None, 0)
+        assert not may_be_due(_prior(ClaimVerdict.OVERTAKEN, seen='a1'), 365)
+        assert not may_be_due(_prior(ClaimVerdict.HOLDS, seen='a1'), 29)
+        assert may_be_due(_prior(ClaimVerdict.UNCLEAR, seen='a1'), 30)
 
 
 class TestCapOldestFirst:

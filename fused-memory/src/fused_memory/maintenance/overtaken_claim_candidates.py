@@ -169,6 +169,18 @@ def task_link_due(
     return last_unfinished_at is not None and last_unfinished_at > prior.judged_at
 
 
+def file_marker_may_be_due(
+    *, prior: PriorJudgment | None, now: datetime, rejudge_after_days: int,
+) -> bool:
+    """Whether some commit could make the marker due: never after ``overtaken``, and
+    after ``holds`` or ``unclear`` only once *rejudge_after_days* have passed."""
+    if prior is None:
+        return True
+    if prior.verdict is ClaimVerdict.OVERTAKEN:
+        return False
+    return now - prior.judged_at >= timedelta(days=rejudge_after_days)
+
+
 def file_marker_due(
     *,
     newest: CommitSighting | None,
@@ -183,12 +195,9 @@ def file_marker_due(
     """
     if newest is None:
         return False
-    if prior is None:
-        return True
-    if prior.verdict is ClaimVerdict.OVERTAKEN:
+    if not file_marker_may_be_due(prior=prior, now=now, rejudge_after_days=rejudge_after_days):
         return False
-    waited = now - prior.judged_at >= timedelta(days=rejudge_after_days)
-    return newest.sha != prior.seen and waited
+    return prior is None or newest.sha != prior.seen
 
 
 @dataclass(frozen=True)

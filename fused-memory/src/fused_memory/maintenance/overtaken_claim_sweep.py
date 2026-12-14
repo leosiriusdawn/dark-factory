@@ -68,6 +68,7 @@ from fused_memory.maintenance.overtaken_claim_candidates import (
     cap_oldest_first,
     file_claims,
     file_marker_due,
+    file_marker_may_be_due,
     task_claims,
     task_link_due,
 )
@@ -450,13 +451,15 @@ def _due_task(run: _Run, claim: TaskClaim, view: TaskFactsView | None) -> _DueTa
 
 
 async def _due_file(run: _Run, claim: FileClaim, root: Path) -> _DueFile | None:
+    """The claim, if due; git is asked only when some commit could make it so."""
+    prior = run.ledger.latest_verdict(claim.key)
+    rejudge_after_days = run.settings.rejudge_after_days
+    if not file_marker_may_be_due(prior=prior, now=run.now, rejudge_after_days=rejudge_after_days):
+        return None
     after = claim.note.created_at
     newest = await run.history.newest_commit(root, claim.path, after)
     if newest is None or not file_marker_due(
-        newest=newest,
-        prior=run.ledger.latest_verdict(claim.key),
-        now=run.now,
-        rejudge_after_days=run.settings.rejudge_after_days,
+        newest=newest, prior=prior, now=run.now, rejudge_after_days=rejudge_after_days,
     ):
         return None
     return _DueFile(claim=claim, seen=JudgedCommit(project_root=root, after=after, sha=newest.sha))
