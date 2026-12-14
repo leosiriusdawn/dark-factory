@@ -2716,6 +2716,7 @@
     "orchestrator/tests/test_session_resume_integration_gate.py": {"patch_targets": [], "private_reads": 114},
     "orchestrator/tests/test_shadow_live_boundary.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_shadow_wiring.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_shared_scenes.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_spec_lane_audit.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_spec_lane_cancellation.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_spec_lane_lock_timeout.py": {"patch_targets": [], "private_reads": 0},
