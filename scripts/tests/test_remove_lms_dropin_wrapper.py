@@ -1359,6 +1359,20 @@ def _write_fake_systemctl(bin_dir: Path, body: str) -> Path:
     return shim
 
 
+def _redirected_home_env(tmp_path: Path) -> dict[str, str]:
+    """HOME and XDG_CONFIG_HOME at fresh empty dirs under *tmp_path*.
+
+    The .sh must read neither.  Redirecting both keeps a regression to
+    `${XDG_CONFIG_HOME:-$HOME/.config}` from writing throwaway units into the
+    session's real config dir, and leaves the dirs empty for a caller to check.
+    """
+    home = tmp_path / "home"
+    cfg = tmp_path / "config"
+    home.mkdir()
+    cfg.mkdir()
+    return {"HOME": str(home), "XDG_CONFIG_HOME": str(cfg)}
+
+
 def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     """The LMS_SELFTEST_TEMPLATE seam must actually REACH the .sh's paths.
 
@@ -1381,7 +1395,7 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     left this test green, left test_shell_selftest_passes green solo (the .sh
     would just fall back to the shared default), and re-opened the measured
     collision in the fleet.  ``extra_env`` therefore varies only the
-    environment AROUND the seam -- the unit dir and PATH -- and _run_selftest
+    environment AROUND the seam -- the unit dir, HOME and PATH -- and _run_selftest
     rejects any attempt to pass the seam variable itself.
 
     HOW, without systemd and without touching the real unit dir.  The seam is
@@ -1392,6 +1406,8 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     blocked path -- which contains our unique template -- to stderr.  If the
     seam were dropped, the .sh would build that path from the default template
     instead, find nothing in its way, and never mention our name at all.
+    HOME and XDG_CONFIG_HOME are redirected at empty dirs that must stay
+    empty, which pins the unit dir to the runtime dir the manager reads.
 
     Asserted on the template NAME in stderr, not on the exit code: BOTH cases
     exit non-zero (a dropped seam would proceed and then fail its
@@ -1414,9 +1430,12 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     blocker = unit_dir / f"{template}.service.d"
     blocker.write_text("")
 
+    home_env = _redirected_home_env(tmp_path)
+
     result = _run_selftest(
         template,
         extra_env={
+            **home_env,
             "XDG_RUNTIME_DIR": str(tmp_path),
             "PATH": os.pathsep.join([str(fake_bin), os.environ.get("PATH", "")]),
         },
@@ -1428,56 +1447,20 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
 
     detail = _selftest_detail(result, template)
     assert template in result.stderr, (
-        f"{SELFTEST_SH.name} never named the template it was handed, so "
-        "LMS_SELFTEST_TEMPLATE did not reach its UNIT/DROPIN_DIR paths.  The .sh "
-        "has silently fallen back to the shared default 'lms-dropin-selftest@', "
-        "which is NOT safe to run concurrently.  Check that line still reads "
-        'TEMPLATE="${LMS_SELFTEST_TEMPLATE:-lms-dropin-selftest@}".' + detail
+        f"{SELFTEST_SH.name} never refused its mkdir at {blocker}.  Either "
+        "LMS_SELFTEST_TEMPLATE did not reach its UNIT/DROPIN_DIR paths, so the .sh "
+        "fell back to the shared default 'lms-dropin-selftest@', which is NOT safe "
+        "to run concurrently -- check that line still reads "
+        'TEMPLATE="${LMS_SELFTEST_TEMPLATE:-lms-dropin-selftest@}" -- or its '
+        "UNIT_DIR no longer resolves to $XDG_RUNTIME_DIR/systemd/user, the dir the "
+        "systemd --user manager reads." + detail
     )
     # The blocker is still a regular file: the run aborted AT the mkdir rather
     # than somehow proceeding past it, so the stderr above is the mkdir refusal
     # and not an unrelated message that happened to quote the template.
     assert blocker.is_file(), f"expected the planted blocker to survive.{detail}"
-
-
-def test_selftest_installs_its_fixture_under_the_runtime_unit_dir(tmp_path: Path) -> None:
-    """The .sh must install its fixture under $XDG_RUNTIME_DIR/systemd/user.
-
-    The systemd --user manager reads that dir from its own environment.  A
-    test's HOME/XDG_CONFIG_HOME may be a masked dir (DF_TEST_EMPTY_HOME) the
-    manager never reads, so a fixture installed there is invisible to it.
-    """
-    fake_bin = tmp_path / "bin"
-    _write_fake_systemctl(fake_bin, "exit 0\n")
-    home = tmp_path / "home"
-    home.mkdir()
-    cfg = tmp_path / "config"
-    cfg.mkdir()
-    run = tmp_path / "run"
-    template = _unique_template()
-    blocker = run / "systemd" / "user" / f"{template}.service.d"
-    blocker.parent.mkdir(parents=True)
-    blocker.write_text("")
-
-    result = _run_selftest(
-        template,
-        extra_env={
-            "HOME": str(home),
-            "XDG_CONFIG_HOME": str(cfg),
-            "XDG_RUNTIME_DIR": str(run),
-            "PATH": os.pathsep.join([str(fake_bin), os.environ.get("PATH", "")]),
-        },
-        timeout=60,
-    )
-
-    detail = _selftest_detail(result, template)
-    assert template in result.stderr, (
-        f"{SELFTEST_SH.name} did not refuse its mkdir at {blocker}, so it did not "
-        "install its fixture under $XDG_RUNTIME_DIR/systemd/user." + detail
-    )
-    assert blocker.is_file(), f"expected the planted blocker to survive.{detail}"
-    assert list(home.iterdir()) == [], f"the .sh wrote into HOME.{detail}"
-    assert list(cfg.iterdir()) == [], f"the .sh wrote into XDG_CONFIG_HOME.{detail}"
+    for name, path in home_env.items():
+        assert list(Path(path).iterdir()) == [], f"the .sh wrote into {name}.{detail}"
 
 
 @pytest.mark.host
@@ -1559,6 +1542,7 @@ def _run_selftest_with_failing_script_reload(
     return _run_selftest(
         template,
         extra_env={
+            **_redirected_home_env(tmp_path),
             "XDG_RUNTIME_DIR": str(tmp_path),
             "PATH": os.pathsep.join([str(fake_bin), os.environ.get("PATH", "")]),
             "LMS_UNIT_TEMPLATE": "",  # only the .sh's own prefix may arm the fake
