@@ -16,6 +16,7 @@ __all__ = [
     'MARKUP_GUARD_JOURNAL_RELPATH',
     'USAGE_ACCOUNTS_FILE_ENV',
     'USAGE_ACCOUNTS_RELPATH',
+    'VERIFY_LOGS_RELPATH',
     'CheckoutRootError',
     'StrPath',
     'agent_transcripts_dir',
@@ -48,6 +49,7 @@ MARKUP_GUARD_JOURNAL_RELPATH = 'data/orchestrator/markup-guard'
 KNOWN_PROJECT_ROOTS_ENV = 'DASHBOARD_KNOWN_PROJECT_ROOTS'
 USAGE_ACCOUNTS_RELPATH = 'config/usage-accounts.yaml'
 USAGE_ACCOUNTS_FILE_ENV = 'USAGE_ACCOUNTS_FILE'
+VERIFY_LOGS_RELPATH = 'data/verify-logs'
 
 StrPath = str | os.PathLike[str]
 
@@ -74,7 +76,7 @@ def markup_guard_journal_dir(root: StrPath) -> Path:
 
 
 def verify_logs_dir(root: StrPath) -> Path:
-    return Path(root) / 'data' / 'verify-logs'
+    return Path(root) / VERIFY_LOGS_RELPATH
 
 
 def runs_db(root: StrPath) -> Path:
