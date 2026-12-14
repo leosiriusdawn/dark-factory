@@ -23,8 +23,15 @@ from _warm_lane_scenes import (
     LOGGING_SEED_STUB,
     SEED_CALLS_LOG,
     WARM_SCRIPTS_SCENE,
+    HeldLane,
+    HeldLaneFacts,
     build_warm_base,
+    build_warm_scripts,
     commit_all,
+    copy_held_lane,
+    hold_lane,
+    holding,
+    warm_pool_config,
     write_warm_lane_scripts,
 )
 
@@ -552,21 +559,10 @@ def wl_scripts_repo(tmp_path: Path) -> Path:
     return copy_scene(tmp_path / 'repo', WARM_SCRIPTS_SCENE).root
 
 
-def _pool_on_config() -> GitConfig:
-    return GitConfig(
-        main_branch='main',
-        branch_prefix='task/',
-        remote='origin',
-        worktree_dir='.worktrees',
-        push_after_advance=False,
-        warm_lane_pool=True,
-    )
-
-
 @pytest.fixture
 def wl_git_config_on() -> GitConfig:
     """GitConfig with warm_lane_pool=True."""
-    return _pool_on_config()
+    return warm_pool_config()
 
 
 @pytest.fixture
@@ -1934,20 +1930,6 @@ class CommitPairFacts:
     sha_b: str
 
 
-@dataclasses.dataclass(frozen=True)
-class HeldLaneFacts:
-    sha_a: str
-    sha_b: str
-    lane: str
-
-
-class HeldLane(NamedTuple):
-    repo: Path
-    sha_a: str
-    sha_b: str
-    lane: Path
-
-
 class ReuseRepo(NamedTuple):
     repo: Path
     sha_a: str
@@ -1979,28 +1961,26 @@ async def _reuse_commits(root: Path) -> CommitPairFacts:
     return CommitPairFacts(sha_a=sha_a, sha_b=await commit_all(root, 'advance main'))
 
 
-async def _hold_lane_for_a(root: Path, commits: CommitPairFacts, *, release: bool) -> HeldLaneFacts:
-    git_ops = GitOps(_pool_on_config(), root, warm_lane_pool_size=1)
-    info = await git_ops.acquire_warm_lane('task-A', commits.sha_a)
-    assert isinstance(info, WorktreeInfo), f'prerequisite: create-once acquire must succeed, got {info!r}'
-    if release:
-        assert git_ops.warm_lane_pool is not None
-        await git_ops.warm_lane_pool.release(info.path)
-    return HeldLaneFacts(
-        sha_a=commits.sha_a, sha_b=commits.sha_b, lane=str(info.path.relative_to(root)),
-    )
-
-
 async def _build_released_a(root: Path) -> HeldLaneFacts:
-    return await _hold_lane_for_a(root, await _reset_commits(root), release=True)
+    commits = await _reset_commits(root)
+    return await hold_lane(root, 'task-A', commits.sha_a, commits.sha_b, release=True)
 
 
 async def _build_reuse_held_a(root: Path) -> HeldLaneFacts:
-    return await _hold_lane_for_a(root, await _reuse_commits(root), release=False)
+    commits = await _reuse_commits(root)
+    return await hold_lane(root, 'task-A', commits.sha_a, commits.sha_b)
+
+
+async def _build_scripts_held_a(root: Path) -> HeldLaneFacts:
+    head = (await build_warm_scripts(root)).head
+    return await hold_lane(root, 'task-A', head, head)
 
 
 RELEASED_A_SCENE = GitScene(
     name='warm-lane-released-a', build=_build_released_a, facts=HeldLaneFacts,
+)
+SCRIPTS_HELD_A_SCENE = GitScene(
+    name='warm-lane-scripts-held-a', build=_build_scripts_held_a, facts=HeldLaneFacts,
 )
 REUSE_SCENE = GitScene(name='warm-lane-reuse', build=_reuse_commits, facts=CommitPairFacts)
 REUSE_HELD_A_SCENE = GitScene(
@@ -2008,22 +1988,22 @@ REUSE_HELD_A_SCENE = GitScene(
 )
 
 
-def _held_lane(dest: Path, scene: GitScene[HeldLaneFacts]) -> HeldLane:
-    copy = copy_scene(dest, scene)
-    facts = copy.facts
-    return HeldLane(copy.root, facts.sha_a, facts.sha_b, copy.root / facts.lane)
-
-
 @pytest.fixture
 def released_lane(tmp_path: Path) -> HeldLane:
-    """_lane-0 acquired by task-A at commit A, then released FREE (pool-level)."""
-    return _held_lane(tmp_path / 'repo', RELEASED_A_SCENE)
+    """_lane-0 acquired by task-A at commit A, then released FREE (pool-level); main is at B."""
+    return copy_held_lane(tmp_path / 'repo', RELEASED_A_SCENE)
 
 
 @pytest.fixture
 def reuse_held_lane(tmp_path: Path) -> HeldLane:
-    """The reuse repo with _lane-0 still held by task-A at commit A; sha_b is main's tip."""
-    return _held_lane(tmp_path / 'repo', REUSE_HELD_A_SCENE)
+    """The reuse repo with _lane-0 still held by task-A at commit A; main has advanced."""
+    return copy_held_lane(tmp_path / 'repo', REUSE_HELD_A_SCENE)
+
+
+@pytest.fixture
+def scripts_held_lane(tmp_path: Path) -> HeldLane:
+    """wl_scripts_repo with _lane-0 held by task-A at main's tip."""
+    return copy_held_lane(tmp_path / 'repo', SCRIPTS_HELD_A_SCENE)
 
 
 @pytest.fixture
@@ -2517,63 +2497,40 @@ def _read_thin_warm_lane_call_log(repo: Path) -> list[str]:
 class TestReleaseWarmLane:
     """release_warm_lane: FREE pool, delete branch, retain worktree + target/."""
 
-    async def _acquire_lane_a(
-        self, repo: Path, config: GitConfig,
-    ) -> tuple[GitOps, WorktreeInfo]:
-        """Acquire _lane-0 for task-A; return (git_ops, info)."""
-        scripts_dir = repo / 'scripts'
-        scripts_dir.mkdir(parents=True, exist_ok=True)
-        seed_script = scripts_dir / 'seed-warm-lane.sh'
-        seed_script.write_text(
-            '#!/usr/bin/env bash\nmkdir -p "$2/target"\necho seeded > "$2/target/seeded.bin"\n'
-        )
-        seed_script.chmod(0o755)
-        debug_script = scripts_dir / 'setup-worktree-debug-port.sh'
-        debug_script.write_text('#!/usr/bin/env bash\necho 39411\n')
-        debug_script.chmod(0o755)
-        await _run(['git', 'add', '-A'], cwd=repo)
-        await _run(['git', 'commit', '-m', 'add scripts'], cwd=repo)
-
-        git_ops = GitOps(config, repo, warm_lane_pool_size=1)
-        _, start_ref, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
-        start_ref = start_ref.strip()
-
-        info = await git_ops.acquire_warm_lane('task-A', start_ref)
-        assert isinstance(info, WorktreeInfo)
-        return git_ops, info
-
     async def test_release_marks_pool_free(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """After release_warm_lane, pool state for _lane-0 is FREE."""
         from orchestrator.warm_lane_pool import LaneState
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_on)
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
+        lane = scripts_held_lane.lane
         assert git_ops.warm_lane_pool is not None
-        assert git_ops.warm_lane_pool.state(info.path) == LaneState.ASSIGNED
+        assert git_ops.warm_lane_pool.state(lane) == LaneState.ASSIGNED
 
-        await git_ops.release_warm_lane(info.path, 'task-A')
+        await git_ops.release_warm_lane(lane, 'task-A')
 
-        assert git_ops.warm_lane_pool.state(info.path) == LaneState.FREE
+        assert git_ops.warm_lane_pool.state(lane) == LaneState.FREE
 
     async def test_release_deletes_task_branch(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """Branch task/task-A is deleted after release."""
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_on)
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
+        repo, lane = scripts_held_lane.repo, scripts_held_lane.lane
 
-        await git_ops.release_warm_lane(info.path, 'task-A')
+        await git_ops.release_warm_lane(lane, 'task-A')
 
         rc, _, _ = await _run(
-            ['git', 'rev-parse', '--verify', 'task/task-A'], cwd=wl_git_repo,
+            ['git', 'rev-parse', '--verify', 'task/task-A'], cwd=repo,
         )
         assert rc != 0, 'Branch task/task-A should be deleted after release'
 
     async def test_release_lane_remains_registered(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """_lane-0 is still a registered git worktree after release."""
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_on)
-        lane = info.path
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
+        lane = scripts_held_lane.lane
 
         await git_ops.release_warm_lane(lane, 'task-A')
 
@@ -2582,7 +2539,7 @@ class TestReleaseWarmLane:
         )
 
     async def test_release_retains_target_dir(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """target/ is NOT deleted by release (incidental; next acquire re-seeds).
 
@@ -2592,42 +2549,43 @@ class TestReleaseWarmLane:
         released lane's target/ drift is irrelevant.  This test is a regression
         guard: release must not actively delete target/.
         """
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_on)
-        target_file = info.path / 'target' / 'seeded.bin'
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
+        lane = scripts_held_lane.lane
+        target_file = lane / 'target' / 'seeded.bin'
         assert target_file.exists(), 'prerequisite: seed.bin should exist after acquire'
-
-        await git_ops.release_warm_lane(info.path, 'task-A')
-
-        assert (info.path / 'target').exists(), 'target/ must not be deleted by release'
-        assert target_file.exists(), 'target/seeded.bin must not be deleted by release'
-
-    async def test_release_makes_lane_reacquirable(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
-    ):
-        """After release, _lane-0 can be acquired again."""
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_on)
-        lane = info.path
 
         await git_ops.release_warm_lane(lane, 'task-A')
 
-        _, start_ref, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wl_git_repo)
+        assert (lane / 'target').exists(), 'target/ must not be deleted by release'
+        assert target_file.exists(), 'target/seeded.bin must not be deleted by release'
+
+    async def test_release_makes_lane_reacquirable(
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
+    ):
+        """After release, _lane-0 can be acquired again."""
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
+        repo, lane = scripts_held_lane.repo, scripts_held_lane.lane
+
+        await git_ops.release_warm_lane(lane, 'task-A')
+
+        _, start_ref, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
         info2 = await git_ops.acquire_warm_lane('task-C', start_ref.strip())
         assert isinstance(info2, WorktreeInfo)
         assert info2.path == lane
 
     async def test_release_idempotent_when_already_free(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """Calling release_warm_lane on a FREE lane does not raise."""
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_on)
-        lane = info.path
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
+        lane = scripts_held_lane.lane
 
         await git_ops.release_warm_lane(lane, 'task-A')
         # Second call — pool thinks it's FREE, method must not raise
         await git_ops.release_warm_lane(lane, 'task-A')  # must not raise
 
     async def test_release_thin_invokes_stub_and_removes_target(
-        self, wl_git_repo: Path, wl_git_config_thin_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_thin_on: GitConfig,
     ):
         """warm_lane_release_thin=True: after release, the thin stub was
         invoked with the released lane path and target/ is removed; pool
@@ -2635,81 +2593,85 @@ class TestReleaseWarmLane:
         AFTER the ASSIGNED→FREE flip — §9.5 η)."""
         from orchestrator.warm_lane_pool import LaneState
 
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_thin_on)
-        _write_thin_warm_lane_stub(wl_git_repo / 'scripts')
-        target_file = info.path / 'target' / 'seeded.bin'
+        git_ops = holding(wl_git_config_thin_on, scripts_held_lane, 'task-A')
+        repo, lane = scripts_held_lane.repo, scripts_held_lane.lane
+        _write_thin_warm_lane_stub(repo / 'scripts')
+        target_file = lane / 'target' / 'seeded.bin'
         assert target_file.exists(), 'prerequisite: seed.bin should exist after acquire'
 
-        await git_ops.release_warm_lane(info.path, 'task-A')
+        await git_ops.release_warm_lane(lane, 'task-A')
 
         assert git_ops.warm_lane_pool is not None
-        assert git_ops.warm_lane_pool.state(info.path) == LaneState.FREE
-        assert await git_ops._is_registered_worktree(info.path), (
+        assert git_ops.warm_lane_pool.state(lane) == LaneState.FREE
+        assert await git_ops._is_registered_worktree(lane), (
             'lane must remain a registered worktree after release-thin'
         )
-        call_log = _read_thin_warm_lane_call_log(wl_git_repo)
-        assert call_log == [str(info.path)], (
+        call_log = _read_thin_warm_lane_call_log(repo)
+        assert call_log == [str(lane)], (
             f'thin stub must be invoked once with the released lane path; got {call_log!r}'
         )
-        assert not (info.path / 'target').exists(), 'target/ must be thinned after release'
+        assert not (lane / 'target').exists(), 'target/ must be thinned after release'
 
     async def test_release_thin_b9_next_acquire_reseeds_warm(
-        self, wl_git_repo: Path, wl_git_config_thin_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_thin_on: GitConfig,
     ):
         """B9: after a knob-True release thins target/, the next acquire
         re-seeds target/ (present again) — net warmth unchanged (D10)."""
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_thin_on)
-        _write_thin_warm_lane_stub(wl_git_repo / 'scripts')
+        git_ops = holding(wl_git_config_thin_on, scripts_held_lane, 'task-A')
+        repo, lane = scripts_held_lane.repo, scripts_held_lane.lane
+        _write_thin_warm_lane_stub(repo / 'scripts')
 
-        await git_ops.release_warm_lane(info.path, 'task-A')
-        assert not (info.path / 'target').exists(), (
+        await git_ops.release_warm_lane(lane, 'task-A')
+        assert not (lane / 'target').exists(), (
             'prerequisite: target/ must be thinned by release before re-acquire'
         )
 
-        _, start_ref, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wl_git_repo)
+        _, start_ref, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
         info2 = await git_ops.acquire_warm_lane('task-C', start_ref.strip())
 
         assert isinstance(info2, WorktreeInfo)
-        assert info2.path == info.path
+        assert info2.path == lane
         assert (info2.path / 'target' / 'seeded.bin').exists(), (
             're-acquire must re-seed target/ warm even though release thinned '
             'it (D10 — net warmth unchanged)'
         )
 
     async def test_release_thin_knob_off_stub_not_invoked(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """Default warm_lane_release_thin=False: byte-identical baseline —
         the thin stub (even if present) is never invoked and target/ is
         retained (matches test_release_retains_target_dir)."""
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_on)
-        _write_thin_warm_lane_stub(wl_git_repo / 'scripts')
-        target_file = info.path / 'target' / 'seeded.bin'
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
+        repo, lane = scripts_held_lane.repo, scripts_held_lane.lane
+        _write_thin_warm_lane_stub(repo / 'scripts')
+        target_file = lane / 'target' / 'seeded.bin'
 
-        await git_ops.release_warm_lane(info.path, 'task-A')
+        await git_ops.release_warm_lane(lane, 'task-A')
 
-        assert _read_thin_warm_lane_call_log(wl_git_repo) == [], (
+        assert _read_thin_warm_lane_call_log(repo) == [], (
             'thin stub must NOT be invoked when warm_lane_release_thin is False (default)'
         )
         assert target_file.exists(), 'target/ must be retained when the knob is off'
 
     @pytest.mark.parametrize('stub_rc', [1, 75])
     async def test_release_thin_never_raises_on_guard_refusal(
-        self, wl_git_repo: Path, wl_git_config_thin_on: GitConfig, stub_rc: int,
+        self, scripts_held_lane: HeldLane, wl_git_config_thin_on: GitConfig, stub_rc: int,
     ):
         """inv.11: a guard refusal (1) or EX_TEMPFAIL (75) from the thin
         script must never raise out of release_warm_lane; pool state is
         still FREE."""
         from orchestrator.warm_lane_pool import LaneState
 
-        git_ops, info = await self._acquire_lane_a(wl_git_repo, wl_git_config_thin_on)
-        _write_thin_warm_lane_stub(wl_git_repo / 'scripts')
-        _set_thin_warm_lane_exit(wl_git_repo, stub_rc)
+        git_ops = holding(wl_git_config_thin_on, scripts_held_lane, 'task-A')
+        repo, lane = scripts_held_lane.repo, scripts_held_lane.lane
+        _write_thin_warm_lane_stub(repo / 'scripts')
+        _set_thin_warm_lane_exit(repo, stub_rc)
 
-        await git_ops.release_warm_lane(info.path, 'task-A')  # must not raise
+        await git_ops.release_warm_lane(lane, 'task-A')  # must not raise
 
         assert git_ops.warm_lane_pool is not None
-        assert git_ops.warm_lane_pool.state(info.path) == LaneState.FREE
+        assert git_ops.warm_lane_pool.state(lane) == LaneState.FREE
 
 
 # ===========================================================================
@@ -2727,21 +2689,19 @@ class TestAcquireWarmLaneReuse:
     """acquire_warm_lane REUSE path: live-requeue of same branch without releasing."""
 
     async def test_reuse_returns_not_none(
-        self, reuse_repo: ReuseRepo, wl_git_config_on: GitConfig,
+        self, reuse_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """Second acquire_warm_lane('A') without release returns info2 (not None)."""
-        repo, sha_a, sha_main, _marker = reuse_repo
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        repo, sha_a, sha_main, lane1 = reuse_held_lane
+        git_ops = holding(wl_git_config_on, reuse_held_lane, 'task-A')
 
-        info1 = await git_ops.acquire_warm_lane('task-A', sha_a)
-        assert isinstance(info1, WorktreeInfo)
 
         # Simulate agent work: WIP on a tracked file + .task/plan.json + target/
-        (info1.path / 'task_work.txt').write_text('WIP changes\n')
-        (info1.path / '.task').mkdir(exist_ok=True)
-        (info1.path / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
-        (info1.path / 'target').mkdir(exist_ok=True)
-        (info1.path / 'target' / 'cache.bin').write_bytes(b'\xca\xfe' * 64)
+        (lane1 / 'task_work.txt').write_text('WIP changes\n')
+        (lane1 / '.task').mkdir(exist_ok=True)
+        (lane1 / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
+        (lane1 / 'target').mkdir(exist_ok=True)
+        (lane1 / 'target' / 'cache.bin').write_bytes(b'\xca\xfe' * 64)
 
         # WITHOUT releasing, requeue the same task onto new main
         info2 = await git_ops.acquire_warm_lane('task-A', sha_main)
@@ -2750,37 +2710,33 @@ class TestAcquireWarmLaneReuse:
         assert isinstance(info2, WorktreeInfo)
 
     async def test_reuse_same_lane_path(
-        self, reuse_repo: ReuseRepo, wl_git_config_on: GitConfig,
+        self, reuse_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """Re-acquired lane is the SAME _lane-0 — no new lane consumed."""
-        repo, sha_a, sha_main, _marker = reuse_repo
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        repo, sha_a, sha_main, lane1 = reuse_held_lane
+        git_ops = holding(wl_git_config_on, reuse_held_lane, 'task-A')
 
-        info1 = await git_ops.acquire_warm_lane('task-A', sha_a)
-        assert isinstance(info1, WorktreeInfo)
-        (info1.path / 'task_work.txt').write_text('WIP\n')
-        (info1.path / '.task').mkdir(exist_ok=True)
-        (info1.path / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
+        (lane1 / 'task_work.txt').write_text('WIP\n')
+        (lane1 / '.task').mkdir(exist_ok=True)
+        (lane1 / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
 
         info2 = await git_ops.acquire_warm_lane('task-A', sha_main)
         assert isinstance(info2, WorktreeInfo)
-        assert info2.path == info1.path
+        assert info2.path == lane1
 
     async def test_reuse_preserves_task_plan_json(
-        self, reuse_repo: ReuseRepo, wl_git_config_on: GitConfig,
+        self, reuse_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """Re-acquired lane still has .task/plan.json with task_id 'task-A'."""
         import json
-        repo, sha_a, sha_main, _marker = reuse_repo
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        repo, sha_a, sha_main, lane1 = reuse_held_lane
+        git_ops = holding(wl_git_config_on, reuse_held_lane, 'task-A')
 
-        info1 = await git_ops.acquire_warm_lane('task-A', sha_a)
-        assert isinstance(info1, WorktreeInfo)
         # Write .task/plan.json (gitignored by .task/.gitignore set up by acquire)
-        (info1.path / '.task').mkdir(exist_ok=True)
-        plan_file = info1.path / '.task' / 'plan.json'
+        (lane1 / '.task').mkdir(exist_ok=True)
+        plan_file = lane1 / '.task' / 'plan.json'
         plan_file.write_text('{"task_id": "task-A", "title": "my task"}')
-        (info1.path / 'task_work.txt').write_text('WIP\n')
+        (lane1 / 'task_work.txt').write_text('WIP\n')
 
         info2 = await git_ops.acquire_warm_lane('task-A', sha_main)
         assert isinstance(info2, WorktreeInfo)
@@ -2792,18 +2748,16 @@ class TestAcquireWarmLaneReuse:
         )
 
     async def test_reuse_wip_committed_and_rebased(
-        self, reuse_repo: ReuseRepo, wl_git_config_on: GitConfig,
+        self, reuse_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """WIP commit exists on task/task-A and sha_main is now an ancestor of HEAD."""
-        repo, sha_a, sha_main, _marker = reuse_repo
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        repo, sha_a, sha_main, lane1 = reuse_held_lane
+        git_ops = holding(wl_git_config_on, reuse_held_lane, 'task-A')
 
-        info1 = await git_ops.acquire_warm_lane('task-A', sha_a)
-        assert isinstance(info1, WorktreeInfo)
         # Staged WIP on tracked file
-        (info1.path / 'task_work.txt').write_text('WIP changes\n')
-        (info1.path / '.task').mkdir(exist_ok=True)
-        (info1.path / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
+        (lane1 / 'task_work.txt').write_text('WIP changes\n')
+        (lane1 / '.task').mkdir(exist_ok=True)
+        (lane1 / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
 
         info2 = await git_ops.acquire_warm_lane('task-A', sha_main)
         assert isinstance(info2, WorktreeInfo)
@@ -2831,20 +2785,18 @@ class TestAcquireWarmLaneReuse:
         )
 
     async def test_reuse_retains_target_cache(
-        self, reuse_repo: ReuseRepo, wl_git_config_on: GitConfig,
+        self, reuse_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """target/cache.bin is retained (warmth) after reuse."""
-        repo, sha_a, sha_main, _marker = reuse_repo
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        repo, sha_a, sha_main, lane1 = reuse_held_lane
+        git_ops = holding(wl_git_config_on, reuse_held_lane, 'task-A')
 
-        info1 = await git_ops.acquire_warm_lane('task-A', sha_a)
-        assert isinstance(info1, WorktreeInfo)
-        cache_file = info1.path / 'target' / 'cache.bin'
+        cache_file = lane1 / 'target' / 'cache.bin'
         cache_file.parent.mkdir(exist_ok=True)
         cache_file.write_bytes(b'\xca\xfe' * 64)
-        (info1.path / 'task_work.txt').write_text('WIP\n')
-        (info1.path / '.task').mkdir(exist_ok=True)
-        (info1.path / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
+        (lane1 / 'task_work.txt').write_text('WIP\n')
+        (lane1 / '.task').mkdir(exist_ok=True)
+        (lane1 / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
 
         info2 = await git_ops.acquire_warm_lane('task-A', sha_main)
         assert isinstance(info2, WorktreeInfo)
@@ -2852,19 +2804,18 @@ class TestAcquireWarmLaneReuse:
         assert cache_file.exists(), 'target/cache.bin must be retained on reuse'
 
     async def test_reuse_no_reseed(
-        self, reuse_repo: ReuseRepo, wl_git_config_on: GitConfig,
+        self, reuse_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """seed-warm-lane.sh is NOT re-invoked on the reuse path."""
-        repo, sha_a, sha_main, seed_marker = reuse_repo
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        repo, sha_a, sha_main, lane1 = reuse_held_lane
+        seed_marker = repo / SEED_CALLS_LOG
+        git_ops = holding(wl_git_config_on, reuse_held_lane, 'task-A')
 
-        info1 = await git_ops.acquire_warm_lane('task-A', sha_a)
-        assert isinstance(info1, WorktreeInfo)
         calls_after_first = seed_marker.read_text() if seed_marker.exists() else ''
 
-        (info1.path / 'task_work.txt').write_text('WIP\n')
-        (info1.path / '.task').mkdir(exist_ok=True)
-        (info1.path / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
+        (lane1 / 'task_work.txt').write_text('WIP\n')
+        (lane1 / '.task').mkdir(exist_ok=True)
+        (lane1 / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
 
         info2 = await git_ops.acquire_warm_lane('task-A', sha_main)
         assert isinstance(info2, WorktreeInfo)
@@ -2875,23 +2826,21 @@ class TestAcquireWarmLaneReuse:
         )
 
     async def test_reuse_assignment_still_set(
-        self, reuse_repo: ReuseRepo, wl_git_config_on: GitConfig,
+        self, reuse_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """After reuse, assignment_for('task-A') still points to _lane-0."""
-        repo, sha_a, sha_main, _marker = reuse_repo
-        git_ops = GitOps(wl_git_config_on, repo, warm_lane_pool_size=1)
+        repo, sha_a, sha_main, lane1 = reuse_held_lane
+        git_ops = holding(wl_git_config_on, reuse_held_lane, 'task-A')
 
-        info1 = await git_ops.acquire_warm_lane('task-A', sha_a)
-        assert isinstance(info1, WorktreeInfo)
-        (info1.path / 'task_work.txt').write_text('WIP\n')
-        (info1.path / '.task').mkdir(exist_ok=True)
-        (info1.path / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
+        (lane1 / 'task_work.txt').write_text('WIP\n')
+        (lane1 / '.task').mkdir(exist_ok=True)
+        (lane1 / '.task' / 'plan.json').write_text('{"task_id": "task-A"}')
 
         info2 = await git_ops.acquire_warm_lane('task-A', sha_main)
         assert isinstance(info2, WorktreeInfo)
 
         assert git_ops.warm_lane_pool is not None
-        assert git_ops.warm_lane_pool.assignment_for('task-A') == info1.path
+        assert git_ops.warm_lane_pool.assignment_for('task-A') == lane1
 
 
 @pytest.mark.asyncio
@@ -3969,7 +3918,7 @@ class TestCreateWorktreeWarmLaneRouting:
         await _run(['git', 'commit', '-m', f'add seed (exit={seed_exit}) + debug-port scripts'], cwd=repo)
 
     async def test_create_worktree_exhausted_raises_pool_exhausted(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """(b) Pool exhausted → create_worktree raises WarmLanePoolExhausted.
 
@@ -3978,12 +3927,7 @@ class TestCreateWorktreeWarmLaneRouting:
         """
         from orchestrator.git_ops import WarmLanePoolExhausted
 
-        await self._setup_repo_with_seed(wl_git_repo, seed_exit=0)
-        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
-
-        # Exhaust the pool with a first create_worktree call
-        info_a = await git_ops.create_worktree('task-first')
-        assert isinstance(info_a, WorktreeInfo), f'Prerequisite: first create must succeed, got {info_a!r}'
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
 
         # Now pool is exhausted; second call must raise WarmLanePoolExhausted
         cold_dir = git_ops.worktree_base / 'task-second'
@@ -3996,7 +3940,7 @@ class TestCreateWorktreeWarmLaneRouting:
         )
 
     async def test_create_worktree_exhausted_logs_census_warning(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig, caplog,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig, caplog,
     ):
         """Task 2984 step-07/08: the EXHAUSTED return emits exactly one WARNING
         carrying the pool census (size=1, n_free=0, n_pinned_non_dispatched=...).
@@ -4006,14 +3950,9 @@ class TestCreateWorktreeWarmLaneRouting:
         """
         from orchestrator.git_ops import WarmLanePoolExhausted
 
-        await self._setup_repo_with_seed(wl_git_repo, seed_exit=0)
-        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
 
-        # Exhaust the single-lane pool with a first successful create.
-        info_a = await git_ops.create_worktree('task-first')
-        assert isinstance(info_a, WorktreeInfo), (
-            f'Prerequisite: first create must succeed, got {info_a!r}'
-        )
+        # The scene's task-A holds the single lane: the pool is exhausted.
 
         # Capture WARNING logs emitted DURING the exhausted second call only.
         with (
@@ -4040,20 +3979,15 @@ class TestCreateWorktreeWarmLaneRouting:
         assert 'n_pinned_non_dispatched=' in msg, msg
 
     async def test_create_worktree_exhausted_message_carries_census(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, scripts_held_lane: HeldLane, wl_git_config_on: GitConfig,
     ):
         """Task 2984 step-09/10: the WarmLanePoolExhausted message APPENDS the
         census while preserving the existing prefix (so bare pytest.raises
         sites with no match= stay green)."""
         from orchestrator.git_ops import WarmLanePoolExhausted
 
-        await self._setup_repo_with_seed(wl_git_repo, seed_exit=0)
-        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
+        git_ops = holding(wl_git_config_on, scripts_held_lane, 'task-A')
 
-        info_a = await git_ops.create_worktree('task-first')
-        assert isinstance(info_a, WorktreeInfo), (
-            f'Prerequisite: first create must succeed, got {info_a!r}'
-        )
 
         with pytest.raises(WarmLanePoolExhausted) as excinfo:
             await git_ops.create_worktree('task-second')
@@ -4112,7 +4046,7 @@ class TestCreateWorktreeWarmLaneRouting:
         assert issubclass(WarmLaneLockContention, WarmLaneRequeue)
 
     async def test_create_worktree_lane_lock_contended_raises_lock_contention(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig, monkeypatch,
+        self, wl_scripts_repo: Path, wl_git_config_on: GitConfig, monkeypatch,
     ):
         """The discriminant LANE_LOCK_CONTENDED routes to its own raise arm.
 
@@ -4124,8 +4058,7 @@ class TestCreateWorktreeWarmLaneRouting:
         """
         from orchestrator.git_ops import WarmLaneLockContention
 
-        await self._setup_repo_with_seed(wl_git_repo, seed_exit=0)
-        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
+        git_ops = GitOps(wl_git_config_on, wl_scripts_repo, warm_lane_pool_size=1)
 
         async def _contended(*_args, **_kwargs):
             return WarmLaneUnavailable.LANE_LOCK_CONTENDED
@@ -4164,11 +4097,10 @@ class TestCreateWorktreeWarmLaneRouting:
         )
 
     async def test_create_worktree_success_returns_worktree_info_on_lane(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig,
+        self, wl_scripts_repo: Path, wl_git_config_on: GitConfig,
     ):
         """(e) Success → WorktreeInfo whose path is the pool lane (_lane-0)."""
-        await self._setup_repo_with_seed(wl_git_repo, seed_exit=0)
-        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
+        git_ops = GitOps(wl_git_config_on, wl_scripts_repo, warm_lane_pool_size=1)
 
         info = await git_ops.create_worktree('task-success')
         assert isinstance(info, WorktreeInfo), f'Expected WorktreeInfo, got {info!r}'
@@ -4630,11 +4562,7 @@ async def _logging_scripts(root: Path) -> StartRefFacts:
 async def _seed_lane_released(root: Path) -> StartRefFacts:
     """_logging_scripts, then _lane-0 registered by acquire('seed') and freed by pool.release."""
     facts = await _logging_scripts(root)
-    git_ops = GitOps(_pool_on_config(), root, warm_lane_pool_size=1)
-    info_seed = await git_ops.acquire_warm_lane('seed', facts.start_ref)
-    assert isinstance(info_seed, WorktreeInfo), f'Initial acquire for seed failed: {info_seed!r}'
-    assert git_ops.warm_lane_pool is not None
-    await git_ops.warm_lane_pool.release(info_seed.path)
+    await hold_lane(root, 'seed', facts.start_ref, facts.start_ref, release=True)
     return facts
 
 
