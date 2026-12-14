@@ -430,12 +430,56 @@ class TestRowsPerChange:
         scene.state.forget('c')
 
         assert [read_change_row(row) for row in scene.rows()] == [
-            ChangeRow(RowChange.ALONE, kind=None, red_set='o', scanning=True),
-            ChangeRow(RowChange.UNCLEARED, kind=None, red_set='o', scanning=False),
-            ChangeRow(RowChange.CLEARED, kind=Kind.NEW, red_set=None, scanning=None),
-            ChangeRow(RowChange.BLOCKED, kind=Kind.NEW, red_set='o', scanning=None),
-            ChangeRow(RowChange.LANDED, kind=Kind.NEW, red_set=None, scanning=None),
-            ChangeRow(RowChange.FORGOTTEN, kind=None, red_set=None, scanning=None),
+            ChangeRow(
+                RowChange.ALONE, kind=None, red_set='o', scanning=True, request_ids=('a',), tip=None,
+                observation_id=None, alone_reason=AloneReason.UNSCANNABLE,
+            ),
+            ChangeRow(
+                RowChange.UNCLEARED, kind=None, red_set='o', scanning=False, request_ids=('b',), tip=None,
+                observation_id=None, alone_reason=None,
+            ),
+            ChangeRow(
+                RowChange.CLEARED, kind=Kind.NEW, red_set=None, scanning=None, request_ids=('c',), tip='tc',
+                observation_id=None, alone_reason=None,
+            ),
+            ChangeRow(
+                RowChange.BLOCKED, kind=Kind.NEW, red_set='o', scanning=None, request_ids=('a',), tip=None,
+                observation_id=None, alone_reason=None,
+            ),
+            ChangeRow(
+                RowChange.LANDED, kind=Kind.NEW, red_set=None, scanning=None, request_ids=('c',), tip=None,
+                observation_id=None, alone_reason=None,
+            ),
+            ChangeRow(
+                RowChange.FORGOTTEN, kind=None, red_set=None, scanning=None, request_ids=('c',), tip=None,
+                observation_id=None, alone_reason=None,
+            ),
+        ]
+
+    def test_each_scan_and_conviction_row_reads_back_as_its_change_row(self, scene: Scene) -> None:
+        _convict_a(scene.state)
+        scene.state.conviction_applied('a')
+        scene.state.begin_scan(_scan('obs2', ('c', 'tc'), ('d', 'td')))
+        scene.state.apply_scan('obs2', _verdict({'c': MemberVerdict.CULPRIT, 'd': MemberVerdict.CLEARED}), {'c': _EVIDENCE})
+        scene.state.lapse_conviction('c', LapseReason.MOVED, 'tc-new')
+        scene.state.begin_scan(_scan('obs3', ('e', 'te')))
+        scene.state.abandon_scan('obs3')
+
+        rows = [read_change_row(row) for row in scene.rows()]
+
+        assert [(r.change, r.request_ids, r.tip, r.observation_id, r.alone_reason) for r in rows] == [
+            (RowChange.SCAN_BEGUN, ('a', 'b'), None, 'obs1', None),
+            (RowChange.SCAN_APPLIED, (), None, 'obs1', None),
+            (RowChange.CONVICTED, ('a',), None, None, None),
+            (RowChange.SCAN_BEGUN, ('c', 'd'), None, 'obs2', None),
+            (RowChange.SCAN_APPLIED, (), None, 'obs2', None),
+            (RowChange.LAPSED, ('c',), 'tc-new', None, None),
+            (RowChange.SCAN_BEGUN, ('e',), None, 'obs3', None),
+            (RowChange.SCAN_ABANDONED, (), None, 'obs3', None),
+        ]
+        assert [(r.kind, r.red_set, r.scanning) for r in rows] == [
+            (None, None, None), (None, None, None), (Kind.NEW, None, None), (None, None, None),
+            (None, None, None), (None, None, None), (None, None, None), (None, None, None),
         ]
 
     def test_a_malformed_row_is_refused_naming_its_field(self) -> None:
