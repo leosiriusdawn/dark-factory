@@ -7472,8 +7472,8 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   changed since the verdict, that run records `stale_input` instead. After
   `stale_input` the claim is judged again. A verdict whose write failed
   `overtaken_claims.max_write_attempts` (3) times is given up and counted
-  under the report's `writes_given_up`; raising the leaf re-drives it. A
-  verdict given in shadow is ledgered and counts as that judgment, so
+  under the report's `counts.writes_given_up`; raising the leaf re-drives
+  it. A verdict given in shadow is ledgered and counts as that judgment, so
   switching a kind's writes on later writes nothing for it. A `--dry-run`
   run's verdicts are ledgered too but bind nothing: the next run judges
   those claims again, and a dry run's backlog does not count toward the
