@@ -131,6 +131,18 @@ def warm_pool_git_config() -> GitConfig:
     )
 
 
+def persistent_lane_pool_git_config(base_target_dir: Path | None = None) -> GitConfig:
+    """A warm-pool config whose merge verifies run in the persistent ``_merge-verify`` lane.
+
+    *base_target_dir* moves the rolling warm base off the lane's own
+    ``target/``, so a refresh is a real copy rather than a self-copy.
+    """
+    update: dict[str, object] = {'persistent_merge_worktree': True}
+    if base_target_dir is not None:
+        update['warm_lane_base_target_dir'] = str(base_target_dir)
+    return warm_pool_git_config().model_copy(update=update)
+
+
 def seed_default_warm_base(repo: Path, *, pool_root: bool = True) -> None:
     """Pre-create the DEFAULT derived warm-lane base under ``repo``.
 

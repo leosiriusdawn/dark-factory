@@ -13,7 +13,17 @@ returns its persisted result.  A leg still owed waits for its host's next free
 slot through the :class:`~orchestrator.verify_runner.HostAllocator` claimant
 queue, ahead of any queued merge, and holds the slot only while it runs; the
 local leg verifies in the lane
-:func:`~orchestrator.merge_lane.liveness.drift_check_lane` picks.  The owed
+:func:`~orchestrator.merge_lane.liveness.drift_check_lane` picks.  A run's
+result is recorded before its slot is released.
+
+On a project with a warm-lane pool and a persistent merge lane, the local leg
+verifies in ``_merge-verify``, and a passing local run (the leg's own, its
+same-commit re-run, or a descendant-tip run) offers the commit it built to the
+warm base after its result is recorded, while it still holds its slot and the
+lane lease (task 13703).  The promote policy is
+``GitOps.promote_warm_base_if_due``'s, which declines any other lane.  A
+replayed leg ran nothing and offers nothing.  The legs run in their own task,
+so a landing never awaits a promote.  The owed
 check, its sample and each leg's result persist through
 :class:`~orchestrator.merge_lane.drift_state.DriftStateStore`, so a restart
 resumes on the same commit with only the legs still owed (:meth:`DriftCheck.resume`).
@@ -23,7 +33,8 @@ drain's admission halt), checked before it claims and again once the slot is
 handed over.  A remote leg whose host is quarantined or no longer a verify
 host moves to an eligible remote, persisted on the sample.  A halted leg, a
 remote leg with no claimable host, or a local leg whose warm lane cannot be
-seeded runs nothing, holds nothing and stays owed for the next landing.  A remote that raises
+seeded or whose persistent merge-verify lane is busy runs nothing, holds
+nothing and stays owed for the next landing.  A remote that raises
 RunnerUnavailable is benched before its slot is released.  The env probes
 run once at the tick that owes a check, against a remote named without a
 lease, so they take no slot.
@@ -34,6 +45,7 @@ This module reaches the lane only through :class:`DriftCheckPorts`.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -41,7 +53,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, WarmSeedUnavailable
+from orchestrator.git_ops import (
+    GitOps,
+    MergeVerifyLeaseContended,
+    MergeVerifyLeaseHeld,
+    WarmSeedUnavailable,
+)
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
 from orchestrator.merge_lane.liveness import drift_check_lane
 from orchestrator.merge_lane.types import LeaseActivity, LeaseRow
@@ -68,6 +85,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger('orchestrator.merge_lane')
 
 _LegRun = Callable[[str, MergeVerifySpec], Awaitable[VerifyResult]]
+_Settle = Callable[[VerifyResult], None]
 
 
 @dataclass(frozen=True)
@@ -111,6 +129,10 @@ class _RemoteLegRunner(_DriftLegRunner):
 
 class _DriftLegHeld(Exception):
     """A leg that ran nothing and holds no slot, and stays owed: *reason* says why."""
+
+
+def _record_nothing(_result: VerifyResult) -> None:
+    """A re-run's settle step: it persists nothing."""
 
 
 async def _never_run(_merge_sha: str, _spec: MergeVerifySpec) -> VerifyResult:
@@ -471,7 +493,7 @@ class DriftCheck:
 
     def _probe(self, run: _SampleRun) -> _DriftLegProbe:
         return _DriftLegProbe(
-            run_on_slot=lambda leg, sha: self._on_claimed_slot(run, leg, sha),
+            run_on_slot=lambda leg, sha: self._on_claimed_slot(run, leg, sha, _record_nothing),
             git_ops=self._ports.git_ops(),
         )
 
@@ -484,19 +506,24 @@ class DriftCheck:
 
     async def _run_and_record_leg(self, run: _SampleRun, leg: DriftLeg, sha: str) -> VerifyResult:
         """Run a leg the sample still owes and persist its result; a re-run records nothing."""
-        result = await self._on_claimed_slot(run, leg, sha)
-        self._record_leg(run.sample, leg, result)
-        return result
+        return await self._on_claimed_slot(run, leg, sha, functools.partial(self._record_leg, run.sample, leg))
 
-    async def _on_claimed_slot(self, run: _SampleRun, leg: DriftLeg, sha: str) -> VerifyResult:
-        """*leg*'s full gate at *sha* on its host's next free slot, held only while it runs."""
+    async def _on_claimed_slot(
+        self, run: _SampleRun, leg: DriftLeg, sha: str, settle: _Settle,
+    ) -> VerifyResult:
+        """*leg*'s full gate at *sha* on its host's next free slot, held only while it runs.
+
+        *settle* is what the run does with its result while it still holds its slot.
+        """
         lease = await self._claim(run, leg)
         held = _HeldLease(lease, run.sample)
         self._held.append(held)
         try:
             if leg is DriftLeg.LOCAL:
-                return await self._run_local(run, sha)
-            return await self._run_remote(run, lease, sha)
+                return await self._run_local(run, sha, settle)
+            result = await self._run_remote(run, lease, sha)
+            settle(result)
+            return result
         finally:
             self._held.remove(held)
             await run.allocator.release(lease)
@@ -553,19 +580,27 @@ class DriftCheck:
             self._ports.on_unavailable(lease.name, exc)
             raise
 
-    async def _run_local(self, run: _SampleRun, sha: str) -> VerifyResult:
+    async def _run_local(self, run: _SampleRun, sha: str, settle: _Settle) -> VerifyResult:
+        """The local run at *sha*, settled in its lane; a pass then offers the build of *sha* to the warm base."""
         verifier = self._ports.verifier()
+        git_ops = self._ports.git_ops()
         try:
-            async with drift_check_lane(self._ports.git_ops(), sha) as wt:
+            async with drift_check_lane(git_ops, sha) as wt:
                 runner = LocalRunner(
                     wt, run.config, run.module_configs, task_files=None,
                     run_scoped=verifier.run_scoped,
                     run_unscoped=verifier.run_unscoped_typechecks,
                     task_id=run.sample.task_id,
                 )
-                return await runner.run_merge_verify(sha, run.spec)
+                result = await runner.run_merge_verify(sha, run.spec)
+                settle(result)
+                if result.passed:
+                    await git_ops.promote_warm_base_if_due(wt, sha)
+                return result
         except WarmSeedUnavailable as unseeded:
             raise _DriftLegHeld(f'no warm lane could be seeded: {unseeded}') from unseeded
+        except (MergeVerifyLeaseContended, MergeVerifyLeaseHeld) as busy:
+            raise _DriftLegHeld(f'the persistent merge-verify lane is busy: {busy}') from busy
 
     def _record_leg(self, sample: DriftSample, leg: DriftLeg, result: VerifyResult) -> None:
         state = self._store.load()

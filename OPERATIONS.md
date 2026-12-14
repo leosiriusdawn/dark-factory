@@ -2949,8 +2949,9 @@ it shows in `merge_heartbeat` `occupancy.leases` with activity `drift_check`.
 A remote leg whose host is quarantined or no longer a verify host moves to an
 eligible remote (logged at INFO) and stays there across a restart (task 7316).
 A leg held by a halt, by a remote it cannot claim when no other remote is
-eligible, or by a warm lane that cannot be seeded runs nothing, logs why at
-INFO, and stays owed until a later landing re-arms it.
+eligible, by a warm lane that cannot be seeded, or by a busy persistent
+merge-verify lane runs nothing, logs why at INFO, and stays owed until a later
+landing re-arms it.
 The owed check, its sample and each recorded leg persist in
 `data/orchestrator/drift_check_state.json`, so a restart resumes a killed leg
 on the same commit. The env probes run once, at the tick that makes a check
@@ -2974,6 +2975,48 @@ figure the restart drain uses for in-flight deadlines
 (`orchestrator/src/orchestrator/verify.py::merge_verify_command_budget_secs`),
 so a wait that long means the slot's holder is past its own timeout or the
 host is parked or quarantined.
+
+**The local leg promotes the warm base** (task 13703). On a project with a
+warm-lane pool and `git.persistent_merge_worktree`, the drift check's local
+leg verifies in the persistent `_merge-verify` lane: it is reset to the
+sampled commit and held under the merge-verify lease. Every other local run in
+that check (the same-commit re-run, the descendant-tip run) uses the same
+lane. A local run that passes first records its result. Then, still holding
+the local slot and the lease, it offers the commit it built to the warm base
+under the unchanged promote-by-need rule. Under `verify_host_policy`
+`prefer_remote` this is the warm base's promote source, because no landing
+verifies in `_merge-verify`; a landing verified there still promotes as
+before. A replayed, failing or held leg offers nothing. A busy lane
+(`MergeVerifyLeaseContended` or `MergeVerifyLeaseHeld` from the reset or the
+lease) holds the leg at INFO, and it stays owed. A `_merge-verify` with no
+`target/` is built there cold by the leg, and its pass promotes it.
+
+Its accepted costs, measured on reify on 2026-12-13 by the task-13703 `/team`
+session:
+
+- Warm-lane GC reclaim (`_run_warm_lane_gc_reclaim`) defers for each whole
+  leg, 46 to 149 min per passing leg. That is the wait task 4189 removed for
+  ephemeral lanes, and a local merge verify on this lane has always imposed
+  it. Reclaim is the only relief `_warm_lane_disk_admission_blocked` has, so
+  under hard disk pressure during a leg, warm-lane admission blocks until the
+  leg releases `_merge-verify` (reclaim returns 127). Under `prefer_remote`
+  that exposure is new, about once per drift check, where before only a rare
+  local verify raised it.
+- The local host slot is held about 8 to 10 min longer per promote, for the
+  copy and prune (task 6696 ruling 2).
+- Promote cadence now follows the drift cadence and drift passes. A replay of
+  2026-12-04 to 2026-12-13 gives 6 promotes and a maximum lag of 82 landings;
+  two failed checks in a row are what let the lag reach 82.
+- The promote runs in the drift legs' own task, never on the landing path.
+- The warm base can step back to older build inputs. A drift leg offers its
+  sample, which can be older than the base's stamp when a landing verified in
+  `_merge-verify` promoted the base while the leg waited for its slot. The
+  promote-by-need rule compares stamp and built commit by difference, not by
+  order, and `refresh-warm-base.sh` checks only that the commit is on main. So
+  if `Cargo.lock`, the toolchain file or cargo config changed between the two,
+  the base holds the sample's older build until the next promote. It needs a
+  local landing in that window and a build-input change, so it is rare under
+  `prefer_remote`.
 
 **Drift-check outcomes** (task 11000). The drift check runs one landed
 commit's full gate on the dispatching host and on a remote. It benches no host
@@ -3455,7 +3498,10 @@ from, so dropping it rebuilds the base under the host's current host.toml:
 
 The next merge verify builds it cold, through `canon_run.py exec` (C12). On
 landing, reify's `scripts/refresh-warm-base.sh` refreshes
-`$REIFY_WARM_LANE_MOUNT/base/target` from it. To rebuild before the next
+`$REIFY_WARM_LANE_MOUNT/base/target` from it. Under `verify_host_policy`
+`prefer_remote` that next verify in `_merge-verify` is usually the drift
+check's local leg: it rebuilds `target/` cold and its pass refreshes the base
+(task 13703). To rebuild before the next
 merge, run reify's `scripts/seed-warm-base-initial.sh` between steps 2 and 3.
 
 ### Reading observations
