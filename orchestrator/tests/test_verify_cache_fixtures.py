@@ -9,8 +9,11 @@ from pathlib import Path
 
 import pytest
 from _verify_cache_fixtures import put_pytest_on_path
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = pytest.mark.medium
+
+_SHIM_SESSION_OWN_TIME_BUDGET_SECS = 120.0
 
 _DROPPED_PLUGIN_MODULES = ('xdist', 'pytest_cov', 'hypothesis', 'anyio', 'pytest_asyncio')
 
@@ -23,9 +26,8 @@ _NESTED_TEST = (
 
 
 def _run_shim(scratch: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ['pytest', *args], cwd=scratch, env=dict(os.environ),
-        capture_output=True, text=True, timeout=120,
+    return run_on_own_time(
+        ['pytest', *args], budget=_SHIM_SESSION_OWN_TIME_BUDGET_SECS, cwd=scratch, env=dict(os.environ),
     )
 
 
