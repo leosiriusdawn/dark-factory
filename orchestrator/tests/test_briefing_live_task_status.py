@@ -31,6 +31,7 @@ from _task_facts_helpers import (
     LIVE_LABEL,
     LIVE_UNAVAILABLE,
     found_task,
+    result_link,
     task_facts_field,
 )
 from shared.briefing_queries import BriefingScope, queries_for
@@ -152,6 +153,34 @@ class TestOneLiveBlockPerBriefing:
         assert context.count(LIVE_LABEL) == 1
         assert _live_block(context) == [line]
         assert context.index(line) < context.index('\n## ')
+
+
+@pytest.mark.asyncio
+class TestDeclaredRelations:
+    async def test_a_declared_fix_prints_once_though_another_reply_only_mentions_the_task(
+        self, briefing: BriefingAssembler,
+    ):
+        ref = _ref(briefing, '4242')
+        transport = _answering(
+            [
+                _search('The lane stays parked.', task_facts_field(found_task(
+                    ref, status='pending', title='Unpark the lane',
+                    links=[result_link('1', relation='fix', reading='fix not landed')],
+                ))),
+                _search('Task 4242 is still open.', task_facts_field(found_task(
+                    ref, binding='mentioned', status='pending', title='Unpark the lane',
+                    links=[result_link('1', binding='mentioned')],
+                ))),
+            ],
+            _entity(None),
+        )
+
+        context = await _context(briefing, transport)
+
+        assert _live_block(context) == [
+            LIVE_HEADER,
+            '- pending: 4242 "Unpark the lane" (declared fix: fix not landed)',
+        ]
 
 
 @pytest.mark.asyncio

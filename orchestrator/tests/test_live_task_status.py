@@ -391,6 +391,57 @@ class TestRenderLiveTaskStatus:
         ]
 
 
+def _pending(*links: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    return task_facts_field(found_task('dark_factory:9261', status='pending', links=list(links), **kwargs))
+
+
+class TestRenderDeclarations:
+    """A found structural item prints each declared relation and the server's reading (relations PRD C3)."""
+
+    def test_a_declared_fix_prints_its_reading(self):
+        field = _pending(result_link('r-1', relation='fix', reading='fix not landed'))
+
+        assert _lines(field)[1:] == ['- pending: 9261 "Short title" (declared fix: fix not landed)']
+
+    @pytest.mark.parametrize('relation', ['cause', 'relevant'])
+    def test_a_relation_without_a_reading_is_named_alone(self, relation):
+        assert _lines(_pending(result_link('r-1', relation=relation)))[1:] == [
+            f'- pending: 9261 "Short title" (declared {relation})',
+        ]
+
+    def test_the_declaration_follows_the_finish_and_precedes_the_waits(self):
+        done = task_facts_field(found_task(
+            finished={'how': 'merged', 'commit': '8ca12d33a1b2c3d4'},
+            links=[result_link('r-1', relation='blocker', reading='blocker cleared')],
+        ))
+        waiting = _pending(
+            result_link('r-1', relation='fix', reading='fix not landed'), waits_on=(('dark_factory:3057', 'pending'),),
+        )
+
+        assert _lines(done)[1:] == ['- done: 3651 "Short title" (merged 8ca12d33a1) (declared blocker: blocker cleared)']
+        assert _lines(waiting)[1:] == [
+            '- pending: 9261 "Short title" (declared fix: fix not landed), waits on 3057 (pending)',
+        ]
+
+    def test_a_link_without_a_relation_adds_nothing(self):
+        assert _lines(_pending(result_link('r-1')))[1:] == ['- pending: 9261 "Short title"']
+
+    def test_each_distinct_declaration_prints_once_in_link_order(self):
+        field = _pending(
+            result_link('r-1', relation='cause'),
+            result_link('r-2', relation='fix', reading='fix not landed'),
+            result_link('r-3', relation='cause'),
+            result_link('r-4', binding='mentioned'),
+        )
+
+        assert _lines(field)[1:] == ['- pending: 9261 "Short title" (declared cause) (declared fix: fix not landed)']
+
+    def test_a_task_not_found_prints_no_declaration(self):
+        field = task_facts_field(no_such_task('dark_factory:77', links=[result_link('r-1', relation='fix')]))
+
+        assert _lines(field)[1:] == ['- no such task: 77']
+
+
 _FIXTURE = Path(__file__).resolve().parents[2] / 'shared' / 'tests' / 'fixtures' / 'task_facts' / 'c3_field.json'
 
 
@@ -521,6 +572,35 @@ class TestCombineTaskFacts:
 
     def test_a_parsed_field_has_nothing_unread(self):
         assert _parsed(task_facts_field(found_task())).unread == ()
+
+    def test_a_ref_in_two_fields_keeps_the_union_of_their_links(self):
+        mentioned = result_link('r-1', binding='mentioned')
+        declared = result_link('r-2', relation='fix', reading='fix not landed')
+        combined = _combined(
+            task_facts_field(found_task('dark_factory:9261', status='pending', links=[mentioned])),
+            task_facts_field(found_task('dark_factory:9261', status='pending', links=[declared, mentioned])),
+        )
+
+        (entry,) = combined.tasks
+        assert entry.links == (
+            ResultLink('r-1', Binding.MENTIONED, None, None),
+            ResultLink('r-2', Binding.STRUCTURAL, Relation.FIX, 'fix not landed'),
+        )
+        assert entry.binding is Binding.STRUCTURAL
+
+    def test_the_answered_entry_wins_and_both_fields_links_are_kept(self):
+        unchecked = unchecked_task(
+            'dark_factory:3651', 'task store read failed: OSError: gone', links=[result_link('r-1', relation='cause')],
+        )
+        answered = found_task(links=[result_link('r-2', relation='blocker', reading='blocker cleared')])
+
+        (entry,) = _combined(task_facts_field(unchecked), task_facts_field(answered)).tasks
+
+        assert (entry.lookup, entry.status, entry.reason) == (Lookup.FOUND, 'done', None)
+        assert entry.links == (
+            ResultLink('r-1', Binding.STRUCTURAL, Relation.CAUSE, None),
+            ResultLink('r-2', Binding.STRUCTURAL, Relation.BLOCKER, 'blocker cleared'),
+        )
 
 
 class TestRenderUnread:
