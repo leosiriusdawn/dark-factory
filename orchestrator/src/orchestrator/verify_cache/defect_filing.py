@@ -301,6 +301,15 @@ class FilingState(StrEnum):
     DROPPED = 'dropped'
     AWAITING_TICKET = 'awaiting ticket'
 
+    @property
+    def settled(self) -> bool:
+        """No later attempt needs the row, because a task carries its key or the curator dropped it. A row in any
+        other state must be offered again until it settles (contract §13)."""
+        return self in _SETTLED
+
+
+_SETTLED = frozenset({FilingState.FILED, FilingState.ALREADY_KEYED, FilingState.DROPPED})
+
 
 @dataclass(frozen=True)
 class RowOutcome:
