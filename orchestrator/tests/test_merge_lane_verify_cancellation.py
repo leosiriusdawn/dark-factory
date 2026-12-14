@@ -7,14 +7,25 @@ reader can tell a verify cancelled seconds in from one cancelled at 90%.
 """
 from __future__ import annotations
 
-import pytest
+from pathlib import Path
 
+import pytest
+from _merge_lane_fakes import lane_scene_config
+from _merge_worker_drive import make_merge_request
+from shared.merge_evidence import MergeEvidenceDecodeError
+
+from orchestrator.config import GitConfig
+from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
+from orchestrator.merge_lane.types import InflightEntry, RealMergeItem
 from orchestrator.merge_lane.verify_cancellation import (
     RecordedDispatches,
     VerifyCancel,
     VerifyCancelCause,
+    VerifyCancelRecord,
     VerifyDurationWindow,
     merge_verify_cancelled_data,
+    read_merge_verify_cancelled,
 )
 
 
@@ -55,12 +66,12 @@ class TestVerifyDurationWindow:
 class TestMergeVerifyCancelledData:
     def test_a_full_row(self) -> None:
         data = merge_verify_cancelled_data(
-            VerifyCancel(VerifyCancelCause.CASCADE, started_at=100.0, host='laptop'),
+            VerifyCancel(VerifyCancelCause.CASCADE, started_at=100.0, host='laptop', batch_size=3),
             now=101.5,
             window=_window('laptop', 3000),
         )
         assert data == {
-            'elapsed_ms': 1500, 'fraction': 0.5, 'cause': 'cascade', 'host': 'laptop',
+            'elapsed_ms': 1500, 'fraction': 0.5, 'cause': 'cascade', 'host': 'laptop', 'batch_size': 3,
         }
         assert type(data['cause']) is str
 
@@ -134,3 +145,72 @@ def test_cause_vocabulary_is_closed() -> None:
         'cascade', 'abandoned', 'operator_halt', 'no_progress', 'tip_adopted',
         'shutdown', 'finalize_error', 'gate_reanchor',
     }
+
+
+def _member(name: str, *, own: bool) -> TreeMember:
+    return TreeMember(request_id=f'r-{name}', task_id=name, merge_commit=f'c-{name}', tip=f'tip-{name}', own=own)
+
+
+def _entry(tmp_path: Path, tree: TestedTree | None) -> InflightEntry:
+    """An entry verifying *tree*, started at 100.0 with no lease."""
+    config = lane_scene_config(tmp_path, GitConfig())
+    request = make_merge_request('o1', 'task/o1', tmp_path, config)
+    item = RealMergeItem(
+        request=request, merge_result=MergeResult(success=True, merge_commit='c-o3'),
+        merge_wt=tmp_path / 'merge-o1', base_sha='c-b2', speculative=True,
+    )
+    return InflightEntry(
+        item=item, lease=None, verify_task=None, merge_wt=item.merge_wt, was_speculative=True,
+        started_at=100.0, tree=tree,
+    )
+
+
+class TestTheCancelledBatchSize:
+    def test_a_cancel_of_an_entry_counts_its_own_members(self, tmp_path: Path) -> None:
+        built_on = tuple(_member(name, own=False) for name in ('b1', 'b2'))
+        own = tuple(_member(name, own=True) for name in ('o1', 'o2', 'o3'))
+        entry = _entry(tmp_path, TestedTree(base_commit='c-b2', root_commit='c-main', members=built_on + own))
+
+        assert VerifyCancel.of(VerifyCancelCause.CASCADE, entry).batch_size == 3
+
+    def test_an_entry_with_no_tree_gives_no_size(self, tmp_path: Path) -> None:
+        assert VerifyCancel.of(VerifyCancelCause.CASCADE, _entry(tmp_path, None)).batch_size is None
+
+    def test_no_entry_gives_no_size(self) -> None:
+        assert VerifyCancel.of(VerifyCancelCause.SHUTDOWN, None).batch_size is None
+
+
+class TestReadMergeVerifyCancelled:
+    def _data(self) -> dict[str, object]:
+        return merge_verify_cancelled_data(
+            VerifyCancel(VerifyCancelCause.CASCADE, started_at=100.0, host='laptop', batch_size=3),
+            now=101.5, window=_window('laptop', 3000),
+        )
+
+    def test_a_row_reads_back_whole(self) -> None:
+        assert read_merge_verify_cancelled(self._data()) == VerifyCancelRecord(
+            cause=VerifyCancelCause.CASCADE, elapsed_ms=1500, fraction=0.5, host='laptop', batch_size=3,
+        )
+
+    def test_a_row_written_before_the_batch_size_was_recorded_reads_with_none(self) -> None:
+        data = self._data()
+        del data['batch_size']
+
+        assert read_merge_verify_cancelled(data).batch_size is None
+
+    def test_a_cancel_with_no_start_or_host_reads_with_none(self) -> None:
+        data = merge_verify_cancelled_data(
+            VerifyCancel(VerifyCancelCause.SHUTDOWN, started_at=None, host=None),
+            now=101.5, window=VerifyDurationWindow(maxlen=3),
+        )
+
+        assert read_merge_verify_cancelled(data) == VerifyCancelRecord(
+            cause=VerifyCancelCause.SHUTDOWN, elapsed_ms=None, fraction=None, host=None, batch_size=None,
+        )
+
+    def test_an_unknown_cause_is_refused_by_its_path(self) -> None:
+        data = {**self._data(), 'cause': 'gremlins'}
+
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_merge_verify_cancelled(data)
+        assert raised.value.field == 'cause'
