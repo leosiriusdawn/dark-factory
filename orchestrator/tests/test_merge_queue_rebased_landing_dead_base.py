@@ -1093,6 +1093,7 @@ async def _docs_scene(
     remote = _red_first_or_gated_remote(b_release, b_entered, red_first=b_red_first)
     async with _running_lane(git_ops, verifier=verifier, event_store=store) as (lane, queue):
         try:
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             _inject_two_host_allocator(lane, remote)
             req_a = await _submitted(git_ops, config, 'dd-a')
             req_b = await _submitted(git_ops, config, 'dd-b')
@@ -1261,7 +1262,6 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
             await _land_docs_commit(git_repo, 'note2')
 
         async with _docs_scene(git_ops, config, a_gate_checks=[second_docs_move]) as scene:
-            scene.lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await _land_docs_commit(git_repo)
             outcome_b, invariants = await _land_rebased_a_then_b(scene)
 
@@ -1285,7 +1285,6 @@ class TestDocsDeltaRebasedLandingKeepsItsSuccessor:
             await _land_empty_commit(git_repo)
 
         async with _docs_scene(git_ops, config, a_gate_checks=[history_only_move]) as scene:
-            scene.lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await _land_docs_commit(git_repo)
             outcome_b, invariants = await _land_rebased_a_then_b(scene)
 

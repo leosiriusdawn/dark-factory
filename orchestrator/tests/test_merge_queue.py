@@ -1855,7 +1855,7 @@ class TestBuildMergeFailureDiagnostic:
         )
 
         expected_sha = await git_ops.resolve_branch_sha('task/diag-prefixed')
-        assert expected_sha is not None, 'task/diag-prefixed must exist after create_worktree'
+        assert expected_sha is not None, 'task/diag-prefixed must exist after the scene branch is built'
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
