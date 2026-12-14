@@ -6728,9 +6728,9 @@ host. Arrives with task 9123 (γ2); until then no green crosses hosts: a runner
 reaches no registry, so its cacheable units report `unavailable` and nothing it
 runs is recorded.
 
-### Audit and recording lanes
+### Audit, observation, report, recording and census lanes
 
-Both are `LaneCommand` entries on `git.offline_lane_commands`, run by the
+Each is a `LaneCommand` entry on `git.offline_lane_commands`, run by the
 offline lane at idle nice against the latest landed head. The lane coalesces:
 heads that land while a pass runs collapse into one re-run at the then-current
 head, so an intermediate head gets no pass of its own
@@ -6740,7 +6740,10 @@ table names the task that landed each command.
 | Lane command | Task | What it does |
 |---|---|---|
 | `verify-cache-audit` | 5655 (ε) | Switched off 2026-12-10 (task 13559, Leo's ruling): the cache replays nothing yet, so the audit protects no replay; stage 1's observed pass is the separate `verify-cache-observe` command. When enabled, runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg (exit 1, violations found) is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg; a leg exiting 2 or more checked nothing (a failed `uv` spawn, a pyright config error), so, like a timed-out leg, it names no failure and withholds the summary. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure. Each run's per-module logs, and for a detect its pass record (the head, and each module test leg's CPU user and system time with how it ended), go to a new directory under the main checkout's `data/orchestrator/verify-cache-observations/`, never inside the lane tree, so the `log=` paths the report prints outlive the tree. Directories older than 30 days are pruned at the start of each run, and a store that cannot be used leaves the run's exit status and report unchanged, with the reason in `store.log` of the run's fallback directory, a `df-verify-cache-audit-*` directory under the system temp dir that is pruned after the same 30 days (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
+| `verify-cache-observe` | 13323, 13326 | Stage 1's observed pass: `orchestrator verify-cache observe-run --every-hours 24`. It starts a pass only when no usable pass of its own has started in the last 24 hours, and otherwise exits at once, so it costs the lane nothing on the other passes. A pass runs every module's test leg with the observer on and writes its record to the observation store (see "Stage 1" under "Per-test recordings" below). Every seventh due pass runs plain, with no observer (`--plain-every`, default 7; task 13736): it takes that day's place, so it costs no extra CPU, and is the baseline for the report's cost of observing and for the rotating merge-test schedule's replay timing. It reports to the store and never names a failing test to the lane. Its switch is the entry: `enabled: false`, then a config reload |
+| `verify-cache-report` | 13335 | Stage 1's report, run after the observed pass: it reads the observation store, runs no test, prints four tables and some figures, and files defect tasks itself, at most once per 24 hours (`--file-every-hours`). Red only when it could not read what the passes wrote. Its switch is removing the entry, then a config reload |
 | `verify-cache-record` | 5656 (ζ1) | Switched off 2026-12-07 (task 13119; see "Per-test recordings" below). When enabled, runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module's red tests are rerun alone and unrecorded, in the audit's narrowed confirm form: only those tests, serial, each under the confirm's per-test timeout and all under the module's unscaled timeout. So the rerun costs what the audit's narrowed confirm of the same tests costs, at most that timeout of lane wall time per red module. A module whose tests are red there too is reported `not recorded`, naming them, and left to the audit. A test red under recording but green rerun alone unrecorded fails the run (task 12728). The rerun differs from the recording session in isolation as well as in recording, so such a red may be order- or xdist-dependent rather than caused by recording. A red the run cannot rerun unrecorded, or whose rerun reaches no verdict, fails it too. Each fails the run alongside the recording failures (no verdict, no shard, a malformed shard, or an unreadable tree or registry), so the lane files its fix task. It consumes green runs only, so it does not wait for the audit |
+| `verify-cache-env-census` | 13319 | The test-environment census: runs every module's suite, and each `cost-class-off-gate-*` entry, with `DF_TEST_TEMP_WORKDIR` and `DF_TEST_EMPTY_HOME` both on, and names the tests that fail only then (`scripts/verify_cache_env_census.py`, once a day by `--every-hours 24`). It exits 0 unless it could not run, and files a failing test itself only after two censuses running. Its record is under "Stage 1" below. It must stay after every `cost-class-off-gate-*` entry. Its switch is removing the entry, then a config reload, once both test-environment changes are on |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`
 hook ([`plans/offline-lane-red-path-prd.md`](plans/offline-lane-red-path-prd.md)
@@ -6752,7 +6755,119 @@ is under "Kill switch and re-enabling".
 
 ### Per-test recordings
 
-As of 2026-12-07 (task 13119, Leo's ruling) the `verify-cache-record` lane command is switched off (`enabled: false`) until the per-test recorder is rebuilt, so no new recordings are made: it recorded one small module and refused every other whole, while each run took 1.5 to 4.7 hours and slowed every offline-lane pass; existing `sampler` recordings stay in the registry and age out.
+Per-test work has two parts, and only the first is running. **Stage 1** observes
+what each test reads and runs, to find the tests whose result a cache could not
+key; it replays nothing and changes no verdict. **The recorder as built** is
+switched off. Why, and what stage 2 decides, is in
+[`plans/verify-result-cache-prd-a7-per-test.md`](plans/verify-result-cache-prd-a7-per-test.md)
+(A7.2, A7.4, A7.7, A7.9, A7.21, A7.22); this section says what the code does.
+
+#### Stage 1: what runs
+
+- **One observed pass a day**, the lane command `verify-cache-observe`. The pass
+  runs every module's test leg with the observer on, and runs again unobserved
+  the tests that failed observed, to tell a defect of observing from a red or
+  flaky test. Every seventh due pass runs plain, with no observer, as the
+  baseline for the report's cost of observing. The cache audit is off and does not
+  observe.
+- **The report after the pass**, the lane command `verify-cache-report`. It
+  reads the store, runs no test, and runs on every lane pass; it files at most
+  once per 24 hours.
+- **The census, daily, until both test-environment changes are on**, the lane
+  command `verify-cache-env-census`: it runs the suites with
+  `DF_TEST_TEMP_WORKDIR` and `DF_TEST_EMPTY_HOME` on and names the tests that fail
+  only then. What a test may rely on is
+  [`docs/test-environment.md`](docs/test-environment.md).
+
+A pass is **usable** when more than half of its modules completed their session
+and left their observations in the store. The due rule counts only usable
+passes, so a pass in which most modules timed out neither ends the day's attempt
+nor counts toward the capstone. A pass that was cut short is tried again, with
+at most two passes starting within 24 hours.
+
+#### Stage 1: where the records are
+
+All paths are under the main checkout.
+
+| What | Where |
+|---|---|
+| The observation store: one directory per pass of `verify-cache-observe` (named `observed-…`, observed or plain), and per run of the audit when it is on, holding its logs, its observations, and its record `pass.json` (head, observed or plain, which command wrote it, each module's CPU, wall seconds and how it ended, the modules not run and why). Directories older than 30 days are pruned at the start of each pass | `data/orchestrator/verify-cache-observations/` (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
+| The report's run record: what it filed and when | `data/verify_cache/defect_filing/verify-cache-report.json` |
+| The census's records: one JSON file per census, with the dispatcher's result and each remote verify host's newest result or why it could not be reached | `data/verify_cache/env_census/` (`scripts/verify_cache_env_census.py`); its filing record is `data/verify_cache/defect_filing/verify-cache-env-census.json` |
+
+#### Stage 1: reading the report
+
+Every line it prints is a `# ` comment, so the lane reads no test id from it.
+The four tables:
+
+1. **Depends on what it should not.** Test defects: one row per site, with the
+   tests it affects and their summed test time. A *site* is the innermost
+   repository frame that made the access and is not a test guard's own wrapper;
+   for load-time work, the module; for a file a child reads, the program and the
+   path. **Filed:** one task per site, largest first by test time, at most ten new
+   tasks per `--file-every-hours`, never the same site twice. A row over the cap
+   reads `not yet filed`; a row whose path is under the user's home is `held`
+   until the empty-home change has landed.
+2. **The tool cannot see.** A child whose trace was not final or could not be
+   made, a route the tracer cannot wrap, an access the observer could not place or
+   classify, an observer failure. **Printed, not filed.**
+3. **Fails only under observation.** Tests that failed observed and passed
+   unobserved (tool defects, or flakes). **Filed** once a test has been flagged in
+   three observed passes running.
+4. **On the widest key.** One row per fall-back place with the test time it
+   reaches; a place that reaches 10% or more of a module's test time is marked.
+   **Printed, not filed:** which places to fix is stage 2's decision.
+
+After the tables come the key figures and the cost of observing, which compares
+observed passes with plain ones only. A figure that was not measured prints its
+state and reason rather than a number; with no plain pass yet the cost reads "no
+producer has written here". The figures never change the report's exit status
+and never feed filing. The report exits non-zero only when it could not read
+what the passes wrote, and then files nothing.
+
+#### Stage 1: switching each off
+
+Each is a change to `dark-factory-orchestrator.yaml` followed by
+`mcp__escalation__reload_config`; read the returned `applied` and
+`restart_required` rather than the top-level flag.
+
+| To stop | Edit |
+|---|---|
+| The observed pass (and, with it, the plain one) | set `enabled: false` on the `verify-cache-observe` entry |
+| Only the plain pass | add `--plain-every 0` to that entry's command line |
+| The report | remove the `verify-cache-report` entry |
+| The census | remove the `verify-cache-env-census` entry |
+
+#### Stage 1: a failure of the machinery never changes a verdict
+
+The observed pass reports to the store and exits 0 when a usable pass ran to
+its end, whatever its tests did; a failure seen under observation never reaches
+the lane as a failing test. It does not fall back to an unobserved pass: if the
+store cannot be written, the tree cannot be provisioned, the observer does not
+start, or the pass ends unusable, it exits non-zero naming no test, and the lane
+files it as a broken command. A pass says so in its own output: `unusable: …`,
+`the observer did not start in <module> (see <log>); the pass stopped there`, or
+`the store <path> cannot be read: …`. A module whose time limit no longer fits
+the pass's budget is recorded in `pass.json` as not run, with the reason, and
+goes first in the next pass. Problems with the store itself (pruning, writing the
+record) are told only in `store.log` of the pass's directory, or of the
+`df-verify-cache-audit-*` fallback directory under the system temp dir when the
+store is missing.
+
+#### What the observer does not see
+
+The observer sees accesses that pass through the entry points of
+`df_pytest_interception.py` (its `_ENTRY_POINTS` is the full list), and a
+child process's work through the child-trace shim. It does not see a route that
+does not pass through those entry points, for example a file opened in C by a
+library, a child forked without exec, or I/O made by a finalizer or signal
+handler while the interception layer is dispatching a call. Table 2 prints what
+it knows it missed; what it does not know it missed is not printed. The routes
+the recorder as built cannot see are listed under "Known residuals" below.
+
+#### The recorder as built: switched off
+
+As of 2026-12-07 (task 13119, Leo's ruling) the `verify-cache-record` lane command is switched off (`enabled: false`), so no new recordings are made: it recorded one small module and refused every other whole, while each run took 1.5 to 4.7 hours and slowed every offline-lane pass; existing `sampler` recordings stay in the registry and age out. Its code stays, because the test fixtures of the keyer a verify uses today make their recordings with it, and stage 2 decides that keyer. The **enforcement mode is gone**: task 13325 retired it, `df_verify_cache_plugin.py` no longer reads `DF_VERIFY_CACHE_ENFORCE_REPO_STATE`, and setting it arms nothing.
 
 The `verify-cache-record` report prints, per module, one
 `# <module>: recorded N` line, ending `, refused <reason>=<n> …` when any test
@@ -6821,10 +6936,9 @@ through the editable install), or names a repository path in its argv or in
 started through `subprocess.Popen` (and so asyncio's subprocess transport),
 `os.system` and `os.posix_spawn[p]`, through the shared interception layer
 `df_pytest_interception.py`, which the cost-class raiser listens to as well.
-The plugin hides
-`DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
-`DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
-test, so a test's child processes neither record nor enforce.
+The plugin hides its own environment contract from each test, so a test's
+child processes neither record, replay nor observe; the set is
+`df_verify_cache_plugin.py::_SESSION_ONLY_ENV`.
 An access a test makes through a helper in `df_pytest_isolation.py` or
 `df_pytest_child_env.py` (`run_in_new_session` and its siblings) is the test's;
 their guard fixtures and hooks, which pytest calls, are attributed to no test.
@@ -6870,10 +6984,9 @@ Known residuals:
   running when it acts: a thread or loop callback still running work of an
   earlier test, and equally a background thread a library starts on its own
   (a telemetry or exporter thread), which is no test's work. An unkeyable
-  access by such a thread refuses, and once enforcement is on fails, whichever
-  test it lands in, nondeterministically. Before marking a test
-  `repo_state` (task 11957), check that its flag repeats across record runs
-  and names its own access, not such a thread's.
+  access by such a thread refuses, whichever test it lands in,
+  nondeterministically. Before marking a test `repo_state`, check that its flag
+  repeats across record runs and names its own access, not such a thread's.
 - A one-line def (`def m(self) -> int: ...`, `def f(): return x`) shares its
   def line with its body, so line data cannot tell defining it at import from
   calling it. A file whose import defines one is therefore a session read keyed
@@ -6885,13 +6998,8 @@ Known residuals:
   conftests, data files read in `pytest_configure` hooks) are not observed;
   startup coverage keys their code, but not a data file they read.
 
-Setting `DF_VERIFY_CACHE_ENFORCE_REPO_STATE: "1"` in
-`verify_env` makes a **task-role** verify fail an unmarked test that reads
-outside the tracked tree, runs a subprocess in the repository or opens a
-network connection. It is OFF until the tests the record report flags carry
-`@pytest.mark.repo_state`. Design:
-[`plans/verify-result-cache-prd.md`](plans/verify-result-cache-prd.md)
-§ Per-test tier (DF), amendments A3 and A4.
+Enforcement, which would have failed a task-role verify for an unmarked test
+that reads outside the tracked tree, was retired by task 13325 (plan A7.9).
 
 ### Kill switch and re-enabling
 
