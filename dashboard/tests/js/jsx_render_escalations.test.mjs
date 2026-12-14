@@ -1,7 +1,10 @@
 // The Escalations tab's sidebar render seams (tab_escalations.jsx::EscalationSidebar):
-// the check-owner section escalation_check_owner.js::checkOwnerPanel shapes,
-// and the linked task's description read on demand through
-// data.js::ON_DEMAND_KEYS.taskProse. The real .jsx renders in a jsdom window
+// the check-owner section escalation_check_owner.js::checkOwnerPanel shapes;
+// the linked task's description read on demand through
+// data.js::ON_DEMAND_KEYS.taskProse; the escalation's own detail read on demand
+// through data.js::ON_DEMAND_KEYS.escalationRecord, including from the
+// cross-tab focus handoff; and the folded-duplicate count in the header. The
+// real .jsx renders in a jsdom window
 // (dom_harness.mjs); every expected value comes from calling the classic-script
 // helpers, never from source text.
 //
@@ -345,4 +348,35 @@ test("tab_escalations.jsx::EscalationSidebar shows a row's folded-duplicate coun
   assert.equal(single.dedupe_count, 0);
   const singleDialog = openSidebar(singleHarness, single);
   assert.equal(singleDialog.querySelector('[data-testid="esc-dedupe-count"]'), null);
+});
+
+// The cross-tab focus handoff (escalation_focus.js::findEscalationRow) opens
+// the same sidebar, and the queue it addresses the record by is the focus's
+// own, not a table subsection's. The focused row sits in the SECOND queue,
+// whose id is a path: a dropped or mis-set queue would ask for another url.
+
+test("tab_escalations.jsx::EscalationsTab opens a focused row's sidebar and reads its record from the focus's queue", async t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  allowAsyncAct(window);
+  const queue = '/home/op/src/other-project';
+  const focusedUrl = `/api/v2/dashboard/escalation/${RECORD_ROW_ID}/%2Fhome%2Fop%2Fsrc%2Fother-project`;
+  const row = escalationRow({ id: RECORD_ROW_ID, taskId: PROSE_TASK, summary: 'needs a ruling', project: queue });
+  const elsewhere = escalationRow({ id: 'esc-7800-1', taskId: '7800', summary: 'another queue', project: PROJECT });
+  const asked = stubFetch(window, { [focusedUrl]: recordResponse(row, 'the focused story') });
+  seedDashboardData(window, {
+    ESCALATIONS: escalationsPayload([{ project: PROJECT, rows: [elsewhere] }, { project: queue, rows: [row] }]),
+    __receipt: receiptsFor(window.DF_DATA_LOADER, ['ESCALATIONS']),
+  });
+
+  const { container } = harness.mount(window.DF_TABS.EscalationsTab, {
+    projectFilter: [], focus: { queue, id: RECORD_ROW_ID }, onFocusConsumed: () => {},
+  });
+  await settle(window);
+
+  const dialog = container.querySelector('[role="dialog"]');
+  assert.ok(dialog, 'the focus opened no sidebar');
+  assert.deepEqual(recordRequests(asked), [focusedUrl]);
+  const detail = oneByTestId(dialog, 'esc-detail').textContent;
+  assert.ok(detail.includes('the focused story'), detail);
 });

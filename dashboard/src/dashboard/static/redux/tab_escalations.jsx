@@ -1,7 +1,8 @@
 /* Escalations tab — read-only queue view.
  *
- * Its render decisions are exercised in a jsdom window by
- * dashboard/tests/js/jsx_render.test.mjs; the pure decisions lifted OUT of
+ * Its render decisions are exercised in a jsdom window: the sidebar and the
+ * cross-tab focus handoff by dashboard/tests/js/jsx_render_escalations.test.mjs,
+ * its pinning tile by dashboard/tests/js/jsx_render.test.mjs; the pure decisions lifted OUT of
  * this file are covered by `node --test` under dashboard/tests/js/, and the
  * remaining wiring contracts by dashboard/tests/test_tab_escalations.py.
  *
