@@ -21,10 +21,11 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, TypeVar
 
 import pytest
 from _orch_helpers import count_git_spawns
+from _tree_scan import is_frozen_dataclass
 
 _Outcome = TypeVar('_Outcome')
 
@@ -57,7 +58,7 @@ def _mutable_parts(value: object, where: str) -> Iterator[str]:
     if isinstance(value, _MUTABLE_BUILTINS):
         yield f'{where} is a {type(value).__name__}'
     elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-        if not cast(Any, type(value)).__dataclass_params__.frozen:
+        if not is_frozen_dataclass(value):
             yield f'{where} is an unfrozen {type(value).__name__}'
         for field in dataclasses.fields(value):
             yield from _mutable_parts(getattr(value, field.name), f'{where}.{field.name}')
