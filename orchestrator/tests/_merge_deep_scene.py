@@ -1281,4 +1281,21 @@ class SharedScenes:
         return Shared(outcome, spawns, built_here=True)
 
 
+
+@dataclass
+class SpawnCharge:
+    """The git spawns a test is charged for shared builds it read but did not run.
+
+    A reader of a memoised outcome makes no spawns of its own, so a spawn
+    budget charges it the build's count: a blind counting seam still charges 0.
+    """
+
+    spawns: int = 0
+
+    def charged(self, shared: Shared[_Outcome]) -> _Outcome:
+        if not shared.built_here:
+            self.spawns += shared.build_spawns
+        return shared.outcome
+
+
 SHARED_SCENES = SharedScenes()
