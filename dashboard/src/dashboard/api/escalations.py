@@ -44,6 +44,7 @@ from dashboard.data.datum import Datum
 from dashboard.data.escalation_analytics import build_escalation_analytics
 from dashboard.data.escalation_corpus import (
     EscalationCorpus,
+    MissKind,
     QueueKind,
     QueueRef,
     RecordMiss,
@@ -121,19 +122,37 @@ async def api_escalation_record(
     corpus = await acquire_corpus(corpus_queues(config), now=clock())
     if corpus.value is None:
         found: Escalation | RecordMiss = RecordMiss(
-            f'the escalation corpus was not read: {corpus.reason}'
+            MissKind.CORPUS_UNREAD, f'the escalation corpus was not read: {corpus.reason}',
         )
     else:
         found = live_record(corpus.value, queue_id, escalation_id)
     match found:
         case Escalation():
             return JSONResponse({'ESCALATION_RECORD': found.to_dict()})
-        case RecordMiss(reason=reason):
+        case RecordMiss(kind=kind, reason=reason):
+            status_code, error = _miss_answer(kind)
             return JSONResponse(
-                {'error': 'escalation_not_found', 'detail': reason}, status_code=404,
+                {'error': error, 'miss': kind, 'detail': reason}, status_code=status_code,
             )
         case _:
             assert_never(found)
+
+
+def _miss_answer(kind: MissKind) -> tuple[int, str]:
+    """The HTTP status and error code a record miss is answered with.
+
+    Only a queue that was read and does not hold the record is a client-side
+    absence; a queue the server could not read is the server's failure.
+    """
+    match kind:
+        case MissKind.UNKNOWN_QUEUE | MissKind.ABSENT:
+            return 404, 'escalation_not_found'
+        case MissKind.AMBIGUOUS:
+            return 409, 'escalation_ambiguous'
+        case MissKind.UNREACHED | MissKind.CORPUS_UNREAD:
+            return 503, 'escalation_queue_unread'
+        case _:
+            assert_never(kind)
 
 
 # ---------------------------------------------------------------------------

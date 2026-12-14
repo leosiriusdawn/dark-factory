@@ -35,6 +35,7 @@ from dashboard.data.escalation_corpus import (
     EscalationCorpus,
     EscalationView,
     Location,
+    MissKind,
     PendingEscalations,
     QueueKind,
     QueueRef,
@@ -447,6 +448,7 @@ class TestLiveRecord:
         found = live_record(walk_corpus((queue,)), queue.id, 'esc-mem0-write-retry-backlog-1')
 
         assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.ABSENT
         assert 'live queue' in found.reason
 
     def test_an_unknown_id_is_a_miss(self, tmp_path):
@@ -457,7 +459,8 @@ class TestLiveRecord:
         found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-99')
 
         assert isinstance(found, RecordMiss)
-        assert found.reason
+        assert found.kind is MissKind.ABSENT
+        assert 'esc-7-99' in found.reason
 
     def test_a_queue_the_corpus_does_not_carry_is_a_miss_naming_it(self, tmp_path):
         queue_dir = tmp_path / 'escalations'
@@ -468,6 +471,7 @@ class TestLiveRecord:
         found = live_record(walk_corpus((queue,)), other, 'esc-7-1')
 
         assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.UNKNOWN_QUEUE
         assert other in found.reason
 
     def test_an_unreached_queue_is_a_miss(self, tmp_path):
@@ -476,7 +480,20 @@ class TestLiveRecord:
         found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-1')
 
         assert isinstance(found, RecordMiss)
-        assert found.reason
+        assert found.kind is MissKind.UNREACHED
+        assert str(tmp_path / 'never-escalated') in found.reason
+
+    def test_several_root_records_carrying_the_id_are_an_ambiguous_miss(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-7-1'))
+        (queue_dir / 'esc-7-1-copy.json').write_text(json.dumps(_record('esc-7-1')))
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.AMBIGUOUS
+        assert found.reason.startswith('2 records')
 
     def test_an_id_at_another_queues_root_is_a_miss_for_this_one(self, tmp_path):
         first_dir = tmp_path / 'a' / 'escalations'

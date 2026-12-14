@@ -88,7 +88,7 @@ def test_an_unknown_queue_is_not_found(client, tmp_path):
 
     assert resp.status_code == 404
     body = resp.json()
-    assert body['error'] == 'escalation_not_found'
+    assert (body['error'], body['miss']) == ('escalation_not_found', 'unknown_queue')
     assert str(tmp_path / 'elsewhere') in body['detail']
 
 
@@ -101,5 +101,31 @@ def test_an_archived_only_record_is_not_found(client, tmp_path):
 
     assert resp.status_code == 404
     body = resp.json()
-    assert body['error'] == 'escalation_not_found'
+    assert (body['error'], body['miss']) == ('escalation_not_found', 'absent')
     assert 'live queue' in body['detail']
+
+
+def test_a_queue_directory_the_server_could_not_read_is_a_server_failure(client, tmp_path):
+    config = DashboardConfig(project_root=tmp_path, known_project_roots=[], escalation_urls={})
+    config.reconciliation_escalations_dir.mkdir(parents=True, exist_ok=True)
+    client.app.state.config = config
+
+    resp = client.get(_url('esc-3-1', str(tmp_path)))
+
+    assert resp.status_code == 503
+    body = resp.json()
+    assert (body['error'], body['miss']) == ('escalation_queue_unread', 'unreached')
+    assert str(config.escalations_dir) in body['detail']
+
+
+def test_an_id_several_live_records_carry_is_a_conflict(client, tmp_path):
+    config = _config(tmp_path)
+    _put(config.escalations_dir, _record('esc-3-1'))
+    (config.escalations_dir / 'esc-3-1-copy.json').write_text(json.dumps(_record('esc-3-1')))
+    client.app.state.config = config
+
+    resp = client.get(_url('esc-3-1', str(tmp_path)))
+
+    assert resp.status_code == 409
+    body = resp.json()
+    assert (body['error'], body['miss']) == ('escalation_ambiguous', 'ambiguous')

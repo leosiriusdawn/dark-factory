@@ -405,10 +405,21 @@ def pending_escalation_ids(
     return PendingEscalations(_pending_ids_by(scan, lambda escalation: escalation.task_id))
 
 
+class MissKind(enum.StrEnum):
+    """Why no escalation record was served: the record is not there, or the queue was not read."""
+
+    UNKNOWN_QUEUE = 'unknown_queue'
+    CORPUS_UNREAD = 'corpus_unread'
+    UNREACHED = 'unreached'
+    ABSENT = 'absent'
+    AMBIGUOUS = 'ambiguous'
+
+
 @dataclass(frozen=True, slots=True)
 class RecordMiss:
-    """Why :func:`live_record` found no record to serve, in words for the reader."""
+    """Why :func:`live_record` found no record to serve: its kind, and in words for the reader."""
 
+    kind: MissKind
     reason: str
 
 
@@ -424,9 +435,11 @@ def live_record(
     try:
         scan = corpus.scan(queue_id)
     except KeyError:
-        return RecordMiss(f'no escalation queue {queue_id!r}')
+        return RecordMiss(MissKind.UNKNOWN_QUEUE, f'no escalation queue {queue_id!r}')
     if not scan.reached:
-        return RecordMiss(f'the queue directory {scan.queue.directory} was not reached')
+        return RecordMiss(
+            MissKind.UNREACHED, f'the queue directory {scan.queue.directory} was not reached',
+        )
     found = [
         record.escalation for record in scan.records
         if record.location is Location.ROOT and record.escalation.id == escalation_id
@@ -436,10 +449,12 @@ def live_record(
             return record
         case []:
             return RecordMiss(
+                MissKind.ABSENT,
                 f'{escalation_id} is not in the live queue {scan.queue.label} '
                 '(resolved or archived since the list was served?)'
             )
         case _:
             return RecordMiss(
+                MissKind.AMBIGUOUS,
                 f'{len(found)} records in the live queue {scan.queue.label} carry the id {escalation_id}'
             )
