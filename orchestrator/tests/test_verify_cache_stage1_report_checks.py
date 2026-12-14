@@ -6,6 +6,7 @@ Every record is written by its real writer, or is that writer's JSON edited wher
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import Callable, Mapping
@@ -19,9 +20,12 @@ from _fake_task_server import FakeTaskServer
 from _scene_git import git
 from _stage1_figures_fixtures import FixtureRepo, observed_pass_at, plain_pass_at
 from _stage1_report_fixtures import PassSpec, observed_test
+from click.testing import CliRunner, Result
 from shared.finding_area import load_area_map
 from shared.testing_sockets import refused_port
 
+from orchestrator.cli import main
+from orchestrator.config import GitConfig
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify_cache.defect_filing import (
     Filed,
@@ -464,3 +468,98 @@ class TestCapstoneCheck:
 
         assert _snapshot(data) == before
         capsys.readouterr()
+
+
+# --- the CLI: `verify-cache report --check` and `--capstone-check`, run with no config from the main checkout ---
+
+DEFAULT_MAIN = GitConfig.model_fields['main_branch'].default
+LONG_AGO = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+LONG_AGO_ANCHOR = datetime.combine(LONG_AGO.date() + ANCHOR_AFTER_LIVE, datetime.min.time(), UTC)
+
+
+class TestCli:
+    @pytest.fixture(autouse=True)
+    def _no_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
+
+    def _invoke(self, monkeypatch: pytest.MonkeyPatch, cwd: Path, *flags: str) -> Result:
+        monkeypatch.chdir(cwd)
+        result = CliRunner().invoke(main, ['verify-cache', 'report', *flags])
+        assert not report_record_path(cwd).exists() or flags == ('--check',)
+        return result
+
+    def _answered(self, result: Result, exit_code: int) -> dict[str, Any]:
+        assert result.exit_code == exit_code, result.output
+        _, note = _note(result.stdout)
+        return note
+
+    def test_check_passes(self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+        _write_report(repo.checkout)
+        asyncio.run(_answered_attempt(repo.checkout))
+        before = _snapshot(repo.checkout / 'data')
+
+        note = self._answered(self._invoke(monkeypatch, repo.checkout, '--check'), 0)
+
+        assert note['answer'] == 'pass'
+        assert _snapshot(repo.checkout / 'data') == before
+
+    def test_check_is_not_yet_with_no_report_run(self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+        note = self._answered(self._invoke(monkeypatch, repo.checkout, '--check'), os.EX_TEMPFAIL)
+        assert note['answer'] == 'not yet'
+        assert not report_record_path(repo.checkout).exists()
+
+    def test_check_cannot_read_a_report_record_that_is_not_json(
+        self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        path = report_record_path(repo.checkout)
+        path.parent.mkdir(parents=True)
+        path.write_text('not json')
+
+        note = self._answered(self._invoke(monkeypatch, repo.checkout, '--check'), 1)
+
+        assert note['answer'] == 'unreadable'
+        assert path.read_text() == 'not json'
+
+    def test_capstone_check_passes(self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+        git(repo.checkout, 'branch', '-M', DEFAULT_MAIN)
+        repo.commit_on_main_at({CONFIG_FILE: LIVE_YAML}, 'observation goes live', LONG_AGO)
+        for n in range(CAPSTONE_PASSES):
+            observed_pass_at(_store(repo), USABLE, HEAD, LONG_AGO_ANCHOR + timedelta(hours=n))
+
+        note = self._answered(self._invoke(monkeypatch, repo.checkout, '--capstone-check'), 0)
+
+        assert (note['answer'], note['passes']) == ('pass', CAPSTONE_PASSES)
+
+    def test_capstone_check_is_not_yet_with_no_anchor(self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+        git(repo.checkout, 'branch', '-M', DEFAULT_MAIN)
+
+        note = self._answered(self._invoke(monkeypatch, repo.checkout, '--capstone-check'), os.EX_TEMPFAIL)
+
+        assert (note['answer'], note['anchor']) == ('not yet', None)
+
+    def test_capstone_check_cannot_read_a_malformed_pass(self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+        git(repo.checkout, 'branch', '-M', DEFAULT_MAIN)
+        run_dir = observed_pass_at(_store(repo), USABLE, HEAD, LONG_AGO_ANCHOR)
+        (run_dir / 'pass.json').write_text('{"format": 2}')
+
+        note = self._answered(self._invoke(monkeypatch, repo.checkout, '--capstone-check'), 1)
+
+        assert note['answer'] == 'unreadable'
+
+    def test_both_flags_are_a_usage_error(self, repo: FixtureRepo, monkeypatch: pytest.MonkeyPatch) -> None:
+        result = self._invoke(monkeypatch, repo.checkout, '--check', '--capstone-check')
+        assert result.exit_code == 2, result.output
+        assert '--check' in result.output and '--capstone-check' in result.output
+
+    @pytest.mark.parametrize('flag', ['--check', '--capstone-check'])
+    def test_a_directory_in_no_checkout_prints_why_and_exits_1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str,
+    ) -> None:
+        nowhere = tmp_path / 'nowhere'
+        nowhere.mkdir()
+
+        result = self._invoke(monkeypatch, nowhere, flag)
+
+        assert result.exit_code == 1, result.output
+        lines = result.stdout.splitlines()
+        assert lines and all(line.startswith('# ') for line in lines), lines

@@ -80,12 +80,67 @@ def test_help_override_renders_as_the_config_help():
     assert _flattened(cli_config.CONFIG_OPTION_HELP) not in _flattened(result.stdout)
 
 
+def _loader_probe(received: list, *, load: bool) -> click.Command:
+    @click.command()
+    @cli_config.pass_config_loader()
+    def probe(config_loader):
+        received.append(config_loader)
+        if load:
+            received.append(config_loader())
+
+    return probe
+
+
+def test_a_loader_command_runs_without_a_config_while_it_never_loads_one(monkeypatch):
+    monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
+    received: list = []
+
+    result = CliRunner().invoke(_loader_probe(received, load=False), [])
+
+    assert result.exit_code == 0, result.output
+    [loader] = received
+    assert callable(loader)
+
+
+def test_loading_with_no_config_fails_as_pass_config_does(monkeypatch):
+    monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
+    received: list = []
+
+    result = CliRunner().invoke(_loader_probe(received, load=True), [])
+
+    assert result.exit_code == 1
+    assert MISSING_CONFIG_LINE in result.stderr
+    assert len(received) == 1
+
+
+def test_the_loader_loads_the_config_given(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
+    config_file = tmp_path / 'dark-factory-orchestrator.yaml'
+    config_file.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
+    received: list = []
+
+    result = CliRunner().invoke(_loader_probe(received, load=True), ['--config', str(config_file)])
+
+    assert result.exit_code == 0, result.output
+    [_, config] = received
+    assert isinstance(config, OrchestratorConfig)
+    assert Path(config.project_root) == tmp_path
+
+
+def test_the_loader_s_help_is_pass_config_s():
+    result = CliRunner().invoke(_loader_probe([], load=False), ['--help'], terminal_width=100)
+
+    assert result.exit_code == 0, result.output
+    assert _flattened(cli_config.CONFIG_OPTION_HELP) in _flattened(result.stdout)
+
+
 CONFIG_LOADING_ARGVS = [
     ['run'],
     ['status'],
     ['flake-ledger'],
     ['flake-ledger-accept', 'tests/test_x.py::test_a', '--ruling', 'r'],
     ['verify-cache', 'status'],
+    ['verify-cache', 'report'],
     ['probe-models'],
     ['verify-merge', '--sha', '0' * 40, '--spec', '{}'],
     ['verify-task', '--sha', '0' * 40, '--spec', '{}'],
