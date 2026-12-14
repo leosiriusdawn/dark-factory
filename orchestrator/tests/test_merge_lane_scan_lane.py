@@ -49,11 +49,13 @@ from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.scan_lane import (
     AUTO_OFF_TASK_ID,
     ESCALATION_TASK_ID,
+    AbandonReason,
     CulpritScanRunner,
     EntryVerdict,
     ScanEnd,
     ScanProbe,
     ScanQueue,
+    ScanTreeRecord,
     read_merge_scan,
 )
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
@@ -566,13 +568,52 @@ class TestTheMergeScanRow:
         assert (record.observation_id, record.outcome, record.tree_secs) == ('obs1', ScanEnd.APPLIED, (1.0,) * 6)
         assert record.verdict is not None
         assert record.verdict.members['B2'] is MemberVerdict.CULPRIT
+        assert (record.request_ids, record.reason, record.waited_secs, record.probe) == (_OWN, None, 0.0, False)
+
+        def passed(tree: str) -> ScanTreeRecord:
+            return ScanTreeRecord(tree=tree, statuses={T: PASS}, confirm={}, secs=1.0, problem=None)
+
+        def failed(tree: str) -> ScanTreeRecord:
+            return ScanTreeRecord(tree=tree, statuses={T: FAIL}, confirm={T: FAIL}, secs=1.0, problem=None)
+        assert record.trees == (passed('root'), failed('tip'), passed('S'), passed('B1'), failed('B2'), passed('B3'))
+        assert record.tree_secs == tuple(tree.secs for tree in record.trees)
+
+    async def test_an_abandoned_row_reads_back_with_its_reason(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+        scene.runner.die = RuntimeError('scan worktree exploded')
+
+        await scene.scanned(entry_verdict())
+
+        [row] = scene.scan_rows()
+        record = read_merge_scan(row)
+        assert (record.outcome, record.reason, record.verdict, record.trees) == (
+            ScanEnd.ABANDONED, AbandonReason.DIED, None, (),
+        )
+
+    def _row(self, *trees: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'observation_id': 'o', 'request_ids': ['a'], 'outcome': 'abandoned', 'reason': 'died', 'verdict': None,
+            'waited_secs': None, 'probe': False, 'trees': list(trees),
+        }
+
+    def _tree_row(self, **fields: object) -> dict[str, Any]:
+        return {
+            'tree': 'root', 'statuses': [{'check': T.to_event_data(), 'status': 'pass'}], 'confirm': [],
+            'secs': 1.0, 'problem': None, **fields,
+        }
 
     @pytest.mark.parametrize('secs', [float('nan'), float('inf'), -1.0, None, True])
     async def test_a_tree_without_finite_seconds_is_refused_naming_its_field(self, secs: object) -> None:
-        row = {'observation_id': 'o', 'outcome': 'abandoned', 'verdict': None, 'trees': [{'secs': 1.0}, {'secs': secs}]}
+        row = self._row(self._tree_row(), self._tree_row(secs=secs))
         with pytest.raises(MergeEvidenceDecodeError) as raised:
             read_merge_scan(row)
         assert raised.value.field == 'trees[1].secs'
+
+    async def test_an_unknown_status_is_refused_naming_its_field(self) -> None:
+        row = self._row(self._tree_row(statuses=[{'check': T.to_event_data(), 'status': 'maybe'}]))
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_merge_scan(row)
+        assert raised.value.field == 'trees[0].statuses[0].status'
 
 
 class TestTheQueue:
