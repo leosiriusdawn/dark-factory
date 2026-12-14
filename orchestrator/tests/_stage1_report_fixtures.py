@@ -164,7 +164,8 @@ class Flags:
 
 @dataclass(frozen=True)
 class PassSpec:
-    """One observed pass: its start and head, its first run's modules and which left observations."""
+    """One observed pass: its start and head, its first run's modules and which left observations, and the CPU
+    of a module named in *cpu* (one user second otherwise)."""
 
     started_at: datetime = STARTED
     head: str = HEAD
@@ -173,6 +174,7 @@ class PassSpec:
     not_run: tuple[ModuleNotRun, ...] = ()
     silent: frozenset[str] = frozenset()
     flags: Flags = Flags()
+    cpu: Mapping[str, CpuTimes] = field(default_factory=dict)
 
 
 def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
@@ -185,7 +187,7 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
     modules = tuple(
         ModulePass(
             module,
-            CpuTimes(1.0, 0.0),
+            spec.cpu.get(module, CpuTimes(1.0, 0.0)),
             EndedBy.EXIT if module not in spec.incomplete else EndedBy.TIMEOUT,
             module not in spec.incomplete,
         )

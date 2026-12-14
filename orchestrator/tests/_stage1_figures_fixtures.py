@@ -134,18 +134,31 @@ def observed_pass_at(
     return run_dir
 
 
-def plain_pass_at(store: ObservationStore, head: str, started_at: datetime, modules: Sequence[str]) -> Path:
-    """A usable plain pass of observe-run at *head*, every one of *modules* completed; its run directory."""
+def plain_pass_at(
+    store: ObservationStore,
+    head: str,
+    started_at: datetime,
+    modules: Sequence[str],
+    *,
+    cpu: Mapping[str, CpuTimes] | None = None,
+    incomplete: frozenset[str] = frozenset(),
+) -> Path:
+    """A plain pass of observe-run at *head*, each of *modules* completed unless in *incomplete*, with its CPU from
+    *cpu* (one user second otherwise); usable while more than half complete. Its run directory."""
     run_dir = store.start_pass(started_at, Observed.NO)
-    record = PassRecord(
-        head, Observed.NO, started_at, tuple(_completed(module) for module in modules), writer=Writer.OBSERVE_RUN,
+    legs = tuple(
+        _completed(module, (cpu or {}).get(module, _ONE_SECOND), completed=module not in incomplete)
+        for module in modules
     )
-    store.write_record(run_dir, record)
+    store.write_record(run_dir, PassRecord(head, Observed.NO, started_at, legs, writer=Writer.OBSERVE_RUN))
     return run_dir
 
 
-def _completed(module: str) -> ModulePass:
-    return ModulePass(module, CpuTimes(1.0, 0.0), EndedBy.EXIT, True)
+_ONE_SECOND = CpuTimes(1.0, 0.0)
+
+
+def _completed(module: str, cpu: CpuTimes = _ONE_SECOND, *, completed: bool = True) -> ModulePass:
+    return ModulePass(module, cpu, EndedBy.EXIT if completed else EndedBy.TIMEOUT, completed)
 
 
 def _record_in(store: ObservationStore, run_dir: Path) -> PassRecord:
