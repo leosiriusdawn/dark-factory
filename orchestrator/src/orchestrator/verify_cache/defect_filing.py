@@ -1,7 +1,8 @@
-"""Turn the verify cache's defect rows into tasks, slowly and never twice for one site.
+"""Turn lane instruments' finding rows into tasks, slowly and never twice for one open site.
 
 Spec: plans/verify-result-cache-prd-a7-per-test.md A7.4 and A7.20;
-docs/quality-findings-contract.md §13.
+docs/quality-findings-contract.md §13; docs/test-cost-classes.md for the
+cost-class cadence.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ _NO_REPLY = 'no tool reply; see the shared.mcp_post / shared.mcp_envelope warnin
 
 _T = TypeVar('_T')
 
+_DONE = 'done'
 _CHILD_PREFIX = 'child:'
 _RESERVED_PREFIXES = ('slug:', _CHILD_PREFIX)
 
@@ -56,6 +58,29 @@ class Instrument(StrEnum):
 
     REPORT = 'verify-cache-report'
     CENSUS = 'verify-cache-env-census'
+    COST_CLASS_CADENCE = 'cost-class-cadence'
+
+    @property
+    def refiles_done(self) -> bool:
+        """Whether a key whose every carrying task is done is filed again (§8 step 1c), not kept (§13 departure 3)."""
+        return _INSTRUMENT_FACTS[self].refiles_done
+
+    @property
+    def spec(self) -> str:
+        return _INSTRUMENT_FACTS[self].spec
+
+
+class _InstrumentFacts(NamedTuple):
+    refiles_done: bool
+    spec: str
+
+
+_VERIFY_CACHE_SPEC = 'plans/verify-result-cache-prd-a7-per-test.md A7.4'
+_INSTRUMENT_FACTS = {
+    Instrument.REPORT: _InstrumentFacts(refiles_done=False, spec=_VERIFY_CACHE_SPEC),
+    Instrument.CENSUS: _InstrumentFacts(refiles_done=False, spec=_VERIFY_CACHE_SPEC),
+    Instrument.COST_CLASS_CADENCE: _InstrumentFacts(refiles_done=True, spec='docs/test-cost-classes.md'),
+}
 
 
 class Severity(StrEnum):
@@ -80,6 +105,7 @@ class DefectTable(StrEnum):
     FAILS_ONLY_UNDER_OBSERVATION = 'kind:fails-only-under-observation'
     CENSUS_WORKING_DIRECTORY = 'kind:census-working-directory'
     CENSUS_HOME_AND_GIT = 'kind:census-home-and-git'
+    COST_CLASS_GROWTH = 'kind:cost-class-growth'
 
     @property
     def instrument(self) -> Instrument:
@@ -93,11 +119,23 @@ class DefectTable(StrEnum):
     def severity_floor(self) -> Severity:
         return _TABLE_FACTS[self].severity_floor
 
+    @property
+    def tests_label(self) -> str:
+        """What a filed task's description calls the row's tests."""
+        return _TABLE_FACTS[self].tests_label
+
+    @property
+    def seconds_label(self) -> str:
+        """What a filed task's description calls the row's seconds."""
+        return _TABLE_FACTS[self].seconds_label
+
 
 class _TableFacts(NamedTuple):
     instrument: Instrument
     title: str
     severity_floor: Severity
+    tests_label: str = 'Tests affected'
+    seconds_label: str = 'summed'
 
 
 _TABLE_FACTS = {
@@ -114,6 +152,10 @@ _TABLE_FACTS = {
         Instrument.CENSUS,
         'Test fails with an empty home and masked git configuration',
         Severity.HIGH,
+    ),
+    DefectTable.COST_CLASS_GROWTH: _TableFacts(
+        Instrument.COST_CLASS_CADENCE, 'Test cost grew', Severity.LOW,
+        tests_label='Costliest tests now', seconds_label='of growth per pass',
     ),
 }
 
@@ -536,7 +578,8 @@ async def file_rows(
     since_last_filing_hours: float,
     run: FilingRun,
 ) -> Filed:
-    """File the largest fileable rows, at most *cap* per *since_last_filing_hours* window; never a keyed site.
+    """File the largest fileable rows, at most *cap* per *since_last_filing_hours* window; never a keyed site,
+    except that an instrument that refiles_done files again a site only done tasks key.
 
     An attempt whose key lookup the task server did not answer files and
     resolves nothing. Either way the run record says whether it answered.
@@ -590,16 +633,20 @@ async def _file(
     server: _TaskServer,
     keyed: Mapping[str, DefectRow],
     record: RunRecord,
-    found: Mapping[str, str],
+    found: Mapping[str, tuple[_Carrier, ...]],
     window: _Window,
     run: FilingRun,
 ) -> tuple[Filed, RunRecord]:
     """Settle recorded tickets, submit under the cap, resolve the new tickets; the record carries the old attempt."""
     ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed), dropped=dict(record.dropped))
     await _resolve(server, ledger.open_tickets(), ledger, run)
-    standing = {key: _standing(key, row, found, ledger) for key, row in keyed.items()}
+    refiles_done = run.instrument.refiles_done
+    standing = {
+        key: _standing(key, row, _keeper(found.get(key, ()), refiles_done), ledger) for key, row in keyed.items()
+    }
     selected = window.select([key for key, outcome in standing.items() if outcome is None], keyed)
-    submitted = await _submit(server, [(key, keyed[key]) for key in selected], ledger, run)
+    submissions = {key: _submission(keyed[key], key, run, _superseded(found.get(key, ()))) for key in selected}
+    submitted = await _submit(server, submissions, ledger)
     last_filing_at = run.at if submitted.tickets else record.last_filing_at
     _write_record(run, ledger.record(last_filing_at, record.last_attempt))
     await _resolve(server, submitted.tickets, ledger, run)
@@ -615,7 +662,7 @@ async def _file(
 
 
 def _in_flight(
-    tickets: Mapping[str, TicketEntry], found: Mapping[str, str], keyed: Mapping[str, DefectRow],
+    tickets: Mapping[str, TicketEntry], found: Mapping[str, tuple[_Carrier, ...]], keyed: Mapping[str, DefectRow],
 ) -> dict[str, TicketEntry]:
     """The recorded entries still to follow: no task carries the key, and a ticket or a row to resubmit is left."""
     return {
@@ -716,28 +763,35 @@ class _TaskServer:
         return max(0.0, self.deadline - asyncio.get_running_loop().time())
 
 
+class _Carrier(NamedTuple):
+    """A task carrying a finding key, as the lookup returned it."""
+
+    task_id: str
+    status: str
+
+
 @dataclass(frozen=True)
 class _Lookup:
-    found: Mapping[str, str]
+    found: Mapping[str, tuple[_Carrier, ...]]
     calls: int
     failure: str | None
 
 
 async def _look_up(server: _TaskServer, keys: Sequence[str]) -> _Lookup:
-    """The task id carrying each key, from one find_tasks_by_metadata per key (a probe when none)."""
+    """The tasks carrying each key, from one find_tasks_by_metadata per key (a probe when none)."""
     queries: list[tuple[str | None, dict[str, Any]]] = (
         [(key, {'key': KEY_FIELD, 'value': key}) for key in keys]
         or [(None, {'key': KEY_FIELD, 'limit': 1})]
     )
     answers = await server.call_each('find_tasks_by_metadata', [query for _key, query in queries])
-    found: dict[str, str] = {}
+    found: dict[str, tuple[_Carrier, ...]] = {}
     failures: list[str] = []
     for (key, _query), answer in zip(queries, answers, strict=True):
-        task_ids, failure = _found_task_ids(answer)
+        carriers, failure = _found_carriers(answer)
         if failure is not None:
             failures.append(failure)
-        elif task_ids and key is not None:
-            found[key] = task_ids[0]
+        elif carriers and key is not None:
+            found[key] = carriers
     calls = sum(answer.delivered for answer in answers)
     if failures:
         answered = len(queries) - len(failures)
@@ -745,20 +799,34 @@ async def _look_up(server: _TaskServer, keys: Sequence[str]) -> _Lookup:
     return _Lookup(found, calls, None)
 
 
-def _found_task_ids(answer: _Answer) -> tuple[list[str], str | None]:
+def _found_carriers(answer: _Answer) -> tuple[tuple[_Carrier, ...], str | None]:
     if answer.reply is None:
-        return [], answer.failure or _NO_REPLY
+        return (), answer.failure or _NO_REPLY
     results = answer.reply.get('results')
     if not isinstance(results, list) or not all(isinstance(r, dict) and 'task_id' in r for r in results):
-        return [], f'find_tasks_by_metadata answered without a results list: {str(answer.reply)[:200]}'
-    return [str(result['task_id']) for result in results], None
+        return (), f'find_tasks_by_metadata answered without a results list: {str(answer.reply)[:200]}'
+    return tuple(_Carrier(str(result['task_id']), str(result.get('status'))) for result in results), None
+
+
+def _keeper(carriers: Sequence[_Carrier], refiles_done: bool) -> str | None:
+    """The carrying task that keeps a key from being filed: the first carrier not done, or, when the instrument
+    does not refile done keys, the first carrier of any status."""
+    if not refiles_done:
+        return carriers[0].task_id if carriers else None
+    return next((carrier.task_id for carrier in carriers if carrier.status != _DONE), None)
+
+
+def _superseded(carriers: Sequence[_Carrier]) -> str | None:
+    """The newest done task a re-filed key supersedes: the lookup lists carriers by ascending task id."""
+    done = [carrier.task_id for carrier in carriers if carrier.status == _DONE]
+    return done[-1] if done else None
 
 
 def _unanswered(keyed: Mapping[str, DefectRow], record: RunRecord, failure: str) -> Filed:
     """What the record alone says of each row, when the task server did not answer the lookup."""
     ledger = _Ledger(dict(record.tickets), dict(record.dropped))
     outcomes = tuple(
-        _standing(key, row, {}, ledger) or RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
+        _standing(key, row, None, ledger) or RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
         for key, row in keyed.items()
     )
     return Filed(outcomes, server_answered=False, lookup_failure=failure, submitted=0)
@@ -807,10 +875,10 @@ class _Ledger:
         return RunRecord(last_filing_at, last_attempt, dict(self.tickets), dict(self.dropped))
 
 
-def _standing(key: str, row: DefectRow, found: Mapping[str, str], ledger: _Ledger) -> RowOutcome | None:
-    """The row's outcome before any submission, or None when it may be filed."""
-    if key in found:
-        return RowOutcome(row, key, FilingState.ALREADY_KEYED, task_id=found[key])
+def _standing(key: str, row: DefectRow, keeper: str | None, ledger: _Ledger) -> RowOutcome | None:
+    """The row's outcome before any submission, or None when it may be filed; *keeper* is the task keying it."""
+    if keeper is not None:
+        return RowOutcome(row, key, FilingState.ALREADY_KEYED, task_id=keeper)
     settled = ledger.settled.get(key)
     if settled is not None and settled.state is FilingState.FILED:
         return settled.outcome(row, key)
@@ -861,18 +929,17 @@ class _Submitted:
     failures: Mapping[str, str]
 
 
-async def _submit(
-    server: _TaskServer, chosen: Sequence[tuple[str, DefectRow]], ledger: _Ledger, run: FilingRun,
-) -> _Submitted:
-    if not chosen:
+async def _submit(server: _TaskServer, submissions: Mapping[str, dict[str, Any]], ledger: _Ledger) -> _Submitted:
+    """Submit each key's task in one batch; *submissions* maps a finding key to its submit_task arguments."""
+    if not submissions:
         return _Submitted({}, {})
     batch = await submit_task_batch(
-        server.base_url, [_submission(row, key, run) for key, row in chosen],
+        server.base_url, list(submissions.values()),
         context=server.context, deadline_secs=server.seconds_left(),
     )
     tickets: dict[str, str] = {}
     failures: dict[str, str] = {}
-    for (key, _row), outcome in zip(chosen, batch.outcomes, strict=True):
+    for key, outcome in zip(submissions, batch.outcomes, strict=True):
         if outcome.ticket is None:
             failures[key] = outcome.failure or _NO_REPLY
             continue
@@ -976,13 +1043,19 @@ def _attempt_record(run: FilingRun, filed: Filed, lookup_calls: int, window: _Wi
     )
 
 
-def _submission(row: DefectRow, key: str, run: FilingRun) -> dict[str, Any]:
+def _submission(row: DefectRow, key: str, run: FilingRun, superseded: str | None) -> dict[str, Any]:
+    """submit_task's arguments for *row*; a re-filed key names the done task it *superseded* (§8 step 1c)."""
+    metadata: dict[str, Any] = {KEY_FIELD: [key], 'x_finding_run': run.run_id, 'source': run.instrument.value}
+    title = f'{row.table.title}: {row.site.anchor}'
+    if superseded is not None:
+        metadata['x_supersedes_task'] = superseded
+        title = f'{title} (supersedes task {superseded})'
     return {
         'project_root': str(run.project_root),
-        'title': f'{row.table.title}: {row.site.anchor}',
+        'title': title,
         'description': _description(row, key, run),
         'priority': severity_of(row).value,
-        'metadata': {KEY_FIELD: [key], 'x_finding_run': run.run_id, 'source': run.instrument.value},
+        'metadata': metadata,
     }
 
 
@@ -995,11 +1068,10 @@ def _description(row: DefectRow, key: str, run: FilingRun) -> str:
         '',
         f'Site: `{row.site.anchor}`',
         f'Table: {row.table.title} (`{row.table.value}`)',
-        f'Tests affected: {len(row.tests)} ({row.seconds:.1f} s summed)',
+        f'{row.table.tests_label}: {len(row.tests)} ({row.seconds:.1f} s {row.table.seconds_label})',
         *listed,
         '',
         f'Finding key: {key}',
         f'Filed by {run.instrument.value}, run {run.run_id}.',
-        'Contract: docs/quality-findings-contract.md §13. '
-        'Spec: plans/verify-result-cache-prd-a7-per-test.md A7.4.',
+        f'Contract: docs/quality-findings-contract.md §13. Spec: {run.instrument.spec}.',
     ])
