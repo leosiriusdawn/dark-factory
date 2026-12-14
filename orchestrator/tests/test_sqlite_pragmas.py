@@ -28,6 +28,8 @@ from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.production_durability
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

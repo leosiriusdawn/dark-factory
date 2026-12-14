@@ -19,7 +19,7 @@ from typing import Any, NamedTuple, Self
 
 import aiosqlite
 
-from shared.sqlite_durability import DURABILITY_TRIAD, require_wal_journal_mode
+from shared.sqlite_durability import active_triad, require_wal_journal_mode
 
 __all__ = [
     'apply_wal_pragmas',
@@ -85,7 +85,8 @@ async def apply_full_durability_pragmas(
     """Configure WAL mode, busy_timeout, and the Phase 3 durability triad.
 
     Delegates to ``apply_wal_pragmas`` for WAL + busy_timeout, then applies
-    ``shared/src/shared/sqlite_durability.py::DURABILITY_TRIAD``.
+    ``shared/src/shared/sqlite_durability.py::active_triad``: ``DURABILITY_TRIAD``
+    unless a test session selected ``SCRATCH``.
 
     Args:
         conn: An open aiosqlite connection.
@@ -93,7 +94,7 @@ async def apply_full_durability_pragmas(
             Pass 0 to skip setting the busy_timeout pragma entirely.
     """
     await apply_wal_pragmas(conn, busy_timeout_ms=busy_timeout_ms)
-    for pragma in DURABILITY_TRIAD:
+    for pragma in active_triad():
         await conn.execute(pragma.statement)
 
 
@@ -339,9 +340,11 @@ class AsyncSqliteBase(abc.ABC):
 
     **Durability**: ``open()`` calls :func:`apply_full_durability_pragmas` on
     every subclass, applying
-    ``shared/src/shared/sqlite_durability.py::DURABILITY_TRIAD``.  A future
-    subclass that needs WAL-only semantics (e.g. an ephemeral or test store)
-    must override ``open()`` and bypass ``apply_full_durability_pragmas``; no
+    ``shared/src/shared/sqlite_durability.py::active_triad``:
+    ``DURABILITY_TRIAD`` unless a test session selected ``SCRATCH`` through
+    ``use_durability``, which is how a test store skips the per-commit fsync.
+    A future subclass that needs WAL-only semantics in production must
+    override ``open()`` and bypass ``apply_full_durability_pragmas``; no
     class-level opt-out toggle exists.
 
     **Transaction mode**: ``autocommit=True`` opens the connection with

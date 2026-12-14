@@ -103,6 +103,10 @@ from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     scrub_secret_env as scrub_secret_env,
 )
+from shared.sqlite_durability import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    Durability,
+    use_durability,
+)
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
@@ -772,6 +776,27 @@ def _hermetic_disk_usage(monkeypatch):
     patches ``shutil.disk_usage`` over this one with its own numbers.
     """
     monkeypatch.setattr(shutil, 'disk_usage', ample_disk_usage)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _scratch_sqlite_durability():
+    """The suite's throwaway tmp-dir stores apply ``shared.sqlite_durability.SCRATCH_TRIAD``: synchronous OFF only.
+
+    A ``production_durability`` test sees FULL. Guard: test_scratch_sqlite_durability.py. The selection
+    lasts the whole session, so a package tested after this one in a shared session would inherit SCRATCH.
+    """
+    with use_durability(Durability.SCRATCH):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _production_durability_when_marked(request):
+    """A ``production_durability`` test's stores apply ``shared.sqlite_durability.DURABILITY_TRIAD``."""
+    if request.node.get_closest_marker('production_durability') is None:
+        yield
+        return
+    with use_durability(Durability.FULL):
+        yield
 
 
 @pytest.fixture(autouse=True)

@@ -28,6 +28,7 @@ from shared.async_sqlite_base import (
     apply_wal_pragmas,
     connect_daemon,
 )
+from shared.sqlite_durability import Durability, use_durability
 
 pytestmark = pytest.mark.medium
 
@@ -131,37 +132,48 @@ class TestApplyWalPragmas:
 # ---------------------------------------------------------------------------
 
 
+_HELPER_PRAGMAS = ('journal_mode', 'busy_timeout', 'synchronous', 'wal_autocheckpoint', 'journal_size_limit')
+
+_FULL_READBACK = {
+    'journal_mode': 'wal',
+    'busy_timeout': 12345,
+    'synchronous': 2,  # FULL
+    'wal_autocheckpoint': 100,
+    'journal_size_limit': 67108864,
+}
+
+
+async def _configured_readback(db_path: Path) -> dict[str, object]:
+    """Every pragma the helper sets, read back from the one connection it configured.
+
+    busy_timeout_ms=12345 tells the configured value from any SQLite default
+    (5000 is a plausible default; 12345 is not).
+    """
+    readback: dict[str, object] = {}
+    async with aiosqlite.connect(str(db_path)) as conn:
+        await apply_full_durability_pragmas(conn, busy_timeout_ms=12345)
+        for name in _HELPER_PRAGMAS:
+            async with conn.execute(f'PRAGMA {name}') as cur:
+                row = await cur.fetchone()
+            assert row is not None
+            readback[name] = row[0]
+    return readback
+
+
 @pytest.mark.asyncio
 class TestApplyFullDurabilityPragmas:
     """apply_full_durability_pragmas delegates to apply_wal_pragmas and adds the
     synchronous/wal_autocheckpoint/journal_size_limit triad."""
 
     async def test_applies_full_pragma_triad(self, tmp_path: Path):
-        """A single call sets journal_mode, busy_timeout, synchronous, wal_autocheckpoint,
-        and journal_size_limit — all five PRAGMAs in one connection open.
+        assert await _configured_readback(tmp_path / 'test.db') == _FULL_READBACK
 
-        Uses busy_timeout_ms=12345 so we can distinguish the configured value
-        from any SQLite default (5000 is a plausible default; 12345 is not).
-        """
+    async def test_applies_the_scratch_triad_when_scratch_is_selected(self, tmp_path: Path):
+        """Under SCRATCH only synchronous changes (0 == OFF), and the selection ends with its block."""
         db_path = tmp_path / 'test.db'
-        async with aiosqlite.connect(str(db_path)) as conn:
-            await apply_full_durability_pragmas(conn, busy_timeout_ms=12345)
-            async with conn.execute('PRAGMA journal_mode') as cur:
-                journal_row = await cur.fetchone()
-            async with conn.execute('PRAGMA busy_timeout') as cur:
-                timeout_row = await cur.fetchone()
-            async with conn.execute('PRAGMA synchronous') as cur:
-                sync_row = await cur.fetchone()
-            async with conn.execute('PRAGMA wal_autocheckpoint') as cur:
-                checkpoint_row = await cur.fetchone()
-            async with conn.execute('PRAGMA journal_size_limit') as cur:
-                size_row = await cur.fetchone()
-
-        assert journal_row is not None and journal_row[0] == 'wal'
-        assert timeout_row is not None and timeout_row[0] == 12345
-        assert sync_row is not None and sync_row[0] == 2  # 2 == FULL
-        assert checkpoint_row is not None and checkpoint_row[0] == 100
-        assert size_row is not None and size_row[0] == 67108864
+        with use_durability(Durability.SCRATCH):
+            assert await _configured_readback(db_path) == {**_FULL_READBACK, 'synchronous': 0}
+        assert await _configured_readback(db_path) == _FULL_READBACK
 
 
 # ---------------------------------------------------------------------------
