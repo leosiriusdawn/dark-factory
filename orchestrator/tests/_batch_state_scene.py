@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +35,10 @@ from _merge_lane_fakes import (
 )
 
 from orchestrator.config import MergeDeepConfig
-from orchestrator.event_store import EventType
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane, MergeRequest
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.verify import VerifyResult
 
 __all__ = [
@@ -158,17 +159,22 @@ class Running:
         for request in requests:
             self.queue.put_nowait(request)
 
+    async def submit(self, events: EventStore, *requests: MergeRequest) -> None:
+        """Enqueue *requests* as the harness does: each writes its merge_queued row now, its merge_finalized row when it resolves."""
+        for request in requests:
+            await enqueue_merge_request(self.queue, request, events)
+
 
 @contextlib.asynccontextmanager
 async def running(
     scene: RestartScene, verifier: TreeKeyedVerifier, *, run_id: str = 'first',
-    speculation_depth: int = 1, **lane_kwargs: Any,
+    speculation_depth: int = 1, remote_runners: Sequence[Any] = (), **lane_kwargs: Any,
 ) -> AsyncIterator[Running]:
-    """A first-process lane over *scene*, local host only, run for the block."""
+    """A first-process lane over *scene*, run for the block: local host only unless given *remote_runners*."""
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = scene.lane(
         queue, run_id=run_id, verifier=verifier, speculation_depth=speculation_depth,
-        remote_runners=[], **lane_kwargs,
+        remote_runners=list(remote_runners), **lane_kwargs,
     )
     async with running_lane(lane) as run:
         yield Running(lane, queue, run)

@@ -16,12 +16,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _batch_state_scene import deep_scene, running, task_request
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
     FakeRemoteRunner,
     FakeVerifier,
     RecordingEscalations,
+    TreeKeyedVerifier,
     VerifyScript,
     branch_merge_request,
     fails,
@@ -30,17 +32,20 @@ from _merge_lane_fakes import (
     lane_scene_config,
     make_lane,
     merge_through_lane,
+    passes,
     pinned_batch_size,
     raises,
     running_lane,
     times_out,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
+from _scan_scene import observations
 from shared.merge_evidence import Check, CheckKind, Evidence, NoEvidence, VerdictFacts
 
 from orchestrator.config import GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.observation import ChainBuild, read_merge_observation
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
@@ -325,3 +330,33 @@ async def test_a_verify_cancelled_by_its_sole_waiter_writes_no_row(tmp_path: Pat
         host.release.set()
 
     assert _rows(store) == []
+
+
+class TestTheChainBuild:
+    """Each row records how many requests the dispatch reserved, how many the chain build merged, and why it stopped."""
+
+    async def test_a_build_cut_short_by_a_conflict(self, tmp_path: Path) -> None:
+        """B and C both add ``shared.txt``, so the third reserved link conflicts with the second."""
+        scene = deep_scene(tmp_path, chain_cap=3)
+        head = await task_request(scene, 'A')
+        second = await branch_merge_request(scene.git_ops, scene.config, 'B', filename='shared.txt')
+        third = await branch_merge_request(scene.git_ops, scene.config, 'C', filename='shared.txt')
+        async with running(scene, TreeKeyedVerifier(lambda files: passes().result)) as run:
+            run.put(head, second, third)
+            for request in (head, second, third):
+                await run.run.outcome(request)
+
+        first = read_merge_observation(observations(scene, 'A')[0])
+        assert first.tree is not None
+        assert [m.request_id for m in first.tree.own_members] == [head.request_id, second.request_id]
+        assert first.chain_build == ChainBuild(reserved=3, built=2, truncated_reason='conflict')
+
+    async def test_a_single_reserves_and_builds_one(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=3)
+        solo = await task_request(scene, 'A')
+        async with running(scene, TreeKeyedVerifier(lambda files: passes().result)) as run:
+            run.put(solo)
+            assert (await run.run.outcome(solo)).status == 'done'
+
+        (row,) = observations(scene, 'A')
+        assert read_merge_observation(row).chain_build == ChainBuild(reserved=1, built=1, truncated_reason=None)

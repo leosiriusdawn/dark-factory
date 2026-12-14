@@ -30,15 +30,16 @@ from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
-from orchestrator.merge_lane.batch_rule import RateCounts, Rates
+from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeRun
-from orchestrator.merge_lane.observation import write_merge_observation
+from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
 from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 
 __all__ = [
     'T',
+    'absent_on_root',
     'fails_where',
     'observations',
     'recorded_rates',
@@ -117,6 +118,17 @@ def fails_where(*names: str, check: Check = _T_CHECK) -> ScanAnswer:
     return answer
 
 
+def absent_on_root(*names: str, check: Check = _T_CHECK) -> ScanAnswer:
+    """*check* absent on the root tree; every other tree answers as ``fails_where(*names)`` does."""
+    elsewhere = fails_where(*names, check=check)
+
+    def answer(tree: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeAnswer:
+        if tree == 'root':
+            return TreeAnswer(statuses={check: CheckStatus.ABSENT} if check in checks else {})
+        return elsewhere(tree, files, checks)
+    return answer
+
+
 def scan_runner(scene: RestartScene, *names: str, check: Check = _T_CHECK) -> TreeScanRunner:
     """A runner over *scene*'s repo whose trees fail *check* (``T`` by default) where they hold one of *names*' files."""
     return TreeScanRunner(fails_where(*names, check=check), repo=scene.config.project_root)
@@ -148,11 +160,7 @@ def observations(scene: RestartScene, task_id: str) -> list[dict[str, Any]]:
 
 def recorded_rates(wire: dict[str, Any]) -> Rates:
     """The rates a ``rule_plan`` row records, as the rule reads them."""
-    return Rates(
-        defect_rate=wire['defect_rate'], cleared_defect_rate=wire['cleared_defect_rate'],
-        unscannable_share=wire['unscannable_share'], scan_tree_cost=wire['scan_tree_cost'],
-        n=RateCounts(**wire['n']),
-    )
+    return Rates.from_wire(wire, 'rule_plan.rates')
 
 
 def seed_scanned_trees(scene: RestartScene, *, trees: int, tree_secs: float, verify_secs: float) -> None:
@@ -172,4 +180,5 @@ def seed_scanned_trees(scene: RestartScene, *, trees: int, tree_secs: float, ver
     passed = VerdictFacts(evidence=Evidence.PASS, no_evidence=None, failing=None, duration_secs=verify_secs, host='local')
     write_merge_observation(
         store, task_id='earlier', request_id='earlier-1', merge_commit='m1', tree=None, facts=passed, rule_plan=None,
+        chain_build=ChainBuild(reserved=1, built=1, truncated_reason=None),
     )

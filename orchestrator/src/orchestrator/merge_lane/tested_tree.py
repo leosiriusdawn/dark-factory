@@ -101,6 +101,11 @@ class TestedTree:
         return next(m for m in self.members if m.own)
 
     @property
+    def own_members(self) -> tuple[TreeMember, ...]:
+        """The verifying entry's own members, in land order; the built-on ones are left out."""
+        return tuple(m for m in self.members if m.own)
+
+    @property
     def verified_commit(self) -> str:
         return self.members[-1].merge_commit
 

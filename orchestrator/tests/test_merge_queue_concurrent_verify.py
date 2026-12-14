@@ -4862,7 +4862,7 @@ class TestVerifyTeardownHelper:
         assert [
             (row['task_id'], row['data'])
             for row in store.speculative_events(EventType.merge_verify_cancelled)
-        ] == [('tid', {'elapsed_ms': 2000, 'fraction': None, 'cause': 'shutdown', 'host': 'local'})]
+        ] == [('tid', {'elapsed_ms': 2000, 'fraction': None, 'cause': 'shutdown', 'host': 'local', 'batch_size': None})]
 
     async def test_a_second_canceller_of_one_dispatch_records_nothing(
         self, git_ops: GitOps,

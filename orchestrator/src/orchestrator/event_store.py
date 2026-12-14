@@ -277,10 +277,12 @@ class EventType(StrEnum):
     # task_id-keyed, phase='merge'; emitted by
     # orchestrator/src/orchestrator/merge_lane/worker.py::
     # SpeculativeMergeWorker._teardown_verify_task.  data {elapsed_ms, fraction,
-    # cause, host} per orchestrator/src/orchestrator/merge_lane/
+    # cause, host, batch_size} per orchestrator/src/orchestrator/merge_lane/
     # verify_cancellation.py::merge_verify_cancelled_data: elapsed from the
     # entry's dispatch; fraction against the host's rolling median completed
-    # verify, null until that host has completed one in this process.
+    # verify, null until that host has completed one in this process;
+    # batch_size the entry's own member count (absent before task 11056).
+    # verify_cancellation.py::read_merge_verify_cancelled decodes it.
     merge_verify_cancelled = 'merge_verify_cancelled'
     # A merge-role scoped-verify red that the isolated-rerun-confirm gate
     # (verify.apply_merge_flake_suppression, PRD task α) demonstrated was a
@@ -502,7 +504,8 @@ class EventType(StrEnum):
     # Task 11049 (plans/merge-pool-batches-prd.md §6.2): one row per verdict of a dispatched
     # in-flight entry, task_id-keyed on the owner. data is
     # merge_lane/observation.py::merge_observation_data's shape {observation_id, request_id,
-    # merge_commit, tree, facts}; facts decode with shared/merge_evidence.py::VerdictFacts.from_event_data.
+    # merge_commit, tree, facts, rule_plan, chain_build}; merge_lane/observation.py::read_merge_observation
+    # decodes it (chain_build is absent on rows written before task 11056).
     merge_observation = 'merge_observation'
     # Task 11051 (plans/merge-pool-batches-prd.md §6.6): one row per change of the merge lane's
     # batch state, data shaped by merge_lane/batch_state.py ({change, ...}).
