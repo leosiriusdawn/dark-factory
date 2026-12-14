@@ -633,3 +633,59 @@ class TestResultLinkInvariants:
     def test_a_bound_task_is_structural_iff_any_link_is(self, bindings, expected):
         links = tuple(ResultLink(f'r{i}', binding, None) for i, binding in enumerate(bindings))
         assert BoundTask(_local('1'), links).binding is expected
+
+
+def _declares(task_id: str, *relations: Relation | None) -> TaskBindings:
+    """One note per relation, each declaring *task_id* with it, in that rank order."""
+    return _bind([
+        _declaring(f'n{i}', 'Nothing named.', _declared(task_id, relation))
+        for i, relation in enumerate(relations, start=1)
+    ])
+
+
+def _lines(bindings: TaskBindings, *facts: TaskFacts) -> list[str]:
+    return _render(bindings, _by_ref(*facts)).splitlines()[1:]
+
+
+class TestRenderDeclarations:
+    """A found structural item carries each declared relation and its reading (relations PRD C3)."""
+
+    def test_a_declared_fix_on_a_pending_task(self):
+        assert _lines(_declares('9', Relation.FIX), _found('9', 'pending')) == [
+            '- pending: 9 "T" (declared fix: fix not landed)',
+        ]
+
+    def test_a_declared_blocker_follows_the_finish(self):
+        done = _found('9', 'done', finished_how='merged', finished_commit='8ca12d33a1b2c3d4')
+        assert _lines(_declares('9', Relation.BLOCKER), done) == [
+            '- done: 9 "T" (merged 8ca12d33a1) (declared blocker: blocker cleared)',
+        ]
+
+    @pytest.mark.parametrize('relation', [Relation.CAUSE, Relation.RELEVANT])
+    def test_a_relation_without_a_reading_is_named_alone(self, relation):
+        assert _lines(_declares('9', relation), _found('9', 'pending')) == [
+            f'- pending: 9 "T" (declared {relation})',
+        ]
+
+    def test_the_declaration_precedes_the_waits(self):
+        pending = _found('9', 'pending', waits_on=((_local('3057'), 'pending'),))
+        assert _lines(_declares('9', Relation.FIX), pending) == [
+            '- pending: 9 "T" (declared fix: fix not landed), waits on 3057 (pending)',
+        ]
+
+    def test_a_link_without_a_relation_adds_nothing(self):
+        assert _lines(_declares('9', None), _found('9', 'pending')) == ['- pending: 9 "T"']
+
+    def test_each_distinct_relation_prints_once_in_link_order(self):
+        bindings = _declares('9', Relation.CAUSE, Relation.FIX, Relation.CAUSE, None)
+        assert _lines(bindings, _found('9', 'pending')) == [
+            '- pending: 9 "T" (declared cause) (declared fix: fix not landed)',
+        ]
+
+    @pytest.mark.parametrize(('facts', 'line'), [
+        (TaskFacts.no_such_task(_local('9')), '- no such task: 9'),
+        (TaskFacts.could_not_check(_local('9'), 'project not registered'),
+         '- could not check: 9 (project not registered)'),
+    ], ids=['no-such-task', 'could-not-check'])
+    def test_a_task_not_found_prints_no_declaration(self, facts, line):
+        assert _lines(_declares('9', Relation.FIX), facts) == [line]
