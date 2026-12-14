@@ -1011,6 +1011,17 @@ content without calling `update_memory`: `fused-memory/scripts/tag_cgl_eta_rehom
 the raw backend over a one-shot population that is already tagged, so it is inert. None of the
 three changes.
 
-**Known residual.** mem0's own `AsyncMemory.update` writes the previous text into its history
-database (`persist_history` defaults on), so a redaction removes a secret from the live record but
-not from mem0's `history.db`. A follow-up was filed for it.
+**History erase (task 13874).** mem0 keeps every text of a record in its history database
+(`persist_history` defaults on): the ADD row's new text, and both texts of each UPDATE, the
+redaction's own UPDATE included. So the secret is in `history.db` before any redaction, and
+skipping mem0's update would not remove it. A redaction therefore writes through
+`fused-memory/src/fused_memory/backends/mem0_client.py::Mem0Backend.redact`. After mem0's update,
+it sets to NULL every text of that record's history rows except the redacted text. It does this on
+its own connection with `secure_delete` on, so the freed bytes are zeroed rather than left in the
+file's free space (`fused-memory/src/fused_memory/backends/mem0_history.py::erase_history_text`).
+The rows themselves stay, with their events and timestamps, but the record's earlier texts are no
+longer recoverable from history. An in-memory history (`persist_history` off) never reaches disk
+and is left alone. If the erase fails, it raises `HistoryEraseFailed` after the live record is
+already redacted; the erase is idempotent, so repeating the same redaction finishes it. Out of
+scope: Qdrant's own storage residue, and history rows of other records that may copy the same
+secret.
