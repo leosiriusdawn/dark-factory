@@ -156,6 +156,10 @@ from orchestrator.quarantine_provenance import (
 from orchestrator.rebase_drops import RebaseDropLedger, run_rebase_reporting_drops
 from orchestrator.recut_ruling import ParkedIncarnation, RecutRuling, RecutRulingViolation
 from orchestrator.script_warnings import log_warnings_despite_success
+from orchestrator.spec_lane_seed_lock_wait import (
+    DEFAULT_SPEC_LANE_SEED_LOCK_WAIT,
+    SpecLaneSeedLockWait,
+)
 from orchestrator.staged_gitlinks import unstage_new_gitlinks
 from orchestrator.teardown import complete_despite_cancellation, path_confirmed_absent
 from orchestrator.tree_removal import remove_tree
@@ -2952,8 +2956,8 @@ async def _give_back_contended_spec_lane(
     await complete_despite_cancellation(pool.release(lane))
 
 
-async def _spec_lane_lock_timeout(lane: Path) -> WarmShortfall:
-    """The shortfall for a seed that timed out waiting for *lane*'s lock, naming its holders.
+async def _spec_lane_lock_timeout(lane: Path, lock_wait_secs: float) -> WarmShortfall:
+    """The shortfall for a seed that waited *lock_wait_secs* for *lane*'s lock, naming its holders.
 
     ONE settled snapshot of the kernel lock table feeds the detail, so every
     log line and record built from it names the same holders (task 3081).
@@ -2962,7 +2966,7 @@ async def _spec_lane_lock_timeout(lane: Path) -> WarmShortfall:
     holders = await _settled_lane_lock_holder_pids(lock_path)
     return WarmShortfall(
         ShortfallReason.SEED_LANE_LOCK_TIMEOUT,
-        f'{lane.name}: seed waited {_SEED_WARM_LANE_LOCK_WAIT_SECS}s for {lock_path} '
+        f'{lane.name}: seed waited {lock_wait_secs:.1f}s for {lock_path} '
         f'(rc={_SEED_WARM_LANE_LOCK_TIMEOUT_RC}); '
         f'{_lane_lock_holder_facts(lock_path, holders)}',
     )
@@ -3298,9 +3302,12 @@ class GitOps:
         proc_root: Path = PROC_ROOT,
         holder_scanner: IndexLockHolderScanner = scan_index_lock_holders,
         cold_fallbacks: ColdFallbackReporter | None = None,
+        spec_lane_seed_lock_wait: SpecLaneSeedLockWait = DEFAULT_SPEC_LANE_SEED_LOCK_WAIT,
     ):
         self.config = config
         self.project_root = project_root
+        # How long acquire_spec_lane waits on held _spec- lane locks, in all.
+        self._spec_lane_seed_lock_wait = spec_lane_seed_lock_wait
         # Reports a warm lane wanted and not obtained (cold_fallback.py).  The
         # cli/recover/evals sites pass none and get a log-only reporter.
         self._cold_fallbacks = reporter_or_log_only(cold_fallbacks, project_root=project_root)
@@ -6151,7 +6158,8 @@ class GitOps:
         release-and-retry / escalate — see the callsites below); only
         :meth:`acquire_spec_lane` tells the timeout apart, giving the
         contended lane back and trying each OTHER FREE ``_spec-`` lane once
-        (task 13115), so its worst case is one bounded wait per FREE lane.
+        (task 13115); its waits across those lanes share one budget
+        (task 7826, :class:`SpecLaneSeedLockWait`).
 
         Returns:
             0   — script ran and exited 0 (seed succeeded, lane is warm).
@@ -7285,6 +7293,14 @@ class GitOps:
             cold, reporting ``seed_lane_lock_timeout`` with every tried lane's
             holders.  Any other fault on a lane falls back cold at once.
 
+        **Lock-wait budget** (task 7826): the seed lock waits of one acquire
+            share ONE budget, the injected :class:`SpecLaneSeedLockWait`.  A
+            lane drawn while another FREE lane remains waits only the short
+            wait; the last candidate waits whatever budget is left; once the
+            budget is spent, a lane still gets a try-lock.  Worst case is
+            about budget + FREE lanes x (reset/clean + 0.5 s holder settle).
+            The rationale lives in ``spec_lane_seed_lock_wait.py``.
+
         **Vanished lane directory**: a lane still registered whose directory
         is gone has its registration removed and takes the create-once path,
         so a pool that hands out its first FREE lane does not re-draw a
@@ -7318,8 +7334,13 @@ class GitOps:
             return wt, False
 
         timed_out: dict[Path, WarmShortfall] = {}
+        started = time.monotonic()
         while (lane := await pool.try_acquire(exclude=timed_out)) is not None:
-            shortfall = await self._ready_or_release_spec_lane(pool, lane, merge_commit)
+            lock_wait = self._spec_lane_seed_lock_wait.lane_wait(
+                time.monotonic() - started,
+                another_lane_free=pool.has_free_lane(exclude=timed_out),
+            )
+            shortfall = await self._ready_or_release_spec_lane(pool, lane, merge_commit, lock_wait)
             if shortfall is None:
                 return lane, True
             if shortfall.reason is not ShortfallReason.SEED_LANE_LOCK_TIMEOUT:
@@ -7329,11 +7350,11 @@ class GitOps:
         return await self._spec_pool_cold_fallback(pool, merge_commit, timed_out)
 
     async def _ready_or_release_spec_lane(
-        self, pool: WarmLanePool, lane: Path, merge_commit: str,
+        self, pool: WarmLanePool, lane: Path, merge_commit: str, lock_wait_secs: float,
     ) -> WarmShortfall | None:
         """:meth:`_ready_spec_lane`, giving *lane* back to *pool* if it raises or is cancelled."""
         try:
-            return await self._ready_spec_lane(lane, merge_commit)
+            return await self._ready_spec_lane(lane, merge_commit, lock_wait_secs)
         except BaseException:
             await complete_despite_cancellation(pool.release(lane))
             raise
@@ -7368,11 +7389,14 @@ class GitOps:
         )
         return await self.create_ephemeral_verify_worktree(merge_commit), False
 
-    async def _ready_spec_lane(self, lane: Path, merge_commit: str) -> WarmShortfall | None:
+    async def _ready_spec_lane(
+        self, lane: Path, merge_commit: str, lock_wait_secs: float,
+    ) -> WarmShortfall | None:
         """Check the acquired *lane* out at *merge_commit* and re-seed it.
 
         The create-once or reset-in-place and the inv.8 re-seed that
-        :meth:`acquire_spec_lane` describes.  Returns None when the lane is
+        :meth:`acquire_spec_lane` describes; the seed waits at most
+        *lock_wait_secs* for the lane lock.  Returns None when the lane is
         warm and ready, else its shortfall: ``seed_lane_lock_timeout`` when
         the seed timed out on the lane lock, which :meth:`acquire_spec_lane`
         answers by giving the lane back and trying another FREE lane, and any
@@ -7405,9 +7429,9 @@ class GitOps:
             )
 
         # ── inv.8: ALWAYS re-seed target/ from the current warm base ─────────
-        rc = await self._seed_warm_lane(lane, '--fresh-checkout')
+        rc = await self._seed_warm_lane(lane, '--fresh-checkout', lock_wait_secs=lock_wait_secs)
         if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
-            return await _spec_lane_lock_timeout(lane)
+            return await _spec_lane_lock_timeout(lane, lock_wait_secs)
         if rc != 0:
             return WarmShortfall(ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})')
         return None
