@@ -122,6 +122,11 @@ tests:
   `orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`.
   An artifact whose consumer is a whole suite gives that module its full suite.
 
+Each FILE_SCOPED pytest run is the module's own `test_command` with its targets
+replaced and every flag kept, `-n auto --dist loadgroup` included (task 14032).
+`orchestrator/src/orchestrator/verify_plan.py::scope_prefix_to_keyword` says
+when it falls back to truncating the command at `pytest` instead.
+
 The family already holds the document-reading guards the ruling named, such as
 the design-invariants consistency suite, the capability-manifest suite, the
 codebook guards, cited-test-class drift, the line-pin policy and the source
@@ -330,9 +335,14 @@ lanes in pick order, high, docs, normal.
   merge, the docs checks and the CAS. Until it ends the merger picks nothing
   else, not even a high-lane request, and builds no code merge ahead, so a host
   that frees meanwhile serves only merges already built. A run of docs requests
-  lands one at a time. This is accepted while docs requests are rare beside
-  code requests. Moving the host wait off the merger is follow-up work, for
-  when `merge_heartbeat` occupancy shows the idle slot time is material.
+  lands one at a time. Docs requests are not rare: from 2026-12-04 to
+  2026-12-14 the docs lane landed about 12.5 a week. Its 25 `docs_gate`
+  verifies all ran on the local host, with a median of 74 minutes (34 to 151),
+  and 25.2 h of their 31.7 h of gate time went to the `scripts` and
+  `tests/scripts` runs, which ran serially until task 14032 kept their xdist
+  flags. How long a landing holds the merger after that fix is still to be
+  measured (task 12601). Moving the host wait off the merger is follow-up work,
+  for when `merge_heartbeat` occupancy shows the idle slot time is material.
 - **Overtaking.** A docs-lane request may therefore land ahead of code requests
   dispatched before it. To each of them the landing is one more move of main,
   which their re-verify gate meets as it meets any other. Where that gate
