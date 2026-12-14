@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Final, Protocol
@@ -26,6 +26,7 @@ __all__ = [
     'TaskVerifyGit',
     'TaskVerifyRed',
     'is_test_path',
+    'record_green_after_red',
     'record_task_verify_red',
 ]
 
@@ -211,3 +212,86 @@ async def _failing_tests(outcomes_db: Path, run_key: str | None) -> FailingTests
         return None
     node_ids = await asyncio.to_thread(verify_outcome_store.failing_node_ids, outcomes_db, run_key)
     return None if node_ids is None else FailingTests.of(node_ids)
+
+
+async def record_green_after_red(
+    store: EventStore,
+    git: TaskVerifyGit,
+    *,
+    task_id: str,
+    green_event_id: int,
+    green_sha: str | None,
+) -> int | None:
+    """Emit the task_verify_green_after_red row linking this green to the red it followed; its id, or None."""
+    try:
+        red = _red_this_green_followed(store, task_id, green_event_id)
+        if red is None:
+            return None
+        link = GreenAfterRed(
+            green_event_id=green_event_id,
+            red_event_id=red.event_id,
+            red_sha=red.sha,
+            green_sha=green_sha,
+            changed_files=await _changed_files(git, red, green_sha),
+        )
+        return store.emit(
+            EventType.task_verify_green_after_red, task_id=task_id, phase='verify', data=link.event_data(),
+        )
+    except Exception:
+        logger.warning(
+            'Task %s: linking green workflow_verify row %d to its red failed; the green stands unlinked',
+            task_id, green_event_id, exc_info=True,
+        )
+        return None
+
+
+@dataclass(frozen=True)
+class _RecordedRed:
+    event_id: int
+    sha: str | None
+    base_sha: str | None
+    failing_test_files: tuple[str, ...]
+
+    @classmethod
+    def of(cls, row: Mapping) -> _RecordedRed:
+        data = row['data']
+        return cls(
+            event_id=row['id'],
+            sha=data.get('sha'),
+            base_sha=data.get('base_sha'),
+            failing_test_files=tuple(data.get('failing_test_files') or ()),
+        )
+
+
+def _red_this_green_followed(store: EventStore, task_id: str, green_event_id: int) -> _RecordedRed | None:
+    """The task's newest red before the green, unless an earlier green already linked it."""
+    reds = [
+        row for row in store.fetch_events_by_type_all_runs(EventType.task_verify_red, task_id=task_id)
+        if row['id'] < green_event_id
+    ]
+    if not reds:
+        return None
+    newest = _RecordedRed.of(reds[-1])
+    links = store.fetch_events_by_type_all_runs(EventType.task_verify_green_after_red, task_id=task_id)
+    if any(row['data'].get('red_event_id') == newest.event_id for row in links):
+        return None
+    return newest
+
+
+async def _changed_files(git: TaskVerifyGit, red: _RecordedRed, green_sha: str | None) -> ChangedFileSplit | None:
+    if red.sha is None or red.base_sha is None or green_sha is None:
+        return None
+    green_base = await git.merge_base_with_main(green_sha)
+    if green_base is None:
+        return None
+    between = await _diff(git, red.sha, green_sha)
+    red_own = await _diff(git, red.base_sha, red.sha)
+    green_own = await _diff(git, green_base, green_sha)
+    if between is None or red_own is None or green_own is None:
+        return None
+    return ChangedFileSplit.of(between & (red_own | green_own), red.failing_test_files)
+
+
+async def _diff(git: TaskVerifyGit, base_sha: str, head_sha: str) -> frozenset[str] | None:
+    files, error = await git.get_merge_diff_files(base_sha, head_sha)
+    return None if error is not None else frozenset(files)

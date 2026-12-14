@@ -245,6 +245,19 @@ class TestTheGreenLink:
         assert len(scene.links()) == 1
 
     @pytest.mark.asyncio
+    async def test_a_green_after_a_green_links_no_older_red(self, scene: TaskVerifyRedScene) -> None:
+        await scene.dispatch(
+            [red(_FAILING[:1]), red(_FAILING[1:]), green()],
+            [fix({SOURCE_FILE: 'try 1\n'}), fix({SOURCE_FILE: 'try 2\n'})],
+        )
+        scene.commit({SOURCE_FILE: 'more work\n'}, 'more work after the green')
+
+        await scene.dispatch([green()])
+
+        [_first, latest] = scene.reds()
+        assert [link.data['red_event_id'] for link in scene.links()] == [latest.id]
+
+    @pytest.mark.asyncio
     async def test_a_store_refusing_the_link_row_leaves_the_verify_loop_standing(
         self, scene: TaskVerifyRedScene, caplog: pytest.LogCaptureFixture,
     ) -> None:
