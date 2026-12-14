@@ -1,7 +1,8 @@
-"""Which dispatched roles' ``allowed_tools`` grant the two defect-record tools.
+"""Which dispatched roles' tool lists grant or deny the two defect-record tools.
 
-No role grants ``record_defect_outcome``; ``declare_defect`` is granted to
-exactly the roles that declare a defect off the planning path.
+No role grants ``record_defect_outcome`` and every role denies it;
+``declare_defect`` is granted to exactly the roles that declare a defect off
+the planning path.
 
 Authority over a defect's proof and ruling is by tool exposure
 (``plans/defect-tests-prd.md`` decision 7): fused-memory has no authenticated
@@ -18,9 +19,10 @@ form, so the guard over ``ROLES`` is not vacuous.
 DEBUGGER, STEWARD and SIMPLE_TASK (leaf ε). ARCHITECT declares through the plan
 instead, and reviewers, judges and the merger never declare.
 
-This pins the grant half only. ``allowed_tools`` is a permission allow list,
-so a session that mounts fused-memory can still reach the tool; denying it
-takes a ``disallowed_tools`` entry, which no role carries yet.
+``allowed_tools`` is a permission allow list, so the denial is a
+``disallowed_tools`` entry on every role
+(``orchestrator/src/orchestrator/agents/roles.py::_NO_DEFECT_OUTCOME_WRITE``),
+which removes the tool from the session; the deny test pins it.
 """
 
 from fnmatch import fnmatchcase

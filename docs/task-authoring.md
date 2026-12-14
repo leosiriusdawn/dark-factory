@@ -3052,12 +3052,12 @@ through `shared/src/shared/defects.py::require_unique_refs`.
 `fused-memory/src/fused_memory/backends/defect_records.py`, which holds the
 creation floor, the per-ref event fold and the typed refusals; read the
 rules there rather than here. `record_defect_outcome` is meant for the
-orchestrator workflow and `scripts/prove_defect.py` alone. No dispatched
-role's `allowed_tools` grants it (pinned by
-`orchestrator/tests/test_role_defect_outcome_authority.py`), but that list
-is a permission allow list, not a denial, so a dispatched session that
-mounts fused-memory can still reach the tool: no role denies it through
-`disallowed_tools` yet. A `duplicate_of` or `superseded_by` ref must already
+orchestrator workflow, `scripts/prove_defect.py` and the client defect filer
+(`client-feed/src/client_feed/filer.py`, calling it from
+`client-feed/src/client_feed/filer_tools.py`) alone. No dispatched role's
+`allowed_tools` grants it, and every role's `disallowed_tools` denies it
+(`orchestrator/src/orchestrator/agents/roles.py::_NO_DEFECT_OUTCOME_WRITE`),
+both pinned by `orchestrator/tests/test_role_defect_outcome_authority.py`. A `duplicate_of` or `superseded_by` ref must already
 be declared on some task, which `lookup_defect_ref` answers. `update_task`
 never writes either key: it refuses one with
 `error == 'defect_records_via_update_task'`, except under
