@@ -40,6 +40,7 @@ from orchestrator.verify_cmd import (
     describe_dropped_clauses,
     has_unpreserved_chain_clauses,
     keyword_truncation_end,
+    names_a_config_file,
     parse_config_command,
     promote_cwd_to_project,
     render,
@@ -573,13 +574,6 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     if not tail:
         return scoped
     return VerifyCmd(tool=scoped.tool, raw=f'{render(scoped)} {tail}')
-
-
-def names_a_config_file(flag: str) -> bool:
-    """True for an explicit ``-c``/``--config-file`` in any spelling, which overrides pytest's walk."""
-    if flag == '--config-file' or flag.startswith('--config-file='):
-        return True
-    return flag.startswith('-c') and not flag.startswith('--')
 
 
 def escapes_reader_root(path: str) -> bool:
