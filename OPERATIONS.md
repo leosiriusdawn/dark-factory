@@ -2950,8 +2950,13 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   not cancelled. It is readmitted at `readmit_percent` (default 60), or once
   Charging/Full at the floor or above. Every automatic readmission, `ru` and
   `skew` included, passes the same check, so a host back on ssh but still low
-  stays out as `power` with its current reading in `reason`. It files no L1.
-  It shows in `get_merge_queue()`'s hosts block, the merge heartbeat and
+  stays out as `power` with its current reading in `reason`. It files no L1,
+  even when the host then goes dark: a draining laptop that stops answering
+  is the expected end of the 9051 guard's poweroff. Its `reason` then reads
+  `unreachable since <UTC time> (...); last reading: ...`, so a dead or
+  removed laptop shows as gone, not as still draining. An operator clear of
+  a host still Discharging below the floor is benched again by the next
+  sweep. It shows in `get_merge_queue()`'s hosts block, the merge heartbeat and
   `--report`'s `VERIFY-HOST-BENCHES` line. A host with no battery, or one
   whose battery cannot be read, is unaffected. `0`/`0` turns the gate off;
   both knobs are restart-only. The hard floor is the laptop's own low-battery

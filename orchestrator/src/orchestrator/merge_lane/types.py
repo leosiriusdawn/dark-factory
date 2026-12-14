@@ -2664,7 +2664,7 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
         'an operator called clear_verify_host_quarantine; health was not probed',
     RecoveryEvidence.BATTERY_RECOVERED:
         'the host was reached and its battery read at the readmit level, '
-        'or charging at the floor or above',
+        'or charging at the floor or above, or could not be read (fail-open)',
 })
 
 
@@ -2679,12 +2679,17 @@ class _HostUnavailability:
     ------
     streak              : consecutive RunnerUnavailable count for this host.
     first_unavailable_at: time.time() of the first failure in this episode.
-    reason              : str(exc) from the RunnerUnavailable that set ``kind``.
+    reason              : why the host is out: str(exc) from the RunnerUnavailable
+                          that set ``kind``, or a 'power' bench's latest battery
+                          reading (or, once its read cannot reach it, since
+                          when it is unreachable).
     kind                : what benched the host; a 'skew'- or 'power'-class kind
                           is never downgraded to 'transport' within the episode.
     identity            : both gate identities, when a handshake mismatched.
     sticky              : no automatic readmit until an operator clear or a
                           restart (the second skew bench of one host and sha).
+    unreached_since     : when a 'power' bench's battery read first failed to
+                          reach the host, until a read reaches it again.
     """
 
     streak: int
@@ -2693,6 +2698,7 @@ class _HostUnavailability:
     kind: BenchKind = 'transport'
     identity: GateIdentityPair | None = None
     sticky: bool = False
+    unreached_since: float | None = None
 
     def alarm_due(self, now: float, *, after_n: int, after_secs: float) -> bool:
         """THE definition of "this bench episode warrants an open alarm" (task 5290).

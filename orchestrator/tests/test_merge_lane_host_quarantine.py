@@ -52,6 +52,7 @@ class _RemoteWithoutProbeClean:
         self.power_supply = ''
         self.power_reachable = True
         self.power_reads = 0
+        self.during_next_power_read: Callable[[], Awaitable[None]] | None = None
 
     async def env_probe_run(self) -> Callable[..., Awaitable[tuple[int, str, str]]]:
         if not self.power_reachable:
@@ -59,6 +60,9 @@ class _RemoteWithoutProbeClean:
 
         async def run(argv: list[str], *, cwd: str | None = None) -> tuple[int, str, str]:
             self.power_reads += 1
+            during, self.during_next_power_read = self.during_next_power_read, None
+            if during is not None:
+                await during()
             return 0, self.power_supply, ''
 
         return run
@@ -764,4 +768,101 @@ async def test_the_operator_clear_of_a_power_bench_reads_no_power(gated: _Scene)
 
     assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'power')
     assert gated.remotes[_HOST].power_reads == reads
+    assert gated.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_host_the_watch_benches_is_not_read_again_in_the_same_sweep(gated: _Scene) -> None:
+    gated.report_battery(_DRAINING)
+
+    await gated.sweep()
+
+    assert gated.quarantine.is_quarantined(_HOST)
+    assert gated.remotes[_HOST].power_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_held_power_bench_shows_its_latest_reading_and_keeps_its_streak(
+    gated: _Scene,
+) -> None:
+    gated.report_battery(_DRAINING)
+    await gated.sweep()
+    streak = gated.row()['streak']
+
+    for level in (45, 44, 43):
+        gated.report_battery(f'BAT1\t{level}\tDischarging')
+        await gated.sweep()
+        row = gated.row()
+        assert f'BAT1 Discharging {level}%' in row['reason']
+        assert row['streak'] == streak
+
+    assert gated.handed_out() is None
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_ru_bench_whose_battery_read_is_unreachable_stays_out_as_ru(
+    gated: _Scene,
+) -> None:
+    gated.bench()
+    gated.remotes[_HOST].power_reachable = False
+
+    await gated.sweep()
+
+    assert gated.remotes[_HOST].probes == ['health']
+    assert gated.handed_out() is None
+    assert (gated.row()['quarantine_class'], gated.row()['kind']) == ('ru', 'transport')
+
+
+@pytest.mark.asyncio
+async def test_a_power_bench_gone_unreachable_says_so_and_since_when(gated: _Scene) -> None:
+    gated.report_battery(_DRAINING)
+    await gated.sweep()
+    gated.remotes[_HOST].power_reachable = False
+
+    await gated.sweep()
+    reason = gated.row()['reason']
+    await gated.sweep(advance=600.0)
+
+    assert reason.startswith('unreachable since ')
+    assert 'last reading: battery BAT1 Discharging 30%' in reason
+    assert gated.row()['reason'] == reason, 'the since-time is the first unreached read'
+    assert gated.handed_out() is None
+    assert gated.open_l1s() == []
+
+    gated.remotes[_HOST].power_reachable = True
+    gated.report_battery('BAT1\t45\tDischarging')
+    await gated.sweep()
+    assert 'BAT1 Discharging 45%' in gated.row()['reason']
+    assert 'unreachable' not in gated.row()['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_bench_a_dispatch_records_during_the_watch_read_is_kept(gated: _Scene) -> None:
+    gated.bench('gate')
+    await gated.sweep()
+    assert not gated.quarantine.is_quarantined(_HOST), 'a first skew bench readmits on ensure-gate'
+    gated.report_battery(_DRAINING)
+
+    async def sticky_skew_bench() -> None:
+        gated.bench('gate')
+
+    gated.remotes[_HOST].during_next_power_read = sticky_skew_bench
+    await gated.sweep()
+
+    row = gated.row()
+    assert (row['quarantine_class'], row['kind'], row['sticky']) == ('skew', 'gate', True)
+
+
+@pytest.mark.asyncio
+async def test_an_operator_clear_during_the_readmission_read_is_not_undone(gated: _Scene) -> None:
+    gated.bench()
+    gated.report_battery('BAT1\t45\tDischarging')
+
+    async def operator_clear() -> None:
+        await gated.quarantine.clear(_HOST)
+
+    gated.remotes[_HOST].during_next_power_read = operator_clear
+    await gated.sweep()
+
+    assert not gated.quarantine.is_quarantined(_HOST)
     assert gated.handed_out() == _HOST
