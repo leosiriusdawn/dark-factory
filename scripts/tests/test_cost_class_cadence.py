@@ -183,7 +183,7 @@ class TestWritten:
         assert snapshot.cells['orchestrator'][SMALL] == CellTotal(
             tests=12, case_seconds=160.0, top=(PassCost(TEST_A, 30.0, 3, 90.0), PassCost(TEST_B, 20.0, 3, 60.0)),
         )
-        assert tuple(snapshot.cells) == tuple(GROWN)
+        assert tuple(snapshot.cells) == tuple(sorted(GROWN))
 
     def test_the_weeks_summary_names_its_json(self, project):
         project.run(_Measure(_baseline(GROWN)), _RecordingFiler())
