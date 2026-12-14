@@ -9,6 +9,7 @@ from shared.merge_rejoin_record import (
     MAX_REJOINS_BETWEEN_LANDINGS,
     MERGE_REJOIN_METADATA_KEY,
     MergeRejoinRecord,
+    RecordedVerifyFailure,
     RejoinKind,
     RejoinStamp,
 )
@@ -163,3 +164,54 @@ def test_parse_metadata_knows_the_key_and_raises_no_warning() -> None:
 def test_the_key_is_registered_with_dict_cardinality() -> None:
     _, warnings = parse_metadata({MERGE_REJOIN_METADATA_KEY: [{'count': 0}]}, direction='read')
     assert [(w.field, w.code) for w in warnings] == [(MERGE_REJOIN_METADATA_KEY, 'wrong_cardinality')]
+
+
+_RECORDED = {'category': 'pytest', 'cause_hint': 'tests/test_x.py::test_y', 'disposition': 'branch_bug'}
+
+
+def test_a_red_verify_stamps_recorded_failure_round_trips_as_a_plain_dict() -> None:
+    stamp = RejoinStamp(
+        **{**_STAMP_SLICE, 'outcome_kind': 'red_verify'},
+        verify_failure=RecordedVerifyFailure(**_RECORDED),
+    )
+    rendered = MergeRejoinRecord(count=1, stamp=stamp).to_metadata()
+    assert rendered['stamp']['verify_failure'] == _RECORDED
+    back = MergeRejoinRecord.from_metadata({MERGE_REJOIN_METADATA_KEY: rendered})
+    assert back.stamp == stamp
+    assert back.stamp is not None
+    assert back.stamp.verify_failure == RecordedVerifyFailure(**_RECORDED)
+
+
+def test_a_red_verify_stamp_written_without_a_recorded_failure_still_validates() -> None:
+    stored = {'count': 1, 'stamp': {**_STAMP_SLICE, 'outcome_kind': 'red_verify'}}
+    record = MergeRejoinRecord.from_metadata({MERGE_REJOIN_METADATA_KEY: stored})
+    assert record.stamp is not None
+    assert record.stamp.verify_failure is None
+    assert _stamp(kind=RejoinKind.RED_VERIFY).verify_failure is None
+
+
+def test_a_recorded_failure_on_a_content_conflict_stamp_is_refused_naming_kind_and_field() -> None:
+    with pytest.raises(ValidationError) as caught:
+        RejoinStamp(**{**_STAMP_SLICE, 'outcome_kind': 'content_conflict', 'verify_failure': dict(_RECORDED)})
+    assert 'content_conflict' in str(caught.value)
+    assert 'verify_failure' in str(caught.value)
+
+
+def test_the_recorded_failure_is_frozen_and_its_fields_default_empty() -> None:
+    empty = RecordedVerifyFailure()
+    assert (empty.category, empty.cause_hint, empty.disposition) == ('', '', '')
+    for field in ('category', 'cause_hint', 'disposition'):
+        with pytest.raises(ValidationError):
+            setattr(empty, field, 'x')
+
+
+@pytest.mark.parametrize('kind', list(RejoinKind))
+def test_a_stamp_of_every_kind_passes_the_enforced_write_boundary(kind: RejoinKind) -> None:
+    verify_failure = RecordedVerifyFailure(**_RECORDED) if kind is RejoinKind.RED_VERIFY else None
+    stamp = RejoinStamp(**{**_STAMP_SLICE, 'outcome_kind': kind}, verify_failure=verify_failure)
+    blob = {MERGE_REJOIN_METADATA_KEY: MergeRejoinRecord(count=1, stamp=stamp).to_metadata()}
+
+    model, warnings = parse_metadata(blob, direction='write', enforce=True)
+
+    assert warnings == []
+    assert model.model_dump()[MERGE_REJOIN_METADATA_KEY] == blob[MERGE_REJOIN_METADATA_KEY]

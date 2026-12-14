@@ -825,6 +825,7 @@ def _make(
     main_sha: str = 'mainsha123',
     landing_citation: str | None = 'citationsha123',
     landing_effect_present: bool = True,
+    steward_factory: type | None = None,
 ) -> _Fixture:
     """A workflow wired to git stubs for the already-merged recovery guards.
 
@@ -893,6 +894,7 @@ def _make(
         scheduler=scheduler,
         briefing=MagicMock(),
         mcp=MagicMock(),
+        steward_factory=steward_factory,
     )
 
     worktree.mkdir(parents=True, exist_ok=True)

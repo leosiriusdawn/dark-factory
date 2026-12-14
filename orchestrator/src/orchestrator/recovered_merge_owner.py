@@ -40,6 +40,7 @@ from orchestrator.merge_rejoin import (
     RejoinStep,
     RejoinWrite,
     emit_task_rejoined_merge,
+    recorded_verify_failure,
 )
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -330,6 +331,7 @@ class RecoveredMergeOwner:
             tip=await self._tip(request),
             stamped_at=datetime.now(UTC).isoformat(),
             files=tuple(request.task_files or ()),
+            verify_failure=recorded_verify_failure(outcome, kind),
         )
         try:
             written = await self.tasks.stamp_rejoin_then_pend(tid, stamp)

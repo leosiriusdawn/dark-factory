@@ -399,7 +399,7 @@ class _MergeScene:
         async def head() -> str:
             return 'REBASED' if self._merged else 'H'
 
-        async def merge(branch_name: str) -> WorkflowOutcome | None:
+        async def merge(branch_name: str, *, repair_first: object = None) -> WorkflowOutcome | None:
             self._merged = True
             self.calls.append('merge')
             return merge_result

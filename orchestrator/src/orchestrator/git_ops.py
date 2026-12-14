@@ -11988,6 +11988,22 @@ class GitOps:
         """Return True if *ancestor* is an ancestor of *descendant*."""
         return (await self.is_ancestor_checked(ancestor, descendant)) is True
 
+    async def head_carries_changes_of(self, worktree: Path, tip: str) -> bool | None:
+        """True iff *worktree*'s HEAD holds a patch-equal commit for every commit of *tip* it lacks, None when git cannot answer.
+
+        Patch-id equality includes context lines, so an edit on main within a
+        hunk's context reads as missing: the safe direction. An unknown *tip*
+        and a missing *worktree* are both unanswerable, not missing.
+        """
+        rc, out, err = await _run(['git', '-C', str(worktree), 'cherry', 'HEAD', tip], cwd=self.project_root)
+        if rc != 0:
+            logger.warning(
+                'git cherry HEAD %s in %s failed (rc=%s): %s; whether HEAD carries the tip is unread',
+                tip, worktree, rc, err.strip(),
+            )
+            return None
+        return not any(line.startswith('+') for line in out.splitlines())
+
     async def merge_base_with_main(self, ref: str) -> str | None:
         """Return *ref*'s FORK POINT from ``config.main_branch``, or None.
 

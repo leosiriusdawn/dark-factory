@@ -2682,19 +2682,44 @@ the L1. A pend that fails after the stamp landed does not: the task has
 rejoined, its hold passes to the stamp, and the stranded sweep pends the
 stamped `in-progress` row. The record is reset when the task goes `done`.
 
-**The workflow side.** On its next dispatch the workflow consumes the stamp
-(the count is kept). If the worktree still contains the stamped tip and the
-plan lists files, it goes straight to the merge phase, skipping planning,
-execution and review. Otherwise it runs the full pipeline. A consume the task
-store does not land (the write is refused or raises) requeues the task with
-cause `rejoin_stamp_unconsumed`, the stamp kept, and enters neither the merge
-phase nor the full pipeline. That requeue counts against the requeue cap, so a
-store that keeps refusing ends at the cap's block.
+**The workflow side.** On its next start the workflow consumes the stamp
+(the count is kept) before it takes any path. A consume the task store does
+not land (the write is refused or raises) requeues the task with cause
+`rejoin_stamp_unconsumed`, the stamp kept, and takes no path. That requeue
+counts against the requeue cap, so a store that keeps refusing ends at the
+cap's block.
+
+After a landed consume, the task skips planning, execution and review when
+its work and its plan are both there. The work is there when the worktree's
+HEAD carries the stamped tip's changes, compared by patch content
+(`git cherry`), not by commit id. So the rebase onto main at the start does
+not hide the work when main has moved. An edit on main inside the context
+lines of one of the task's hunks changes the patch and reads as
+`work_missing`. That errs safe: the full pipeline runs review again. When git
+cannot answer (an unknown tip commit, a missing worktree, a lock or I/O error)
+the cause is `work_unreadable`, and the full pipeline runs too. The plan is
+there when `plan.json` lists files. Without either, the full pipeline runs.
+
+With both, the stamp's kind picks the path:
+
+- A content conflict, or a branch that needed a rebase (stored as
+  `content_conflict`), goes straight to the merge phase.
+- A red merge verify is repaired first. The merge phase's first attempt hands
+  the recorded failure to the handling a live red verify gets: the
+  `post_merge_verify` L0 to the steward, `reviews/merge.json` and the
+  `merge_blocked` event. An integration-skew failure goes to the same human
+  L1 it would get live. Nothing is submitted until the steward resolves the
+  L0, and then the task submits one fresh merge request.
 
 **The event.** Each step emits `task_rejoined_merge` with `step`:
-`stamped` (the owner wrote the stamp), `entered_merge_phase`, or
-`fell_through` with a `cause` of `no_plan`, `plan_has_no_files` or
-`work_missing`.
+`stamped` (the owner wrote the stamp), `entered_merge_phase`,
+`repair_then_merge`, or `fell_through` with a `cause` of `no_plan`,
+`plan_has_no_files`, `tip_unrecorded` (the stamp carries no tip),
+`work_missing` or `work_unreadable`.
+
+To follow a `repair_then_merge`, look for the task's `post_merge_verify` L0
+and the steward's resolution of it, then for the one fresh merge request the
+task submitted after that.
 
 **The held files.** The task keeps the files its recovered request held
 from startup until it is dispatched again, so no other task takes them in
@@ -2730,7 +2755,8 @@ dependencies, run-slot pressure, the host-load hold, the allowance reserve
 hold, or a status that is no longer `pending`. A pin does not hold it back:
 it starts ahead of every pin but the main-health-fix pin (§"Start-first step"). If the work should not land,
 cancel the task; that releases the hold. If it should, clear what blocks the
-dispatch and close the L1.
+dispatch. The task's start closes the L1: once the start consumes the stamp,
+`harness-rejoin-wait` resolves it, naming the stamp's request.
 
 ### Start-first step: a waiting rejoin task starts ahead of everything but the main-health-fix pin (tasks 13821, 13854)
 
