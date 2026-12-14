@@ -9790,18 +9790,15 @@ class Scheduler:
         holding nothing loses its row unless the process is shutting down.
         Total, since it runs inside the lock table's mutators: a fault is
         logged and counted toward the fault streak's L1, never raised, so a
-        row write cannot strand locks.
+        row write cannot strand locks.  Only a store call is counted: a
+        release that keeps the row for the drain touches no store, so it
+        neither fails nor lands a write.
         """
         record = self._resume_record
         if record is None:
             return
         try:
-            if not keys:
-                record.record_released(task_id, shutting_down=self._shutting_down)
-            elif task_id in self._dispatched:
-                record.record_held(task_id, keys)
-            else:
-                record.record_released(task_id, shutting_down=False)
+            wrote = self._write_resume_row(record, task_id, keys)
         except Exception as error:
             logger.warning(
                 'resume record: could not sync the row of task %s holding %s',
@@ -9809,7 +9806,19 @@ class Scheduler:
             )
             self._resume_row_faults.note_failure(task_id, record.db_path, error)
         else:
-            self._resume_row_faults.note_success()
+            if wrote:
+                self._resume_row_faults.note_success()
+
+    def _write_resume_row(
+        self, record: ResumeRecord, task_id: str, keys: frozenset[str],
+    ) -> bool:
+        """Bring *task_id*'s row in line with its held *keys*; returns whether a store call was made."""
+        if not keys:
+            return record.record_released(task_id, shutting_down=self._shutting_down)
+        if task_id in self._dispatched:
+            record.record_held(task_id, keys)
+            return True
+        return record.record_released(task_id, shutting_down=False)
 
     # --- Public liveness accessors (task 2235, W10-α) ---
     # Replace the Harness's direct reach-ins into Scheduler-private liveness

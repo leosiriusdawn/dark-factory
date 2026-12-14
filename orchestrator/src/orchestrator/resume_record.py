@@ -200,11 +200,16 @@ class ResumeRecord:
     def record_started(self, task_id: str) -> None:
         self._write(('UPDATE resume_rows SET restored_not_started=0 WHERE task_id=?', (task_id,)))
 
-    def record_released(self, task_id: str, *, shutting_down: bool) -> None:
-        """Remove the task's row, unless the release is part of the process shutting down."""
+    def record_released(self, task_id: str, *, shutting_down: bool) -> bool:
+        """Remove the task's row, unless the release is part of the process shutting down.
+
+        Returns whether the store was written: True once the DELETE ran (a
+        task with no row included), False when the row was kept untouched.
+        """
         if shutting_down:
-            return
+            return False
         self._write(('DELETE FROM resume_rows WHERE task_id=?', (task_id,)))
+        return True
 
     def record_outcome(self, task_id: str) -> None:
         self._write(('UPDATE resume_rows SET unclean_stops=0 WHERE task_id=?', (task_id,)))
