@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
 from fused_memory.maintenance.overtaken_claim_candidates import (
     ClaimKey,
     ClaimKind,
@@ -50,7 +51,7 @@ def _verdict(key: ClaimKey = KEY, *, verdict=ClaimVerdict.OVERTAKEN, at=T0, seen
 def _failure(key: ClaimKey = KEY, *, at=T0) -> JudgmentRecord:
     return JudgmentRecord(
         key=key, seen='done', note_sha256='a' * 64, model='opus', prompt_sha256='b' * 64,
-        judged_at=at, failure='cli_failed', failure_detail='exit 1',
+        judged_at=at, failure=AdjudicationFailure.CLI_FAILED, failure_detail='exit 1',
     )
 
 
@@ -106,6 +107,15 @@ class TestJudgments:
         assert prior.verdict is ClaimVerdict.HOLDS
         assert prior.judged_at == T0
 
+    def test_a_failure_reads_back_as_its_failure_label(self, ledger):
+        run_id = ledger.begin_run(started_at=T0)
+        ledger.record_judgment(run_id, _failure())
+
+        [read] = ledger.run_judgments(run_id)
+
+        assert read.failure is AdjudicationFailure.CLI_FAILED
+        assert read.failure_detail == 'exit 1'
+
     def test_a_failure_alone_leaves_the_claim_unjudged(self, ledger):
         ledger.record_judgment(ledger.begin_run(started_at=T0), _failure())
         assert ledger.latest_verdict(KEY) is None
@@ -126,10 +136,13 @@ class TestJudgments:
         assert ledger.latest_verdict(FILE_KEY) is None
 
     def test_a_judgment_with_both_or_neither_is_refused(self):
-        with pytest.raises(ValueError, match="verdict=<ClaimVerdict.HOLDS: 'holds'>.*failure='cli_failed'"):
+        with pytest.raises(
+            ValueError, match="verdict=<ClaimVerdict.HOLDS: 'holds'>.*failure=<AdjudicationFailure.CLI_FAILED",
+        ):
             JudgmentRecord(
                 key=KEY, seen='done', note_sha256='a' * 64, model='opus', prompt_sha256='b' * 64,
-                judged_at=T0, verdict=ClaimVerdict.HOLDS, sentence='x', failure='cli_failed',
+                judged_at=T0, verdict=ClaimVerdict.HOLDS, sentence='x',
+                failure=AdjudicationFailure.CLI_FAILED,
             )
         with pytest.raises(ValueError, match='verdict=None.*failure=None'):
             JudgmentRecord(

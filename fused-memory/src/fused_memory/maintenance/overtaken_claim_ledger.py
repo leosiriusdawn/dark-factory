@@ -13,7 +13,8 @@ things:
 
 :class:`SweepLock` keeps two sweeps from running at once.
 
-Imports only :mod:`overtaken_claim_candidates`, the modules' shared vocabulary.
+Imports :mod:`overtaken_claim_candidates`, the modules' shared vocabulary, and
+the judge's failure labels from :mod:`link_adjudicator`.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from typing import Any
 
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
+from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
 from fused_memory.maintenance.overtaken_claim_candidates import (
     ClaimKey,
     ClaimKind,
@@ -144,7 +146,7 @@ class JudgmentRecord:
     judged_at: datetime
     verdict: ClaimVerdict | None = None
     sentence: str = ''
-    failure: str | None = None
+    failure: AdjudicationFailure | None = None
     failure_detail: str = ''
 
     def __post_init__(self) -> None:
@@ -165,7 +167,7 @@ def _judgment_record(row: sqlite3.Row) -> JudgmentRecord:
         judged_at=datetime.fromisoformat(row['judged_at']),
         verdict=None if row['verdict'] is None else ClaimVerdict(row['verdict']),
         sentence=row['sentence'],
-        failure=row['failure'],
+        failure=None if row['failure'] is None else AdjudicationFailure(row['failure']),
         failure_detail=row['failure_detail'],
     )
 
@@ -242,7 +244,7 @@ class OvertakenClaimsLedger:
                     record.model, record.prompt_sha256,
                     None if record.verdict is None else record.verdict.value,
                     record.sentence,
-                    None if record.failure is None else str(record.failure),
+                    None if record.failure is None else record.failure.value,
                     record.failure_detail, _stamp(record.judged_at),
                 ),
             )

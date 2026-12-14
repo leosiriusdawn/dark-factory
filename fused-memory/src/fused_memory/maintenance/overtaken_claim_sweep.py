@@ -533,7 +533,7 @@ def _ledger_judgments(
             judged_at=run.now,
             verdict=judgment.verdict,
             sentence=judgment.sentence,
-            failure=None if judgment.failure is None else judgment.failure.value,
+            failure=judgment.failure,
             failure_detail=judgment.detail,
         ))
 
