@@ -6843,16 +6843,25 @@ Each is a change to `dark-factory-orchestrator.yaml` followed by
 The observed pass reports to the store and exits 0 when a usable pass ran to
 its end, whatever its tests did; a failure seen under observation never reaches
 the lane as a failing test. It does not fall back to an unobserved pass: if the
-store cannot be written, the tree cannot be provisioned, the observer does not
-start, or the pass ends unusable, it exits non-zero naming no test, and the lane
-files it as a broken command. A pass says so in its own output: `unusable: …`,
-`the observer did not start in <module> (see <log>); the pass stopped there`, or
-`the store <path> cannot be read: …`. A module whose time limit no longer fits
-the pass's budget is recorded in `pass.json` as not run, with the reason, and
-goes first in the next pass. Problems with the store itself (pruning, writing the
-record) are told only in `store.log` of the pass's directory, or of the
-`df-verify-cache-audit-*` fallback directory under the system temp dir when the
-store is missing.
+store is missing or cannot be read or written, the tree cannot be provisioned,
+the observer does not start, or the pass ends unusable, it exits 1 naming no
+test, and the lane files it as a broken command. A pass says so in its own
+output: `unusable: …`, `the observer did not start in <module> (see <log>); the
+pass stopped there`, or `the pass could not run: …` followed by why, for example
+`the pass could not run: the store <path> cannot be read: …`. A module whose
+time limit no longer fits the pass's budget is recorded in `pass.json` as not
+run, with the reason, and goes first in the next pass.
+
+Of the store's own problems, only a failure to prune old pass directories lets
+the pass go on: it is noted in `store.log` of the new pass's directory
+(`orchestrator/src/orchestrator/verify_cache/observed_pass.py::_start_pass`). A
+store that is missing, cannot be read, cannot start a pass or cannot take the
+pass's record stops the pass with `the pass could not run: …` and exit 1
+(`orchestrator/src/orchestrator/verify_cache/observed_pass.py::observe_run`).
+The observed pass opens no fallback directory: the `df-verify-cache-audit-*`
+directory under the system temp dir belongs to the audit alone
+(`orchestrator/src/orchestrator/verify_cache/observation_store.py::open_run_directory`),
+and the audit is off.
 
 #### What the observer does not see
 
