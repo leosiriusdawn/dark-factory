@@ -5,6 +5,7 @@ permit census and durable-tier readers that the deep integration gate, deep
 landing, deep dispatch (γ) and build-chain (β) modules used to carry as clones:
 test_merge_queue_deep_integration_gate.py, test_merge_queue_deep_landing.py,
 test_merge_queue_deep_dispatch.py and test_merge_queue_build_chain.py.
+The live-lane scenes serve the reservation, dispatch and unchained-mark modules.
 Membership is decided by comparing their ASTs, docstrings stripped and the
 worker-module alias normalised: a helper lives here when its consumers' copies
 were one body, or had drifted apart only by accident.
@@ -35,23 +36,37 @@ the rest) are never patched, so they stay ordinary from-imports.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sqlite3
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import lane_scene_config, pinned_batch_size
+from _lane_scene_reads import landed_task_files
+from _merge_lane_fakes import (
+    FakeClock,
+    FakeRemoteRunner,
+    FakeVerifier,
+    LaneRun,
+    healthy_verify_clock,
+    lane_scene_config,
+    make_lane,
+    pinned_batch_size,
+    running_lane,
+)
 from _merge_queue_harness import finalize_through_gate
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as _mq
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
@@ -1055,3 +1070,151 @@ def _canary_predicate_items_per(
         if isinstance(d.get('landed_via_chain'), int) and d['landed_via_chain'] >= 1
     ]
     return (sum(landed) / n_deep) if n_deep else None  # items landed per deep verify run
+
+
+# ── live-lane scenes (reservation, dispatch, unchained mark) ────────────────
+
+
+_LANE_GIT = GitConfig(
+    main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
+    push_after_advance=False,
+)
+_LANE_SEED = RepoSeed(files=(('README.md', '# Test\n'),), message='Initial commit')
+_LANE_POLL_SECS = 0.005
+
+
+@dataclass
+class _Scene:
+    git_ops: GitOps
+    config: OrchestratorConfig
+    events: EventStore
+    lane_releases: list[tuple]
+
+
+def _scene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    merge_deep: MergeDeepConfig, **overrides: Any,
+) -> _Scene:
+    """A scene whose batches are pinned at *merge_deep*'s chain cap (at least two),
+    unless *overrides* name ``merge_evidence``."""
+    repo = seed_repo(tmp_path / 'repo', _LANE_SEED)
+    size = pinned_batch_size(max(merge_deep.chain_cap, 2))
+    config = lane_scene_config(
+        repo, _LANE_GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
+        merge_deep=merge_deep, **{'merge_evidence': size, **overrides},
+    )
+    assert config.merge_deep.model_dump() == merge_deep.model_dump(), (
+        'the operational yaml merged into the scene config: '
+        f'{config.merge_deep!r} != {merge_deep!r}'
+    )
+    return _Scene(
+        git_ops=GitOps(_LANE_GIT, repo),
+        config=config,
+        events=EventStore(db_path=tmp_path / 'events.db', run_id='deep-reservation'),
+        lane_releases=_spy_chain_lane_release(monkeypatch),
+    )
+
+
+def _deep(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepConfig:
+    """Deep chains switched on by *chain_cap* and bounded at that many items by
+    the one-row depth table ``[(0.0, chain_cap)]``."""
+    return MergeDeepConfig(
+        chain_cap=chain_cap, chain_build_timeout_secs=300.0,
+        chain_reservation_timeout_secs=reservation_timeout,
+    )
+
+
+async def lane_requests(scene: _Scene, *names: str, **identity: Any) -> dict[str, MergeRequest]:
+    """A request per name, its branch one commit on main adding ``<name>.txt``.
+
+    Every request gets a registered worktree at the path ``GitOps.create_worktree``
+    uses, since the live lane reads ``req.worktree``; *identity* reaches each request.
+    """
+    repo = scene.git_ops.project_root
+    prefix = _LANE_GIT.branch_prefix
+    await create_branches(repo, {
+        f'{prefix}{name}': BranchEdit(f'{name}.txt', f'{name}\n', f'{name}: own work')
+        for name in names
+    })
+    requests: dict[str, MergeRequest] = {}
+    for name in names:
+        worktree = scene.git_ops.worktree_base / name
+        rc, _, err = await _run(['git', 'worktree', 'add', str(worktree), f'{prefix}{name}'], cwd=repo)
+        if rc != 0:
+            raise RuntimeError(f'lane_requests: worktree add {name!r} rc={rc}: {err}')
+        requests[name] = MergeRequest(
+            task_id=name,
+            branch=QueuedBranch.parse(name, prefix),
+            worktree=worktree,
+            pre_rebased=False,
+            task_files=None,
+            module_configs=[],
+            config=scene.config,
+            result=asyncio.get_running_loop().create_future(),
+            lane='normal',
+            **identity,
+        )
+    return requests
+
+
+async def lane_request(scene: _Scene, name: str, **identity: Any) -> MergeRequest:
+    """One :func:`lane_requests` request, for a request made mid-scene."""
+    return (await lane_requests(scene, name, **identity))[name]
+
+
+async def lane_until(
+    predicate: Callable[[], bool], *, label: str, timeout: float = MERGE_RESULT_TIMEOUT,
+) -> None:
+    async def _poll() -> None:
+        while not predicate():
+            await asyncio.sleep(_LANE_POLL_SECS)
+    await wait_responsive(_poll(), timeout=timeout, label=label)
+
+
+def _reservations(lane: MergeLane) -> list[dict[str, Any]]:
+    return lane.snapshot()['chain_reservations']
+
+
+async def _landed_task_files(scene: _Scene) -> list[str]:
+    return await landed_task_files(scene.git_ops.project_root)
+
+
+def _verify_events_for(scene: _Scene, task_ids: set[str]) -> list[dict[str, Any]]:
+    return [
+        event for event in scene.events.fetch_events_by_type(EventType.merge_verify)
+        if event.get('task_id') in task_ids
+    ]
+
+
+@dataclass
+class _Lane:
+    lane: MergeLane
+    queue: asyncio.Queue[Any]
+    clock: FakeClock
+    lane_run: LaneRun
+
+    def put(self, *requests: MergeRequest) -> None:
+        for request in requests:
+            self.queue.put_nowait(request)
+
+
+@contextlib.asynccontextmanager
+async def _running(
+    scene: _Scene, *, verifier: FakeVerifier, remotes: list[FakeRemoteRunner],
+    speculation_depth: int, stop_timeout: float = 60.0, clock: FakeClock | None = None,
+) -> AsyncIterator[_Lane]:
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    clock = healthy_verify_clock() if clock is None else clock
+    lane = make_lane(
+        scene.git_ops, queue, verifier=verifier, clock=clock,
+        speculation_depth=speculation_depth, remote_runners=remotes,
+        event_store=scene.events, merge_evidence=scene.config.merge_evidence,
+    )
+    async with running_lane(lane, stop_timeout=stop_timeout) as lane_run:
+        yield _Lane(lane, queue, clock, lane_run)
+
+
+async def _lane_time_passes(run: _Lane, secs: float) -> None:
+    """Let the running lane's loops carry its clock *secs* on."""
+    start = run.clock.monotonic()
+    await lane_until(lambda: run.clock.monotonic() > start + secs, label=f'{secs}s of lane time')

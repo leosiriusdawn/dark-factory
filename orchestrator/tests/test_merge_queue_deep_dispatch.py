@@ -51,6 +51,7 @@ from _merge_deep_scene import (
     _ephemeral_merge_wt,
     _fail_verify_result,
     _fake_pass_runner,
+    _landed_task_files,
     _local_lease,
     _make_config,
     _make_git_ops,
@@ -61,11 +62,14 @@ from _merge_deep_scene import (
     _placed_facts,
     _record_inflight_verifies,
     _rev_parse,
+    _running,
+    _scene,
     _shared_txt_with,
     _spy_chain_lane_release,
     _spy_post_merge_verify,
     _StubRemoteAllocator,
     _worktree_names,
+    lane_requests,
     place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
@@ -78,10 +82,6 @@ from _merge_lane_fakes import (
     real_paced_verify_clock,
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
-from test_merge_queue_deep_reservation import _landed_task_files as _reservation_landed
-from test_merge_queue_deep_reservation import _request as _reservation_request
-from test_merge_queue_deep_reservation import _running as _running_lane
-from test_merge_queue_deep_reservation import _scene as _reservation_scene
 
 from orchestrator.config import MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
@@ -2413,16 +2413,16 @@ class TestPolicyRow7ARedChainMarksItsMembers:
     async def test_each_member_verifies_alone_and_the_lane_chains_again(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        scene = _reservation_scene(
+        scene = _scene(
             tmp_path, monkeypatch, merge_deep=_row7_deep(), merge_evidence=pinned_batch_size(4),
         )
-        reqs = {name: await _reservation_request(scene, name) for name in 'ABCDEFGHI'}
+        reqs = await lane_requests(scene, *'ABCDEFGHI')
         verifier = FakeVerifier(
             scripts={'A': fails(category='test', summary='A breaks test_a')},
             sequence=[fails(category='test', summary='the 4-chain is red')],
         )
 
-        async with _running_lane(
+        async with _running(
             scene, verifier=verifier, remotes=[], speculation_depth=2,
             clock=real_paced_verify_clock(),
         ) as run:
@@ -2464,6 +2464,6 @@ class TestPolicyRow7ARedChainMarksItsMembers:
         reason = rows[again]['chain_depth_reason']
         assert (reason['basis'], reason['row'], reason['queue_depth']) == ('cost_rule', None, 5)
         assert {o.status for o in later.values()} == {'done'}
-        landed = await _reservation_landed(scene)
+        landed = await _landed_task_files(scene)
         assert sorted(landed[:3]) == ['B', 'C', 'D']
         assert landed[3:] == ['E', 'F', 'G', 'H', 'I']
