@@ -242,8 +242,9 @@ class _Comparison:
 
 
 @dataclass(frozen=True)
-class _Walk:
-    """Every comparison at a merge verify in the windows, the records they came from, and what was not compared."""
+class MergeVerifyComparisons:
+    """Every comparison at a merge verify in the windows, the records they came from, and what was not compared;
+    one walk serves every key variant's key-held figure and its split by run reason."""
 
     comparisons: tuple[_Comparison, ...]
     contributing: tuple[KeyedPass, ...]
@@ -263,7 +264,7 @@ class _Walk:
         return None
 
 
-def _walk(records: Sequence[KeyedWindow]) -> _Walk:
+def compare_at_merge_verifies(records: Sequence[KeyedWindow]) -> MergeVerifyComparisons:
     """Each merge verify compared with the previous readable tree of its window; none across a tree not yet keyed."""
     comparisons: list[_Comparison] = []
     contributing: list[KeyedPass] = []
@@ -300,11 +301,12 @@ def _walk(records: Sequence[KeyedWindow]) -> _Walk:
         if compared_here:
             assert keyed.record is not None
             contributing.append(keyed.record)
-    return _Walk(tuple(comparisons), tuple(contributing), merge_verifies, not_yet_keyed, tuple(unreadable), any_verify)
+    return MergeVerifyComparisons(
+        tuple(comparisons), tuple(contributing), merge_verifies, not_yet_keyed, tuple(unreadable), any_verify,
+    )
 
 
-def key_held(records: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigure | FigureState:
-    walk = _walk(records)
+def key_held(walk: MergeVerifyComparisons, variant: KeyVariant) -> KeyHeldFigure | FigureState:
     state = walk.state()
     if state is not None:
         return state
@@ -337,14 +339,13 @@ class KeyHeldByReasonFigure:
 
 
 def key_held_by_reason(
-    records: Sequence[KeyedWindow], variant: KeyVariant, reasons: Mapping[int, MergeVerifyReasons],
+    walk: MergeVerifyComparisons, variant: KeyVariant, reasons: Mapping[int, MergeVerifyReasons],
 ) -> KeyHeldByReasonFigure | FigureState:
-    walk = _walk(records)
     state = walk.state()
     if state is not None:
         return state
     counted: dict[FileRunCode, list[_Counted]] = {}
-    contributing: list[KeyedPass] = []
+    contributing: dict[int, KeyedPass] = {}
     decoded: set[int] = set()
     counted_at: set[int] = set()
     undecodable: dict[int, str] = {}
@@ -364,8 +365,7 @@ def key_held_by_reason(
                     continue
                 counted.setdefault(resolved.code, []).append(_Counted(one.ref, one.seconds, one.held(variant)))
                 counted_at.add(event)
-                if not any(record is one.record for record in contributing):
-                    contributing.append(one.record)
+                contributing.setdefault(id(one.record), one.record)
     if not decoded and not undecodable:
         return Unproduced("a merge verify's schedule block with each file's run reason")
     if not counted:
@@ -374,14 +374,15 @@ def key_held_by_reason(
     by_reason: dict[str, int] = {}
     for detail in undecodable.values():
         by_reason[detail] = by_reason.get(detail, 0) + 1
+    records = tuple(contributing.values())
     return KeyHeldByReasonFigure(
         variant,
-        {code: _shares(counted[code], contributing) for code in sorted(counted, key=run_code_label)},
+        {code: _shares(counted[code], records) for code in sorted(counted, key=run_code_label)},
         len(counted_at),
         without_block,
         without_file,
         by_reason,
-        contributing[0].rule_version,
+        records[0].rule_version,
     )
 
 
@@ -722,14 +723,15 @@ def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figu
     records = _keyed_windows(observed, progress)
     events_state = _events_state(progress, inputs.runs_db)
     reasons = {} if events_state is not None else read_run_reasons(_window_merge_verifies(records), git)
+    walk = compare_at_merge_verifies(records)
     return Figures(
         progress=progress,
         sample=spec,
         key_held={
-            variant: key_held(records, variant) if events_state is None else events_state for variant in KeyVariant
+            variant: key_held(walk, variant) if events_state is None else events_state for variant in KeyVariant
         },
         key_held_by_reason={
-            variant: key_held_by_reason(records, variant, reasons) if events_state is None else events_state
+            variant: key_held_by_reason(walk, variant, reasons) if events_state is None else events_state
             for variant in KeyVariant
         },
         same_key={

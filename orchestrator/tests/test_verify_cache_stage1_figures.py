@@ -125,6 +125,7 @@ from orchestrator.verify_cache.stage1_figures import (
     Share,
     WidestKeyTable,
     blocked_at_load,
+    compare_at_merge_verifies,
     differing_load_records,
     figure_lines,
     key_held,
@@ -136,6 +137,7 @@ from orchestrator.verify_cache.stage1_figures import (
 )
 from orchestrator.verify_cache.stage1_states import (
     STATE_TEXT,
+    FigureState,
     InputUnreadable,
     NotYetKeyed,
     NoUsablePass,
@@ -164,6 +166,16 @@ _SEED = {
     'pkg/m.py': 'def f():\n    return 1\n\n\ndef g():\n    return 2\n',
     'tests/test_t.py': 'from pkg.m import f\n\n\ndef test_t():\n    assert f() == 1\n',
 }
+
+
+def _key_held(windows: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigure | FigureState:
+    return key_held(compare_at_merge_verifies(windows), variant)
+
+
+def _key_held_by_reason(
+    windows: Sequence[KeyedWindow], variant: KeyVariant, reasons: dict[int, MergeVerifyReasons],
+) -> KeyHeldByReasonFigure | FigureState:
+    return key_held_by_reason(compare_at_merge_verifies(windows), variant, reasons)
 
 
 def _limits(units: int = 100, landings: int = 50) -> KeyingLimits:
@@ -598,7 +610,7 @@ class TestKeyHeld:
             {T1: 2.0, T2: 3.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 5.0)
         assert (figure.passes, figure.merge_verifies, figure.unreadable) == (1, 1, ())
@@ -608,7 +620,7 @@ class TestKeyHeld:
     def test_a_merge_verify_not_yet_keyed_beside_a_compared_one_is_counted_not_yet_keyed(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k0')}), A: KeyedTree({T1: _keys('k0')})}, {T1: 2.0})
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert (figure.merge_verifies, figure.not_yet_keyed) == (1, 1)
 
@@ -619,7 +631,7 @@ class TestKeyHeld:
         )
 
         figure = _measured(
-            key_held([KeyedWindow(_window('p1', H0, A, B, L1), record)], KeyVariant.NARROW), KeyHeldFigure,
+            _key_held([KeyedWindow(_window('p1', H0, A, B, L1), record)], KeyVariant.NARROW), KeyHeldFigure,
         )
 
         assert _tally(figure.held.modules[MODULE]) == (1, 1, 2.0, 2.0)
@@ -631,7 +643,7 @@ class TestKeyHeld:
             {T1: 2.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 4.0)
         assert figure.merge_verifies == 2
@@ -642,7 +654,7 @@ class TestKeyHeld:
             {T1: 2.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
 
         assert _tally(figure.held.modules[MODULE]) == (1, 1, 2.0, 2.0)
         assert (figure.merge_verifies, figure.unreadable) == (1, ('a: gone',))
@@ -658,7 +670,7 @@ class TestKeyHeld:
         windows = [KeyedWindow(_window('p1', H0, A), record)]
 
         held = {
-            variant: _measured(key_held(windows, variant), KeyHeldFigure).held.pooled.part.tests
+            variant: _measured(_key_held(windows, variant), KeyHeldFigure).held.pooled.part.tests
             for variant in KeyVariant
         }
 
@@ -672,7 +684,7 @@ class TestKeyHeld:
         )
 
         pooled = _measured(
-            key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure,
+            _key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure,
         ).held.pooled
 
         assert pooled.ratio(Measure.COUNT) == pytest.approx(10 / 40)
@@ -684,25 +696,25 @@ class TestKeyHeld:
             {T1: 2.0, T2: 3.0},
         )
 
-        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.WIDEST_WORKER), KeyHeldFigure)
+        figure = _measured(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.WIDEST_WORKER), KeyHeldFigure)
 
         assert _tally(figure.on_widest.modules[MODULE]) == (1, 2, 2.0, 5.0)
 
     def test_without_a_merge_verify_in_any_window_the_figure_is_unproduced(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
 
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0), record)], KeyVariant.NARROW), Unproduced)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0), record)], KeyVariant.NARROW), Unproduced)
 
     def test_a_merge_verify_not_yet_keyed_leaves_the_figure_not_yet_keyed(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
 
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), NotYetKeyed)
-        assert isinstance(key_held([KeyedWindow(_window('p1', H0, A), None)], KeyVariant.NARROW), NotYetKeyed)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), NotYetKeyed)
+        assert isinstance(_key_held([KeyedWindow(_window('p1', H0, A), None)], KeyVariant.NARROW), NotYetKeyed)
 
     def test_merge_verifies_whose_trees_could_not_be_read_leave_the_figure_unreadable(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')}), A: UnreadableTree('a: gone')}, {T1: 2.0})
 
-        found = key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW)
+        found = _key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW)
 
         assert isinstance(found, InputUnreadable)
         assert 'a: gone' in found.error
@@ -741,12 +753,12 @@ def _held_and_moved() -> list[KeyedWindow]:
 def _split(
     windows: Sequence[KeyedWindow], reasons: dict[int, MergeVerifyReasons], variant: KeyVariant = KeyVariant.NARROW,
 ) -> KeyHeldByReasonFigure:
-    return _measured(key_held_by_reason(windows, variant, reasons), KeyHeldByReasonFigure)
+    return _measured(_key_held_by_reason(windows, variant, reasons), KeyHeldByReasonFigure)
 
 
 class TestKeyHeldByReason:
     def test_without_a_block_at_any_compared_merge_verify_the_split_has_no_producer(self) -> None:
-        split = key_held_by_reason(_held_and_moved(), KeyVariant.NARROW, {1: NoBlock(), 2: NoBlock()})
+        split = _key_held_by_reason(_held_and_moved(), KeyVariant.NARROW, {1: NoBlock(), 2: NoBlock()})
 
         assert isinstance(split, Unproduced)
         (line,) = state_lines(split)
@@ -774,7 +786,7 @@ class TestKeyHeldByReason:
 
         split = _split(_held_and_moved(), {1: every_file, 2: every_file}, variant)
 
-        assert split.held == {CHANGED: _measured(key_held(_held_and_moved(), variant), KeyHeldFigure).held}
+        assert split.held == {CHANGED: _measured(_key_held(_held_and_moved(), variant), KeyHeldFigure).held}
 
     def test_an_undecodable_block_is_left_out_and_counted_with_its_reason(self) -> None:
         split = _split(_held_and_moved(), {
@@ -787,7 +799,7 @@ class TestKeyHeldByReason:
         assert split.merge_verifies == 1
 
     def test_when_every_block_is_undecodable_the_split_is_unreadable_naming_the_reasons(self) -> None:
-        split = key_held_by_reason(
+        split = _key_held_by_reason(
             _held_and_moved(), KeyVariant.NARROW, {1: Undecodable('reason one'), 2: Undecodable('reason two')},
         )
 
@@ -817,8 +829,8 @@ class TestKeyHeldByReason:
         ]
 
         for windows in cases:
-            assert key_held_by_reason(windows, KeyVariant.NARROW, reasons) == key_held(windows, KeyVariant.NARROW)
-        assert [type(key_held(windows, KeyVariant.NARROW)) for windows in cases] == [
+            assert _key_held_by_reason(windows, KeyVariant.NARROW, reasons) == _key_held(windows, KeyVariant.NARROW)
+        assert [type(_key_held(windows, KeyVariant.NARROW)) for windows in cases] == [
             NotYetKeyed, NotYetKeyed, Unproduced,
         ]
 
