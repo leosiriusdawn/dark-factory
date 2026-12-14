@@ -185,12 +185,14 @@ class FleetCensus:
     detail of 2,335 characters: 194 pending in 12 of the 13 queues
     (solar-challenge's is empty), 125 of them in the reconciliation queue
     (the dual tree adds five to the 120 seeded here), with a mean detail of
-    2,420 characters. Live served 1,009,147 bytes and the fleet serves
-    902,189: live cards also carry dedupe_children and amendments, about 10%
-    of the body, and the fleet seeds neither. The budget is sized to the
-    1,276,034-byte peak of 2026-12-13 21:39Z (esc-13423-2), whose card count
-    was not recorded, so the fleet is sized to the census above, not to that
-    peak.
+    2,420 characters. Since task 13886 each row ships only the fields the
+    Escalations tab renders plus its task card, so detail no longer reaches
+    the list: re-measured live on 2026-12-14 14:27Z, 189 pending in 13 queues
+    projected to 155,172 bytes (about 821 a card), and the fleet's 194 cards
+    serve 160,506 (about 827). The budget is sized to the peak-equivalent of
+    the 1,276,034-byte peak of 2026-12-13 21:39Z (esc-13423-2), whose card
+    count was not recorded, so the fleet is sized to the census above, not to
+    that peak.
 
     The quality store was re-measured live on 2026-12-01 10:05Z (task 12324):
     3,902,351 bytes at ``?project=dark-factory&window=all``, 4,512 landings,

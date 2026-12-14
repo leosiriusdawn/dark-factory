@@ -161,14 +161,15 @@ export function escalationAnalytics(projects, { regimeMarkers = [] } = {}) {
   };
 }
 
-// One ESCALATIONS row, as data/redux_api.py::shape_escalations serves it: the
-// escalation record's fields plus `project` and its task card `task`, never
+// One ESCALATIONS row, as data/redux_api.py::shape_escalations serves it:
+// the rendered record fields (_ESCALATION_ROW_FIELDS) plus its task card
+// `task`; never `detail`, which the sidebar reads on demand, nor
 // `project_root`. `deliveredCheckOwner` is emitted only when given, so leaving
 // it out is real absence (a record written before task 7514), not an
 // undefined-valued key; pass null for a record that has the key but no owner.
 export function escalationRow({
   id, taskId, level = 2, status = 'pending', severity = 'critical', category = 'dependency_capability',
-  summary, detail = '', project, deliveredCheckOwner, task,
+  summary, dedupeCount = 0, project, deliveredCheckOwner, task,
 }) {
   const row = {
     id,
@@ -178,7 +179,7 @@ export function escalationRow({
     severity,
     category,
     summary,
-    detail,
+    dedupe_count: dedupeCount,
     project,
     task: task ?? wireDatum({ id: Number(taskId), title: `task ${taskId}`, status: 'blocked' }),
   };

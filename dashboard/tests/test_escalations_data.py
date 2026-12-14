@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from _escalation_rows import escalation_record
 from shared.testing_virtual_clock import virtual_clock_test
 
 pytestmark = pytest.mark.medium
@@ -234,14 +235,10 @@ NOW = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
 def _record(esc_id: str, task_id: str = '1', level: int = 0, status: str = 'pending',
             worktree: str | None = None) -> dict:
     """One escalation as the server writes it — parseable by the corpus walk."""
-    from escalation.models import Escalation
-
-    return Escalation(
-        id=esc_id, task_id=task_id, agent_role='implementer', severity='blocking',
-        category='design_concern', summary=f'summary of {esc_id}',
-        timestamp='2026-09-01T00:00:00+00:00', status=status, level=level,
-        worktree=worktree,
-    ).to_dict()
+    return escalation_record(
+        esc_id, task_id=task_id, timestamp='2026-09-01T00:00:00+00:00', status=status,
+        level=level, worktree=worktree,
+    )
 
 
 def _put(directory: Path, record: dict, *, archived: bool = False) -> Path:
@@ -513,6 +510,70 @@ class TestDeliveredCheckOwnerReachesTheWire:
 
         assert 'delivered_check_owner' in row
         assert row['delivered_check_owner'] is None
+
+
+class TestRowsShipOnlyWhatTheTabRenders:
+    """Task 13886: an ``/escalations`` row carries only what tab_escalations.jsx reads.
+
+    The sidebar reads ``detail`` on demand from the escalation-record route,
+    and ``dedupe_count`` stands in for the ``dedupe_children`` id list.
+    """
+
+    SERVED_KEYS = frozenset({
+        'id', 'task_id', 'level', 'status', 'severity', 'summary', 'timestamp',
+        'category', 'agent_role', 'worktree', 'workflow_state', 'suggested_action',
+        'resolution', 'delivered_check_owner', 'dedupe_count', 'project', 'task',
+    })
+
+    def _heavy_record(self) -> dict:
+        return escalation_record(
+            'esc-7700-1', task_id='7700', summary='needs a ruling',
+            timestamp='2026-09-01T00:00:00+00:00', detail='x' * 3000,
+            suggested_action='expand_scope', worktree='/w/7700', workflow_state='execute',
+            dedupe_count=5, dedupe_children=['esc-a-1', 'esc-b-1'],
+            triage_note='verified on main', options=['A: shrink', 'B: raise'],
+            evidence=[{'observation': 'red', 'measured_at': 'HEAD=abc', 'ref': 'rerun#1'}],
+            root_cause='the list ships the record',
+        )
+
+    def test_a_row_holds_exactly_the_rendered_fields(self, tmp_path):
+        primary = tmp_path / 'primary'
+        config = _config(primary)
+        record = self._heavy_record()
+        _put(_queues_dir(primary), record)
+
+        (row,) = _served_rows(config)
+
+        assert set(row) == self.SERVED_KEYS
+        assert {'detail', 'dedupe_children', 'triage_note'}.isdisjoint(row)
+        assert row['dedupe_count'] == 5
+        for key in self.SERVED_KEYS - {'project', 'task'}:
+            assert row[key] == record[key], key
+
+    def test_a_row_lacking_a_rendered_field_names_its_row(self):
+        from dashboard.data import redux_api
+        from dashboard.data.datum import DatumContractError, DatumInvariant, unknown_datum
+        from dashboard.data.escalation_corpus import EscalationView
+
+        row = {**self._heavy_record(), 'project': 'projA', 'project_root': '/p/projA'}
+        del row['severity']
+        views = {view: unknown_datum('not measured', 120) for view in EscalationView}
+        queues = {
+            'subsections': [{
+                'id': '/p/projA', 'label': 'projA', 'kind': 'orchestrator',
+                'escalations': [row], 'skipped': [], 'summary': {}, 'views': views,
+            }],
+            'summary': {},
+            'views': views,
+        }
+        cards = {('/p/projA', 'esc-7700-1'): unknown_datum('no task', 120)}
+
+        with pytest.raises(DatumContractError) as raised:
+            redux_api.shape_escalations(queues, cards, served_at=NOW)
+
+        assert raised.value.invariant is DatumInvariant.VALUE_CONTRACT
+        assert 'ESCALATIONS projA esc-7700-1' in str(raised.value)
+        assert 'severity' in str(raised.value)
 
 
 class TestOwnerAttribution:

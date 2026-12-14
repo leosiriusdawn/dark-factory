@@ -1,7 +1,8 @@
 /* Escalations tab — read-only queue view.
  *
- * Its render decisions are exercised in a jsdom window by
- * dashboard/tests/js/jsx_render.test.mjs; the pure decisions lifted OUT of
+ * Its render decisions are exercised in a jsdom window: the sidebar and the
+ * cross-tab focus handoff by dashboard/tests/js/jsx_render_escalations.test.mjs,
+ * its pinning tile by dashboard/tests/js/jsx_render.test.mjs; the pure decisions lifted OUT of
  * this file are covered by `node --test` under dashboard/tests/js/, and the
  * remaining wiring contracts by dashboard/tests/test_tab_escalations.py.
  *
@@ -14,6 +15,7 @@ const { ProjectGroup, Pip, DatumReading, taskId } = window.DF_SHELL;
 const DF = window.DF_DATA;
 const DF_LOADER_ESC = window.DF_DATA_LOADER;
 const { useOnDemand } = DF_LOADER_ESC.createOnDemandHook(React);
+const { escalationAddress } = DF_LOADER_ESC;
 const C = window.DF_CHARTS;
 const { pinningSummary } = window.DF_PINS_RECOVERY;
 // The Datum wrappers. Module scope, no fallback — see the CANONICAL note in
@@ -425,7 +427,7 @@ function EscalationsTab({ projectFilter, focus, onFocusConsumed }) {
     if (!focus) return;
     if (!escalationsLoaded()) return;
     const found = findEscalationRow(escalations, focus);
-    if (found.row) { setSelected(found.row); setFocusMiss(null); setFocusAmbiguous(null); }
+    if (found.row) { setSelected({ queue: focus.queue, row: found.row }); setFocusMiss(null); setFocusAmbiguous(null); }
     else if (found.candidates.length > 1) {
       setFocusAmbiguous({ id: focus.id, count: found.candidates.length });
       setFocusMiss(null);
@@ -605,7 +607,7 @@ function EscalationsTab({ projectFilter, focus, onFocusConsumed }) {
                   <tbody>
                     {filteredRows.map(row => (
                       <tr key={row.id} style={{ cursor: 'pointer' }}
-                        onClick={() => setSelected(row)}>
+                        onClick={() => setSelected({ queue: sec.id, row })}>
                         <td className="mono">{row.task_id ? `T-${taskId(String(row.task_id))}` : '—'}</td>
                         <td>
                           <span className={`badge ${levelClass(row.level)}`}
@@ -644,7 +646,7 @@ function EscalationsTab({ projectFilter, focus, onFocusConsumed }) {
 
       {/* Detail sidebar */}
       {selected && (
-        <EscalationSidebar row={selected} onClose={() => setSelected(null)} />
+        <EscalationSidebar queue={selected.queue} row={selected.row} onClose={() => setSelected(null)} />
       )}
     </div>
   );
@@ -706,9 +708,43 @@ function LinkedTaskProse({ uid }) {
   }
 }
 
+// ── EscalationDetail — the escalation's own detail, read on demand ──
+// /escalations rows carry no detail; the sidebar reads the escalation's full
+// record (data.js::ON_DEMAND_KEYS.escalationRecord), addressed by its queue
+// and id.
+
+function DetailSection({ children }) {
+  return (
+    <div className="sched-drawer-section" data-testid="esc-detail">
+      <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Detail</div>
+      {children}
+    </div>
+  );
+}
+
+function EscalationDetail({ address }) {
+  const { view, value: record } = useOnDemand('escalationRecord', address);
+  switch (view) {
+    case DF_LOADER_ESC.ON_DEMAND_VIEWS.ready:
+      return record.detail ? (
+        <DetailSection>
+          <div style={{ fontSize: 12, color: 'var(--fg-1)', whiteSpace: 'pre-wrap' }}>{record.detail}</div>
+        </DetailSection>
+      ) : null;
+    case DF_LOADER_ESC.ON_DEMAND_VIEWS.loading:
+      return <DetailSection><div style={{ fontSize: 11, color: 'var(--fg-3)' }}>loading…</div></DetailSection>;
+    default:
+      return (
+        <DetailSection>
+          <div style={{ fontSize: 11, color: 'var(--warn)' }}>The detail of this escalation could not be fetched.</div>
+        </DetailSection>
+      );
+  }
+}
+
 // ── EscalationSidebar — read-only detail panel ──
 
-function EscalationSidebar({ row, onClose }) {
+function EscalationSidebar({ queue, row, onClose }) {
   if (!row) return null;
   const card = taskCard(row, DF.__receipt, Date.now());
   const task = card.task;
@@ -733,6 +769,9 @@ function EscalationSidebar({ row, onClose }) {
             {row.category && <span>category: <span className="mono">{row.category}</span></span>}
             {row.agent_role && <span>agent: <span className="mono">{row.agent_role}</span></span>}
             {row.worktree && <span>worktree: <span className="mono">{row.worktree}</span></span>}
+            {row.dedupe_count > 0 && (
+              <span data-testid="esc-dedupe-count">folded duplicates: <span className="mono">{row.dedupe_count}</span></span>
+            )}
           </div>
         </div>
         <button className="sched-drawer-close" onClick={onClose} title="Close" aria-label="Close drawer">×</button>
@@ -742,13 +781,7 @@ function EscalationSidebar({ row, onClose }) {
       <div className="sched-drawer-body">
         {checkOwner && <CheckOwnerSection panel={checkOwner} />}
 
-        {/* Detail */}
-        {row.detail && (
-          <div className="sched-drawer-section">
-            <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Detail</div>
-            <div style={{ fontSize: 12, color: 'var(--fg-1)', whiteSpace: 'pre-wrap' }}>{row.detail}</div>
-          </div>
-        )}
+        <EscalationDetail address={escalationAddress({ queue, id: row.id })} />
 
         {/* Suggested action */}
         {row.suggested_action && (
@@ -785,7 +818,7 @@ function EscalationSidebar({ row, onClose }) {
         )}
 
         {/* Linked task */}
-        <div className="sched-drawer-section">
+        <div className="sched-drawer-section" data-testid="esc-linked-task">
           <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Linked Task</div>
           {card.isHole ? (
             <div style={{ fontSize: 12, color: 'var(--fg-3)' }}>
