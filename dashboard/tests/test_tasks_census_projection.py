@@ -13,12 +13,14 @@ so the real ``fetch_tasks`` / ``fetch_statuses`` / unit cache run underneath.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from _canned_mcp import ByRoot, CannedMCP, _raw_row
+from _data_js_node import run_data_js_driver
 from shared.task_statuses import ACTIVE
 
 pytestmark = pytest.mark.usefixtures('fresh_task_snapshot_state')
@@ -393,9 +395,7 @@ class TestCensusProjectionEndpoint:
 # The two halves meet: the URL the real client polls, served by the real endpoint
 # ---------------------------------------------------------------------------
 
-# The REAL client, against data.js as _data_js_node.run_data_js_driver loads it
-# and with no `document`, so data.js loads inert
-# (dashboard/tests/js/_data_loader.mjs::loadDataJs records why).
+# The REAL client, run by dashboard/tests/_data_js_node.py::run_data_js_driver.
 # `url` prints the /tasks url pollSetFor polls on the Scheduler tab; `apply`
 # runs a served body through the real refreshOne under endpointsFor's /tasks
 # key specs and prints what the rail reads back: censusOver(DF_DATA, null).
@@ -422,10 +422,6 @@ if (mode === 'url') {
 
 
 def _census_client(mode: str, url: str = '', body: dict | None = None):
-    import json
-
-    from _data_js_node import run_data_js_driver
-
     return run_data_js_driver(_CENSUS_CLIENT, mode, url, stdin=json.dumps(body or {}))
 
 

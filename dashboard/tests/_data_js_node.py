@@ -1,4 +1,4 @@
-"""Run a node driver against data.js as js/_data_loader.mjs::loadDataJs loads it.
+"""Run a node driver against data.js as dashboard/tests/js/_data_loader.mjs::loadDataJs loads it.
 
 data.js's load-time predecessors are listed in that one loader and never in a
 driver. Executing it needs node: absent from PATH it skips, or fails when CI is set.
@@ -40,8 +40,15 @@ def run_data_js_driver(driver: str, *args: str, stdin: str = '') -> Any:
         [node_path(), '--input-type=module', '-e', _PRELUDE + driver, str(REDUX), *args],
         input=stdin, capture_output=True, text=True,
     )
-    assert result.returncode == 0, (
-        f'the client driver exited {result.returncode}\n'
+    assert result.returncode == 0, _driver_failure(f'exited {result.returncode}', result)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(_driver_failure(f'printed no JSON document ({exc})', result)) from exc
+
+
+def _driver_failure(what: str, result: subprocess.CompletedProcess[str]) -> str:
+    return (
+        f'the client driver {what}\n'
         f'--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}'
     )
-    return json.loads(result.stdout)

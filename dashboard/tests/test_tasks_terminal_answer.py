@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import logging
 import re
 from datetime import UTC, datetime
@@ -151,11 +152,9 @@ def _terminal_get_tasks(calls):
     ]
 
 
-# The REAL client's on-demand path, run over a body handed in on stdin, against
-# data.js as _data_js_node.run_data_js_driver loads it. `document` stays
-# undefined on purpose: data.js starts polling only in a real browser document,
-# so without one it loads inert (dashboard/tests/js/_data_loader.mjs::loadDataJs
-# records why).
+# The REAL client's on-demand path, run by
+# dashboard/tests/_data_js_node.py::run_data_js_driver over a body handed in on
+# stdin. It prints the outcome and the TASKS_TERMINAL:<project> datum it applied.
 _ON_DEMAND_CLIENT = r"""
 const [project] = args;
 const body = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -171,8 +170,6 @@ api.requestOnDemand('terminal', project, {
 
 def _request_on_demand(body, project):
     """``(outcome, datum)`` from data.js's REAL ``requestOnDemand`` over *body*."""
-    import json
-
     applied = run_data_js_driver(_ON_DEMAND_CLIENT, project, stdin=json.dumps(body))
     return applied['outcome'], applied['datum']
 
