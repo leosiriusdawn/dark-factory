@@ -1480,10 +1480,10 @@ class _HostBenchScene:
     and reads it back through ``snapshot()['hosts']``, the escalation queue,
     the event store and the log.
 
-    The worker publishes neither its lazy allocator build nor a single reprobe
-    sweep, so ``build`` and ``sweep`` are the only places those two private
-    names are touched; ``place`` puts a HostAllocator the test built in the
-    worker instead.  Same shape as test_verify_host_skew_bench.py::_Scene.
+    ``sweep`` runs the worker's public ``sweep_verify_hosts``.  ``build`` is
+    the only place the private lazy allocator build is touched; ``place`` puts
+    a HostAllocator the test built in the worker instead.  Same shape as
+    test_verify_host_skew_bench.py::_Scene.
     """
 
     def __init__(
@@ -1561,9 +1561,9 @@ class _HostBenchScene:
         self.worker.bench_unavailable_runner(host, RunnerUnavailable(reason, kind=kind))
 
     async def sweep(self, *, advance: float = 0.0) -> None:
-        """One reprobe sweep, *advance* seconds on: what ``_reprobe_loop`` runs."""
+        """One reprobe sweep, *advance* seconds on: what the worker's reprobe loop runs."""
         self.clock.time += advance
-        await self.quarantine.sweep(self.clock.now())
+        await self.worker.sweep_verify_hosts()
 
     def host(self, name: str) -> dict[str, Any]:
         """*name*'s ``snapshot()['hosts']`` entry, aged on the scene clock."""
@@ -4701,11 +4701,11 @@ class TestTrackedParkedHostRecovery:
         # fails, so only the backstop could free it — and it must not.
         runner.health = AsyncMock(return_value=False)
 
-        await quarantine.sweep(worker._clock.now())
+        await worker.sweep_verify_hosts()
         assert alloc.is_parked('leo-laptop') is True
 
         runner.health = AsyncMock(return_value=True)
-        await quarantine.sweep(worker._clock.now())
+        await worker.sweep_verify_hosts()
         assert alloc.is_parked('leo-laptop') is False
         assert quarantine.unavailability('leo-laptop') is None
         assert alloc.is_quarantined('leo-laptop') is False
@@ -4722,7 +4722,7 @@ class TestTrackedParkedHostRecovery:
         runner.reachable = True
         runner.armed = True
 
-        await worker._host_quarantine.sweep(worker._clock.now())
+        await worker.sweep_verify_hosts()
 
         assert alloc.park_epoch('leo-laptop') == (probed_epoch or 0) + 1
         assert alloc.is_parked('leo-laptop') is True

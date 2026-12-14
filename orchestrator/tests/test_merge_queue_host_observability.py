@@ -481,7 +481,7 @@ class TestSnapshotHostsBlock:
 
         # Host comes back: health() → True.
         runners['laptop'].health = AsyncMock(return_value=True)
-        await worker._host_quarantine.sweep(now)
+        await worker.sweep_verify_hosts()
 
         after = _by_name(worker.snapshot())['laptop']
         assert after['quarantined'] is False
@@ -786,7 +786,7 @@ def _logged_heartbeat(worker: SpeculativeMergeWorker, caplog) -> str:
 
 async def _reprobe(worker: SpeculativeMergeWorker) -> None:
     """Run one reprobe sweep of *worker*'s benched hosts now."""
-    await worker._host_quarantine.sweep(time.time())
+    await worker.sweep_verify_hosts()
 
 
 def _worker_with_events(
@@ -971,7 +971,7 @@ class TestHeartbeatDegradation:
         assert 'DEGRADED' in _hb_message(caplog)
 
         runner.health = AsyncMock(return_value=True)
-        await worker._host_quarantine.sweep(now)
+        await worker.sweep_verify_hosts()
 
         caplog.clear()
         # The rate limit is `now - _last_heartbeat_at < _heartbeat_interval_s`,

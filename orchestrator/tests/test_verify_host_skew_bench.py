@@ -11,8 +11,8 @@ a passing probe — is sticky until an operator clear or a restart.  A
 
 The worker is real and so are its HostAllocator and escalation queue; the
 remote is a fake whose health and ensure-gate answers the test sets.  The
-reprobe tick is driven through ``HostQuarantine.sweep``, the one call
-``_reprobe_loop`` makes.
+reprobe tick is driven through the worker's public ``sweep_verify_hosts``,
+what its reprobe loop runs each interval.
 """
 
 from __future__ import annotations
@@ -116,7 +116,7 @@ class _Scene:
             remote_runners=self.remotes, deployed_sha=TEST_DEPLOYED_SHA,
             verify_hosts=hosts,
         )
-        self.allocator = self.worker._ensure_host_allocator(OrchestratorConfig(
+        self.allocator = self.worker.ensure_host_allocator(OrchestratorConfig(
             project_root=tmp_path,
             verify_host_unreachable_escalate_after_n=3,
             verify_host_unreachable_escalate_after_secs=600.0,
@@ -130,7 +130,7 @@ class _Scene:
 
     async def tick(self, *, advance: float = 120.0) -> None:
         self.clock.time += advance
-        await self.worker._host_quarantine.sweep(self.clock.now())
+        await self.worker.sweep_verify_hosts()
 
     def host(self) -> dict[str, Any]:
         [entry] = [h for h in self.worker.snapshot()['hosts'] if h['name'] == _HOST]
