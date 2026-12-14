@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
@@ -80,13 +81,32 @@ class EvidenceRows:
         return [row for row in self.changes if row.record.change in changes]
 
     def observation_of(self, observation_id: str) -> MergeObservationRecord | None:
-        found = [row.record for row in self.observations if row.record.observation_id == observation_id]
-        return found[-1] if found else None
+        """The newest merge_observation row of *observation_id*."""
+        return self._observations_by_id.get(observation_id)
 
     def scan_of(self, observation_id: str) -> MergeScanRecord | None:
         """The newest merge_scan row of *observation_id*."""
-        found = [row.record for row in self.scans if row.record.observation_id == observation_id]
-        return found[-1] if found else None
+        return self._scans_by_id.get(observation_id)
+
+    def alone_reason_of(self, red_set: str) -> str | None:
+        """The fallback the first 'alone' row of the red batch *red_set* names."""
+        return self._alone_reasons.get(red_set)
+
+    @cached_property
+    def _observations_by_id(self) -> Mapping[str, MergeObservationRecord]:
+        return {row.record.observation_id: row.record for row in self.observations}
+
+    @cached_property
+    def _scans_by_id(self) -> Mapping[str, MergeScanRecord]:
+        return {row.record.observation_id: row.record for row in self.scans}
+
+    @cached_property
+    def _alone_reasons(self) -> Mapping[str, str]:
+        reasons: dict[str, str] = {}
+        for row in self.changes_of(RowChange.ALONE):
+            if row.record.red_set is not None and row.record.alone_reason is not None:
+                reasons.setdefault(row.record.red_set, row.record.alone_reason)
+        return reasons
 
 
 # ---------------------------------------------------------------------------
@@ -240,19 +260,33 @@ def cleared_facts(rows: EvidenceRows) -> dict[tuple[str, str | None], datetime]:
     return first
 
 
+def landings_by_day(rows: EvidenceRows) -> dict[date, int]:
+    """merge_lane_throughput's landings in the window, on every UTC day it touches."""
+    lo, hi = rows.window
+    first_midnight = datetime.combine(lo.astimezone(UTC).date(), time(), UTC)
+    per_day = mlt.compute_landings_per_day(rows.finalized, first_midnight, hi)['per_day']
+    return {date.fromisoformat(day): count for day, count in per_day.items()}
+
+
 def verifies_per_landing(rows: EvidenceRows) -> list[str]:
-    """Verdicts that were not skipped over landings, per UTC day."""
+    """Verdicts that were not skipped over landings, per UTC day; a day with landings and no verdict row says so."""
     if not rows.observations:
         return no_rows('merge_observation')
+    observed = {row.at.date() for row in rows.observations}
     verifies = Counter(
         row.at.date() for row in rows.observations if row.record.facts.no_evidence is not NoEvidence.SKIPPED
     )
-    landings = Counter(row.at.date() for row in rows.changes_of(RowChange.LANDED))
-    return [
-        f'{INDENT}{day.isoformat()}  verifies {verifies[day]}  landings {landings[day]}  '
-        f'per landing {f"{verifies[day] / landings[day]:.2f}" if landings[day] else "-"}'
-        for day in sorted(verifies | landings)
-    ]
+    landings = landings_by_day(rows)
+    lines = []
+    for day in sorted(observed | {day for day, count in landings.items() if count}):
+        if day not in observed:
+            lines.append(f'{INDENT}{day.isoformat()}  no merge_observation rows  landings {landings[day]}')
+            continue
+        ratio = f'{verifies[day] / landings[day]:.2f}' if landings[day] else '-'
+        lines.append(
+            f'{INDENT}{day.isoformat()}  verifies {verifies[day]}  landings {landings[day]}  per landing {ratio}'
+        )
+    return lines
 
 
 def batch_sizes(rows: EvidenceRows) -> list[str]:
@@ -271,11 +305,8 @@ def red_route(rows: EvidenceRows, observation_id: str) -> str:
     scan = rows.scan_of(observation_id)
     if scan is not None:
         return scan_route(scan)
-    reasons = [
-        row.record.alone_reason for row in rows.changes_of(RowChange.ALONE)
-        if row.record.red_set == observation_id and row.record.alone_reason is not None
-    ]
-    return f'fallback: {reasons[0]}' if reasons else 'no route recorded'
+    reason = rows.alone_reason_of(observation_id)
+    return 'no route recorded' if reason is None else f'fallback: {reason}'
 
 
 def red_blocker(observation: MergeObservationRecord) -> str:
@@ -310,14 +341,12 @@ def time_in_scan(rows: EvidenceRows) -> list[str]:
     begun = rows.changes_of(RowChange.SCAN_BEGUN)
     if not begun:
         return no_rows('scan_begun')
-    ends = rows.changes_of(RowChange.SCAN_APPLIED, RowChange.SCAN_ABANDONED)
+    ends: dict[str | None, list[datetime]] = defaultdict(list)
+    for row in rows.changes_of(RowChange.SCAN_APPLIED, RowChange.SCAN_ABANDONED):
+        ends[row.record.observation_id].append(row.at)
     durations: list[float] = []
     for start in begun:
-        end = next(
-            (row.at for row in ends
-             if row.record.observation_id == start.record.observation_id and row.at >= start.at),
-            None,
-        )
+        end = next((at for at in ends[start.record.observation_id] if at >= start.at), None)
         if end is not None:
             durations.append((end - start.at).total_seconds())
     return [series_line(durations, 's'), f'{INDENT}open: {len(begun) - len(durations)}']
@@ -429,15 +458,15 @@ def predicted_pass(rows: EvidenceRows) -> list[str]:
     ]
 
 
-def returned_and_passed(rows: EvidenceRows, culprit: MemberAt) -> bool:
-    """A later passing verify had an own member of the culprit's task at the culprit's tip."""
-    return any(
-        row.at > culprit.at and row.record.facts.evidence is Evidence.PASS and row.record.tree is not None
-        and any(
-            (member.task_id, member.tip) == (culprit.task_id, culprit.tip) for member in row.record.tree.own_members
-        )
-        for row in rows.observations
-    )
+def last_passed(rows: EvidenceRows) -> dict[tuple[str | None, str | None], datetime]:
+    """The newest passing verify of each (task, tip) it had as an own member."""
+    latest: dict[tuple[str | None, str | None], datetime] = {}
+    for row in rows.observations:
+        if row.record.facts.evidence is Evidence.PASS and row.record.tree is not None:
+            for member in row.record.tree.own_members:
+                key = (member.task_id, member.tip)
+                latest[key] = max(row.at, latest.get(key, row.at))
+    return latest
 
 
 def culprits_returned(rows: EvidenceRows) -> list[str]:
@@ -446,26 +475,34 @@ def culprits_returned(rows: EvidenceRows) -> list[str]:
         return no_rows('merge_scan')
     culprits = list({culprit.request_id: culprit for culprit in reversed(judged(rows, MemberVerdict.CULPRIT))}.values())
     tracked = [culprit for culprit in culprits if culprit.tip is not None]
-    returned = sorted(str(culprit.task_id) for culprit in tracked if returned_and_passed(rows, culprit))
+    passed = last_passed(rows)
+    returned = sorted(
+        str(culprit.task_id) for culprit in tracked
+        if passed.get((culprit.task_id, culprit.tip), culprit.at) > culprit.at
+    )
     lines = [f'{INDENT}{len(returned)} of {len(culprits)} culprits' + (f': {", ".join(returned)}' if returned else '')]
     untracked = len(culprits) - len(tracked)
     return lines + ([f'{INDENT}untracked, no tip or no observation tree: {untracked}'] if untracked else [])
 
 
-def convicted_after(rows: EvidenceRows, request_id: str, tip: str | None, cleared_at: datetime) -> bool:
-    """A later scan named *request_id* culprit with its tree listing it at *tip*."""
-    return tip is not None and any(
-        culprit.at > cleared_at and (culprit.request_id, culprit.tip) == (request_id, tip)
-        for culprit in judged(rows, MemberVerdict.CULPRIT)
-    )
+def last_convicted(rows: EvidenceRows) -> dict[tuple[str, str | None], datetime]:
+    """The newest scan that named each (request id, tip) culprit."""
+    latest: dict[tuple[str, str | None], datetime] = {}
+    for culprit in judged(rows, MemberVerdict.CULPRIT):
+        key = (culprit.request_id, culprit.tip)
+        latest[key] = max(culprit.at, latest.get(key, culprit.at))
+    return latest
 
 
 def cleared_later_culprit(rows: EvidenceRows) -> list[str]:
+    """Cleared (request id, tip) pairs a later scan named culprit at the same tip; one with no recorded tip never matches."""
     cleared = cleared_facts(rows)
     if not cleared:
         return no_rows('cleared')
+    convicted_at = last_convicted(rows)
     convicted = sorted({
-        request_id for (request_id, tip), at in cleared.items() if convicted_after(rows, request_id, tip, at)
+        request_id for (request_id, tip), at in cleared.items()
+        if tip is not None and convicted_at.get((request_id, tip), at) > at
     })
     return [f'{INDENT}{len(convicted)} of {len(cleared)} cleared' + (f': {", ".join(convicted)}' if convicted else '')]
 

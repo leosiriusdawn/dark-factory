@@ -253,12 +253,14 @@ class TestAScannedRedBatch:
         (scan,) = scene_rows(db, EventType.merge_scan, now)
 
         verifies = per_day(observations, lambda data: data['facts']['no_evidence'] != 'skipped')
-        landings = per_day(changes, lambda data: data['change'] == 'landed')
+        finalized_rows = scene_rows(db, EventType.merge_finalized, now)
+        landings = per_day(finalized_rows, lambda data: data['state'] == 'done')
         assert sum(verifies.values()) >= 2
+        assert sum(landings.values()) == 3
         assert out['verifies per landing by day'] == [
             f'  {day}  verifies {verifies[day]}  landings {landings[day]}  '
             f'per landing {per_landing(verifies[day], landings[day])}'
-            for day in sorted(verifies | landings)
+            for day in sorted(per_day(observations) | landings)
         ]
 
         sizes = Counter(own_count(row['data']) for row in observations)
@@ -304,6 +306,44 @@ class TestAScannedRedBatch:
         assert 0 < sum(lead['wait']['n'] for lead in leads.values()) <= matched
         assert out['queue wait by day'] == [
             f'  {day}  {readout.figures(lead["wait"], "min")}' for day, lead in leads.items()
+        ]
+
+
+def re_date(db: Path, event_type: EventType, by: timedelta) -> list[str]:
+    """Move every *event_type* row of *db* by *by*; the moved rows' new timestamps."""
+    with closing(sqlite3.connect(db)) as conn, conn:
+        stored = conn.execute('SELECT id, timestamp FROM events WHERE event_type=?', (event_type.value,)).fetchall()
+        moved = [(row_id, (datetime.fromisoformat(at) + by).isoformat()) for row_id, at in stored]
+        conn.executemany('UPDATE events SET timestamp=? WHERE id=?', [(at, row_id) for row_id, at in moved])
+    return [at for _row_id, at in moved]
+
+
+@pytest.mark.asyncio
+class TestVerifiesPerLanding:
+    async def test_a_day_with_landings_and_no_verdict_row_says_so_rather_than_printing_a_zero(self, tmp_path, capsys):
+        """A day before the merge_observation producer deployed keeps its landings and prints no verify count.
+
+        A scene runs inside one UTC day, so its merge_finalized rows are moved
+        back one day: the one producer row this file edits.
+        """
+        scene = deep_scene(tmp_path, chain_cap=2)
+        requests = [await task_request(scene, name) for name in ('A1', 'A2')]
+        async with running(scene, TreeKeyedVerifier(lambda files: passes().result)) as run:
+            await run.submit(scene.events('intake'), *requests)
+            statuses = [(await run.run.outcome(request)).status for request in requests]
+        assert statuses == ['done', 'done']
+        db = scene.events_db
+        moved_back = re_date(db, EventType.merge_finalized, timedelta(days=-1))
+        now = last_row_at(db) + timedelta(minutes=1)
+
+        out = sections(run_readout(db, capsys, window='2d', now=now))
+
+        observations = scene_rows(db, EventType.merge_observation, now, days=2)
+        (verdict_day,) = {day_of(row) for row in observations}
+        (landing_day,) = {datetime.fromisoformat(at).date().isoformat() for at in moved_back}
+        assert out['verifies per landing by day'] == [
+            f'  {landing_day}  no merge_observation rows  landings 2',
+            f'  {verdict_day}  verifies {len(observations)}  landings 0  per landing -',
         ]
 
 
