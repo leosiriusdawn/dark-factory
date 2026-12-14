@@ -2209,6 +2209,30 @@ def apply_pytest_numprocesses(cmd: VerifyCmd, n: str) -> VerifyCmd:
     return _append_value_flag(cmd, '-n', n)
 
 
+def override_ini_literal_worker_count(
+    cmd: VerifyCmd, ini_addopts: Sequence[str], n: str
+) -> VerifyCmd:
+    """Pin ``-n <n>`` on argv where the worker count pytest would apply comes from a literal in *ini_addopts*.
+
+    An ini literal beats ``PYTEST_XDIST_AUTO_NUM_WORKERS``, which only feeds
+    ``-n auto``, so only a CLI ``-n`` can override it. The role policy lives
+    with ``verify.py::_with_ini_worker_override_str``'s callers. Anything else
+    comes back as *cmd* ITSELF, for the caller's ``is`` guard; *n*'s own
+    no-ops are ``apply_pytest_numprocesses``'s.
+    """
+    if (
+        cmd.tool is not ToolKind.PYTEST
+        or cmd.raw is not None
+        or applied_worker_count(cmd.base_flags) is not None
+        or _is_serial_forced(cmd)
+    ):
+        return cmd
+    ini_count = applied_worker_count(ini_addopts)
+    if ini_count is None or not ini_count.isdecimal() or int(ini_count) <= 0:
+        return cmd
+    return apply_pytest_numprocesses(cmd, n)
+
+
 def with_junitxml(cmd: VerifyCmd, junit_path: str) -> VerifyCmd:
     """Return *cmd* with a ``--junitxml <junit_path>`` flag appended to ``base_flags``.
 
