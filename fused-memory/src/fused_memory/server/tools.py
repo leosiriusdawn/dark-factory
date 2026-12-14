@@ -4869,16 +4869,26 @@ def create_mcp_server(
             LIVE TASK FACTS (plans/live-task-facts-at-recall-prd.md C3).  Every
             successful reply carries a top-level 'task_facts' field: {'read_at',
             'tasks': [{'ref' ('project:id'), 'binding' (structural|mentioned),
-            'result_ids', 'lookup' (found|no_such_task|could_not_check), plus
-            'status'/'title'/'waits_on'/'finished' when found and 'reason' when
-            could_not_check}], 'ambiguous', 'omitted_tasks',
+            'result_ids', 'links', 'lookup' (found|no_such_task|could_not_check),
+            plus 'status'/'title'/'waits_on'/'finished' when found and 'reason'
+            when could_not_check}], 'ambiguous', 'omitted_tasks',
             'results_not_scanned'} for the tasks the search's own hits are
-            about or mention.  Text the grouping adds is not scanned: a parent
-            shown in a child-only match's slot, and amendments that were not
-            themselves hits.  It is {'unavailable': reason} when no task store
-            is configured or the join failed.  Status words inside the memory text
-            are history; 'task_facts' is the live task store.  Nothing is added
-            inside a result.
+            about or mention.  'links' has one entry per result that involves
+            the task: {'result_id', 'binding', 'relation'
+            (blocker|cause|fix|relevant|null: what the result's writer
+            declared), 'reading' (blocker cleared|blocker withdrawn|blocker
+            open|fix landed|fix abandoned|fix not landed|null: that relation
+            read against the task's live status)}
+            (plans/fused-recall-relations-and-routes-prd.md C3).  A top-level
+            'declared_links_unavailable' reason is present only when the
+            declared link registry could not be read; the graph hits are then
+            shown without their declared links.  Text the grouping adds is not
+            scanned: a parent shown in a child-only match's slot, and
+            amendments that were not themselves hits.  It is
+            {'unavailable': reason} when no task store is configured or the
+            join failed.  Status words inside the memory text are history;
+            'task_facts' is the live task store.  Nothing is added inside a
+            result.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -4947,6 +4957,7 @@ def create_mcp_server(
             response: dict[str, Any] = {'results': grouped_results}
             response['task_facts'] = await task_facts_field(
                 results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
+                declared_links_unavailable=getattr(results, 'declared_links_unavailable', None),
             )
             # Fault-only loudness: surface degraded/failed_stores only when the
             # search was degraded (a selected store timed out or raised).  Uses
@@ -4979,7 +4990,7 @@ def create_mcp_server(
             degraded_stores = getattr(results, 'failed_stores', None)
             try:
                 search_summary: dict[str, Any] = summarize_search_results(
-                    grouped_results, failed_stores=degraded_stores,
+                    grouped_results, failed_stores=degraded_stores, task_facts=response['task_facts'],
                 )
             except Exception:
                 # A telemetry fault must never turn a working search into an
