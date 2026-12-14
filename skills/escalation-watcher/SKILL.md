@@ -765,7 +765,12 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     - the range measured the task's own work (the auto-watcher's range checks, not a
       `plan_delivery_unmeasured` record);
     - the plan names the file only as something to run, read or measure, never as something to
-      edit (read every step that mentions it);
+      edit (read every step that mentions it), or the next bullet applies;
+    - a file the plan asks to edit ONLY CONDITIONALLY (for example "adjust a pin only if step N
+      moves the text it greps") qualifies when you show at the branch tip that the condition did
+      not arise: the file's own tests pass unchanged and the file has no diff from main
+      (`git diff --quiet main...task/<id> -- <file>`); precedent esc-13886-3, task 13886,
+      `dashboard/tests/test_tab_escalations.py`, 20 passed at the tip (Leo, 2026-12-14);
     - the evidence that no edit was needed is checkable now, for example the lint or suite it
       measures passes at the branch tip.
 
@@ -775,7 +780,7 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     diff set (`git diff --name-only $(git merge-base main task/<id>) task/<id>`). Never take the old
     metadata list and remove the dropped path: a file the branch touches but the old list lacks then
     trips the plan/metadata divergence check at MERGE entry, and the task re-blocks (7316,
-    2026-12-10). Then `resume`. A file the plan asks to edit, or any doubt, still goes to Leo (Leo,
+    2026-12-10). Then `resume`. A file the plan asks to edit unconditionally, or any doubt, still goes to Leo (Leo,
     2026-12-10, esc-7316-9 and esc-6269-4; precedent 12803). Gate task 13557 reviews how often this
     happens on 2027-01-10.
 17. Amending a task's OWN not-yet-delivered `delivered_checks` entry when the descriptor predates a
