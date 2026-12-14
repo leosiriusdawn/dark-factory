@@ -943,7 +943,8 @@ verify_admission_slots_dir: "/tmp/df-verify-slots-1000-dark_factory"
 #     guarded by tests/scripts/test_merge_gate_parallelism_config.py.
 #   - At merge, verify_env's PYTEST_XDIST_AUTO_NUM_WORKERS (below) is
 #     authoritative: verify.py re-pins an ini literal to it as a CLI `-n`
-#     (Leo 2026-09-17, esc-5204-1).
+#     (Leo 2026-09-17, esc-5204-1). A raw `&&` chain is never re-pinned, so
+#     merge_gate_history_test_command names `-n auto` on those members itself.
 #
 # GREEN-TIER hot-reloadable (RELOADABLE_FIELDS, config.py:5250): reverting to
 # "auto" (or deleting this key) uncaps the task/background legs of the `-n auto`
@@ -1668,9 +1669,12 @@ merge_verify_breadth: "full"
 # selects every gate test that reads the checkout's git history; on a rebase
 # whose tree is byte-identical to the verified one, only those tests re-run,
 # through the leg below. tests/scripts/test_merge_gate_history_leg.py keeps the
-# marks, this leg's segments and the flag in step.
+# marks, this leg's segments and the flag in step. Verify runs this leg as one
+# unsegmented chain, which it never re-pins, so the fused-memory and
+# orchestrator segments name `-n auto` over their addopts' `-n 8`: the leg then
+# runs at verify_env's merge worker count (see verify_admission_pytest_n).
 merge_gate_history_pure: true
-merge_gate_history_test_command: "uv run --directory fused-memory pytest tests/ -m 'reads_git_history and not integration and not large and not host' --tb=short -q --timeout=300 && uv run --directory orchestrator pytest tests/ -m 'reads_git_history and not warm_lane_bash and not large and not host' --tb=short -q --timeout=300 && uv run --directory dashboard pytest tests/ -m 'reads_git_history and not large and not host' --tb=short -q --timeout=300"
+merge_gate_history_test_command: "uv run --directory fused-memory pytest tests/ -m 'reads_git_history and not integration and not large and not host' --tb=short -q --timeout=300 -n auto && uv run --directory orchestrator pytest tests/ -m 'reads_git_history and not warm_lane_bash and not large and not host' --tb=short -q --timeout=300 -n auto && uv run --directory dashboard pytest tests/ -m 'reads_git_history and not large and not host' --tb=short -q --timeout=300"
 # Workflow-side train former OFF (Leo's ruling, 2026-10-29). It is the same
 # opportunistic batching as coalescing and formed no trains in 399k events
 # (task 5375); deep merge-ahead chains batch queued singles instead. Its

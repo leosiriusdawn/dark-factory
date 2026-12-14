@@ -29,8 +29,10 @@ that pin: one knob governs every ``auto`` module, and the A/B cut that moves it
 moves them together. ``orchestrator`` and ``fused-memory`` instead carry task
 3589's literal ``-n 8``, the cap for every pytest run outside verify; verify
 re-pins that literal to the same knob at merge
-(``verify.py::_with_ini_worker_override_str``), so the merge leg still moves
-with the A/B cut. Their guards are ``TASK_3589_MEMBERS``'s below.
+(``verify.py::_with_ini_worker_override_str``), and the same-tree history leg,
+a chain verify never re-pins, names ``-n auto`` over it itself, so every merge
+leg still moves with the A/B cut. Their guards are ``TASK_3589_MEMBERS``'s
+below.
 
 Citations are by ``path::symbol``, never file:line — the house style
 ``test_line_pin_policy.py`` enforces in this directory.
@@ -646,6 +648,12 @@ TASK_3589_MEMBERS = ('orchestrator', 'fused-memory')
 AUTO_NUM_WORKERS_KEY = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
 
 
+def _repo_text(rel: str) -> str | None:
+    """A repo-relative file's text, else None: the reader ``verify_plan.governing_addopts`` takes."""
+    path = REPO_ROOT / rel
+    return path.read_text(encoding='utf-8', errors='replace') if path.is_file() else None
+
+
 def _leg_pytest_argv(module_configs: dict[str, ModuleConfig], prefix: str) -> list[str]:
     """pytest's OWN argv in the *prefix* module's test_command.
 
@@ -829,12 +837,8 @@ def test_task_3589_members_run_the_merge_knob_at_merge(
         f'{AUTO_NUM_WORKERS_KEY}, so there is no merge worker count to keep'
     )
 
-    def read(rel: str) -> str | None:
-        path = REPO_ROOT / rel
-        return path.read_text(encoding='utf-8', errors='replace') if path.is_file() else None
-
     parsed = verify_cmd.parse_config_command(command)
-    ini_addopts = verify_plan.governing_addopts(parsed, read)
+    ini_addopts = verify_plan.governing_addopts(parsed, _repo_text)
     merged = verify_cmd.override_ini_literal_worker_count(parsed, ini_addopts, knob)
 
     assert verify_cmd.applied_worker_count(merged.base_flags) == knob, (
@@ -843,6 +847,41 @@ def test_task_3589_members_run_the_merge_knob_at_merge(
         f'ini addopts {ini_addopts!r}, not at the verify_env knob {knob!r}. '
         "verify.py's merge re-pin applies only where the governing addopts "
         'pin a positive literal and the command names no worker count itself'
+    )
+
+
+def test_the_merge_history_leg_never_runs_an_ini_literal_worker_count(
+    root_config: OrchestratorConfig,
+) -> None:
+    """Every segment of the same-tree history leg runs at the merge knob or serial.
+
+    ``merge_lane/history_leg.py`` runs ``merge_gate_history_test_command`` at
+    role ``merge``, unsegmented, as one raw ``&&`` chain, and
+    ``verify_cmd.override_ini_literal_worker_count`` leaves a raw chain alone.
+    So the merge re-pin never reaches it, and a segment whose worker count
+    comes from an addopts literal would run at that literal, not at the
+    verify_env knob (Leo 2026-09-17, esc-5204-1).
+    """
+    command = root_config.merge_gate_history_test_command
+    assert command, 'dark-factory-orchestrator.yaml declares no merge_gate_history_test_command'
+    segments = verify_cmd.split_and_chain_segments(command)
+    assert segments, f'merge_gate_history_test_command is not a splittable chain: {command!r}'
+    literal = {}
+    for segment in segments:
+        parsed = verify_cmd.parse_config_command(segment.command)
+        assert parsed.tool is verify_cmd.ToolKind.PYTEST and parsed.raw is None, segment.command
+        applied = verify_cmd.applied_worker_count(parsed.base_flags)
+        if applied is None:
+            applied = verify_cmd.applied_worker_count(
+                verify_plan.governing_addopts(parsed, _repo_text),
+            )
+        if verify_cmd.positive_worker_count(applied) is not None:
+            literal[segment.command] = applied
+    assert not literal, (
+        f'these merge_gate_history_test_command segments run a literal '
+        f'{WORKERS_FLAG} from their addopts, which verify does not re-pin on an '
+        f'unsegmented merge chain: {literal!r}. Name `{WORKERS_FLAG} '
+        f'{WORKERS_VALUE}` on each, as the comment above that key says'
     )
 
 
