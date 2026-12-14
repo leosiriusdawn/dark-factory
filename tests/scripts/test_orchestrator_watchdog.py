@@ -12930,3 +12930,167 @@ def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
         old: "none",
         missing: "none",
     }
+
+
+# ---------------------------------------------------------------------------
+# VERIFY-HOST-BENCHES line (task 9050)
+#
+# One fleet LINE per unit with benched verify hosts, printed beside
+# FLEET-LEASE above the header, so the whitespace-indexed table rows keep
+# their positions.
+# ---------------------------------------------------------------------------
+
+_POWER_REASON = "battery BAT1 Discharging 30%: discharging below the floor (floor 40%, readmit at 60%)"
+_POWER_BENCH = {
+    "host": "leo-laptop", "quarantine_class": "power", "kind": "power",
+    "reason": f"{_POWER_REASON}\nsecond line", "unavailable_since": 1_999_999_000.0,
+}
+
+
+def _bench_report_scene(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    heartbeats: dict[str, dict | None],
+) -> tuple[types.ModuleType, list[list[str]], list[str]]:
+    """A watchdog whose running fleet is *heartbeats*' units, each written as given (None: no file)."""
+    wdog = _load_watchdog()
+    commit_epoch = 1_800_000_000
+    now = 2_000_000_000.0
+    units = list(heartbeats)
+    recorded_calls: list[list[str]] = []
+    logged: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        recorded_calls.append(list(cmd))
+        if cmd[:3] == ["systemctl", "--user", "list-units"]:
+            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"ExecMainStartTimestamp=@{commit_epoch + 100}\n", stderr=""
+            )
+        if cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
+        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(wdog.time, "time", lambda: now)
+    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(
+        wdog, "restart_unit", lambda u: pytest.fail(f"report() must never restart {u}")
+    )
+    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
+    fleet_dir = tmp_path / "fleet"
+    fleet_dir.mkdir()
+    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
+    base = {"merge_idle": True, "depth": 0, "queue_empty": True, "ts_epoch": now - 5}
+    for unit, extra in heartbeats.items():
+        if extra is not None:
+            (fleet_dir / f"{unit}.json").write_text(json.dumps({"unit": unit, **base, **extra}))
+    return wdog, recorded_calls, logged
+
+
+def _lines_above_header(out: str) -> list[str]:
+    lines = out.splitlines()
+    return lines[: next(i for i, line in enumerate(lines) if line.startswith("UNIT"))]
+
+
+def test_report_names_each_units_benched_verify_hosts_above_the_header(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+) -> None:
+    benched, clear = synthetic_unit("benched"), synthetic_unit("clear")
+    wdog, _, _ = _bench_report_scene(monkeypatch, tmp_path, {
+        benched: {"verify_host_benches": [_POWER_BENCH]},
+        clear: {"verify_host_benches": []},
+    })
+
+    wdog.report()
+
+    [line] = [
+        line for line in _lines_above_header(capsys.readouterr().out)
+        if line.startswith("VERIFY-HOST-BENCHES")
+    ]
+    assert benched in line
+    assert clear not in line
+    assert "leo-laptop=power" in line
+    assert _POWER_REASON in line
+    assert "second line" not in line
+
+
+def test_report_says_none_when_no_unit_reports_a_bench(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+) -> None:
+    wdog, _, _ = _bench_report_scene(monkeypatch, tmp_path, {
+        synthetic_unit("clear"): {"verify_host_benches": []},
+        synthetic_unit("silent"): None,
+    })
+
+    wdog.report()
+
+    assert "VERIFY-HOST-BENCHES: none" in _lines_above_header(capsys.readouterr().out)
+
+
+def test_report_degrades_one_unit_whose_bench_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+) -> None:
+    """A pre-9050 heartbeat (no field) and a read that raises each cost only that unit."""
+    import drain_check
+
+    benched, legacy, broken = (synthetic_unit(n) for n in ("benched", "legacy", "broken"))
+    wdog, _, logged = _bench_report_scene(monkeypatch, tmp_path, {
+        benched: {"verify_host_benches": [_POWER_BENCH]},
+        legacy: {},
+        broken: {"verify_host_benches": [_POWER_BENCH]},
+    })
+    read_heartbeat = drain_check._read_heartbeat
+
+    def raising_for_broken(path: pathlib.Path) -> dict | None:
+        if path.name == f"{broken}.json":
+            raise OSError("heartbeat unreadable")
+        return read_heartbeat(path)
+
+    monkeypatch.setattr(drain_check, "_read_heartbeat", raising_for_broken)
+
+    exit_code = wdog.report()
+
+    assert exit_code == 0
+    bench_lines = [
+        line for line in _lines_above_header(capsys.readouterr().out)
+        if line.startswith("VERIFY-HOST-BENCHES")
+    ]
+    assert len(bench_lines) == 1 and benched in bench_lines[0]
+    assert not any(legacy in line or broken in line for line in bench_lines)
+    assert any("_unit_verify_host_benches" in m and broken in m for m in logged), logged
+
+
+def test_report_bench_line_leaves_the_table_rows_and_read_only_contract_intact(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+) -> None:
+    unit = synthetic_unit("benched")
+    rows_by_benches: dict[bool, list[list[str]]] = {}
+    for with_bench in (False, True):
+        scene_dir = tmp_path / f"bench-{with_bench}"
+        scene_dir.mkdir()
+        wdog, recorded_calls, _ = _bench_report_scene(monkeypatch, scene_dir, {
+            unit: {"verify_host_benches": [_POWER_BENCH] if with_bench else []},
+        })
+
+        assert wdog.report() == 0
+
+        out = capsys.readouterr().out
+        rows_by_benches[with_bench] = [
+            line.split() for line in out.splitlines() if line.startswith(unit)
+        ]
+        assert recorded_calls
+        _assert_zero_mutating_calls(recorded_calls)
+
+    assert rows_by_benches[True] == rows_by_benches[False]
+    assert len(rows_by_benches[True]) == 1
