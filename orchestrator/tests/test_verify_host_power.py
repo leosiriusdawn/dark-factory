@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
@@ -11,10 +13,12 @@ from orchestrator.verify_host_power import (
     BatteryReading,
     BatteryStatus,
     HostPower,
+    HostPowerGate,
     PowerReadError,
     parse_power_supply,
     power_supply_argv,
 )
+from orchestrator.verify_runner import RunnerUnavailable
 
 pytestmark = pytest.mark.medium
 
@@ -157,3 +161,125 @@ def test_describe_renders_each_battery() -> None:
 def test_a_reading_outside_zero_to_a_hundred_is_refused() -> None:
     with pytest.raises(ValueError):
         BatteryReading('BAT0', BatteryStatus.FULL, 101)
+
+
+_RunAdapter = Callable[..., Awaitable[tuple[int, str, str]]]
+
+
+class _ProbeRunner:
+    """RemoteRunner's public probe seam only: env_probe_run() and the adapter it returns."""
+
+    def __init__(self, stdout: str = '', *, rc: int = 0) -> None:
+        self.stdout = stdout
+        self.rc = rc
+        self.reachable = True
+        self.adapter_error: Exception | None = None
+
+    async def env_probe_run(self) -> _RunAdapter:
+        if not self.reachable:
+            raise RunnerUnavailable('ssh true failed')
+
+        async def run(argv: list[str], *, cwd: str | None = None) -> tuple[int, str, str]:
+            if self.adapter_error is not None:
+                raise self.adapter_error
+            return self.rc, self.stdout, 'boom' if self.rc else ''
+
+        return run
+
+
+_HOST = 'leo-laptop'
+
+
+def _gate() -> HostPowerGate:
+    return HostPowerGate(BatteryPolicy(floor_percent=40, readmit_percent=60))
+
+
+def _warnings_naming_host(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.levelno == logging.WARNING and _HOST in r.getMessage()]
+
+
+class TestHostPowerGateAdmission:
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_host_discharging_below_the_floor_naming_the_reading(self) -> None:
+        reason = await _gate().admission_refusal(_HOST, _ProbeRunner('BAT1\t30\tDischarging\n'))
+
+        assert reason is not None
+        assert 'BAT1 Discharging 30%' in reason
+        assert '40' in reason
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('stdout', ['BAT1\t45\tDischarging\n', 'BAT1\t30\tCharging\n', ''])
+    async def test_admits_above_the_floor_charging_or_without_a_battery(self, stdout: str) -> None:
+        assert await _gate().admission_refusal(_HOST, _ProbeRunner(stdout)) is None
+
+
+class TestHostPowerGateReadmission:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('stdout', [
+        'BAT1\t45\tDischarging\n', 'BAT1\t30\tCharging\n', 'BAT1\t39\tDischarging\n',
+    ])
+    async def test_holds_a_host_short_of_the_hysteresis(self, stdout: str) -> None:
+        reason = await _gate().readmission_refusal(_HOST, _ProbeRunner(stdout))
+
+        assert reason is not None
+        assert '60' in reason
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('stdout', ['BAT1\t60\tDischarging\n', 'BAT1\t41\tCharging\n', ''])
+    async def test_readmits_a_recharged_charging_or_battery_less_host(self, stdout: str) -> None:
+        assert await _gate().readmission_refusal(_HOST, _ProbeRunner(stdout)) is None
+
+
+class TestHostPowerGateFailures:
+
+    @pytest.mark.asyncio
+    async def test_an_unreached_host_re_raises_runner_unavailable(self) -> None:
+        runner = _ProbeRunner('BAT1\t30\tDischarging\n')
+        runner.reachable = False
+        gate = _gate()
+
+        with pytest.raises(RunnerUnavailable):
+            await gate.admission_refusal(_HOST, runner)
+        with pytest.raises(RunnerUnavailable):
+            await gate.readmission_refusal(_HOST, runner)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('make_runner', [
+        lambda: _ProbeRunner('BAT1\t30\tDischarging\n', rc=2),
+        lambda: _ProbeRunner('BAT1\tlow\tDischarging\n'),
+        lambda: _with_adapter_error(TypeError('object MagicMock can\'t be used in await')),
+    ])
+    async def test_an_unreadable_host_fails_open_warning_once(
+        self, make_runner: Callable[[], _ProbeRunner], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        gate = _gate()
+        runner = make_runner()
+        caplog.set_level(logging.WARNING)
+
+        for _ in range(3):
+            assert await gate.admission_refusal(_HOST, runner) is None
+            assert await gate.readmission_refusal(_HOST, runner) is None
+
+        assert len(_warnings_naming_host(caplog)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_good_read_re_arms_the_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        gate = _gate()
+        runner = _ProbeRunner('BAT1\tlow\tDischarging\n')
+        caplog.set_level(logging.WARNING)
+
+        await gate.admission_refusal(_HOST, runner)
+        runner.stdout = 'BAT1\t80\tDischarging\n'
+        await gate.admission_refusal(_HOST, runner)
+        runner.stdout = 'BAT1\tlow\tDischarging\n'
+        await gate.admission_refusal(_HOST, runner)
+
+        assert len(_warnings_naming_host(caplog)) == 2
+
+
+def _with_adapter_error(error: Exception) -> _ProbeRunner:
+    runner = _ProbeRunner()
+    runner.adapter_error = error
+    return runner
