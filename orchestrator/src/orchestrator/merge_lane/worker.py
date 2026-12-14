@@ -1367,7 +1367,7 @@ class _TrainMergeHost(Protocol):
     def _abandon_outcome(self, task_id: str, count: int) -> MergeOutcome: ...
 
     # ── verify hosts ──────────────────────────────────────────────────────
-    def _ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator: ...
+    def ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator: ...
     def bench_unavailable_runner(self, name: str, exc: RunnerUnavailable) -> None: ...
     async def _cancel_and_release_tracked(self, lease: HostLease | None) -> bool: ...
     async def _teardown_verify_task(
@@ -3093,7 +3093,7 @@ class _TrainVerifyHost:
         A train of more than ``_TRAIN_REMOTE_VERIFY_MAX_MEMBERS`` members takes
         only the local slot. No free slot leaves the train unleased on local.
         """
-        allocator = worker._ensure_host_allocator(req.config)
+        allocator = worker.ensure_host_allocator(req.config)
         factory = functools.partial(placeholder_local_runner, merge_wt, req, worker._verifier)
         if len(req.member_task_ids) > _TRAIN_REMOTE_VERIFY_MAX_MEMBERS:
             lease = allocator.acquire_local(factory)
@@ -3668,7 +3668,7 @@ class _WorkerDocsLandingPorts:
         self._worker = worker
         self._req = req
         self._started = started_monotonic
-        self._allocator = worker._ensure_host_allocator(req.config)
+        self._allocator = worker.ensure_host_allocator(req.config)
         self._branch_tip: str | None = None
 
     async def lease_local_host(self) -> HostLease:
@@ -6373,12 +6373,13 @@ class SpeculativeMergeWorker:
     # ── β host allocator ──────────────────────────────────────────────────
 
     def ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator:
-        """Build the worker-lifetime HostAllocator now, from *config*, if not yet built.
+        """The lane's public build-or-fetch of its worker-lifetime HostAllocator, from *config*.
 
-        The harness's seam (task 6670): it calls this before the first merge
-        so a task-path bench lands on a managed host, with the unreachability
-        thresholds read from *config*, and ``task_held_by`` shows in the
-        snapshot.  Idempotent; see :meth:`_ensure_host_allocator`.
+        The harness calls it before the first merge (task 6670) so a task-path
+        bench lands on a managed host, with the unreachability thresholds read
+        from *config*, and ``task_held_by`` shows in the snapshot.  The train
+        and docs-landing hosts and test scenes call it too.  Idempotent; it
+        forwards to :meth:`_ensure_host_allocator`.
         """
         return self._ensure_host_allocator(config)
 
