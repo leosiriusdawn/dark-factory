@@ -50,7 +50,7 @@ prune for because it reached 16 GB, so an unbounded caller-supplied string has
 no business in it.
 
 RELATION READINGS.  Only the MCP ``search`` tool computes a reply's
-``task_facts`` field, so it is the only producer that passes it in and the
+``task_facts`` field, so it is the only producer that passes its reading counts in and the
 only one whose rows carry ``readings``: how many links the reader was shown
 with each relation reading (plans/fused-recall-relations-and-routes-prd.md
 C3).  The key is additive, so ``SEARCH_TELEMETRY_SCHEMA_VERSION`` is not
@@ -70,7 +70,10 @@ LOGGED here.  Do not implement them in this module.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fused_memory.middleware.recall_annotation import Reading
 
 SEARCH_TELEMETRY_SCHEMA_VERSION = 1
 TASK_SEARCH_TELEMETRY_SCHEMA_VERSION = 1
@@ -235,7 +238,7 @@ def summarize_search_results(
     *,
     max_results: int = SEARCH_TELEMETRY_MAX_RESULTS,
     failed_stores: Any = None,
-    task_facts: Mapping[str, Any] | None = None,
+    readings: Mapping[Reading, int] | None = None,
 ) -> dict[str, Any]:
     """Summarise search results into the journalled ``result_summary`` shape.
 
@@ -257,7 +260,7 @@ def summarize_search_results(
          'results_truncated': bool,  # True iff entries were dropped by the cap
          'degraded': bool,           # a selected store raised or timed out
          'failed_stores': [str],     # which ones; empty on a healthy search
-         'readings'?: {str: int}}    # links shown per relation reading, given task_facts
+         'readings'?: {str: int}}    # links shown per relation reading, given readings
 
     ``folded_child_ids`` appears only for a grouped entry that actually folded
     children, so an ungrouped row carries no empty-list noise.
@@ -278,22 +281,9 @@ def summarize_search_results(
         'results_truncated': len(kept) < len(items),
         **_degradation(failed_stores),
     }
-    if task_facts is not None:
-        summary['readings'] = _reading_counts(task_facts)
+    if readings is not None:
+        summary['readings'] = {reading.value: count for reading, count in readings.items()}
     return summary
-
-
-def _reading_counts(task_facts: Any) -> dict[str, int]:
-    """Each relation reading's count over every task entry's links; any malformed part is skipped."""
-    counts: dict[str, int] = {}
-    tasks = task_facts.get('tasks') if isinstance(task_facts, Mapping) else None
-    for entry in tasks if isinstance(tasks, list) else ():
-        links = entry.get('links') if isinstance(entry, Mapping) else None
-        for link in links if isinstance(links, list) else ():
-            reading = link.get('reading') if isinstance(link, Mapping) else None
-            if isinstance(reading, str) and reading:
-                counts[reading] = counts.get(reading, 0) + 1
-    return counts
 
 
 def caller_params(*, caller_agent_id: str | None, caller_task_id: str | None) -> dict[str, str]:

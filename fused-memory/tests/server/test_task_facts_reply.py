@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from _task_facts_store import TaskFactsStore
 from orchestrator.completion_record import completion_record_metadata
 
 from fused_memory.backends.task_backend_types import TaskFactsRow
-from fused_memory.middleware.recall_annotation import MAX_RESULTS_SCANNED
+from fused_memory.middleware.recall_annotation import MAX_RESULTS_SCANNED, Reading
 from fused_memory.middleware.task_facts import NO_TASK_STORE, TaskFactsReader, TaskRef
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
@@ -38,9 +39,10 @@ store = task_facts_store_fixture(PROJECT)
 async def _field(
     store: TaskFactsStore, results: Sequence[MemoryResult], reader: TaskFactsReader | None,
 ) -> dict[str, Any]:
-    return await task_facts_field(
+    counted = await task_facts_field(
         results, project_id=PROJECT, reader=reader, known_projects=store.known_projects,
     )
+    return counted.field
 
 
 def _bare_link(result_id: str, binding: str) -> dict[str, Any]:
@@ -304,6 +306,38 @@ class TestDeclaredLinksInTheReply:
         ]
 
     @pytest.mark.asyncio
+    async def test_the_reading_counts_are_the_readings_the_field_shows(self, store: TaskFactsStore):
+        open_fix = await store.add('Ship the fix')
+        cleared = await store.add('Hold the lane', status='cancelled')
+        results = [
+            _declaring('m1', open_fix, Relation.FIX), _declaring('m2', open_fix, Relation.FIX),
+            _declaring('m3', cleared, Relation.BLOCKER), _declaring('m4', cleared, Relation.CAUSE),
+        ]
+
+        counted = await task_facts_field(
+            results, project_id=PROJECT, reader=store.backend, known_projects=store.known_projects,
+        )
+
+        assert counted.readings == Counter({Reading.FIX_NOT_LANDED: 2, Reading.BLOCKER_WITHDRAWN: 1})
+        shown = [link['reading'] for entry in counted.field['tasks'] for link in entry['links'] if link['reading']]
+        assert Counter(shown) == counted.readings
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('case', ['no-reader', 'join-failed'])
+    async def test_an_unavailable_field_counts_no_readings(self, store: TaskFactsStore, case: str):
+        task = await store.add('Ship the fix')
+        declaring = _declaring('m1', task, Relation.FIX)
+        contentless = MemoryResult.model_construct(id='m2', source_store=SourceStore.mem0)
+        results, reader = ([declaring], None) if case == 'no-reader' else ([declaring, contentless], store.backend)
+
+        counted = await task_facts_field(
+            results, project_id=PROJECT, reader=reader, known_projects=store.known_projects,
+        )
+
+        assert list(counted.field) == ['unavailable']
+        assert counted.readings == Counter()
+
+    @pytest.mark.asyncio
     async def test_a_mentioned_result_has_no_relation_and_no_reading(self, store: TaskFactsStore):
         task = await store.add('Ship the fix')
 
@@ -333,7 +367,7 @@ class TestDeclaredLinksInTheReply:
         )
         without = await _field(store, [], store.backend)
 
-        assert with_reason['declared_links_unavailable'] == reason
+        assert with_reason.field['declared_links_unavailable'] == reason
         assert 'declared_links_unavailable' not in without
 
     @pytest.mark.asyncio

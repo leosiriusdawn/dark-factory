@@ -9,12 +9,14 @@ A write reply carries the field only when it is unavailable or names a task or a
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from fused_memory.middleware.recall_annotation import (
     BoundTask,
+    Reading,
     ResultLink,
     TaskBindings,
     bind_tasks,
@@ -81,6 +83,13 @@ async def task_facts_by_ref(
     }
 
 
+class SearchTaskFacts(NamedTuple):
+    """A search reply's ``task_facts`` field, and how many of its links showed each relation reading."""
+
+    field: dict[str, Any]
+    readings: Counter[Reading]
+
+
 async def task_facts_field(
     results: Sequence[MemoryResult],
     *,
@@ -88,14 +97,15 @@ async def task_facts_field(
     reader: TaskFactsReader | None,
     known_projects: Mapping[str, str],
     declared_links_unavailable: str | None = None,
-) -> dict[str, Any]:
-    """The live facts of the tasks *results* are about or mention, as the C3 JSON value.
+) -> SearchTaskFacts:
+    """The live facts of the tasks *results* are about or mention, as the C3 JSON value, with its reading counts.
 
-    ``{'unavailable': reason}`` when no task store is configured or the join
-    itself faulted; never raises. *declared_links_unavailable* is why the
-    results' declared links could not be read, reported at the top level.
+    The field is ``{'unavailable': reason}``, counting no readings, when no
+    task store is configured or the join itself faulted; never raises.
+    *declared_links_unavailable* is why the results' declared links could not
+    be read, reported at the top level.
     """
-    return await _contained_field(
+    return await _counted_field(
         lambda: results, project_id=project_id, reader=reader, known_projects=known_projects,
         declared_links_unavailable=declared_links_unavailable,
     )
@@ -175,20 +185,40 @@ async def _contained_field(
     project_id: str,
     reader: TaskFactsReader | None,
     known_projects: Mapping[str, str],
-    declared_links_unavailable: str | None = None,
 ) -> dict[str, Any]:
+    counted = await _counted_field(
+        results_of_reply, project_id=project_id, reader=reader, known_projects=known_projects,
+    )
+    return counted.field
+
+
+async def _counted_field(
+    results_of_reply: Callable[[], Sequence[MemoryResult]],
+    *,
+    project_id: str,
+    reader: TaskFactsReader | None,
+    known_projects: Mapping[str, str],
+    declared_links_unavailable: str | None = None,
+) -> SearchTaskFacts:
     if reader is None:
-        return {'unavailable': NO_TASK_STORE}
+        return SearchTaskFacts({'unavailable': NO_TASK_STORE}, Counter())
     try:
         bindings = bind_tasks(results_of_reply(), project_id=project_id, known_projects=known_projects)
         read_at = datetime.now(UTC)
         facts = await read_task_facts(
             [bound.ref for bound in bindings.tasks], reader=reader, known_projects=known_projects,
         )
-        return _serialize(bindings, facts, read_at, declared_links_unavailable)
+        return SearchTaskFacts(
+            _serialize(bindings, facts, read_at, declared_links_unavailable), _readings(bindings, facts),
+        )
     except Exception as exc:
         logger.warning('task facts join failed', exc_info=True)
-        return {'unavailable': f'task facts join failed: {type(exc).__name__}: {exc}'}
+        return SearchTaskFacts({'unavailable': f'task facts join failed: {type(exc).__name__}: {exc}'}, Counter())
+
+
+def _readings(bindings: TaskBindings, facts: Mapping[TaskRef, TaskFacts]) -> Counter[Reading]:
+    readings = (relation_reading(link.relation, facts[bound.ref]) for bound in bindings.tasks for link in bound.links)
+    return Counter(reading for reading in readings if reading is not None)
 
 
 def _serialize(

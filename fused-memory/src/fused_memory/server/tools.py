@@ -4879,7 +4879,10 @@ def create_mcp_server(
             declared), 'reading' (blocker cleared|blocker withdrawn|blocker
             open|fix landed|fix abandoned|fix not landed|null: that relation
             read against the task's live status)}
-            (plans/fused-recall-relations-and-routes-prd.md C3).  A top-level
+            (plans/fused-recall-relations-and-routes-prd.md C3).  Declared
+            relations are read for search hits only: the get_entity and
+            get_episodes replies that share this field carry 'relation' and
+            'reading' null on every link, whatever was declared.  A top-level
             'declared_links_unavailable' reason is present only when the
             declared link registry could not be read; the graph hits are then
             shown without their declared links.  Text the grouping adds is not
@@ -4955,10 +4958,11 @@ def create_mcp_server(
                 )
                 grouped_results = [r.model_dump() for r in results]
             response: dict[str, Any] = {'results': grouped_results}
-            response['task_facts'] = await task_facts_field(
+            task_facts = await task_facts_field(
                 results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
                 declared_links_unavailable=getattr(results, 'declared_links_unavailable', None),
             )
+            response['task_facts'] = task_facts.field
             # Fault-only loudness: surface degraded/failed_stores only when the
             # search was degraded (a selected store timed out or raised).  Uses
             # getattr so a plain list return (back-compat callers) is harmless.
@@ -4990,7 +4994,7 @@ def create_mcp_server(
             degraded_stores = getattr(results, 'failed_stores', None)
             try:
                 search_summary: dict[str, Any] = summarize_search_results(
-                    grouped_results, failed_stores=degraded_stores, task_facts=response['task_facts'],
+                    grouped_results, failed_stores=degraded_stores, readings=task_facts.readings,
                 )
             except Exception:
                 # A telemetry fault must never turn a working search into an
