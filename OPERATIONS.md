@@ -6792,7 +6792,8 @@ All paths are under the main checkout.
 | What | Where |
 |---|---|
 | The observation store: one directory per pass of `verify-cache-observe` (named `observed-…`, observed or plain), and per run of the audit when it is on, holding its logs, its observations, and its record `pass.json` (head, observed or plain, which command wrote it, each module's CPU, wall seconds and how it ended, the modules not run and why). Directories older than 30 days are pruned at the start of each pass | `data/orchestrator/verify-cache-observations/` (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
-| The report's run record: what it filed and when | `data/verify_cache/defect_filing/verify-cache-report.json` |
+| The report's run record: what each run read, each section's state and counts, the filing outcome and the keying | `data/verify_cache/report/last-run.json` (`orchestrator/src/orchestrator/verify_cache/stage1_report.py::report_record_path`) |
+| The report's filing record: what it filed and when | `data/verify_cache/defect_filing/verify-cache-report.json` (`orchestrator/src/orchestrator/verify_cache/defect_filing.py::run_record_path`) |
 | The census's records: one JSON file per census, with the dispatcher's result and each remote verify host's newest result or why it could not be reached | `data/verify_cache/env_census/` (`scripts/verify_cache_env_census.py`); its filing record is `data/verify_cache/defect_filing/verify-cache-env-census.json` |
 
 #### Stage 1: reading the report
