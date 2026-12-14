@@ -484,21 +484,17 @@ def test_skip_reason_gates_on_binary_manager_and_writable_unit_dir(
     assert reason is None
 
 
-def test_skip_reason_falls_back_to_home_config_like_the_shell(
+def test_skip_reason_resolves_the_unit_dir_from_the_runtime_dir(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """The unit dir must resolve EXACTLY as the .sh resolves it.
+    """The unit dir is $XDG_RUNTIME_DIR/systemd/user, as the .sh resolves it.
 
-    The .sh uses `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`, whose `:-`
-    treats an EMPTY value as absent.  A Python guard checking key membership
-    instead of truthiness would resolve `""/systemd/user` -> a relative path
-    under the CWD, probe a directory the .sh will never touch, and report the
-    wrong answer in both directions.  Pinned host-independently against a
-    tmp HOME.
+    HOME and XDG_CONFIG_HOME point at a regular file, so any unit dir resolved
+    through them could never be created and the guard would report it.
     """
-    fake_home = tmp_path / "home"
-    (fake_home / ".config").mkdir(parents=True)
+    not_a_dir = tmp_path / "not-a-dir"
+    not_a_dir.write_text("")
     monkeypatch.setattr(shutil, "which", lambda *_a, **_k: "/usr/bin/systemctl")
     monkeypatch.setattr(
         subprocess,
@@ -507,18 +503,25 @@ def test_skip_reason_falls_back_to_home_config_like_the_shell(
             args=["systemctl"], returncode=0, stdout="Version=255.4\n", stderr=""
         ),
     )
-    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HOME", str(not_a_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(not_a_dir))
 
-    # Empty XDG_CONFIG_HOME must fall back to $HOME/.config, exactly as `:-`
-    # does -- so the writable tmp HOME below is what gets probed, and the
-    # guard returns None.
-    monkeypatch.setenv("XDG_CONFIG_HOME", "")
-    assert _systemd_user_manager_skip_reason() is None
-    assert (fake_home / ".config" / "systemd" / "user").is_dir()
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    reason = _systemd_user_manager_skip_reason()
+    assert reason is not None
+    assert "XDG_RUNTIME_DIR" in reason
 
-    # And an UNSET XDG_CONFIG_HOME resolves the same way.
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "")
+    reason = _systemd_user_manager_skip_reason()
+    assert reason is not None
+    assert "XDG_RUNTIME_DIR" in reason
+
+    run = tmp_path / "run"
+    run.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(run))
     assert _systemd_user_manager_skip_reason() is None
+    assert (run / "systemd" / "user").is_dir()
+    assert _unit_dir() == run / "systemd" / "user"
 
 
 def test_importing_this_module_touches_no_unit_directory(tmp_path: Path) -> None:
