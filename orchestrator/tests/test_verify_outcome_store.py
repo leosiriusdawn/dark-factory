@@ -266,7 +266,7 @@ class TestFailingNodeIds:
         ], leg='other', segment='seg-2')
 
         assert failing_node_ids(db, run.run_key) == (
-            self._BOTH_LEGS, self._ERRORS, self._OTHER_FILE_FAIL,
+            self._ERRORS, self._BOTH_LEGS, self._OTHER_FILE_FAIL,
         )
 
     def test_a_run_with_only_passes_and_skips_answers_empty(self, db: Path) -> None:
