@@ -454,7 +454,7 @@
     },
     {
       "path": "/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}",
-      "reason": "Serves ONE escalation record on demand to the Escalations sidebar (task 13886), so its size is bounded by that record, not by population: its dedupe_children and amendments are capped by the escalation queue. It cannot grow organically. Estimated 2026-12-14 from the live /escalations body, which still carried whole records: the largest of 189 pending would serve 18,824 bytes (esc-3546-1), the median 4,455."
+      "reason": "Serves ONE escalation record on demand to the Escalations sidebar (task 13886), so its size is bounded by that record, not by population: its dedupe_children and amendments are capped by the escalation queue. Not every list is: an L2 cluster record's members and member_folded_at grow by one entry per fold (escalation/src/escalation/queue.py::add_members_to_l2), and evidence has no cap, so one long-lived record can grow, though only that one record. Estimated 2026-12-14 from the live /escalations body, which still carried whole records: the largest of 189 pending would serve 18,824 bytes (esc-3546-1), the median 4,455."
     }
   ]
 }
