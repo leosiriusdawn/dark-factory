@@ -221,6 +221,21 @@ assert _EMITTED_VALUE_FLAGS <= _PYTEST_VALUE_FLAGS, (
     f'targets'
 )
 
+# The pytest options whose value pytest resolves against the INVOCATION
+# directory. Scoping strips a command's cwd shift and re-roots only its targets,
+# so a cwd-shifted command keeping one of these would point it elsewhere.
+_PYTEST_CWD_RELATIVE_PATH_FLAGS = frozenset({
+    '-c', '--config-file', '--rootdir', '--confcutdir', '--basetemp',
+    '--ignore', '--ignore-glob', '--junitxml', '--junit-xml', '--log-file',
+})
+
+
+def _names_a_cwd_relative_path_flag(token: str) -> bool:
+    """True for a ``_PYTEST_CWD_RELATIVE_PATH_FLAGS`` member, bare, ``=``-attached, or as ``-c<path>``."""
+    if token.split('=', 1)[0] in _PYTEST_CWD_RELATIVE_PATH_FLAGS:
+        return True
+    return token.startswith('-c') and not token.startswith('--')
+
 
 def _append_value_flag(cmd: VerifyCmd, flag: str, value: str) -> VerifyCmd:
     """Append a ``<flag> <value>`` pair to *cmd*'s ``base_flags``.
@@ -1206,10 +1221,14 @@ def retargetable_pytest_parse(raw: str) -> VerifyCmd | None:
 
     A target directly after a bare flag the parse does not bind
     (``_PYTEST_VALUE_FLAGS``) and that carries no ``=`` is refused, because
-    it may be that flag's value.
+    it may be that flag's value. A cwd-shifted command carrying a
+    ``_PYTEST_CWD_RELATIVE_PATH_FLAGS`` member is refused too, because
+    scoping strips the cwd but re-roots only the targets.
     """
     parsed = parse_config_command(raw)
     if parsed.tool is not ToolKind.PYTEST or parsed.raw is not None:
+        return None
+    if parsed.cwd_rel is not None and any(map(_names_a_cwd_relative_path_flag, parsed.base_flags)):
         return None
     tokens = shlex.split(raw)
     after_head = tokens[len(tokens) - len(parsed.base_flags) - len(parsed.targets):]
