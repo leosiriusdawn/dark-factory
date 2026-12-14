@@ -14,6 +14,7 @@ import yaml
 from _shipped_config import shipped_config
 
 from orchestrator.agents.invocation_scope import invocation_scope
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.roles import ROLES, reviewers_for
 from orchestrator.config import (
     RELOADABLE_FIELDS,
@@ -101,8 +102,10 @@ def test_the_shipped_config_carries_claude_md_for_the_live_reviewer_alone(monkey
     shipped = shipped_config(monkeypatch)
 
     live_reviewers = reviewers_for(shipped.review.reviewer_briefing)
-    carrying = {name for name, role in ROLES.items() if invocation_scope(shipped, role).claude_md_in_system_prompt}
+    dispatched_roles = [*ROLES.values(), RESETTLED_ADJUDICATOR]
+    carrying = {role.name for role in dispatched_roles if invocation_scope(shipped, role).claude_md_in_system_prompt}
 
+    assert shipped.claude_md_in_system_prompt == ['reviewer_comprehensive']
     assert live_reviewers
     assert all(invocation_scope(shipped, role).claude_md_in_system_prompt for role in live_reviewers)
     assert carrying == {'reviewer_comprehensive'}
