@@ -8,6 +8,8 @@ seen unfinished, and the amendment writes; plus the sweep's own lock.
 from __future__ import annotations
 
 import os
+import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -149,6 +151,117 @@ class TestJudgments:
                 key=KEY, seen='done', note_sha256='a' * 64, model='opus', prompt_sha256='b' * 64,
                 judged_at=T0,
             )
+
+
+class TestHowTheTaskFinished:
+    """A task-link judgment records how its task finished, as the judge saw it."""
+
+    def test_the_latest_verdict_record_is_the_row_latest_verdict_reads(self, ledger):
+        run_id = ledger.begin_run(started_at=T0)
+        ledger.record_judgment(run_id, _verdict(verdict=ClaimVerdict.HOLDS, at=T0))
+        newest = replace(_verdict(at=T0 + timedelta(days=2)), finished_how='merged')
+        ledger.record_judgment(run_id, newest)
+        ledger.record_judgment(run_id, _failure(at=T0 + timedelta(days=3)))
+
+        record = ledger.latest_verdict_record(KEY)
+
+        assert record == newest
+        prior = ledger.latest_verdict(KEY)
+        assert prior is not None
+        assert (record.verdict, record.seen, record.judged_at) == (prior.verdict, prior.seen, prior.judged_at)
+
+    def test_an_unjudged_key_has_no_verdict_record(self, ledger):
+        assert ledger.latest_verdict_record(KEY) is None
+
+    def test_how_the_task_finished_survives_a_close_and_reopen(self, tmp_path):
+        path = tmp_path / LEDGER_FILENAME
+        first = OvertakenClaimsLedger(path)
+        first.record_judgment(first.begin_run(started_at=T0), replace(_verdict(), finished_how='merged'))
+        first.close()
+
+        reopened = OvertakenClaimsLedger(path)
+        try:
+            record = reopened.latest_verdict_record(KEY)
+            assert record is not None
+            assert record.finished_how == 'merged'
+        finally:
+            reopened.close()
+
+
+#: The ledger's judgments table and runs table as task 12466 first shipped them.
+_FIRST_SCHEMA = """
+CREATE TABLE runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    dry_run INTEGER NOT NULL,
+    finished_at TEXT,
+    counts_json TEXT
+);
+CREATE TABLE judgments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    project_id TEXT NOT NULL,
+    note_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    seen TEXT NOT NULL,
+    note_sha256 TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_sha256 TEXT NOT NULL,
+    verdict TEXT,
+    sentence TEXT NOT NULL,
+    failure TEXT,
+    failure_detail TEXT NOT NULL,
+    judged_at TEXT NOT NULL
+);
+"""
+
+
+class TestAFirstSchemaLedger:
+    """A ledger file created before judgments recorded how the task finished still opens."""
+
+    @pytest.fixture
+    def first_schema_path(self, tmp_path):
+        path = tmp_path / LEDGER_FILENAME
+        conn = sqlite3.connect(path)
+        conn.executescript(_FIRST_SCHEMA)
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at, dry_run) VALUES ('run-0', ?, 0)",
+            (T0.isoformat(timespec='microseconds'),),
+        )
+        conn.execute(
+            'INSERT INTO judgments (run_id, project_id, note_id, kind, subject, seen, note_sha256, '
+            'model, prompt_sha256, verdict, sentence, failure, failure_detail, judged_at) '
+            "VALUES ('run-0', ?, ?, ?, ?, 'done', ?, 'opus', ?, 'overtaken', 'Old.', NULL, '', ?)",
+            (
+                KEY.project_id, KEY.note_id, KEY.kind.value, KEY.subject, 'a' * 64, 'b' * 64,
+                T0.isoformat(timespec='microseconds'),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_its_rows_read_back_with_no_record_of_how_the_task_finished(self, first_schema_path):
+        opened = OvertakenClaimsLedger(first_schema_path)
+        try:
+            record = opened.latest_verdict_record(KEY)
+            assert record is not None
+            assert (record.verdict, record.sentence, record.finished_how) == (
+                ClaimVerdict.OVERTAKEN, 'Old.', None,
+            )
+        finally:
+            opened.close()
+
+    def test_a_new_judgment_records_how_the_task_finished(self, first_schema_path):
+        opened = OvertakenClaimsLedger(first_schema_path)
+        try:
+            newer = replace(_verdict(at=T0 + timedelta(days=1)), finished_how='found_on_main')
+            opened.record_judgment(opened.begin_run(started_at=T0 + timedelta(days=1)), newer)
+
+            assert opened.latest_verdict_record(KEY) == newer
+        finally:
+            opened.close()
 
 
 class TestSightings:
