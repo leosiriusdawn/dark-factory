@@ -274,7 +274,7 @@ def repo_root() -> Path | None:
 
 @pytest.fixture(scope='session', autouse=True)
 def pristine_repo_templates(
-    tmp_path_factory: pytest.TempPathFactory,
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest,
 ) -> Iterator[RepoTemplates]:
     """Install the process-wide ``_git_fixtures`` templates that ``seed_repo`` copies from.
 
@@ -284,8 +284,20 @@ def pristine_repo_templates(
     gets its own, mirroring the set-and-restore shape of
     ``df_pytest_isolation.py::_df_git_ceiling_at_basetemp``.  Templates build
     lazily: an unused worker pays one mkdir.
+
+    Scene templates are the exception to per-worker: loadgroup hands a class's
+    tests to many workers, so scenes publish into the controller's per-run
+    basetemp (an xdist worker's basetemp parent) and build once per RUN.
     """
-    with session_templates(tmp_path_factory.mktemp('git-templates')) as templates:
+    if hasattr(request.config, 'workerinput'):
+        scene_root = tmp_path_factory.getbasetemp().parent / 'git-scenes'
+    else:
+        scene_root = tmp_path_factory.mktemp('git-scenes')
+    with session_templates(
+        tmp_path_factory.mktemp('git-templates'),
+        scene_root=scene_root,
+        build_root=tmp_path_factory.mktemp('git-scene-builds'),
+    ) as templates:
         yield templates
 
 
