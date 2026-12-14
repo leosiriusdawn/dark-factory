@@ -321,6 +321,13 @@ class EventType(StrEnum):
     # (orchestrator/src/orchestrator/merge_lane/disposition.py::
     # _branch_pre_merge_verify_green) degrades to INDETERMINATE by design.
     workflow_verify = 'workflow_verify'
+    # An implement-phase task verify that came back red, and the green that
+    # follows one.  Producer: orchestrator/src/orchestrator/workflow.py::TaskWorkflow;
+    # task_id-keyed, phase='verify'; data is defined by
+    # orchestrator/src/orchestrator/task_verify_reds.py::TaskVerifyRed.event_data
+    # and ::GreenAfterRed.event_data.
+    task_verify_red = 'task_verify_red'
+    task_verify_green_after_red = 'task_verify_green_after_red'
     # Client-feed θ (plans/client-feed-prd.md §4 decision 16). Producer:
     # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._emit_review_completed; data:
     # orchestrator/src/orchestrator/review_outcome.py::review_completed_payload.
