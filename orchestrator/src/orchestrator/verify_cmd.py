@@ -2105,6 +2105,13 @@ def applied_worker_count(tokens: Sequence[str]) -> str | None:
     return values[-1] if values else None
 
 
+def positive_worker_count(value: str | None) -> str | None:
+    """*value* when it is a positive literal worker count, else None (``auto``, ``0`` and junk included)."""
+    if value is None or not value.isdecimal() or int(value) <= 0:
+        return None
+    return value
+
+
 def _attached_worker_count(token: str) -> str:
     """The count a one-token spelling (``-nV``, ``-n=V``, ``--numprocesses=V``) attaches, else ``''``."""
     match _split_xdist_option(token):
@@ -2227,8 +2234,7 @@ def override_ini_literal_worker_count(
         or _is_serial_forced(cmd)
     ):
         return cmd
-    ini_count = applied_worker_count(ini_addopts)
-    if ini_count is None or not ini_count.isdecimal() or int(ini_count) <= 0:
+    if positive_worker_count(applied_worker_count(ini_addopts)) is None:
         return cmd
     return apply_pytest_numprocesses(cmd, n)
 

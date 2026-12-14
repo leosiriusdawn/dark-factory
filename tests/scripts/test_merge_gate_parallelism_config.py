@@ -782,7 +782,7 @@ def test_task_3589_members_pin_a_literal_worker_count_matching_the_cap(
     """
     tokens = shlex.split(_declared_addopts(member))
     workers = _flag_value(tokens, WORKERS_FLAG)
-    assert workers is not None and workers.isdecimal(), (
+    assert verify_cmd.positive_worker_count(workers) is not None, (
         f'{member}/pyproject.toml declares {WORKERS_FLAG} {workers!r}, not a '
         'literal worker count (task 3589). Why, and which layer governs where: '
         'the comment block above verify_admission_pytest_n in '
@@ -793,7 +793,7 @@ def test_task_3589_members_pin_a_literal_worker_count_matching_the_cap(
         f'the grouping discipline that travels with {WORKERS_FLAG}'
     )
     cap = root_config.verify_admission_pytest_n
-    if cap.isdecimal():
+    if verify_cmd.positive_worker_count(cap) is not None:
         assert workers == cap, (
             f'{member}/pyproject.toml declares {WORKERS_FLAG} {workers}, but '
             f'verify_admission_pytest_n is {cap!r}. They are two homes of one '

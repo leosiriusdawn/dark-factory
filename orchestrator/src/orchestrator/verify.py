@@ -184,6 +184,7 @@ from orchestrator.verify_cmd import (
     govern_cpu,
     override_ini_literal_worker_count,
     parse_config_command,
+    positive_worker_count,
     render,
     reproject,
     serial_confirm_pytest,
@@ -2895,19 +2896,23 @@ def _with_pytest_numprocesses_str(cmd: str | None, n: str) -> str | None:
 _XDIST_AUTO_WORKERS_ENV = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
 
 
+def _effective_auto_num_workers(verify_env: 'Mapping[str, str] | None') -> str | None:
+    """``PYTEST_XDIST_AUTO_NUM_WORKERS`` as a leg's own subprocess sees it, raw.
+
+    Resolved through ``_target_subprocess_env``, so an ambient value counts.
+    """
+    return _target_subprocess_env(dict(verify_env) if verify_env else None).get(
+        _XDIST_AUTO_WORKERS_ENV,
+    )
+
+
 def _auto_worker_count(verify_env: 'Mapping[str, str] | None') -> str | None:
     """The positive count ``-n auto`` resolves to in a leg's own subprocess env, else None.
 
-    Resolved through ``_target_subprocess_env``, as ``_xdist_workers`` does, so
-    an ambient value counts. An unset or non-numeric value is None: the leg
-    then runs at whatever its own config names.
+    An unset or non-numeric value is None: the leg then runs at whatever its
+    own config names.
     """
-    value = _target_subprocess_env(dict(verify_env) if verify_env else None).get(
-        _XDIST_AUTO_WORKERS_ENV,
-    )
-    if value is None or not value.isdecimal() or int(value) <= 0:
-        return None
-    return value
+    return positive_worker_count(_effective_auto_num_workers(verify_env))
 
 
 def _with_ini_worker_override_str(
@@ -14282,9 +14287,7 @@ def _xdist_workers(cmd: str, verify_env: 'Mapping[str, str] | None') -> dict:
     n_flag: str | None = None
     auto_num_workers: str | None = None
     try:
-        auto_num_workers = _target_subprocess_env(
-            dict(verify_env) if verify_env else None,
-        ).get(_XDIST_AUTO_WORKERS_ENV)
+        auto_num_workers = _effective_auto_num_workers(verify_env)
         parsed = parse_config_command(cmd)
         if parsed.tool is ToolKind.PYTEST and parsed.raw is None:
             n_flag = applied_worker_count(parsed.base_flags)

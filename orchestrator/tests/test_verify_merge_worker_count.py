@@ -1,30 +1,33 @@
 """The merge leg's explicit worker-count re-pin over an ini-literal ``-n`` (task 3589).
 
 Section 1 drives the pure transform ``verify_cmd.override_ini_literal_worker_count``
-through verify_cmd's public seam only. Section 2 drives the wiring through
-``run_verification`` with ``_run_cmd`` spied, against a fixture worktree whose
-``pyproject.toml`` addopts each case chooses. Assertions read argv TOKENS,
-never substrings: the test leg carries a ``--junitxml`` path and a nice tier
-(``nice -n 5``) whose text is outside these tests' control.
+and its predicate ``verify_cmd.positive_worker_count`` through verify_cmd's
+public seam only. Section 2 drives the wiring through ``run_verification``
+with ``_run_cmd`` spied, against a fixture worktree whose ``pyproject.toml``
+addopts each case chooses, at both the unsegmented and the segmented test-leg
+site. Assertions read argv TOKENS (``_verify_leg_argv.inner_pytest_argv``),
+never substrings.
 """
 
 from __future__ import annotations
 
 import shlex
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
 from _orch_helpers import admission_leg_for_cmd, admission_module_config
 from _serial_recovery_helpers import pyproject_with_addopts
+from _verify_leg_argv import inner_pytest_argv
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import run_verification
 from orchestrator.verify_cmd import (
     applied_worker_count,
     override_ini_literal_worker_count,
     parse_config_command,
+    positive_worker_count,
     render,
     worker_count_values,
 )
@@ -78,29 +81,62 @@ class TestOverrideIniLiteralWorkerCount:
         assert override_ini_literal_worker_count(cmd, ini_addopts, n) is cmd
 
 
+class TestPositiveWorkerCount:
+    @pytest.mark.parametrize('value', ['1', '8', '16'])
+    def test_a_positive_literal_is_returned(self, value):
+        assert positive_worker_count(value) == value
+
+    @pytest.mark.parametrize('value', [None, '', 'auto', 'logical', '0', '-1', '8.0', 'banana'])
+    def test_anything_else_is_none(self, value):
+        assert positive_worker_count(value) is None
+
+
 _ENV_KEY = 'PYTEST_XDIST_AUTO_NUM_WORKERS'
 _MERGE_KNOB = {_ENV_KEY: '16'}
 _LITERAL_ADDOPTS = ('-n', '8', '--dist', 'loadgroup')
 _AUTO_ADDOPTS = ('-n', 'auto', '--dist', 'loadgroup')
 _SERIAL_ADDOPTS = ('-m', 'not slow')
-_MAX_UNWRAP_DEPTH = 8
+_SEGMENTED_CHAIN = 'cd a && pytest tests/ && cd ../b && pytest tests/'
 
 
-def _inner_pytest_argv(cmd: str) -> list[str]:
-    """The pytest argv inside verify's ``<wrapper> /bin/bash -c '<cmd>'`` layers."""
-    for _ in range(_MAX_UNWRAP_DEPTH):
-        if '/bin/bash -c ' not in cmd:
-            break
-        inner = shlex.split(cmd)[-1]
-        if inner == cmd:
-            break
-        cmd = inner
-    tokens = shlex.split(cmd)
-    assert 'pytest' in tokens and 'tests/' in tokens, (
-        f'unwrap did not recover the pytest argv: {tokens!r}. Without this '
-        'positive control a "no -n" assertion passes vacuously on a wrapper.'
+async def _captured_test_legs(
+    worktree: Path,
+    *,
+    role: Literal['merge', 'task'],
+    verify_env: dict[str, str],
+    module_config: ModuleConfig,
+    **run_kwargs: Any,
+) -> list[tuple[Path, list[str]]]:
+    """Each test-leg subprocess ``run_verification`` spawns: its cwd and inner pytest argv."""
+    config = OrchestratorConfig(
+        verify_admission_enabled=True,
+        verify_admission_slots_dir=str(worktree.parent / 'slots'),
+        verify_admission_task_slots=1,
+        verify_admission_pytest_n='8',
+        verify_env=verify_env,
     )
-    return tokens
+    captured: list[tuple[str, Path]] = []
+
+    async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+        captured.append((cmd, Path(cwd)))
+        return 0, '', False
+
+    with patch('orchestrator.verify._run_cmd', side_effect=spy_run_cmd):
+        await run_verification(
+            worktree=worktree,
+            config=config,
+            module_config=module_config,
+            role=role,
+            attempt_id=None,
+            **run_kwargs,
+        )
+    legs = [
+        (cwd, inner_pytest_argv(cmd))
+        for cmd, cwd in captured
+        if admission_leg_for_cmd(cmd) == 'test'
+    ]
+    assert legs, f'no test leg captured for role={role!r}: {captured!r}'
+    return legs
 
 
 async def _test_leg_argv(
@@ -113,30 +149,10 @@ async def _test_leg_argv(
     worktree = tmp_path / 'wt'
     worktree.mkdir()
     (worktree / 'pyproject.toml').write_text(pyproject_with_addopts(addopts))
-    config = OrchestratorConfig(
-        verify_admission_enabled=True,
-        verify_admission_slots_dir=str(tmp_path / 'slots'),
-        verify_admission_task_slots=1,
-        verify_admission_pytest_n='8',
-        verify_env=verify_env,
+    [(_, tokens)] = await _captured_test_legs(
+        worktree, role=role, verify_env=verify_env, module_config=admission_module_config(),
     )
-    captured: list[str] = []
-
-    async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
-        captured.append(cmd)
-        return 0, '', False
-
-    with patch('orchestrator.verify._run_cmd', side_effect=spy_run_cmd):
-        await run_verification(
-            worktree=worktree,
-            config=config,
-            module_config=admission_module_config(),
-            role=role,
-            attempt_id=None,
-        )
-    test_cmd = next((c for c in captured if admission_leg_for_cmd(c) == 'test'), None)
-    assert test_cmd is not None, f'no test leg captured for role={role!r}: {captured!r}'
-    return _inner_pytest_argv(test_cmd)
+    return tokens
 
 
 @pytest.fixture
@@ -196,3 +212,23 @@ class TestMergeReEnforcesTheKnobOverAnIniLiteral:
         )
 
         assert applied_worker_count(tokens) == '12', tokens
+
+    async def test_merge_re_pins_each_segment_of_a_segmented_leg(self, tmp_path):
+        worktree = tmp_path / 'wt'
+        for segment in ('a', 'b'):
+            (worktree / segment).mkdir(parents=True)
+            (worktree / segment / 'pyproject.toml').write_text(
+                pyproject_with_addopts(_LITERAL_ADDOPTS),
+            )
+
+        legs = await _captured_test_legs(
+            worktree,
+            role='merge',
+            verify_env=_MERGE_KNOB,
+            module_config=admission_module_config(test_command=_SEGMENTED_CHAIN),
+            segment_chained_test=True,
+        )
+
+        assert sorted(cwd.name for cwd, _ in legs) == ['a', 'b'], legs
+        for cwd, tokens in legs:
+            assert applied_worker_count(tokens) == '16', (cwd, tokens)
