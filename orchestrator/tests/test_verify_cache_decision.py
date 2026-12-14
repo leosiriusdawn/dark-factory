@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import json
-import shlex
 from pathlib import Path
 from typing import NamedTuple
 
@@ -33,10 +31,10 @@ from _verify_cache_fixtures import (
     units_by_id,
     use_real_legs,
 )
+from _verify_cache_units import attesting_command
 
 from orchestrator.config import ModuleConfig, VerifyCacheConfig
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_cache.attested_counts import TEST_COUNTS_ENV, TEST_COUNTS_SCHEMA
 from orchestrator.verify_cache.keys import TREE_UNIT_ID, UnitKey
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
@@ -340,9 +338,8 @@ class TestFanOutSeam:
     async def test_a_plan_less_gate_whose_non_pytest_test_leg_attests_its_counts_records_its_tree(
         self, repo, access, registry, markers,
     ):
-        counts = json.dumps({'schema': TEST_COUNTS_SCHEMA, 'selected': 1, 'reported': 1})
         config = cache_config(
-            repo, test_command=f'echo global:test >> {markers} && printf %s {shlex.quote(counts)} > "${TEST_COUNTS_ENV}"',
+            repo, test_command=f'echo global:test >> {markers} && {attesting_command(selected=1, reported=1)}',
             lint_command=f'echo global:lint >> {markers}', type_check_command=f'echo global:type >> {markers}',
         )
         result = await merge_gate(repo, config, [], access)

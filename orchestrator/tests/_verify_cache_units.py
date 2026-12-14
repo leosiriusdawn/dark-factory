@@ -1,15 +1,19 @@
 """Builders for the verify-result cache's records: unit keys, decisions, replay plans,
-the legs and units a verify ran, recorded entries, and a verify result to carry them."""
+the legs and units a verify ran, recorded entries, a verify result to carry them, and
+a leg command attesting its test counts."""
 
 from __future__ import annotations
 
 import hashlib
+import json
+import shlex
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.attested_counts import TEST_COUNTS_ENV, TEST_COUNTS_SCHEMA
 from orchestrator.verify_cache.decisions import UnitDecision
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.modes import CacheMode
@@ -78,3 +82,9 @@ async def recorded_entries(registry: Registry, *keys: UnitKey) -> dict[str, Entr
 
 def verify_result(**overrides: Any) -> VerifyResult:
     return VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='', **overrides)
+
+
+def attesting_command(*, selected: int, reported: int) -> str:
+    """A shell command writing a test-count attestation to the path the orchestrator offers a leg."""
+    counts = json.dumps({'schema': TEST_COUNTS_SCHEMA, 'selected': selected, 'reported': reported})
+    return f'printf %s {shlex.quote(counts)} > "${TEST_COUNTS_ENV}"'

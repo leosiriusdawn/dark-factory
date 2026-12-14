@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import shlex
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _verify_cache_fixtures import put_pytest_on_path
-from _verify_cache_units import verify_result
+from _verify_cache_units import attesting_command, verify_result
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig
 from orchestrator.verify import (
@@ -19,7 +18,7 @@ from orchestrator.verify import (
     run_scoped_verification,
     run_verification,
 )
-from orchestrator.verify_cache.attested_counts import TEST_COUNTS_ENV, TEST_COUNTS_SCHEMA
+from orchestrator.verify_cache.attested_counts import TEST_COUNTS_ENV
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.policy import LegResult
 from orchestrator.verify_cache.recorder import CacheRecord, LegRun
@@ -221,12 +220,6 @@ class TestLegFacts:
         assert rebuilt == result
 
 
-def _attesting(selected: int, reported: int) -> str:
-    """A shell command writing a test-count attestation to the path the orchestrator offers it."""
-    counts = json.dumps({'schema': TEST_COUNTS_SCHEMA, 'selected': selected, 'reported': reported})
-    return f'printf %s {shlex.quote(counts)} > "${TEST_COUNTS_ENV}"'
-
-
 async def _full_merge_test_counts(worktree: Path, test_command: str) -> tuple[int | None, int | None]:
     module = ModuleConfig(prefix='alpha', test_command=test_command, lint_command=None, type_check_command=None)
     config = OrchestratorConfig(merge_verify_breadth='full')
@@ -242,11 +235,11 @@ async def _full_merge_test_counts(worktree: Path, test_command: str) -> tuple[in
 class TestAttestedCounts:
     @pytest.mark.asyncio
     async def test_a_non_pytest_test_leg_s_attestation_is_its_counts(self, tmp_path):
-        assert await _full_merge_test_counts(tmp_path, _attesting(selected=3, reported=3)) == (3, 3)
+        assert await _full_merge_test_counts(tmp_path, attesting_command(selected=3, reported=3)) == (3, 3)
 
     @pytest.mark.asyncio
     async def test_an_earlier_run_s_attestation_is_never_read_as_a_later_run_s(self, tmp_path):
-        await _full_merge_test_counts(tmp_path, _attesting(selected=3, reported=3))
+        await _full_merge_test_counts(tmp_path, attesting_command(selected=3, reported=3))
 
         assert await _full_merge_test_counts(tmp_path, 'true') == (None, None)
 
@@ -285,7 +278,7 @@ class TestAttestedCounts:
         outer = tmp_path / 'outer.counts.json'
         monkeypatch.setenv(TEST_COUNTS_ENV, str(outer))
 
-        assert await _full_merge_test_counts(tmp_path, _attesting(selected=3, reported=3)) == (3, 3)
+        assert await _full_merge_test_counts(tmp_path, attesting_command(selected=3, reported=3)) == (3, 3)
         assert not outer.exists()
 
 
