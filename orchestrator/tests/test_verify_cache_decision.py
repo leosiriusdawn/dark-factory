@@ -156,61 +156,58 @@ def _tree_key(result: VerifyResult) -> UnitKey:
     return key
 
 
-@pytest.mark.usefixtures('seam')
 class TestFanOutSeam:
     @pytest.mark.xdist_group(_DECISION_BASELINE_GROUP)
     @pytest.mark.asyncio
     async def test_an_edit_outside_alpha_replays_alpha_and_runs_beta(self, fan_out_recorded):
-        repo, registry, access, markers, modules, first, recorded = fan_out_recorded
-        config = cache_config(repo)
-        assert module_units('alpha') <= set(recorded)
-        commit_edit(repo, 'beta/src/beta/__init__.py', 'B = 2\n')
-        clear_markers(markers)
+        baseline = fan_out_recorded
+        assert module_units('alpha') <= set(baseline.recorded)
+        commit_edit(baseline.repo, 'beta/src/beta/__init__.py', 'B = 2\n')
+        clear_markers(baseline.markers)
 
-        result = await merge_gate(repo, config, modules, access)
+        result = await merge_gate(baseline.repo, cache_config(baseline.repo), baseline.modules, baseline.access)
 
-        assert ran_legs(markers) == module_legs('beta')
+        assert ran_legs(baseline.markers) == module_legs('beta')
         assert result.passed, result.summary
         assert result.cache_mode is CacheMode.ON
-        assert result.plan == first.plan == full_suite_plan(modules).to_dict()
+        assert result.plan == baseline.first.plan == full_suite_plan(baseline.modules).to_dict()
         units = units_by_id(result)
         for unit_id in module_units('alpha'):
             assert units[unit_id].outcome is UnitOutcome.CACHE_HIT
             assert units[unit_id].evidence_event_id == 41
-            assert _replay_hint(unit_id, recorded[unit_id]) in result.cause_hint
+            assert _replay_hint(unit_id, baseline.recorded[unit_id]) in result.cause_hint
         assert outcomes_of(result, module_units('beta')) == {UnitOutcome.RAN_GREEN}
 
     @pytest.mark.xdist_group(_DECISION_BASELINE_GROUP)
     @pytest.mark.asyncio
     async def test_a_partly_replayed_module_runs_only_its_changed_leg_and_names_each_replay(self, lint_cfg_recorded):
-        repo, registry, access, markers, modules, _, recorded = lint_cfg_recorded
-        config = cache_config(repo)
-        commit_edit(repo, 'lint/alpha.cfg', 'strict = false\n')
-        clear_markers(markers)
+        baseline = lint_cfg_recorded
+        commit_edit(baseline.repo, 'lint/alpha.cfg', 'strict = false\n')
+        clear_markers(baseline.markers)
 
-        result = await merge_gate(repo, config, modules, access)
+        result = await merge_gate(baseline.repo, cache_config(baseline.repo), baseline.modules, baseline.access)
 
         alpha_lint = module_leg_name('alpha', Leg.LINT)
         alpha_replayed = module_units('alpha') - {alpha_lint}
-        assert ran_legs(markers) == {'alpha:lint'}
+        assert ran_legs(baseline.markers) == {'alpha:lint'}
         assert result.passed, result.summary
         assert outcomes_of(result, {alpha_lint}) == {UnitOutcome.RAN_GREEN}
         assert outcomes_of(result, alpha_replayed | module_units('beta')) == {UnitOutcome.CACHE_HIT}
         for unit_id in alpha_replayed:
-            assert _replay_hint(unit_id, recorded[unit_id]) in result.cause_hint
+            assert _replay_hint(unit_id, baseline.recorded[unit_id]) in result.cause_hint
 
     @pytest.mark.xdist_group(_DECISION_BASELINE_GROUP)
     @pytest.mark.asyncio
     @pytest.mark.parametrize('alpha_partly', [False, True], ids=['alpha-wholly-replayed', 'alpha-partly-replayed'])
     async def test_a_red_verdict_keeps_the_cause_hint_a_cache_free_run_gives(self, lint_cfg_recorded, alpha_partly):
-        repo, _, access, _, modules, _, _ = lint_cfg_recorded
-        config = cache_config(repo)
+        baseline = lint_cfg_recorded
+        config = cache_config(baseline.repo)
         if alpha_partly:
-            commit_edit(repo, 'lint/alpha.cfg', 'strict = false\n')
-        commit_edit(repo, 'beta/tests/test_beta.py', 'def test_beta():\n    assert False\n')
+            commit_edit(baseline.repo, 'lint/alpha.cfg', 'strict = false\n')
+        commit_edit(baseline.repo, 'beta/tests/test_beta.py', 'def test_beta():\n    assert False\n')
 
-        result = await merge_gate(repo, config, modules, access)
-        cache_free = await merge_gate(repo, config, modules, None)
+        result = await merge_gate(baseline.repo, config, baseline.modules, baseline.access)
+        cache_free = await merge_gate(baseline.repo, config, baseline.modules, None)
 
         assert not result.passed and not cache_free.passed
         assert UnitOutcome.CACHE_HIT in set(outcomes_of(result, module_units('alpha')))
@@ -221,34 +218,32 @@ class TestFanOutSeam:
     @pytest.mark.xdist_group(_DECISION_BASELINE_GROUP)
     @pytest.mark.asyncio
     async def test_a_wholly_replayed_module_reads_as_a_cache_hit_not_a_run(self, fan_out_recorded):
-        repo, _, access, markers, modules, _, recorded = fan_out_recorded
-        config = cache_config(repo)
-        commit_edit(repo, 'beta/src/beta/__init__.py', 'B = 2\n')
-        clear_markers(markers)
+        baseline = fan_out_recorded
+        commit_edit(baseline.repo, 'beta/src/beta/__init__.py', 'B = 2\n')
+        clear_markers(baseline.markers)
 
-        result = await merge_gate(repo, config, modules[:1], access)
+        result = await merge_gate(baseline.repo, cache_config(baseline.repo), baseline.modules[:1], baseline.access)
 
-        assert ran_legs(markers) == set()
+        assert ran_legs(baseline.markers) == set()
         assert result.passed, result.summary
         assert result.category == 'cache_hit'
         assert result.duration_secs == 0.0
         assert (result.test_output, result.lint_output, result.type_output) == ('', '', '')
         for unit_id in module_units('alpha'):
-            assert _replay_hint(unit_id, recorded[unit_id]) in result.cause_hint
+            assert _replay_hint(unit_id, baseline.recorded[unit_id]) in result.cause_hint
         assert outcomes_of(result, module_units('alpha')) == {UnitOutcome.CACHE_HIT}
 
     @pytest.mark.xdist_group(_DECISION_BASELINE_GROUP)
     @pytest.mark.asyncio
     async def test_a_recorded_tree_green_runs_no_leg_at_all(self, fan_out_recorded):
-        repo, registry, access, markers, modules, first, recorded = fan_out_recorded
-        config = cache_config(repo)
-        assert TREE_UNIT_ID in recorded
-        tree_entry = await registry.record_green(_tree_key(first), evidence_event_id=99, run_id='r', sha='sha-tree')
-        clear_markers(markers)
+        baseline = fan_out_recorded
+        assert TREE_UNIT_ID in baseline.recorded
+        tree_entry = await baseline.registry.record_green(_tree_key(baseline.first), evidence_event_id=99, run_id='r', sha='sha-tree')
+        clear_markers(baseline.markers)
 
-        result = await merge_gate(repo, config, modules, access)
+        result = await merge_gate(baseline.repo, cache_config(baseline.repo), baseline.modules, baseline.access)
 
-        assert ran_legs(markers) == set()
+        assert ran_legs(baseline.markers) == set()
         assert result.passed, result.summary
         units = units_by_id(result)
         assert set(units) == module_units('alpha') | module_units('beta') | {TREE_UNIT_ID}
@@ -256,6 +251,7 @@ class TestFanOutSeam:
             assert unit.outcome is UnitOutcome.CACHE_HIT
             assert unit.evidence_event_id == tree_entry.evidence_event_id == 99
 
+    @pytest.mark.usefixtures('seam')
     @pytest.mark.asyncio
     async def test_log_mode_runs_every_leg_and_reads_would_hit(self, repo, modules, access, registry, markers):
         config = cache_config(repo, LOG_MODES)
@@ -269,6 +265,7 @@ class TestFanOutSeam:
         assert result.cache_mode is CacheMode.LOG
         assert {unit.outcome for unit in units_by_id(result).values()} == {UnitOutcome.WOULD_HIT}
 
+    @pytest.mark.usefixtures('seam')
     @pytest.mark.asyncio
     async def test_outside_the_cache_the_verify_is_as_before(self, repo, modules, tmp_path, markers):
         result = await merge_gate(repo, cache_config(repo, LOG_MODES), modules, None)
@@ -286,6 +283,7 @@ class TestFanOutSeam:
         assert result.plan == full_suite_plan(modules).to_dict()
         assert not (tmp_path / 'verify_cache.db').exists()
 
+    @pytest.mark.usefixtures('seam')
     @pytest.mark.asyncio
     async def test_each_role_reads_its_own_mode(self, repo, modules, access, registry, markers):
         (repo / '.task').mkdir()
@@ -312,6 +310,7 @@ class TestFanOutSeam:
         assert module_legs('alpha') <= ran_legs(markers)
         assert UnitOutcome.CACHE_HIT not in {unit.outcome for unit in units_by_id(merge).values()}
 
+    @pytest.mark.usefixtures('seam')
     @pytest.mark.asyncio
     async def test_a_plan_less_gate_replays_its_recorded_tree_green(self, repo, access, registry, markers):
         config = cache_config(
@@ -333,6 +332,7 @@ class TestFanOutSeam:
         assert {unit.outcome for unit in units.values()} == {UnitOutcome.CACHE_HIT}
 
 
+    @pytest.mark.usefixtures('seam')
     @pytest.mark.asyncio
     async def test_a_plan_less_gate_whose_test_leg_is_not_pytest_never_records_its_tree(
         self, repo, access, registry, markers,
@@ -355,6 +355,7 @@ class TestFanOutSeam:
         assert f'refused [{test_unit}: test counts unknown: junit_tests=None collected=None]' in outcome.reason
         assert f'tree: units neither admitted nor replayed: {test_unit}' in outcome.reason
 
+    @pytest.mark.usefixtures('seam')
     @pytest.mark.asyncio
     async def test_greens_recorded_under_one_deployed_sha_serve_only_that_sha(self, repo, modules, registry, markers):
         config = cache_config(repo)
