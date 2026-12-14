@@ -529,6 +529,83 @@ class TestUnlandedOvertakenWrite:
         assert _outcomes(sweeper, key) == [WriteOutcome.STALE_INPUT, WriteOutcome.WRITTEN]
 
 
+class TestWriteRetryLimits:
+    """Where writing an unlanded overtaken verdict again stops."""
+
+    @pytest.mark.asyncio
+    async def test_a_write_failing_every_time_is_given_up_after_max_write_attempts(
+        self, harness, sweeper,
+    ):
+        _task, key = await _blocker_on_done_task(harness)
+        config = WRITING.model_copy(update={'max_write_attempts': 2})
+        calibration = sweeper.matching_record(config)
+
+        await sweeper.run(config=config, calibration=calibration, failing_tool='add_memory')
+        asker = ScriptedAsker()
+        await sweeper.run(
+            config=config, asker=asker, calibration=calibration, failing_tool='add_memory',
+            now=NOW + timedelta(days=1),
+        )
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.FAILED]
+        assert asker.shards == []
+
+        third = await sweeper.run(
+            config=config, asker=asker, calibration=calibration, now=NOW + timedelta(days=2),
+        )
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.FAILED]
+        assert harness.mem0.added == []
+        assert asker.shards == []
+        assert third.document['counts']['writes_given_up'] == 1
+        assert third.complete
+
+    @pytest.mark.asyncio
+    async def test_a_retry_under_a_changed_judge_is_judged_again(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        await sweeper.run(
+            config=WRITING, calibration=sweeper.matching_record(WRITING), failing_tool='add_memory',
+        )
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED]
+        sonnet = WRITING.model_copy(update={'adjudicator_model': 'sonnet'})
+        calibration = sweeper.matching_record(sonnet)
+
+        asker = ScriptedAsker()
+        await sweeper.run(config=sonnet, asker=asker, calibration=calibration, now=NOW + timedelta(days=1))
+
+        assert asker.shards == []
+        assert harness.mem0.added == []
+        failed, stale = sweeper.ledger.write_rows(key)
+        assert (failed.outcome, stale.outcome) == (WriteOutcome.FAILED, WriteOutcome.STALE_INPUT)
+        assert 'identity' in stale.detail
+
+        third = await sweeper.run(
+            config=sonnet, asker=asker, calibration=calibration, now=NOW + timedelta(days=2),
+        )
+
+        assert [judgment.key for judgment in sweeper.ledger.run_judgments(third.run_id)] == [key]
+        assert _outcomes(sweeper, key)[-1] is WriteOutcome.WRITTEN
+        assert len(harness.mem0.added) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_retries_nothing(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        calibration = sweeper.matching_record(WRITING)
+        await sweeper.run(config=WRITING, calibration=calibration, failing_tool='add_memory')
+
+        await sweeper.run(
+            config=WRITING, calibration=calibration, dry_run=True, now=NOW + timedelta(days=1),
+        )
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED]
+        assert harness.mem0.added == []
+
+        await sweeper.run(config=WRITING, calibration=calibration, now=NOW + timedelta(days=2))
+
+        assert _outcomes(sweeper, key) == [WriteOutcome.FAILED, WriteOutcome.WRITTEN]
+        assert len(harness.mem0.added) == 1
+
+
 class TestRunRecord:
     @pytest.mark.asyncio
     async def test_the_report_records_when_the_run_finished(self, harness, sweeper):
