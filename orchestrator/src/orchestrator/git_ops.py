@@ -648,35 +648,28 @@ _MERGE_VERIFY_LEASE_WAIT_SECS: float = 300.0
 # _MERGE_VERIFY_LEASE_WAIT_SECS above.
 _TASK_VERIFY_LEASE_WAIT_SECS: float = 300.0
 
-# Bounded-wait timeout (seconds) for GitOps._seed_warm_lane()'s outer
-# <lane_dir>.lock flock -x (task 2599 amendment). Seeding runs on the
-# latency-sensitive warm-lane acquisition hot path; a plain unbounded
-# blocking flock -x would stall it indefinitely against a live-but-wedged
-# holder (thin's rm -rf, GC reclaim, or another seed's cp --reflink) since
-# flock only auto-releases a lock on holder *death*, never on a
-# stuck-but-live process. All legitimate holders are bounded operations, so
-# 30s gives generous headroom over normal (even slow-disk) durations while
-# still turning a wedged holder into a diagnosable, bounded failure instead
-# of a silent, unbounded one. A plain module constant, no config knob and no
-# env override — mirrors _MERGE_VERIFY_LEASE_WAIT_SECS's own
-# independently-defaulted, non-overridable copy above, and keeps this fix
-# inside git_ops.py rather than reaching into config.py's green/red
-# reload-tier surface for what is a narrow, self-contained safety margin.
+# Default bound (seconds) on GitOps._seed_warm_lane()'s outer <lane_dir>.lock
+# flock -x (task 2599 amendment), the default of its lock_wait_secs keyword.
+# Only the non-speculative TAKE seeds use it: prewarm_pool and
+# create_interactive_worktree. flock releases a lock only on its holder's
+# death, never on a stuck-but-live process, so an unbounded wait would stall
+# these callers forever against a wedged holder.
 #
-# acquire_spec_lane pays this wait once per `_spec-` lane it tries: after a
-# timeout it gives the lane back and tries any FREE lane not yet tried, one
-# freed mid-loop included (task 13115). One speculative acquire can wait up to
-# spec-pool size x (lane reset + this wait + _LANE_LOCK_HOLDER_SETTLE_SECS)
-# before it builds cold; size any raise against that total, not one lane.
+# 30s does NOT outlast every legitimate holder: a warm-lane GC re-seed holds a
+# FREE lane's lock for p50 ~150s. For these callers a timeout fails closed and
+# that is accepted: prewarm tears the lane down, and an interactive worktree
+# proceeds unseeded. A plain module constant, no config knob and no env
+# override — keeps this fix inside git_ops.py rather than reaching into
+# config.py's green/red reload-tier surface for what is a narrow,
+# self-contained safety margin.
 #
-# Declared `int` (task 2599 amendment), not `float`: the value is passed to
-# the `flock(1)` CLI as `str(_SEED_WARM_LANE_LOCK_WAIT_SECS)` for `-w`, and
-# an int stringifies to an unambiguous whole-second literal ("30") rather
-# than a fractional one ("30.0"). Fractional `-w` parses fine on current
-# util-linux, but this is the only place in git_ops.py that hands a
-# CLI-parsed wait value to `flock` itself (`_MERGE_VERIFY_LEASE_WAIT_SECS`
-# is only ever passed to an in-process helper, never a CLI arg) — no reason
-# to lean on fractional-timeout CLI parsing for what is a whole-second value.
+# acquire_spec_lane does not use this constant. Its waits share one injected
+# per-acquire budget across every `_spec-` lane it tries; see
+# spec_lane_seed_lock_wait.py::SpecLaneSeedLockWait.
+#
+# Declared `int` so the default renders as the whole-second literal "30" in
+# `flock -w`. Passed waits may be fractional (the speculative path's are),
+# which util-linux 2.39 parses; 0 is a try-lock.
 _SEED_WARM_LANE_LOCK_WAIT_SECS: int = 30
 
 # Bounded-wait timeout (seconds) for GitOps.reset_persistent_merge_worktree()'s
@@ -6089,6 +6082,7 @@ class GitOps:
     async def _seed_warm_lane(
         self, lane_dir: Path, mode: str, *,
         lane_lock: SeedLaneLock = SeedLaneLock.TAKE,
+        lock_wait_secs: float = _SEED_WARM_LANE_LOCK_WAIT_SECS,
     ) -> int:
         """Run seed-warm-lane.sh to CoW-seed the lane's target/ from the warm base.
 
@@ -6129,11 +6123,12 @@ class GitOps:
         ``create_interactive_worktree``, ``prewarm_pool``,
         ``_ready_spec_lane``) builds the OUTER wrapper above; the INNER per-gen-dir
         ``flock -s <gen>.lock`` (symlink branch only; a different path) is
-        taken in every mode.
+        taken in every mode.  *lock_wait_secs* bounds that OUTER wait, so it
+        means nothing under ``HELD_BY_CALLER`` or ``LEFT_TO_SCRIPT``.
 
         **Bounded wait, not unbounded (task 2599 amendment)**: seeding runs
         on the latency-sensitive warm-lane acquisition hot path, so the
-        outer lock is acquired with ``-w _SEED_WARM_LANE_LOCK_WAIT_SECS``
+        outer lock is acquired with ``-w lock_wait_secs``
         and ``-E _SEED_WARM_LANE_LOCK_TIMEOUT_RC`` rather than a plain
         unbounded ``flock -x`` — ``flock`` only auto-releases a lock on
         holder *death*, never on a stuck-but-live process, so an unbounded
@@ -6168,7 +6163,7 @@ class GitOps:
                   _SEED_DISTINCT_LOCK_REFUSAL_RC_FLAG was passed (decided per
                   lane, fails CLOSED).
             124 — outer <lane_dir>.lock wait timed out after
-                  _SEED_WARM_LANE_LOCK_WAIT_SECS — a live-but-wedged lock
+                  lock_wait_secs — a live-but-wedged lock
                   holder; the script itself never ran (task 2599 amendment).
             1..N — script exited with any other non-zero code (generic fault).
             127 — script absent (command-not-found sentinel).
@@ -6202,7 +6197,7 @@ class GitOps:
             lane_lock_flock = (
                 [
                     'flock', '-x',
-                    '-w', str(_SEED_WARM_LANE_LOCK_WAIT_SECS),
+                    '-w', str(lock_wait_secs),
                     '-E', str(_SEED_WARM_LANE_LOCK_TIMEOUT_RC),
                     str(lane_lock_file),
                 ]
@@ -6288,11 +6283,11 @@ class GitOps:
             rc, _, err = await _run(cmd, cwd=lane_dir)
             if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
                 logger.warning(
-                    '_seed_warm_lane: timed out after %.0fs waiting for '
+                    '_seed_warm_lane: timed out after %.1fs waiting for '
                     '%s — a concurrent holder (thin rm -rf / GC reclaim / '
                     'another seed) is still live; failing closed rather '
                     'than risk a torn target/ (rc=%d)',
-                    _SEED_WARM_LANE_LOCK_WAIT_SECS, lane_lock_file, rc,
+                    lock_wait_secs, lane_lock_file, rc,
                 )
             elif rc == 77:
                 # Its own branch, beside the 124 outer-lock-timeout branch
