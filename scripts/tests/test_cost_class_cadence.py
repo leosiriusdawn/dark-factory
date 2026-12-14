@@ -3,6 +3,7 @@ compares it with the previous one and files notable growth."""
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -18,7 +19,9 @@ from orchestrator.verify_cache.defect_filing import (
     Filed,
     FilingInProgress,
     FilingRun,
+    FilingState,
     Instrument,
+    RowOutcome,
 )
 from suite_census_outcomes import SourceWindow
 
@@ -102,18 +105,45 @@ class _Measure:
         return self.baseline
 
 
-class _RecordingFiler:
-    """Records each filing call and answers it as filed nothing, or raises *raises*."""
+@dataclass(frozen=True)
+class _Unanswered:
+    """A filing attempt whose key lookup the task server did not answer."""
 
-    def __init__(self, raises: Exception | None = None) -> None:
-        self.raises = raises
+    failure: str = 'find_tasks_by_metadata: ConnectError: connection refused'
+
+
+UNANSWERED = _Unanswered()
+_Answer = FilingState | _Unanswered | Exception
+
+
+class _RecordingFiler:
+    """Records each filing call and answers it with *answers* in turn, then with *otherwise*: one state for every
+    offered row, an unanswered lookup, or an exception it raises."""
+
+    def __init__(self, *answers: _Answer, otherwise: _Answer = FilingState.FILED) -> None:
+        self.answers = list(answers)
+        self.otherwise = otherwise
         self.calls: list[tuple[tuple[DefectRow, ...], int, float, FilingRun]] = []
 
     async def __call__(self, rows, cap: int, since_last_filing_hours: float, run: FilingRun) -> Filed:
         self.calls.append((tuple(rows), cap, since_last_filing_hours, run))
-        if self.raises is not None:
-            raise self.raises
-        return Filed(outcomes=(), server_answered=True, lookup_failure=None, submitted=0)
+        answer = self.answers.pop(0) if self.answers else self.otherwise
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, _Unanswered):
+            return Filed(
+                outcomes=tuple(_outcome(row, FilingState.NOT_YET_FILED, answer.failure) for row in rows),
+                server_answered=False, lookup_failure=answer.failure, submitted=0,
+            )
+        outcomes = tuple(_outcome(row, answer) for row in rows)
+        return Filed(outcomes=outcomes, server_answered=True, lookup_failure=None, submitted=0)
+
+    def offered(self, call: int = -1) -> tuple[DefectRow, ...]:
+        return self.calls[call][0]
+
+
+def _outcome(row: DefectRow, state: FilingState, reason: str | None = None) -> RowOutcome:
+    return RowOutcome(row=row, key=row.site.anchor, state=state, reason=reason)
 
 
 class _Project:
@@ -141,8 +171,14 @@ class _Project:
     def add_record(self, day: date, cells: Cells, sha: str) -> None:
         self.write(self.record(day), cells, measured_on=day.isoformat(), sha=sha)
 
-    def run(self, measure: _Measure, filer: _RecordingFiler, every_days: int = EVERY_DAYS) -> int:
-        inputs = cadence.CadenceInputs(tree=self.tree, main_checkout=self.main, today=TODAY, now=NOW)
+    def unsettled(self) -> Path:
+        return self.main / cadence.UNSETTLED_RELPATH
+
+    def run(
+        self, measure: _Measure, filer: _RecordingFiler, every_days: int = EVERY_DAYS, *,
+        today: date = TODAY, now: datetime = NOW,
+    ) -> int:
+        inputs = cadence.CadenceInputs(tree=self.tree, main_checkout=self.main, today=today, now=now)
         seams = cadence.CadenceSeams(measure=measure, filer=filer)
         return asyncio.run(cadence.run_cadence(inputs, seams, every_days))
 
@@ -244,7 +280,7 @@ class TestFiling:
         assert [rows for rows, *_ in filer.calls] == [()]
 
     def test_a_filing_that_did_not_start_is_reported_and_the_run_succeeds(self, project, capsys):
-        filer = _RecordingFiler(raises=FilingInProgress(project.main / 'x.lock'))
+        filer = _RecordingFiler(otherwise=FilingInProgress(project.main / 'x.lock'))
         assert project.run(_Measure(_baseline(GROWN)), filer) == 0
         assert 'x.lock' in capsys.readouterr().out
         assert project.record(TODAY).is_file()
@@ -281,3 +317,153 @@ class TestOutput:
         assert all(line.startswith('# ') for line in lines)
         assert not any('::' in line for line in lines)
 
+
+
+WEEK_AGO = TODAY - timedelta(days=EVERY_DAYS)
+NEXT_WEEK = TODAY + timedelta(days=EVERY_DAYS)
+LATER_TODAY = NOW + timedelta(hours=1)
+UNSETTLED_DEFECT = 'review:13851:7e6fbafc5a96'
+UNSETTLED_ANSWERS = [
+    FilingState.NOT_YET_FILED, FilingState.AWAITING_TICKET, UNANSWERED,
+    FilingInProgress(Path('/df/data/verify_cache/defect_filing/cost-class-cadence.json.lock')),
+]
+UNSETTLED_IDS = ['not-yet-filed', 'awaiting-ticket', 'unanswered-lookup', 'filing-in-progress']
+SETTLED_ANSWERS = [FilingState.FILED, FilingState.ALREADY_KEYED, FilingState.DROPPED]
+
+
+class TestUnsettledGrowth:
+    """Growth whose filing has not settled is offered again on every pass until it settles, and a later due run
+    measures it from the baseline it was first measured from."""
+
+    @staticmethod
+    def _project(tmp_path: Path) -> _Project:
+        project = _Project(tmp_path)
+        project.add_record(WEEK_AGO, PREVIOUS, 'a' * 40)
+        return project
+
+    @staticmethod
+    def _later_today(project: _Project, measure: _Measure, filer: _RecordingFiler) -> int:
+        return project.run(measure, filer, now=LATER_TODAY)
+
+    @staticmethod
+    def _next_week(project: _Project, measure: _Measure, filer: _RecordingFiler) -> int:
+        return project.run(measure, filer, today=NEXT_WEEK, now=NOW + timedelta(days=EVERY_DAYS))
+
+    @staticmethod
+    def _orchestrator_row(rows: tuple[DefectRow, ...]) -> DefectRow:
+        [row] = rows
+        assert (row.site, row.table) == (CodeSite('orchestrator'), DefectTable.COST_CLASS_GROWTH)
+        assert row.seconds == pytest.approx(160.0)
+        return row
+
+    @pytest.mark.defect(UNSETTLED_DEFECT)
+    @pytest.mark.parametrize('answer', UNSETTLED_ANSWERS, ids=UNSETTLED_IDS)
+    def test_a_pass_later_that_day_offers_the_unsettled_row_again(self, tmp_path, answer):
+        project = self._project(tmp_path)
+        measure, filer = _Measure(_baseline(GROWN)), _RecordingFiler(otherwise=answer)
+        project.run(measure, filer)
+
+        self._later_today(project, measure, filer)
+
+        assert len(measure.calls) == 1 and len(filer.calls) == 2
+        row = self._orchestrator_row(filer.offered())
+        assert WEEK_AGO.isoformat() in row.statement and TODAY.isoformat() in row.statement
+        run = filer.calls[-1][3]
+        assert (run.run_id, run.instrument, run.at) == (
+            f'cost-class-cadence-{TODAY.isoformat()}', Instrument.COST_CLASS_CADENCE, LATER_TODAY,
+        )
+
+    @pytest.mark.defect(UNSETTLED_DEFECT)
+    @pytest.mark.parametrize('answer', UNSETTLED_ANSWERS, ids=UNSETTLED_IDS)
+    def test_the_next_due_run_offers_it_again_from_its_own_base(self, tmp_path, answer):
+        project = self._project(tmp_path)
+        measure, filer = _Measure(_baseline(GROWN)), _RecordingFiler(otherwise=answer)
+        project.run(measure, filer)
+        self._later_today(project, measure, filer)
+
+        self._next_week(project, measure, filer)
+
+        assert len(measure.calls) == 2
+        row = self._orchestrator_row(filer.offered())
+        assert WEEK_AGO.isoformat() in row.statement and NEXT_WEEK.isoformat() in row.statement
+        assert TODAY.isoformat() not in row.statement
+
+    @pytest.mark.parametrize('answer', SETTLED_ANSWERS, ids=[state.name for state in SETTLED_ANSWERS])
+    def test_settled_growth_is_not_offered_again(self, tmp_path, answer):
+        project = self._project(tmp_path)
+        measure, filer = _Measure(_baseline(GROWN)), _RecordingFiler(answer)
+        project.run(measure, filer)
+
+        assert self._later_today(project, measure, filer) == 0
+        assert (len(measure.calls), len(filer.calls)) == (1, 1)
+        self._next_week(project, measure, filer)
+        assert filer.offered() == ()
+
+    def test_a_row_offered_again_and_then_settled_is_not_offered_after(self, tmp_path):
+        project = self._project(tmp_path)
+        measure = _Measure(_baseline(GROWN))
+        filer = _RecordingFiler(FilingState.NOT_YET_FILED, FilingState.FILED)
+        project.run(measure, filer)
+        self._later_today(project, measure, filer)
+        self._orchestrator_row(filer.offered())
+
+        project.run(measure, filer, now=LATER_TODAY + timedelta(hours=1))
+        assert len(filer.calls) == 2
+        self._next_week(project, measure, filer)
+        assert filer.offered() == ()
+
+    @pytest.mark.defect(UNSETTLED_DEFECT)
+    def test_the_first_due_run_copies_the_committed_baseline_into_the_history(self, project):
+        project.run(_Measure(_baseline(GROWN)), _RecordingFiler())
+        committed = project.tree / ccb.BASELINE_RELPATH
+        copy = project.record(date(2026, 12, 5))
+        assert copy.read_text() == committed.read_text()
+        assert ccb.read_snapshot(copy.read_text()) == ccb.read_snapshot(committed.read_text())
+
+    @pytest.mark.defect(UNSETTLED_DEFECT)
+    def test_growth_unsettled_from_the_committed_baseline_is_offered_again_from_it(self, project):
+        measure, filer = _Measure(_baseline(GROWN)), _RecordingFiler(FilingState.NOT_YET_FILED)
+        project.run(measure, filer)
+
+        self._next_week(project, measure, filer)
+
+        row = self._orchestrator_row(filer.offered())
+        assert '2026-12-05' in row.statement and TODAY.isoformat() not in row.statement
+
+    @pytest.mark.parametrize('text', [
+        '{"format": 1', '{"format": 2, "modules": {}}', '{"format": 1}', '{"format": 1, "modules": []}',
+        '{"format": 1, "modules": {"orchestrator": 7}}', '{"format": 1, "modules": {"orchestrator": "soon"}}',
+    ], ids=['not-json', 'unknown-format', 'no-modules', 'modules-not-a-map', 'date-not-a-string', 'not-a-date'])
+    @pytest.mark.parametrize('newest_days_ago', [1, EVERY_DAYS], ids=['not-due', 'due'])
+    def test_an_unreadable_state_file_is_named_and_nothing_runs(self, project, text, newest_days_ago, capsys):
+        project.add_record(TODAY - timedelta(days=newest_days_ago), PREVIOUS, 'a' * 40)
+        project.unsettled().write_text(text)
+        measure, filer = _Measure(_baseline(GROWN)), _RecordingFiler()
+
+        assert project.run(measure, filer) == cadence.COULD_NOT_RUN
+        assert str(project.unsettled()) in capsys.readouterr().out
+        assert (measure.calls, filer.calls) == ([], [])
+
+    @pytest.mark.parametrize('newest_days_ago', [1, EVERY_DAYS], ids=['not-due', 'due'])
+    def test_a_carried_module_whose_base_record_is_missing_is_named(self, project, newest_days_ago, capsys):
+        project.add_record(TODAY - timedelta(days=newest_days_ago), PREVIOUS, 'a' * 40)
+        project.unsettled().write_text('{"format": 1, "modules": {"orchestrator": "2026-11-30"}}')
+        filer = _RecordingFiler()
+
+        assert project.run(_Measure(_baseline(GROWN)), filer) == cadence.COULD_NOT_RUN
+        assert str(project.record(date(2026, 11, 30))) in capsys.readouterr().out
+        assert filer.calls == []
+
+    def test_a_pass_offering_rows_again_prints_only_comments_with_no_node_separator(self, tmp_path, capsys):
+        project = self._project(tmp_path)
+        measure, filer = _Measure(_baseline(GROWN)), _RecordingFiler(otherwise=FilingState.NOT_YET_FILED)
+        project.run(measure, filer)
+        capsys.readouterr()
+
+        self._later_today(project, measure, filer)
+
+        assert filer.offered()
+        lines = capsys.readouterr().out.splitlines()
+        assert lines
+        assert all(line.startswith('# ') for line in lines)
+        assert not any('::' in line for line in lines)
