@@ -632,7 +632,10 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   `watchdog_heartbeat_timeout_secs=<v>`, the window that call ran with: the
   dispatched value, else the `wrapper_env` default, else the code's derived
   default (`orchestrator/src/orchestrator/verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS`,
-  rendered in); the EXIT line also carries `rc=<rc>`. A host's log gains the
+  rendered in). A value that is not a positive number is logged as given,
+  though that call ran with the derived default
+  (`orchestrator/src/orchestrator/cli.py::_env_float`). The EXIT line also
+  carries `rc=<rc>`. A host's log gains the
   field at its next `provision_verify_host.sh <host>` run; until then
   `check_verify_host.py`'s wrapper row reports the installed wrapper as
   differing from a fresh render.

@@ -4,7 +4,7 @@
 # edits here are overwritten. A non-interactive ssh session sources no profile,
 # so this puts the verify toolchain on PATH, then runs $ORCH_GATE_BIN (the
 # dispatcher's gate checkout) or else this host's Dark Factory checkout. It logs
-# each call's START and EXIT, both naming the watchdog heartbeat timeout it ran with.
+# each call's START and EXIT, both naming its watchdog heartbeat timeout setting.
 # Contract: SETUP.md §12, "The shim contract".
 export @@TOOL_PATH_PRELUDE@@
 @@WRAPPER_ENV@@
