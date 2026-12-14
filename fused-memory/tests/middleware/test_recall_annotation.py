@@ -21,14 +21,17 @@ from fused_memory.middleware.recall_annotation import (
     Binding,
     BoundTask,
     FactsUnavailable,
+    Reading,
     TaskBindings,
     bind_tasks,
+    relation_reading,
     render_task_facts,
 )
 from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.utils.clip_disclosure import fit_at_word
+from fused_memory.utils.referent_resolution import Relation
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -471,3 +474,52 @@ class TestRenderAgreesWithTheOrchestrator:
 
         assert rendered.splitlines()[0] == HEADER
         assert _groups(rendered) == fixture['groups']
+
+
+_OPEN_STATUSES = ('pending', 'in-progress', 'blocked', 'deferred')
+_EVERY_STATUS = ('done', 'cancelled', *_OPEN_STATUSES)
+
+
+def _status_facts(status: str) -> TaskFacts:
+    if status == 'done':
+        return TaskFacts.found(_local('9'), status=status, title='T', finished_how='merged')
+    return TaskFacts.found(_local('9'), status=status, title='T')
+
+
+class TestRelationReading:
+    """plans/fused-recall-relations-and-routes-prd.md C3's reading table."""
+
+    def test_the_six_reading_words(self):
+        assert sorted(reading.value for reading in Reading) == sorted([
+            'blocker cleared', 'blocker withdrawn', 'blocker open',
+            'fix landed', 'fix abandoned', 'fix not landed',
+        ])
+
+    @pytest.mark.parametrize(('status', 'reading'), [
+        ('done', 'blocker cleared'),
+        ('cancelled', 'blocker withdrawn'),
+        *((status, 'blocker open') for status in _OPEN_STATUSES),
+    ])
+    def test_blocker(self, status, reading):
+        assert relation_reading(Relation.BLOCKER, _status_facts(status)) == reading
+
+    @pytest.mark.parametrize(('status', 'reading'), [
+        ('done', 'fix landed'),
+        ('cancelled', 'fix abandoned'),
+        *((status, 'fix not landed') for status in _OPEN_STATUSES),
+    ])
+    def test_fix(self, status, reading):
+        assert relation_reading(Relation.FIX, _status_facts(status)) == reading
+
+    @pytest.mark.parametrize('status', _EVERY_STATUS)
+    @pytest.mark.parametrize('relation', [Relation.CAUSE, Relation.RELEVANT, None])
+    def test_cause_relevant_and_no_relation_have_no_reading(self, relation, status):
+        assert relation_reading(relation, _status_facts(status)) is None
+
+    @pytest.mark.parametrize('facts', [
+        TaskFacts.no_such_task(_local('9')),
+        TaskFacts.could_not_check(_local('9'), 'project not registered'),
+    ], ids=['no-such-task', 'could-not-check'])
+    @pytest.mark.parametrize('relation', [Relation.BLOCKER, Relation.FIX])
+    def test_a_task_not_found_has_no_reading(self, relation, facts):
+        assert relation_reading(relation, facts) is None
