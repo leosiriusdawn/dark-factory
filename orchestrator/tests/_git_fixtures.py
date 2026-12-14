@@ -250,7 +250,11 @@ def _is_git_dir(directory: Path) -> bool:
 
 
 def _walk(root: Path) -> Iterator[tuple[Path, list[str], list[str]]]:
-    """Every directory under *root* except object stores, which hold no relocatable path."""
+    """Every directory under *root* except object stores, which a scene keeps free of paths.
+
+    The one object-store file that can hold a path, ``objects/info/alternates``, is refused
+    by ``_relocatable_files`` before the store is skipped.
+    """
     for dirpath, dirnames, filenames in os.walk(root):
         directory = Path(dirpath)
         if _is_git_dir(directory):
@@ -285,6 +289,12 @@ def _relocatable_files(name: str, root: Path, spellings: tuple[str, ...]) -> tup
     needles = tuple(spelling.encode() for spelling in spellings)
     holding: list[str] = []
     for directory, dirnames, filenames in _walk(root):
+        alternates = directory / 'objects' / 'info' / 'alternates'
+        if _is_git_dir(directory) and alternates.exists():
+            raise ValueError(
+                f'scene {name!r}: {alternates.relative_to(root).as_posix()} borrows another '
+                'object store; a scene owns all of its objects'
+            )
         for entry in (*dirnames, *filenames):
             path = directory / entry
             relpath = path.relative_to(root).as_posix()

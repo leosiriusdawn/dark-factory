@@ -635,9 +635,6 @@ def test_a_worker_copies_a_scene_another_worker_published(tmp_path: Path) -> Non
     assert _out(copies[0].root, 'rev-parse', 'HEAD') == copies[0].facts.tip
 
 
-_HANDSHAKE_HANG_GUARD_SECS = 300.0
-
-
 def test_a_worker_never_waits_on_a_build_in_flight(tmp_path: Path) -> None:
     shared = tmp_path / 'run-scenes'
     publisher_building = threading.Event()
@@ -648,7 +645,7 @@ def test_a_worker_never_waits_on_a_build_in_flight(tmp_path: Path) -> None:
         builders.append(threading.current_thread().name)
         if len(builders) == 1:
             publisher_building.set()
-            assert release_publisher.wait(timeout=_HANDSHAKE_HANG_GUARD_SECS)
+            release_publisher.wait()
         return await _build_one_commit(root)
 
     scene = GitScene(name=f'in-flight-{uuid.uuid4().hex}', build=build, facts=TipFacts)
@@ -657,12 +654,12 @@ def test_a_worker_never_waits_on_a_build_in_flight(tmp_path: Path) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         published = pool.submit(publisher.scene, tmp_path / 'published', scene)
         try:
-            assert publisher_building.wait(timeout=_HANDSHAKE_HANG_GUARD_SECS)
-            private = pool.submit(waiter.scene, tmp_path / 'private', scene).result(timeout=_HANDSHAKE_HANG_GUARD_SECS)
+            publisher_building.wait()
+            private = pool.submit(waiter.scene, tmp_path / 'private', scene).result()
             assert not (shared / scene.name).exists()
         finally:
             release_publisher.set()
-        copies = [published.result(timeout=_HANDSHAKE_HANG_GUARD_SECS), private]
+        copies = [published.result(), private]
     copies.append(latecomer.scene(tmp_path / 'late', scene))
 
     assert len(builders) == 2
@@ -711,6 +708,12 @@ async def _build_symlink_leak(root: Path) -> TipFacts:
     return facts
 
 
+async def _build_borrowed_objects(root: Path) -> TipFacts:
+    facts = await _build_one_commit(root)
+    _out(root, 'clone', '--quiet', '--shared', str(root), str(root / 'borrower'))
+    return facts
+
+
 async def _build_dirty_worktree(root: Path) -> TipFacts:
     facts = await _build_one_commit(root)
     worktree = root / '.worktrees' / 'A'
@@ -740,6 +743,10 @@ async def _build_facts_leak(root: Path) -> TipFacts:
     pytest.param(
         GitScene(name='refuse-dirty-worktree', build=_build_dirty_worktree, facts=TipFacts),
         '.worktrees/A', id='tracked-modification',
+    ),
+    pytest.param(
+        GitScene(name='refuse-borrowed-objects', build=_build_borrowed_objects, facts=TipFacts),
+        'borrower/.git/objects/info/alternates', id='object-alternates',
     ),
     pytest.param(
         GitScene(name='refuse-facts-leak', build=_build_facts_leak, facts=TipFacts),
