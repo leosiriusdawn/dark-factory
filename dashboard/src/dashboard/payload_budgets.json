@@ -342,7 +342,7 @@
         {
           "budget_bytes": 130000,
           "task": "13885",
-          "reason": "Measured 2026-12-14 against the live dashboard (127.0.0.1:8080): 102,250 bytes with no query, 1.02x the 100,000 budget set by task 10137 (esc-13423-2). Headroom convention: round 1.25 * 102,250 up to 2 significant figures. Dominant fields: MEMORY_EVALS.evals[].metrics[].trend.labels 34.2%, .trend.values 13.4%, .verdicts[].verdict_detail 5.3%. Organic growth of the per-metric trend term (about 1.9 KB per daily run) over 10137's census, which that task's reason already forecast. This raise is task 13885, and the shrink that brings the size back down is task 13887, which will lower this budget."
+          "reason": "Measured 2026-12-14 against the live dashboard (127.0.0.1:8080): 102,250 bytes with no query, 1.02x the 100,000 budget set by task 10137 (esc-13423-2). Headroom convention: round 1.25 * 102,250 up to 2 significant figures. Dominant fields: MEMORY_EVALS.evals[].metrics[].trend.labels 34.2%, .trend.values 13.4%, .verdicts[].verdict_detail 5.3%. Organic growth of the per-metric trend term over 10137's census, which that task's reason already forecast: measured today it grows about 1.7 KB per daily run (10137 forecast 1.9 KB). RUNWAY: this leaves 27,750 bytes, about 16 days at 1.7 KB a run (14 at 1.9 KB), so the daily live check is expected to fail again around 2026-12-28 to 2026-12-30. This raise is task 13885, and the shrink that brings the size back down is task 13887, which must land before then and will lower this budget."
         }
       ]
     },

@@ -180,11 +180,17 @@ class FleetCensus:
     hourly row of the odd roots sits one tick early, so each root's row is
     about 578 spans (live: 43 to 525).
 
-    The pending escalations were re-measured live on 2026-12-01 10:05Z (task 12324):
-    166 pending in 13 queues, 90 of them in the reconciliation queue (the dual
-    tree adds five to the 85 seeded here), with a mean detail of 2,335
-    characters. Live cards also carry dedupe_children and amendments, about
-    12% of the body; the fleet seeds neither.
+    The pending escalations were re-measured live on 2026-12-14 (task 13885),
+    superseding task 12324's 2026-12-01 census of 166 pending with a mean
+    detail of 2,335 characters: 194 pending in 12 of the 13 queues
+    (solar-challenge's is empty), 125 of them in the reconciliation queue
+    (the dual tree adds five to the 120 seeded here), with a mean detail of
+    2,420 characters. Live served 1,009,147 bytes and the fleet serves
+    902,189: live cards also carry dedupe_children and amendments, about 10%
+    of the body, and the fleet seeds neither. The budget is sized to the
+    1,276,034-byte peak of 2026-12-13 21:39Z (esc-13423-2), whose card count
+    was not recorded, so the fleet is sized to the census above, not to that
+    peak.
 
     The quality store was re-measured live on 2026-12-01 10:05Z (task 12324):
     3,902,351 bytes at ``?project=dark-factory&window=all``, 4,512 landings,
@@ -211,19 +217,19 @@ class FleetCensus:
 
     The memory-eval tree was re-measured live on 2026-11-17 (task 10137) from
     fused-memory/data/memory-evals: six eval dirs, two of them holding no run.
-    e1 has 5 window metrics and a 34-item tripwire over 6 runs; e4 has 4
-    window metrics and a 76-item tripwire over 5 runs; e6 has 44 window
-    metrics over 2 runs; e7 has 1 window metric over 5 runs. Item keys average
-    31 (e1) and 27 (e4) characters, window details 54 to 89, and the newest
-    runs carry 17, 30, 3 and 16 corpus counters. 43 of the 110 items are
-    grandfathered, the rest pass. The fleet seeds these beside the dual
-    escalation tree's own eval, under distinct eval ids.
+    e1 has 5 window metrics and a 34-item tripwire; e4 has 4 window metrics
+    and a 76-item tripwire; e6 has 44 window metrics; e7 has 1 window metric.
+    Item keys average 31 (e1) and 27 (e4) characters, window details 54 to
+    89, and the newest runs carry 17, 30, 3 and 16 corpus counters. 43 of the
+    110 items are grandfathered, the rest pass. The fleet seeds these beside
+    the dual escalation tree's own eval, under distinct eval ids.
 
-    Task 13885 (2026-12-14) regrew two populations for its budget raises: the
-    escalation detail now averages 2,900 characters, the day's peak (live
-    served 1,009,207 bytes, 1,276,034 at the 2026-12-13 peak), and the
-    memory-eval runs per eval are 18, 17, 14 and 17, the trend term having
-    grown about 1.9 KB per daily run (live served 102,250 bytes).
+    The run depths were re-counted live on 2026-12-14 (task 13885),
+    superseding task 10137's 6, 5, 2 and 5: e1 holds 33 metrics runs, e4 31,
+    e6 28 and e7 32, one a day, and the trend term grows about 1.7 KB per
+    run. Live served 102,250 bytes and the fleet serves 88,116: live also
+    holds a link-heal eval (8 metric rows over 24 runs, 8,402 bytes), which
+    the fleet does not seed.
 
     Re-grow this census, rather than loosening a budget, whenever a budget
     raised for real growth would otherwise trip the sweep's slack rule.
@@ -266,7 +272,7 @@ CENSUS = FleetCensus(
             {TaskStatus.DONE: 5951, TaskStatus.CANCELLED: 601},
             files_per_row=5, modules=4704, deps_per_100_rows=63,
             parked=5, skipped=4, pinned=17, recovery_events=1,
-            pending_escalations=19, resolved_escalations=1968,
+            pending_escalations=22, resolved_escalations=1968,
             completed_hours=1555, claimed_terminal=40, merges=600, trains=50, prds=119,
         ),
         RootCensus(
@@ -274,7 +280,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 2526, TaskStatus.DEFERRED: 218, TaskStatus.IN_PROGRESS: 16},
             {TaskStatus.DONE: 6445, TaskStatus.CANCELLED: 786},
             files_per_row=5, modules=4181, deps_per_100_rows=201, parked=4, skipped=4,
-            pending_escalations=20, resolved_escalations=8658,
+            pending_escalations=24, resolved_escalations=8658,
             completed_hours=2123, claimed_terminal=37, merges=600, trains=4, prds=110,
         ),
         RootCensus(
@@ -282,7 +288,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 563, TaskStatus.BLOCKED: 13},
             {TaskStatus.DONE: 1242, TaskStatus.CANCELLED: 106},
             files_per_row=8, modules=1327, deps_per_100_rows=233,
-            pending_escalations=17, resolved_escalations=1380,
+            pending_escalations=6, resolved_escalations=1380,
             completed_hours=529, merges=400, prds=37,
         ),
         RootCensus(
@@ -290,7 +296,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 165, TaskStatus.BLOCKED: 2},
             {TaskStatus.DONE: 1118, TaskStatus.CANCELLED: 146},
             files_per_row=8, modules=380, deps_per_100_rows=296, recovery_events=6,
-            pending_escalations=1, resolved_escalations=633,
+            resolved_escalations=633,
             completed_hours=397, merges=400, prds=23,
         ),
         RootCensus(
@@ -314,7 +320,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 54, TaskStatus.BLOCKED: 3},
             {TaskStatus.DONE: 71, TaskStatus.CANCELLED: 2},
             files_per_row=3, modules=61, deps_per_100_rows=44,
-            pending_escalations=4,
+            pending_escalations=3,
             completed_hours=13, merges=70,
         ),
         RootCensus(
@@ -332,7 +338,7 @@ CENSUS = FleetCensus(
             {TaskStatus.PENDING: 4, TaskStatus.BLOCKED: 3, TaskStatus.DEFERRED: 9},
             {TaskStatus.DONE: 481, TaskStatus.CANCELLED: 13},
             files_per_row=2, modules=28, deps_per_100_rows=206,
-            pending_escalations=4, resolved_escalations=247,
+            pending_escalations=3, resolved_escalations=247,
             completed_hours=238, merges=250,
         ),
         RootCensus(
@@ -352,9 +358,9 @@ CENSUS = FleetCensus(
     skip_events_per_task=10,
     metadata_extra_len=3000,
     escalation=EscalationShape(
-        detail_len=2900, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
+        detail_len=2420, summary_len=150, triage_note_len=250, option_len=110, history_days=30,
     ),
-    reconciliation_escalations=85,
+    reconciliation_escalations=120,
     merge_history_days=196,
     live_queue_depth=5,
     costs=CostShape(
@@ -396,19 +402,19 @@ CENSUS = FleetCensus(
     quality=QualityShape(landings=4512, modules=420, snapshot_diff_chars=470_807),
     memory_evals=(
         MemoryEvalShape(
-            'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=18,
+            'e1-retrieval-fleet', window_metrics=5, tripwire_items=34, runs=33,
             item_key_len=31, detail_len=56, corpus_counts=17,
         ),
         MemoryEvalShape(
-            'e4-staleness-fleet', window_metrics=4, tripwire_items=76, runs=17,
+            'e4-staleness-fleet', window_metrics=4, tripwire_items=76, runs=31,
             item_key_len=27, detail_len=89, corpus_counts=30,
         ),
         MemoryEvalShape(
-            'e6-corpus-health-fleet', window_metrics=44, tripwire_items=0, runs=14,
+            'e6-corpus-health-fleet', window_metrics=44, tripwire_items=0, runs=28,
             item_key_len=0, detail_len=80, corpus_counts=3,
         ),
         MemoryEvalShape(
-            'e7-write-after-miss-fleet', window_metrics=1, tripwire_items=0, runs=17,
+            'e7-write-after-miss-fleet', window_metrics=1, tripwire_items=0, runs=32,
             item_key_len=0, detail_len=54, corpus_counts=16,
         ),
     ),
