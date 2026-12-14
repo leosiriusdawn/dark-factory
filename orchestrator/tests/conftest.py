@@ -323,13 +323,19 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
 #: Guaranteed-absent ORCH_VERIFY_HOSTS_FILE (orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV); fixed like _ABSENT_WARM_LANE_SCRIPT_DIR below.
 _ABSENT_VERIFY_HOSTS_FILE = "/nonexistent/df-verify-hosts.yaml"
 
-#: The roster-locating inputs as the session inherited them, before any test pins them.
-_SESSION_ROSTER_LOCATING_ENV = {
-    name: value for name in ("HOME", "XDG_CONFIG_HOME") if (value := os.environ.get(name)) is not None
-}
+@pytest.fixture(scope="session")
+def _session_roster_locating_env() -> dict[str, str]:
+    """HOME and XDG_CONFIG_HOME as the session holds them before any test pins them.
+
+    Read at session setup, not at import, because DF_TEST_EMPTY_HOME masks both in
+    pytest_configure, after this conftest loads.
+    """
+    return {
+        name: value for name in ("HOME", "XDG_CONFIG_HOME") if (value := os.environ.get(name)) is not None
+    }
 
 
-def _refuse_the_operators_roster_file(monkeypatch) -> None:
+def _refuse_the_operators_roster_file(monkeypatch, session_roster_locating_env: dict[str, str]) -> None:
     """Make any config load that would resolve the session's default roster path fail the test.
 
     The ORCH_VERIFY_HOSTS_FILE pin alone cannot see a test that rebuilds the
@@ -338,7 +344,7 @@ def _refuse_the_operators_roster_file(monkeypatch) -> None:
     from orchestrator.verify_host_roster_file import RosterFileError, roster_file_path
 
     try:
-        operators_roster = roster_file_path(_SESSION_ROSTER_LOCATING_ENV)
+        operators_roster = roster_file_path(session_roster_locating_env)
     except RosterFileError:
         return
 
@@ -355,7 +361,7 @@ def _refuse_the_operators_roster_file(monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_orch_config(monkeypatch, tmp_path):
+def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env):
     """Isolate OrchestratorConfig from the real project tree for every test.
 
     ORCH_CONFIG_PATH is pinned to the canonical top-level
@@ -393,7 +399,7 @@ def _isolate_orch_config(monkeypatch, tmp_path):
     monkeypatch.setenv("ORCH_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCH_VERIFY_RUNNERS", "[]")
     monkeypatch.setenv("ORCH_VERIFY_HOSTS_FILE", _ABSENT_VERIFY_HOSTS_FILE)
-    _refuse_the_operators_roster_file(monkeypatch)
+    _refuse_the_operators_roster_file(monkeypatch, _session_roster_locating_env)
     monkeypatch.setenv("ORCH_VERIFY_HOST_POLICY", "prefer_local")
     monkeypatch.setenv("ORCH_VERIFY_USE_CGROUP_SCOPE", "false")
     monkeypatch.setenv("ORCH_VERIFY_COLD_PREPROVISION_COMMAND", "")
