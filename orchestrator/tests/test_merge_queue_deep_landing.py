@@ -2768,6 +2768,50 @@ async def _adopt_head_only(
     return s
 
 
+@dataclasses.dataclass(frozen=True)
+class _AdoptedWarmHeadLanding:
+    """What :func:`_adopted_warm_head_scene` plus :func:`_adopt_and_land` did,
+    with only the passthrough release-router spy interposed."""
+
+    head_advance_call: tuple[str, str | None, Path | None]
+    head_mc: str
+    post_verify_wt: Path
+    pre_verify_wt: Path
+    threaded_is_dir: bool
+    released: tuple[tuple[Path | None, bool], ...]
+
+
+async def _adopted_warm_head_landing(
+    scratch: Path, mp: pytest.MonkeyPatch,
+) -> _AdoptedWarmHeadLanding:
+    repo = seed_repo(scratch / 'repo', DEEP_SCENE_SEED)
+    await _add_recording_seed_to_repo(repo)
+    s = await _adopted_warm_head_scene(repo, scratch, mp, db_name='delta-warm-head.db')
+    released = _spy_release_or_cleanup(s['worker'], mp)
+    await _adopt_and_land(s)
+    threaded = s['adv'][0][2]
+    return _AdoptedWarmHeadLanding(
+        head_advance_call=tuple(s['adv'][0]),
+        head_mc=s['head_mc'],
+        post_verify_wt=s['post_verify_wt'],
+        pre_verify_wt=s['head_item'].merge_wt,
+        threaded_is_dir=threaded is not None and threaded.is_dir(),
+        released=tuple(released),
+    )
+
+
+@pytest_asyncio.fixture
+async def adopted_warm_head_landing(
+    _within_spawn_budget: SpawnCharge, tmp_path_factory: pytest.TempPathFactory,
+) -> _AdoptedWarmHeadLanding:
+    return _within_spawn_budget.charged(
+        await SHARED_SCENES.get(_adopted_warm_head_landing, tmp_path_factory),
+    )
+
+
+_ADOPTED_WARM_HEAD_LANDING = pytest.mark.xdist_group('adopted-warm-head-landing')
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
 @pytest.mark.usefixtures('_within_spawn_budget')
@@ -2789,8 +2833,9 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
     corpse.
     """
 
+    @_ADOPTED_WARM_HEAD_LANDING
     async def test_advance_main_gets_the_live_post_verify_worktree(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, adopted_warm_head_landing: _AdoptedWarmHeadLanding,
     ) -> None:
         """The cwd threaded into ``advance_main`` must EXIST.
 
@@ -2800,19 +2845,16 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         directory.  A dead handle is therefore not a cosmetic wrong-path — it
         is a landing that cannot retry.
         """
-        s = await _adopted_warm_head_scene(
-            git_repo, tmp_path, monkeypatch, db_name='delta-warm-head.db',
-        )
-        await _adopt_and_land(s)
+        landing = adopted_warm_head_landing
 
-        head_call = s['adv'][0]
-        assert head_call[0] == s['head_mc'], 'staging: first advance is the head'
+        head_call = landing.head_advance_call
+        assert head_call[0] == landing.head_mc, 'staging: first advance is the head'
         threaded = head_call[2]
-        assert threaded == s['post_verify_wt'], (
+        assert threaded == landing.post_verify_wt, (
             f'the adopted head must land from the post-verify lane '
-            f'{s["post_verify_wt"]}, not the pre-verify handle {threaded}'
+            f'{landing.post_verify_wt}, not the pre-verify handle {threaded}'
         )
-        assert threaded is not None and threaded.is_dir(), (
+        assert landing.threaded_is_dir, (
             'advance_main was handed a cwd that does not exist — its retry '
             'loop would raise WorktreeMissing instead of rebasing'
         )
@@ -2835,8 +2877,9 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         )
         assert [offer for offer in offers if offer[0] == s['post_verify_wt']] == [(s['post_verify_wt'], None)]
 
+    @_ADOPTED_WARM_HEAD_LANDING
     async def test_the_release_router_gets_the_warm_lane_not_the_corpse(
-        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        self, adopted_warm_head_landing: _AdoptedWarmHeadLanding,
     ) -> None:
         """Both halves of the routing bug, in one place.
 
@@ -2845,18 +2888,15 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         already removed — while the lane the verify ACTUALLY held never reaches
         the release path at all.
         """
-        s = await _adopted_warm_head_scene(
-            git_repo, tmp_path, monkeypatch, db_name='delta-warm-release.db',
-        )
-        released = _spy_release_or_cleanup(s['worker'], monkeypatch)
-        await _adopt_and_land(s)
+        landing = adopted_warm_head_landing
+        released = list(landing.released)
 
-        assert (s['post_verify_wt'], True) in released, (
-            f'the warm lane {s["post_verify_wt"]} must be released as WARM; '
+        assert (landing.post_verify_wt, True) in released, (
+            f'the warm lane {landing.post_verify_wt} must be released as WARM; '
             f'the release router only ever saw {released}'
         )
         assert not any(
-            wt == s['head_item'].merge_wt for wt, _ in released
+            wt == landing.pre_verify_wt for wt, _ in released
         ), (
             'the deregistered pre-verify ephemeral must not be handed to the '
             f'release router at all; saw {released}'
