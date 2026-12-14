@@ -9,7 +9,10 @@ merge phase without planning (plans/one-merge-request-per-task-prd.md D18 and it
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -18,17 +21,22 @@ from _rejoin_workflow_rig import RejoinWorkflowRig, git
 from shared.merge_rejoin_record import (
     MERGE_REJOIN_METADATA_KEY,
     MergeRejoinRecord,
+    RecordedVerifyFailure,
     RejoinKind,
     RejoinStamp,
 )
 
 from orchestrator.config import GitConfig
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.main_health_fix_owner import verify_failure_key
 from orchestrator.merge_lane import MergeBlockCategory, MergeOutcome
-from orchestrator.merge_rejoin import FallThroughCause, RejoinStep
+from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_rejoin import FallThroughCause, RejoinStep, recorded_verify_failure
 from orchestrator.recovered_merge_owner import rejoin_kind
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.workflow import WorkflowOutcome
+from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
@@ -81,22 +89,23 @@ class MovedMainScene:
         git(self.repo, 'worktree', 'remove', '--force', str(self.worktree))
         git(self.repo, 'branch', '-D', f'task/{TASK_ID}')
 
-    def rig(self) -> RejoinWorkflowRig:
+    def rig(self, steward_factory: type | None = None) -> RejoinWorkflowRig:
         self.rejoin = RejoinWorkflowRig(
             worktree=self.worktree, project_root=self.repo,
             escalations_dir=self.tmp_path / 'escalations', monkeypatch=self.monkeypatch,
-            task_files=[FILE], task_id=TASK_ID, git_ops=self.git_ops,
+            task_files=[FILE], task_id=TASK_ID, git_ops=self.git_ops, steward_factory=steward_factory,
         )
         return self.rejoin
 
     def stamped(
         self, kind: RejoinKind = RejoinKind.CONTENT_CONFLICT, *, tip_recorded: bool = True,
-        reason: str = 'rebase conflict in pkg/mod.py', with_plan: bool = True,
+        reason: str = 'rebase conflict in pkg/mod.py', verify_failure: RecordedVerifyFailure | None = None,
+        with_plan: bool = True,
     ) -> MergeRejoinRecord:
         stamp = RejoinStamp(
             request_id=REQUEST_ID, outcome_kind=kind, reason=reason,
             tip=self.tip if tip_recorded else None,
-            stamped_at='2026-12-13T10:00:00+00:00', files=(FILE,),
+            stamped_at='2026-12-13T10:00:00+00:00', files=(FILE,), verify_failure=verify_failure,
         )
         record = MergeRejoinRecord(count=1, stamp=stamp)
         rig = self.rejoin
@@ -243,3 +252,186 @@ async def test_a_rejoin_that_fell_through_never_skips_planning_at_a_later_start(
     rig.merge_and_finalise.assert_not_called()
     assert rig.rejoin_events() == []
     assert git(scene.worktree, 'cherry', 'HEAD', scene.tip) == f'- {scene.tip}'
+
+
+def _red_verify(disposition: MergeFailureDisposition = MergeFailureDisposition.BRANCH_BUG) -> MergeOutcome:
+    """A task-fault red merge verify, as merge_lane/verify_failure_outcome.py builds one."""
+    return MergeOutcome(
+        'blocked',
+        reason='Post-merge verification failed: 1 test red\n\nFAILED tests/a.py::t - assert 1 == 2',
+        failure_category='pytest',
+        failure_cause_hint='tests/a.py::t',
+        disposition=disposition,
+        block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+    )
+
+
+@dataclass(frozen=True)
+class HandedEscalation:
+    summary: str
+    detail: str
+    category: str
+    verify_failure: Any
+    suggested_action: str
+
+
+@dataclass
+class StewardLog:
+    """What each steward start was handed, and how many merge requests had been submitted by then."""
+
+    handed: list[list[HandedEscalation]] = field(default_factory=list)
+    requests_at_hand_over: list[int] = field(default_factory=list)
+    reviews_at_hand_over: list[dict] = field(default_factory=list)
+
+
+def repairing_steward(scene: MovedMainScene, log: StewardLog) -> type:
+    """A steward that records the level-0 escalations it is handed, commits a repair, and resolves them."""
+
+    class _RepairingSteward:
+        def __init__(self, worktree: Path, _config_dir: Any) -> None:
+            self._worktree = Path(worktree)
+            self._outcome_channel: Any = None
+
+        def set_outcome_channel(self, channel: Any) -> None:
+            self._outcome_channel = channel
+
+        def set_wip_probe(self, _probe: Any) -> None:
+            pass
+
+        async def start(self) -> None:
+            rig = scene.rejoin
+            pending = rig.escalations.get_by_task(TASK_ID, status='pending', level=0)
+            log.handed.append([
+                HandedEscalation(e.summary, e.detail, e.category, e.verify_failure, e.suggested_action)
+                for e in pending
+            ])
+            log.requests_at_hand_over.append(len(rig.requests))
+            log.reviews_at_hand_over.append(
+                json.loads(rig.artifacts.artifact_path('reviews/merge.json').read_text()),
+            )
+            _commit(self._worktree, 'repair.txt', 'repaired\n', 'steward: repair the red merge verify')
+            for esc in pending:
+                rig.escalations.resolve(esc.id, 'repaired the red verify', resolved_by='fake-steward')
+                self._outcome_channel.put_nowait(PublishedStewardOutcome(
+                    esc.id, StewardResolved(resolution_text='repaired the red verify'),
+                ))
+
+        async def stop(self) -> None:
+            pass
+
+    return _RepairingSteward
+
+
+@dataclass
+class RedVerifyRun:
+    rig: RejoinWorkflowRig
+    log: StewardLog
+    outcome: WorkflowOutcome
+
+    def merge_blocked(self) -> list[dict]:
+        return [
+            call.kwargs['data'] for call in self.rig.event_store.emit.call_args_list
+            if call.args == (EventType.merge_blocked,)
+        ]
+
+    def level_one(self) -> list[HandedEscalation]:
+        return [
+            HandedEscalation(e.summary, e.detail, e.category, e.verify_failure, e.suggested_action)
+            for e in self.rig.escalations.get_by_task(TASK_ID, status='pending', level=1)
+        ]
+
+
+async def _red_verify_rejoin(scene: MovedMainScene, red: MergeOutcome) -> RedVerifyRun:
+    """A start over the stamp RecoveredMergeOwner writes for *red*."""
+    log = StewardLog()
+    rig = scene.rig(steward_factory=repairing_steward(scene, log))
+    rig.wf.config.max_merge_retries = 2
+    scene.stamped(
+        RejoinKind.RED_VERIFY, reason=red.reason,
+        verify_failure=recorded_verify_failure(red, RejoinKind.RED_VERIFY),
+    )
+    return RedVerifyRun(rig, log, await rig.run())
+
+
+async def _red_verify_live(scene: MovedMainScene, red: MergeOutcome) -> RedVerifyRun:
+    """A start that is not a rejoin enters its merge phase (the merge-retry fast path) and its request comes back *red*."""
+    log = StewardLog()
+    rig = scene.rig(steward_factory=repairing_steward(scene, log))
+    rig.wf.config.max_merge_retries = 2
+    rig.answers.append(red)
+    rig.wf.task['metadata'] = {
+        'files': [FILE],
+        'merge_retry_pending': {
+            'branch_head': scene.tip, 'base_sha': 'x', 'resolved_at': '2026-12-01T00:00:00+00:00',
+        },
+    }
+    rig.artifacts.write_plan({'task_id': TASK_ID, 'title': 'T', 'files': [FILE], 'steps': []})
+    return RedVerifyRun(rig, log, await rig.run())
+
+
+@pytest.mark.parametrize('main_move', MAIN_MOVES)
+async def test_a_red_verify_rejoin_is_repaired_before_its_one_merge_request(
+    scene: MovedMainScene, main_move: str,
+) -> None:
+    scene.move_main(main_move)
+
+    run = await _red_verify_rejoin(scene, _red_verify())
+
+    assert run.rig.rejoin_events() == [_event(RejoinStep.REPAIR_THEN_MERGE, kind=RejoinKind.RED_VERIFY)]
+    assert [len(handed) for handed in run.log.handed] == [1]
+    assert run.log.requests_at_hand_over == [0]
+    assert [request.task_files for request in run.rig.requests] == [[FILE]]
+    assert run.outcome == WorkflowOutcome.DONE
+    run.rig.plan.assert_not_called()
+
+
+async def test_the_rejoin_hands_its_repairer_what_the_live_path_hands_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rejoin_scene = MovedMainScene(tmp_path / 'rejoin', monkeypatch)
+    await rejoin_scene.submitted_work()
+    live_scene = MovedMainScene(tmp_path / 'live', monkeypatch)
+    await live_scene.submitted_work()
+    red = _red_verify()
+
+    rejoined = await _red_verify_rejoin(rejoin_scene, red)
+    live = await _red_verify_live(live_scene, red)
+
+    assert live.rig.rejoin_events() == []
+    assert (live.log.requests_at_hand_over, rejoined.log.requests_at_hand_over) == ([1], [0])
+    [[handed]] = live.log.handed
+    assert handed.category == 'post_merge_verify'
+    assert handed.suggested_action == 'investigate_and_retry'
+    assert handed.verify_failure == verify_failure_key(red.failure_category, red.failure_cause_hint)
+    assert handed.detail == red.reason
+    assert rejoined.log.handed == live.log.handed
+    [review] = live.log.reviews_at_hand_over
+    assert [(i['category'], i['description']) for i in review['issues']] == [('post_merge_verify', red.reason)]
+    assert rejoined.log.reviews_at_hand_over == live.log.reviews_at_hand_over
+    assert len(live.merge_blocked()) == 1
+    assert rejoined.merge_blocked() == live.merge_blocked()
+    assert (live.outcome, rejoined.outcome) == (WorkflowOutcome.DONE, WorkflowOutcome.DONE)
+
+
+async def test_an_integration_skew_rejoin_goes_to_the_live_paths_human_without_a_merge_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rejoin_scene = MovedMainScene(tmp_path / 'rejoin', monkeypatch)
+    await rejoin_scene.submitted_work()
+    rejoin_scene.move_main('moved_disjoint')
+    live_scene = MovedMainScene(tmp_path / 'live', monkeypatch)
+    await live_scene.submitted_work()
+    skew = _red_verify(MergeFailureDisposition.INTEGRATION_SKEW)
+
+    rejoined = await _red_verify_rejoin(rejoin_scene, skew)
+    live = await _red_verify_live(live_scene, skew)
+
+    assert rejoined.rig.requests == []
+    assert rejoined.log.handed == []
+    [human] = rejoined.level_one()
+    [live_human] = live.level_one()
+    assert human.category == 'integration_skew'
+    # Each detail ends in its own repo's durable refs (branch base sha), which two scenes never share.
+    assert human.detail.startswith(skew.reason) and live_human.detail.startswith(skew.reason)
+    assert replace(human, detail='') == replace(live_human, detail='')
+    assert (live.outcome, rejoined.outcome) == (WorkflowOutcome.BLOCKED, WorkflowOutcome.BLOCKED)

@@ -1,9 +1,9 @@
 """A TaskWorkflow rigged to ``run()`` over a task row that may carry a ``merge_rejoin`` stamp.
 
-The worktree is real; planning is recorded rather than run, and a merge request
-reaching the queue is answered ``done``. Shared by the workflow-entry tests and
-the restart-rejoin boundary tests, so both drive the dispatched workflow's
-public ``run()``.
+The worktree is real; planning is recorded rather than run, and each merge
+request reaching the queue is answered with the next of ``answers``, else
+``done``. Shared by the workflow-entry tests and the restart-rejoin boundary
+tests, so both drive the dispatched workflow's public ``run()``.
 
 Given a real ``GitOps`` (``git_ops=``), the start runs the real
 ``GitOps.create_worktree`` reuse path, which rebases the task branch onto main,
@@ -28,7 +28,7 @@ from escalation.queue import EscalationQueue
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import GitConfig
+from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.workflow import WorkflowOutcome
@@ -53,9 +53,11 @@ class RejoinWorkflowRig:
         self, *, worktree: Path, project_root: Path, escalations_dir: Path,
         monkeypatch: pytest.MonkeyPatch, task_files: list[str],
         task_id: str = '50', is_ancestor: IsAncestor | None = None,
-        git_ops: GitOps | None = None,
+        git_ops: GitOps | None = None, steward_factory: type | None = None,
     ) -> None:
         self.worktree = worktree
+        self.steward_factory = steward_factory
+        self.answers: list[Any] = []
         self.project_root = project_root
         self.escalations_dir = escalations_dir
         self.monkeypatch = monkeypatch
@@ -75,7 +77,7 @@ class RejoinWorkflowRig:
     def _dispatch(self) -> None:
         self.f: _Fixture = _make(
             worktree=self.worktree, project_root=self.project_root,
-            task_id=self.task_id, branch_on_main=False,
+            task_id=self.task_id, branch_on_main=False, steward_factory=self.steward_factory,
         )
         wf = self.f.wf
         wf.worktree = None
@@ -95,6 +97,7 @@ class RejoinWorkflowRig:
         wf.config.unblock_auto.enabled = False
         wf.config.max_merge_retries = 1
         wf.config.max_pre_merge_retries = 1
+        wf.config.max_consecutive_merge_thrash = OrchestratorConfig.model_fields['max_consecutive_merge_thrash'].default
         wf.config.merge_train_former_enabled = False
         wf.config.timeouts.steward = 0.1
         wf.config.steward_completion_timeout = 0.1
@@ -134,13 +137,15 @@ class RejoinWorkflowRig:
 
     async def run(self) -> WorkflowOutcome:
         async def _merge_worker() -> None:
-            req = await self.merge_queue.get()
-            self.writes_before_submit = list(self.f.update_task.call_args_list)
-            self.requests.append(req)
-            req.result.set_result(SimpleNamespace(
-                status='done', merge_sha=self._landed(req),
-                superseded_by=None, reason='', landed_via_chain=None, vouched_by=None,
-            ))
+            while True:
+                req = await self.merge_queue.get()
+                if not self.requests:
+                    self.writes_before_submit = list(self.f.update_task.call_args_list)
+                self.requests.append(req)
+                req.result.set_result(self.answers.pop(0) if self.answers else SimpleNamespace(
+                    status='done', merge_sha=self._landed(req),
+                    superseded_by=None, reason='', landed_via_chain=None, vouched_by=None,
+                ))
 
         worker = asyncio.create_task(_merge_worker())
         try:
