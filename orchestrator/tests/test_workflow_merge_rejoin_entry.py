@@ -160,7 +160,7 @@ class TestAStampWithoutItsWorkFallsThroughToTheFullPipeline:
         pytest.param({'plan_files': None}, FallThroughCause.NO_PLAN, id='no_plan'),
         pytest.param({'plan_files': []}, FallThroughCause.PLAN_HAS_NO_FILES,
                      id='plan_has_no_files'),
-        pytest.param({'tip': NO_TIP}, FallThroughCause.WORK_MISSING, id='no_tip'),
+        pytest.param({'tip': NO_TIP}, FallThroughCause.TIP_UNRECORDED, id='no_tip'),
         pytest.param({'tip': 'orphaned'}, FallThroughCause.WORK_MISSING,
                      id='tip_not_in_head'),
     ])

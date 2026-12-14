@@ -4582,17 +4582,16 @@ class TaskWorkflow:
     async def _rejoin_fall_through_cause(
         self, stamp: RejoinStamp, plan: dict,
     ) -> FallThroughCause | None:
-        if stamp.tip is None or not await self._worktree_contains(stamp.tip):
+        assert self.worktree is not None
+        if stamp.tip is None:
+            return FallThroughCause.TIP_UNRECORDED
+        if not await self.git_ops.head_carries_changes_of(self.worktree, stamp.tip):
             return FallThroughCause.WORK_MISSING
         if not plan:
             return FallThroughCause.NO_PLAN
         if not plan.get('files'):
             return FallThroughCause.PLAN_HAS_NO_FILES
         return None
-
-    async def _worktree_contains(self, commit: str) -> bool:
-        head = await self._get_head_commit()
-        return bool(head) and await self.git_ops.is_ancestor(commit, head)
 
     async def _consume_rejoin_stamp(self, record: MergeRejoinRecord) -> bool:
         """Clear the stamp and keep the count; True only when the write landed, which memory follows."""

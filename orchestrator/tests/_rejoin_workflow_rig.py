@@ -28,6 +28,7 @@ from escalation.queue import EscalationQueue
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
 
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.config import GitConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.workflow import WorkflowOutcome
@@ -104,6 +105,7 @@ class RejoinWorkflowRig:
         if self.real_git_ops is None:
             wf.git_ops.is_ancestor = AsyncMock(side_effect=self._is_ancestor)
             wf.git_ops.rebase_onto_main = AsyncMock(return_value=False)
+            wf.git_ops.head_carries_changes_of = GitOps(GitConfig(), self.worktree).head_carries_changes_of
         wf.git_ops.merge_tree_conflicts = AsyncMock(
             return_value=SimpleNamespace(clean=True, conflicted_paths=[]),
         )
