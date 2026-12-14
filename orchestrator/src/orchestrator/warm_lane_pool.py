@@ -259,13 +259,19 @@ class WarmLanePool:
         calls never receive the same lane.  Callers pass the lanes they
         already tried as *exclude*, so a retry never re-draws them.
         """
-        skipped = frozenset(exclude)
         async with self._lock:
-            for lane, state in self._lanes.items():
-                if state == LaneState.FREE and lane not in skipped:
-                    self._lanes[lane] = LaneState.ASSIGNED
-                    return lane
-            return None
+            lane = self._first_free(frozenset(exclude))
+            if lane is not None:
+                self._lanes[lane] = LaneState.ASSIGNED
+            return lane
+
+    def _first_free(self, skipped: frozenset[Path]) -> Path | None:
+        """The lowest-numbered FREE lane not in *skipped*, or None."""
+        return next(
+            (lane for lane, state in self._lanes.items()
+             if state == LaneState.FREE and lane not in skipped),
+            None,
+        )
 
     def _match_lane(self, path: Path) -> Path | None:
         """Return the registered lane key matching *path*, or None.
@@ -536,6 +542,14 @@ class WarmLanePool:
     def is_assigned(self, lane: Path) -> bool:
         """Return True if the pool currently holds *lane* for an assignment."""
         return self.state(lane) is LaneState.ASSIGNED
+
+    def has_free_lane(self, exclude: Collection[Path] = ()) -> bool:
+        """Whether ``try_acquire(exclude)`` would draw a lane now; assigns none.
+
+        No lock is needed: the read has no ``await`` point, so no acquire or
+        release coroutine can interleave with it on the single event loop.
+        """
+        return self._first_free(frozenset(exclude)) is not None
 
     def assignment_for(self, branch_name: str) -> Path | None:
         """Return the lane path currently assigned to *branch_name*, or None."""
