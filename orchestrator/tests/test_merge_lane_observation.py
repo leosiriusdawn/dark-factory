@@ -455,6 +455,9 @@ class TestSkippedAndCapture:
         assert capture.verdict_of(MergeOutcome('blocked', reason='red'), host='h') is None
 
 
+_SINGLE = ChainBuild(reserved=1, built=1, truncated_reason=None)
+
+
 class TestObservationData:
     def test_the_row_carries_the_tree_and_the_facts(self) -> None:
         tree = tested_tree.TestedTree(
@@ -464,12 +467,13 @@ class TestObservationData:
 
         data = merge_observation_data(
             observation_id='obs-1', request_id='req-1', merge_commit='m1', tree=tree, facts=facts,
-            rule_plan=None,
+            rule_plan=None, chain_build=_SINGLE,
         )
 
         assert data == {
             'observation_id': 'obs-1', 'request_id': 'req-1', 'merge_commit': 'm1',
             'tree': tree.to_wire(), 'facts': facts.to_event_data(), 'rule_plan': None,
+            'chain_build': {'reserved': 1, 'built': 1, 'truncated_reason': None},
         }
         assert VerdictFacts.from_event_data(data['facts']) == facts
 
@@ -481,7 +485,7 @@ class TestObservationData:
 
         data = merge_observation_data(
             observation_id='obs-1', request_id='req-1', merge_commit='m1', tree=None,
-            facts=skipped_facts(host='h'), rule_plan=plan,
+            facts=skipped_facts(host='h'), rule_plan=plan, chain_build=_SINGLE,
         )
 
         assert data['rule_plan'] == plan.to_wire()
@@ -491,7 +495,7 @@ class TestObservationData:
 
         data = merge_observation_data(
             observation_id='obs-2', request_id='req-2', merge_commit='m2', tree=None, facts=facts,
-            rule_plan=None,
+            rule_plan=None, chain_build=_SINGLE,
         )
 
         assert data['tree'] is None

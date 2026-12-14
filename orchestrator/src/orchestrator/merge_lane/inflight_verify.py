@@ -46,7 +46,7 @@ from orchestrator.merge_lane.liveness import (
     release_chain_build_lane,
 )
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
-from orchestrator.merge_lane.observation import VerdictCapture, write_merge_observation
+from orchestrator.merge_lane.observation import ChainBuild, VerdictCapture, write_merge_observation
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.shadow import (
@@ -605,6 +605,7 @@ class InflightVerifyRun:
                     tree=entry.tree if entry is not None else None,
                     facts=facts,
                     rule_plan=entry.rule_plan if entry is not None else None,
+                    chain_build=ChainBuild.of(entry.chain_plan if entry is not None else None, self._chain),
                 )
         return facts, observation_id
 

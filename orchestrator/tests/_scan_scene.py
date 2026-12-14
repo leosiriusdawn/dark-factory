@@ -32,7 +32,7 @@ from orchestrator.event_store import EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeRun
-from orchestrator.merge_lane.observation import write_merge_observation
+from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
 from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
@@ -168,4 +168,5 @@ def seed_scanned_trees(scene: RestartScene, *, trees: int, tree_secs: float, ver
     passed = VerdictFacts(evidence=Evidence.PASS, no_evidence=None, failing=None, duration_secs=verify_secs, host='local')
     write_merge_observation(
         store, task_id='earlier', request_id='earlier-1', merge_commit='m1', tree=None, facts=passed, rule_plan=None,
+        chain_build=ChainBuild(reserved=1, built=1, truncated_reason=None),
     )

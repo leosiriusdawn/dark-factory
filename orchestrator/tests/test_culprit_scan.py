@@ -54,7 +54,7 @@ from orchestrator.merge_lane.culprit_scan import (
     TreeProblem,
     TreeRun,
 )
-from orchestrator.merge_lane.observation import write_merge_observation
+from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
 from orchestrator.merge_lane.tested_tree import TreeMember
 from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit
 
@@ -522,9 +522,11 @@ def _red(*checks: Check, blocker: ScanBlocker | None = None) -> VerdictFacts:
 
 def _observe(root: Path, tree: tested_tree.TestedTree, facts: VerdictFacts) -> str:
     store = EventStore(runs_db(root), run_id='culprit-scan-test')
+    size = len(tree.own_members)
     observation_id = write_merge_observation(
         store, task_id=tree.owner.task_id, request_id=tree.owner.request_id,
         merge_commit=tree.verified_commit, tree=tree, facts=facts, rule_plan=None,
+        chain_build=ChainBuild(reserved=size, built=size, truncated_reason=None),
     )
     assert observation_id is not None
     return observation_id

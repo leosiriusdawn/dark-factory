@@ -5,31 +5,42 @@ result into the shared wire value ``shared/merge_evidence.py::VerdictFacts``:
 total and pure, and holding no lane state. The verify hands those facts to a
 per-dispatch ``VerdictSink``; on the lane that sink is a ``VerdictCapture``,
 which keeps the one verdict it was handed until the lane takes the verdict.
-``merge_observation_data`` is the single constructor of the row's data, and
-``write_merge_observation`` writes the row.
+``merge_observation_data`` is the single constructor of the row's data,
+``write_merge_observation`` writes the row, and ``read_merge_observation`` is
+its one reader.
 """
 
 from __future__ import annotations
 
+import typing
 import uuid
 from collections.abc import Callable, Iterator
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 from shared.merge_evidence import (
     Check,
     CheckKind,
     Evidence,
     FailingChecks,
+    MergeEvidenceDecodeError,
+    MergeEvidenceViolation,
     NoEvidence,
     ScanBlocker,
     VerdictFacts,
 )
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_lane import wire
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.culprit_scan import LEG_OF_CHECK_KIND
-from orchestrator.merge_lane.tested_tree import TestedTree
-from orchestrator.merge_lane.types import MergeOutcome
+from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
+from orchestrator.merge_lane.types import (
+    ChainPlan,
+    ChainResult,
+    ChainTruncationReason,
+    MergeOutcome,
+)
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
 from orchestrator.verify import VerifyResult, _extract_failing_test_ids
 from orchestrator.verify_evidence import (
@@ -43,14 +54,20 @@ from orchestrator.verify_evidence import (
 from orchestrator.verify_runner import is_unscoped_gate_failure
 
 __all__ = [
+    'ChainBuild',
+    'ChainBuildViolation',
+    'MergeObservationRecord',
     'VerdictCapture',
     'VerdictDeliveredTwice',
     'VerdictSink',
     'merge_observation_data',
+    'read_merge_observation',
     'skipped_facts',
     'verdict_facts',
     'write_merge_observation',
 ]
+
+_T = TypeVar('_T')
 
 #: Takes one verify's facts and the final result they were read from; set per dispatch.
 VerdictSink = Callable[[VerdictFacts, VerifyResult], None]
@@ -195,6 +212,59 @@ class VerdictCapture:
         return None
 
 
+class ChainBuildViolation(ValueError):
+    """A chain build that merged none, or more than were reserved; the message names the counts."""
+
+
+_TRUNCATION_REASONS: frozenset[str] = frozenset(typing.get_args(ChainTruncationReason))
+
+
+@dataclass(frozen=True)
+class ChainBuild:
+    """How many requests a dispatch reserved for its batch, how many its build merged, and why it stopped short.
+
+    Both counts include the owner. ``truncated_reason`` is the build's, None
+    when the build was whole or no chain was built.
+    """
+
+    reserved: int
+    built: int
+    truncated_reason: ChainTruncationReason | None
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.built <= self.reserved:
+            raise ChainBuildViolation(
+                f'built_within_reserved: a build merges 1 to reserved requests '
+                f'(reserved={self.reserved}, built={self.built})'
+            )
+
+    @classmethod
+    def of(cls, plan: ChainPlan | None, chain: ChainResult | None) -> ChainBuild:
+        """The build of a dispatch that reserved *plan* and built *chain*; a chain with no plan reserved what it built."""
+        built = 1 if chain is None else 1 + len(chain.links)
+        reserved = 1 if plan is None else plan.depth
+        return cls(
+            reserved=max(reserved, built), built=built,
+            truncated_reason=None if chain is None else chain.truncated_reason,
+        )
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'reserved': self.reserved, 'built': self.built, 'truncated_reason': self.truncated_reason}
+
+    @classmethod
+    def from_wire(cls, data: object, at: str) -> ChainBuild:
+        """The build ``to_wire`` wrote, read at *at*; ``MergeEvidenceDecodeError`` names a bad field."""
+        row = wire.mapping(data, at)
+        reason = wire.field(row, at, 'truncated_reason', str, optional=True)
+        if reason is not None and reason not in _TRUNCATION_REASONS:
+            raise MergeEvidenceDecodeError(wire.path(at, 'truncated_reason'), reason, 'not a chain truncation reason')
+        reserved, built = wire.field(row, at, 'reserved', int), wire.field(row, at, 'built', int)
+        try:
+            return cls(reserved=reserved, built=built, truncated_reason=reason)
+        except ChainBuildViolation as exc:
+            raise MergeEvidenceDecodeError(at, None, str(exc)) from None
+
+
 def merge_observation_data(
     *,
     observation_id: str,
@@ -203,6 +273,7 @@ def merge_observation_data(
     tree: TestedTree | None,
     facts: VerdictFacts,
     rule_plan: RulePlan | None,
+    chain_build: ChainBuild,
 ) -> dict[str, Any]:
     """The data of one ``merge_observation`` row: the verdict of *request_id*'s verify of *merge_commit*.
 
@@ -215,7 +286,48 @@ def merge_observation_data(
         'tree': None if tree is None else tree.to_wire(),
         'facts': facts.to_event_data(),
         'rule_plan': None if rule_plan is None else rule_plan.to_wire(),
+        'chain_build': chain_build.to_wire(),
     }
+
+
+@dataclass(frozen=True)
+class MergeObservationRecord:
+    """A ``merge_observation`` row read back; ``chain_build`` is None on a row written before it was recorded."""
+
+    observation_id: str
+    request_id: str
+    merge_commit: str
+    tree: TestedTree | None
+    facts: VerdictFacts
+    rule_plan: RulePlan | None
+    chain_build: ChainBuild | None
+
+
+def _nested(at: str, decode: Callable[[], _T]) -> _T:
+    """*decode*'s value, with a bad field reported by its path from the row and a broken invariant at *at*."""
+    try:
+        return decode()
+    except MergeEvidenceDecodeError as exc:
+        raise MergeEvidenceDecodeError(wire.path(at, exc.field), exc.value, str(exc)) from None
+    except (MergeEvidenceViolation, TestedTreeViolation) as exc:
+        raise MergeEvidenceDecodeError(at, None, str(exc)) from None
+
+
+def read_merge_observation(data: object) -> MergeObservationRecord:
+    """One ``merge_observation`` row, as ``merge_observation_data`` wrote it; ``MergeEvidenceDecodeError`` names a bad field."""
+    row = wire.mapping(data, '')
+    tree = wire.field(row, '', 'tree', dict, optional=True)
+    plan = wire.field(row, '', 'rule_plan', dict, optional=True)
+    facts = wire.field(row, '', 'facts', dict)
+    return MergeObservationRecord(
+        observation_id=wire.field(row, '', 'observation_id', str),
+        request_id=wire.field(row, '', 'request_id', str),
+        merge_commit=wire.field(row, '', 'merge_commit', str),
+        tree=None if tree is None else _nested('tree', lambda: TestedTree.from_wire(tree)),
+        facts=_nested('facts', lambda: VerdictFacts.from_event_data(facts)),
+        rule_plan=None if plan is None else RulePlan.from_wire(plan, 'rule_plan'),
+        chain_build=ChainBuild.from_wire(row['chain_build'], 'chain_build') if 'chain_build' in row else None,
+    )
 
 
 def write_merge_observation(
@@ -227,6 +339,7 @@ def write_merge_observation(
     tree: TestedTree | None,
     facts: VerdictFacts,
     rule_plan: RulePlan | None,
+    chain_build: ChainBuild,
 ) -> str | None:
     """Write one ``merge_observation`` row keyed on *task_id*, the owner; its observation id, or None with no store."""
     if event_store is None:
@@ -242,6 +355,7 @@ def write_merge_observation(
             tree=tree,
             facts=facts,
             rule_plan=rule_plan,
+            chain_build=chain_build,
         ),
     )
     return observation_id
