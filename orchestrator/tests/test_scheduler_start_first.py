@@ -26,6 +26,7 @@ from shared.testing_reserve import (
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
+from orchestrator.main_health_fix_owner import SIGNATURE_KEY
 from orchestrator.module_charter import derive_modules
 from orchestrator.overrides import OverrideStore
 from orchestrator.pause_policy import PauseClass
@@ -52,7 +53,7 @@ def _row(
 
 
 def _fix_row(tid: str, files: list[str] | None = None) -> dict:
-    return _row(tid, 'low', files=files, metadata={'main_health_signature': f'sig-{tid}'})
+    return _row(tid, 'low', files=files, metadata={SIGNATURE_KEY: f'sig-{tid}'})
 
 
 class _Rig(NamedTuple):
@@ -285,6 +286,33 @@ class TestWhoIsNotAMember:
         [tick] = rig.store.fetch_events_by_type('scheduler_tick')
         assert tick['data']['terminal_phase'] == 'select_start_first'
 
+    async def test_an_owner_pin_of_a_task_that_is_not_a_fix_is_not_a_member(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = _rig(tmp_path, [_row('30'), _row('90')])
+        rig.pin_fix('30', reserve_now=False)
+        rig.member('90', _T0)
+        rig.scheduler.finish_startup()
+
+        assert await rig.start() == '90'
+
+        [tick] = rig.store.fetch_events_by_type('scheduler_tick')
+        assert tick['data']['terminal_phase'] == 'select_start_first'
+
+
+class TestARestrictedScopeSkipsThePhase:
+    async def test_a_main_health_fix_scoped_tick_starts_the_fix_from_the_scored_phase(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = _rig(tmp_path, [_fix_row('30')])
+        rig.pin_fix('30')
+        rig.scheduler.finish_startup()
+
+        assert await rig.start(DispatchScope.MAIN_HEALTH_FIX) == '30'
+
+        [tick] = rig.store.fetch_events_by_type('scheduler_tick')
+        assert tick['data']['terminal_phase'] == 'select_scored'
+
 
 class TestAMemberThatCannotStartIsPassedOver:
     async def test_a_head_refused_its_locks_is_passed_over(self, tmp_path: Path) -> None:
@@ -331,7 +359,7 @@ class TestEveryGateStillApplies:
     ) -> None:
         rig = _rig(
             tmp_path,
-            [_row('90'), _row('91'), _row('30', 'low', metadata={'main_health_signature': 'sig-1'})],
+            [_row('90'), _row('91'), _row('30', 'low', metadata={SIGNATURE_KEY: 'sig-1'})],
             psi=PsiAdmissionConfig(enabled=True, cpu_some_avg10=85.0, min_inflight_floor=1),
         )
         rig.scheduler._read_psi_sample = _saturated
@@ -383,8 +411,8 @@ class TestEveryGateStillApplies:
 
     async def test_a_main_health_fix_scoped_pass_skips_the_members(self, tmp_path: Path) -> None:
         rig = _rig(tmp_path, [
-            _row('90', 'low', metadata={'main_health_signature': 'sig-1'}),
-            _row('30', 'critical', metadata={'main_health_signature': 'sig-2'}),
+            _row('90', 'low', metadata={SIGNATURE_KEY: 'sig-1'}),
+            _row('30', 'critical', metadata={SIGNATURE_KEY: 'sig-2'}),
         ])
         held = rig.member('90', _T0)
         rig.scheduler.finish_startup()
