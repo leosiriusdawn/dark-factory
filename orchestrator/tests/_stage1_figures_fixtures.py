@@ -2,8 +2,8 @@
 
 A repository is a main checkout with one linked lane, so every commit made on main is readable
 from the lane tree. runs.db is created through the real EventStore schema and given merge_verify
-rows at chosen times. Observed passes, with or without a second run, and plain passes go into an
-ObservationStore through its own writers. Imports no test module.
+rows at chosen times, each with an optional `schedule` block. Observed passes, with or without a
+second run, and plain passes go into an ObservationStore through its own writers. Imports no test module.
 """
 from __future__ import annotations
 
@@ -74,6 +74,14 @@ class MergeVerifyRow:
     merge_sha: str | None
     passed: bool = True
     task_id: str | None = None
+    schedule: Mapping[str, object] | None = None
+
+
+def _merge_verify_data(row: MergeVerifyRow) -> str:
+    data: dict[str, object] = {'merge_sha': row.merge_sha, 'passed': row.passed}
+    if row.schedule is not None:
+        data['schedule'] = dict(row.schedule)
+    return json.dumps(data)
 
 
 def write_merge_verifies(runs_db: Path, rows: Sequence[MergeVerifyRow]) -> None:
@@ -89,7 +97,7 @@ def write_merge_verifies(runs_db: Path, rows: Sequence[MergeVerifyRow]) -> None:
                     'fixture',
                     row.task_id,
                     EventType.merge_verify.value,
-                    json.dumps({'merge_sha': row.merge_sha, 'passed': row.passed}),
+                    _merge_verify_data(row),
                 )
                 for row in rows
             ],

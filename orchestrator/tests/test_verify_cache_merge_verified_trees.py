@@ -6,13 +6,18 @@ import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from _stage1_figures_fixtures import MergeVerifyRow, write_merge_verifies
 
+from orchestrator.merge_test_schedule.run_reason_code import RUN_REASONS_FIELD
 from orchestrator.verify_cache.merge_verified_trees import (
     EventsUnreadable,
+    MalformedScheduleBlock,
     MergeVerifies,
     MergeVerify,
     NoEvents,
+    NoScheduleBlock,
+    ScheduleRunReasons,
     read_merge_verifies,
 )
 
@@ -68,6 +73,60 @@ class TestRead:
 
         assert isinstance(found, MergeVerifies)
         assert [verify.merge_sha for verify in found.verifies] == [None, None, None]
+
+
+def _read_one(db: Path, schedule: dict[str, object] | None) -> MergeVerify:
+    write_merge_verifies(db, [MergeVerifyRow(_T0, 'a' * 40, schedule=schedule)])
+    found = read_merge_verifies(db, _T0)
+    assert isinstance(found, MergeVerifies)
+    (verify,) = found.verifies
+    return verify
+
+
+class TestScheduleBlock:
+    @pytest.mark.parametrize('schedule', [None, {'enumeration_digest': 'd' * 64}], ids=['no block', 'no code'])
+    def test_an_event_without_the_code_reads_as_no_block(
+        self, tmp_path: Path, schedule: dict[str, object] | None
+    ) -> None:
+        assert _read_one(tmp_path / 'runs.db', schedule).run_reasons == NoScheduleBlock()
+
+    def test_a_block_with_a_string_digest_and_code_reads_as_both(self, tmp_path: Path) -> None:
+        verify = _read_one(tmp_path / 'runs.db', {'enumeration_digest': 'd' * 64, RUN_REASONS_FIELD: 'cv-'})
+
+        assert verify.run_reasons == ScheduleRunReasons('d' * 64, 'cv-')
+
+    @pytest.mark.parametrize(
+        ('block', 'field'),
+        [
+            ({'enumeration_digest': 'd' * 64, RUN_REASONS_FIELD: 7}, RUN_REASONS_FIELD),
+            ({'enumeration_digest': None, RUN_REASONS_FIELD: 'cv-'}, 'enumeration_digest'),
+            ({RUN_REASONS_FIELD: 'cv-'}, 'enumeration_digest'),
+        ],
+        ids=['code not a string', 'digest not a string', 'digest absent'],
+    )
+    def test_a_block_whose_field_is_not_a_string_is_malformed_naming_it(
+        self, tmp_path: Path, block: dict[str, object], field: str
+    ) -> None:
+        verify = _read_one(tmp_path / 'runs.db', block)
+
+        assert isinstance(verify.run_reasons, MalformedScheduleBlock)
+        assert field in verify.run_reasons.reason
+
+    def test_a_block_that_is_not_a_mapping_is_malformed(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        write_merge_verifies(db, [])
+        _insert(db, 'merge_verify', _T0, '{"merge_sha": "' + 'a' * 40 + '", "schedule": ["cv-"]}')
+
+        found = read_merge_verifies(db, _T0)
+
+        assert isinstance(found, MergeVerifies)
+        assert isinstance(found.verifies[0].run_reasons, MalformedScheduleBlock)
+
+    def test_a_malformed_block_neither_fails_the_read_nor_changes_the_merge_sha(self, tmp_path: Path) -> None:
+        verify = _read_one(tmp_path / 'runs.db', {'enumeration_digest': 3, RUN_REASONS_FIELD: ['c']})
+
+        assert verify.merge_sha == 'a' * 40
+        assert isinstance(verify.run_reasons, MalformedScheduleBlock)
 
 
 class TestNothingWritten:
