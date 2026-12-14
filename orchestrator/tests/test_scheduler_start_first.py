@@ -1,4 +1,5 @@
-"""The start-first step: a task whose restored hold waits for a start is started ahead of every pin and critical task (task 13821).
+"""The start-first step: a task whose restored hold waits for a start is started ahead of every pin and critical task (task 13821),
+except the main-health-fix pin, which goes first (task 13854).
 
 Every scene runs through ``Scheduler.acquire_next`` with a real lock table, a
 real override store and the claim's real store re-read. A member is a pending
@@ -50,6 +51,10 @@ def _row(
     }
 
 
+def _fix_row(tid: str, files: list[str] | None = None) -> dict:
+    return _row(tid, 'low', files=files, metadata={'main_health_signature': f'sig-{tid}'})
+
+
 class _Rig(NamedTuple):
     scheduler: Scheduler
     session: AppliedWritesTaskStoreSession
@@ -74,6 +79,12 @@ class _Rig(NamedTuple):
         )
         assert acquisition.contested == ()
         return frozenset(acquisition.acquired)
+
+    def pin_fix(self, tid: str, *, reserve_now: bool = True) -> None:
+        """Pin *tid* as the main-health-fix pin; without *reserve_now* the reserve_now phase installs no park for it."""
+        assert self.overrides.pin_main_health_fix(self.root, tid) is not None
+        if not reserve_now:
+            self.overrides.clear_override(self.root, tid, field='reserve_now')
 
     async def start(self, scope: DispatchScope = DispatchScope.ANY) -> str | None:
         assignment = await self.scheduler.acquire_next(scope)
@@ -169,6 +180,110 @@ class TestAMemberStartsAheadOfEverything:
         rig.scheduler.finish_startup()
 
         assert await rig.start() == '10'
+
+
+class TestTheMainHealthFixPinStartsFirst:
+    async def test_the_fix_starts_before_a_waiting_member_and_the_member_next(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = _rig(tmp_path, [_fix_row('30'), _row('90')])
+        rig.pin_fix('30')
+        rig.member('90', _T0)
+        rig.scheduler.finish_startup()
+
+        assert await rig.start() == '30'
+
+        [tick] = rig.store.fetch_events_by_type('scheduler_tick')
+        assert tick['task_id'] == '30'
+        assert tick['data']['terminal_phase'] == 'select_main_health_fix'
+
+        assert await rig.start() == '90'
+
+        [_, second] = rig.store.fetch_events_by_type('scheduler_tick')
+        assert second['task_id'] == '90'
+        assert second['data']['terminal_phase'] == 'select_start_first'
+
+    async def test_a_fix_refused_its_locks_records_nothing_and_the_member_starts_in_the_same_pass(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = _rig(tmp_path, [
+            _fix_row('30', files=['30/src.py', _SHARED_FILE]), _row('90'),
+            _row('50', status='in-progress', files=[_SHARED_FILE]),
+        ])
+        assert rig.scheduler.lock_table.try_acquire('50', sorted(rig.keys('50', [_SHARED_FILE])))
+        rig.pin_fix('30', reserve_now=False)
+        rig.member('90', _T0)
+        rig.scheduler.finish_startup()
+
+        assert await rig.start() == '90'
+
+        [tick] = rig.store.fetch_events_by_type('scheduler_tick')
+        assert tick['data']['terminal_phase'] == 'select_start_first'
+        snapshot = rig.scheduler.get_state_snapshot()
+        assert '30' not in snapshot.skip_counts
+        assert '30' not in snapshot.parks
+        assert '30' not in snapshot.pin_reservations
+        assert rig.store.fetch_events_by_type('pin_blocked') == []
+        assert rig.scheduler.lock_table.held_modules('30') == frozenset()
+
+    async def test_a_fix_refused_its_locks_with_nothing_waiting_is_reserved_by_the_pin_phase(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = _rig(tmp_path, [
+            _fix_row('30', files=['30/src.py', _SHARED_FILE]),
+            _row('50', status='in-progress', files=[_SHARED_FILE]),
+        ])
+        assert rig.scheduler.lock_table.try_acquire('50', sorted(rig.keys('50', [_SHARED_FILE])))
+        rig.pin_fix('30', reserve_now=False)
+        rig.scheduler.finish_startup()
+
+        assert await rig.start() is None
+
+        assert '30' in rig.scheduler.get_state_snapshot().pin_reservations
+        [blocked] = rig.store.fetch_events_by_type('pin_blocked')
+        assert blocked['task_id'] == '30'
+        assert blocked['data']['head'] is True
+
+    async def test_two_fix_pins_start_in_pin_order_ahead_of_a_member(self, tmp_path: Path) -> None:
+        rig = _rig(tmp_path, [_fix_row('30'), _fix_row('31'), _row('90')])
+        rig.pin_fix('30')
+        rig.pin_fix('31')
+        rig.member('90', _T0)
+        rig.scheduler.finish_startup()
+
+        assert await rig.start() == '31'
+        assert await rig.start() == '30'
+        assert await rig.start() == '90'
+
+        ticks = rig.store.fetch_events_by_type('scheduler_tick')
+        assert [(t['task_id'], t['data']['terminal_phase']) for t in ticks] == [
+            ('31', 'select_main_health_fix'),
+            ('30', 'select_main_health_fix'),
+            ('90', 'select_start_first'),
+        ]
+
+
+class TestWhoIsNotAMember:
+    async def test_a_fix_that_is_not_pinned_is_not_a_member(self, tmp_path: Path) -> None:
+        rig = _rig(tmp_path, [_fix_row('30'), _row('90')])
+        rig.member('90', _T0)
+        rig.scheduler.finish_startup()
+
+        assert await rig.start() == '90'
+
+        [tick] = rig.store.fetch_events_by_type('scheduler_tick')
+        assert tick['data']['terminal_phase'] == 'select_start_first'
+
+    async def test_an_operator_pin_of_a_fix_is_not_a_member(self, tmp_path: Path) -> None:
+        rig = _rig(tmp_path, [_fix_row('30'), _row('90')])
+        rig.overrides.set_override(rig.root, '30', pinned=True)
+        rig.member('90', _T0)
+        rig.scheduler.finish_startup()
+
+        assert await rig.start() == '90'
+
+        [tick] = rig.store.fetch_events_by_type('scheduler_tick')
+        assert tick['data']['terminal_phase'] == 'select_start_first'
 
 
 class TestAMemberThatCannotStartIsPassedOver:
