@@ -17,6 +17,7 @@ from orchestrator.verify_host_power import (
     PowerReadError,
     parse_power_supply,
     power_supply_argv,
+    read_host_power,
 )
 from orchestrator.verify_runner import RunnerUnavailable
 
@@ -194,8 +195,38 @@ def _gate() -> HostPowerGate:
     return HostPowerGate(BatteryPolicy(floor_percent=40, readmit_percent=60))
 
 
+def _records_naming_host(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.levelno == level and _HOST in r.getMessage()]
+
+
 def _warnings_naming_host(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    return [r for r in caplog.records if r.levelno == logging.WARNING and _HOST in r.getMessage()]
+    return _records_naming_host(caplog, logging.WARNING)
+
+
+class TestReadHostPower:
+
+    @pytest.mark.asyncio
+    async def test_an_unexpected_read_failure_becomes_a_power_read_error(self) -> None:
+        bug = RuntimeError('adapter bug')
+
+        with pytest.raises(PowerReadError) as caught:
+            await read_host_power(_with_adapter_error(bug))
+
+        assert caught.value.__cause__ is bug
+        assert 'RuntimeError' in str(caught.value)
+
+    @pytest.mark.asyncio
+    async def test_an_unreached_host_propagates_runner_unavailable(self) -> None:
+        runner = _ProbeRunner('BAT1\t30\tDischarging\n')
+        runner.reachable = False
+
+        with pytest.raises(RunnerUnavailable):
+            await read_host_power(runner)
+
+    @pytest.mark.asyncio
+    async def test_a_transport_failure_mid_probe_propagates_runner_unavailable(self) -> None:
+        with pytest.raises(RunnerUnavailable):
+            await read_host_power(_with_adapter_error(RunnerUnavailable('ssh dropped mid-probe')))
 
 
 class TestHostPowerGateAdmission:
@@ -249,20 +280,21 @@ class TestHostPowerGateFailures:
     @pytest.mark.parametrize('make_runner', [
         lambda: _ProbeRunner('BAT1\t30\tDischarging\n', rc=2),
         lambda: _ProbeRunner('BAT1\tlow\tDischarging\n'),
-        lambda: _with_adapter_error(TypeError('object MagicMock can\'t be used in await')),
+        lambda: _with_adapter_error(RuntimeError('adapter bug')),
     ])
-    async def test_an_unreadable_host_fails_open_warning_once(
+    async def test_an_unreadable_host_fails_open_warning_once_then_debug(
         self, make_runner: Callable[[], _ProbeRunner], caplog: pytest.LogCaptureFixture,
     ) -> None:
         gate = _gate()
         runner = make_runner()
-        caplog.set_level(logging.WARNING)
+        caplog.set_level(logging.DEBUG)
 
         for _ in range(3):
             assert await gate.admission_refusal(_HOST, runner) is None
             assert await gate.readmission_refusal(_HOST, runner) is None
 
         assert len(_warnings_naming_host(caplog)) == 1
+        assert len(_records_naming_host(caplog, logging.DEBUG)) == 5
 
     @pytest.mark.asyncio
     async def test_a_good_read_re_arms_the_warning(self, caplog: pytest.LogCaptureFixture) -> None:
