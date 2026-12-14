@@ -2,8 +2,8 @@
 
 Declared by ``plans/dashboard-one-datum-one-path-prd.md``, decision 13, and
 this module is that datum's single access implementation: every escalation
-surface — the Escalations tab's live-queue table and the analytics
-aggregates — reads the same walk through :func:`acquire_corpus` and its one
+surface — the Escalations tab's live-queue table, its sidebar's one-record
+read (:func:`live_record`) and the analytics aggregates — reads the same walk through :func:`acquire_corpus` and its one
 cache, directly or through :func:`serve_corpus`'s bounded wait. "Pending in the live queue" and "open in history" are two named views
 over that walk (:class:`EscalationView`), so the two can no longer count
 different populations at different freshnesses.
@@ -403,3 +403,43 @@ def pending_escalation_ids(
     if not _live_queue_fully_read(scan):
         return None
     return PendingEscalations(_pending_ids_by(scan, lambda escalation: escalation.task_id))
+
+
+@dataclass(frozen=True, slots=True)
+class RecordMiss:
+    """Why :func:`live_record` found no record to serve, in words for the reader."""
+
+    reason: str
+
+
+def live_record(
+    corpus: EscalationCorpus, queue_id: str, escalation_id: str,
+) -> Escalation | RecordMiss:
+    """The full record of *escalation_id* at *queue_id*'s live-queue root, or why there is none.
+
+    Only root records are looked up, the population the /escalations rows come
+    from: the archive can hold several records under one re-filed id, and an
+    id is unique only within its queue.
+    """
+    try:
+        scan = corpus.scan(queue_id)
+    except KeyError:
+        return RecordMiss(f'no escalation queue {queue_id!r}')
+    if not scan.reached:
+        return RecordMiss(f'the queue directory {scan.queue.directory} was not reached')
+    found = [
+        record.escalation for record in scan.records
+        if record.location is Location.ROOT and record.escalation.id == escalation_id
+    ]
+    match found:
+        case [record]:
+            return record
+        case []:
+            return RecordMiss(
+                f'{escalation_id} is not in the live queue {scan.queue.label} '
+                '(resolved or archived since the list was served?)'
+            )
+        case _:
+            return RecordMiss(
+                f'{len(found)} records in the live queue {scan.queue.label} carry the id {escalation_id}'
+            )

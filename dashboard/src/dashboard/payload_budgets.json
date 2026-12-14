@@ -451,6 +451,10 @@
     {
       "path": "/api/v2/dashboard/task/{project:path}/T-{task_id}",
       "reason": "Serves ONE task's prose on demand, so its size is bounded by a single task record, not by population; it cannot grow organically. Measured 2026-10-15: 15,728 bytes for T-4866."
+    },
+    {
+      "path": "/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}",
+      "reason": "Serves ONE escalation record on demand to the Escalations sidebar (task 13886), so its size is bounded by that record, not by population: its dedupe_children and amendments are capped by the escalation queue. It cannot grow organically. Estimated 2026-12-14 from the live /escalations body, which still carried whole records: the largest of 189 pending would serve 18,824 bytes (esc-3546-1), the median 4,455."
     }
   ]
 }

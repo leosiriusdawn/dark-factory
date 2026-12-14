@@ -1,6 +1,6 @@
-"""`/api/v2/dashboard/escalations` and `/escalation-analytics` — two surfaces over one corpus.
+"""`/api/v2/dashboard/escalations`, `/escalation/{id}/{queue}` and `/escalation-analytics` — three surfaces over one corpus.
 
-Both routes read the escalation corpus through
+All three routes read the escalation corpus through
 ``dashboard.data.escalation_corpus.acquire_corpus`` and its one cache
 (``plans/dashboard-one-datum-one-path-prd.md``, decision 13), so the
 Escalations tab's live queue and the analytics tab's history are counted over
@@ -11,6 +11,10 @@ reconciliation row to the root its task is ACTIVE in (the snapshot units'
 active rows), and reads each row's task card by id through
 ``dashboard.data.task_lookup.lookup_tasks`` — never a whole task tree
 (decision 12).
+
+/escalation/{escalation_id}/{queue_id} serves the full record the
+/escalations rows omit, for the sidebar's on-demand read: one live-queue
+record of the queue the ESCALATIONS subsection id names, from the same walk.
 
 /escalation-analytics derives its aggregates from the same walk. The
 derivation — the archive-wide aggregation and the pins_recovery fan-out — is
@@ -26,8 +30,10 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from datetime import datetime
+from typing import assert_never
 
 import httpx
+from escalation.models import Escalation
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
@@ -40,8 +46,10 @@ from dashboard.data.escalation_corpus import (
     EscalationCorpus,
     QueueKind,
     QueueRef,
+    RecordMiss,
     acquire_corpus,
     corpus_queues,
+    live_record,
 )
 from dashboard.data.escalations import (
     build_escalation_queues,
@@ -100,6 +108,32 @@ async def api_escalations(request: Request) -> JSONResponse:
     return JSONResponse(
         redux_api.shape_escalations(built, card_datums(built, lookup), served_at=served_at)
     )
+
+
+@router.get('/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}')
+async def api_escalation_record(
+    request: Request, escalation_id: str, queue_id: str,
+) -> JSONResponse:
+    """ESCALATION_RECORD — one live-queue escalation's full record, from the corpus walk /escalations reads."""
+    config: DashboardConfig = request.app.state.config
+    clock = app_clock(request.app)
+
+    corpus = await acquire_corpus(corpus_queues(config), now=clock())
+    if corpus.value is None:
+        found: Escalation | RecordMiss = RecordMiss(
+            f'the escalation corpus was not read: {corpus.reason}'
+        )
+    else:
+        found = live_record(corpus.value, queue_id, escalation_id)
+    match found:
+        case Escalation():
+            return JSONResponse({'ESCALATION_RECORD': found.to_dict()})
+        case RecordMiss(reason=reason):
+            return JSONResponse(
+                {'error': 'escalation_not_found', 'detail': reason}, status_code=404,
+            )
+        case _:
+            assert_never(found)
 
 
 # ---------------------------------------------------------------------------

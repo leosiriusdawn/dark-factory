@@ -1609,8 +1609,9 @@ check instead of a browser tab. The budgets live in one table,
   entry: the verify lane compares the table against the merge base and
   refuses that. The table's `_README` states the headroom convention.
 - **Exemptions are for templated routes only**, each with a reason. Today
-  that is one route, the per-task prose route. Every literal GET route
-  under `/api/v2/dashboard/` must carry an entry.
+  that is two routes, the per-task prose route and the per-escalation record
+  route. Every literal GET route under `/api/v2/dashboard/` must carry an
+  entry.
 
 There are two enforcement points:
 
