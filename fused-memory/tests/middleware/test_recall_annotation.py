@@ -438,13 +438,18 @@ def _fixture_facts(ref: TaskRef, entry: dict[str, Any]) -> TaskFacts:
     )
 
 
+def _fixture_link(link: dict[str, Any]) -> ResultLink:
+    relation = link['relation']
+    return ResultLink(link['result_id'], Binding(link['binding']), None if relation is None else Relation(relation))
+
+
 def _typed_fixture(field: dict[str, Any]) -> tuple[TaskBindings, dict[TaskRef, TaskFacts], datetime]:
     """The fixture's C3 value as render_task_facts's typed inputs, through public constructors only."""
     bound: list[BoundTask] = []
     facts: dict[TaskRef, TaskFacts] = {}
     for entry in field['tasks']:
         ref = _fixture_ref(entry['ref'])
-        bound.append(_bound(ref, Binding(entry['binding']), *entry['result_ids']))
+        bound.append(BoundTask(ref, tuple(_fixture_link(link) for link in entry['links'])))
         facts[ref] = _fixture_facts(ref, entry)
     bindings = TaskBindings(
         tasks=tuple(bound), ambiguous=tuple(field['ambiguous']),
@@ -480,6 +485,20 @@ class TestRenderAgreesWithTheOrchestrator:
 
         assert rendered.splitlines()[0] == HEADER
         assert _groups(rendered) == fixture['groups']
+
+    def test_the_fixture_declares_every_relation_word(self):
+        """The orchestrator spells the four words a second time; its own test asserts the same set."""
+        tasks = json.loads(_FIXTURE.read_text())['task_facts']['tasks']
+        declared = {link['relation'] for entry in tasks for link in entry['links']} - {None}
+        assert declared == {relation.value for relation in Relation}
+
+    def test_every_fixture_reading_is_the_relations_reading_of_its_facts(self):
+        fixture = json.loads(_FIXTURE.read_text())['task_facts']
+        for entry in fixture['tasks']:
+            facts = _fixture_facts(_fixture_ref(entry['ref']), entry)
+            for link in entry['links']:
+                relation = None if link['relation'] is None else Relation(link['relation'])
+                assert link['reading'] == relation_reading(relation, facts), (entry['ref'], link)
 
 
 _OPEN_STATUSES = ('pending', 'in-progress', 'blocked', 'deferred')

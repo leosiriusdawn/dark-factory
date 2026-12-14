@@ -299,6 +299,7 @@ class TestFixtureMatchesTheProducer:
         assert _key_sets_by_lookup(fixture['tasks']) == produced
         assert _nested_key_sets(fixture['tasks'], 'waits_on') == _nested_key_sets(reply['tasks'], 'waits_on')
         assert _nested_key_sets(fixture['tasks'], 'finished') == _nested_key_sets(reply['tasks'], 'finished')
+        assert _nested_key_sets(fixture['tasks'], 'links') == _nested_key_sets(reply['tasks'], 'links')
 
 
 class TestParseTaskFactRefs:
