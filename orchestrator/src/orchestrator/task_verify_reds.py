@@ -11,10 +11,11 @@ import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from orchestrator import verify_outcome_store
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.verify_evidence import VerifySite
 from orchestrator.verify_plan import FileKind, classify_file
 
 __all__ = [
@@ -97,6 +98,22 @@ class TaskVerifyRed:
             'failing_test_ids': None if failing is None else list(failing.ids),
             'failing_test_files': None if failing is None else list(failing.files),
         }
+
+    @classmethod
+    def from_event_data(cls, data: Mapping[str, Any]) -> TaskVerifyRed:
+        count = data['failing_test_count']
+        return cls(
+            attempt=data['attempt'],
+            sha=data['sha'],
+            base_sha=data['base_sha'],
+            runner=data['runner'],
+            duration_ms=data['duration_ms'],
+            category=data['category'],
+            run_key=data['run_key'],
+            failing=None if count is None else FailingTests(
+                count=count, ids=tuple(data['failing_test_ids']), files=tuple(data['failing_test_files']),
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -230,9 +247,9 @@ async def record_green_after_red(
         link = GreenAfterRed(
             green_event_id=green_event_id,
             red_event_id=red.event_id,
-            red_sha=red.sha,
+            red_sha=red.red.sha,
             green_sha=green_sha,
-            changed_files=await _changed_files(git, red, green_sha),
+            changed_files=await _changed_files(git, red.red, green_sha),
         )
         return store.emit(
             EventType.task_verify_green_after_red, task_id=task_id, phase='verify', data=link.event_data(),
@@ -248,37 +265,38 @@ async def record_green_after_red(
 @dataclass(frozen=True)
 class _RecordedRed:
     event_id: int
-    sha: str | None
-    base_sha: str | None
-    failing_test_files: tuple[str, ...]
-
-    @classmethod
-    def of(cls, row: Mapping) -> _RecordedRed:
-        data = row['data']
-        return cls(
-            event_id=row['id'],
-            sha=data.get('sha'),
-            base_sha=data.get('base_sha'),
-            failing_test_files=tuple(data.get('failing_test_files') or ()),
-        )
+    red: TaskVerifyRed
 
 
 def _red_this_green_followed(store: EventStore, task_id: str, green_event_id: int) -> _RecordedRed | None:
-    """The task's newest red before the green, unless an earlier green already linked it."""
+    """The task's newest red before the green, unless another implement green lies between them.
+
+    A history that does not show this green itself was not read, so it cannot
+    rule out a green in between, and no red is named.
+    """
     reds = [
         row for row in store.fetch_events_by_type_all_runs(EventType.task_verify_red, task_id=task_id)
         if row['id'] < green_event_id
     ]
     if not reds:
         return None
-    newest = _RecordedRed.of(reds[-1])
-    links = store.fetch_events_by_type_all_runs(EventType.task_verify_green_after_red, task_id=task_id)
-    if any(row['data'].get('red_event_id') == newest.event_id for row in links):
+    newest_red_id = reds[-1]['id']
+    green_ids = _implement_green_ids(store, task_id)
+    if green_event_id not in green_ids:
         return None
-    return newest
+    if any(newest_red_id < green_id < green_event_id for green_id in green_ids):
+        return None
+    return _RecordedRed(newest_red_id, TaskVerifyRed.from_event_data(reds[-1]['data']))
 
 
-async def _changed_files(git: TaskVerifyGit, red: _RecordedRed, green_sha: str | None) -> ChangedFileSplit | None:
+def _implement_green_ids(store: EventStore, task_id: str) -> frozenset[int]:
+    return frozenset(
+        row['id'] for row in store.fetch_events_by_type_all_runs(EventType.workflow_verify, task_id=task_id)
+        if row['data'].get('passed') is True and row['data'].get('site') == VerifySite.IMPLEMENT
+    )
+
+
+async def _changed_files(git: TaskVerifyGit, red: TaskVerifyRed, green_sha: str | None) -> ChangedFileSplit | None:
     if red.sha is None or red.base_sha is None or green_sha is None:
         return None
     green_base = await git.merge_base_with_main(green_sha)
@@ -289,7 +307,8 @@ async def _changed_files(git: TaskVerifyGit, red: _RecordedRed, green_sha: str |
     green_own = await _diff(git, green_base, green_sha)
     if between is None or red_own is None or green_own is None:
         return None
-    return ChangedFileSplit.of(between & (red_own | green_own), red.failing_test_files)
+    failing_test_files = () if red.failing is None else red.failing.files
+    return ChangedFileSplit.of(between & (red_own | green_own), failing_test_files)
 
 
 async def _diff(git: TaskVerifyGit, base_sha: str, head_sha: str) -> frozenset[str] | None:

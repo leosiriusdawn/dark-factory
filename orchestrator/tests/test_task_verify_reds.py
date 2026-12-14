@@ -148,6 +148,23 @@ class TestTaskVerifyRedEventData:
         )
         assert data.keys() == _red(FailingTests.of([])).event_data().keys()
 
+    @pytest.mark.parametrize('failing', [
+        pytest.param(None, id='no-recorded-failures'),
+        pytest.param(FailingTests.of([]), id='no-failures'),
+        pytest.param(FailingTests.of(['tests/test_app.py::test_b', 'tests/test_app.py::test_a']), id='failures'),
+    ])
+    def test_event_data_reads_back_as_the_same_red(self, failing: FailingTests | None) -> None:
+        red = _red(failing)
+
+        assert TaskVerifyRed.from_event_data(red.event_data()) == red
+
+    def test_a_row_missing_a_field_is_refused_naming_it(self) -> None:
+        data = _red(None).event_data()
+        del data['base_sha']
+
+        with pytest.raises(KeyError, match='base_sha'):
+            TaskVerifyRed.from_event_data(data)
+
 
 class TestGreenAfterRed:
     def test_event_data_with_a_split(self) -> None:
