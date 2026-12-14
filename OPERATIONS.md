@@ -6740,8 +6740,8 @@ table names the task that landed each command.
 | Lane command | Task | What it does |
 |---|---|---|
 | `verify-cache-audit` | 5655 (ε) | Switched off 2026-12-10 (task 13559, Leo's ruling): the cache replays nothing yet, so the audit protects no replay; stage 1's observed pass is the separate `verify-cache-observe` command. When enabled, runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg (exit 1, violations found) is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg; a leg exiting 2 or more checked nothing (a failed `uv` spawn, a pyright config error), so, like a timed-out leg, it names no failure and withholds the summary. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure. Each run's per-module logs, and for a detect its pass record (the head, and each module test leg's CPU user and system time with how it ended), go to a new directory under the main checkout's `data/orchestrator/verify-cache-observations/`, never inside the lane tree, so the `log=` paths the report prints outlive the tree. Directories older than 30 days are pruned at the start of each run, and a store that cannot be used leaves the run's exit status and report unchanged, with the reason in `store.log` of the run's fallback directory, a `df-verify-cache-audit-*` directory under the system temp dir that is pruned after the same 30 days (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
-| `verify-cache-observe` | 13323, 13326 | Stage 1's observed pass: `orchestrator verify-cache observe-run --every-hours 24`. It starts a pass only when no usable pass of its own has started in the last 24 hours, and otherwise exits at once, so it costs the lane nothing on the other passes. A pass runs every module's test leg with the observer on and writes its record to the observation store (see "Stage 1" under "Per-test recordings" below). Every seventh due pass runs plain, with no observer (`--plain-every`, default 7; task 13736): it takes that day's place, so it costs no extra CPU, and is the baseline for the report's cost of observing and for the rotating merge-test schedule's replay timing. It reports to the store and never names a failing test to the lane. Its switch is the entry: `enabled: false`, then a config reload |
-| `verify-cache-report` | 13335 | Stage 1's report, run after the observed pass: it reads the observation store, runs no test, prints four tables and some figures, and files defect tasks itself, at most once per 24 hours (`--file-every-hours`). Red only when it could not read what the passes wrote. Its switch is removing the entry, then a config reload |
+| `verify-cache-observe` | 13323, 13326 | Stage 1's observed pass: `orchestrator verify-cache observe-run --every-hours 24`. It starts a pass only when no usable pass of its own has started in the last 24 hours, and otherwise exits at once, so it costs the lane nothing on the other passes. It reports to the observation store and never names a failing test to the lane. What a pass runs, the plain pass, its records and its switch are under "Stage 1" below |
+| `verify-cache-report` | 13335 | Stage 1's report, run after the observed pass: it reads the observation store, runs no test, prints four tables and some figures, and files defect tasks itself. Its cadence, its exit status, its records and its switch are under "Stage 1" below |
 | `verify-cache-record` | 5656 (ζ1) | Switched off 2026-12-07 (task 13119; see "Per-test recordings" below). When enabled, runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module's red tests are rerun alone and unrecorded, in the audit's narrowed confirm form: only those tests, serial, each under the confirm's per-test timeout and all under the module's unscaled timeout. So the rerun costs what the audit's narrowed confirm of the same tests costs, at most that timeout of lane wall time per red module. A module whose tests are red there too is reported `not recorded`, naming them, and left to the audit. A test red under recording but green rerun alone unrecorded fails the run (task 12728). The rerun differs from the recording session in isolation as well as in recording, so such a red may be order- or xdist-dependent rather than caused by recording. A red the run cannot rerun unrecorded, or whose rerun reaches no verdict, fails it too. Each fails the run alongside the recording failures (no verdict, no shard, a malformed shard, or an unreadable tree or registry), so the lane files its fix task. It consumes green runs only, so it does not wait for the audit |
 | `verify-cache-env-census` | 13319 | The test-environment census: runs every module's suite, and each `cost-class-off-gate-*` entry, with `DF_TEST_TEMP_WORKDIR` and `DF_TEST_EMPTY_HOME` both on, and names the tests that fail only then (`scripts/verify_cache_env_census.py`, once a day by `--every-hours 24`). It exits 0 unless it could not run, and files a failing test itself only after two censuses running. Its record is under "Stage 1" below. It must stay after every `cost-class-off-gate-*` entry. Its switch is removing the entry, then a config reload, once both test-environment changes are on |
 
@@ -6767,23 +6767,29 @@ switched off. Why, and what stage 2 decides, is in
 - **One observed pass a day**, the lane command `verify-cache-observe`. The pass
   runs every module's test leg with the observer on, and runs again unobserved
   the tests that failed observed, to tell a defect of observing from a red or
-  flaky test. Every seventh due pass runs plain, with no observer, as the
-  baseline for the report's cost of observing. The cache audit is off and does not
-  observe.
+  flaky test. Every seventh due pass runs plain, with no observer
+  (`--plain-every`, default 7; task 13736): it takes that day's place, so it
+  costs no extra CPU, and is the baseline for the report's cost of observing and
+  for the rotating merge-test schedule's replay timing. The cache audit is off
+  and does not observe.
 - **The report after the pass**, the lane command `verify-cache-report`. It
   reads the store, runs no test, and runs on every lane pass; it files at most
-  once per 24 hours.
+  once per 24 hours (`--file-every-hours`).
 - **The census, daily, until both test-environment changes are on**, the lane
   command `verify-cache-env-census`: it runs the suites with
   `DF_TEST_TEMP_WORKDIR` and `DF_TEST_EMPTY_HOME` on and names the tests that fail
   only then. What a test may rely on is
   [`docs/test-environment.md`](docs/test-environment.md).
 
-A pass is **usable** when more than half of its modules completed their session
-and left their observations in the store. The due rule counts only usable
-passes, so a pass in which most modules timed out neither ends the day's attempt
-nor counts toward the capstone. A pass that was cut short is tried again, with
-at most two passes starting within 24 hours.
+A pass is **usable** when more than half of all the audit's modules (run or not)
+completed their session and, for an observed pass, left observations
+(`orchestrator/src/orchestrator/verify_cache/observation_store.py::usability`).
+The due rule counts only usable passes, so a pass in which most modules timed
+out neither ends the day's attempt nor counts toward the capstone, the milestone
+that designs stage 2, due 14 days and 10 usable observed passes after its anchor
+(`orchestrator verify-cache report --capstone-check`; plan A7.10). A pass
+that was cut short is tried again, with at most two passes starting within 24
+hours.
 
 #### Stage 1: where the records are
 
@@ -6792,7 +6798,7 @@ All paths are under the main checkout.
 | What | Where |
 |---|---|
 | The observation store: one directory per pass of `verify-cache-observe` (named `observed-…`, observed or plain), and per run of the audit when it is on, holding its logs, its observations, and its record `pass.json` (head, observed or plain, which command wrote it, each module's CPU, wall seconds and how it ended, the modules not run and why). Directories older than 30 days are pruned at the start of each pass | `data/orchestrator/verify-cache-observations/` (`orchestrator/src/orchestrator/verify_cache/observation_store.py`) |
-| The report's run record: what each run read, each section's state and counts, the filing outcome and the keying | `data/verify_cache/report/last-run.json` (`orchestrator/src/orchestrator/verify_cache/stage1_report.py::report_record_path`) |
+| The report's run record: what its newest run read, each section's state and counts, the filing outcome and the keying | `data/verify_cache/report/last-run.json` (`orchestrator/src/orchestrator/verify_cache/stage1_report.py::report_record_path`) |
 | The report's filing record: what it filed and when | `data/verify_cache/defect_filing/verify-cache-report.json` (`orchestrator/src/orchestrator/verify_cache/defect_filing.py::run_record_path`) |
 | The census's records: one JSON file per census, with the dispatcher's result and each remote verify host's newest result or why it could not be reached | `data/verify_cache/env_census/` (`scripts/verify_cache_env_census.py`); its filing record is `data/verify_cache/defect_filing/verify-cache-env-census.json` |
 
@@ -6809,12 +6815,15 @@ The four tables:
    tasks per `--file-every-hours`, never the same site twice. A row over the cap
    reads `not yet filed`; a row whose path is under the user's home is `held`
    until the empty-home change has landed.
-2. **The tool cannot see.** A child whose trace was not final or could not be
-   made, a route the tracer cannot wrap, an access the observer could not place or
-   classify, an observer failure. **Printed, not filed.**
+2. **Where the observer could not see.** A child whose trace was not final or
+   could not be made, a route the tracer cannot wrap, an access the observer
+   could not place or classify, an observer failure. **Printed, not filed.**
 3. **Fails only under observation.** Tests that failed observed and passed
    unobserved (tool defects, or flakes). **Filed** once a test has been flagged in
-   three observed passes running.
+   three observed passes running; from then on later observed passes deselect it
+   from their observed legs (`--deselect`) and count it in the pass's
+   `no longer observed: N`
+   (`orchestrator/src/orchestrator/verify_cache/observed_pass.py::no_longer_observed`).
 4. **On the widest key.** One row per fall-back place with the test time it
    reaches; a place that reaches 10% or more of a module's test time is marked.
    **Printed, not filed:** which places to fix is stage 2's decision.
@@ -6844,14 +6853,19 @@ Each is a change to `dark-factory-orchestrator.yaml` followed by
 The observed pass reports to the store and exits 0 when a usable pass ran to
 its end, whatever its tests did; a failure seen under observation never reaches
 the lane as a failing test. It does not fall back to an unobserved pass: if the
-store is missing or cannot be read or written, the tree cannot be provisioned,
-the observer does not start, or the pass ends unusable, it exits 1 naming no
-test, and the lane files it as a broken command. A pass says so in its own
-output: `unusable: …`, `the observer did not start in <module> (see <log>); the
-pass stopped there`, or `the pass could not run: …` followed by why, for example
-`the pass could not run: the store <path> cannot be read: …`. A module whose
-time limit no longer fits the pass's budget is recorded in `pass.json` as not
-run, with the reason, and goes first in the next pass.
+store is missing or cannot be read or written, the retry bound is reached, the
+tree cannot be provisioned, the observer does not start, or the pass ends
+unusable, it exits 1 naming no test, and the lane files it as a broken command.
+A pass says so in its own output: `unusable: …`, `the observer did not start in
+<module> (see <log>); the pass stopped there`,
+`verify_cold_preprovision_command failed in <tree>; no module ran`, or `the pass
+could not run: …` followed by why, for example `the pass could not run: the
+store <path> cannot be read: …`. The retry bound is two passes started within
+24 hours without a usable one: every lane pass then exits 1 with `the pass could
+not run: the retry bound is reached: …; the next may start <time>`, until the
+24-hour window lets that next pass start. A module whose time limit no longer
+fits the pass's budget is recorded in `pass.json` as not run, with the reason,
+and goes first in the next pass.
 
 Of the store's own problems, only a failure to prune old pass directories lets
 the pass go on: it is noted in `store.log` of the new pass's directory
@@ -6868,12 +6882,16 @@ and the audit is off.
 
 The observer sees accesses that pass through the entry points of
 `df_pytest_interception.py` (its `_ENTRY_POINTS` is the full list), and a
-child process's work through the child-trace shim. It does not see a route that
-does not pass through those entry points, for example a file opened in C by a
-library, a child forked without exec, or I/O made by a finalizer or signal
-handler while the interception layer is dispatching a call. Table 2 prints what
-it knows it missed; what it does not know it missed is not printed. The routes
-the recorder as built cannot see are listed under "Known residuals" below.
+child process's work through the child-trace shim. A child started by
+`os.fork`, an `os.exec*`, `os.system`, `os.posix_spawn`/`os.posix_spawnp`, or
+`_posixsubprocess.fork_exec` called directly is recorded, but its work is not
+traced: Table 2 lists it as a `child started by a route the tracer cannot wrap`.
+The observer does not see a route that does not pass through those entry
+points, for example a file opened in C by a library, or I/O made by a finalizer
+or signal handler while the interception layer is dispatching a call. Table 2
+prints what it knows it missed; what it does not know it missed is not printed.
+The routes the recorder as built cannot see are listed under "Known residuals"
+below.
 
 #### The recorder as built: switched off
 
