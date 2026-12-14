@@ -1984,6 +1984,16 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+    # The weekly cost-class cadence (task 13851; Leo's ruling of 2026-12-13 on gate 8399:
+    # report only, no landing refused). It measures at most once a week (--every-days 7)
+    # and otherwise exits at once. A due run writes the week's baseline and its growth
+    # since the previous one under the main checkout's data/cost_class_baseline/, files
+    # notable growth per docs/quality-findings-contract.md §13, and exits non-zero only
+    # when it could not run. Details: docs/test-cost-classes.md, "The weekly cadence".
+    - name: cost-class-cadence
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/cost_class_cadence.py --every-days 7 --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "low"
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot
