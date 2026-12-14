@@ -122,6 +122,7 @@ class SweepSettings:
     dry_run: bool
     max_adjudications: int
     rejudge_after_days: int
+    max_write_attempts: int
     field_chars: int
     thresholds: AlarmThresholds
 
@@ -158,6 +159,7 @@ class SweepSettings:
             dry_run=dry_run,
             max_adjudications=config.max_adjudications_per_run,
             rejudge_after_days=config.rejudge_after_days,
+            max_write_attempts=config.max_write_attempts,
             field_chars=config.field_chars,
             thresholds=AlarmThresholds.from_config(config),
         )
