@@ -279,12 +279,6 @@ class TestFiling:
         assert project.run(_Measure(_baseline(STEADY)), filer) == 0
         assert [rows for rows, *_ in filer.calls] == [()]
 
-    def test_a_filing_that_did_not_start_is_reported_and_the_run_succeeds(self, project, capsys):
-        filer = _RecordingFiler(otherwise=FilingInProgress(project.main / 'x.lock'))
-        assert project.run(_Measure(_baseline(GROWN)), filer) == 0
-        assert 'x.lock' in capsys.readouterr().out
-        assert project.record(TODAY).is_file()
-
 
 class TestCouldNotRun:
     def test_a_refused_measurement_writes_and_files_nothing(self, project, capsys):
@@ -467,3 +461,54 @@ class TestUnsettledGrowth:
         assert lines
         assert all(line.startswith('# ') for line in lines)
         assert not any('::' in line for line in lines)
+
+
+COULD_NOT_FILE_ANSWERS = [
+    FilingInProgress(Path('/df/data/verify_cache/defect_filing/cost-class-cadence.json.lock')),
+    OSError('the task server connection dropped after a submission'),
+    UNANSWERED,
+]
+COULD_NOT_FILE_IDS = ['filing-in-progress', 'os-error', 'unanswered-lookup']
+
+
+def _reason(answer: _Answer) -> str:
+    return answer.failure if isinstance(answer, _Unanswered) else str(answer)
+
+
+class TestCouldNotFile:
+    """Growth a run offered and could not file reaches the lane as exit 3, not as a comment line under exit 0."""
+
+    @pytest.mark.parametrize('answer', COULD_NOT_FILE_ANSWERS, ids=COULD_NOT_FILE_IDS)
+    def test_a_due_run_that_could_not_file_its_growth_exits_3_and_still_writes_the_week(
+        self, project, answer, capsys,
+    ):
+        assert project.run(_Measure(_baseline(GROWN)), _RecordingFiler(otherwise=answer)) == cadence.COULD_NOT_FILE
+        assert cadence.COULD_NOT_FILE == 3
+        assert _reason(answer) in capsys.readouterr().out
+        assert project.record(TODAY).is_file() and project.record(TODAY, '.md').is_file()
+
+    @pytest.mark.parametrize('answer', COULD_NOT_FILE_ANSWERS, ids=COULD_NOT_FILE_IDS)
+    def test_a_pass_that_could_not_file_carried_growth_exits_3(self, tmp_path, answer, capsys):
+        project = _Project(tmp_path)
+        project.add_record(WEEK_AGO, PREVIOUS, 'a' * 40)
+        measure = _Measure(_baseline(GROWN))
+        project.run(measure, _RecordingFiler(FilingState.NOT_YET_FILED))
+        capsys.readouterr()
+
+        filer = _RecordingFiler(otherwise=answer)
+        assert project.run(measure, filer, now=LATER_TODAY) == cadence.COULD_NOT_FILE
+        assert filer.offered()
+        assert _reason(answer) in capsys.readouterr().out
+
+    @pytest.mark.parametrize('answer', COULD_NOT_FILE_ANSWERS, ids=COULD_NOT_FILE_IDS)
+    def test_the_same_failure_with_no_row_offered_exits_0_and_is_reported(self, project, answer, capsys):
+        filer = _RecordingFiler(otherwise=answer)
+        assert project.run(_Measure(_baseline(STEADY)), filer) == 0
+        assert filer.offered() == ()
+        assert _reason(answer) in capsys.readouterr().out
+
+    @pytest.mark.parametrize('answer', [FilingState.NOT_YET_FILED, FilingState.AWAITING_TICKET])
+    def test_an_answered_filing_that_left_rows_unsettled_exits_0(self, project, answer):
+        filer = _RecordingFiler(otherwise=answer)
+        assert project.run(_Measure(_baseline(GROWN)), filer) == 0
+        assert filer.offered()
