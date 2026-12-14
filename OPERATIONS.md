@@ -2728,21 +2728,39 @@ on this code.
 **What you do with that L1.** Find out why the task is not dispatching: its
 dependencies, run-slot pressure, the host-load hold, the allowance reserve
 hold, or a status that is no longer `pending`. A pin does not hold it back:
-it starts ahead of pins (§"Start-first step"). If the work should not land,
+it starts ahead of every pin but the main-health-fix pin (§"Start-first step"). If the work should not land,
 cancel the task; that releases the hold. If it should, clear what blocks the
 dispatch and close the L1.
 
-### Start-first step: a waiting rejoin task starts ahead of everything (task 13821)
+### Start-first step: a waiting rejoin task starts ahead of everything but the main-health-fix pin (tasks 13821, 13854)
 
 Leo's ruling of 2026-12-13, shared with
 `plans/resume-interrupted-tasks-prd.md` §5.3 and §6 choice 2: a task that
 waits to be started again is started before any other task, pins and
 critical tasks included.
 
+Leo's second ruling, 2026-12-13, at the restart-resume decompose gate
+(esc-10301-1; `plans/resume-interrupted-tasks-prd.md` §4 and §7 invariant
+10): the main-health-fix pin stays ahead of the step. With the 10 to 20
+resumed tasks a restart adds, the red-main repair would otherwise wait about
+10 to 30 minutes for a free run slot. When every other slot is taken, the fix
+still has its reserved slot: a MAIN_HEALTH_FIX-scoped pass skips both phases.
+
 **Where it sits.** Phase `select_start_first` in
 `orchestrator/src/orchestrator/scheduler.py::Scheduler._TICK_PHASE_ORDER`,
-after the host-load hold is computed (`psi_gate`) and before every pin
-(operator, watchdog, main-health fix), and so before critical tasks.
+after the host-load hold is computed (`psi_gate`), immediately after
+`select_main_health_fix`, and before every operator and watchdog pin, and so
+before critical tasks.
+
+**The main-health-fix pin goes first.** Phase `select_main_health_fix` starts
+a pass candidate that is a main-health fix
+(`orchestrator/src/orchestrator/main_health_fix_owner.py::is_main_health_fix`)
+and that `OverrideStore.pin_main_health_fix` pinned. An operator's pin of the
+same task is an operator pin and not a member. Several such pins are tried in
+pin order, through the same dispatch loop and gates (the host-load hold with
+the fix's existing exemption, lock admission, the store re-read). A refusal
+records nothing, and the pin phase later in the pass handles the fix as
+before, its reservation and `pin_blocked` report included.
 
 **Members.** The pass's candidates whose restored hold waits for a start;
 today that is a hold a rejoin stamp owns. Order: oldest wait first (the
@@ -2764,6 +2782,8 @@ candidate, so a member can show a skip count or a park from that phase.
 
 - A `scheduler_tick` event with `terminal_phase: select_start_first` names a
   start this step made.
+- A `scheduler_tick` event with `terminal_phase: select_main_health_fix`
+  names a start of the main-health-fix pin.
 - `get_scheduler_state` field `start_first_queue` lists the waiting members
   in start order, each with `task_id`, `kind` and `waiting_since`. A member
   the next pass's gates would refuse is still listed.
