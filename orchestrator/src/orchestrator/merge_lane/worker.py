@@ -10398,6 +10398,52 @@ class SpeculativeMergeWorker:
                     shutdown_defensive=True,
                 )
 
+    async def _end_entry_for_shutdown(
+        self, entry: InflightEntry, shutdown: MergeOutcome,
+    ) -> None:
+        """End an in-flight *entry* for shutdown: resolve its Future, retire it,
+        tear down its verify, clean its owned merge worktrees, and release its
+        host lease and speculation permit.
+
+        Callers: stop()'s ``_inflight`` drain, and :meth:`_admit_to_inflight`
+        once stop() is requested. The Future is resolved and the item retired
+        before the first await, so no window leaves a cancelled verify behind a
+        pending Future, and a cancellation absorbed by the shutdown-defensive
+        teardown or the suppressed release cannot leave the caller unanswered.
+        The permit goes back THROUGH the ledger (idempotent; discards the token
+        from ``ledger.live``), guarded by the threaded token.
+        """
+        request = entry.item.request
+        if not request.result.done():
+            request.result.set_result(shutdown)
+        self._retire_item(request.request_id)
+        if entry.verify_task is not None and not entry.verify_task.done():
+            await self._teardown_verify_task(
+                entry.lease, entry.verify_task, request.task_id,
+                cancel=VerifyCancel.of(VerifyCancelCause.SHUTDOWN, entry),
+                shutdown_defensive=True,
+            )
+        await self._release_drained_worktrees(entry)
+        if entry.lease is not None and self._host_allocator is not None:
+            with contextlib.suppress(BaseException):
+                await self._cancel_and_release_tracked(entry.lease)
+        if entry.permit is not None:
+            self._speculation_ledger.release(entry.permit)
+
+    async def _admit_to_inflight(self, entry: InflightEntry) -> None:
+        """Append a freshly dispatched *entry* to ``_inflight``, unless stop()
+        is requested.
+
+        stop() owns ``_inflight`` once it is requested and may already have
+        drained it, so a dispatch that was under way when it began is ended
+        here rather than appended after the drain, where nothing would resolve
+        it or release its lease (task 7664).
+        """
+        if self._stop_requested.is_set():
+            await self._end_entry_for_shutdown(entry, _shutdown_outcome())
+            return
+        self._inflight_append(entry)
+
     async def stop(self) -> None:
         """Graceful shutdown: drain queues and resolve all pending Futures."""
         self._running = False
@@ -10577,38 +10623,11 @@ class SpeculativeMergeWorker:
             except asyncio.QueueEmpty:
                 break
 
-        # Drain _inflight: cancel every background verify task, clean owned
-        # merge worktrees, release host leases, and resolve pending futures.
-        # Done BEFORE sending sentinels so _verifier_loop sees an empty deque
-        # when the None sentinel arrives — no CancelledError mid-finalize.
-        # Futures are resolved first (before task cancel) so there's no window
-        # where the task is cancelled but the future is still pending.
+        # Drain _inflight BEFORE sending sentinels so _verifier_loop sees an
+        # empty deque when the None sentinel arrives — no CancelledError
+        # mid-finalize.
         for _ie in list(self._inflight):
-            _ie_req = _ie.item.request
-            if not _ie_req.result.done():
-                _ie_req.result.set_result(shutdown)
-            # MQ-reliability kappa (task 2169): retire — this entry never
-            # reaches its own FINALIZING/TERMINAL transition once stop()
-            # short-circuits it here.
-            self._retire_item(_ie_req.request_id)
-            if _ie.verify_task is not None and not _ie.verify_task.done():
-                # shutdown_defensive matches the drain's pattern (cf. the
-                # cancel_and_release suppress below) so a SIGTERM-driven
-                # CancelledError cannot abort the drain loop.
-                await self._teardown_verify_task(
-                    _ie.lease, _ie.verify_task, _ie_req.task_id,
-                    cancel=VerifyCancel.of(VerifyCancelCause.SHUTDOWN, _ie),
-                    shutdown_defensive=True,
-                )
-            await self._release_drained_worktrees(_ie)
-            if _ie.lease is not None and self._host_allocator is not None:
-                with contextlib.suppress(BaseException):
-                    await self._cancel_and_release_tracked(_ie.lease)
-            # η: release THROUGH the ledger (idempotent + discards the token
-            # from ledger.live), guarded by the threaded token rather than
-            # was_speculative — ledger.release(None) would AttributeError.
-            if _ie.permit is not None:
-                self._speculation_ledger.release(_ie.permit)
+            await self._end_entry_for_shutdown(_ie, shutdown)
         # Intentionally mutates _inflight directly (not via _inflight_clear())
         # from the stop coroutine — a legitimate non-owner drain covered by
         # _assert_single_writer's not-self._running gate (task 1999 I7), not
@@ -12295,13 +12314,13 @@ class SpeculativeMergeWorker:
         every ``_verifier_loop`` append site routes through, mirroring
         ``MergeIntake.buffer_owned_request`` on the merger side.
 
-        MQ-reliability kappa (task 2169): both append call sites only reach
-        here for a REAL dispatch (``entry.verify_task`` is not None —
-        passthrough entries finalize inline instead, never appending), and
-        both call sites already transitioned the item to DISPATCHING right
-        before calling ``VerifyDispatcher.dispatch``, so this is always a
-        DISPATCHING -> VERIFYING move. Single chokepoint covers both the
-        DISPATCH-FILL and blocking-get call sites, mirroring
+        MQ-reliability kappa (task 2169): its one caller,
+        :meth:`_admit_to_inflight`, serves both the DISPATCH-FILL and
+        blocking-get sites and only reaches here for a REAL dispatch
+        (``entry.verify_task`` is not None — passthrough entries finalize
+        inline instead, never appending). Both sites already transitioned the
+        item to DISPATCHING right before calling ``VerifyDispatcher.dispatch``,
+        so this is always a DISPATCHING -> VERIFYING move, mirroring
         ``MergeIntake.buffer_owned_request``'s single-chokepoint precedent.
         """
         self._assert_single_writer(self._verifier_task, '_inflight')
@@ -12824,7 +12843,7 @@ class SpeculativeMergeWorker:
                         )
                     continue  # don't append to _inflight; fetch next item
 
-                self._inflight_append(entry)
+                await self._admit_to_inflight(entry)
 
                 # Continue filling only if another slot is free (real verify entries
                 # consume a host slot, so check free_host_count).
@@ -13153,7 +13172,7 @@ class SpeculativeMergeWorker:
                 # The fill loop will block for the next item if a host slot is
                 # free (multi-host overlap) OR break immediately (single-host,
                 # free_host_count()==0) → FINALIZE-HEAD processes the head.
-                self._inflight_append(entry)
+                await self._admit_to_inflight(entry)
                 continue  # restart outer loop
 
     async def _await_head_verify_or_refill(self) -> bool:
@@ -13805,8 +13824,9 @@ class SpeculativeMergeWorker:
 
         Sole caller of ``HostAllocator.cancel_and_release`` — enforced by
         :class:`TestCancelAndReleaseChokepoint`'s AST ratchet.  Its eight call
-        sites are the two ``stop()`` drains (finalizing head and ``_inflight``),
-        the head-failure cascade's in-body release,
+        sites are ``stop()``'s finalizing-head drain,
+        :meth:`_end_entry_for_shutdown` (``stop()``'s ``_inflight`` drain, and a
+        dispatch ended after ``stop()`` is requested), the head-failure cascade's in-body release,
         :meth:`_resolve_and_release` with ``cancel_lease=True``,
         :meth:`_finalize_inflight`'s ``_cancel_release`` path,
         :meth:`_vacate_inflight_entry` (task 4582), an aborted train's
@@ -13915,8 +13935,9 @@ class SpeculativeMergeWorker:
         The sole caller of BOTH steps — :meth:`_abort_remote_verify` and
         ``verify_task.cancel()`` — enforced by
         test_merge_queue_concurrent_verify.py's
-        ``TestVerifyTeardownChokepoint``. Its TEN callers are the two
-        ``stop()`` drain paths (finalizing head and ``_inflight``),
+        ``TestVerifyTeardownChokepoint``. Its TEN callers are ``stop()``'s
+        finalizing-head drain, :meth:`_end_entry_for_shutdown` (``stop()``'s
+        ``_inflight`` drain, and a dispatch ended after ``stop()`` is requested),
         ``run()``'s exit through :meth:`_end_inflight_verifies` (task
         12348),
         :meth:`_tear_down_inflight_entry` (the head-failure cascade, and the
