@@ -415,6 +415,18 @@ class TestDryRun:
         [judgment] = sweeper.ledger.run_judgments(report.run_id)
         assert judgment.verdict is ClaimVerdict.OVERTAKEN
 
+    @pytest.mark.asyncio
+    async def test_a_dry_run_leaves_the_claim_due_for_the_next_run(self, harness, sweeper):
+        _task, key = await _blocker_on_done_task(harness)
+        calibration = sweeper.matching_record(WRITING)
+        await sweeper.run(config=WRITING, calibration=calibration, dry_run=True)
+
+        later = await sweeper.run(config=WRITING, calibration=calibration, now=NOW + timedelta(days=1))
+
+        assert [judgment.key for judgment in sweeper.ledger.run_judgments(later.run_id)] == [key]
+        [row] = sweeper.ledger.write_rows(key)
+        assert row.outcome is WriteOutcome.WRITTEN
+
 
 class TestCrossProject:
     @pytest.mark.asyncio

@@ -4,7 +4,8 @@ Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7. The ledger
 lives at ``<reconciliation.data_dir>/overtaken_claims.db`` and holds four
 things:
 
-- runs, with the backlog each left per claim kind;
+- runs, with the backlog each left per claim kind, and whether it was a dry
+  run, whose verdicts and backlog bind nothing;
 - judgments, each a verdict or a typed failure, with the input seen, the
   note's hash and the adjudicator's identity;
 - the last time each task was seen unfinished;
@@ -66,6 +67,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     started_at TEXT NOT NULL,
+    dry_run INTEGER NOT NULL,
     finished_at TEXT,
     counts_json TEXT
 );
@@ -191,12 +193,12 @@ class OvertakenClaimsLedger:
     def close(self) -> None:
         self._conn.close()
 
-    def begin_run(self, *, started_at: datetime) -> str:
+    def begin_run(self, *, started_at: datetime, dry_run: bool = False) -> str:
         run_id = uuid.uuid4().hex
         with self._conn:
             self._conn.execute(
-                'INSERT INTO runs (run_id, started_at) VALUES (?, ?)',
-                (run_id, _stamp(started_at)),
+                'INSERT INTO runs (run_id, started_at, dry_run) VALUES (?, ?, ?)',
+                (run_id, _stamp(started_at), int(dry_run)),
             )
         return run_id
 
@@ -219,10 +221,11 @@ class OvertakenClaimsLedger:
             )
 
     def recent_backlogs(self, kind: ClaimKind, runs: int) -> list[int]:
-        """The backlog *kind* had at the end of each of the newest *runs* finished runs, newest first."""
+        """The backlog *kind* had at the end of each of the newest *runs* finished runs that
+        were not dry runs, newest first."""
         rows = self._conn.execute(
             'SELECT b.backlog FROM runs r JOIN run_backlogs b ON b.run_id = r.run_id '
-            'WHERE r.finished_at IS NOT NULL AND b.kind = ? '
+            'WHERE r.finished_at IS NOT NULL AND r.dry_run = 0 AND b.kind = ? '
             'ORDER BY r.finished_at DESC, r.rowid DESC LIMIT ?',
             (kind.value, runs),
         )
@@ -250,10 +253,12 @@ class OvertakenClaimsLedger:
         return tuple(_judgment_record(row) for row in rows)
 
     def latest_verdict(self, key: ClaimKey) -> PriorJudgment | None:
-        """The newest verdict for *key*; a failed judgment is no verdict."""
+        """The newest verdict for *key*; neither a failed judgment nor a dry run's verdict is one."""
         row = self._conn.execute(
             f'SELECT verdict, seen, judged_at FROM judgments WHERE {_KEY_MATCH} '
-            'AND verdict IS NOT NULL ORDER BY judged_at DESC, id DESC LIMIT 1',
+            'AND verdict IS NOT NULL '
+            'AND run_id NOT IN (SELECT run_id FROM runs WHERE dry_run = 1) '
+            'ORDER BY judged_at DESC, id DESC LIMIT 1',
             _key_values(key),
         ).fetchone()
         if row is None:

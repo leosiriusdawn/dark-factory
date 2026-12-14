@@ -7437,8 +7437,10 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   task was seen unfinished since the verdict. An `overtaken` file marker is
   never judged again; a `holds` or `unclear` one waits for a further commit
   and `overtaken_claims.rejudge_after_days` (30). A verdict given in shadow
-  or on a `--dry-run` run is ledgered and counts as that judgment, so
-  switching a kind's writes on later writes nothing for it.
+  is ledgered and counts as that judgment, so switching a kind's writes on
+  later writes nothing for it. A `--dry-run` run's verdicts are ledgered too
+  but bind nothing: the next run judges those claims again, and a dry run's
+  backlog does not count toward the backlog alarm.
 - **Shadow, and when it writes.** As shipped the job only records verdicts and
   writes its report: `overtaken_claims.writes.task_link` and
   `.file_marker` are `false`, and no calibration file exists. A kind writes
@@ -7466,7 +7468,8 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   `unclear` write nothing.
 - **Where it records.** The ledger is
   `data/reconciliation/overtaken_claims.db` (`<reconciliation.data_dir>`): one
-  row per run with its backlog per kind, every judgment with what was seen
+  row per run with its backlog per kind and whether it was a dry run, every
+  judgment with what was seen
   and the identity, the last time each task was seen unfinished, and each
   write outcome (`written`, `adopted`, `stale_input`, `failed`, `withheld`).
   Each run replaces one report,
@@ -7508,7 +7511,8 @@ timer is installed: `systemctl --user list-timers --all` is the check.
   ```
 
   `sweep` takes `--project P` (repeatable) and `--dry-run`, which judges,
-  ledgers and reports but writes no amendment; `--config` and `--server-url`
+  ledgers and reports but writes no amendment and leaves every claim it
+  judged due for the next run; `--config` and `--server-url`
   go before the command. `roots` prints the root of each covered project and
   names any project without one on stderr.
   `scripts/fused-memory-overtaken-claims.sh --dry-run` runs the whole nightly

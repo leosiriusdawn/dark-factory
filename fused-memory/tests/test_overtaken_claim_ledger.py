@@ -78,6 +78,13 @@ class TestRuns:
         assert ledger.recent_backlogs(ClaimKind.FILE_MARKER, 2) == [3, 2]
         assert ledger.recent_backlogs(ClaimKind.TASK_LINK, 10) == [9, 7, 0, 5]
 
+    def test_a_dry_runs_backlog_is_not_recent(self, ledger):
+        _finish(ledger, ledger.begin_run(started_at=T0), task_link=4)
+        _finish(ledger, ledger.begin_run(started_at=T0, dry_run=True), task_link=6,
+                at=T0 + timedelta(hours=1))
+
+        assert ledger.recent_backlogs(ClaimKind.TASK_LINK, 2) == [4]
+
 
 class TestJudgments:
     def test_latest_verdict_is_the_newest_verdict(self, ledger):
@@ -102,6 +109,18 @@ class TestJudgments:
     def test_a_failure_alone_leaves_the_claim_unjudged(self, ledger):
         ledger.record_judgment(ledger.begin_run(started_at=T0), _failure())
         assert ledger.latest_verdict(KEY) is None
+
+    def test_a_dry_runs_verdict_binds_nothing(self, ledger):
+        ledger.record_judgment(ledger.begin_run(started_at=T0), _verdict(verdict=ClaimVerdict.HOLDS))
+        dry = ledger.begin_run(started_at=T0, dry_run=True)
+        ledger.record_judgment(dry, _verdict(verdict=ClaimVerdict.OVERTAKEN, at=T0 + timedelta(days=1)))
+        ledger.record_judgment(dry, _verdict(FILE_KEY, verdict=ClaimVerdict.OVERTAKEN, seen='a1'))
+
+        prior = ledger.latest_verdict(KEY)
+        assert prior is not None
+        assert prior.verdict is ClaimVerdict.HOLDS
+        assert ledger.latest_verdict(FILE_KEY) is None
+        assert [judgment.key for judgment in ledger.run_judgments(dry)] == [KEY, FILE_KEY]
 
     def test_an_unjudged_key_has_no_verdict(self, ledger):
         assert ledger.latest_verdict(FILE_KEY) is None

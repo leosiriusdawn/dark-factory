@@ -15,8 +15,9 @@ Usage:
         overtaken_claims.writes switch is on and a calibration record matches the
         judge's model and prompt, files its alarms into the home project's
         escalation queue, and replaces <reconciliation.data_dir>/
-        overtaken_claims_report.json. --dry-run writes no amendment. It prints
-        the run id, each kind's write standing, the counts and the report path.
+        overtaken_claims_report.json. --dry-run writes no amendment, and its
+        verdicts leave each claim due for the next run. It prints the run id,
+        each kind's write standing, the counts and the report path.
     roots
         Print the absolute root of each project a sweep covers, one per line,
         and name on stderr any covered project with no known root. The timer's

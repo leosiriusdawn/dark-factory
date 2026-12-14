@@ -325,7 +325,8 @@ async def run_sweep(
     is begun in *ledger*.
     """
     notes = {project: await census.declaring_notes(project) for project in settings.projects}
-    run = _Run(server, history, ledger, settings, ledger.begin_run(started_at=now), now)
+    run_id = ledger.begin_run(started_at=now, dry_run=settings.dry_run)
+    run = _Run(server, history, ledger, settings, run_id, now)
     standings = {
         kind: write_standing(
             kind, adjudicate.identity, writes_on=settings.writes[kind], records=calibration_records,
