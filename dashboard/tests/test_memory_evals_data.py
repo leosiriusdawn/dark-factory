@@ -441,9 +441,8 @@ class TestTrendsAndCurrentValues:
         }
         for metric in eval_a['metrics']:
             trend = metric['trend']
-            assert set(trend) == {'labels', 'values'}
-            assert trend['labels'] == eval_a['run_stamps']
-            assert len(trend['values']) == len(trend['labels'])
+            assert set(trend) == {'values'}
+            assert len(trend['values']) == len(eval_a['run_stamps'])
 
         assert by_id['dangling-pointers']['trend']['values'] == [4.0, 5.0, 6.0]
 
@@ -455,7 +454,7 @@ class TestTrendsAndCurrentValues:
         eval_a = build_memory_evals(root, _corpus(esc_dir), _RECON_QUEUE)['evals'][0]
         latecomer = next(m for m in eval_a['metrics'] if m['metric_id'] == 'latecomer')
 
-        assert latecomer['trend']['labels'] == eval_a['run_stamps']
+        assert len(latecomer['trend']['values']) == len(eval_a['run_stamps'])
         assert latecomer['trend']['values'] == [None, None, 7.0]
 
     def test_scalars_come_from_the_latest_run(self, tmp_path: Path) -> None:
@@ -590,7 +589,7 @@ class TestTrendCap:
         # runs ago would read as current.
         assert eval_a['run_stamps'] == ['20260703T031500Z', '20260704T031500Z', '20260705T031500Z']
         trend = eval_a['metrics'][0]['trend']
-        assert trend['labels'] == eval_a['run_stamps']
+        assert set(trend) == {'values'}
         assert trend['values'] == [3.0, 4.0, 5.0]
 
     def test_truncated_reports_the_actual_drop_not_a_constant(self, tmp_path, monkeypatch) -> None:
@@ -4142,9 +4141,10 @@ class TestMemoryEvalsEndpoint:
         by_id = {m['metric_id']: m for m in row['metrics']}
         assert set(by_id) == {'canonical-in-top-5', 'dangling-pointers'}
 
-        # Trends: a full-width series over the shared run axis.
+        # Trends: a full-width series over the eval's run_stamps, the one run axis.
+        for metric in row['metrics']:
+            assert 'labels' not in metric['trend'], metric['metric_id']
         trend = by_id['canonical-in-top-5']['trend']
-        assert trend['labels'] == list(_ROUTE_RUNS)
         assert trend['values'] == [0.94, 0.94, 0.94]
         assert by_id['canonical-in-top-5']['current_value'] == 0.94
         assert by_id['canonical-in-top-5']['rule_kind'] == 'proportion'
@@ -4555,7 +4555,7 @@ class TestCommittedExemplarBoundary:
             'topic-canonical-present', 'search-latency-p50-ms',
         }
         for metric_id, metric in by_id.items():
-            assert metric['trend']['labels'] == _RH_RUNS, metric_id
+            assert 'labels' not in metric['trend'], metric_id
             assert len(metric['trend']['values']) == 5, metric_id
 
         # The committed series, verbatim — including the 0704 regression spike
