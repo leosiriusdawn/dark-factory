@@ -99,6 +99,7 @@ class TestWriteMergeHeartbeat:
             'drain': None,
             'verifies_in_flight': [],
             'deployed_sha': None,
+            'verify_host_benches': [],
         }
         assert isinstance(payload['ts_epoch'], float)
 
@@ -121,6 +122,47 @@ class TestWriteMergeHeartbeat:
 
         payload = json.loads((fleet_dir / 'orchestrator-reify.service.json').read_text())
         assert payload['deployed_sha'] == deployed.to_wire()
+
+    async def test_heartbeat_carries_the_benched_verify_hosts(
+        self, harness: Harness, tmp_path: Path, monkeypatch
+    ):
+        """Task 9050: the quarantined rows of the worker's snapshot hosts block, and only those."""
+        fleet_dir = tmp_path / 'fleet'
+        monkeypatch.setenv('ORCH_UNIT', 'orchestrator-reify.service')
+        monkeypatch.setenv('ORCH_FLEET_DIR', str(fleet_dir))
+        reason = 'battery BAT1 Discharging 30%: discharging below the floor'
+        worker = MagicMock()
+        worker.snapshot.return_value = {'depth': 0, 'hosts': [
+            {'name': 'leo-laptop', 'is_local': False, 'quarantined': True,
+             'quarantine_class': 'power', 'kind': 'power', 'reason': reason,
+             'unavailable_since': 50.0, 'streak': 1},
+            {'name': 'desktop', 'is_local': False, 'quarantined': False,
+             'quarantine_class': None, 'kind': None, 'reason': None,
+             'unavailable_since': None, 'streak': None},
+        ]}
+        harness._merge_worker = worker
+
+        await harness._write_merge_heartbeat()
+
+        payload = json.loads((fleet_dir / 'orchestrator-reify.service.json').read_text())
+        assert payload['verify_host_benches'] == [{
+            'host': 'leo-laptop', 'quarantine_class': 'power', 'kind': 'power',
+            'reason': reason, 'unavailable_since': 50.0,
+        }]
+
+    async def test_no_worker_writes_no_benched_verify_hosts(
+        self, harness: Harness, tmp_path: Path, monkeypatch
+    ):
+        """Task 9050: with no merge worker built, the heartbeat still carries the field, empty."""
+        fleet_dir = tmp_path / 'fleet'
+        monkeypatch.setenv('ORCH_UNIT', 'orchestrator-reify.service')
+        monkeypatch.setenv('ORCH_FLEET_DIR', str(fleet_dir))
+        harness._merge_worker = None
+
+        await harness._write_merge_heartbeat()
+
+        payload = json.loads((fleet_dir / 'orchestrator-reify.service.json').read_text())
+        assert payload['verify_host_benches'] == []
 
     async def test_busy_tick_writes_heartbeat_with_merge_idle_false(
         self, harness: Harness, tmp_path: Path, monkeypatch
