@@ -1136,6 +1136,7 @@ class AgentStub:
         # Last env_overrides seen per role — set by invoke_agent before dispatch.
         self.env_overrides_by_role: dict[str, dict[str, str] | None] = {}
         self.sandbox_extras_by_role: dict[str, list[str] | None] = {}
+        self.canon_root_by_role: dict[str, str] = {}
         self._impl_iteration = 0
         # Sequence of verify results to return (pops from front)
         self._verify_results = list(verify_results or [VerifyResult(
@@ -1178,12 +1179,14 @@ class AgentStub:
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
+        canon_root: str = '',
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)
         self.calls.append(role)
         self.env_overrides_by_role[role] = env_overrides
         self.sandbox_extras_by_role[role] = sandbox_extras
+        self.canon_root_by_role[role] = canon_root
 
         if role == 'architect':
             return await self._architect(cwd)

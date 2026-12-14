@@ -183,6 +183,12 @@ _ALLOWED_RENAMERS = {
         'leg removes it (task 12088). No content to write; the rename is the '
         'operation. Same class as EventQueue.replay_dead_letters / '
         'GitOps._rename_unregistered.',
+    ('orchestrator/src/orchestrator/build_canon.py', '_claim'):
+        'MOVES an existing stamped build DIRECTORY out of the worktree into an '
+        'owned claims dir under a held flock, as an atomic CLAIM so exactly one '
+        'concurrent resolver removes it (task 10785). No content to write; the '
+        'rename is the operation. Same class as pytest_temp_root._claim_if_stale '
+        '/ GitOps._rename_unregistered.',
     ('orchestrator/src/orchestrator/mcp/markup_outbox.py', '_set_aside'):
         'MOVES an existing outbox entry aside as <entry>.rejected (task 7927) '
         'so the relay stops retrying it. No content to write; the rename is '

@@ -83,6 +83,7 @@ from orchestrator import (
     verify_plan,
     verify_tests_only_selection,
 )
+from orchestrator.build_canon import resolve_leg_launcher_reaping_stamped
 from orchestrator.cargo_scope import (
     discover_workspace_crates,
     files_to_crates,
@@ -8880,6 +8881,12 @@ async def run_verification(
             'concurrent' if concurrent else 'sequential',
         )
 
+    # Once per call, before any leg: concurrent module verifies share the
+    # worktree, and the reap inside must run before a leg rebuilds (PRD C8).
+    launcher = await resolve_leg_launcher_reaping_stamped(
+        config.build_canon, worktree, config.git.reap_build_artifact_dirs,
+    )
+
     # Resolve the streaming log path for each label.  Identical to the
     # filename computed in ``_persist_attempt_logs`` so that ``_run_cmd``'s
     # streamed file is the same file ``_persist_attempt_logs`` would have
@@ -9054,10 +9061,7 @@ async def run_verification(
         # so a misconfig never makes a verify spawn fail.
         cmd = _govern_cpu_str(cmd, _resolve_governed_exec_path(config, worktree, role))
         assert cmd is not None  # _govern_cpu_str returns None only when cmd is None; guarded above
-        if admission:
-            prefix = _resolve_nice_prefix(config, role)
-            if prefix:
-                cmd = f'{shlex.join(prefix)} /bin/bash -c {shlex.quote(cmd)}'
+        cmd = launcher.shell_command(cmd, _resolve_nice_prefix(config, role) if admission else [])
         if label is LegSlot.TEST and not admission:
             _mark_plan_granted(admission_request)
         slot_requested = time.monotonic()
@@ -9222,12 +9226,9 @@ async def run_verification(
                             capped, _resolve_governed_exec_path(config, worktree, role),
                         )
                         assert governed is not None  # None only for a None input
-                        if admission:
-                            seg_prefix = _resolve_nice_prefix(config, role)
-                            if seg_prefix:
-                                governed = (
-                                    f'{shlex.join(seg_prefix)} /bin/bash -c {shlex.quote(governed)}'
-                                )
+                        governed = launcher.shell_command(
+                            governed, _resolve_nice_prefix(config, role) if admission else [],
+                        )
                         segment_started_at = datetime.now(UTC).isoformat()
                         capture = await captures.enter_async_context(allocate_command_capture())
                         segment_outcome = await _run_cmd(
@@ -12574,6 +12575,7 @@ async def run_main_tip_sweep(
             warm_seed=seed_mode is SweepSeedMode.WARM, role='background',
         ) as sweep_tree:
             tmp_path = sweep_tree.path
+            own_roots = (str(tmp_path), *filter(None, [config.build_canon.root]))
 
             def _enoent_on_self(r: 'VerifyResult') -> bool:
                 """SECONDARY backstop (task 2507): True iff *r* is a
@@ -12590,14 +12592,15 @@ async def run_main_tip_sweep(
                 stops the warm-lane-GC race that used to cause exactly
                 this ENOENT); it backstops residual worktree-vanish causes
                 (disk fault, a manual ``rm``) after the flock closes the
-                GC race.
+                GC race. Compiler errors name CANON (build_canon.root), not
+                tmp_path, for a leg that ran there (PRD C8).
                 """
                 if r.passed or not r.cause_hint:
                     return False
                 hint_lower = r.cause_hint.lower()
                 return (
                     ('no such file or directory' in hint_lower or '[errno 2]' in hint_lower)
-                    and str(tmp_path) in r.cause_hint
+                    and any(root in r.cause_hint for root in own_roots)
                 )
 
             # Run full (unscoped) verification — all discovered subprojects, no scope filter.

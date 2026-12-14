@@ -62,6 +62,7 @@ from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
 from shared.project_layout import verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
+from shared.python_env import without_python_env_selection
 from shared.quality_series.rows import CharterClass
 from shared.task_claimant import compose_claimant_run_id
 from shared.task_fields import dependency_ids
@@ -140,6 +141,7 @@ from orchestrator.branch_stack import (
     StackRecordState,
     StackTarget,
 )
+from orchestrator.build_canon import agent_path
 from orchestrator.completion_record import completion_record_metadata
 from orchestrator.config import (
     ENV_OVERRIDE_ROLES,
@@ -15774,6 +15776,9 @@ class TaskWorkflow:
         overrides it, and so does the global env_overrides for the
         config.py::ENV_OVERRIDE_ROLES roles only. It is not counted as infra
         for the clobber warning.
+
+        build_canon.shim_dir, when set, is prepended to every role's PATH
+        with $HOME/.cargo/bin after it (PRD C8).
         """
         merged: dict[str, str] = {}
         if role.name in ('architect', 'implementer', 'debugger'):
@@ -15798,7 +15803,14 @@ class TaskWorkflow:
                 role.name,
                 clobbered,
             )
-        return {**(tool_env or {}), **merged, **role_overrides} or None
+        env = {**(tool_env or {}), **merged, **role_overrides}
+        canon_path = agent_path(
+            self.config.build_canon.shim_dir, Path.home(),
+            env.get('PATH') or without_python_env_selection(os.environ).get('PATH', ''),
+        )
+        if canon_path is not None:
+            env['PATH'] = canon_path
+        return env or None
 
     def _build_spawn_env(self, role: AgentRole) -> dict[str, str]:
         """Build the CLAUDE_SPAWN_* spawn-identity env for this agent invocation.
@@ -16440,6 +16452,7 @@ class TaskWorkflow:
                     output_schema=output_schema,
                     sandbox_modules=sandbox_modules,
                     sandbox_extras=sandbox_extras,
+                    canon_root=self.config.build_canon.root,
                     effort=effort_val,
                     backend=backend_val,
                     # Rides the same **invoke_kwargs forwarding path as backend=

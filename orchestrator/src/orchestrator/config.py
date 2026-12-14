@@ -53,6 +53,7 @@ from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
 from shared.yaml_memo import load_yaml_file
 
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.build_canon_config import BuildCanonConfig
 
 # Strictly one-way (config -> config_census_ignore): the census-ignore grammar
 # and audit are kept OUT of this already-oversized module, and that module
@@ -6484,6 +6485,9 @@ class OrchestratorConfig(BaseSettings):
     # Defect-test gates and the verify-leg plugin injection (plans/defect-tests-prd.md).
     defect_tests: DefectTestsConfig = Field(default_factory=DefectTestsConfig)
 
+    # Canonical build path, host-local (plans/canonical-build-path-shared-cache-prd.md C8).
+    build_canon: BuildCanonConfig = Field(default_factory=BuildCanonConfig)
+
     # Warm-lane session-resume guard (task γ, plans/warm-lane-session-resume-prd.md).
     # An absent stanza yields the enabled-by-default instance (default_factory
     # suffices — no defaults.yaml edit, like delivered_checks). Read by the
@@ -7990,6 +7994,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('shadow_eval', ShadowEvalConfig),
     # Defect tests: green tier, so the human gate flips mode without a restart (PRD Config).
     _submodel_leaf_paths('defect_tests', DefectTestsConfig),
+    # Build canon: read at each leg launch and agent launch, so a reload applies to the next one.
+    _submodel_leaf_paths('build_canon', BuildCanonConfig),
     {
         # Steward grace
         'steward_completion_timeout',

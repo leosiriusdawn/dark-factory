@@ -163,6 +163,13 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         Fidelity.MERGE_NEUTRAL, 'Lint-first skips test and type check only after lint is already red.'
     ),
     'cpu_governance': Classified(Fidelity.MERGE_NEUTRAL, 'An exec wrapper around the same commands.'),
+    'build_canon': Classified(
+        Fidelity.MERGE_NEUTRAL,
+        'Task 10785 (PRD C8): host-local by design and never carried in verify_env or the spec. '
+        "It decides only whether a leg starts through the tree's own scripts/canon_run.py, which "
+        'runs the same command over the same tree at CANON (PRD decisions 5 and 6), under the '
+        'standing rule that a cache never changes a verdict.',
+    ),
     'max_concurrent_module_verifies': Classified(Fidelity.MERGE_NEUTRAL, _FAN_OUT_CAP),
     'merge_verify_max_concurrent_modules': Classified(Fidelity.MERGE_NEUTRAL, _FAN_OUT_CAP),
     'project_root': Classified(

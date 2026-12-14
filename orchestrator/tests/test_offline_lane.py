@@ -32,13 +32,17 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _canon_stub import canon_calls, write_canon_stub
 from _lane_episode_fakes import Clock, FakeLedgerClient
 from _offline_lane_drive import await_lane_passes
 from _orch_helpers import pydantic_spec
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
+from shared.verify_admission import nice_prefix
 
+from orchestrator.build_canon import CLAIMS_DIR
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.config import (
     RELOADABLE_FIELDS,
     GitConfig,
@@ -97,6 +101,7 @@ def _make_config(tmp_path: Path, **git_overrides) -> MagicMock:
     config.project_root = tmp_path
     config.git = GitConfig(**git_overrides)
     config.verify_cold_preprovision_command = ''
+    config.build_canon = BuildCanonConfig()
     return config
 
 
@@ -794,8 +799,8 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
     mock_exec.assert_awaited_once()
     argv = mock_exec.call_args.args
     kwargs = mock_exec.call_args.kwargs
-    assert list(argv) == ['scripts/run-offline-deep.sh', '--test-threads=6'], (
-        'argv must invoke the offline-deep script with the thread count'
+    assert list(argv) == [*nice_prefix('background'), 'scripts/run-offline-deep.sh', '--test-threads=6'], (
+        'argv must invoke the offline-deep script with the thread count, in the background tier its own role applies'
     )
     assert kwargs['cwd'] == str(wt_path), 'cwd must be the _offline-deep worktree'
     assert kwargs['env']['DF_VERIFY_ROLE'] == 'offline', (
@@ -1046,7 +1051,9 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
     lane_pass = worker.records.current_pass(LEGACY_NUMERIC_COMMAND)
     assert lane_pass is not None
     confirm_call = mock_exec.call_args_list[1]
-    assert list(confirm_call.args) == ['scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed']
+    assert list(confirm_call.args) == [
+        *nice_prefix('background'), 'scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed',
+    ]
     assert confirm_call.kwargs['cwd'] == str(wt_path)
     _assert_lane_env(confirm_call.kwargs['env'])
     assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == b'tests::test_b\ntests::test_a\n'
@@ -1956,3 +1963,43 @@ async def test_a_failed_provision_still_runs_every_leg_of_its_pass_in_order(
     assert legs_run == [('q@HEAD1', True), ('r@HEAD1', True)]
     [failed] = [record for record in caplog.records if record.name == 'orchestrator.offline_lane_runs']
     assert 'failed (exit 1)' in failed.getMessage()
+
+
+# Task 10785 (PRD C8): the worker resolves each lane run's launcher from its live config.
+
+_CANON_HEAD = 'c' * 40
+
+
+def _canon_worker(tmp_path: Path, root: str) -> tuple[OfflineLaneWorker, Path]:
+    config = _make_config(tmp_path, reap_build_artifact_dirs=['target'])
+    config.build_canon = BuildCanonConfig(root=root)
+    worker = _make_worker(tmp_path, config=config)
+    worker.records.allocate_pass('q', Leg.GENERIC, _CANON_HEAD)
+    wt = tmp_path / 'wt'
+    wt.mkdir()
+    write_canon_stub(wt)
+    return worker, wt
+
+
+@pytest.mark.asyncio
+async def test_the_workers_command_runner_goes_through_the_primitive_when_canon_is_set(tmp_path):
+    worker, wt = _canon_worker(tmp_path, '/opt/reify-canon/ws')
+
+    returncode, _tail = await worker.command_runner(LaneCommand(name='q', command='true'), wt, _CANON_HEAD)
+
+    assert returncode == 0
+    assert canon_calls(wt) == [['exec', '--', 'sh', '-c', 'true']]
+
+
+@pytest.mark.asyncio
+async def test_the_workers_command_runner_reaps_a_stamped_dir_when_canon_is_unset(tmp_path):
+    worker, wt = _canon_worker(tmp_path, '')
+    (wt / 'target').mkdir()
+    (wt / 'target' / '.reify-build-root').write_text('/opt/reify-canon/ws')
+
+    returncode, _tail = await worker.command_runner(LaneCommand(name='q', command='true'), wt, _CANON_HEAD)
+
+    assert returncode == 0
+    assert canon_calls(wt) is None
+    assert not (wt / 'target').exists()
+    assert not (wt.parent / CLAIMS_DIR).exists()

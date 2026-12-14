@@ -401,10 +401,11 @@ async def _confirm_generic(
     if plan.refused_id is not None:
         return Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, plan.refused_id)
     launched = await runner(
-        [*nice_prefix('background'), *plan.argv],
+        plan.argv,
         cwd=run_cwd,
         output_format=OutputFormat.PYTEST,
         junit_path=plan.junit_path,
+        nice=nice_prefix('background'),
     )
     return _compared(mode, detect, launched.record)
 
@@ -425,6 +426,7 @@ async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed |
         cwd=worktree,
         output_format=OutputFormat.OPAQUE,
         junit_path=None,
+        nice=nice_prefix('background'),
     )
     record = launched.record
     unfinished = _unfinished(record, _UNFINISHED_CONFIRM)
@@ -448,6 +450,7 @@ async def _confirm_infra(
         cwd=worktree,
         output_format=OutputFormat.INFRA,
         junit_path=None,
+        nice=(),
     )
     return _compared(ConfirmMode.INTERSECTED, detect, launched.record)
 
