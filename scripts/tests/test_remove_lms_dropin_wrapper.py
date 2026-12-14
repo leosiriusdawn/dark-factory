@@ -870,7 +870,7 @@ def test_prune_reaps_bare_default_template_residue_but_only_when_stale(tmp_path:
     run is 5.2s against ``_STALE_AFTER_S = 3600.0`` (~690x).  This matters
     most on the one path where the sweep runs UNSERIALIZED:
     test_shell_selftest_passes calls ``_prune_stale_selftest_units`` BEFORE
-    entering ``_serialized_selftest_slot()``, so the freshness guard is the
+    entering ``_serialized_selftest_slot``, so the freshness guard is the
     ENTIRE protection there -- which is why this gets its own assertion
     rather than riding on test_prune_leaves_a_fresh_selftest_unit_alone,
     which covers only the unique-name arm.
@@ -1057,8 +1057,8 @@ _LOCK_POLL_S = 0.25
 
 
 @contextlib.contextmanager
-def _serialized_selftest_slot(*, wait_s: float = _LOCK_WAIT_S) -> Iterator[Path]:
-    """Hold an exclusive host-wide slot for driving the .sh, or skip.
+def _serialized_selftest_slot(unit_dir: Path, *, wait_s: float = _LOCK_WAIT_S) -> Iterator[Path]:
+    """Hold an exclusive host-wide slot, a lock file in *unit_dir*, or skip.
 
     `fcntl.flock` rather than a lockfile-existence protocol on purpose: the
     kernel drops a flock when the holding file description closes, INCLUDING
@@ -1076,7 +1076,7 @@ def _serialized_selftest_slot(*, wait_s: float = _LOCK_WAIT_S) -> Iterator[Path]
     dir and a busy host are environment facts, and the guarded tests are
     already skipif-gated on exactly that kind of fact.
     """
-    lock_path = _unit_dir() / _LOCK_NAME
+    lock_path = unit_dir / _LOCK_NAME
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
@@ -1110,13 +1110,10 @@ def _serialized_selftest_slot(*, wait_s: float = _LOCK_WAIT_S) -> Iterator[Path]
         os.close(fd)
 
 
-def test_serialized_slot_is_exclusive_and_released(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_serialized_slot_is_exclusive_and_released(tmp_path: Path) -> None:
     """The slot must actually EXCLUDE a concurrent holder, and let go after.
 
-    Host-independent: XDG_RUNTIME_DIR is redirected at tmp_path, so no systemd
+    Host-independent: the unit dir is under tmp_path, so no systemd
     and no real unit dir are involved and this runs everywhere -- including
     the sandboxes where the two subprocess tests skip.  A lock that silently
     failed to exclude would restore the unbounded contention this seam exists
@@ -1127,10 +1124,10 @@ def test_serialized_slot_is_exclusive_and_released(
     descriptions even inside one process, so this models the cross-process
     case without spawning one.
     """
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    unit_dir = tmp_path / "systemd" / "user"
 
-    with _serialized_selftest_slot() as lock_path:
-        assert lock_path == tmp_path / "systemd" / "user" / _LOCK_NAME
+    with _serialized_selftest_slot(unit_dir) as lock_path:
+        assert lock_path == unit_dir / _LOCK_NAME
         rival = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             with pytest.raises(OSError):
@@ -1148,10 +1145,7 @@ def test_serialized_slot_is_exclusive_and_released(
         os.close(rival)
 
 
-def test_serialized_slot_skips_rather_than_fails_when_contended(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_serialized_slot_skips_rather_than_fails_when_contended(tmp_path: Path) -> None:
     """A busy host must SKIP, never go red -- the point of the whole seam.
 
     ``wait_s=0`` renders "the deadline expired" without sleeping.  If this
@@ -1159,7 +1153,6 @@ def test_serialized_slot_skips_rather_than_fails_when_contended(
     environment fact as a defect and block every merge repo-wide, which is the
     exact outcome this module must not produce.
     """
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     unit_dir = tmp_path / "systemd" / "user"
     unit_dir.mkdir(parents=True)
 
@@ -1171,7 +1164,7 @@ def test_serialized_slot_skips_rather_than_fails_when_contended(
         # raised during acquisition is still what gets caught.
         with (
             pytest.raises(pytest.skip.Exception, match="fleet concurrency"),
-            _serialized_selftest_slot(wait_s=0.0),
+            _serialized_selftest_slot(unit_dir, wait_s=0.0),
         ):
             pytest.fail("the slot must not be entered while a rival holds the lock")
     finally:
@@ -1246,14 +1239,13 @@ def _run_selftest(
     )
 
 
-def _remove_template_residue(template: str) -> None:
-    """Delete one template's unit + drop-in dir from the REAL unit directory.
+def _remove_template_residue(unit_dir: Path, template: str) -> None:
+    """Delete one template's unit + drop-in dir from *unit_dir*.
 
     The .sh cleans up after itself via `trap cleanup EXIT`; this is the
     belt-and-braces for the path where it cannot -- a mid-test failure or an
     exception raised between launch and assertion.  Best-effort by design.
     """
-    unit_dir = _unit_dir()
     try:
         (unit_dir / f"{template}.service").unlink(missing_ok=True)
         shutil.rmtree(unit_dir / f"{template}.service.d", ignore_errors=True)
@@ -1499,19 +1491,22 @@ def test_shell_selftest_passes() -> None:
     bounded, skip-terminated wait instead.
     """
     _require_systemd_user_manager()
-    _prune_stale_selftest_units(_unit_dir(), now=time.time())
+    # Resolved once, after the guard proved it resolves, so the prune, the
+    # slot and the residue sweep all act on one dir and none can raise.
+    unit_dir = _unit_dir()
+    _prune_stale_selftest_units(unit_dir, now=time.time())
 
     # The slot is acquired BEFORE the template is generated and released only
     # after the residue sweep, so the whole install/drive/assert/clean cycle --
     # not merely the subprocess -- is exclusive host-wide.
-    with _serialized_selftest_slot():
+    with _serialized_selftest_slot(unit_dir):
         template = _unique_template()
         try:
             result = _run_selftest(template)
             _skip_if_host_bus_dropped(result, template)
             _assert_selftest_passed(result, template)
         finally:
-            _remove_template_residue(template)
+            _remove_template_residue(unit_dir, template)
 
 
 # ---------------------------------------------------------------------------
