@@ -25,6 +25,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from _fake_systemd_scopes import (
@@ -35,6 +36,7 @@ from _fake_systemd_scopes import (
     read_pidfile,
     read_ready_unit,
     sigkill_owner,
+    spawner_gate_release,
     start_scope_owner,
     wait_pid_gone,
 )
@@ -51,6 +53,7 @@ from _verify_task_cli import (
     wait_for_child,
 )
 from click.testing import Result
+from shared.proc_group import pid_running
 
 import orchestrator.cli as cli_module
 import orchestrator.cli_config as cli_config
@@ -60,8 +63,10 @@ from orchestrator.task_verify_spec import task_spec_to_json
 from orchestrator.verify_cancel import (
     WATCHDOG_FIRE_TRIGGER_TOKEN,
     WatchdogTrigger,
+    collect_descendants,
     kill_process_tree,
     pgid_file,
+    read_ppid_map,
 )
 from orchestrator.verify_runner import result_from_json
 from orchestrator.verify_scope_registry import reap_dead_runs, registry_dir
@@ -272,6 +277,10 @@ def _kill_leftover_scopes(fake: FakeScopeSystemd) -> None:
 class _RealVerifyTask:
     """A real ``verify-task --request-id`` child whose one leg leaves an orphaned scope.
 
+    The orphan's spawner holds it inside the child's /proc tree until
+    wait_for_leg_orphan opens the spawner gate, so every run exercises the wait
+    for its escape: it is handed over only once outside that tree.
+
     Its stderr goes to a file and its stdout to /dev/null, so no wait can block
     on a pipe the test is not reading. Only stdin, the dispatch channel, is a pipe.
     """
@@ -291,9 +300,14 @@ class _RealVerifyTask:
         )
         self.pgid_file = pgid_file(GitOps(self.config.git, repo).worktree_base, request_id)
         self.orphan_pidfile = tmp_path / 'orphan.pid'
+        self._spawner_gate = tmp_path / 'spawner.gate'
+        os.mkfifo(self._spawner_gate)
         self._stderr_file = tmp_path / 'verify-task.stderr'
         self._fake = fake
-        test_command = f'{orphan_command(self.orphan_pidfile)}; {leg_tail}'
+        test_command = (
+            f'{orphan_command(self.orphan_pidfile, spawner_gate=self._spawner_gate)}; '
+            f'{leg_tail}'
+        )
         with self._stderr_file.open('wb') as stderr:
             self.child = subprocess.Popen(
                 [sys.executable, '-c', 'from orchestrator.cli import main; main()',
@@ -333,14 +347,33 @@ class _RealVerifyTask:
                 self.child.stdin.close()
 
     def wait_for_leg_orphan(self) -> int:
-        """The pid of the orphan the leg started, waited for on the child's own time."""
-        if not wait_for_child(self.child, lambda: _holds_a_pid(self.orphan_pidfile)):
-            returncode = self.child.poll()
-            pytest.fail(
-                f'verify-task (poll={returncode!r}) never started its leg orphan; '
-                f'stderr: {self.stop()[-3000:]}'
-            )
-        return read_pidfile(self.orphan_pidfile)
+        """The live leg orphan's pid, once it is outside the child's /proc walk, on the child's own time."""
+        if not wait_for_child(self.child, spawner_gate_release(self._spawner_gate)):
+            self._fail('never reached its spawner gate')
+        if not wait_for_child(self.child, self._leg_orphan_escaped):
+            orphan = _held_pid(self.orphan_pidfile)
+            if orphan is None:
+                self._fail('never started its leg orphan')
+            elif not pid_running(orphan):
+                self._fail(f"leg orphan {orphan} died before it left the child's /proc tree")
+            else:
+                self._fail(f"leg orphan {orphan} never left the child's /proc tree")
+        orphan = _held_pid(self.orphan_pidfile)
+        assert orphan is not None
+        return orphan
+
+    def _leg_orphan_escaped(self) -> bool:
+        orphan = _held_pid(self.orphan_pidfile)
+        return (
+            orphan is not None
+            and pid_running(orphan)
+            and orphan not in collect_descendants(self.child.pid, read_ppid_map())
+        )
+
+    def _fail(self, unmet: str) -> NoReturn:
+        pytest.fail(
+            f'verify-task (poll={self.child.poll()!r}) {unmet}; stderr: {self.stop()[-3000:]}'
+        )
 
     def stop(self) -> str:
         """Kill the child's tree, then every scope nothing stopped, then reap; its stderr."""
@@ -353,12 +386,11 @@ class _RealVerifyTask:
         return self.stderr()
 
 
-def _holds_a_pid(path: Path) -> bool:
+def _held_pid(path: Path) -> int | None:
     try:
-        int(path.read_text().strip())
+        return int(path.read_text().strip())
     except (OSError, ValueError):
-        return False
-    return True
+        return None
 
 
 @contextlib.contextmanager
