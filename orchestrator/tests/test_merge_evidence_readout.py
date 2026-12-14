@@ -41,7 +41,12 @@ from _scripts_loader import load_script
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
-from orchestrator.merge_lane.observation import read_merge_observation
+from orchestrator.merge_lane.observation import (
+    ChainBuild,
+    read_merge_observation,
+    skipped_facts,
+    write_merge_observation,
+)
 from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancel,
     VerifyCancelCause,
@@ -217,6 +222,24 @@ class TestRim:
             title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
         }
 
+    def test_a_row_whose_timestamp_does_not_parse_is_counted_skipped(self, tmp_path, capsys):
+        """The row is the writer's; its stored timestamp is garbled after the write, within the window's bounds."""
+        db = empty_events_db(tmp_path)
+        cancel = VerifyCancel(VerifyCancelCause.SHUTDOWN, started_at=0.0, host='local')
+        row_id = EventStore(db, run_id='rim').emit(
+            EventType.merge_verify_cancelled, task_id='t1',
+            data=merge_verify_cancelled_data(cancel, now=30.0, window=VerifyDurationWindow(maxlen=8)),
+        )
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute('UPDATE events SET timestamp=? WHERE id=?', ('2026-12-14T12:00:00+00:00 garbled', row_id))
+
+        out = run_readout(db, capsys, now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC))
+
+        assert f'{SKIPPED_PREFIX}merge_verify_cancelled 1' in header(out)
+        assert sections(out)['verify time torn down behind a red batch, by batch size'] == [
+            no_rows_line('merge_verify_cancelled'),
+        ]
+
 
 def own_count(observation: dict[str, Any]) -> int:
     return sum(1 for member in observation['tree']['members'] if member['own'])
@@ -273,8 +296,8 @@ class TestAScannedRedBatch:
         ]
 
         trees = scan['data']['trees']
-        assert len(trees) == 6
-        assert out['seconds per scanned tree'] == [readout.series_line([tree['secs'] for tree in trees], 's')]
+        assert [tree['secs'] for tree in trees] == [1.0] * 6
+        assert out['seconds per scanned tree'] == ['  n 6  p50 1.0s  p90 1.0s  max 1.0s']
         assert out['scan queue waits'] == [readout.series_line([scan['data']['waited_secs']], 's')]
 
         (begun,) = [row for row in changes if row['data']['change'] == 'scan_begun']
@@ -307,6 +330,63 @@ class TestAScannedRedBatch:
         assert out['queue wait by day'] == [
             f'  {day}  {readout.figures(lead["wait"], "min")}' for day, lead in leads.items()
         ]
+
+    async def test_a_window_that_cuts_the_red_batch_from_its_scan_leaves_each_half_unjoined(self, tmp_path, capsys):
+        """Ending at the red verdict, the batch has no route yet; starting after it, the culprit has no tree to read a tip from."""
+        scene = deep_scene(tmp_path)
+        requests = [await task_request(scene, name) for name in ('S', 'B1', 'B2', 'B3')]
+        async with scanning(scene, TreeKeyedVerifier(red_on(T, 'B2')), scan_runner(scene, 'B2')) as run:
+            run.put(*requests)
+            for request in requests:
+                await run.run.outcome(request)
+        db = scene.events_db
+        now = last_row_at(db) + timedelta(minutes=1)
+        (red,) = [
+            row for row in scene_rows(db, EventType.merge_observation, now)
+            if row['data']['facts']['evidence'] == 'red' and own_count(row['data']) == 4
+        ]
+        cut = datetime.fromisoformat(red['timestamp']) + timedelta(microseconds=1)
+
+        until_the_verdict = sections(run_readout(
+            db, capsys, window=f'{(now - timedelta(days=1)).isoformat()}..{cut.isoformat()}', now=now,
+        ))
+        after_the_verdict = sections(run_readout(db, capsys, window=f'{cut.isoformat()}..{now.isoformat()}', now=now))
+
+        assert until_the_verdict['red batches'] == [
+            '  by scan outcome:', '    no route recorded: 1',
+            '  by blocker:', '    none (scannable): 1',
+        ]
+        assert after_the_verdict['culprits returned unchanged and passed'] == [
+            '  0 of 1 culprits', '  untracked, no tip or no observation tree: 1',
+        ]
+
+
+class TestFigures:
+    def test_a_series_prints_its_count_median_90th_percentile_and_max_in_that_order(self):
+        assert readout.series_line([1.0, 2.0, 4.0, 10.0], 's') == '  n 4  p50 3.0s  p90 8.2s  max 10.0s'
+
+    def test_an_empty_series_prints_its_zero_count_alone(self):
+        assert readout.series_line([], 'min') == '  n 0'
+
+
+class TestBatchSizes:
+    def test_a_verdict_whose_tree_was_not_recorded_is_counted_apart(self, tmp_path, capsys):
+        """A verdict whose entry held no tested tree, as every row written before trees were recorded.
+
+        No lane scene dispatches a verify whose entry has no tree, so the row
+        is written through the writer, write_merge_observation, with tree None:
+        it is the decoder's input, not a seeded figure.
+        """
+        db = empty_events_db(tmp_path)
+        write_merge_observation(
+            EventStore(db, run_id='no-tree'), task_id='t1', request_id='mr-1', merge_commit='m' * 40, tree=None,
+            facts=skipped_facts(host='local'), rule_plan=None,
+            chain_build=ChainBuild(reserved=1, built=1, truncated_reason=None),
+        )
+
+        out = sections(run_readout(db, capsys))
+
+        assert out['batch sizes'] == ['  tree not recorded: 1']
 
 
 def re_date(db: Path, event_type: EventType, by: timedelta) -> list[str]:
@@ -379,6 +459,24 @@ class TestBatchesThatSettleNothing:
         ]
         for title in SCAN_SECTIONS:
             assert out[title] == [no_rows_line('merge_scan')], title
+
+    async def test_a_scan_whose_runner_dies_is_counted_abandoned_with_its_reason(self, tmp_path, capsys):
+        scene = deep_scene(tmp_path)
+        requests = [await task_request(scene, name) for name in ('S', 'B1', 'B2', 'B3')]
+        runner = scan_runner(scene, 'B2')
+        runner.die = RuntimeError('scan worktree exploded')
+        async with scanning(scene, TreeKeyedVerifier(red_on(T, 'B2')), runner) as run:
+            run.put(*requests)
+            statuses = [(await run.run.outcome(request)).status for request in requests]
+        assert statuses == ['done', 'done', 'blocked', 'done']
+
+        out = await readout_of_scene(scene, capsys)
+
+        assert out['red batches'] == [
+            '  by scan outcome:', '    abandoned (died): 1',
+            '  by blocker:', '    none (scannable): 1',
+        ]
+        assert out['scans that settled nothing'] == ['  1 of 1 scans', '  by outcome:', '    abandoned (died): 1']
 
     async def test_a_scan_where_nothing_reproduces_is_counted_by_its_verify_host(self, tmp_path, capsys):
         scene = deep_scene(tmp_path)
