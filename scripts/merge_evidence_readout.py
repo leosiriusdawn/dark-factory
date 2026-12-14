@@ -18,26 +18,27 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 import _checkout as _checkout
 import merge_lane_throughput as mlt
-from merge_lane_throughput import _parse_ts
+from merge_lane_throughput import _parse_ts, _series
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
-from orchestrator.merge_lane.culprit_scan import MemberVerdict
+from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict
 from orchestrator.merge_lane.observation import MergeObservationRecord, read_merge_observation
 from orchestrator.merge_lane.scan_lane import MergeScanRecord, read_merge_scan
 from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancelRecord,
     read_merge_verify_cancelled,
 )
-from shared.merge_evidence import Evidence
+from shared.merge_evidence import Check, Evidence, NoEvidence
 from shared.project_layout import runs_db
 
 EXIT_FAULT = 2
@@ -72,8 +73,13 @@ class EvidenceRows:
     finalized: tuple[Event, ...] = ()
     skipped: Mapping[str, int] | None = None
 
-    def changes_of(self, change: RowChange) -> list[Stamped[ChangeRow]]:
-        return [row for row in self.changes if row.record.change is change]
+    def changes_of(self, *changes: RowChange) -> list[Stamped[ChangeRow]]:
+        return [row for row in self.changes if row.record.change in changes]
+
+    def scan_of(self, observation_id: str) -> MergeScanRecord | None:
+        """The newest merge_scan row of *observation_id*."""
+        found = [row.record for row in self.scans if row.record.observation_id == observation_id]
+        return found[-1] if found else None
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +139,44 @@ def no_rows(kind: str) -> list[str]:
     return [f'{INDENT}no {kind} rows yet']
 
 
+def figures(series: Mapping[str, Any], unit: str) -> str:
+    """A merge_lane_throughput series as one line of n, p50, p90 and max."""
+    if not series['n']:
+        return 'n 0'
+    return (
+        f"n {series['n']}  p50 {series['p50']:.1f}{unit}  p90 {series['p90']:.1f}{unit}  "
+        f"max {series['max']:.1f}{unit}"
+    )
+
+
+def series_line(values: Sequence[float], unit: str) -> str:
+    return INDENT + figures(_series(values), unit)
+
+
+def tally(counts: Counter[str]) -> list[str]:
+    """One indented line per label, the most frequent first."""
+    return [f'{INDENT * 2}{label}: {count}' for label, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def per_day(events: Iterable[Event]) -> list[tuple[date, list[Event]]]:
+    """*events* grouped by the UTC day of their timestamp, oldest day first; an unstamped row is left out."""
+    days: dict[date, list[Event]] = defaultdict(list)
+    for event in events:
+        at = _parse_ts(event.get('timestamp'))
+        if at is not None:
+            days[at.date()].append(event)
+    return sorted(days.items())
+
+
+def check_label(check: Check) -> str:
+    return check.test_id or f'{check.kind.value} {check.module}'
+
+
+def scan_route(scan: MergeScanRecord) -> str:
+    """How a scan ended: its verdict's outcome, or the reason it was abandoned."""
+    return scan.verdict.outcome.value if scan.verdict is not None else f'abandoned ({scan.reason})'
+
+
 def own_member_count(observation: MergeObservationRecord) -> int | None:
     return None if observation.tree is None else len(observation.tree.own_members)
 
@@ -157,51 +201,121 @@ def cleared_requests_of(rows: EvidenceRows) -> list[str]:
 
 
 def verifies_per_landing(rows: EvidenceRows) -> list[str]:
+    """Verdicts that were not skipped over landings, per UTC day."""
     if not rows.observations:
         return no_rows('merge_observation')
-    return []
+    verifies = Counter(
+        row.at.date() for row in rows.observations if row.record.facts.no_evidence is not NoEvidence.SKIPPED
+    )
+    landings = Counter(row.at.date() for row in rows.changes_of(RowChange.LANDED))
+    return [
+        f'{INDENT}{day.isoformat()}  verifies {verifies[day]}  landings {landings[day]}  '
+        f'per landing {f"{verifies[day] / landings[day]:.2f}" if landings[day] else "-"}'
+        for day in sorted(verifies | landings)
+    ]
 
 
 def batch_sizes(rows: EvidenceRows) -> list[str]:
+    """Verified batches by their own-member count."""
     if not rows.observations:
         return no_rows('merge_observation')
-    return []
+    counts = [own_member_count(row.record) for row in rows.observations]
+    sizes = Counter(count for count in counts if count is not None)
+    lines = [f'{INDENT}{size} own members: {n}' for size, n in sorted(sizes.items())]
+    not_recorded = counts.count(None)
+    return lines + ([f'{INDENT}tree not recorded: {not_recorded}'] if not_recorded else [])
+
+
+def red_route(rows: EvidenceRows, observation_id: str) -> str:
+    """Where a red batch went: its scan's end, else the fallback an alone row names, else nowhere recorded."""
+    scan = rows.scan_of(observation_id)
+    if scan is not None:
+        return scan_route(scan)
+    reasons = [
+        row.record.alone_reason for row in rows.changes_of(RowChange.ALONE)
+        if row.record.red_set == observation_id and row.record.alone_reason is not None
+    ]
+    return f'fallback: {reasons[0]}' if reasons else 'no route recorded'
+
+
+def red_blocker(observation: MergeObservationRecord) -> str:
+    failing = observation.facts.failing
+    return 'none (scannable)' if failing is None or failing.blocker is None else failing.blocker.value
 
 
 def red_batches(rows: EvidenceRows) -> list[str]:
-    if not red_batches_of(rows):
+    reds = [row.record for row in red_batches_of(rows)]
+    if not reds:
         return no_rows('red merge_observation')
-    return []
+    return [
+        f'{INDENT}by scan outcome:', *tally(Counter(red_route(rows, red.observation_id) for red in reds)),
+        f'{INDENT}by blocker:', *tally(Counter(red_blocker(red) for red in reds)),
+    ]
 
 
 def seconds_per_scanned_tree(rows: EvidenceRows) -> list[str]:
     if not rows.scans:
         return no_rows('merge_scan')
-    return []
+    return [series_line([secs for row in rows.scans for secs in row.record.tree_secs], 's')]
 
 
 def scan_queue_waits(rows: EvidenceRows) -> list[str]:
     if not rows.scans:
         return no_rows('merge_scan')
-    return []
+    return [series_line([row.record.waited_secs for row in rows.scans if row.record.waited_secs is not None], 's')]
 
 
 def time_in_scan(rows: EvidenceRows) -> list[str]:
-    if not rows.changes_of(RowChange.SCAN_BEGUN):
+    """From each scan_begun row to the first end row of its scan; a scan with none is open."""
+    begun = rows.changes_of(RowChange.SCAN_BEGUN)
+    if not begun:
         return no_rows('scan_begun')
-    return []
+    ends = rows.changes_of(RowChange.SCAN_APPLIED, RowChange.SCAN_ABANDONED)
+    durations: list[float] = []
+    for start in begun:
+        end = next(
+            (row.at for row in ends
+             if row.record.observation_id == start.record.observation_id and row.at >= start.at),
+            None,
+        )
+        if end is not None:
+            durations.append((end - start.at).total_seconds())
+    return [series_line(durations, 's'), f'{INDENT}open: {len(begun) - len(durations)}']
+
+
+def settled_something(scan: MergeScanRecord) -> bool:
+    return scan.verdict is not None and any(
+        verdict in (MemberVerdict.CULPRIT, MemberVerdict.CLEARED) for verdict in scan.verdict.members.values()
+    )
 
 
 def scans_that_settled_nothing(rows: EvidenceRows) -> list[str]:
+    """Scans that neither convicted nor cleared a member, by how they ended."""
     if not rows.scans:
         return no_rows('merge_scan')
-    return []
+    unsettled = [row.record for row in rows.scans if not settled_something(row.record)]
+    lines = [f'{INDENT}{len(unsettled)} of {len(rows.scans)} scans']
+    if unsettled:
+        lines += [f'{INDENT}by outcome:', *tally(Counter(scan_route(scan) for scan in unsettled))]
+    return lines
+
+
+def absent_on_root_present_on_base(scan: MergeScanRecord) -> list[Check]:
+    """The checks absent on the scan's root tree and present on its base tree."""
+    statuses = {tree.tree: tree.statuses for tree in scan.trees}
+    root, base = statuses.get('root', {}), statuses.get('base', {})
+    return [
+        check for check, status in root.items()
+        if status is CheckStatus.ABSENT and check in base and base[check] is not CheckStatus.ABSENT
+    ]
 
 
 def absent_on_root(rows: EvidenceRows) -> list[str]:
     if not rows.scans:
         return no_rows('merge_scan')
-    return []
+    with_base = [row.record for row in rows.scans if {'root', 'base'} <= {tree.tree for tree in row.record.trees}]
+    checks = Counter(check_label(check) for scan in with_base for check in absent_on_root_present_on_base(scan))
+    return [f'{INDENT}{len(with_base)} of {len(rows.scans)} scans had a base tree', *tally(checks)]
 
 
 def rates(rows: EvidenceRows) -> list[str]:
@@ -241,15 +355,25 @@ def builds_cut_short(rows: EvidenceRows) -> list[str]:
 
 
 def queue_depth_by_day(rows: EvidenceRows) -> list[str]:
+    """merge_lane_throughput's heartbeat depth, per UTC day."""
     if not rows.heartbeats:
         return no_rows('merge_heartbeat')
-    return []
+    return [
+        f'{INDENT}{day.isoformat()}  {figures(mlt.compute_queue_depth(heartbeats), "")}'
+        for day, heartbeats in per_day(rows.heartbeats)
+    ]
 
 
 def queue_wait_by_day(rows: EvidenceRows) -> list[str]:
+    """merge_lane_throughput's queue wait of the landings, per UTC day of the landing, in minutes."""
     if not rows.finalized:
         return no_rows('merge_finalized')
-    return []
+    lines = []
+    for day, finalized in per_day(rows.finalized):
+        lo = datetime.combine(day, time(), UTC)
+        lead = mlt.compute_lead_time(rows.queued, rows.dequeued, rows.verifies, finalized, lo, lo + timedelta(days=1))
+        lines.append(f'{INDENT}{day.isoformat()}  {figures(lead["wait"], "min")}')
+    return lines
 
 
 @dataclass(frozen=True)
