@@ -330,7 +330,7 @@ def combine_task_facts(
     """One dispatch's reply fields as the one block its briefing prints; None when no reply carried one.
 
     A ref several replies name appears once: structural if any bound it so,
-    and answered by whichever reply could check it. A mix of readable and
+    answered by whichever reply could check it, with every reply's links. A mix of readable and
     unreadable fields keeps what was read and names the rest in ``unread``.
     """
     available = [field for field in fields if isinstance(field, LiveTaskFacts)]
@@ -366,7 +366,11 @@ def _merged_entry(kept: TaskStatusEntry, later: TaskStatusEntry) -> TaskStatusEn
     unanswered = kept.lookup is Lookup.COULD_NOT_CHECK and later.lookup is not Lookup.COULD_NOT_CHECK
     answered = later if unanswered else kept
     structural = Binding.STRUCTURAL in (kept.binding, later.binding)
-    return replace(answered, binding=Binding.STRUCTURAL if structural else Binding.MENTIONED)
+    return replace(
+        answered,
+        binding=Binding.STRUCTURAL if structural else Binding.MENTIONED,
+        links=tuple(dict.fromkeys((*kept.links, *later.links))),
+    )
 
 
 def _merged_ambiguous(fields: Sequence[LiveTaskFacts], tasks: Sequence[TaskStatusEntry]) -> tuple[str, ...]:
@@ -436,7 +440,16 @@ def _status_lines(structural: Sequence[TaskStatusEntry], project: str) -> Iterat
 
 
 def _found_item(entry: TaskStatusEntry, project: str) -> str:
-    return _titled(entry, project) + _finished(entry) + _waits(entry, project)
+    return _titled(entry, project) + _finished(entry) + _declared(entry) + _waits(entry, project)
+
+
+def _declared(entry: TaskStatusEntry) -> str:
+    """' (declared R: reading)' or ' (declared R)' per distinct (relation, reading) the links carry, in link order."""
+    declarations = dict.fromkeys((link.relation, link.reading) for link in entry.links if link.relation is not None)
+    return ''.join(
+        f' (declared {relation}: {reading})' if reading is not None else f' (declared {relation})'
+        for relation, reading in declarations
+    )
 
 
 def _finished(entry: TaskStatusEntry) -> str:
