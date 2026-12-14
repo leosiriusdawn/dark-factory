@@ -21,6 +21,8 @@ provenance of the studies they cite, not live counts.
 
 > **Amended 2026-12-08** (A7, Leo): the per-test level is being redesigned in two stages. Stage 1, `plans/verify-result-cache-prd-a7-per-test.md`, observes tests inside the audit pass and reports on them; observing changes nothing at a verify. It also changes two things about every test run: the working directory and the home directory. The enforcement mode of § "Per-test tier (DF)", boundary row 17 and open question 4 are superseded there; the recording lane command of A3 stays switched off. Everything else in this plan stands until stage 2, whose starting point is `plans/verify-result-cache-prd-a7-stage2-design-record.md`.
 
+> **Amended 2026-12-14** (task 13936, Leo ruling 2026-12-13 on reify esc-7700-1): § Reify seam contract restates Reify's side against reify main as landed.
+
 ## Goal
 
 A verify replays a recorded green verdict for every **unit** whose inputs are
@@ -786,13 +788,9 @@ Invariants:
 The tree tier needs nothing from Reify: the orchestrator keys the whole verify on
 the merge tree OID, the rendered spec and the toolchain fingerprint, and replays
 or runs. The per-step tier is Reify code and is out of scope here; what this PRD
-fixes is the seam, so neither side can drift (Leo, 2026-09-19, option 2). The
-contract's rules and the ownership split below are unchanged by the restatement
-of Reify's side; only the description of what Reify has and lacks was updated.
+fixes is the seam, so neither side can drift (Leo, 2026-09-19, option 2).
 
-**Reify's side as landed** (measured against reify main `5e6222540b`, 2026-12-14;
-Leo ruling 2026-12-13 on reify escalation esc-7700-1, filed by reify task 11878).
-The section was first written on 2026-09-19, before reify 7424 and 9112 landed:
+**Reify's side as landed** (measured against reify main `5e6222540b`, 2026-12-14):
 
 - **Entry point.** `scripts/verify.sh` is a two-line `exec` shim over
   `scripts/verify.py` (reify 9112). The plan is built in
@@ -833,7 +831,9 @@ below; none exists today):
    remote runs (the ledger a remote verify writes is on the remote host, not the
    workstation's `verify-runs.jsonl`).
 
-Items 1-4 are the reify PRD's; item 5 is γ's generic side.
+Items 1-4 are the reify PRD's; item 5 is γ's generic side. γ (task 5653) has
+landed without item 5, so no task owns it yet: a DF task must be filed for it, for
+example when the reify PRD decomposes.
 
 **The contract** (target state; it holds once the items above exist):
 
@@ -855,18 +855,25 @@ Items 1-4 are the reify PRD's; item 5 is γ's generic side.
   sidecar did not report on the recording run, and never records a green for a
   step reported `skipped`. Log mode on Reify = the skip set is computed and
   recorded on the event but not passed.
-- **Ownership.** This PRD's γ implements the generic side (env injection, sidecar
-  read for local and remote runs, per-step units for any project that reports
-  steps); the reify PRD owns the step id, the `skipped` flag, the table, the
-  `verify.py` change, and the infra tests that execute both.
+- **Ownership.** This PRD's γ implements the generic side (env injection; sidecar
+  read for local and remote runs, the remote transport being open question 1 below;
+  per-step units for any project that reports steps); the reify PRD owns the step
+  id, the `skipped` flag, the table, the `verify.py` change, and the infra tests
+  that execute both.
 
-**Open question for Leo (not decided here).** The ledger is per host and a remote
-verify writes no workstation record, so the sidecar read cannot be a plain read of
-the workstation's `verify-runs.jsonl`. Whether remote runs return their per-step
-record through the verify result channel, or the reader fetches the remote ledger,
-is a transport choice that touches the ownership split (γ's reader vs reify's
-emission) and is left for the reify PRD authoring session. This section does not
-change the contract's rules or the 2026-09-19 ownership split.
+**Open questions for Leo (not decided here; left for the reify PRD authoring
+session).**
+
+1. **Remote transport.** The ledger is per host and a remote verify writes no
+   workstation record, so the sidecar read cannot be a plain read of the
+   workstation's `verify-runs.jsonl`. Whether remote runs return their per-step
+   record through the verify result channel, or the reader fetches the remote
+   ledger, is a transport choice that touches the ownership split (γ's reader vs
+   reify's emission).
+2. **Entry id on a skipped step.** The skip set rule has `verify.py` record the
+   entry id it was given for each honoured step, but `DF_VERIFY_SKIP_STEPS` carries
+   step ids only and the sidecar's `steps[]` shape has no entry-id field. How an
+   entry id reaches `verify.py`, and which `steps[]` field records it, is open.
 
 ## Boundary-test sketch (B+H — task η's signal)
 
