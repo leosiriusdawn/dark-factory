@@ -18,6 +18,8 @@ __all__ = [
     'FactsUnavailable',
     'LiveTaskFacts',
     'Lookup',
+    'Relation',
+    'ResultLink',
     'TaskRef',
     'TaskStatusEntry',
     'combine_task_facts',
@@ -41,6 +43,38 @@ class Lookup(StrEnum):
     FOUND = 'found'
     NO_SUCH_TASK = 'no_such_task'
     COULD_NOT_CHECK = 'could_not_check'
+
+
+class Relation(StrEnum):
+    """How a memory leans on a task it declares: fused-memory's four words, spelled a second time.
+
+    fused-memory's copy is fused-memory/src/fused_memory/utils/referent_resolution.py::Relation;
+    shared/tests/fixtures/task_facts/README.md says how the two are kept from drifting apart.
+    """
+
+    BLOCKER = 'blocker'
+    CAUSE = 'cause'
+    FIX = 'fix'
+    RELEVANT = 'relevant'
+
+
+@dataclass(frozen=True)
+class ResultLink:
+    """How one result ties to a task: its binding, the relation declared, and the server's reading of it."""
+
+    result_id: str
+    binding: Binding
+    relation: Relation | None
+    reading: str | None
+
+    def __post_init__(self) -> None:
+        if self.reading is not None and self.relation is None:
+            raise ValueError(f'ResultLink {self.result_id!r} has a reading only with a relation (reading={self.reading!r})')
+        if self.relation is not None and self.binding is not Binding.STRUCTURAL:
+            raise ValueError(
+                f'ResultLink {self.result_id!r} has a relation only on a structural link '
+                f'(binding={self.binding.value}, relation={self.relation.value})'
+            )
 
 
 @dataclass(frozen=True)
@@ -72,6 +106,8 @@ class TaskStatusEntry:
     waits_on: WaitsOn
     finished_how: str | None
     finished_commit: str | None
+    links: tuple[ResultLink, ...] = ()
+    """One per result tying the task; () when the server sent no links."""
 
     def __post_init__(self) -> None:
         broken = _entry_defect(self)
@@ -85,6 +121,8 @@ def _entry_defect(entry: TaskStatusEntry) -> str | None:
         return f'the ref and every waits_on ref are TaskRefs (got {refs!r})'
     if not isinstance(entry.binding, Binding) or not isinstance(entry.lookup, Lookup):
         return f'binding and lookup are enum members (got {entry.binding!r}, {entry.lookup!r})'
+    if not all(isinstance(link, ResultLink) for link in entry.links):
+        return f'every link is a ResultLink (got {entry.links!r})'
     return lookup_fields_defect(entry.lookup, entry.status, entry.reason)
 
 
@@ -176,7 +214,26 @@ def _entry(value: object, where: str) -> TaskStatusEntry:
         waits_on=_waits_on(entry.get('waits_on', []), f'{where}.waits_on'),
         finished_how=finished_how,
         finished_commit=finished_commit,
+        links=_links(entry.get('links', []), f'{where}.links'),
     )
+
+
+def _links(value: object, where: str) -> tuple[ResultLink, ...]:
+    if not isinstance(value, list):
+        raise TypeError(f'{where} is not a list: {value!r}')
+    return tuple(_link(item, f'{where}[{index}]') for index, item in enumerate(value))
+
+
+def _link(value: object, where: str) -> ResultLink:
+    link = _mapping(value, where)
+    relation = _optional_member(Relation, link, 'relation', where)
+    reading = _optional_text(link, 'reading', where)
+    if reading is not None and relation is None:
+        raise ValueError(f'{where}.reading is set on a link with no relation: {reading!r}')
+    binding = _member(Binding, link, 'binding', where)
+    if relation is not None and binding is not Binding.STRUCTURAL:
+        raise ValueError(f'{where}.relation is set on a {binding.value} link: {relation.value!r}')
+    return ResultLink(_text(link, 'result_id', where), binding, relation, reading)
 
 
 def _waits_on(value: object, where: str) -> WaitsOn:
@@ -226,6 +283,10 @@ def _member(kind: type[_E], mapping: Mapping[str, Any], key: str, where: str) ->
     except ValueError:
         allowed = [member.value for member in kind]
         raise ValueError(f'{where}.{key} is not one of {allowed} (got {value!r})') from None
+
+
+def _optional_member(kind: type[_E], mapping: Mapping[str, Any], key: str, where: str) -> _E | None:
+    return None if mapping.get(key) is None else _member(kind, mapping, key, where)
 
 
 def _mapping(value: object, where: str) -> Mapping[str, Any]:
