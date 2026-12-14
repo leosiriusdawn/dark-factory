@@ -831,12 +831,12 @@ class TestCrossCheckLeaseContentionFailsSafe:
 
 
 # ---------------------------------------------------------------------------
-# step-19: SpeculativeMergeWorker._ensure_host_allocator — RED
+# step-19: SpeculativeMergeWorker.ensure_host_allocator
 # ---------------------------------------------------------------------------
 
 
 class TestEnsureHostAllocator:
-    """β step-19: SpeculativeMergeWorker._ensure_host_allocator(config) — RED.
+    """β step-19: SpeculativeMergeWorker.ensure_host_allocator(config).
 
     Lazily builds a worker-lifetime HostAllocator from _build_remote_runners
     with a stable cwd (git_ops.project_root), sharing HostQuarantine's set.
@@ -863,13 +863,13 @@ class TestEnsureHostAllocator:
         worker = self._make_worker(project_root=tmp_path, deployed_sha=None)
 
         with pytest.raises(RuntimeError, match='deployed sha'):
-            worker._ensure_host_allocator(config)
+            worker.ensure_host_allocator(config)
 
     def test_no_enabled_runners_need_no_deployed_sha(self, tmp_path):
         config = probe_free_orch_config(verify_runners=[])
         worker = self._make_worker(project_root=tmp_path, deployed_sha=None)
 
-        assert worker._ensure_host_allocator(config).host_names == ['local']
+        assert worker.ensure_host_allocator(config).host_names == ['local']
 
     def test_returns_host_allocator_with_remote_for_enabled_runner(self, tmp_path):
         """With enabled_verify_runners=['laptop'], allocator.host_names includes 'laptop'."""
@@ -878,7 +878,7 @@ class TestEnsureHostAllocator:
         config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
         worker = self._make_worker(project_root=tmp_path)
 
-        allocator = worker._ensure_host_allocator(config)
+        allocator = worker.ensure_host_allocator(config)
 
         assert isinstance(allocator, HostAllocator)
         assert 'laptop' in allocator.host_names
@@ -889,7 +889,7 @@ class TestEnsureHostAllocator:
         config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
         worker = self._make_worker(project_root=tmp_path)
 
-        allocator = worker._ensure_host_allocator(config)
+        allocator = worker.ensure_host_allocator(config)
 
         # Access the cached runner directly via the internal registry
         assert 'laptop' in allocator._remote_runners
@@ -901,19 +901,19 @@ class TestEnsureHostAllocator:
         config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
         worker = self._make_worker(project_root=tmp_path)
 
-        allocator = worker._ensure_host_allocator(config)
+        allocator = worker.ensure_host_allocator(config)
 
         # Seed the allocator's set and verify HostQuarantine sees it
         allocator._quarantine.add('some-host')
         assert worker._host_quarantine.is_quarantined('some-host')
 
     def test_idempotent_same_instance_on_second_call(self, tmp_path):
-        """_ensure_host_allocator returns the SAME instance on repeated calls."""
+        """ensure_host_allocator returns the SAME instance on repeated calls."""
         config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
         worker = self._make_worker(project_root=tmp_path)
 
-        first = worker._ensure_host_allocator(config)
-        second = worker._ensure_host_allocator(config)
+        first = worker.ensure_host_allocator(config)
+        second = worker.ensure_host_allocator(config)
         assert first is second
 
     def test_none_safe_empty_runners(self, tmp_path):
@@ -923,7 +923,7 @@ class TestEnsureHostAllocator:
         config = probe_free_orch_config(verify_runners=[])
         worker = self._make_worker(project_root=tmp_path)
 
-        allocator = worker._ensure_host_allocator(config)
+        allocator = worker.ensure_host_allocator(config)
 
         assert isinstance(allocator, HostAllocator)
         assert allocator.host_names == ['local']
@@ -935,7 +935,7 @@ class TestEnsureHostAllocator:
         config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
         worker = self._make_worker(project_root=None)
 
-        allocator = worker._ensure_host_allocator(config)
+        allocator = worker.ensure_host_allocator(config)
 
         assert isinstance(allocator, HostAllocator)
         # No project_root → no remotes (cwd unavailable)
@@ -1480,10 +1480,10 @@ class _HostBenchScene:
     and reads it back through ``snapshot()['hosts']``, the escalation queue,
     the event store and the log.
 
-    ``sweep`` runs the worker's public ``sweep_verify_hosts``.  ``build`` is
-    the only place the private lazy allocator build is touched; ``place`` puts
-    a HostAllocator the test built in the worker instead.  Same shape as
-    test_verify_host_skew_bench.py::_Scene.
+    ``build`` and ``sweep`` go through the worker's public lazy allocator
+    build ``ensure_host_allocator`` and its one-sweep ``sweep_verify_hosts``;
+    ``place`` puts a HostAllocator the test built in the worker instead.  Same
+    shape as test_verify_host_skew_bench.py::_Scene.
     """
 
     def __init__(
@@ -1543,7 +1543,7 @@ class _HostBenchScene:
             f'build() over the {self._installed!r} already in the worker would hand it '
             'back without copying the escalation knobs'
         )
-        allocator = self.worker._ensure_host_allocator(self.config)
+        allocator = self.worker.ensure_host_allocator(self.config)
         self._installed = allocator
         return allocator
 
