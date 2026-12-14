@@ -195,6 +195,8 @@ from orchestrator.reserve_dispatch_hold import (
     reserve_hold,
 )
 from orchestrator.restored_hold import RestoredHold, RestoredHoldKind, start_first_order
+from orchestrator.resume_record import ResumeRecord
+from orchestrator.resume_row_faults import ResumeRowFaults
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
 from orchestrator.scheduler_reads import (
@@ -1662,8 +1664,18 @@ class Scheduler:
         eligibility_clock_store: EligibilityClockStore | None = None,
         pause_policy_lookup: Callable[[PauseClass], PausePolicy] | None = None,
         is_task_id: Callable[[str], bool] | None = None,
+        resume_record: ResumeRecord | None = None,
     ):
         self.config = config
+        # The resume record (plans/resume-interrupted-tasks-prd.md 5.1), kept
+        # by _sync_resume_row alone; None writes no rows.  Its fault streak
+        # reads the late attribute-injected escalation_queue at call time.
+        self._resume_record = resume_record
+        self._resume_row_faults = ResumeRowFaults(
+            escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+        )
+        self._shutting_down = False
         # Constructor-injected Harness callback bundle (task 2235).  Omitting
         # callbacks= collapses to an all-None SchedulerCallbacks so bare-
         # Scheduler unit tests are unaffected.
@@ -1734,6 +1746,7 @@ class Scheduler:
             wall_time_source=self._wall_now,
             attempts=self._attempts,
             depends_on=self._depends_on,
+            on_held_change=self._sync_resume_row,
         )
         self.event_store = event_store
         # Module hold-duration predictor (task 3822 / PRD task ζ).  Built
@@ -8460,20 +8473,22 @@ class Scheduler:
         restored_keys = frozenset(self.lock_table.held_modules(task_id))
         held_before = self.is_actively_held(task_id)
         attempt = self._create_claim_attempt(task_id)
+        self._dispatched.add(task_id)
         try:
             acquired = self.lock_table.try_acquire(
                 task_id, modules, admitted_parks=admitted_parks, edges=plan.edges_from(attempt),
             )
         except BaseException:
+            self._dispatched.discard(task_id)
             self._attempts.end(attempt)
             raise
         if not acquired:
+            self._dispatched.discard(task_id)
             self._attempts.end(attempt)
             raise RuntimeError(
                 f'Task {task_id}: try_acquire refused {modules} built on {sorted(plan.attempts)}, '
                 'which admits() reported admitted; the read and the acquire must agree'
             )
-        self._dispatched.add(task_id)
         if restored_hold is not None:
             self._restored_holds[task_id] = restored_hold.claimed(restored_keys)
         if not held_before:
@@ -8597,10 +8612,10 @@ class Scheduler:
         """
         restored_hold = self._restored_holds.get(task_id)
         under_claim = restored_hold.under_claim if restored_hold is not None else None
+        self._dispatched.discard(task_id)
         withdrawn = self.lock_table.withdraw_acquire(task_id, keep=under_claim or frozenset())
         if restored_hold is not None:
             self._restored_holds[task_id] = restored_hold.unclaimed()
-        self._dispatched.discard(task_id)
         self._end_live_attempt(task_id)
         return withdrawn
 
@@ -9761,6 +9776,49 @@ class Scheduler:
         # judged against the hold the predictor just closed.
         self._end_dispatch_bookkeeping(task_id)
         self._emit_reservations_restored(restored_pairs)
+
+    def note_shutting_down(self) -> None:
+        """From now on a release keeps the task's resume row (plans/resume-interrupted-tasks-prd.md 5.1, invariant 2)."""
+        self._shutting_down = True
+
+    def _sync_resume_row(self, task_id: str, keys: frozenset[str]) -> None:
+        """THE resume-row hook: the lock table calls it after every write to *task_id*'s held *keys*.
+
+        A dispatched task's keys are its workflow's and are its row (invariant
+        1).  A hold no workflow continues, a restored hold of the rejoin kinds,
+        has no row: its merge journal or rejoin stamp restores it.  A task left
+        holding nothing loses its row unless the process is shutting down.
+        Total, since it runs inside the lock table's mutators: a fault is
+        logged and counted toward the fault streak's L1, never raised, so a
+        row write cannot strand locks.  Only a store call is counted: a
+        release that keeps the row for the drain touches no store, so it
+        neither fails nor lands a write.
+        """
+        record = self._resume_record
+        if record is None:
+            return
+        try:
+            wrote = self._write_resume_row(record, task_id, keys)
+        except Exception as error:
+            logger.warning(
+                'resume record: could not sync the row of task %s holding %s',
+                task_id, sorted(keys), exc_info=True,
+            )
+            self._resume_row_faults.note_failure(task_id, record.db_path, error)
+        else:
+            if wrote:
+                self._resume_row_faults.note_success()
+
+    def _write_resume_row(
+        self, record: ResumeRecord, task_id: str, keys: frozenset[str],
+    ) -> bool:
+        """Bring *task_id*'s row in line with its held *keys*; returns whether a store call was made."""
+        if not keys:
+            return record.record_released(task_id, shutting_down=self._shutting_down)
+        if task_id in self._dispatched:
+            record.record_held(task_id, keys)
+            return True
+        return record.record_released(task_id, shutting_down=False)
 
     # --- Public liveness accessors (task 2235, W10-α) ---
     # Replace the Harness's direct reach-ins into Scheduler-private liveness
