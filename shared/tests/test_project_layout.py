@@ -34,6 +34,7 @@ from shared.project_layout import (
     park_eviction_requests_db,
     reconciliation_ledger_db,
     reconciliation_tickets_db,
+    resume_record_db,
     runs_db,
     scheduler_eligibility_db,
     scheduler_overrides_db,
@@ -54,6 +55,7 @@ _ORCHESTRATOR_STORES = (
     (scheduler_overrides_db, 'scheduler_overrides.db'),
     (park_eviction_requests_db, 'park_eviction_requests.db'),
     (scheduler_eligibility_db, 'scheduler_eligibility.db'),
+    (resume_record_db, 'resume_record.db'),
     (verify_outcomes_db, 'verify_outcomes.db'),
     (startup_failures_json, 'startup_failures.json'),
     (offline_lane_dir, 'offline-lane'),
@@ -88,6 +90,9 @@ class TestStoreLocators:
 
     def test_scheduler_eligibility_db_is_exported(self) -> None:
         assert 'scheduler_eligibility_db' in shared.project_layout.__all__
+
+    def test_resume_record_db_is_exported(self) -> None:
+        assert 'resume_record_db' in shared.project_layout.__all__
 
     def test_verify_outcomes_db_is_exported(self) -> None:
         assert 'verify_outcomes_db' in shared.project_layout.__all__
