@@ -49,6 +49,13 @@ the summariser itself faulted.  ``write_ops`` is the table this same task adds a
 prune for because it reached 16 GB, so an unbounded caller-supplied string has
 no business in it.
 
+RELATION READINGS.  Only the MCP ``search`` tool computes a reply's
+``task_facts`` field, so it is the only producer that passes it in and the
+only one whose rows carry ``readings``: how many links the reader was shown
+with each relation reading (plans/fused-recall-relations-and-routes-prd.md
+C3).  The key is additive, so ``SEARCH_TELEMETRY_SCHEMA_VERSION`` is not
+bumped: a reader filtering rows on it would otherwise drop every new row.
+
 TASK SEARCH.  This module is also the home of the ``search_tasks`` row shape
 (plans/fused-recall-relations-and-routes-prd.md C4): ``task_search_params`` builds
 its ``params`` and ``summarize_task_search`` its ``result_summary``.  It reuses
@@ -228,6 +235,7 @@ def summarize_search_results(
     *,
     max_results: int = SEARCH_TELEMETRY_MAX_RESULTS,
     failed_stores: Any = None,
+    task_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Summarise search results into the journalled ``result_summary`` shape.
 
@@ -248,7 +256,8 @@ def summarize_search_results(
          'results_logged': int,      # how many per-result entries were kept
          'results_truncated': bool,  # True iff entries were dropped by the cap
          'degraded': bool,           # a selected store raised or timed out
-         'failed_stores': [str]}     # which ones; empty on a healthy search
+         'failed_stores': [str],     # which ones; empty on a healthy search
+         'readings'?: {str: int}}    # links shown per relation reading, given task_facts
 
     ``folded_child_ids`` appears only for a grouped entry that actually folded
     children, so an ungrouped row carries no empty-list noise.
@@ -260,7 +269,7 @@ def summarize_search_results(
     """
     items = list(results) if results else []
     kept = items[:max_results] if max_results >= 0 else items
-    return {
+    summary = {
         'schema_version': SEARCH_TELEMETRY_SCHEMA_VERSION,
         'count': len(items),
         'size_unit': SEARCH_TELEMETRY_SIZE_UNIT,
@@ -269,6 +278,22 @@ def summarize_search_results(
         'results_truncated': len(kept) < len(items),
         **_degradation(failed_stores),
     }
+    if task_facts is not None:
+        summary['readings'] = _reading_counts(task_facts)
+    return summary
+
+
+def _reading_counts(task_facts: Any) -> dict[str, int]:
+    """Each relation reading's count over every task entry's links; any malformed part is skipped."""
+    counts: dict[str, int] = {}
+    tasks = task_facts.get('tasks') if isinstance(task_facts, Mapping) else None
+    for entry in tasks if isinstance(tasks, list) else ():
+        links = entry.get('links') if isinstance(entry, Mapping) else None
+        for link in links if isinstance(links, list) else ():
+            reading = link.get('reading') if isinstance(link, Mapping) else None
+            if isinstance(reading, str) and reading:
+                counts[reading] = counts.get(reading, 0) + 1
+    return counts
 
 
 def caller_params(*, caller_agent_id: str | None, caller_task_id: str | None) -> dict[str, str]:
