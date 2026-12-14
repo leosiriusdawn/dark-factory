@@ -58,40 +58,19 @@ from orchestrator.verify_cache.stage1.keying_run import (
     second_run_modules,
 )
 from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses
-from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+from orchestrator.verify_cache.stage1_states import (
+    STATE_TEXT,
+    FigureState,
+    InputUnreadable,
+    NotYetKeyed,
+    NoUsablePass,
+    SectionState,
+    Unproduced,
+    state_lines,
+)
 
 PLACE_MARK_SHARE = 0.10
 """A place reaching this share of a module's test time or more is marked (Leo's threshold of 2026-12-08)."""
-
-
-@dataclass(frozen=True)
-class Unproduced:
-    """No producer has written what the figure reads; *source* names what is missing."""
-
-    source: str
-
-
-@dataclass(frozen=True)
-class NoUsablePass:
-    """Observed passes exist but none is usable; *reasons* are the newest observed pass's."""
-
-    reasons: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class NotYetKeyed:
-    """The figure's work remains and none of it is done."""
-
-
-@dataclass(frozen=True)
-class InputUnreadable:
-    """The figure's input, named by *source*, could not be read."""
-
-    source: str
-    error: str
-
-
-FigureState = Unproduced | NoUsablePass | NotYetKeyed | InputUnreadable
 
 
 class Measure(StrEnum):
@@ -696,21 +675,6 @@ LIMITS = (
 """Each limit of the figures as one sentence: A7.6's words, the reading of 2026-12-10, and A7.22's plain passes."""
 
 
-def section_state(figure: object) -> SectionState:
-    """The state a figure's section is in: one of FigureState's, or measured."""
-    match figure:
-        case Unproduced():
-            return SectionState.NO_PRODUCER
-        case NoUsablePass():
-            return SectionState.NO_USABLE_PASS
-        case NotYetKeyed():
-            return SectionState.NOT_YET_KEYED
-        case InputUnreadable():
-            return SectionState.INPUT_UNREADABLE
-        case _:
-            return SectionState.MEASURED
-
-
 def figure_lines(figures: Figures) -> Iterator[str]:
     """Each figure's heading and its state or rows, then the keying block and the Limits; printing is the last
     step, so every line here is built from the typed figures."""
@@ -739,15 +703,8 @@ _F = TypeVar('_F')
 
 def _figure_body(figure: _F | FigureState, measured: Callable[[_F], Iterator[str]]) -> Iterator[str]:
     match figure:
-        case Unproduced(source=source):
-            yield f'  {STATE_TEXT[SectionState.NO_PRODUCER]}: {source}'
-        case NoUsablePass(reasons=reasons):
-            yield f'  {STATE_TEXT[SectionState.NO_USABLE_PASS]}; the newest observed pass:'
-            yield from (f'    {reason}' for reason in reasons)
-        case NotYetKeyed():
-            yield f'  {STATE_TEXT[SectionState.NOT_YET_KEYED]}'
-        case InputUnreadable(source=source, error=error):
-            yield f'  {STATE_TEXT[SectionState.INPUT_UNREADABLE]}: {source}: {error}'
+        case Unproduced() | NoUsablePass() | NotYetKeyed() | InputUnreadable():
+            yield from state_lines(figure)
         case _:
             yield from measured(figure)
 

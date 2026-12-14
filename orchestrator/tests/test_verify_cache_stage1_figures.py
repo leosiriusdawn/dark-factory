@@ -93,7 +93,6 @@ from orchestrator.verify_cache.stage1_figures import (
     BlockedAtLoadFigure,
     FigureInputs,
     Figures,
-    InputUnreadable,
     KeyedWindow,
     KeyHeldFigure,
     KeyVariant,
@@ -101,12 +100,9 @@ from orchestrator.verify_cache.stage1_figures import (
     LoadRecordsFigure,
     Measure,
     ModuleShares,
-    NotYetKeyed,
-    NoUsablePass,
     SameKeyFigure,
     SampleKind,
     Share,
-    Unproduced,
     WidestKeyTable,
     blocked_at_load,
     differing_load_records,
@@ -117,7 +113,14 @@ from orchestrator.verify_cache.stage1_figures import (
     same_key_different_inputs,
     widest_key_table,
 )
-from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+from orchestrator.verify_cache.stage1_states import (
+    STATE_TEXT,
+    InputUnreadable,
+    NotYetKeyed,
+    NoUsablePass,
+    SectionState,
+    Unproduced,
+)
 
 T0 = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 DAY = timedelta(days=1)

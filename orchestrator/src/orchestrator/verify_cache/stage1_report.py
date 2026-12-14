@@ -93,7 +93,6 @@ from orchestrator.verify_cache.stage1_figures import (
     WidestKeyTable,
     figure_lines,
     measure_figures,
-    section_state,
 )
 from orchestrator.verify_cache.stage1_report_limits import (
     FILING_CAP,
@@ -101,7 +100,7 @@ from orchestrator.verify_cache.stage1_report_limits import (
     KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
 )
-from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState, section_state
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
 EXIT_COULD_NOT_READ = 1
