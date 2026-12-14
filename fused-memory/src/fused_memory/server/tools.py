@@ -11206,14 +11206,17 @@ def create_mcp_server(
         same rules and refusals as ``declare_defect``.
 
         Its intended callers are the orchestrator workflow
-        (``SchedulerFacade.dispatch_tool``) and ``scripts/prove_defect.py``
+        (``SchedulerFacade.dispatch_tool``), ``scripts/prove_defect.py`` and
+        the client defect filer (``client-feed/src/client_feed/filer.py``,
+        which calls it from ``client-feed/src/client_feed/filer_tools.py``)
         (``plans/defect-tests-prd.md`` decision 7); interactive sessions are
-        Leo's trust domain and are not machine-guarded. No dispatched role's
-        ``allowed_tools`` grants it
-        (``orchestrator/tests/test_role_defect_outcome_authority.py``), but
-        that list is a permission allow list, not a denial: a dispatched
-        session that mounts fused-memory can still reach this tool, since no
-        role denies it through ``disallowed_tools`` yet.
+        Leo's trust domain and are not machine-guarded. No role in
+        ``orchestrator.agents.roles.ROLES`` grants it, and every one denies it
+        through ``disallowed_tools``
+        (``orchestrator/src/orchestrator/agents/roles.py::_NO_DEFECT_OUTCOME_WRITE``,
+        pinned by ``orchestrator/tests/test_role_defect_outcome_authority.py``).
+        That deny removes the tool on the claude backend only: the codex
+        backend drops MCP deny specs.
         """
         agent_id, _ = _resolve_identity(agent_id, None, ctx)
         if err := _reject_if_ticket_id('task_id', task_id):
