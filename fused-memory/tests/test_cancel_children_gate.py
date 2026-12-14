@@ -1501,19 +1501,18 @@ async def test_a_large_family_is_capped_in_the_refusal_but_never_in_the_map(
 
 
 @pytest.mark.asyncio
-async def test_a_hot_reload_turns_enforcement_on_without_a_rebuild(
-    build_stack: StackBuilder,
+async def test_a_reload_carrying_a_retired_cancel_children_setting_leaves_the_gate_enforcing(
+    build_stack: StackBuilder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    stack = await build_stack(enforce=False)
+    stack = await build_stack()
     parent = await stack.seed('pending', 'P')
     dependent = await stack.seed('pending', 'C2', dependencies=[parent])
-    fresh = FusedMemoryConfig()
-    fresh.cancel_children.enforce = True
+    monkeypatch.setenv('CANCEL_CHILDREN__ENFORCE', 'false')
 
-    report = apply_reload(stack.config, fresh)
+    report = apply_reload(stack.config, FusedMemoryConfig())
     result = await _cancel(stack, parent)
 
-    assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
+    assert [leaf for leaf in report['applied'] if leaf.startswith('cancel_children')] == []
     _assert_refusal(result, 'cancel_children_undispositioned', parent)
     assert result['undispositioned'] == [dependent]
     assert (await stack.read(parent))['status'] == 'pending'
