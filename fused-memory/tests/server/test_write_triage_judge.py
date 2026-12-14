@@ -101,9 +101,11 @@ from fused_memory.server.write_triage_judge import (
     resolve_judge_candidate_count,
     resolve_judge_enabled,
     resolve_judge_field_chars,
+    resolve_judge_max_attempts,
     resolve_judge_model,
     resolve_judge_provider,
     resolve_judge_reasoning_effort,
+    resolve_judge_retry_base_delay,
     resolve_judge_timeout,
     select_judge_candidates,
 )
@@ -1314,6 +1316,63 @@ class TestResolveJudgeTimeout:
         assert resolve_judge_timeout(service) == _DEFAULT_JUDGE_TIMEOUT_SECONDS
 
 
+class TestResolveJudgeMaxAttempts:
+    """How many provider calls one judged write may make, the first included."""
+
+    _DEFAULT = WriteTriageConfig.model_fields['judge_max_attempts'].default
+
+    def test_the_schema_default_is_the_fallback(self) -> None:
+        assert resolve_judge_max_attempts(object()) == self._DEFAULT
+
+    @pytest.mark.parametrize('value', [1, 2, 7])
+    def test_a_configured_positive_int_is_used(self, value: int) -> None:
+        assert resolve_judge_max_attempts(_svc(judge_max_attempts=value)) == value
+
+    @pytest.mark.parametrize(
+        ('label', 'service'), _MISSING_HOPS,
+        ids=[label for label, _ in _MISSING_HOPS],
+    )
+    def test_a_missing_hop_falls_back_to_the_default(
+        self, label: str, service: object,
+    ) -> None:
+        assert resolve_judge_max_attempts(service) == self._DEFAULT, label
+
+    @pytest.mark.parametrize('value', [0, -1, True, 2.5, '3', None])
+    def test_a_non_positive_or_non_int_count_falls_back(self, value: object) -> None:
+        service = _svc(judge_max_attempts=value)
+        assert resolve_judge_max_attempts(service) == self._DEFAULT
+
+
+class TestResolveJudgeRetryBaseDelay:
+    """The first retry's wait when the upstream names none; it doubles per retry."""
+
+    _DEFAULT = WriteTriageConfig.model_fields['judge_retry_base_delay_seconds'].default
+
+    def test_the_schema_default_is_the_fallback(self) -> None:
+        assert resolve_judge_retry_base_delay(object()) == self._DEFAULT
+
+    @pytest.mark.parametrize('value', [0, 0.25])
+    def test_a_configured_non_negative_number_is_used(self, value: float) -> None:
+        service = _svc(judge_retry_base_delay_seconds=value)
+        assert resolve_judge_retry_base_delay(service) == value
+
+    @pytest.mark.parametrize(
+        ('label', 'service'), _MISSING_HOPS,
+        ids=[label for label, _ in _MISSING_HOPS],
+    )
+    def test_a_missing_hop_falls_back_to_the_default(
+        self, label: str, service: object,
+    ) -> None:
+        assert resolve_judge_retry_base_delay(service) == self._DEFAULT, label
+
+    @pytest.mark.parametrize('value', [-1, True, math.nan, math.inf, '0.5', None])
+    def test_a_negative_non_finite_or_non_numeric_delay_falls_back(
+        self, value: object,
+    ) -> None:
+        service = _svc(judge_retry_base_delay_seconds=value)
+        assert resolve_judge_retry_base_delay(service) == self._DEFAULT
+
+
 class TestResolveJudgeCandidateCount:
     """How many candidates reach the prompt — PRD C1's "top 3-5"."""
 
@@ -1496,10 +1555,16 @@ class TestEveryResolverReadsLive:
                 'http://a.example/v1', 'http://b.example/v1',
             ),
             (resolve_judge_api_key, 'judge_api_key', 'sk-a', 'sk-b'),
+            (resolve_judge_max_attempts, 'judge_max_attempts', 2, 4),
+            (
+                resolve_judge_retry_base_delay, 'judge_retry_base_delay_seconds',
+                0.0, 0.25,
+            ),
         ],
         ids=[
             'enabled', 'provider', 'model', 'timeout', 'candidate_count',
             'reasoning_effort', 'field_chars', 'api_url', 'api_key',
+            'max_attempts', 'retry_base_delay',
         ],
     )
     def test_a_mutation_is_observed_on_the_very_next_call(
