@@ -347,7 +347,72 @@ class TestRenderJson:
         assert once.endswith('\n')
 
 
+def _corrupted(baseline: ccb.Baseline, corrupt) -> str:
+    document = _document(baseline)
+    corrupt(document)
+    return json.dumps(document)
+
+
+class TestReadSnapshot:
+    def test_the_evidence_reads_back(self, root, baseline):
+        snapshot = ccb.read_snapshot(ccb.render_json(baseline, measured_on=MEASURED_ON))
+        assert (snapshot.measured_on, snapshot.measured_tree_sha) == (MEASURED_ON, _head(root))
+        assert (snapshot.first, snapshot.last) == ('2026-12-01T00:00:00Z', '2026-12-05T00:00:00Z')
+
+    def test_every_module_x_class_cell_reads_back(self, baseline):
+        snapshot = ccb.read_snapshot(ccb.render_json(baseline, measured_on=MEASURED_ON))
+        assert tuple(snapshot.cells) == MODULES
+        assert all(tuple(classes) == tuple(CostClass) for classes in snapshot.cells.values())
+        assert {
+            module: {cost_class: ccb.CellTotal(cell.tests, round(cell.case_seconds, 3), cell.top)
+                     for cost_class, cell in classes.items()}
+            for module, classes in baseline.cells.items()
+        } == snapshot.cells
+
+    def test_seconds_read_back_rounded_as_rendered(self, baseline):
+        cell = ccb.ClassCell(
+            tests=1, case_seconds=1.23456, p50_s=1.23456, p90_s=1.23456,
+            top=(ccb.PassCost(test='t', case_seconds=1.23456, runs=2, total_s=2.46912),),
+        )
+        rendered = ccb.render_json(_with_cell(baseline, 'scripts', SMALL, cell), measured_on=MEASURED_ON)
+        assert ccb.read_snapshot(rendered).cells['scripts'][SMALL] == ccb.CellTotal(
+            tests=1, case_seconds=1.235, top=(ccb.PassCost(test='t', case_seconds=1.235, runs=2, total_s=2.469),),
+        )
+
+    def test_another_schema_version_is_refused_naming_both(self, baseline):
+        text = _corrupted(baseline, lambda document: document.update(schema_version=7))
+        with pytest.raises(ValueError, match='schema_version') as refused:
+            ccb.read_snapshot(text)
+        assert '7' in str(refused.value) and str(ccb.SCHEMA_VERSION) in str(refused.value)
+
+    def test_a_missing_cell_field_is_refused_naming_module_and_field(self, baseline):
+        text = _corrupted(baseline, lambda document: document['modules']['tests/scripts']['medium'].pop('case_seconds'))
+        with pytest.raises(ValueError) as refused:
+            ccb.read_snapshot(text)
+        assert 'tests/scripts' in str(refused.value) and 'case_seconds' in str(refused.value)
+
+    def test_an_unknown_class_label_is_refused_naming_module_and_label(self, baseline):
+        def relabel(document: dict) -> None:
+            document['modules']['scripts']['huge'] = document['modules']['scripts'].pop('large')
+        with pytest.raises(ValueError) as refused:
+            ccb.read_snapshot(_corrupted(baseline, relabel))
+        assert 'scripts' in str(refused.value) and 'huge' in str(refused.value)
+
+    def test_a_wrongly_typed_field_is_refused_naming_it(self, baseline):
+        text = _corrupted(baseline, lambda document: document['modules']['orchestrator']['host'].update(tests='2'))
+        with pytest.raises(ValueError) as refused:
+            ccb.read_snapshot(text)
+        assert 'orchestrator' in str(refused.value) and 'tests' in str(refused.value)
+
+    def test_the_committed_baseline_parses(self):
+        committed = Path(__file__).resolve().parents[2] / ccb.BASELINE_RELPATH
+        snapshot = ccb.read_snapshot(committed.read_text(encoding='utf-8'))
+        assert snapshot.measured_on == json.loads(committed.read_text(encoding='utf-8'))['evidence']['measured_on']
+        assert all(tuple(classes) == tuple(CostClass) for classes in snapshot.cells.values())
+
+
 COMMAND = 'python scripts/cost_class_baseline.py --root R --tree T --date 2026-12-05'
+JSON_PATH = 'data/x/cost-class-baseline-2026-12-05.json'
 
 
 def _tables(text: str) -> dict[str, list[list[str]]]:
@@ -365,12 +430,12 @@ def _tables(text: str) -> dict[str, list[list[str]]]:
 
 @pytest.fixture(scope='module')
 def summary(baseline: ccb.Baseline) -> dict[str, list[list[str]]]:
-    return _tables(ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND))
+    return _tables(ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH))
 
 
 class TestRenderSummary:
     def test_the_header_names_the_date_command_tree_commit_and_window(self, root, baseline):
-        text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND)
+        text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH)
         assert MEASURED_ON in text and COMMAND in text and f'`{_head(root)}`' in text
         assert baseline.window.pattern in text and '2026-12-01T00:00:00Z' in text
 
@@ -398,7 +463,7 @@ class TestRenderSummary:
             project / 'data' / 'verify-logs' / 'T1' / 'attempt-1.orchestrator.junit-20261201T000000_1Z.xml.gz',
             junit_xml('2026-12-01T00:00:00+00:00', [('tests.test_one', 'test_one', 2.0, 'pass')]),
         )
-        text = ccb.render_summary(ccb.measure(project, project), measured_on=MEASURED_ON, command=COMMAND)
+        text = ccb.render_summary(ccb.measure(project, project), measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH)
         rows = {row[0]: row[1:] for row in _tables(text)['class']}
         assert rows['small'] == ['1', '2.000', '100.0%', '2.000', '2.000']
         assert rows['host'] == ['0', '0.000', '0.0%', '—', '—']
@@ -413,6 +478,22 @@ class TestRenderSummary:
             f'{MIX}::test_unmarked',
         ]
         assert rows[5][2:] == ['orchestrator', 'large', '6.000', '3', '18.000']
+
+    def test_the_summary_names_the_json_it_accompanies(self, baseline):
+        text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH)
+        assert f'`{JSON_PATH}`' in text
+        assert str(ccb.BASELINE_RELPATH) not in text
+
+
+class TestRefusal:
+    def test_an_archive_free_window_is_refused_naming_the_pattern(self, root, tmp_path):
+        empty = tmp_path / 'empty'
+        empty.mkdir()
+        reason = ccb.refusal(ccb.measure(empty, root), empty, root)
+        assert reason is not None and ARCHIVED_JUNIT in reason and str(empty) in reason
+
+    def test_a_priced_baseline_is_not_refused(self, root, baseline):
+        assert ccb.refusal(baseline, root, root) is None
 
 
 def _argv(root: Path, tree: Path, *extra: str) -> list[str]:
@@ -429,13 +510,21 @@ class TestMain:
         assert _tables(summary_md.read_text())['module']
         out = capsys.readouterr().out
         assert str(written) in out and str(summary_md) in out
+        assert f'`{ccb.BASELINE_RELPATH}`' in summary_md.read_text()
 
     def test_json_and_summary_override_the_paths(self, root, tmp_path):
         json_path, summary_path = tmp_path / 'b.json', tmp_path / 'deep' / 's.md'
         assert ccb.main(_argv(root, root, '--json', str(json_path), '--summary', str(summary_path))) == 0
         assert json.loads(json_path.read_text())['schema_version'] == 1
-        assert summary_path.is_file()
+        assert f'`{json_path}`' in summary_path.read_text()
         assert not (root / 'orchestrator' / 'tests' / 'cost_class_baseline.json').exists()
+
+    def test_a_json_override_inside_the_tree_is_named_relative_to_it(self, tmp_path):
+        project = baseline_project(tmp_path / 'project')
+        json_path, summary_path = project / 'data' / 'b.json', tmp_path / 's.md'
+        assert ccb.main(_argv(project, project, '--json', str(json_path), '--summary', str(summary_path))) == 0
+        text = summary_path.read_text()
+        assert '`data/b.json`' in text and f'`{json_path}`' not in text
 
     def test_an_archive_free_root_is_refused_naming_the_pattern(self, root, tmp_path, capsys):
         empty = tmp_path / 'empty'

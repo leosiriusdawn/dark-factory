@@ -62,6 +62,10 @@ class FakeTaskServer:
                  'metadata': copy.deepcopy(dict(metadata))},
             )
 
+    def set_status(self, task_id: str, status: str) -> None:
+        with self._lock:
+            self._tasks[task_id]['status'] = status
+
     def script_next_ticket(self, finding_key: str, *answers: Mapping[str, Any]) -> None:
         """Script the resolve answers of the next submit_task carrying *finding_key*; the last repeats."""
         if not answers:

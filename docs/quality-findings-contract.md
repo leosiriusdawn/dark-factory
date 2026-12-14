@@ -357,18 +357,21 @@ goes in the program doc or the task record; rationale that must outlive
 the run goes in `docs/` with a pointer from the code. A report is never
 the home of a rule.
 
-## 13. Lane instruments: the verify cache's stage-1 report and the test-environment census
+## 13. Lane instruments: the verify cache's stage-1 report, the test-environment census and the cost-class cadence
 
-Two lane commands file findings with no human in the run.
+Three lane commands file findings with no human in the run.
 `verify-cache-report` (`orchestrator verify-cache report`) files its table 1,
 "Depends on what it should not", and its table 3, "Fails only under
 observation", once a test has been flagged in three observed passes running.
 `verify-cache-env-census` files a test that fails in two censuses running,
-per switch. Both file through one helper,
+per switch. `cost-class-cadence` (`scripts/cost_class_cadence.py`) files a
+verify module whose per-pass test cost grew notably since the previous weekly
+cost-class baseline. All three file through one helper,
 `orchestrator/src/orchestrator/verify_cache/defect_filing.py::file_rows`. A
 row is one site, and one task is filed per site. The report's tables 2 and 4
-are structural and file nothing (§6). The spec is
-`plans/verify-result-cache-prd-a7-per-test.md` A7.4 and A7.20.
+are structural and file nothing (§6). The spec of the first two is
+`plans/verify-result-cache-prd-a7-per-test.md` A7.4 and A7.20; the cadence's
+is `docs/test-cost-classes.md`, "The weekly cadence".
 
 They follow §8 with three departures:
 
@@ -379,8 +382,12 @@ They follow §8 with three departures:
    attempt, whether the task server answered the key lookup.
 3. **A task that carries the key is never filed again**, whatever its
    status: open, `done`, or `cancelled` with or without
-   `x_acceptance_reason`. This replaces steps 1b and 1c for these
-   instruments.
+   `x_acceptance_reason`. This replaces steps 1b and 1c for the two verify
+   cache instruments. `cost-class-cadence` takes step 1c instead: a key whose
+   every carrying task is `done` is filed again, with `x_supersedes_task`
+   naming the newest of them, and its title says so. The weekly
+   re-measurement is the re-verification. Any other status, `cancelled`
+   included, still keeps the key from being filed.
 
 **Anchor.** A frame or a module takes §1's `path::Type.method` or `path`
 form. A file a child process reads is anchored `child:<program>:<path>`
@@ -392,7 +399,9 @@ host. The helper refuses an absolute program and a path in the home not
 written `~/…`. An anchor is already in §2's normal form; the helper refuses one that
 is not (a pytest node id `path::Class::test` is written `path::Class.test`).
 The area is §3's rule applied to the anchor. A `child:` anchor lies
-under no member and takes `repo`.
+under no member and takes `repo`. The cost-class cadence anchors a finding
+on its verify module's directory, repo-relative (`orchestrator`,
+`tests/scripts`).
 
 **Primary tags**, one per table:
 
@@ -402,14 +411,18 @@ under no member and takes `repo`.
 | `verify-cache-report` | 3, Fails only under observation | `kind:fails-only-under-observation` |
 | `verify-cache-env-census` | the working-directory list (`--check working-directory`) | `kind:census-working-directory` |
 | `verify-cache-env-census` | the home-and-git list (`--check home-and-git`) | `kind:census-home-and-git` |
+| `cost-class-cadence` | a verify module's notable growth in per-pass test cost | `kind:cost-class-growth` |
 
 **Severity** (open question 10). A band by the row's summed test time:
 `high` at 300 s or more, `medium` at 30 s or more, `low` below. The band is
 raised to a floor per table: table 1 `low`, table 3 `medium`, both census
-lists `high`, because each failing test holds its switch's predicate.
+lists `high`, because each failing test holds its switch's predicate. The
+cadence's seconds are the module's summed notable growth per pass, and its
+floor is `low`.
 
 **Metadata.** §8's `x_finding_key` (a list), `x_finding_run` (the attempt's
-run id) and `source` (the lane command's name). Never `metadata.defects`:
+run id) and `source` (the lane command's name), plus `x_supersedes_task` on a
+cadence finding filed again after a done task. Never `metadata.defects`:
 these are test-quality findings, not correctness defects.
 
 **The cap and the hold.** An instrument makes at most `cap` submissions in
@@ -417,7 +430,8 @@ any window of its filing interval, by a last-filing stamp in the run record.
 Every submission counts, a resubmission included. Rows are taken largest
 summed test time first, and rows over the cap are counted "not yet filed".
 Rows the caller holds are not filed: the report holds rows under the user's
-home until the home switch (H2) has landed.
+home until the home switch (H2) has landed. The cost-class cadence's cap is 3
+per 144 hours, a window shorter than its week.
 
 **Tickets**, by `skills/_shared/ticket-failure-handling.md`, with two
 departures, marked below, because a lane command runs again and again with
@@ -440,6 +454,14 @@ no reader to hand a ticket to:
 A submitted key stays in the run record until a lookup finds it on a task.
 A key waiting to be resubmitted holds no ticket, so it also leaves once its
 row is gone.
+
+**Settled.** A row's outcome is settled once a task carries its key or the
+curator dropped it (`FilingState.settled`: filed, already keyed, dropped).
+Until then the instrument must offer the row again, because the filer
+follows a ticket only while it is live, and a key waiting to be resubmitted
+leaves the record once its row is gone. The verify-cache instruments' rows
+recur on their own. The cost-class cadence keeps its unsettled rows itself
+(`docs/test-cost-classes.md`, "The weekly cadence").
 
 **The lookup.** Every attempt looks up the keys of all its rows, held ones
 included, and of every ticket in its run record. It calls the task server
