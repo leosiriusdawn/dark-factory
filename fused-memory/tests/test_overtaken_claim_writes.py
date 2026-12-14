@@ -18,7 +18,8 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from _overtaken_claims_harness import PROJECT, overtaken_claims_harness
+from _code_writer_links import assert_writes_c5, subject_task
+from _overtaken_claims_harness import PROJECT, as_service_write, overtaken_claims_harness
 
 from fused_memory.maintenance.link_heal_store import ToolCaller, text_sha256
 from fused_memory.maintenance.overtaken_claim_candidates import ClaimKey, ClaimKind
@@ -329,6 +330,23 @@ class TestReopened:
 
         assert second.outcome is WriteOutcome.WRITTEN, second
         assert second.amendment_id != first.amendment_id
+
+    @pytest.mark.asyncio
+    async def test_the_reopened_amendment_links_its_task_and_names_no_status(self, harness, ledger):
+        task, note = await _finished_task_note(harness)
+        judged = _task_judged(harness, note, task)
+        await _overtaken(harness, ledger, judged)
+        harness.reopen_task(task)
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        reopened = await _reopened(harness, ledger, judged.key, caller=harness.recording_tool_caller(calls))
+
+        assert reopened is not None
+        assert reopened.outcome is WriteOutcome.WRITTEN, reopened
+        [arguments] = _added(calls)
+        assert_writes_c5(
+            as_service_write(arguments), project_id=PROJECT, subject=subject_task(PROJECT, task),
+        )
 
 
 class TestFailed:

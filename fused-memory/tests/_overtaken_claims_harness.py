@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from _fm_git_repos import _init_git_repo, git_stdout
 from _fm_helpers import install_identity_mocks
@@ -62,6 +62,19 @@ from fused_memory.utils.referent_resolution import parse_declaration
 PROJECT = 'dark_factory'
 OTHER_PROJECT = 'reify'
 COLLECTION_PREFIX = 'overtaken_claims_test'
+
+
+def as_service_write(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """A recorded ``add_memory`` tool call as ``MemoryService.add_memory`` receives it.
+
+    ``server/tools.py``'s ``add_memory`` forwards ``entities`` verbatim as
+    ``declared_referents``; this is the shape ``_code_writer_links`` reads.
+    """
+    return {
+        'content': arguments['content'],
+        'metadata': arguments['metadata'],
+        'declared_referents': arguments['entities'],
+    }
 
 
 def _declares_a_link(payload: Mapping[str, Any]) -> bool:
@@ -288,10 +301,10 @@ async def overtaken_claims_harness(
     async def search(query: str, project_id: str, limit: int = 10, **_ignored: Any) -> SearchResults:
         return mem0.search_results(query, project_id, limit)
 
-    service.search = search  # type: ignore[method-assign]
-    async with hermetic_task_stack(
-        Path(root), memory_service=service, known_projects=known_projects,
-    ) as stack:
-        yield OvertakenClaimsHarness(
-            mem0=mem0, stack=stack, repo=Path(root), roots=dict(known_projects),
-        )
+    with patch.object(service, 'search', search):
+        async with hermetic_task_stack(
+            Path(root), memory_service=service, known_projects=known_projects,
+        ) as stack:
+            yield OvertakenClaimsHarness(
+                mem0=mem0, stack=stack, repo=Path(root), roots=dict(known_projects),
+            )

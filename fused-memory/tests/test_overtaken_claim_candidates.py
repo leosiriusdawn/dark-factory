@@ -133,7 +133,7 @@ class TestCensus:
         class FailingScroller:
             async def scroll_collection_pages(self, collection_name, *, scroll_filter=None):
                 raise TimeoutError('qdrant read timed out')
-                yield  # pragma: no cover - makes this an async generator
+                yield
 
         census = QdrantDeclaringNotesCensus(FailingScroller(), 'fused')
         with pytest.raises(CensusFailed) as caught:

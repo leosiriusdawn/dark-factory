@@ -15,7 +15,8 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from _overtaken_claims_harness import PROJECT, overtaken_claims_harness
+from _code_writer_links import assert_writes_c5, subject_task
+from _overtaken_claims_harness import PROJECT, as_service_write, overtaken_claims_harness
 
 from fused_memory.maintenance.link_heal_store import StoreReadFailed
 from fused_memory.maintenance.overtaken_claim_server import (
@@ -207,6 +208,47 @@ class TestAddAmendment:
         assert reply.memory_id is None
         assert reply.error_type == 'ValidationError'
         assert 'not_a_registered_project' in (reply.error or '')
+
+
+class TestAmendmentsLinkTheirTask:
+    """C5 of plans/live-task-facts-at-recall-prd.md, read off the port's one ``add_memory`` call."""
+
+    @pytest.mark.asyncio
+    async def test_a_task_amendment_links_exactly_its_task(self, harness):
+        task = await harness.add_task('fix the lane')
+        note = harness.seed_note(
+            'the lane stays stuck until its fix lands',
+            [{'id': int(task), 'relation': 'fix'}],
+            created_at=T0,
+        )
+
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        reply = await ClaimsServer(harness.recording_tool_caller(calls)).add_amendment(
+            PROJECT, _request(note, task_refs=(harness.ref(task),)),
+        )
+
+        assert reply.landed, reply
+        [(_, arguments)] = calls
+        assert_writes_c5(
+            as_service_write(arguments), project_id=PROJECT, subject=subject_task(PROJECT, task),
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_file_amendment_links_no_task(self, harness):
+        note = harness.seed_note(
+            'src/a.py parses the header', [{'kind': 'file', 'path': 'src/a.py'}], created_at=T0,
+        )
+
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        reply = await ClaimsServer(harness.recording_tool_caller(calls)).add_amendment(
+            PROJECT, _request(note, file_paths=('src/a.py',)),
+        )
+
+        assert reply.landed, reply
+        [(_, arguments)] = calls
+        assert_writes_c5(as_service_write(arguments), project_id=PROJECT, subject=None)
 
 
 class TestAmendmentRequest:

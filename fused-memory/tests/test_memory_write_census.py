@@ -120,6 +120,16 @@ CENSUS: dict[CensusKey, CensusRow] = {
     ('server/tools.py', 'create_mcp_server.update_memory', 'update_memory'): CensusRow(
         1, Disposition.RELAY, "the MCP tool body; the caller authors the text",
     ),
+    ('maintenance/overtaken_claim_server.py', 'ClaimsServer.add_amendment', 'add_memory'): CensusRow(
+        1, Disposition.MODEL_PROSE,
+        "forwards the overtaken-claim judge's sentence, or the fixed reopened sentence, as an amendment declaring its task or file",
+        tests=(
+            'test_overtaken_claim_server.py::TestAmendmentsLinkTheirTask::test_a_task_amendment_links_exactly_its_task',
+            'test_overtaken_claim_server.py::TestAmendmentsLinkTheirTask::test_a_file_amendment_links_no_task',
+            'test_overtaken_claim_writes.py::TestReopened'
+            '::test_the_reopened_amendment_links_its_task_and_names_no_status',
+        ),
+    ),
     ('services/consolidation_ops.py', 'apply_retain_arm', 'add_memory'): CensusRow(
         1, Disposition.RELAY, "writes the consolidation caller's canonical_content",
     ),
