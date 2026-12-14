@@ -209,6 +209,36 @@ class TestEachJudgeArmRetriesOnlyATransientAnswer:
 
             assert len(server.requests_to(arm.suffix)) == 1
 
+    @pytest.mark.timing(
+        reason='a retry gets only what remains of the judge budget, not a fresh one',
+    )
+    @pytest.mark.asyncio
+    async def test_a_retry_is_cut_off_at_the_judge_budget(self) -> None:
+        """The 503 spends a third of the 3 s budget waiting; the answer then trickles for 2.4 s.
+
+        What remains (at most 2 s) is shorter than the trickle, so the retry
+        times out. A retry handed a fresh 3 s budget would outlast the trickle
+        and return a verdict. A first judged write warms the SDK's lazy imports,
+        so the 503 arrives early enough for its 1 s wait to fit in the budget.
+        """
+        arm = _ARMS['responses']
+        with mock_openai_server() as server:
+            server.set_response(arm.suffix, arm.ok_body)
+            await _judge(arm, server)
+            server.set_response_sequence(
+                arm.suffix,
+                [(503, _ERROR_BODY, {'retry-after': '1'}), (200, arm.ok_body)],
+            )
+            server.trickle(arm.suffix, interval_s=0.3)
+
+            with pytest.raises(TimeoutError) as excinfo:
+                await _judge(arm, server, judge_timeout_seconds=3.0)
+
+            assert len(server.requests_to(arm.suffix)) == 3
+        assert excinfo.value.__notes__ == [
+            'gave up after 2 attempts: InternalServerError, TimeoutError',
+        ]
+
 
 class TestTriageCountsOneOutcomePerWrite:
     @staticmethod
