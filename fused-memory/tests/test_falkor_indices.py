@@ -63,7 +63,6 @@ from fused_memory.backends.falkor_indices import (
     range_create_statement,
     resolve_header_positions,
     unsettled_index_statuses,
-    vector_drop_statement,
     vector_index_properties,
 )
 
@@ -714,8 +713,8 @@ class TestVectorIndexProperties:
     def test_merged_record_yields_only_the_vector_property(self):
         """THE named signal: one merged record, one vector property out.
 
-        This is the shape ``drop_vector_indices`` actually receives from
-        ``list_indices()`` on any real graph — and the shape a record-level
+        This is the shape ``arm_harness/scratch_indices.py`` actually receives
+        from ``list_indices()`` on any real graph — and the shape a record-level
         predicate cannot express.
         """
         record = {
@@ -869,10 +868,12 @@ class TestVectorIndexProperties:
 class TestUnsettledIndexStatuses:
     """The pure settle PREDICATE: which records are not yet OPERATIONAL.
 
-    Consumed by the barrier ``GraphitiBackend.drop_vector_indices`` puts in front
-    of its catalog READ (task 4777); the rebuild window it detects is described
-    in that method's docstring, and why readiness is an exact match on the READY
-    side beside ``falkor_indices.INDEX_STATUS_OPERATIONAL``.
+    Consumed by ``falkor_indices.await_index_catalog_settled``, the barrier the
+    scratch seed (``scripts/seed_scratch_reference_graph.py``) and
+    ``scripts/falkordb_soak_shapes.py`` put in front of a catalog READ (task
+    4777), and read directly by the soak census and the index activation probe.
+    Why readiness is an exact match on the READY side is recorded beside
+    ``falkor_indices.INDEX_STATUS_OPERATIONAL``.
     """
 
     def test_all_operational_is_settled(self):
@@ -1168,7 +1169,7 @@ class TestListIndicesColumnBinding:
     async def test_status_is_exposed_as_a_record_key(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        """The readiness column ``drop_vector_indices``' settle barrier reads (task 4777)."""
+        """The readiness column ``await_index_catalog_settled`` reads (task 4777)."""
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
@@ -1387,88 +1388,6 @@ class TestRangeCreateStatement:
         automatically instead of leaving a stale hard-coded list passing.
         """
         assert parse_index_statement(range_create_statement(spec)) == [spec]
-
-
-class TestVectorDropStatement:
-    """VECTOR needs its OWN drop verb — the old-style form does not reach it.
-
-    MEASURED 2026-08-16 on throwaway graph ``_impl3769_probe`` (seeded, probed,
-    then GRAPH.DELETE'd; no real project graph touched):
-
-    * ``DROP VECTOR INDEX FOR (n:Entity) ON (n.emb)`` returns ``Indices deleted: 1``.
-    * ``DROP VECTOR INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact_embedding)`` returns
-      ``Indices deleted: 1``, while the NODE form against that same relationship
-      index fails with ``no such index`` — which is why ``entity_type`` is
-      load-bearing rather than cosmetic, and why it is keyword-only here.
-
-    Why VECTOR cannot reuse ``GraphitiBackend.drop_index()`` at all is recorded
-    once, in that method's and ``drop_vector_indices``' docstrings.
-    """
-
-    def test_node_form_is_the_measured_working_statement(self):
-        """The exact bytes measured to return ``Indices deleted: 1``.
-
-        This pin — with its RELATIONSHIP twin below — is what enforces the two
-        REGRESSION INTENTS of this class, so neither needs its own test:
-
-        * the emitted statement is never the old-style
-          ``DROP INDEX ON :Entity(name_embedding)`` form (which measured
-          ``no such index`` against a live VECTOR index), and
-        * the NODE and RELATIONSHIP forms differ, so ``entity_type`` cannot
-          silently collapse into one label-only shape.
-        """
-        assert (
-            vector_drop_statement('Entity', 'name_embedding', entity_type='NODE')
-            == 'DROP VECTOR INDEX FOR (n:Entity) ON (n.name_embedding)'
-        )
-
-    def test_relationship_form_is_the_measured_working_edge_statement(self):
-        assert (
-            vector_drop_statement(
-                'RELATES_TO', 'fact_embedding', entity_type='RELATIONSHIP',
-            )
-            == 'DROP VECTOR INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact_embedding)'
-        )
-
-    @pytest.mark.parametrize(
-        ('label', 'entity_type', 'prop'),
-        [
-            ('Entity', 'NODE', 'name_embedding'),
-            ('RELATES_TO', 'RELATIONSHIP', 'fact_embedding'),
-        ],
-        ids=['node', 'relationship'],
-    )
-    def test_is_never_the_old_style_range_only_form(self, label, entity_type, prop):
-        """REGRESSION INTENT: the fix must not become a RAISING drop path.
-
-        Repairing only the dict-vs-string predicate while still routing through
-        ``drop_index()`` would turn today's silent no-op into a drop that raises on
-        the first vector index — strictly worse, because
-        ``reindex(drop_indices=True)`` would go from quietly doing nothing to
-        failing outright.  This asserts the emitted statement is not that form.
-        """
-        statement = vector_drop_statement(label, prop, entity_type=entity_type)
-        assert statement != f'DROP INDEX ON :{label}({prop})'
-        assert statement.startswith('DROP VECTOR INDEX ')
-
-    @pytest.mark.parametrize(
-        'entity_type',
-        ['EDGE', None, '', 'node', 42],
-        ids=['falkordb-EDGE-vocabulary', 'none', 'empty-string', 'lowercase', 'int'],
-    )
-    def test_unknown_entity_type_raises_rather_than_guessing(self, entity_type):
-        """Mirrors range_create_statement's refuse-to-guess posture.
-
-        ``'EDGE'`` is specifically included because it is the vocabulary
-        ``falkordb``'s own client speaks (``falkordb/asyncio/graph.py``) where this
-        module's normal form says ``'RELATIONSHIP'`` — a vocabulary mismatch that
-        must be caught, not silently pattern-matched.
-        """
-        with pytest.raises(ValueError) as excinfo:
-            vector_drop_statement(
-                'RELATES_TO', 'fact_embedding', entity_type=entity_type,
-            )
-        assert 'RELATIONSHIP' in str(excinfo.value)
 
 
 def _trap_missing() -> set:

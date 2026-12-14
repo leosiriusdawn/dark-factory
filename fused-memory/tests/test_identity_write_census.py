@@ -149,6 +149,12 @@ PINNED: dict[SiteKey, tuple[int, Disposition]] = {
     SiteKey(f'{_SCRIPTS}/seed_scratch_reference_graph.py', '_delete_unverified_copy', 'delete'): (
         1, NotIdentity('scratch copy: deletes the evalmem_ copy it just restored onto the scratch server'),
     ),
+    SiteKey('fused-memory/src/fused_memory/maintenance/reembed/graph_writes.py', 'write_graph_vectors', 'query'): (
+        1, NotIdentity(
+            'reembed apply: an in-place SET of name_embedding or fact_embedding on records matched by uuid, '
+            'creating, deleting and rekeying nothing'
+        ),
+    ),
 }
 
 

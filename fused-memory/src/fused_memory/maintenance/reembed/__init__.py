@@ -1,4 +1,4 @@
-"""The re-embed engine: re-derive every stored embedding's text and embed it under a new model.
+"""The re-embed engine: census, prepare, backup and apply every stored embedding under a new model, or restore it.
 
 It implements plans/local-embedder-cutover-prd.md's engine leaves. ε's public seam is
 ``spec`` (the target embedder) plus ``derivation`` (the one text-derivation home).

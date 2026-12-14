@@ -491,9 +491,10 @@ class TestPollUntilStable:
 # nothing left to observe. The only lever that acts on an absent window is to
 # RE-OPEN it and look again.
 #
-# The motivating call site is
-# tests/test_drop_vector_indices_integration.py::TestDropRebuildWindow, whose
-# post-DROP rebuild window measured only 28/30 first-attempt observations under
+# The motivating call site was the post-DROP rebuild-window pin task 6803
+# removed with GraphitiBackend.drop_vector_indices (today's caller is
+# tests/test_bm25_serving_integration.py::TestCanaryDistinguishesPresentFromServing).
+# Its post-DROP rebuild window measured only 28/30 first-attempt observations under
 # the offline lane's own `nice -n 19 ionice -c3` scheduling: on a miss FalkorDB
 # had finished the rebuild INSIDE the DROP round-trip, so the very first
 # post-DROP read (6.8 ms after DROP returned) already showed one settled

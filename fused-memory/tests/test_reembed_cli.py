@@ -6,15 +6,22 @@ import asyncio
 import contextlib
 import json
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _mock_openai_server import mock_openai_server
 from _reembed_fixtures import (
+    SCENE_MODEL,
+    SCENE_WIDTH,
+    BackupScene,
     ScriptedGraph,
     SeededCollection,
     TaskSeed,
+    backup_census_profile_yaml,
+    backup_scene,
     engine_stores,
     entity_nodes,
     points_of_width,
@@ -28,10 +35,27 @@ from shared.testing_own_time import run_on_own_time
 
 from fused_memory.config.embedder_scope import EmbedderScopeConfig
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.embedder.width import ContainerFamily
 from fused_memory.maintenance.reembed import cli
-from fused_memory.maintenance.reembed.cache import EmbeddingCache
+from fused_memory.maintenance.reembed.apply import (
+    ApplyReport,
+    BackupDoesNotCover,
+    RecordRef,
+    SourceIdentityMismatch,
+    UnresolvableRecords,
+    apply_mode,
+)
+from fused_memory.maintenance.reembed.backup import run_backup
+from fused_memory.maintenance.reembed.backup_store import (
+    BackupIdentity,
+    BackupIncomplete,
+    BackupStore,
+)
+from fused_memory.maintenance.reembed.cache import CacheIdentity, EmbeddingCache
 from fused_memory.maintenance.reembed.context import RunContext
-from fused_memory.maintenance.reembed.profiles import ReembedProfile, load_profile
+from fused_memory.maintenance.reembed.profiles import ReembedProfile, ResolvedRegistry, load_profile
+from fused_memory.maintenance.reembed.sources import BackupSource, CacheSource, VectorSource
+from fused_memory.maintenance.reembed.spec import EmbedderSpec, SpecClient
 
 pytestmark = pytest.mark.medium
 
@@ -83,6 +107,15 @@ def _target(base_url: str) -> str:
 
 def _main(argv: list[str], opener: ContextOpener) -> int:
     return cli.main(argv, open_context=opener)
+
+
+def _authorizations(requests: Sequence[dict[str, Any]]) -> set[str]:
+    return {
+        value
+        for request in requests
+        for name, value in request['headers'].items()
+        if name.lower() == 'authorization'
+    }
 
 
 class TestCensus:
@@ -169,13 +202,7 @@ class TestPrepare:
                 ContextOpener(context),
             )
 
-        authorizations = {
-            value
-            for request in server.requests
-            for name, value in request['headers'].items()
-            if name.lower() == 'authorization'
-        }
-        assert authorizations == {f'Bearer {sent}'}
+        assert _authorizations(server.requests) == {f'Bearer {sent}'}
 
     @pytest.mark.parametrize(
         'argv',
@@ -196,6 +223,272 @@ class TestPrepare:
         assert opener.profiles == []
 
 
+TARGET_MODEL = 'granite-test'
+W2 = 3
+
+
+@dataclass(frozen=True)
+class BackupRig:
+    """Step-7's scene behind an injected opener, and a scratch profile whose artifacts dir holds the backup."""
+
+    scene: BackupScene
+    opener: ContextOpener
+    profile: Path
+    artifacts: Path
+
+    @property
+    def out(self) -> Path:
+        return self.artifacts / 'b.sqlite'
+
+
+@pytest.fixture
+def backup_rig(tmp_path: Path, mock_config: FusedMemoryConfig) -> BackupRig:
+    scene = asyncio.run(backup_scene(tmp_path / 'roots', mock_config))
+    artifacts = tmp_path / 'artifacts'
+    return BackupRig(
+        scene,
+        ContextOpener(RunContext(scene.config, scene.registry, scene.stores)),
+        backup_census_profile_yaml(tmp_path, artifacts_dir=artifacts, primary_root=scene.alpha),
+        artifacts,
+    )
+
+
+class TestBackup:
+    def test_without_a_profile_it_exits_2_and_opens_nothing(self, tmp_path, capsys):
+        opener = ContextOpener()
+
+        code = _main(['backup', '--out', str(tmp_path / 'b.sqlite')], opener)
+
+        assert code == 2
+        assert opener.profiles == []
+        assert '--profile' in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        'out',
+        [
+            pytest.param(lambda artifacts: artifacts.parent / 'elsewhere' / 'b.sqlite', id='sibling-dir'),
+            pytest.param(lambda artifacts: artifacts / '..' / 'b.sqlite', id='dot-dot-escape'),
+        ],
+    )
+    def test_an_out_outside_the_artifacts_dir_exits_2_naming_it_before_opening_anything(
+        self, backup_rig, out, capsys,
+    ):
+        target = out(backup_rig.artifacts)
+
+        code = _main(['backup', '--profile', str(backup_rig.profile), '--out', str(target)], backup_rig.opener)
+
+        captured = capsys.readouterr()
+        assert code == 2
+        assert backup_rig.opener.profiles == []
+        assert 'BackupOutsideArtifactsDir' in captured.out + captured.err
+        assert str(backup_rig.artifacts) in captured.out + captured.err
+        assert not target.exists()
+
+    def test_it_writes_a_complete_backup_and_prints_its_report_under_the_registry_header(self, backup_rig, capsys):
+        code = _main(['backup', '--profile', str(backup_rig.profile), '--out', str(backup_rig.out)], backup_rig.opener)
+
+        lines = capsys.readouterr().out.splitlines()
+        assert code == 0
+        assert lines[0] == backup_rig.scene.registry.header()
+        assert str(backup_rig.out) in lines[-1]
+        assert backup_rig.opener.profiles == [load_profile(str(backup_rig.profile))]
+        with BackupStore.open_existing(backup_rig.out) as backup:
+            assert backup.identity == BackupIdentity(SCENE_MODEL, SCENE_WIDTH)
+
+
+@dataclass(frozen=True)
+class ApplyCall:
+    target: EmbedderSpec
+    backup: Path
+    source: VectorSource
+    batch_size: int
+    concurrency: int
+
+
+class RecordingApply:
+    """Stands in for run_apply: records what the CLI built, optionally embeds through the client, then returns or raises."""
+
+    def __init__(self, *, error: Exception | None = None, embed: Sequence[str] = ()) -> None:
+        self.error = error
+        self.embed = tuple(embed)
+        self.calls: list[ApplyCall] = []
+
+    async def __call__(
+        self,
+        config: FusedMemoryConfig,
+        registry: ResolvedRegistry,
+        stores: Any,
+        *,
+        target: EmbedderSpec,
+        backup: BackupStore,
+        source: VectorSource,
+        client: SpecClient,
+        **_: Any,
+    ) -> ApplyReport:
+        self.calls.append(ApplyCall(target, backup.path, source, client.batch_size, client.concurrency))
+        if self.embed:
+            await client.embed(list(self.embed))
+        if self.error is not None:
+            raise self.error
+        return ApplyReport(registry, apply_mode(backup.identity, target), target, (), 0)
+
+
+@dataclass(frozen=True)
+class ApplyRig:
+    backup: BackupRig
+    cache: Path
+    run: RecordingApply
+
+    def argv(self, base_url: str = 'http://127.0.0.1:9/v1', *extra: str, cache: bool = False) -> list[str]:
+        target = json.dumps({'model': TARGET_MODEL, 'base_url': base_url, 'dims': W2})
+        argv = ['apply', '--profile', str(self.backup.profile), '--target', target, '--backup', str(self.backup.out)]
+        return [*argv, *(['--cache', str(self.cache)] if cache else []), *extra]
+
+    def main(self, argv: list[str]) -> int:
+        """The CLI with this rig's opener and its recording runner injected in place of run_apply."""
+        return cli.main(argv, open_context=self.backup.opener, run_apply=self.run)
+
+
+def _apply_rig(backup_rig: BackupRig, run: RecordingApply) -> ApplyRig:
+    scene = backup_rig.scene
+    asyncio.run(run_backup(scene.config, scene.registry, scene.stores, out=backup_rig.out))
+    cache = backup_rig.artifacts / 'cache.sqlite'
+    EmbeddingCache.open(cache, model=TARGET_MODEL, dims=W2).close()
+    return ApplyRig(backup_rig, cache, run)
+
+
+class TestApply:
+    def test_without_a_profile_it_exits_2_and_opens_nothing(self, tmp_path, capsys):
+        opener = ContextOpener()
+        target = json.dumps({'model': TARGET_MODEL, 'base_url': 'http://127.0.0.1:9/v1', 'dims': W2})
+
+        code = _main(['apply', '--target', target, '--backup', str(tmp_path / 'b.sqlite')], opener)
+
+        assert code == 2
+        assert opener.profiles == []
+        assert '--profile' in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        'drop',
+        [pytest.param('--target', id='no-target'), pytest.param('--backup', id='no-backup')],
+    )
+    def test_a_missing_required_argument_exits_2_and_opens_nothing(self, backup_rig, drop):
+        rig = _apply_rig(backup_rig, RecordingApply())
+        argv = rig.argv()
+        at = argv.index(drop)
+
+        code = rig.main([*argv[:at], *argv[at + 2:]])
+
+        assert code == 2
+        assert backup_rig.opener.profiles == []
+        assert rig.run.calls == []
+
+    @pytest.mark.parametrize(
+        ('with_cache', 'expected'),
+        [
+            pytest.param(True, (CacheSource, CacheIdentity(TARGET_MODEL, W2)), id='cache-source'),
+            pytest.param(False, (BackupSource, BackupIdentity(SCENE_MODEL, SCENE_WIDTH)), id='backup-source'),
+        ],
+    )
+    def test_the_cache_option_selects_the_vector_source(self, backup_rig, with_cache, expected):
+        rig = _apply_rig(backup_rig, RecordingApply())
+
+        code = rig.main(rig.argv(cache=with_cache))
+
+        assert code == 0
+        [call] = rig.run.calls
+        source_type, identity = expected
+        assert type(call.source) is source_type
+        assert call.source.identity == identity
+        assert call.backup == backup_rig.out
+        assert call.target == EmbedderSpec(model=TARGET_MODEL, base_url='http://127.0.0.1:9/v1', dims=W2)
+        assert backup_rig.opener.profiles == [load_profile(str(backup_rig.profile))]
+
+    def test_it_prints_the_report_under_the_registry_header(self, backup_rig, capsys):
+        rig = _apply_rig(backup_rig, RecordingApply())
+
+        code = rig.main(rig.argv(cache=True))
+
+        assert code == 0
+        assert capsys.readouterr().out.splitlines()[0] == backup_rig.scene.registry.header()
+
+    def test_batch_size_and_concurrency_reach_the_spec_client(self, backup_rig):
+        rig = _apply_rig(backup_rig, RecordingApply())
+
+        rig.main(rig.argv('http://127.0.0.1:9/v1', '--batch-size', '5', '--concurrency', '2'))
+
+        [call] = rig.run.calls
+        assert (call.batch_size, call.concurrency) == (5, 2)
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            pytest.param(lambda out: BackupIncomplete(out, 'its complete marker is gone'), id='backup-incomplete'),
+            pytest.param(
+                lambda out: SourceIdentityMismatch(source=(SCENE_MODEL, SCENE_WIDTH), target=(TARGET_MODEL, W2)),
+                id='source-identity-mismatch',
+            ),
+            pytest.param(lambda out: BackupDoesNotCover(out, [(ContainerFamily.GRAPH, 'g')]), id='backup-does-not-cover'),
+            pytest.param(
+                lambda out: UnresolvableRecords([RecordRef(ContainerFamily.GRAPH, 'g', 'name_embedding', 'n1')]),
+                id='unresolvable-records',
+            ),
+        ],
+    )
+    def test_a_refusal_exits_3_with_one_json_error_line(
+        self, backup_rig, capsys, error: Callable[[Path], Exception],
+    ):
+        raised = error(backup_rig.out)
+        rig = _apply_rig(backup_rig, RecordingApply(error=raised))
+
+        code = rig.main(rig.argv(cache=True))
+
+        captured = capsys.readouterr()
+        assert code == 3
+        assert json.loads(captured.out.strip().splitlines()[-1]) == {
+            'error_type': type(raised).__name__, 'error': str(raised),
+        }
+        assert 'Traceback' not in captured.out + captured.err
+
+    def test_a_partial_backup_is_refused_before_any_store_is_opened(self, backup_rig, capsys):
+        rig = _apply_rig(backup_rig, RecordingApply())
+        partial = backup_rig.artifacts / 'b2.sqlite.partial'
+        partial.write_bytes(backup_rig.out.read_bytes())
+        argv = rig.argv()
+        argv[argv.index('--backup') + 1] = str(partial)
+
+        code = rig.main(argv)
+
+        assert code == 3
+        assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])['error_type'] == 'BackupIncomplete'
+        assert backup_rig.opener.profiles == []
+        assert rig.run.calls == []
+
+    @pytest.mark.parametrize(
+        ('reembed_key', 'sent'),
+        [
+            pytest.param('target-key', 'target-key', id='reembed-key'),
+            pytest.param(None, cli.PLACEHOLDER_API_KEY, id='placeholder'),
+        ],
+    )
+    def test_only_the_reembed_key_reaches_the_target_never_the_openai_key(
+        self, backup_rig, monkeypatch, reembed_key, sent,
+    ):
+        monkeypatch.setenv('OPENAI_API_KEY', 'sk-operator-openai-key')
+        if reembed_key is None:
+            monkeypatch.delenv(cli.API_KEY_VARIABLE, raising=False)
+        else:
+            monkeypatch.setenv(cli.API_KEY_VARIABLE, reembed_key)
+        rig = _apply_rig(backup_rig, RecordingApply(embed=['a changed fact']))
+        with mock_openai_server() as server:
+            server.served_models = [TARGET_MODEL]
+            server.embedding_len = W2
+            code = rig.main(rig.argv(server.base_url))
+
+        assert code == 0
+        assert _authorizations(server.requests) == {f'Bearer {sent}'}
+
+
 class TestBoundary:
     def test_a_failure_inside_a_command_exits_3_with_its_type_and_no_traceback(self, capsys):
         code = _main(['census'], ContextOpener(error=ConnectionError('falkordb refused')))
@@ -212,15 +505,16 @@ class TestBoundary:
     def test_every_command_has_a_subparser_listed_in_help(self, capsys):
         assert _main(['--help'], ContextOpener()) == 0
         listed = capsys.readouterr().out
-        assert {'census', 'prepare'} <= {command.name for command in cli.COMMANDS}
+        assert {'census', 'prepare', 'backup', 'apply'} <= {command.name for command in cli.COMMANDS}
         for command in cli.COMMANDS:
             assert command.name in listed
             assert _main([command.name, '--help'], ContextOpener()) == 0
 
-    def test_the_module_entry_point_lists_both_subcommands(self):
+    def test_the_module_entry_point_lists_every_subcommand(self):
         result = run_on_own_time(
             [sys.executable, '-m', 'fused_memory.maintenance.reembed', '--help'], budget=_ENTRY_POINT_BUDGET_S,
         )
 
         assert result.returncode == 0, result.stderr
-        assert 'census' in result.stdout and 'prepare' in result.stdout
+        for name in ('census', 'prepare', 'backup', 'apply'):
+            assert name in result.stdout

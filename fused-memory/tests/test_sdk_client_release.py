@@ -10,7 +10,7 @@ open.
 
 import logging
 import types
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -35,7 +35,7 @@ from fused_memory.backends.graphiti_client import (
 )
 from fused_memory.backends.llm_clients import TokenRecordingOpenAIGenericClient
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
-from fused_memory.maintenance.reindex import ReindexResult, run_reindex
+from fused_memory.maintenance.reembed.spec import EmbedderSpec, SpecClient
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.routing.router import ReadRouter
@@ -312,45 +312,26 @@ class TestRoutingClientsClose:
         client.close.assert_awaited_once()
 
 
-@pytest.fixture
-def reindex_manager_cls(mock_config, make_fake_maintenance_stores):
-    """``run_reindex`` over fake stores and manager; its OpenAIEmbedder stays real."""
-    service = AsyncMock()
-    service.durable_queue = MagicMock()
-    with (
-        patch(
-            'fused_memory.maintenance.reindex.maintenance_stores',
-            side_effect=make_fake_maintenance_stores(mock_config, service),
-        ),
-        patch('fused_memory.maintenance.reindex.ReindexManager') as manager_cls,
-    ):
-        yield manager_cls
+_UNREACHED_SPEC = EmbedderSpec(model='spec-model', base_url='http://127.0.0.1:9/v1', dims=4)
 
 
-class TestRunReindexClosesEmbedder:
+class TestSpecClientReleasesItsClient:
     @pytest.mark.asyncio
-    async def test_the_embedder_is_released_after_the_run(self, reindex_manager_cls):
-        reindex_manager_cls.return_value.reindex_and_replay = AsyncMock(
-            return_value={'reindex_result': ReindexResult(), 'replay_count': 0},
-        )
+    async def test_the_client_is_released_when_the_block_exits(self):
         await _start_census()
 
-        await run_reindex()
+        async with SpecClient(_UNREACHED_SPEC, api_key='spec-key'):
+            assert len(_leaked_async_httpx_clients()) == 1
 
-        embedder = reindex_manager_cls.call_args.kwargs['embedder']
-        assert embedder.client.is_closed() is True
         assert _leaked_async_httpx_clients() == []
 
     @pytest.mark.asyncio
-    async def test_the_embedder_is_released_when_the_run_fails(self, reindex_manager_cls):
-        reindex_manager_cls.return_value.reindex_and_replay = AsyncMock(
-            side_effect=RuntimeError('boom'),
-        )
+    async def test_the_client_is_released_when_the_block_raises(self):
         await _start_census()
 
         with pytest.raises(RuntimeError, match='boom'):
-            await run_reindex()
+            async with SpecClient(_UNREACHED_SPEC, api_key='spec-key'):
+                assert len(_leaked_async_httpx_clients()) == 1
+                raise RuntimeError('boom')
 
-        embedder = reindex_manager_cls.call_args.kwargs['embedder']
-        assert embedder.client.is_closed() is True
         assert _leaked_async_httpx_clients() == []

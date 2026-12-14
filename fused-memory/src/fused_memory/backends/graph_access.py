@@ -48,7 +48,9 @@ _COMPACT_FLAG = '--compact'
 class RawGraph(Protocol):
     """falkordb's ``AsyncGraph`` call shape: each call returns an awaitable, which the handle budgets."""
 
-    def query(self, q: str, params: dict[str, Any] | None = None) -> Awaitable[Any]: ...
+    def query(
+        self, q: str, params: dict[str, Any] | None = None, *, timeout: int | None = None,
+    ) -> Awaitable[Any]: ...
 
     def ro_query(
         self, q: str, params: dict[str, Any] | None = None, *, timeout: int | None = None,
@@ -68,8 +70,15 @@ class GraphHandle(Protocol):
     def name(self) -> str: ...
 
     async def query(
-        self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
-    ) -> Any: ...
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        op: str,
+        server_timeout_ms: int | None = None,
+    ) -> Any:
+        """A budgeted write; *server_timeout_ms*, when set, is also FalkorDB's own query TIMEOUT."""
+        ...
 
     async def ro_query(
         self,
@@ -124,12 +133,20 @@ class BudgetedGraph(GraphHandle):
         return self._name
 
     async def query(
-        self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        op: str,
+        server_timeout_ms: int | None = None,
     ) -> Any:
-        return await await_within(
-            self._raw.query(*_raw_args(cypher, params)),
-            store=STORE, op=op, budget_s=self._write_budget_s,
+        raw_args = _raw_args(cypher, params)
+        write = (
+            self._raw.query(*raw_args)
+            if server_timeout_ms is None
+            else self._raw.query(*raw_args, timeout=server_timeout_ms)
         )
+        return await await_within(write, store=STORE, op=op, budget_s=self._write_budget_s)
 
     async def ro_query(
         self,

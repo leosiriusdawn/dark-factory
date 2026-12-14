@@ -52,13 +52,10 @@ from fused_memory.backends.falkor_indices import (
     IndexProvisionResult,
     IndexRecordShapeError,
     IndexSpec,
-    await_index_catalog_settled,
     expected_index_set,
     normalize_index_records,
     plan_index_statements,
     read_index_records,
-    vector_drop_statement,
-    vector_index_properties,
 )
 from fused_memory.backends.falkor_server_identity import (
     FalkorServerIdentity,
@@ -749,36 +746,10 @@ _ENTITY_NODES_PAGE_TEMPLATE = (
 )
 _ENTITY_NODES_CENSUS = _ENTITY_NODES_MATCH + 'RETURN count(*)'
 
-# Embedded entity nodes, for the stale-embedding read (task 4869). `n.uuid` is
-# total for the reason above. The page cut happens in WITH, before RETURN
-# projects the vector, so each page sorts node refs and materialises only
-# page_size vectors rather than carrying every matched vector through the sort.
-_EMBEDDED_ENTITY_NODES_MATCH = 'MATCH (n:Entity) WHERE n.name_embedding IS NOT NULL '
-_EMBEDDED_ENTITY_NODES_PAGE_TEMPLATE = (
-    _EMBEDDED_ENTITY_NODES_MATCH
-    + 'WITH n ORDER BY n.uuid SKIP {skip} LIMIT {limit} '
-    'RETURN n.uuid, n.name, n.name_embedding'
-)
-_EMBEDDED_ENTITY_NODES_CENSUS = _EMBEDDED_ENTITY_NODES_MATCH + 'RETURN count(*)'
-
-# Embedded edges, for the stale-embedding read (task 4869), with the same late
-# vector projection. Here `e.uuid` alone IS total, unlike _ALL_VALID_EDGES: the
-# DIRECTED pattern yields exactly one row per edge, and RELATES_TO uuids are
-# unique graph-wide (tasks 2207/2210, the invariant get_all_valid_edges' dedup
-# rests on). No invalid_at filter: superseded edges still need re-embedding.
-_EMBEDDED_EDGES_MATCH = (
-    'MATCH (n)-[e:RELATES_TO]->(m) WHERE e.fact_embedding IS NOT NULL '
-)
-_EMBEDDED_EDGES_PAGE_TEMPLATE = (
-    _EMBEDDED_EDGES_MATCH
-    + 'WITH e ORDER BY e.uuid SKIP {skip} LIMIT {limit} '
-    'RETURN e.uuid, e.name, e.fact_embedding'
-)
-_EMBEDDED_EDGES_CENSUS = _EMBEDDED_EDGES_MATCH + 'RETURN count(*)'
-
-# Edges whose valid_at falls in a window (task 4869). `e.uuid` is total for the
-# directed-pattern reason given at _EMBEDDED_EDGES_MATCH. No vector here, so the
-# plain RETURN-then-ORDER shape suffices. The upper bound goes through
+# Edges whose valid_at falls in a window (task 4869). `e.uuid` alone IS total,
+# unlike _ALL_VALID_EDGES: the DIRECTED pattern yields exactly one row per edge,
+# and RELATES_TO uuids are unique graph-wide (tasks 2207/2210, the invariant
+# get_all_valid_edges' dedup rests on). The plain RETURN-then-ORDER shape suffices. The upper bound goes through
 # exact_string_upper_bound because FalkorDB's RANGE index over-returns on a
 # string `<=` (task 7543).
 _EDGES_IN_VALID_AT_WINDOW_MATCH = (
@@ -802,7 +773,7 @@ _EDGES_IN_VALID_AT_WINDOW_CENSUS = _EDGES_IN_VALID_AT_WINDOW_MATCH + 'RETURN cou
 # plans/falkordb-resultset-cap-audit.md, section 'String < / <= on
 # RANGE-indexed properties (task 7543)'). No invalid_at filter: a superseded
 # edge's uuid is still an id a prefix can cite. The edge pattern is DIRECTED
-# for the one-row-per-edge reason given at _EMBEDDED_EDGES_MATCH.
+# for the one-row-per-edge reason given at _EDGES_IN_VALID_AT_WINDOW_MATCH.
 _ENTITY_UUID_PREFIX_MATCH = (
     'MATCH (n:Entity) '
     'WHERE n.uuid >= $prefix AND n.uuid < $upper AND n.uuid STARTS WITH $prefix '
@@ -1035,17 +1006,6 @@ def _first_row_per_uuid(rows: list[list], *, reader: str) -> list[list]:
             reader, len(rows) - len(unique),
         )
     return unique
-
-
-def _embedding_dim(raw) -> int:
-    """Dimension of a raw vector property, parsed from its ``<v1, v2, ...>`` text.
-
-    FalkorDB's ``size()`` does not work on Vectorf32, so the dimension is
-    counted client-side.
-    """
-    if isinstance(raw, bytes):
-        raw = raw.decode('utf-8', errors='replace')
-    return len(str(raw).strip('<>').split(', '))
 
 
 def _as_sortable_utc(created_at: datetime) -> datetime:
@@ -2535,90 +2495,6 @@ class GraphitiBackend:
                 ),
                 'build_communities',
             )
-
-    @_canonicalize_group_args
-    async def query_stale_node_embeddings(
-        self, expected_dim: int, *, group_id: str
-    ) -> list[tuple[str, str, int]]:
-        """Return (uuid, name, dim) for Entity nodes whose embedding dim != expected_dim.
-
-        FalkorDB's ``size()`` does not work on Vectorf32 properties, so we
-        return all nodes with embeddings and filter client-side by parsing the
-        raw vector text representation (``<v1, v2, ...>``).
-
-        PAGINATED (task 4869) through ``paged_ro_query``, because the embedded
-        population exceeds the server's result-set cap; incompleteness follows
-        the shared ``apply_incompleteness_policy``.  Measured counts are in
-        plans/falkordb-resultset-cap-audit.md.
-
-        Raises:
-            IncompleteEnumerationError: The read was structurally incomplete.
-        """
-        return await self._query_stale_embeddings(
-            expected_dim,
-            group_id=group_id,
-            page_template=_EMBEDDED_ENTITY_NODES_PAGE_TEMPLATE,
-            census_cypher=_EMBEDDED_ENTITY_NODES_CENSUS,
-            method='query_stale_node_embeddings',
-            noun='stale node embeddings',
-        )
-
-    @_canonicalize_group_args
-    async def query_stale_edge_embeddings(
-        self, expected_dim: int, *, group_id: str
-    ) -> list[tuple[str, str, int]]:
-        """Return (uuid, name, dim) for RELATES_TO edges whose embedding dim != expected_dim.
-
-        See ``query_stale_node_embeddings`` for why client-side filtering is
-        needed, and for the pagination (task 4869) this read shares.
-
-        Raises:
-            IncompleteEnumerationError: The read was structurally incomplete.
-        """
-        return await self._query_stale_embeddings(
-            expected_dim,
-            group_id=group_id,
-            page_template=_EMBEDDED_EDGES_PAGE_TEMPLATE,
-            census_cypher=_EMBEDDED_EDGES_CENSUS,
-            method='query_stale_edge_embeddings',
-            noun='stale edge embeddings',
-        )
-
-    async def _query_stale_embeddings(
-        self,
-        expected_dim: int,
-        *,
-        group_id: str,
-        page_template: str,
-        census_cypher: str,
-        method: str,
-        noun: str,
-    ) -> list[tuple[str, str, int]]:
-        """Page (uuid, name, vector) rows; return those whose dim != expected_dim.
-
-        The one body of the two stale-embedding reads, which differ only in the
-        population paged (``page_template``/``census_cypher``, as for
-        ``paged_ro_query``) and the ``method``/``noun`` they report under.
-        """
-        graph = self.graph_access.graph(group_id)
-        paged = await paged_ro_query(graph, page_template, census_cypher, op=method)
-        stale = [
-            (row[0], row[1], dim)
-            for row in _first_row_per_uuid(paged.rows, reader=method)
-            if (dim := _embedding_dim(row[2])) != expected_dim
-        ]
-        apply_incompleteness_policy(
-            paged,
-            method=method,
-            group_id=group_id,
-            returned_count=len(stale),
-            noun=noun,
-            consequence=(
-                'must not be taken as the full stale set, because a reindex '
-                'driven by it would look finished when it is not'
-            ),
-        )
-        return stale
 
     @_canonicalize_group_args
     async def entity_uuids_with_prefix(
@@ -5360,21 +5236,6 @@ class GraphitiBackend:
         await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_node_embedding')
 
     @_canonicalize_group_args
-    async def update_edge_embedding(self, uuid: str, embedding: list[float], *, group_id: str) -> None:
-        """Update the fact_embedding vector for a RELATES_TO edge using vecf32()."""
-        graph = self.graph_access.graph(group_id)
-        cypher = (
-            'MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() '
-            'SET e.fact_embedding = vecf32($embedding)'
-        )
-        require_vector_width(
-            len(embedding), expected=self.config.embedder.dimensions,
-            family=ContainerFamily.GRAPH, container=group_id,
-        )
-        await self._require_width(group_id, Access.WRITE)
-        await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_edge_embedding')
-
-    @_canonicalize_group_args
     async def list_indices(self, *, group_id: str) -> list[dict]:
         """Return parsed index records from the graph.
 
@@ -5411,11 +5272,10 @@ class GraphitiBackend:
 
         ``status`` is the READINESS column — ``'OPERATIONAL'`` once an index is
         serving, a build-progress string until then — and is what
-        :meth:`drop_vector_indices` settles on before it acts.  It is REQUIRED
+        ``falkor_indices.await_index_catalog_settled`` settles on.  It is REQUIRED
         like the rest, so a header without it makes this method raise for EVERY
-        consumer, not only the drop path: ``ensure_indices`` and the
-        reconciliation harness's index-health check read no ``status``, yet they
-        lose their index read too.  That coupling is accepted: requiring the
+        consumer: ``ensure_indices`` and the reconciliation harness's index-health
+        check read no ``status``, yet they lose their index read too.  That coupling is accepted: requiring the
         column for some callers only would put a per-caller flag on the by-name
         resolution this method keeps in one place.
 
@@ -5423,9 +5283,8 @@ class GraphitiBackend:
         property -> list of index-type strings, e.g. ``{'uuid': ['RANGE']}`` —
         NOT a scalar.  ``fused_memory.backends.falkor_indices.normalize_index_record``
         models that shape, as does ``falkor_indices.vector_index_properties``,
-        through which ``drop_vector_indices`` consumes it PER PROPERTY.  Reading
-        it as a scalar is exactly the defect task 3769 fixed; see that method's
-        docstring.
+        through which ``arm_harness/scratch_indices.py`` consumes it PER
+        PROPERTY.  Reading it as a scalar is exactly the defect task 3769 fixed.
 
         Note on the CALL db.indexes() procedure and the read-only path:
         ``CALL db.indexes()`` is the *only* stored-procedure call sent on the
@@ -5663,209 +5522,13 @@ class GraphitiBackend:
     async def drop_index(self, label: str, field: str, *, group_id: str) -> None:
         """Drop a RANGE index on the given label and field (FalkorDB syntax).
 
-        RANGE ONLY — measured, the old-style ``DROP INDEX ON :label(field)`` form
-        this issues fails with ``no such index`` against a live VECTOR index.  A
-        VECTOR index must go through :meth:`drop_vector_index`; see
-        :meth:`drop_vector_indices` for the measurement and why it matters.
+        RANGE ONLY — measured 2026-08-16, the old-style ``DROP INDEX ON
+        :label(field)`` form this issues fails with ``no such index`` against a
+        live VECTOR index, which needs FalkorDB's ``DROP VECTOR INDEX`` verb.
         """
         graph = self.graph_access.graph(group_id)
         cypher = f'DROP INDEX ON :{label}({field})'
         await graph.query(cypher, op='drop_index')
-
-    @_canonicalize_group_args
-    async def drop_vector_index(
-        self, label: str, field: str, *, entity_type: str, group_id: str,
-    ) -> None:
-        """Drop ONE VECTOR index, on the given label/property/entity type.
-
-        The VECTOR-specific sibling of :meth:`drop_index`, which is RANGE-only.
-        The statement shape comes from
-        :func:`fused_memory.backends.falkor_indices.vector_drop_statement`, which
-        raises on an unrecognised ``entity_type`` rather than guessing; see
-        :meth:`drop_vector_indices` for the measurements behind both.
-
-        Args:
-            label: Node label or relationship type carrying the index.
-            field: A SINGLE property name (not a list).
-            entity_type: ``'NODE'`` or ``'RELATIONSHIP'``.  KEYWORD-ONLY: it is
-                load-bearing (measured, the NODE statement against a RELATIONSHIP
-                vector index fails with ``no such index``) and it is a plain
-                ``str`` just like *field*, so a positional swap would type-check.
-                The argument order matches ``vector_drop_statement`` exactly —
-                ``(label, field)`` positional, ``entity_type`` by keyword — so
-                neither call site has to re-order to reach the other.
-            group_id: The graph to act on.
-        """
-        graph = self.graph_access.graph(group_id)
-        await graph.query(vector_drop_statement(label, field, entity_type=entity_type), op='drop_vector_index')
-
-    @_canonicalize_group_args
-    async def drop_vector_indices(
-        self, *, group_id: str, settle_timeout_s: float = 30.0,
-    ) -> list[dict]:
-        """Drop every VECTOR index in the graph, one property at a time.
-
-        Calls :meth:`list_indices`, asks
-        :func:`fused_memory.backends.falkor_indices.vector_index_properties`
-        which properties of each record carry a VECTOR index, and issues one
-        :meth:`drop_vector_index` per (label, property).
-
-        Until task 3769 this was a PERMANENT NO-OP with THREE distinct defects,
-        each of which alone would have been enough to break it:
-
-        1. The predicate was ``entry.get('type') == 'VECTOR'``, comparing the
-           ``types`` COLUMN — a dict of property -> list of type strings, e.g.
-           ``{'name_embedding': ['VECTOR']}`` — against a bare string.  Never
-           true, so nothing was ever dropped.
-        2. It passed ``entry['field']`` — a LIST of properties, because FalkorDB
-           MERGES every index on a label into one record — where a per-property
-           string is required.  A list renders as ``ON (n.['name_embedding'])``.
-        3. It routed through :meth:`drop_index`, whose old-style
-           ``DROP INDEX ON :label(field)`` form targets RANGE indices ONLY.
-           MEASURED 2026-08-16: it fails against a live VECTOR index with
-           ``ERR Unable to drop index on :Entity(emb): no such index.``  So
-           repairing (1) and (2) alone would have converted a silent no-op into a
-           drop path that RAISES on the first vector index — a worse regression
-           than the bug, since ``reindex(drop_indices=True)`` would go from
-           quietly doing nothing to failing outright.
-
-        The measured-WORKING replacements, synthesized by
-        :func:`fused_memory.backends.falkor_indices.vector_drop_statement`, are
-        ``DROP VECTOR INDEX FOR (n:Label) ON (n.prop)`` for nodes and
-        ``DROP VECTOR INDEX FOR ()-[e:Label]-() ON (e.prop)`` for relationships
-        (``Indices deleted: 1`` each).  ``entity_type`` selects between them and
-        is load-bearing, not cosmetic: measured, the node form against a
-        RELATIONSHIP vector index also fails with ``no such index``.
-
-        The ``logger.info`` line below was therefore a measured-FALSE report: it
-        emitted "Dropped 0 VECTOR index(es)" on graphs that demonstrably had
-        vector indices.  An operator reading an old log line must not treat that
-        0 as evidence of an index-free graph.
-
-        Per-statement failures are NOT absorbed — deliberately the inverse of
-        :meth:`ensure_indices`, which tolerates them because a partial provision
-        beats none.  The sole caller (``maintenance/reindex.py``) drops indices
-        immediately BEFORE re-embedding, so a partial drop reported as success
-        would leave stale fixed-dimension indices behind while the operator
-        believes the rebuild was clean — the same silent fail-soft this method's
-        defect was.
-
-        Propagating is not the same as saying nothing, though.  A mid-loop failure
-        leaves the graph GENUINELY half-dropped, and neither the exception nor
-        ``ReindexManager.reindex_and_replay`` reports which indices are already
-        gone: ``indices_dropped`` is never assigned because this never returns, and
-        the local list dies with the frame.  So the partial list is logged at ERROR
-        before the re-raise — structured facts at failure, so the operator
-        recovering from it knows what already changed.  The propagate-don't-absorb
-        contract is unchanged.
-
-        THE REBUILD WINDOW, and why the catalog is SETTLED before it is READ
-        (task 4777).  MEASURED against FalkorDB module v41800: ``DROP VECTOR
-        INDEX`` against a label whose merged index carries SURVIVING fields is
-        not an in-place catalog mutation.  FalkorDB builds a REPLACEMENT index,
-        and until that build finishes one ``CALL db.indexes()`` returns BOTH the
-        new ``['name']`` row at ``'[Indexing] N/M: UNDER CONSTRUCTION'`` AND the
-        stale ``['name_embedding','name']`` row at ``'OPERATIONAL'``, still
-        advertising the VECTOR property that is already gone.  Not a read-path
-        artifact — ``RO_QUERY`` and ``QUERY`` agree at every instant.  The window
-        is ~4 ms on a 1-node graph and 0.21-0.75 s at 50k nodes; the live pin and
-        the full measurements are
-        ``tests/test_drop_vector_indices_integration.py::TestDropRebuildWindow``.
-
-        THE EXPOSURE that closed.  A SINGLE call was already safe: it read once,
-        before any drop.  But a SECOND call — or any retry — landing in the
-        window read the stale row, re-issued ``DROP VECTOR INDEX``, and got
-        ``'Unable to drop index on :Entity(name_embedding): no such index.'``
-        back, which this method deliberately does not absorb, so it propagated
-        after the ``'after dropping 0 index(es)'`` ERROR line.
-
-        THE SHAPE OF THE FIX: the barrier is on the READ, not on the DROP.
-        Settling BEFORE the read — rather than settling before RETURNING, the
-        other option weighed — protects the call that needs protecting no matter
-        WHO opened the window: a previous run killed between its drop and its
-        settle, a different fused-memory process, or a concurrent
-        :meth:`ensure_indices` build.  A post-drop settle only helps a
-        well-behaved successor inside the same process, and buys the sole caller
-        nothing anyway: ``reindex_and_replay`` re-embeds immediately after the
-        drop and never re-reads the catalog.  Framing it as a barrier on the READ
-        is also what leaves everything below literally untouched — the drop loop,
-        the ``{'label', 'field'}`` return shape, the ERROR-log-then-re-raise
-        partial-drop reporting and the propagate-don't-absorb contract are all
-        unchanged.  Only the trustworthiness of the read that feeds the loop
-        changes.
-
-        WHY NOT treat ``'no such index'`` as an already-satisfied no-op.  It
-        would be a load-bearing sentinel on FalkorDB's error WORDING, which D2
-        forbids repo-wide, and it would silently swallow the OTHER measured
-        producer of that identical string: the NODE drop statement issued against
-        a RELATIONSHIP vector index (see
-        :func:`~fused_memory.backends.falkor_indices.vector_drop_statement`) —
-        a drop that removes nothing while reporting success, i.e. the exact
-        silent fail-soft this method's contract exists to prevent.  The two
-        cannot be told apart from the string.
-
-        WHY :meth:`ensure_indices` IS DELIBERATELY NOT BARRIERED.  INV-6 makes
-        its no-wait behaviour a documented contract, and a stale diff read there
-        costs at worst an "already indexed" rejection it absorbs into ``failed``
-        by design.  A stale read HERE produces a hard propagating failure and, in
-        the other direction, a silent under-drop.  This barrier is scoped to the
-        DROP path.
-
-        Args:
-            group_id: The graph to act on.
-            settle_timeout_s: How long to wait for the index catalog to settle
-                before refusing to act.  The 30 s default comes from the same
-                measurement as
-                ``tests/test_drop_vector_indices_integration.py::_BULK_BARRIER_S``
-                — FalkorDB's initial HNSW build and its post-drop rebuild under
-                contention — and costs nothing on a settled graph, which pays one
-                catalog read and no wait.  Widen it for a graph large enough that
-                an in-flight index build can outlast it.
-
-        Returns:
-            One ``{'label': ..., 'field': ...}`` dict per dropped index, with
-            ``field`` a single property STRING.  The shape is deliberately
-            unchanged: ``reindex.py``'s docstring documents it and
-            ``test_returns_list_of_dropped_indices`` asserts exact dict equality,
-            and ``label`` already disambiguates Entity from RELATES_TO.
-
-        Raises:
-            IndexCatalogUnsettledError: The index catalog did not settle within
-                *settle_timeout_s*, and nothing was dropped.  Fail closed: this
-                never drops against an index state that was never determined,
-                the silent-fail-soft class ``ensure_indices`` refuses for
-                provisioning (INV-4); the exception class says why.
-            Exception: Whatever a failing DROP statement raised, re-raised
-                unchanged after the partial-``dropped`` ERROR line.
-        """
-        indices = await await_index_catalog_settled(
-            functools.partial(self.list_indices, group_id=group_id),
-            graph_name=group_id,
-            timeout_s=settle_timeout_s,
-        )
-        dropped: list[dict] = []
-        try:
-            for record in indices:
-                for prop in vector_index_properties(record):
-                    await self.drop_vector_index(
-                        record['label'],
-                        prop,
-                        entity_type=record['entity_type'],
-                        group_id=group_id,
-                    )
-                    dropped.append({'label': record['label'], 'field': prop})
-        except Exception:
-            # The exception names the drop that FAILED; only this names the ones
-            # that already SUCCEEDED.  Without it the graph is half-dropped and
-            # nothing on the wire or in the logs says which half.
-            logger.error(
-                'drop_vector_indices failed on graph %r after dropping %d '
-                'index(es) — those are already gone, the rest remain: %r',
-                group_id, len(dropped), dropped,
-            )
-            raise
-        logger.info(f'Dropped {len(dropped)} VECTOR index(es)')
-        return dropped
 
     async def list_graphs(self) -> list[str]:
         """Enumerate non-empty FalkorDB graphs (excluding default_db)."""
