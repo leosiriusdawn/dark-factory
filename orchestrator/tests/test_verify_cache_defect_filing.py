@@ -1101,6 +1101,49 @@ class TestCostClassCadence:
         assert _key(row) not in read_run_record(tmp_path, Instrument.COST_CLASS_CADENCE).dropped
 
     @pytest.mark.asyncio
+    async def test_an_open_carrier_past_the_first_lookup_page_keeps_the_key(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        for _ in range(51):
+            fake.seed('done', {'x_finding_key': [_key(row)]})
+        open_carrier = fake.seed('pending', {'x_finding_key': [_key(row)]})
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._cadence_run(tmp_path, T0))
+
+        [keyed] = filed.of(FilingState.ALREADY_KEYED)
+        assert keyed.task_id == open_carrier
+        assert fake.calls('submit_task') == ()
+
+    @pytest.mark.asyncio
+    async def test_a_refiled_key_supersedes_the_newest_done_carrier_past_the_first_page(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        done = [fake.seed('done', {'x_finding_key': [_key(row)]}) for _ in range(51)]
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._cadence_run(tmp_path, T0))
+
+        [outcome] = filed.of(FilingState.FILED)
+        assert fake.task(str(outcome.task_id))['metadata']['x_supersedes_task'] == done[50]
+
+    @pytest.mark.asyncio
+    async def test_a_lookup_that_claims_more_carriers_than_it_serves_files_nothing(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._growth_row()
+        fake.claim_more_carriers()
+
+        with fake.serve() as server:
+            filed = await self._file(server.url, [row], self._cadence_run(tmp_path, T0))
+
+        assert filed.server_answered is False
+        assert filed.lookup_failure is not None
+        assert 'has_more' in filed.lookup_failure and _key(row) in filed.lookup_failure
+        assert fake.calls('submit_task') == ()
+
+    @pytest.mark.asyncio
     async def test_a_report_key_only_a_done_task_carries_stays_keyed(self, tmp_path: Path) -> None:
         fake = FakeTaskServer()
         row = _row()

@@ -45,6 +45,7 @@ class FakeTaskServer:
         self._tickets: dict[str, _Ticket] = {}
         self._scripts: dict[str, list[dict[str, Any]]] = {}
         self._refused_lookups: set[str] = set()
+        self._claims_more_carriers = False
         self._refusals: Counter[str] = Counter()
         self._calls: list[tuple[str, dict[str, Any]]] = []
         self._task_ids = itertools.count(1)
@@ -77,6 +78,11 @@ class FakeTaskServer:
         """Answer find_tasks_by_metadata for *finding_key* with a tool error."""
         with self._lock:
             self._refused_lookups.add(finding_key)
+
+    def claim_more_carriers(self) -> None:
+        """From now on, say every find_tasks_by_metadata reply has more, whatever it returned: paging never ends."""
+        with self._lock:
+            self._claims_more_carriers = True
 
     def refuse_next(self, tool: str) -> None:
         """Answer the next call of *tool* with a tool error; a second call refuses one more."""
@@ -134,6 +140,7 @@ class FakeTaskServer:
             return {'error': f'scripted lookup refusal for {arguments["value"]!r}', 'error_type': 'ToolError'}
         statuses = arguments.get('statuses')
         limit = arguments.get('limit', _DEFAULT_LIMIT)
+        offset = arguments.get('offset', 0)
         matching = [
             task for task in self._tasks.values()
             if key in task['metadata']
@@ -144,10 +151,13 @@ class FakeTaskServer:
             'results': [
                 {'task_id': task['id'], 'title': task['title'], 'status': task['status'],
                  'priority': task['priority']}
-                for task in matching[:limit]
+                for task in matching[offset:offset + limit]
             ],
             'tasks_with_key': len(matching),
-            'pagination': {'offset': 0, 'limit': limit, 'has_more': len(matching) > limit},
+            'pagination': {
+                'offset': offset, 'limit': limit,
+                'has_more': self._claims_more_carriers or len(matching) > offset + limit,
+            },
         }
 
     def _submit_task(self, arguments: dict[str, Any]) -> dict[str, Any]:
