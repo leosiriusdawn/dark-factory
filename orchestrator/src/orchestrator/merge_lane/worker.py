@@ -8803,6 +8803,16 @@ class SpeculativeMergeWorker:
         """The admission halt in force -- why, who holds it, since when -- or None."""
         return self._admission_halt
 
+    @property
+    def holds_new_merges(self) -> bool:
+        """Whether a halt holds new merges: a lane halt or the admission halt (task 6451).
+
+        The lane's one answer to "is the merge queue halted" for operator
+        tooling (``Harness.get_merge_halt_status``); a new halt kind that
+        stops merges joins here, not at a caller.
+        """
+        return self.is_wip_halted or self.is_admission_halted
+
     def halt_admission(self, reason: str, *, holder: str | None = None) -> None:
         """Start no new merge or verify; let everything in flight finish (task 5371).
 

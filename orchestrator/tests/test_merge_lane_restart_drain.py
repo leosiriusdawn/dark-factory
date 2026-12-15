@@ -260,6 +260,22 @@ async def test_the_admission_halt_names_its_holder_and_keeps_its_start_across_re
     )
 
 
+async def test_holds_new_merges_while_either_halt_holds(scene: _Scene) -> None:
+    """``holds_new_merges`` answers "is the queue halted" for both halts (task 6451)."""
+    lane = make_lane(scene.git_ops)
+    assert lane.holds_new_merges is False
+
+    lane.halt_admission('drain', holder='sweep')
+    assert (lane.holds_new_merges, lane.is_wip_halted) == (True, False)
+
+    lane.halt_for_wip('wip conflict')
+    lane.resume_admission()
+    assert (lane.holds_new_merges, lane.is_admission_halted) == (True, False)
+
+    lane.unhalt_wip()
+    assert lane.holds_new_merges is False
+
+
 # ─── A train verifies inline in the merger, with no in-flight entry ─────────
 
 _MEMBERS = ('tr-a', 'tr-b')
