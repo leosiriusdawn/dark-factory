@@ -23,6 +23,7 @@ import importlib
 import inspect
 import pkgutil
 import sqlite3
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,8 +31,14 @@ from pathlib import Path
 from typing import Any, get_origin, get_type_hints
 
 import pytest
-
 import shared.runs_read
+from shared.cost_store import CostStore
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow, events_of_types
+from shared.runs_read.fixture import write_runs_db_fixture
+from shared.runs_read.query import Read, RunsQuery, read_runs_db
+from shared.runs_read.task_results import TaskResultRow, task_results_in_window
+
 from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import (
     FlakeCallSite,
@@ -43,12 +50,6 @@ from orchestrator.flake_ledger import (
 from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow_types import WorkflowOutcome
-from shared.cost_store import CostStore
-from shared.run_events import EventType
-from shared.runs_read.events import EventRow, events_of_types
-from shared.runs_read.fixture import write_runs_db_fixture
-from shared.runs_read.query import Read, RunsQuery, read_runs_db
-from shared.runs_read.task_results import TaskResultRow, task_results_in_window
 
 pytestmark = pytest.mark.medium
 
@@ -96,6 +97,20 @@ _ROWS: dict[str, _Row] = {
 }
 
 
+def _return_hint(fn: Callable[..., object]) -> object:
+    """typing.get_type_hints of *fn*'s RETURN annotation alone.
+
+    A parameter annotated with a TYPE_CHECKING-only name (query.py's
+    aiosqlite.Connection) is unresolvable at runtime; resolving every
+    annotation would raise NameError on it, so only the return one is resolved.
+    """
+
+    def probe() -> None: ...
+
+    probe.__annotations__ = {"return": fn.__annotations__.get("return")}
+    return get_type_hints(probe, globalns=vars(sys.modules[fn.__module__])).get("return")
+
+
 def _exported_query_constructors() -> set[str]:
     found: set[str] = set()
     for info in pkgutil.iter_modules(shared.runs_read.__path__):
@@ -105,8 +120,7 @@ def _exported_query_constructors() -> set[str]:
                 continue
             if obj.__module__ != module.__name__:
                 continue
-            returns = get_type_hints(obj).get("return")
-            if get_origin(returns) is RunsQuery:
+            if get_origin(_return_hint(obj)) is RunsQuery:
                 found.add(f"{module.__name__}.{obj.__qualname__}")
     return found
 
