@@ -4636,6 +4636,20 @@ class TestWatchdogKillAttribution:
             result, regime=KillRegime.ABSOLUTE_CAP, bound='0.2s', timeout_seconds=0.05
         )
 
+    async def test_server_error_startup_grace_names_the_extended_bound(self, tmp_path):
+        watch = self._watch(tmp_path, startup_grace_secs=0.05, server_error_startup_grace_secs=0.2)
+        _write_model_transcript(watch.config_dir, watch.session_id, [{'type': 'user'}])
+
+        result = await self._run(
+            tmp_path, _make_watchdog_proc(), timeout_seconds=12.0,
+            transcript=watch, turns_patch=None,
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.SERVER_ERROR_STARTUP_GRACE, bound='0.2s',
+            timeout_seconds=12.0,
+        )
+
     async def test_unreadable_transcript_kill_names_the_role_ceiling(self, tmp_path):
         proc = _make_watchdog_proc()
 

@@ -4,9 +4,10 @@ THE INVARIANT UNDER TEST
 ────────────────────────
 Every on-disk transcript read reachable from ``run_cli_subprocess`` —
 ``count_transcript_turns`` in the startup-regime poll and in the working-regime
-progress-extension poll, plus ``read_transcript_records`` in the post-kill
-``except TimeoutError:`` re-read and on the normal-exit path — must execute on a
-worker thread (``asyncio.to_thread``), NOT on the thread running the event loop.
+progress-extension poll, ``startup_complete_for_session`` at the startup-kill
+site, plus ``read_transcript_records`` in the post-kill ``except TimeoutError:``
+re-read and on the normal-exit path — must execute on a worker thread
+(``asyncio.to_thread``), NOT on the thread running the event loop.
 
 WHY IT MATTERS.  The orchestrator runs every role of every concurrent task on
 ONE event loop (``orchestrator/src/orchestrator/cli.py``, ``asyncio.run(_main())``).
@@ -406,6 +407,50 @@ class TestWorkingRegimeExtensionPollOffLoop:
             f'count_transcript_turns ran on the event-loop thread ({loop_ident}) — '
             f'the working-regime progress-extension poll in run_cli_subprocess blocks '
             f'the shared loop for every agent, for its entire working lifetime. '
+            f'Recorded idents: {sorted(set(recorded))}'
+        )
+
+
+class TestStartupCompletionReadOffLoop:
+    """The startup-completion predicate read at ``run_cli_subprocess``'s startup-kill site.
+
+    It runs only when a server-error extension is set and the grace has passed
+    on an explicit 0-turn read. The stand-in answers False, so the kill
+    follows at the grace and the run ends.
+    """
+
+    async def test_startup_completion_read_runs_off_the_loop_thread(self, tmp_path):
+        loop_ident = threading.get_ident()
+        cfg_dir = tmp_path / 'cfg'
+        cfg_dir.mkdir()
+        proc, _ = _make_hanging_proc()
+        recorded: list[int] = []
+
+        with (
+            patch(
+                'shared.cli_invoke.asyncio.create_subprocess_exec',
+                side_effect=_fake_exec_returning(proc),
+            ),
+            patch('shared.cli_invoke.terminate_process_group', AsyncMock()),
+            patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+            patch(
+                'shared.cli_invoke.startup_complete_for_session',
+                side_effect=_ident_recorder(recorded, False),
+            ),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(
+                    session_id=str(uuid.uuid4()), config_dir=cfg_dir,
+                    startup_grace_secs=0.05, server_error_startup_grace_secs=0.2,
+                ),
+            )
+
+        assert result.timed_out is True
+        assert recorded, 'Expected the startup-kill site to read the startup-completion predicate'
+        assert loop_ident not in recorded, (
+            f'startup_complete_for_session ran on the event-loop thread ({loop_ident}). '
             f'Recorded idents: {sorted(set(recorded))}'
         )
 
