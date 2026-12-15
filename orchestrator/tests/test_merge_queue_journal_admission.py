@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -361,6 +362,53 @@ async def test_an_operator_cancel_before_buffering_abandons_the_journaled_reques
     await asyncio.sleep(0)
 
     assert verdict.cancelled
+    assert store.load() == []
+    report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
+    assert report['recovered'] == 0, report
+
+
+async def test_an_operator_merge_cancel_of_an_mcp_submitted_request_abandons_the_journaled_request(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+) -> None:
+    """merge_cancel's pending-waiter path is an operator cancel too (task 7494).
+
+    A request submitted through the merge_request tool has a server-side
+    waiter, so merge_cancel cancels its future directly rather than through
+    the lane. That cancel must still drop the durable journal record, or the
+    next boot's recovery re-enqueues a merge the operator cancelled.
+    """
+    from escalation.queue import EscalationQueue
+    from escalation.server import create_server
+    from fastmcp.tools.function_tool import FunctionTool
+
+    store_path = tmp_path / 'data' / 'merge_queue.json'
+    store = MergeQueueStore(store_path)
+    queue = JournaledMergeQueue(store)
+    worktree = (await git_ops.create_worktree('206')).path
+    (worktree / '206.txt').write_text('# 206\n')
+    await git_ops.commit(worktree, 'Add 206.txt')
+    server = create_server(
+        EscalationQueue(tmp_path / 'esc'), merge_queue=queue, orch_config=lane_config,
+        harness=types.SimpleNamespace(git_ops=git_ops),
+    )
+
+    async def call_tool(name: str, **kwargs: Any) -> Any:
+        tool = await server.get_tool(name)
+        assert isinstance(tool, FunctionTool), tool
+        return await tool.fn(**kwargs)
+
+    submitted = await call_tool(
+        'merge_request', task_id='206', branch='206', worktree=str(worktree), wait_secs=0,
+    )
+
+    assert submitted['status'] == 'queued', submitted
+    request_id = submitted['request_id']
+    assert [record.request_id for record in store.load()] == [request_id]
+
+    cancelled = await call_tool('merge_cancel', request_id=request_id)
+    await asyncio.sleep(0)
+
+    assert cancelled['cancelled'] is True, cancelled
     assert store.load() == []
     report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
     assert report['recovered'] == 0, report
