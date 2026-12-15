@@ -60,15 +60,6 @@ def _sentinel_esc(status: str = 'resolved', resolved_by: str = 'interactive') ->
     )
 
 
-async def _wait_until(predicate, timeout: float = 1.0) -> None:
-    """Poll *predicate* (cheap, no-arg) until true or timeout, yielding the loop."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        if asyncio.get_running_loop().time() >= deadline:
-            return
-        await asyncio.sleep(0.02)
-
-
 class TestForceResumeScheduler:
     """Harness.force_resume_scheduler — the structured wrapper the MCP tool calls."""
 
@@ -163,10 +154,24 @@ class TestAutoResumeOnEscalationResolve:
         harness._loop = asyncio.get_running_loop()
         await harness.pause_scheduler('watcher_crashloop: off-loop burst', PauseClass.WATCHER_GUARD)
 
+        # The off-loop resume keeps no handle, so wait for the real method to
+        # return: it is still flushing the scheduler snapshot after is_paused clears.
+        finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        real_resume = harness.resume_scheduler
+
+        async def resume_then_signal() -> None:
+            try:
+                await real_resume()
+            finally:
+                if not finished.done():
+                    finished.set_result(None)
+
+        harness.resume_scheduler = resume_then_signal  # type: ignore[method-assign]
+
         # Run the callback on a worker thread — no event loop in that thread.
         await asyncio.to_thread(harness._on_escalation_resolved, _sentinel_esc())
 
-        await _wait_until(lambda: not harness.scheduler.is_paused)
+        await asyncio.wait_for(finished, timeout=1.0)
         assert harness.scheduler.is_paused is False, (
             'Off-loop resolve must still resume via run_coroutine_threadsafe'
         )
