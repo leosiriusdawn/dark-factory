@@ -4666,6 +4666,7 @@ class TestWatchdogKillAttribution:
 
     async def test_server_error_startup_grace_names_the_extended_bound(self, tmp_path):
         watch = self._watch(tmp_path, startup_grace_secs=0.05, server_error_startup_grace_secs=0.2)
+        assert watch.config_dir is not None and watch.session_id is not None
         _write_model_transcript(watch.config_dir, watch.session_id, [{'type': 'user'}])
 
         result = await self._run(
