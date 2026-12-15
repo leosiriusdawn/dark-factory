@@ -22,7 +22,9 @@ never-written ledgers, each with a live reader rendering emptiness as
 healthy (tasks 3790, 4863, 4718, 5890); INV-14 was added 2026-10-12 from
 the `/review-all` sampler-vocabulary finding (`fk-e86a10b9e217`, task
 6773); INV-15 was added 2026-11-21 from the merge lane's restart-lost
-un-chained mark (`plans/merge-pool-batches-prd.md` L7, task 11060). They
+un-chained mark (`plans/merge-pool-batches-prd.md` L7, task 11060);
+INV-16 was added 2026-12-15 from the `/review-all` timing-budget finding
+(`fk-4b76c9695674`, task 9140). They
 gate `/prd`
 decompose (G7, `skills/prd/references/gates.md`) and `/review` phase 2's
 cross-module audit — both consumers Read this doc at run time;
@@ -619,6 +621,59 @@ wrote; under (b), the rows are that producer. A walker facing a held state
 checks INV-7, and INV-15 as well when the hold lives only in memory; facing
 any other in-memory state a pick, batch or verify reads, INV-15.
 
+## INV-16 `lane-budgets-exceed-verify-timeouts`
+
+**Rule**: Every merge-lane timing budget that bounds a verify — the
+in-flight no-progress budget, the resource-audit worktree grace and the
+periodic-reap minimum age — exceeds the merge-verify authorised budget: the
+maximum, over the global fallback and every registered module, of the warm
+per-command timeout (`verify_command_timeout_secs`, the per-module
+override) and the merge-cold one (`merge_verify_cold_command_timeout_secs`,
+else the per-module `verify_cold_command_timeout_secs`, else the root
+`verify_cold_command_timeout_secs`). One function computes that budget. The
+lane budgets are derived from it, never set as constants. The grace stays
+below the reap floor (detect early, destroy late), and the reap floor stays
+below the fleet-redeploy window. An operator pin or margin that breaks an
+ordering is refused at config load and again at merge-worker start, with a
+message naming both values.
+
+**Checkable design question(s)**: Does this change add or raise a verify
+timeout the merge cascade can resolve, or add a lane budget that watches a
+verify? Is the budget derived through `LaneTimingBudgets.derive`, or is it a
+constant someone must keep above the timeout by hand?
+
+**Evidence**: at `6551b75aba` the in-flight no-progress budget
+`INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS` was a 5400 s class constant while
+every live config authorised 7200–10800 s per merge-verify command (still
+5400 at `bb4ee1b008`, 2026-12-15). A healthy silent verify was torn down at
+5400 s and resolved `blocked` after three strikes (`fk-4b76c9695674`, run
+`review-all-dark_factory-20261008`). The same shape had already caused the
+2026-08-29 livelock that `2e58a8fc28` fixed by raising the constant by hand.
+
+**House pattern** (as of 2026-12-15):
+`orchestrator/src/orchestrator/verify_budget.py::merge_verify_command_budget_secs`
+is the one definition of the authorised budget, and
+`orchestrator/src/orchestrator/verify_budget.py::derive_lane_timing` the one
+derivation, checking every ordering through one table and raising
+`LaneTimingConfigError` with the slug and both values (INV-2).
+`orchestrator/src/orchestrator/merge_lane/types.py::LaneTimingBudgets.derive`
+wraps it as the frozen record the merge worker holds. Both
+`orchestrator/src/orchestrator/config.py::load_config` and
+`orchestrator/src/orchestrator/harness.py::Harness._start_merge_worker`
+call it, the latter outside any non-fatal try.
+The fixture `orchestrator/tests/fixtures/lane_budget_below_timeout.yaml`
+fails `load_config` while the same pin under a lower governing timeout
+loads, and an AST guard in
+`orchestrator/tests/test_config_merge_verify_progress.py` fails on a literal
+assignment to any retired budget name under `merge_lane/`, with a seeded
+negative proving it fires (INV-10).
+
+**Family boundary**: INV-2 `structured-facts-at-failure` governs what a
+violation message carries; this invariant governs orderings between
+configuration values and requires them to hold by derivation. INV-9
+`one-fact-one-home` governs world-facts in records; this governs a derived
+configuration value with one derivation.
+
 ## Census seam
 
 Incident records MAY carry an optional `invariant_violated: <slug>` field.
@@ -642,4 +697,6 @@ fixtures added 2026-09-18 with the `exceptions-owned-or-ratified`
 invariant; INV-13 fixtures added 2026-09-25 with the
 `readers-prove-their-producer` invariant; INV-14 fixtures added 2026-10-12
 with the `sampler-vocabulary-one-table` invariant; INV-15 fixtures added
-2026-11-21 with the `scheduling-state-survives-restart` invariant).
+2026-11-21 with the `scheduling-state-survives-restart` invariant; INV-16
+fixtures added 2026-12-15 with the `lane-budgets-exceed-verify-timeouts`
+invariant).
