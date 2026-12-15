@@ -34,7 +34,7 @@ import pytest
 import shared.runs_read
 from shared.cost_store import CostStore
 from shared.run_events import EventType
-from shared.runs_read.events import EventRow, events_of_types
+from shared.runs_read.events import EventRow, events_of_any_type, events_of_types
 from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.flake import FlakeObservation, first_flake_observed_at, flake_verdicts
 from shared.runs_read.markers import (
@@ -128,6 +128,15 @@ def _check_events(rows: list[EventRow]) -> None:
     assert all(r.run_id == _RUN_ID and r.task_id == _TASK for r in rows)
     assert all(r.timestamp.tzinfo is not None for r in rows)
     assert dict(rows[1].data) == {"outcome": "done"}
+    assert rows[0].phase == "execute"
+    assert rows[1].phase is None
+
+
+def _check_every_event(rows: list[EventRow]) -> None:
+    assert [r.event_type for r in rows] == list(reversed(_EMITTED))
+    assert all(isinstance(r.event_type, EventType) for r in rows)
+    assert rows[0].id > rows[1].id
+    assert all(r.timestamp.tzinfo is not None for r in rows)
 
 
 def _check_task_results(rows: list[TaskResultRow]) -> None:
@@ -242,6 +251,10 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.events.events_of_types": _Row(
         build=lambda: events_of_types(_EMITTED),
         check_real=_check_events,
+    ),
+    "shared.runs_read.events.events_of_any_type": _Row(
+        build=lambda: events_of_any_type(newest_first=True),
+        check_real=_check_every_event,
     ),
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
@@ -361,7 +374,7 @@ def _write_through_the_real_producers(db: Path) -> Path:
     now = datetime.now(UTC).isoformat()
 
     events = EventStore(db, _RUN_ID)
-    assert events.emit(EventType.task_started, task_id=_TASK) is not None
+    assert events.emit(EventType.task_started, task_id=_TASK, phase="execute") is not None
     assert events.emit(EventType.task_completed, task_id=_TASK, data={"outcome": "done"}) is not None
     assert events.emit(
         EventType.merge_finalized, task_id=_TASK,
