@@ -16,16 +16,19 @@ from pathlib import Path
 import pytest
 from _queued_work_settle_rig import (
     N_BRANCH,
+    N_FILE,
     N,
     ScriptedMerger,
     ScriptedVerify,
     SettleScene,
     VirtualWait,
     build_settle_scene,
+    own_file,
 )
+from _stacked_repo import git
 
 from orchestrator.attempt_register import AttemptState
-from orchestrator.branch_stack import StackBaseLedger
+from orchestrator.branch_stack import StackBaseLedger, StackRecordState
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
 from orchestrator.lock_table import EdgeKind
@@ -33,8 +36,10 @@ from orchestrator.queued_work_settle import (
     EdgeAnswer,
     EdgeState,
     QueuedWorkSettle,
+    Settled,
     SettleEntry,
     SettleEntryState,
+    VerifyRed,
     answer_edges,
     built_on_start,
     read_settle_entry,
@@ -433,3 +438,119 @@ class TestTheWait:
 
         assert settling.wait.timeouts == [_POLL, 60.0]
         await settling.stop()
+
+
+async def _settle_to_the_end(scene: SettleScene, *, verify: list[bool] | None = None) -> tuple[object, Settling]:
+    settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify(list(verify or [])))
+    await settling.start()
+    assert settling.task is not None
+    return await asyncio.wait_for(settling.task, timeout=120), settling
+
+
+def _settled_rows(scene: SettleScene) -> list[dict]:
+    return [row['data'] for row in scene.store.fetch_events_by_type(EventType.early_start_settled) if row['task_id'] == N]
+
+
+async def _own_paths_above_main(scene: SettleScene) -> list[str]:
+    out = await git(scene.n_worktree, 'diff', '--name-only', 'main', 'HEAD')
+    return sorted(out.split())
+
+
+async def _starts_at_main(scene: SettleScene) -> bool:
+    return await scene.git_ops.is_ancestor_checked(await scene.main(), await scene.tip(N)) is True
+
+
+class TestTheReplay:
+    async def test_work_that_landed_as_built_on_settles_without_a_verify(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled)
+        assert await _starts_at_main(scene)
+        assert await _own_paths_above_main(scene) == [N_FILE]
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert settling.verify.calls == 0
+        assert _settled_rows(scene) == [{
+            'edges': [{'task_id': 'S', 'kind': 'lock', 'outcome': 'landed_as_built_on'}],
+            'restacks': 0,
+            'waited_secs': 0.0,
+            'conflict_resolved': False,
+            'verify_rerun': False,
+        }]
+        assert scene.rig.scheduler.built_on_of(N) == ()
+        assert _n_state(scene) is AttemptState.WORKING
+
+    async def test_work_that_landed_changed_settles_with_one_verify(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        await scene.land_changed('S')
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled)
+        assert verdict.verify_rerun
+        assert settling.verify.calls == 1
+        assert await _own_paths_above_main(scene) == [N_FILE]
+        [row] = _settled_rows(scene)
+        assert row['edges'] == [{'task_id': 'S', 'kind': 'lock', 'outcome': 'landed_changed'}]
+        assert row['verify_rerun'] is True
+
+    async def test_a_lock_edge_that_dropped_out_is_cut_and_the_replay_leaves_its_work_behind(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        s_tip = await scene.tip('S')
+        scene.end('S')
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled)
+        assert settling.verify.calls == 1
+        assert await _starts_at_main(scene)
+        assert await _own_paths_above_main(scene) == [N_FILE]
+        assert not (scene.n_worktree / own_file('S')).exists()
+        assert await scene.tip('S') == s_tip
+        assert scene.rig.scheduler.built_on_of(N) == ()
+        [row] = _settled_rows(scene)
+        assert row['edges'] == [{'task_id': 'S', 'kind': 'lock', 'outcome': 'cut'}]
+
+    async def test_uncommitted_work_is_committed_before_the_replay(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        (scene.n_worktree / 'wip.txt').write_text('wip\n')
+        (scene.n_worktree / N_FILE).write_text('n, edited\n')
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled)
+        assert await _own_paths_above_main(scene) == [N_FILE, 'wip.txt']
+        assert (await git(scene.n_worktree, 'status', '--porcelain')).strip() == ''
+        assert (await git(scene.n_worktree, 'show', 'HEAD:n.txt')) == 'n, edited\n'
+
+    async def test_a_red_verify_answers_verify_red_with_the_record_already_dropped(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        await scene.land_changed('S')
+
+        verdict, settling = await _settle_to_the_end(scene, verify=[False])
+
+        assert isinstance(verdict, VerifyRed)
+        assert settling.verify.calls == 1
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert await _own_paths_above_main(scene) == [N_FILE]
+        assert len(_settled_rows(scene)) == 1
+
+
+class TestKeepEdges:
+    async def test_keep_edges_drops_the_others_and_never_adds(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        scheduler = scene.rig.scheduler
+        s2 = scene.attempt('S2')
+
+        scheduler.keep_edges(N, [s2])
+
+        assert [edge.built_on for edge in scheduler.built_on_of(N)] == [s2]
+        with pytest.raises(ValueError, match='S1'):
+            scheduler.keep_edges(N, [scene.attempt('S1')])
+        assert [edge.built_on for edge in scheduler.built_on_of(N)] == [s2]
+        scheduler.keep_edges(N, ())
+        assert scheduler.built_on_of(N) == ()
+        assert not scheduler.lock_table.leads_to_task(N, 'S2')
