@@ -6,9 +6,10 @@
       {
         "ref": "dark_factory:3651",
         "binding": "structural",
-        "result_ids": ["r-1"],
+        "result_ids": ["r-1", "r-5"],
         "links": [
-          {"result_id": "r-1", "binding": "structural", "relation": "blocker", "reading": "blocker cleared"}
+          {"result_id": "r-1", "binding": "structural", "relation": "blocker", "reading": "blocker cleared"},
+          {"result_id": "r-5", "binding": "structural", "relation": "fix", "reading": "fix landed"}
         ],
         "lookup": "found",
         "status": "done",
@@ -19,10 +20,11 @@
       {
         "ref": "dark_factory:9261",
         "binding": "structural",
-        "result_ids": ["r-1", "r-2"],
+        "result_ids": ["r-1", "r-2", "r-4"],
         "links": [
           {"result_id": "r-1", "binding": "structural", "relation": "fix", "reading": "fix not landed"},
-          {"result_id": "r-2", "binding": "mentioned", "relation": null, "reading": null}
+          {"result_id": "r-2", "binding": "mentioned", "relation": null, "reading": null},
+          {"result_id": "r-4", "binding": "structural", "relation": "blocker", "reading": "blocker open"}
         ],
         "lookup": "found",
         "status": "pending",
@@ -49,9 +51,11 @@
       {
         "ref": "dark_factory:5120",
         "binding": "structural",
-        "result_ids": ["r-4"],
+        "result_ids": ["r-4", "r-5", "r-6"],
         "links": [
-          {"result_id": "r-4", "binding": "structural", "relation": "relevant", "reading": null}
+          {"result_id": "r-4", "binding": "structural", "relation": "relevant", "reading": null},
+          {"result_id": "r-5", "binding": "structural", "relation": "blocker", "reading": "blocker withdrawn"},
+          {"result_id": "r-6", "binding": "structural", "relation": "fix", "reading": "fix abandoned"}
         ],
         "lookup": "found",
         "status": "cancelled",
@@ -116,9 +120,9 @@
     "results_not_scanned": 2
   },
   "groups": [
-    ["done", ["3651 (merged 8ca12d33a1) (declared blocker: blocker cleared)", "4725 (found on main) (declared cause)"]],
-    ["pending", ["9261 (declared fix: fix not landed), waits on 3057 (pending), reify:12 (in-progress)"]],
-    ["cancelled", ["5120 (declared relevant)"]],
+    ["done", ["3651 (merged 8ca12d33a1) (declared blocker: blocker cleared) (declared fix: fix landed)", "4725 (found on main) (declared cause)"]],
+    ["pending", ["9261 (declared fix: fix not landed) (declared blocker: blocker open), waits on 3057 (pending), reify:12 (in-progress)"]],
+    ["cancelled", ["5120 (declared relevant) (declared blocker: blocker withdrawn) (declared fix: fix abandoned)"]],
     ["mentioned in the text only, check the title", ["3127 (done)"]],
     ["no such task", ["77", "78"]],
     ["could not check", ["reify:132 (project not registered)", "79 (task store read failed: OSError: gone)"]],

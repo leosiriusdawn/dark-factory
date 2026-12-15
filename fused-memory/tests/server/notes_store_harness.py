@@ -1,9 +1,15 @@
 """A Mem0 double at the backend seam that keeps its points, for tests over a real MemoryService.
 
-``NotesStore`` answers ``add``, ``get_point_by_id``, ``scroll_by_metadata`` and
-``search``. Its scroll applies Qdrant's MatchValue semantics: a filter value
-matches an equal scalar or a member of a list payload (pinned against real
-Qdrant by ``tests/test_mem0_client.py::TestScrollByMetadataMatchesAListMember``).
+``NotesStore`` answers ``add``, ``get_point_by_id``, ``scroll_by_metadata``,
+``search`` and the three payload primitives ``MemoryService.update_memory``
+writes through: ``set_payload`` (merge), ``delete_payload`` and
+``overwrite_payload`` (replace). A point's ``project_id`` stands in for the
+Qdrant collection its scope names, so an overwrite keeps the point in its
+scope's project, as a real point stays in its collection.
+
+Its scroll applies Qdrant's MatchValue semantics: a filter value matches an
+equal scalar or a member of a list payload (pinned against real Qdrant by
+``tests/test_mem0_client.py::TestScrollByMetadataMatchesAListMember``).
 Its search answers every point of the scope's project, in insertion order, in
 the processed shape ``services/memory_reads.py::MemoryReads._search_mem0`` reads.
 """
@@ -74,3 +80,17 @@ class NotesStore:
                 'user_id': scope.project_id,
             })
         return {'results': results[:limit]}
+
+    async def set_payload(self, memory_id: str, payload: dict[str, Any], scope: Any) -> bool:
+        self.points[memory_id] = {**self.points[memory_id], **payload}
+        return True
+
+    async def delete_payload(self, memory_id: str, keys: list[str], scope: Any) -> bool:
+        self.points[memory_id] = {
+            key: value for key, value in self.points[memory_id].items() if key not in keys
+        }
+        return True
+
+    async def overwrite_payload(self, memory_id: str, payload: dict[str, Any], scope: Any) -> bool:
+        self.points[memory_id] = {**payload, 'project_id': scope.project_id}
+        return True

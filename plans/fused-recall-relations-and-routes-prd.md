@@ -647,6 +647,8 @@ stateless interactions* (the judge sees only its listed inputs); *well-defined p
 | B29 | Failure storm | the model call fails for three batches | one escalation under the adjudicator's own name |
 | B30 | Identity changed | writes on, then the prompt changes | no write; the withheld-writes alarm files |
 
+Row-to-test index and the record of ω's run: `plans/fused-recall-relations-and-routes-prd.evidence/OMEGA-2026-12-15.md`.
+
 ## Out of scope
 
 - Delivering or retiring per-task search hints (task 3254; R6).

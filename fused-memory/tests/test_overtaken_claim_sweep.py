@@ -9,7 +9,9 @@ its alarms, and replaces one run report.
 Every sweep runs the real server over the real task store and a real git
 repository (``_overtaken_claims_harness.py``), with a tmp ledger directory, a
 tmp calibration file, a scripted judge, a recording alarm filer and an
-injected clock.
+injected clock. ``TestDeclaredThroughTheWriteBoundary`` judges a note the
+add_memory tool stored, and ``TestAlarmsReachTheQueue`` files through the
+production ``AlarmFiler`` into a real escalation queue.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _fm_git_repos import git_stdout
+from _merged_branch_repo import merge_branch_writing
 from _overtaken_claims_harness import (
     JUDGE_SENTENCE,
     OTHER_PROJECT,
@@ -32,6 +35,7 @@ from _overtaken_claims_harness import (
     commit_file,
     overtaken_claims_harness,
 )
+from escalation.queue import EscalationQueue
 
 from fused_memory.config.schema import OvertakenClaimsConfig, OvertakenClaimsWrites
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
@@ -46,9 +50,11 @@ from fused_memory.maintenance.overtaken_claim_adjudicator import (
     configured_claim_adjudicator,
 )
 from fused_memory.maintenance.overtaken_claim_alarms import (
+    AGENT_ROLE,
     BATCH_FAILURES_ANCHOR,
     WRITES_WITHHELD_ANCHOR,
     Alarm,
+    AlarmFiler,
 )
 from fused_memory.maintenance.overtaken_claim_calibration import load_calibration
 from fused_memory.maintenance.overtaken_claim_candidates import (
@@ -68,6 +74,7 @@ from fused_memory.maintenance.overtaken_claim_ledger import (
 from fused_memory.maintenance.overtaken_claim_server import ClaimsServer
 from fused_memory.maintenance.overtaken_claim_sweep import (
     REPORT_FILENAME,
+    AlarmSink,
     SweepReport,
     SweepSettings,
     run_sweep,
@@ -191,7 +198,7 @@ class Sweeper:
         config: OvertakenClaimsConfig = SHADOW,
         asker: ScriptedAsker | None = None,
         calibration: Path | None = None,
-        filer: RecordingFiler | None = None,
+        filer: AlarmSink | None = None,
         now: datetime = NOW,
         clock: Callable[[], datetime] | None = None,
         dry_run: bool = False,
@@ -408,20 +415,102 @@ class TestFileMarker:
         assert history.asked == []
 
 
+async def _declared_through_the_tools(harness: Any) -> tuple[ClaimKey, datetime]:
+    """A task landed by a real merge and closed through set_task_status, then a note written
+    through add_memory declaring it a blocker and declaring PATH; the note's task-link key and
+    its stored created_at."""
+    task = await harness.add_task('Unpark the merge lane')
+    merge = merge_branch_writing(harness.repo, f'task/{task}', ['src/unpark.py'])
+    closed = await harness.stack.call('set_task_status', {
+        'project_root': harness.root, 'id': task, 'status': 'done',
+        'done_provenance': {'kind': 'merged', 'commit': merge}, 'agent_id': 'orchestrator',
+    })
+    assert 'error' not in closed, closed
+    written = await harness.stack.call('add_memory', {
+        'content': NOTE_TEXT, 'category': 'observations_and_summaries', 'project_id': PROJECT,
+        'agent_id': 'claude-task-12467',
+        'entities': [{'id': int(task), 'relation': 'blocker'}, {'kind': 'file', 'path': PATH}],
+    })
+    assert 'error' not in written, written
+    [note] = written['memory_ids']
+    created_at = datetime.fromisoformat(harness.payload(note)['created_at'])
+    return ClaimKey(PROJECT, note, ClaimKind.TASK_LINK, harness.ref(task)), created_at
+
+
+class TestDeclaredThroughTheWriteBoundary:
+    """B24, B25 and B28 over a note the add_memory tool stored, about a task closed through set_task_status.
+
+    The note's created_at is the real write time, so every clock here is read from now.
+    """
+
+    @pytest.mark.asyncio
+    async def test_shadow_judges_the_stored_task_link_then_the_file_after_a_commit(self, harness, sweeper):
+        key, created_at = await _declared_through_the_tools(harness)
+        now = datetime.now(UTC)
+
+        first = await sweeper.run(now=now)
+
+        [judgment] = sweeper.ledger.run_judgments(first.run_id)
+        assert (judgment.key, judgment.verdict, judgment.sentence) == (key, ClaimVerdict.OVERTAKEN, SENTENCE)
+        assert sweeper.tools('add_memory') == []
+        assert [_listed(entry) for entry in sweeper.report()['judgments']] == [{
+            'note_id': key.note_id, 'kind': 'task_link', 'subject': key.subject,
+            'verdict': 'overtaken', 'sentence': SENTENCE,
+        }]
+
+        sha = harness.commit(PATH, 'v2 header\n', created_at + timedelta(minutes=1))
+        later = await sweeper.run(now=now + timedelta(days=1))
+
+        [marker] = sweeper.ledger.run_judgments(later.run_id)
+        assert (marker.key, marker.seen) == (ClaimKey(PROJECT, key.note_id, ClaimKind.FILE_MARKER, PATH), sha)
+
+    @pytest.mark.asyncio
+    async def test_writing_amends_the_stored_note_once_in_its_category(self, harness, sweeper):
+        key, _created_at = await _declared_through_the_tools(harness)
+        calibration = sweeper.matching_record(WRITING)
+        now = datetime.now(UTC)
+
+        await sweeper.run(config=WRITING, calibration=calibration, now=now)
+
+        [arguments] = sweeper.tools('add_memory')
+        assert arguments['category'] == 'observations_and_summaries'
+        assert arguments['metadata']['source'] == 'overtaken_claims'
+        [row] = sweeper.ledger.write_rows(key)
+        assert row.outcome is WriteOutcome.WRITTEN
+        search = await harness.tool_caller()('search', {'query': NOTE_TEXT, 'project_id': PROJECT})
+        hit = next(hit for hit in search['results'] if hit['id'] == key.note_id)
+        assert [entry['id'] for entry in hit['grouped']['amendments']] == [row.amendment_id]
+
+        await sweeper.run(config=WRITING, calibration=calibration, now=now + timedelta(days=1))
+
+        assert len(sweeper.tools('add_memory')) == 1
+
+
+async def _storm(harness: Any, sweeper: Sweeper, filer: AlarmSink) -> tuple[list[ClaimKey], SweepReport]:
+    """Three due blockers, one per shard, judged by a failing judge with a failure streak of two."""
+    keys = [
+        (await _blocker_on_done_task(harness, text=f'Lane {n} waits on its blocker.',
+                                     created_at=T0 + timedelta(hours=n)))[1]
+        for n in range(3)
+    ]
+    config = OvertakenClaimsConfig(projects=[PROJECT], shard_size=1, shard_failure_streak=2)
+    return keys, await sweeper.run(config=config, asker=ScriptedAsker(fail=True), filer=filer)
+
+
+async def _identity_unmatched(harness: Any, sweeper: Sweeper, filer: AlarmSink) -> tuple[ClaimKey, SweepReport]:
+    """A due blocker swept with writes on and a calibration record of another identity."""
+    _task, key = await _blocker_on_done_task(harness)
+    return key, await sweeper.run(config=WRITING, calibration=sweeper.foreign_record(), filer=filer)
+
+
 class TestStorm:
     """B29: failing judge calls stop the run with one batch-failure alarm."""
 
     @pytest.mark.asyncio
     async def test_failed_batches_file_one_alarm_and_ledger_typed_failures(self, harness, sweeper):
-        keys = [
-            (await _blocker_on_done_task(harness, text=f'Lane {n} waits on its blocker.',
-                                         created_at=T0 + timedelta(hours=n)))[1]
-            for n in range(3)
-        ]
-        config = OvertakenClaimsConfig(projects=[PROJECT], shard_size=1, shard_failure_streak=2)
         filer = RecordingFiler()
 
-        report = await sweeper.run(config=config, asker=ScriptedAsker(fail=True), filer=filer)
+        keys, report = await _storm(harness, sweeper, filer)
 
         assert filer.anchors == [BATCH_FAILURES_ANCHOR]
         judgments = sweeper.ledger.run_judgments(report.run_id)
@@ -439,16 +528,39 @@ class TestIdentityChanged:
 
     @pytest.mark.asyncio
     async def test_an_overtaken_verdict_is_withheld_and_alarmed(self, harness, sweeper):
-        _task, key = await _blocker_on_done_task(harness)
         filer = RecordingFiler()
 
-        report = await sweeper.run(config=WRITING, calibration=sweeper.foreign_record(), filer=filer)
+        key, report = await _identity_unmatched(harness, sweeper, filer)
 
         assert harness.mem0.added == []
         [row] = sweeper.ledger.write_rows(key)
         assert row.outcome is WriteOutcome.WITHHELD
         assert filer.anchors == [WRITES_WITHHELD_ANCHOR]
         assert report.document['standing']['task_link'] == 'identity_unmatched'
+
+
+def _pending_alarms(project_root: Path, anchor: str) -> list[Any]:
+    return EscalationQueue(project_root / 'data' / 'escalations').get_by_task(
+        anchor, status='pending', agent_role=AGENT_ROLE,
+    )
+
+
+class TestAlarmsReachTheQueue:
+    """B29 and B30 through the production ``AlarmFiler``, read back from a real escalation queue."""
+
+    @pytest.mark.asyncio
+    async def test_a_storm_files_one_level_1_batch_failure_escalation(self, harness, sweeper, tmp_path):
+        await _storm(harness, sweeper, AlarmFiler(str(tmp_path)))
+
+        [record] = _pending_alarms(tmp_path, BATCH_FAILURES_ANCHOR)
+        assert record.level == 1
+
+    @pytest.mark.asyncio
+    async def test_a_withheld_write_files_one_level_1_escalation(self, harness, sweeper, tmp_path):
+        await _identity_unmatched(harness, sweeper, AlarmFiler(str(tmp_path)))
+
+        [record] = _pending_alarms(tmp_path, WRITES_WITHHELD_ANCHOR)
+        assert record.level == 1
 
 
 def _outcomes(sweeper: Sweeper, key: ClaimKey) -> list[WriteOutcome]:

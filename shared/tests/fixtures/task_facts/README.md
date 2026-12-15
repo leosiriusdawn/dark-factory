@@ -23,9 +23,15 @@ produce from it.
   as `plans/fused-recall-relations-and-routes-prd.md` C3 specifies. A found
   structural item's line carries each declaration after its finish and before
   its waits; other lines carry none.
-- Relation coverage: the links declare every relation word at least once, so
+- Reading coverage: the links declare every relation word at least once, so
   each package's test that the fixture's words equal its own `Relation` enum
-  fails if either package adds, drops or respells a word alone.
+  fails if either package adds, drops or respells a word alone. They also
+  give every reading each word can produce, so every cell of C3's reading
+  table is rendered by both packages: `blocker` reads cleared (3651, done),
+  withdrawn (5120, cancelled) and open (9261, pending); `fix` reads landed
+  (3651), abandoned (5120) and not landed (9261); `cause` and `relevant` have
+  no reading (4725, 5120). A line with several declarations carries them in
+  link order.
 
 These tests read it:
 
