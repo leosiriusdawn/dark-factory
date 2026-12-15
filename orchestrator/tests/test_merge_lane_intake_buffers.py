@@ -581,7 +581,7 @@ async def test_an_arrival_that_keeps_its_place_is_buffered_at_its_aging_position
     assert task_ids(scene.intake.buffered('normal')) == ['101', '103', '102', '104']
 
 
-async def test_a_settled_request_the_worker_put_back_joins_at_the_back(scene: Scene) -> None:
+async def test_a_settled_request_already_at_queued_joins_at_the_back(scene: Scene) -> None:
     """A settled request back on the queue after a requeue site left it at
     QUEUED is not a first sighting, so it joins behind a younger request."""
     younger = request(scene, '101', merge_first_enqueued_at=300.0)
@@ -839,7 +839,7 @@ class PlaceInLine:
     [(True, ['n', 'r']), (False, ['r', 'n'])],
     ids=['settled-keeps-its-place', 'resubmission-joins-the-back'],
 )
-async def test_a_settled_request_is_served_ahead_of_a_younger_one_queued_before_it(
+async def test_only_a_settled_submission_is_served_at_its_first_enqueue_age(
     tmp_path: Path, submitted_by_settle: bool, served: list[str],
 ) -> None:
     """Row 19: once S has landed, N (first enqueued at 2000, submitted after R)

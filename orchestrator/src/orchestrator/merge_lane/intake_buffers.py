@@ -423,7 +423,7 @@ class MergeIntake:
     # ── the drain and the pick ─────────────────────────────────────────────
 
     def buffer_owned_request(self, item: MergeRequest) -> None:
-        """Append *item* to its lane buffer and re-admit it to the durable journal.
+        """Buffer *item* in its lane and re-admit it to the durable journal.
 
         A request the docs lane returned to the normal lane, and a settle's
         first submission seen here for the first time, are placed at their
