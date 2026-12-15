@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any
 
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.shadow_judge_records import (
@@ -20,6 +20,7 @@ from orchestrator.evals.shadow_judge_records import (
     JudgeName,
     PairJudgement,
     Side,
+    SkippedArm,
     SwapOutcome,
     UnjudgedArm,
     UnreadableArm,
@@ -63,19 +64,6 @@ class JudgeTag(StrEnum):
     """Flips exceed the ceiling's share of the judge's measured swap checks."""
     UNCHECKED = 'UNCHECKED'
     """The judge has verdicts but no measured swap check."""
-
-
-class SkippedPair(Protocol):
-    """A cell the population skipped, as ``shadow_judging.SkippedArm`` names it."""
-
-    @property
-    def cell_id(self) -> str: ...
-    @property
-    def task_id(self) -> str: ...
-    @property
-    def candidate(self) -> str: ...
-    @property
-    def reason(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -175,7 +163,7 @@ class JudgingReport:
     incomplete: int
     unreadable: tuple[UnreadableArm, ...]
     unjudged: tuple[UnjudgedArm, ...]
-    skipped: tuple[SkippedPair, ...]
+    skipped: tuple[SkippedArm, ...]
 
     @property
     def complete(self) -> bool:
@@ -199,7 +187,7 @@ class JudgingReport:
                 {'cell_id': arm.cell_id, 'task_id': arm.task_id, 'candidate': arm.candidate} for arm in self.unjudged
             ],
             'skipped': [
-                {'cell_id': arm.cell_id, 'task_id': arm.task_id, 'candidate': arm.candidate, 'reason': str(arm.reason)}
+                {'cell_id': arm.cell_id, 'task_id': arm.task_id, 'candidate': arm.candidate, 'reason': arm.reason.value}
                 for arm in self.skipped
             ],
             'complete': self.complete,
@@ -208,7 +196,7 @@ class JudgingReport:
 
 def build_judging_report(
     records: Iterable[PairJudgement], *, unreadable: Sequence[UnreadableArm] = (),
-    unjudged: Sequence[UnjudgedArm] = (), skipped: Sequence[SkippedPair] = (), flip_ceiling: float = FLIP_CEILING,
+    unjudged: Sequence[UnjudgedArm] = (), skipped: Sequence[SkippedArm] = (), flip_ceiling: float = FLIP_CEILING,
 ) -> JudgingReport:
     """The report over *records*, one line per (candidate, control), and the same over both-usable pairs."""
     groups = _grouped(records)

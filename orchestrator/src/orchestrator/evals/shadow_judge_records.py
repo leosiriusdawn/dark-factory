@@ -27,10 +27,12 @@ __all__ = [
     'SWAP_SAMPLE_PERCENT',
     'JudgeName',
     'JudgementLoadError',
+    'JudgingSkip',
     'PairJudgement',
     'SeatJudgement',
     'SeatVerdict',
     'Side',
+    'SkippedArm',
     'SwapOutcome',
     'UnjudgedArm',
     'UnreadableArm',
@@ -309,6 +311,25 @@ class UnjudgedArm:
     cell_id: str
     task_id: str
     candidate: str
+
+
+class JudgingSkip(StrEnum):
+    """Why a finished candidate cell is not judged: counted, never dropped."""
+
+    NO_CONTROL = 'no_control'
+    NO_TIP = 'no_tip'
+    NO_RESULT_PATH = 'no_result_path'
+    INPUTS_MISSING = 'inputs_missing'
+
+
+@dataclass(frozen=True)
+class SkippedArm:
+    """A finished candidate cell the judging population left out, and why."""
+
+    cell_id: str
+    task_id: str
+    candidate: str
+    reason: JudgingSkip
 
 
 def judgements_path(result_path: Path) -> Path:

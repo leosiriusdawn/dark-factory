@@ -10,7 +10,6 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -36,9 +35,11 @@ from orchestrator.evals.shadow_cell import cell_diff_path, cell_kept_fixture_pat
 from orchestrator.evals.shadow_judge_records import (
     JudgementLoadError,
     JudgeName,
+    JudgingSkip,
     PairJudgement,
     SeatJudgement,
     SeatVerdict,
+    SkippedArm,
     UnjudgedArm,
     UnreadableArm,
     candidate_first,
@@ -62,9 +63,7 @@ __all__ = [
     'JudgingPair',
     'JudgingPopulation',
     'JudgingRun',
-    'JudgingSkip',
     'PopulationJudgements',
-    'SkippedArm',
     'blinded_case',
     'judging_population',
     'judging_seats',
@@ -84,23 +83,6 @@ _FINISHED = frozenset({ShadowCellState.AWAITING_REFERENCE, ShadowCellState.SETTL
 
 _NEVER_ENDED = datetime.min.replace(tzinfo=UTC)
 """The sort key of a task with no control run end; it sorts last, behind the ``ended is None`` flag."""
-
-
-class JudgingSkip(StrEnum):
-    """Why a finished candidate cell is not judged: counted, never dropped."""
-
-    NO_CONTROL = 'no_control'
-    NO_TIP = 'no_tip'
-    NO_RESULT_PATH = 'no_result_path'
-    INPUTS_MISSING = 'inputs_missing'
-
-
-@dataclass(frozen=True)
-class SkippedArm:
-    cell_id: str
-    task_id: str
-    candidate: str
-    reason: JudgingSkip
 
 
 @dataclass(frozen=True)
@@ -153,21 +135,27 @@ def _task_order(task_id: str, control_cell: ShadowCell | None) -> tuple[bool, da
 
 
 def _task_population(cells: list[ShadowCell], control: str) -> tuple[list[JudgingPair], list[SkippedArm]]:
+    candidates = [cell for cell in cells if cell.candidate != control]
     control_cell = _control_cell(cells, control)
-    control_reason = JudgingSkip.NO_CONTROL if control_cell is None else _own_skip_reason(control_cell)
+    if control_cell is None:
+        return [], [_skipped(cell, _own_skip_reason(cell) or JudgingSkip.NO_CONTROL) for cell in candidates]
+    control_reason = _own_skip_reason(control_cell)
+    if control_reason is not None:
+        return [], [_skipped(cell, _own_skip_reason(cell) or control_reason) for cell in candidates]
     pairs: list[JudgingPair] = []
     skipped: list[SkippedArm] = []
-    for cell in cells:
-        if cell.candidate == control:
-            continue
-        reason = _own_skip_reason(cell) or control_reason
-        if control_cell is None or reason is not None:
-            # Without a control cell control_reason is NO_CONTROL, so a reason is always named.
-            skipped.append(SkippedArm(cell.cell_id, cell.task_id, cell.candidate, reason or JudgingSkip.NO_CONTROL))
+    for cell in candidates:
+        reason = _own_skip_reason(cell)
+        if reason is not None:
+            skipped.append(_skipped(cell, reason))
             continue
         _require_same_base(cell, control_cell)
         pairs.append(JudgingPair(cell, control_cell))
     return pairs, skipped
+
+
+def _skipped(cell: ShadowCell, reason: JudgingSkip) -> SkippedArm:
+    return SkippedArm(cell.cell_id, cell.task_id, cell.candidate, reason)
 
 
 def _own_skip_reason(cell: ShadowCell) -> JudgingSkip | None:

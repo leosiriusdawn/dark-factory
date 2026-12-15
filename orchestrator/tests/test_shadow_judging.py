@@ -36,6 +36,7 @@ from orchestrator.agents.code_quality import guidance
 from orchestrator.evals.configs import registered_configs
 from orchestrator.evals.shadow_judge_records import (
     JudgeName,
+    JudgingSkip,
     PairJudgement,
     Side,
     UnjudgedArm,
@@ -45,7 +46,6 @@ from orchestrator.evals.shadow_judge_records import (
 )
 from orchestrator.evals.shadow_judging import (
     JudgingDeps,
-    JudgingSkip,
     judging_population,
     judging_seats,
     read_population_judgements,
