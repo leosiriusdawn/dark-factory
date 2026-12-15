@@ -49,7 +49,7 @@ from orchestrator.evals.shadow_judging import (
     judging_seats,
     run_judging,
 )
-from orchestrator.run_store import ShadowCellQuery
+from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_scoring import CellVerdict
 from orchestrator.shadow_types import ShadowCellState
 
@@ -86,7 +86,7 @@ def test_only_finished_runs_enter(tmp_path):
     unfinished = {ShadowCellState.CAP_EXCLUDED: '204', ShadowCellState.FAILED: '205', ShadowCellState.RUNNING: '206'}
     for state, task_id in {**finished, **unfinished}.items():
         seed_judged_arm(project, candidate=CONTROL, task_id=task_id, diff_text='+control\n')
-        overrides = {'tip_sha': None, 'run_ended_at': None} if state is ShadowCellState.RUNNING else {}
+        overrides: dict[str, Any] = {'tip_sha': None, 'run_ended_at': None} if state is ShadowCellState.RUNNING else {}
         seed_judged_arm(project, candidate=CANDIDATE, task_id=task_id, diff_text='+cand\n', state=state, **overrides)
 
     population = _population(project)
@@ -193,6 +193,11 @@ def _section_a(prompt: str) -> str:
 
 async def _run(project, judges: _Judges, **kwargs: Any):
     return await run_judging(_population(project), judges.deps(), **kwargs)
+
+
+def _result_of(cell: ShadowCell) -> Path:
+    assert cell.result_path is not None
+    return cell.result_path
 
 
 def _record(cell) -> PairJudgement:
@@ -305,7 +310,7 @@ async def test_records_are_saved_beside_the_candidate_result_with_both_cells_ver
 
     run = await _run(project, _Judges())
 
-    assert run.judged == (judgements_path(candidate.result_path),)
+    assert run.judged == (judgements_path(_result_of(candidate)),)
     record = _record(candidate)
     assert (record.candidate_verdict, record.control_verdict) == (CellVerdict.NOT_USABLE, CellVerdict.USABLE)
     assert (record.candidate_cell_id, record.control_cell_id) == (candidate.cell_id, control.cell_id)
@@ -339,7 +344,7 @@ async def test_a_rerun_keeps_measured_verdicts_and_rejudges_only_the_unmeasured(
     third = _Judges()
     run = await _run(project, third)
     assert third.calls == []
-    assert set(run.kept) == {judgements_path(cell.result_path) for cell in cells}
+    assert set(run.kept) == {judgements_path(_result_of(cell)) for cell in cells}
 
     forced = _Judges()
     await _run(project, forced, force=True)
@@ -388,7 +393,7 @@ async def test_a_pair_whose_result_cannot_be_read_is_reported_not_judged(tmp_pat
     seed_judged_task(project, good, candidates=(CANDIDATE,))
     _control, arms = seed_judged_task(project, bad, candidates=(CANDIDATE,))
     broken = arms[CANDIDATE]
-    broken.result_path.write_text('{not json')
+    _result_of(broken).write_text('{not json')
     judges = _Judges()
 
     run = await _run(project, judges)
@@ -397,4 +402,4 @@ async def test_a_pair_whose_result_cannot_be_read_is_reported_not_judged(tmp_pat
     [unreadable] = run.unreadable
     assert (unreadable.cell_id, unreadable.task_id) == (broken.cell_id, bad)
     assert str(broken.result_path) in unreadable.detail
-    assert load_judgement(broken.result_path) is None
+    assert load_judgement(_result_of(broken)) is None
