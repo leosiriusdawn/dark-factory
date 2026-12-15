@@ -67,6 +67,8 @@ from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 _MERGE_SHA = 'd' * 40
 
 

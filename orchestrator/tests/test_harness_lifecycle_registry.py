@@ -83,9 +83,10 @@ pytestmark = pytest.mark.medium
 # 12181); task-meta-gc follows it on its own timer (task 3159), and
 # progress-age, whose kill switch is read per pass, follows (task 3171).
 # shadow-eval precedes merge-worker, which is built with its coordinator as
-# the finalized sink, and shadow-settle comes last (task 5388). claimant-lease
-# follows merge-worker, so it stops before it and freezes the claims of the
-# merge requests still queued at shutdown (task 10941).
+# the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
+# always on, follows stranded-reconcile on its interval (task 10216).
+# claimant-lease follows merge-worker, so it stops before it and freezes the
+# claims of the merge requests still queued at shutdown (task 10941).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
@@ -97,6 +98,7 @@ _CANONICAL_ORDER = [
     'terminal-status-watcher',
     'watcher-supervisor',
     'stranded-reconcile',
+    'rejoin-wait',
     'main-tip-sweep',
     'no-landings-breaker',
     'deterministic-recon-sweep',

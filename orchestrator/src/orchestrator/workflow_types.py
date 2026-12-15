@@ -357,6 +357,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         WorktreeMissing,
     )
     from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere
+    from orchestrator.queued_work_launch import QueuedWorkStartAbandoned
     from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.recut_ruling import RecutRulingUnreadable, RecutRulingViolation
     from orchestrator.verify import VerifyInfraError
@@ -710,6 +711,17 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             reason_prefix='restack_conflict',
             block_class=BlockClass.AGENT_FAILURE,
             requeue_cause=RequeueCause.RESTACK_CONFLICT,
+        ),
+        # A start on queued work abandoned before its first agent (task 12589,
+        # PRD 5.5): the task never ran, so the requeue counts toward nothing.
+        QueuedWorkStartAbandoned: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=False,
+            requeue_kind=RequeueKind.REQUEUE,
+            counts_against_requeue_cap=False,
+            reason_prefix='queued_work_start_abandoned',
+            block_class=BlockClass.AGENT_FAILURE,
+            requeue_cause=RequeueCause.QUEUED_WORK_START_ABANDONED,
         ),
         RestackBlocked: BlockDisposition(
             category=FailureCategory.NONE,
@@ -1101,7 +1113,7 @@ class ShadowPhaseSink(Protocol):
 
     The workflow reports each raw ``prev -> new`` move, self-moves included,
     and applies no shadow policy: which moves are phase edges is the
-    listener's decision (``orchestrator/shadow_eval.py::phase_edges``).
+    listener's decision (``orchestrator/shadow_open_policy.py::phase_edges``).
     """
 
     def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None: ...

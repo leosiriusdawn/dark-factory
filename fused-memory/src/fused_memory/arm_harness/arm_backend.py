@@ -37,7 +37,6 @@ class ArmBackend(ArmGraph, Protocol):
     async def initialize(
         self,
         *,
-        skip_maintenance: bool = ...,
         llm_client: LLMClient | None = ...,
         embedder: EmbedderClient | None = ...,
     ) -> None: ...
@@ -89,7 +88,7 @@ async def open_arm_backend(
     client, ledger = audited_arm_client(spec, cfg)
     backend = backend_factory(cfg)
     try:
-        await backend.initialize(skip_maintenance=True, llm_client=client)
+        await backend.initialize(llm_client=client)
         if settings.index_configuration is IndexConfiguration.WITH_INDICES:
             await build_scratch_indices(backend, spec.scratch_group_id)
         yield backend, ledger
@@ -112,7 +111,7 @@ async def open_embedding_arm_backend(
     require_scratch_name(spec.scratch_group_id, checkpoint=GuardCheckpoint.SEARCH)
     backend = backend_factory(embedding_arm_config(spec, base_config))
     try:
-        await backend.initialize(skip_maintenance=True, embedder=query_embedder)
+        await backend.initialize(embedder=query_embedder)
         yield backend
     finally:
         await backend.close()

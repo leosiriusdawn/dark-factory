@@ -37,7 +37,8 @@ from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow_types import CancellationScope, WorkflowCancelled, WorkflowOutcome

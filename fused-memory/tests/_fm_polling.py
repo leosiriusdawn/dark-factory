@@ -309,16 +309,18 @@ async def retry_until_observed(
     lever that acts on an absent window is to open a new one, which is what
     *reopen* does.
 
-    The motivating call site is
-    ``tests/test_drop_vector_indices_integration.py::TestDropRebuildWindow``,
-    which observes the rebuild window FalkorDB opens when ``DROP VECTOR INDEX``
-    leaves a merged index's other fields behind. Measured under the offline
+    The motivating call site was the post-DROP rebuild-window pin task 6803
+    removed with ``GraphitiBackend.drop_vector_indices``. It observed the
+    rebuild window FalkorDB opens when ``DROP VECTOR INDEX`` leaves a merged
+    index's other fields behind. Measured under the offline
     lane's own scheduling (``nice -n 19 ionice -c3``, serial): the window was
     observable on 28 of 30 first attempts. On a miss it was not merely hard to
     catch — the first post-DROP read, taken 6.8 ms after ``DROP`` returned,
     already showed ONE Entity row, already ``OPERATIONAL``, and it stayed that
     way for the whole deadline. FalkorDB had completed the rebuild inside the
-    ``DROP`` round-trip; the window never opened at all.
+    ``DROP`` round-trip; the window never opened at all. Today's call site is
+    ``tests/test_bm25_serving_integration.py::TestCanaryDistinguishesPresentFromServing``,
+    which re-opens a fulltext index's construction window.
 
     *observe* and *reopen* may each be a plain sync callable or an
     async/coroutine function — either way called with no arguments and, if the

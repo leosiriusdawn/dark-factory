@@ -20,11 +20,12 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
-from _run_slot_driver import build_slot_harness
+from _named_project_root import named_project_root
+from _run_slot_driver import SlotRun, build_slot_harness, run_slot_with
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.task_read import TaskFound
@@ -32,10 +33,11 @@ from shared.usage_gate import UsageGate
 
 from orchestrator import harness as harness_mod
 from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
-from orchestrator.config import FusedMemoryConfig, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
-from orchestrator.harness import Harness, TaskReport, task_report_from_run
+from orchestrator.harness import Harness, task_report_from_run
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.shadow_eval import ShadowCoordinator
@@ -47,7 +49,6 @@ from orchestrator.shadow_types import (
     ShadowShape,
 )
 from orchestrator.shadow_wiring import SHADOW_SETTLE_INTERVAL_SECS
-from orchestrator.slot_lease import SlotLease
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.workflow import WorkflowMetrics
 from orchestrator.workflow_types import TerminalReport, WorkflowOutcome, WorkflowState
@@ -60,8 +61,13 @@ _TASK = '5388'
 _COMPLETED_AT = '2026-12-08T13:00:00+00:00'
 
 
-def _config(tmp_path: Path) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=tmp_path, fused_memory=FusedMemoryConfig(project_id=_PROJECT))
+@pytest.fixture
+def project_root(tmp_path: Path) -> Path:
+    return named_project_root(tmp_path, _PROJECT)
+
+
+def _config(project_root: Path) -> OrchestratorConfig:
+    return OrchestratorConfig(project_root=project_root)
 
 
 def _assignment() -> TaskAssignment:
@@ -69,9 +75,7 @@ def _assignment() -> TaskAssignment:
 
 
 def _service(harness: Harness, name: str) -> LifecycleService:
-    harness._build_lifecycle_registry()
-    assert harness._lifecycle is not None
-    [service] = [s for s in harness._lifecycle.services if s.name == name]
+    [service] = [s for s in harness.lifecycle_services() if s.name == name]
     return service
 
 
@@ -111,11 +115,18 @@ async def costs(tmp_path: Path):
 
 
 @pytest.fixture
-def run_harness(tmp_path: Path, costs: CostStore) -> Harness:
+def run_store(tmp_path: Path) -> RunStore:
+    return RunStore(tmp_path / 'runs.db')
+
+
+@pytest.fixture
+def run_harness(
+    tmp_path: Path, project_root: Path, costs: CostStore, run_store: RunStore,
+) -> Harness:
     """A slot harness holding this run's real stores, as run() leaves them before 1b."""
-    harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+    harness = build_slot_harness(_config(project_root), task_id=_TASK)
     harness._run_id = _RUN_ID
-    harness._run_store = RunStore(tmp_path / 'runs.db')
+    harness._run_store = run_store
     harness.event_store = EventStore(tmp_path / 'runs.db', _RUN_ID)
     harness.cost_store = costs
     harness.usage_gate = MagicMock(spec=UsageGate)
@@ -132,11 +143,6 @@ def _substitute(monkeypatch: pytest.MonkeyPatch, coordinator: Any) -> list[dict[
 
     monkeypatch.setattr(harness_mod, 'build_shadow_coordinator', build)
     return builds
-
-
-def _run_store(harness: Harness) -> RunStore:
-    assert harness._run_store is not None
-    return harness._run_store
 
 
 def _recording_coordinator() -> MagicMock:
@@ -195,12 +201,10 @@ class TestTaskReportFromRun:
 
 
 class TestRegistration:
-    def test_shadow_eval_starts_before_the_merge_worker_and_settle_sweeps(self, tmp_path):
-        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
-        harness._build_lifecycle_registry()
-        assert harness._lifecycle is not None
+    def test_shadow_eval_starts_before_the_merge_worker_and_settle_sweeps(self, project_root):
+        harness = build_slot_harness(_config(project_root), task_id=_TASK)
 
-        names = [s.name for s in harness._lifecycle.services]
+        names = [s.name for s in harness.lifecycle_services()]
 
         assert names.index('shadow-eval') == names.index('merge-worker') - 1
         assert 'shadow-expire' not in names
@@ -212,7 +216,7 @@ class TestRegistration:
 @pytest.mark.asyncio
 class TestShadowEvalService:
     async def test_start_builds_from_the_runs_own_stores_and_gate_and_fails_orphans(
-        self, run_harness, monkeypatch,
+        self, run_harness, run_store, monkeypatch,
     ):
         real_build = harness_mod.build_shadow_coordinator
         builds: list[dict[str, Any]] = []
@@ -222,34 +226,32 @@ class TestShadowEvalService:
             return real_build(*args, **kwargs)
 
         monkeypatch.setattr(harness_mod, 'build_shadow_coordinator', recording_build)
-        store = _run_store(run_harness)
         orphan = _cell(1, state=ShadowCellState.RUNNING, run_id='run-dead',
                        opened_at=datetime.now(UTC) - timedelta(hours=1))
-        store.insert_shadow_cell(orphan)
+        run_store.insert_shadow_cell(orphan)
 
         await _managed(run_harness, 'shadow-eval').start()
 
         [kwargs] = builds
         assert kwargs['usage_gate'] is run_harness.usage_gate
-        assert kwargs['run_store'] is store
+        assert kwargs['run_store'] is run_store
         assert kwargs['event_store'] is run_harness.event_store
         assert kwargs['cost_store'] is run_harness.cost_store
         assert kwargs['run_id'] == _RUN_ID
-        row = store.get_shadow_cell(orphan.cell_id)
+        row = run_store.get_shadow_cell(orphan.cell_id)
         assert row is not None
         assert (row.state, row.reason) == (ShadowCellState.FAILED, 'orphaned_by_restart')
 
-    async def test_stop_closes_the_coordinator(self, run_harness):
+    async def test_stop_closes_the_coordinator(self, run_harness, run_store):
         service = _managed(run_harness, 'shadow-eval')
         await service.start()
-        store = _run_store(run_harness)
         own = _cell(2, state=ShadowCellState.RUNNING, run_id=_RUN_ID,
                     opened_at=datetime.now(UTC) - timedelta(minutes=5))
-        store.insert_shadow_cell(own)
+        run_store.insert_shadow_cell(own)
 
         await service.stop()
 
-        row = store.get_shadow_cell(own.cell_id)
+        row = run_store.get_shadow_cell(own.cell_id)
         assert row is not None
         assert (row.state, row.reason) == (ShadowCellState.FAILED, 'cancelled_at_shutdown')
 
@@ -259,13 +261,11 @@ class TestShadowEvalService:
         coordinator = _recording_coordinator()
         coordinator.reconcile_on_start = AsyncMock(side_effect=RuntimeError('runs.db locked'))
         _substitute(monkeypatch, coordinator)
-        captured = _WorkflowBuilds(AsyncMock(return_value=_done()))
 
         await _managed(run_harness, 'shadow-eval').start()
-        with captured.patching:
-            await run_harness._run_slot(_assignment(), _lease(run_harness))
+        slot = await run_slot_with(run_harness, AsyncMock(return_value=_done()), task_id=_TASK)
 
-        assert captured.kwargs['shadow_coordinator'] is None
+        assert slot.workflow_kwargs['shadow_coordinator'] is None
 
 
 def _settle_pass(harness: Harness) -> BackgroundService:
@@ -276,7 +276,9 @@ def _settle_pass(harness: Harness) -> BackgroundService:
 
 @pytest.mark.asyncio
 class TestShadowSettleService:
-    async def _awaiting(self, harness: Harness, *, age: timedelta, status: str) -> ShadowCell:
+    async def _awaiting(
+        self, harness: Harness, store: RunStore, *, age: timedelta, status: str,
+    ) -> ShadowCell:
         """An awaiting cell of _TASK, whose live record the coordinator reads as *status*."""
         harness.scheduler.read_task = AsyncMock(
             return_value=TaskFound({'id': _TASK, 'status': status, 'metadata': {}}),
@@ -284,49 +286,51 @@ class TestShadowSettleService:
         await _managed(harness, 'shadow-eval').start()
         cell = _cell(5, state=ShadowCellState.AWAITING_REFERENCE, run_id='run-old',
                      opened_at=datetime.now(UTC) - age, task_id=_TASK)
-        _run_store(harness).insert_shadow_cell(cell)
+        store.insert_shadow_cell(cell)
         return cell
 
-    async def test_a_pass_settles_a_cancelled_tasks_cell_none(self, run_harness):
-        cell = await self._awaiting(run_harness, age=timedelta(minutes=30), status='cancelled')
+    async def test_a_pass_settles_a_cancelled_tasks_cell_none(self, run_harness, run_store):
+        cell = await self._awaiting(run_harness, run_store, age=timedelta(minutes=30), status='cancelled')
 
         await _settle_pass(run_harness).pass_fn()
 
-        row = _run_store(run_harness).get_shadow_cell(cell.cell_id)
+        row = run_store.get_shadow_cell(cell.cell_id)
         assert row is not None
         assert (row.state, row.reference_kind) == (ShadowCellState.SETTLED, ReferenceKind.NONE)
 
-    async def test_a_pass_leaves_a_blocked_tasks_cell_awaiting(self, run_harness):
-        cell = await self._awaiting(run_harness, age=timedelta(minutes=30), status='blocked')
+    async def test_a_pass_leaves_a_blocked_tasks_cell_awaiting(self, run_harness, run_store):
+        cell = await self._awaiting(run_harness, run_store, age=timedelta(minutes=30), status='blocked')
 
         await _settle_pass(run_harness).pass_fn()
 
-        row = _run_store(run_harness).get_shadow_cell(cell.cell_id)
+        row = run_store.get_shadow_cell(cell.cell_id)
         assert row is not None
         assert row.state is ShadowCellState.AWAITING_REFERENCE
 
-    async def test_a_pass_expires_an_overdue_awaiting_cell(self, run_harness):
-        overdue = await self._awaiting(run_harness, age=timedelta(hours=200), status='in-progress')
+    async def test_a_pass_expires_an_overdue_awaiting_cell(self, run_harness, run_store):
+        overdue = await self._awaiting(
+            run_harness, run_store, age=timedelta(hours=200), status='in-progress',
+        )
 
         await _settle_pass(run_harness).pass_fn()
 
-        row = _run_store(run_harness).get_shadow_cell(overdue.cell_id)
+        row = run_store.get_shadow_cell(overdue.cell_id)
         assert row is not None
         assert (row.state, row.reason) == (ShadowCellState.EXPIRED, 'settle_deadline')
 
     async def test_a_cancelled_tasks_overdue_cell_settles_none_rather_than_expiring(
-        self, run_harness,
+        self, run_harness, run_store,
     ):
-        overdue = await self._awaiting(run_harness, age=timedelta(hours=200), status='cancelled')
+        overdue = await self._awaiting(run_harness, run_store, age=timedelta(hours=200), status='cancelled')
 
         await _settle_pass(run_harness).pass_fn()
 
-        row = _run_store(run_harness).get_shadow_cell(overdue.cell_id)
+        row = run_store.get_shadow_cell(overdue.cell_id)
         assert row is not None
         assert (row.state, row.reference_kind) == (ShadowCellState.SETTLED, ReferenceKind.NONE)
 
-    async def test_a_pass_without_a_coordinator_does_nothing(self, tmp_path):
-        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+    async def test_a_pass_without_a_coordinator_does_nothing(self, project_root):
+        harness = build_slot_harness(_config(project_root), task_id=_TASK)
 
         await _settle_pass(harness).pass_fn()
 
@@ -337,64 +341,37 @@ def _done() -> TerminalReport:
     )
 
 
-def _lease(harness: Harness) -> SlotLease:
-    return SlotLease(_TASK, harness.scheduler, MagicMock())
-
-
-class _WorkflowBuilds:
-    """``build_workflow`` patched to a stub whose ``run`` is *run*; records the build's kwargs."""
-
-    def __init__(self, run: AsyncMock) -> None:
-        workflow = AsyncMock()
-        workflow.artifacts = None
-        workflow.run = run
-        workflow.state = WorkflowState.DONE
-        workflow.metrics = WorkflowMetrics()
-        workflow._steward = None
-        self._build = MagicMock(return_value=workflow)
-        self.patching = patch('orchestrator.harness.build_workflow', self._build)
-
-    @property
-    def kwargs(self) -> dict[str, Any]:
-        return dict(self._build.call_args.kwargs)
-
-
 @pytest.mark.asyncio
 class TestSlotWiring:
     async def _slot(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch, run: AsyncMock,
-    ) -> tuple[MagicMock, _WorkflowBuilds, TaskReport | None]:
+    ) -> tuple[MagicMock, SlotRun]:
         coordinator = _recording_coordinator()
         _substitute(monkeypatch, coordinator)
         await _managed(harness, 'shadow-eval').start()
-        builds = _WorkflowBuilds(run)
-        with builds.patching:
-            report = await harness._run_slot(_assignment(), _lease(harness))
-        return coordinator, builds, report
+        return coordinator, await run_slot_with(harness, run, task_id=_TASK)
 
     async def test_the_workflow_gets_the_coordinator(self, run_harness, monkeypatch):
-        coordinator, builds, report = await self._slot(
+        coordinator, slot = await self._slot(
             run_harness, monkeypatch, AsyncMock(return_value=_done()),
         )
 
-        assert builds.kwargs['shadow_coordinator'] is coordinator
-        assert report is not None and report.outcome is WorkflowOutcome.DONE
+        assert slot.workflow_kwargs['shadow_coordinator'] is coordinator
+        assert slot.report is not None and slot.report.outcome is WorkflowOutcome.DONE
 
     async def test_a_hard_cancelled_slot_reports_cancelled(self, run_harness, monkeypatch):
-        _coordinator, _builds, report = await self._slot(
+        _coordinator, slot = await self._slot(
             run_harness, monkeypatch, AsyncMock(side_effect=asyncio.CancelledError()),
         )
 
-        assert report is not None and report.outcome is WorkflowOutcome.CANCELLED
+        assert slot.report is not None and slot.report.outcome is WorkflowOutcome.CANCELLED
 
-    async def test_without_a_coordinator_the_workflow_gets_none(self, tmp_path):
-        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
-        builds = _WorkflowBuilds(AsyncMock(return_value=_done()))
+    async def test_without_a_coordinator_the_workflow_gets_none(self, project_root):
+        harness = build_slot_harness(_config(project_root), task_id=_TASK)
 
-        with builds.patching:
-            await harness._run_slot(_assignment(), _lease(harness))
+        slot = await run_slot_with(harness, AsyncMock(return_value=_done()), task_id=_TASK)
 
-        assert builds.kwargs['shadow_coordinator'] is None
+        assert slot.workflow_kwargs['shadow_coordinator'] is None
 
 
 @pytest.mark.asyncio
@@ -405,10 +382,8 @@ class TestStewardFactory:
         self, harness: Harness, tmp_path: Path,
     ) -> Callable[..., Any]:
         harness._escalation_queue = EscalationQueue(tmp_path / 'escalations')
-        builds = _WorkflowBuilds(AsyncMock(return_value=_done()))
-        with builds.patching:
-            await harness._run_slot(_assignment(), _lease(harness))
-        factory = builds.kwargs['steward_factory']
+        slot = await run_slot_with(harness, AsyncMock(return_value=_done()), task_id=_TASK)
+        factory = slot.workflow_kwargs['steward_factory']
         assert factory is not None
         return factory
 
@@ -426,9 +401,9 @@ class TestStewardFactory:
         coordinator.notify_steward_ended.assert_called_once()
 
     async def test_without_a_coordinator_the_steward_has_no_shadow_sink(
-        self, tmp_path, monkeypatch,
+        self, tmp_path, project_root, monkeypatch,
     ):
-        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+        harness = build_slot_harness(_config(project_root), task_id=_TASK)
         steward_class = MagicMock()
         monkeypatch.setattr(harness_mod, 'TaskSteward', steward_class)
         factory = await self._factory(harness, tmp_path)
@@ -457,60 +432,62 @@ def _landing(task_id: str) -> dict[str, Any]:
 class TestARunEndSettlesNothing:
     """A run that ends BLOCKED or CANCELLED is routinely re-dispatched and lands (PRD row 5)."""
 
-    async def _end_a_run(self, harness: Harness, run: AsyncMock) -> ShadowCell:
+    async def _end_a_run(
+        self, harness: Harness, store: RunStore, run: AsyncMock,
+    ) -> ShadowCell:
         await _managed(harness, 'shadow-eval').start()
         awaiting = _cell(4, state=ShadowCellState.AWAITING_REFERENCE, run_id=_RUN_ID,
                          opened_at=datetime.now(UTC) - timedelta(minutes=30), task_id=_TASK)
-        _run_store(harness).insert_shadow_cell(awaiting)
-        builds = _WorkflowBuilds(run)
-        with builds.patching:
-            await harness._run_slot(_assignment(), _lease(harness))
+        store.insert_shadow_cell(awaiting)
+        await run_slot_with(harness, run, task_id=_TASK)
         await self._coordinator(harness).join()
         return awaiting
 
     @staticmethod
     def _coordinator(harness: Harness) -> ShadowCoordinator:
-        coordinator = harness._shadow_coordinator
+        coordinator = harness.shadow_coordinator
         assert coordinator is not None
         return coordinator
 
     @staticmethod
-    def _row(harness: Harness, cell: ShadowCell) -> ShadowCell:
-        row = _run_store(harness).get_shadow_cell(cell.cell_id)
+    def _row(store: RunStore, cell: ShadowCell) -> ShadowCell:
+        row = store.get_shadow_cell(cell.cell_id)
         assert row is not None
         return row
 
-    async def test_a_hard_cancelled_slot_leaves_the_cell_for_the_landing(self, run_harness):
+    async def test_a_hard_cancelled_slot_leaves_the_cell_for_the_landing(
+        self, run_harness, run_store,
+    ):
         cell = await self._end_a_run(
-            run_harness, AsyncMock(side_effect=asyncio.CancelledError()),
+            run_harness, run_store, AsyncMock(side_effect=asyncio.CancelledError()),
         )
 
-        assert self._row(run_harness, cell).state is ShadowCellState.AWAITING_REFERENCE
+        assert self._row(run_store, cell).state is ShadowCellState.AWAITING_REFERENCE
 
         coordinator = self._coordinator(run_harness)
         coordinator.notify_merge_finalized(_landing(_TASK))
         await coordinator.join()
 
-        row = self._row(run_harness, cell)
+        row = self._row(run_store, cell)
         assert row.state is ShadowCellState.SETTLED
         assert (row.reference_kind, row.reference_sha) == (ReferenceKind.LANDED, _LANDED_SHA)
 
-    async def test_a_drained_run_settles_nothing(self, run_harness):
+    async def test_a_drained_run_settles_nothing(self, run_harness, run_store):
         drained = TerminalReport(
             outcome=WorkflowOutcome.CANCELLED, reason='', phase=WorkflowState.EXECUTE, detail='',
             category=None, hard_cancelled=True,
         )
 
-        cell = await self._end_a_run(run_harness, AsyncMock(return_value=drained))
+        cell = await self._end_a_run(run_harness, run_store, AsyncMock(return_value=drained))
 
-        assert self._row(run_harness, cell).state is ShadowCellState.AWAITING_REFERENCE
+        assert self._row(run_store, cell).state is ShadowCellState.AWAITING_REFERENCE
 
-    async def test_a_blocked_run_settles_nothing(self, run_harness):
+    async def test_a_blocked_run_settles_nothing(self, run_harness, run_store):
         blocked = TerminalReport(
             outcome=WorkflowOutcome.BLOCKED, reason='verify failed', phase=WorkflowState.BLOCKED,
             detail='', category=None, blocked_from_phase=WorkflowState.VERIFY,
         )
 
-        cell = await self._end_a_run(run_harness, AsyncMock(return_value=blocked))
+        cell = await self._end_a_run(run_harness, run_store, AsyncMock(return_value=blocked))
 
-        assert self._row(run_harness, cell).state is ShadowCellState.AWAITING_REFERENCE
+        assert self._row(run_store, cell).state is ShadowCellState.AWAITING_REFERENCE

@@ -4,7 +4,7 @@ Task 3473. ``verify_command_timeout_secs`` is a PER-COMMAND budget, and
 ``verify.run_full_verification`` ``asyncio.gather``s over
 ``module_configs.values()`` — so each module's budget is genuinely independent
 of every other module's and of the repo root's. A module that declares none
-does NOT get something "inherit-ish": per ``verify._resolve_verify_timeout``'s
+does NOT get something "inherit-ish": per ``verify_budget.resolve_verify_timeout``'s
 cascade it is a hard fall-through to ``config.verify_command_timeout_secs``,
 the whole-fleet ceiling — an OPERATOR-TUNABLE value (3600s warm when this guard
 was written; raised since, see ``RULED_INTERIM_BUDGET_EXCEPTIONS``) sized for
@@ -129,7 +129,7 @@ from orchestrator.verify_plan import FileKind, classify_file
 from shared.governed_exceptions import Debt, TicketRef, governed_exceptions
 from shared.testing_ceiling_anchors import longest_spelled_ceiling, min_leg_budget_for_ceiling
 
-from orchestrator import verify
+from orchestrator import verify_budget
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -183,19 +183,6 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 and its figures live in fused-memory/orchestrator.yaml's
 #                 provenance block, their single home.
 #
-#   __fallback__  W is a TASK-ROLE SEGMENTED CHAIN run, not a module leg: the
-#                 repo-root test_command's segments summed, task 10419
-#                 attempt-1, 2026-12-01, the worst green run in the archive's
-#                 __fallback__ summaries. It is short of its floor and
-#                 excused by LEGS_SHORT_OF_THEIR_CEILING (esc-9396-1).
-#
-#   merge-gate-history  W is ONE HAND RUN of
-#                 dark-factory-orchestrator.yaml::merge_gate_history_test_command
-#                 from task 9396's worktree, 2026-12-05T14:43Z, loadavg
-#                 261.72 at start, rc=0, segments 196.78 + 255.12 + 39.75s.
-#                 No archived run exists for this leg; re-measure from the
-#                 archive once one does.
-#
 #   fused-memory  RE-DERIVED by task 9396 from the verify archive (the
 #                 self-check dry-run), not from the task-7882 census below;
 #                 the figure is still a task-role `-n 8` green run.
@@ -217,14 +204,16 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 with an unidentified failure (its log was lost to a concurrent
 #                 driver collision); nothing here is sized from it.
 #
-#   sampler       MAKES ASSERTION (b)'s DEGENERACY CONCRETE, so it is stated
-#                 here as well as in the test docstring: `min_budget(22.49)` ==
-#                 `(int(44.98) // 100) * 100` == 0, so (b) asserts `budget >= 0`
-#                 for sampler — literally unfalsifiable. What carries this module
-#                 is (a) declared-at-all, (c) strictly-below-root, (d) honoured
-#                 by the real resolver, (e) survives the plan->execution bridge
-#                 and (f) the cold fall-through. Do not infer a measurement floor
-#                 here that does not exist.
+#   sampler       W is an ARCHIVE figure since task 5280: the worst GREEN run
+#                 of the verbatim test_command in the verify archive, task 11929
+#                 attempt 1, task role, read on 2026-12-13 by
+#                 `scripts/timeout_headroom_selfcheck.py --dry-run`. It replaced
+#                 the 22.49s hand-swept W, under which `min_budget(22.49)` == 0
+#                 made assertion (b) assert `budget >= 0`, literally
+#                 unfalsifiable. At W, `min_budget` == 100, so (b) now asserts a
+#                 real if modest floor; the declared 600 is the yaml's absolute
+#                 floor, ~9x W. The run and its summary path are in
+#                 sampler/orchestrator.yaml's provenance block.
 #
 #   shared        W is the worst GREEN run of the verbatim test_command in the
 #                 verify archive: task 8254 attempt 1, merge role, read on
@@ -291,24 +280,20 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 below are exercised for this module like every other — only
 #                 (b) and (c) are excepted.
 #
-# ONE METHODOLOGICAL LIMIT ON FOUR ENTRIES. The concurrent arm of the task-3473
-# sweep was a 6-WAY wave, and four entries still come from it: escalation,
-# dashboard, sampler and cockpit. Production's
+# ONE METHODOLOGICAL LIMIT ON THREE ENTRIES. The concurrent arm of the task-3473
+# sweep was a 6-WAY wave, and three entries still come from it: escalation,
+# dashboard and cockpit. Task 5280's 2026-12-13 archive re-measure found each
+# one's archive worst BELOW its sweep figure, so the all-time-worst rule keeps
+# the sweep figure as W. Production's
 # ``verify.run_full_verification`` gathers over EVERY registered module
-# config, including the dominant `orchestrator` segment, so for those four the
+# config, including the dominant `orchestrator` segment, so for those three the
 # measured wave remains a LOWER BOUND on the fully-concurrent cost, not a
-# reproduction of it. See the same note in each of those four yamls'
+# reproduction of it. See the same note in each of those three yamls'
 # provenance blocks for what bounds the gap. It does not apply to `shared`,
-# `orchestrator` or `fused-memory`, whose figures did not come from that sweep
-# AT ALL — each is drawn from production verify runs (see their entries
+# `orchestrator`, `fused-memory` or `sampler`, whose W did not come from that
+# sweep — each is drawn from production verify runs (see their entries
 # above), so the 6-way/9-way distinction is not the axis their error bars lie
 # on — nor to `client-feed`, re-measured separately by task 11846.
-#: The repo-root fallback chain and the merge gate's history leg: legs that are
-#: no registered module config, judged here beside the module legs.
-FALLBACK_LEG = '__fallback__'
-MERGE_HISTORY_LEG = 'merge-gate-history'
-NON_MODULE_LEGS = frozenset({FALLBACK_LEG, MERGE_HISTORY_LEG})
-
 MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     'shared': 1060.1538237752393,
     'escalation': 354.56,
@@ -318,7 +303,12 @@ MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     # `scripts/timeout_headroom_selfcheck.py --dry-run` on 2026-12-05.
     'fused-memory': 2363.1722706481814,
     'dashboard': 653.54,
-    'sampler': 22.49,
+    # Raised 22.49 -> 65.20 by task 5280: the worst GREEN run of the verbatim
+    # test_command in the verify archive, task 11929 attempt-1, task role,
+    # 2026-12-01, read by `scripts/timeout_headroom_selfcheck.py --dry-run` on
+    # 2026-12-13. escalation, dashboard and cockpit were re-measured by the
+    # same dry-run and kept their larger task-3473 sweep figures.
+    'sampler': 65.20401696674526,
     'cockpit': 130.50,
     'client-feed': 140.89,
     # Worst green archive run of the verbatim test_command, task 9158
@@ -339,10 +329,6 @@ MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     # staleness; now it is a derivation over a dated, regime-scoped,
     # reproducible census that names the command to repeat.
     'orchestrator': 4626.166946739017,
-    # NON-MODULE LEGS (NON_MODULE_LEGS), judged only by
-    # test_every_leg_outlasts_the_longest_ceiling_its_tests_carry; see CAVEATS.
-    '__fallback__': 7033.842506135814,
-    'merge-gate-history': 520.95,
 }
 
 # Single, EXPLICIT, documented exception to assertions (b) and (c) below —
@@ -480,7 +466,7 @@ SAMPLE_TOUCHED_FILE: dict[str, str] = {
 }
 
 
-@pytest.mark.parametrize('prefix', sorted(MEASURED_MODULE_SUITE_WORST_SECS.keys() - NON_MODULE_LEGS))
+@pytest.mark.parametrize('prefix', sorted(MEASURED_MODULE_SUITE_WORST_SECS))
 def test_module_carries_its_own_measured_verify_budget(
     prefix: str,
     root_config: OrchestratorConfig,
@@ -491,14 +477,14 @@ def test_module_carries_its_own_measured_verify_budget(
 
     Six assertions, one contract per module:
 
-    (a) DECLARED AT ALL. Otherwise ``verify._resolve_verify_timeout`` falls
+    (a) DECLARED AT ALL. Otherwise ``verify_budget.resolve_verify_timeout`` falls
         hard through to the repo-root whole-fleet ceiling — a budget sized for
         nine suites chained into one shell command, applied to one suite.
     (b) At least ``min_budget(W)``, ~2x the worst measured run.
     (c) STRICTLY below the repo-root warm ceiling: a real narrowing rather
         than a relabelling. A per-module budget at or above the global one
         surfaces a hang no sooner than the fleet ceiling already would.
-    (d) ``verify._resolve_verify_timeout`` actually honours it warm —
+    (d) ``verify_budget.resolve_verify_timeout`` actually honours it warm —
         exercising the REAL precedence mechanism rather than restating it, so
         the assertion cannot drift from the code that implements it.
     (e) It survives the PRODUCTION plan->execution bridge. That bridge uses
@@ -507,7 +493,7 @@ def test_module_carries_its_own_measured_verify_budget(
         — precisely the shape where a per-module knob gets silently dropped by
         a future field addition.
     (f) A COLD verify does NOT get this warm value. Per
-        ``_resolve_verify_timeout``'s cascade an unset module cold knob falls
+        ``verify_budget.resolve_verify_timeout``'s cascade an unset module cold knob falls
         through to ``config.verify_cold_command_timeout_secs``, NOT to the
         module's warm budget. This is exactly the misreading the sibling guard
         was written to make un-silent, and it is folded in here so every
@@ -525,11 +511,11 @@ def test_module_carries_its_own_measured_verify_budget(
         ``orchestrator/orchestrator.yaml``'s provenance block. Every other
         prefix keeps the fall-through contract in full.
 
-    (f) COVERS THE TASK/BACKGROUND COLD LANE ONLY. ``_resolve_verify_timeout``
+    (f) COVERS THE TASK/BACKGROUND COLD LANE ONLY. ``verify_budget.resolve_verify_timeout``
         has TWO cold lanes and its cold track tries
         ``merge_verify_cold_command_timeout_secs`` FIRST, ahead of any module
         knob. So for ``orchestrator`` the declared 10800 is returned at
-        ``is_merge_verify=False`` and SHADOWED at ``is_merge_verify=True``,
+        ``merge_cold=False`` and SHADOWED at ``merge_cold=True``,
         which resolves to 7200 — equal to its warm budget, on the strictly
         costlier path. That carve-out is asserted below rather than merely
         described, so closing it (or forgetting it) turns a test red. Closing
@@ -547,12 +533,14 @@ def test_module_carries_its_own_measured_verify_budget(
       frozen table, so if a suite doubles tomorrow the constant still passes.
       Detecting that requires RE-MEASUREMENT, which a table cannot do to
       itself.
-    * ASSERTION (b) DEGENERATES FOR CHEAP SUITES AND IS VACUOUS FOR SOME
-      MODULES HERE. ``min_budget`` floors to the nearest 100s, so any suite
-      whose worst run is under 50s yields a floor of 0 and (b) asserts
-      ``budget >= 0`` — literally unfalsifiable. sampler's worst run is
-      22.49s, giving exactly that. For such modules the load-bearing
-      assertions are (a), (c), (d), (e) and (f); (b) carries nothing. Two
+    * ASSERTION (b) DEGENERATES FOR CHEAP SUITES. ``min_budget`` floors to
+      the nearest 100s, so any suite whose worst run is under 50s yields a
+      floor of 0 and (b) asserts ``budget >= 0`` — literally unfalsifiable.
+      No module here is in that regime today: sampler was, at a 22.49s W,
+      until task 5280's archive re-measure raised its W to 65.20s, so (b)
+      now asserts ``budget >= 100`` for it. For a module that falls back
+      into the regime, the load-bearing assertions are (a), (c), (d), (e)
+      and (f); (b) carries nothing. Two
       dishonest repairs were rejected: clamping the floor to a hand-set
       minimum would destroy the DERIVED-not-hand-set property task 3458
       introduced precisely because a hand-coded pair had already rotted, and
@@ -587,7 +575,7 @@ def test_module_carries_its_own_measured_verify_budget(
         f'{prefix}/orchestrator.yaml declares no verify_command_timeout_secs '
         f'(task 3473), so this module silently inherits the repo-root '
         f'whole-fleet ceiling. That is not an "inherit-ish" default: '
-        f'verify._resolve_verify_timeout falls HARD through to '
+        f'verify_budget.resolve_verify_timeout falls HARD through to '
         f'config.verify_command_timeout_secs, the budget sized for nine '
         f'subprojects chained into ONE shell command, applied to a suite whose '
         f'own worst measured run is {worst}s. A hang here would surface after '
@@ -721,9 +709,9 @@ def test_module_carries_its_own_measured_verify_budget(
         )
 
     # (d) The REAL precedence mechanism honours it, warm.
-    resolved = verify._resolve_verify_timeout(root_config, mc, is_cold=False)
+    resolved = verify_budget.resolve_verify_timeout(root_config, mc, is_cold=False, merge_cold=False)
     assert resolved == mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout returned {resolved} for a warm verify of '
+        f'verify_budget.resolve_verify_timeout returned {resolved} for a warm verify of '
         f'{prefix}, not the declared module budget '
         f'{mc.verify_command_timeout_secs} (task 3473) — the per-module '
         f'override is not reaching the code path that enforces it'
@@ -754,7 +742,7 @@ def test_module_carries_its_own_measured_verify_budget(
     cold_declaration = RULED_COLD_BUDGET_DECLARATIONS.get(prefix)
     # The fleet's EFFECTIVE cold ceiling. An unset root cold knob is not the
     # absence of a ceiling: the cascade's step 3 falls through to the root WARM
-    # budget (verify._resolve_verify_timeout), so that is the figure a module
+    # budget (verify_budget.resolve_verify_timeout), so that is the figure a module
     # declaration must still clear. Reading it as None would both make the
     # floor below vacuous and raise TypeError on the comparison.
     root_cold_ceiling = (
@@ -776,11 +764,11 @@ def test_module_carries_its_own_measured_verify_budget(
         # proves the cascade's step 1 is actually reached: a number present in
         # the config but shadowed by the cascade would satisfy a yaml-only
         # check while the cold lane still ran on the root ceiling.
-        resolved_declared = verify._resolve_verify_timeout(
-            root_config, mc, is_cold=True, is_merge_verify=False
+        resolved_declared = verify_budget.resolve_verify_timeout(
+            root_config, mc, is_cold=True, merge_cold=False
         )
         assert resolved_declared == declared_cold, (
-            f'_resolve_verify_timeout(is_cold=True) returned '
+            f'verify_budget.resolve_verify_timeout(is_cold=True) returned '
             f'{resolved_declared} for {prefix}, not its DECLARED '
             f'verify_cold_command_timeout_secs={declared_cold}. The value is '
             f'in the yaml but the cascade is not reaching it, so the cold lane '
@@ -792,12 +780,12 @@ def test_module_carries_its_own_measured_verify_budget(
         # so on a cold MERGE verify this module's declaration is shadowed. The
         # yaml block says so; this asserts it, so the prose cannot drift from
         # the resolver and a future closing of the lane cannot land silently.
-        merge_cold = verify._resolve_verify_timeout(
-            root_config, mc, is_cold=True, is_merge_verify=True,
+        merge_cold = verify_budget.resolve_verify_timeout(
+            root_config, mc, is_cold=True, merge_cold=True,
         )
         root_merge_cold = root_config.merge_verify_cold_command_timeout_secs
         assert merge_cold == root_merge_cold, (
-            f'_resolve_verify_timeout(is_cold=True, is_merge_verify=True) '
+            f'verify_budget.resolve_verify_timeout(is_cold=True, merge_cold=True) '
             f'returned {merge_cold} for {prefix}, not the repo-root '
             f'merge_verify_cold_command_timeout_secs={root_merge_cold}. The '
             f'cold MERGE lane is a documented carve-out (esc-3353-20): the '
@@ -847,17 +835,17 @@ def test_module_carries_its_own_measured_verify_budget(
         f'note must be updated together, not just this line'
     )
     root_cold = root_config.verify_cold_command_timeout_secs
-    resolved_cold = verify._resolve_verify_timeout(
-        root_config, mc, is_cold=True, is_merge_verify=False
+    resolved_cold = verify_budget.resolve_verify_timeout(
+        root_config, mc, is_cold=True, merge_cold=False
     )
     assert resolved_cold == root_cold, (
-        f'_resolve_verify_timeout(is_cold=True) returned {resolved_cold} for '
+        f'verify_budget.resolve_verify_timeout(is_cold=True) returned {resolved_cold} for '
         f'{prefix}, not the repo-root verify_cold_command_timeout_secs='
         f'{root_cold} (task 3473). The module leaves its own cold knob UNSET '
         f'deliberately, so a cold verify must fall through to the root ceiling'
     )
     assert resolved_cold != mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout(is_cold=True) returned {prefix}\'s WARM '
+        f'verify_budget.resolve_verify_timeout(is_cold=True) returned {prefix}\'s WARM '
         f'budget ({mc.verify_command_timeout_secs}) rather than falling '
         f'through to the root cold ceiling (task 3473) — this is precisely the '
         f'misreading assertion (f) exists to make un-silent: an unset cold '
@@ -1041,7 +1029,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
     tabled = (
         set(MODULE_BUDGET_EXCLUSIONS)
         | set(MEASURED_BY_SIBLING_GUARD)
-        | (set(MEASURED_MODULE_SUITE_WORST_SECS) - NON_MODULE_LEGS)
+        | set(MEASURED_MODULE_SUITE_WORST_SECS)
     )
     dead = tabled - set(discovered)
     assert not dead, (
@@ -1086,7 +1074,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
         assert mc.verify_command_timeout_secs is not None, (
             f'{prefix}/orchestrator.yaml defines a test_command but declares no '
             f'verify_command_timeout_secs (task 3473), so it silently inherits '
-            f'the repo-root whole-fleet ceiling — verify._resolve_verify_timeout '
+            f'the repo-root whole-fleet ceiling — verify_budget.resolve_verify_timeout '
             f'falls HARD through to config.verify_command_timeout_secs. Either '
             f'MEASURE this module\'s verbatim test_command and declare a budget '
             f'(see any of the six closed by task 3473 for the provenance shape), '
@@ -1922,6 +1910,31 @@ class TestCensusBudgetFloor:
         assert family.HELPER_NAME == 'min_budget'
 
 
+#: The repo-root fallback chain and the merge gate's history leg: legs that are
+#: no registered module config, judged only by
+#: test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
+FALLBACK_LEG = '__fallback__'
+MERGE_HISTORY_LEG = 'merge-gate-history'
+
+# Each non-module leg's worst green run, in seconds. How to read each figure:
+#
+#   __fallback__  W is a TASK-ROLE SEGMENTED CHAIN run, not a module leg: the
+#                 repo-root test_command's segments summed, task 10419
+#                 attempt-1, 2026-12-01, the worst green run in the archive's
+#                 __fallback__ summaries. It is short of its floor and
+#                 excused by LEGS_SHORT_OF_THEIR_CEILING (esc-9396-1).
+#
+#   merge-gate-history  W is ONE HAND RUN of
+#                 dark-factory-orchestrator.yaml::merge_gate_history_test_command
+#                 from task 9396's worktree, 2026-12-05T14:43Z, loadavg
+#                 261.72 at start, rc=0, segments 196.78 + 255.12 + 39.75s.
+#                 No archived run exists for this leg; re-measure from the
+#                 archive once one does.
+NON_MODULE_LEG_WORST_SECS = MappingProxyType({
+    FALLBACK_LEG: 7033.842506135814,
+    MERGE_HISTORY_LEG: 520.95,
+})
+
 FAMILY_RUNNING_LEGS_FLOOR = frozenset(
     {'orchestrator', 'fused-memory', 'shared', 'scripts', 'tests/scripts', FALLBACK_LEG, MERGE_HISTORY_LEG},
 )
@@ -1999,7 +2012,7 @@ def test_every_leg_outlasts_the_longest_ceiling_its_tests_carry(
         if anchor is None:
             continue
         judged.add(leg)
-        worst = MEASURED_MODULE_SUITE_WORST_SECS.get(leg)
+        worst = MEASURED_MODULE_SUITE_WORST_SECS.get(leg, NON_MODULE_LEG_WORST_SECS.get(leg))
         if worst is None and leg in published:
             worst = published[leg].worst
         floor = None if worst is None else min_leg_budget_for_ceiling(worst, anchor.ceiling_secs)

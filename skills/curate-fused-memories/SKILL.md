@@ -58,7 +58,12 @@ stamped with a date, re-derive it from the named source before acting on it.
 `update_memory` (the in-place Mem0 amend/patch tool) has **two independently
 gated arms**:
 
-- `content_amend` — rewrite a record's text in place (re-embeds; the point id survives)
+- `content_amend` — rewrite a record's text in place (re-embeds; the point id survives).
+  A record with children (records whose `metadata.parent_id` names it) refuses
+  it with `ParentContentAmendRefused`: its children were judged against its
+  current text. Correct such a record with a NEW record via `add_memory` and
+  `metadata={'supersedes': ['<id>']}`. `redaction=true` exists only for
+  cutting a secret or a leaked fragment out, and admits removal-only content.
 - `metadata_patch` — patch/delete metadata keys (no re-embed; the point id survives)
 
 Each arm sits behind an **agent_id-prefix allowlist** read **live off config on
@@ -386,7 +391,8 @@ For each gate task, in whatever order you like (adjudication is read-only):
      absorbed.
    - **CORRECT**: a stale or wrong claim — `content_amend` with a `reason`, or a
      metadata repoint (`corrects`/`supplements`), usually the cheap
-     `metadata_patch` arm. Most reify gates land here.
+     `metadata_patch` arm. Most reify gates land here. If the record has
+     children, supersede it with a new record instead of amending its text.
    - **DELETE**: true near-verbatim redundancy — the delete arm, citation gate
      permitting.
    - **NO-OP / OVERTAKEN**: already consolidated, members gone, or the ruling on
@@ -407,8 +413,8 @@ unconditionally.** A gate's claims and its members' contents are snapshots from
 filing time. Before executing a disposition, re-verify every member that will
 survive (each retained peer, and the subject the canonical indexes) against
 the current source of truth. Correct a still-stale one in place with
-`content_amend` and a `reason`; record an already-current one as checked in the
-disposition. Retain-and-tag preserves and re-indexes a peer verbatim, so a
+`content_amend` and a `reason`, or, if it has children, supersede it with a new
+record; record an already-current one as checked in the disposition. Retain-and-tag preserves and re-indexes a peer verbatim, so a
 stale peer retained unchecked gets promoted.
 
 ### Phase 3 — Execute, per gate, in the INVERTED order
@@ -436,6 +442,19 @@ For each gate with real work, in this order:
    `topic_anchor.py::select_canonical_payload` tie-breaks on most-recent
    `created_at`, so the newer duplicate is what the read path is already serving
    and may carry content the older one lacks.
+   **If the survivor has children**, its fold is refused
+   (`ParentContentAmendRefused`), so replace it instead, in this order:
+   1. Clear `canonical` on BOTH the survivor and the duplicate, each with a
+      metadata-only `update_memory(metadata_delete_keys=['canonical'])`,
+      which the parent gate admits. The canonical-uniqueness check has no
+      exemption for `supersedes`, so a new canonical added while either still
+      claims the topic lands as one more canonical under the default warn
+      mode, and is refused with `CanonicalUniquenessViolation` under
+      `memory_metadata.enforce`.
+   2. `add_memory` the new canonical with the folded content, stamped `topic`,
+      `canonical: true` and `supersedes: [<survivor>, <duplicate>]`.
+   3. `delete_memory(<duplicate>, replacement_memory_id=<the new record>)`.
+      Never name the superseded survivor as the replacement.
 2. **Record the disposition on the gate task** (append to its `details`).
    Safe-append protocol: fetch the current text, compose the full replacement
    locally, resend, then read back and **byte-compare the original prefix** —

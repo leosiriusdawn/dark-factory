@@ -4197,7 +4197,8 @@ def test_every_parity_call_site_refuses_a_status_the_checker_did_not_produce(
             block,
             repo_root=repo,
             unit_dir=work / "installed",
-            # Set upstream in the real script; only the section-8 slice reads it.
+            # Set upstream in the real script; the section-8 slice and the
+            # fused-memory gate read it.
             env_extra={"UV_PATH": "/usr/bin/uv"},
         )
         out = result.stdout + result.stderr

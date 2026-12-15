@@ -57,7 +57,8 @@ from _workflow_helpers import (
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow_types import (

@@ -10,10 +10,11 @@ import asyncio
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import load_script_module
+from _fm_helpers import identity_lock_held_by_another_task, load_script_module
 from _graph_access_fake import FakeGraphAccess
 from _maintenance_stores_over import StoresDoubles, stores_over_doubles
 from _store_mutation_preflight_contract import (
@@ -22,7 +23,9 @@ from _store_mutation_preflight_contract import (
     fail_closed_records,
     neutralise_fixture,
 )
+from shared.testing_virtual_clock import virtual_clock_test
 
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
@@ -367,6 +370,25 @@ class TestPurgeGraphitiNamespace:
 
         assert result['ok'] is False
         assert 'FalkorDB connection lost' in result['error']
+
+    @virtual_clock_test
+    async def test_a_busy_namespace_refuses_before_the_detach_delete(
+        self, make_backend, mock_config,
+    ):
+        graph = _make_graph_mock([])
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
+        graphiti.config.identity_lock.maintenance_acquire_timeout_seconds = 0.01
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(graphiti, 'knowlive'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    await _mod.purge_graphiti_namespace(graphiti, 'knowlive')
+
+        assert exc_info.value.group_id == 'knowlive'
+        graph.query.assert_not_awaited()
+
+
+_HANG_GUARD_S = 5
 
 
 # ===========================================================================
@@ -867,6 +889,35 @@ _GRAPH_PURGE_OPERATION = 'purge_knowlive_namespace_graph_purge'
 
 def _journal_rows(write_journal) -> list[dict]:
     return [call.kwargs for call in write_journal.log_write_op.await_args_list]
+
+
+class TestRunEndsBeforeAnyMutationWhenTheGraphIsBusy:
+    """The graph purge is run()'s first mutation, so a busy namespace graph
+    ends the run before the Mem0 half of the namespace is touched."""
+
+    @virtual_clock_test
+    async def test_a_busy_graph_propagates_and_nothing_is_purged(self, make_backend, mock_config):
+        graph = _make_graph_mock([['uuid-1', ['Entity'], 'Node A']])
+        graphiti = make_backend(
+            mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
+        )
+        graphiti.config.identity_lock.maintenance_acquire_timeout_seconds = 0.01
+        doubles = _purge_doubles(graphiti, _mem0_double([_mem0_member('m1')]))
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(graphiti, _mod.LEGACY_NAMESPACE):
+                with pytest.raises(IdentityLockBusy):
+                    await _mod.run(
+                        SimpleNamespace(apply=True), doubles.stores,
+                        invalidation_time=datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC),
+                    )
+
+        graph.query.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
+        assert [
+            (row['operation'], row['success']) for row in _journal_rows(doubles.write_journal)
+        ] == [(_GRAPH_PURGE_OPERATION, False)]
 
 
 class TestRunJournalsTheGraphPurge:

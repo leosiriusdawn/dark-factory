@@ -9,7 +9,7 @@ from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, get_type_hints
+from typing import Any, NoReturn, get_type_hints
 
 from shared.quality_series.rows import CharterClass
 from shared.sqlite_column_migration import add_column_if_missing_sync
@@ -19,6 +19,7 @@ from orchestrator.pause_policy import (
     PauseClass,
     stored_pause_class,
 )
+from orchestrator.run_reports import HarnessReport, TaskReport
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,
@@ -29,9 +30,6 @@ from orchestrator.shadow_types import (
     ShadowSubject,
 )
 from orchestrator.workflow_types import WorkflowOutcome
-
-if TYPE_CHECKING:
-    from orchestrator.harness import HarnessReport, TaskReport
 
 logger = logging.getLogger(__name__)
 

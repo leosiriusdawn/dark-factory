@@ -46,6 +46,7 @@ def mem0_double() -> MagicMock:
     # update_memory path would reach bare non-awaitable MagicMocks and fail
     # with a confusing TypeError instead of a clean assertion.
     mem0.update = AsyncMock(return_value={'message': 'Memory updated successfully!'})
+    mem0.redact = AsyncMock(return_value={'message': 'Memory updated successfully!'})
     mem0.set_payload = AsyncMock(return_value=True)
     mem0.delete_payload = AsyncMock(return_value=True)
     mem0.overwrite_payload = AsyncMock(return_value=True)
@@ -112,6 +113,9 @@ class FakeMem0Points:
     async def update(self, memory_id: str, content: str, scope: Any, *, metadata: Any = None) -> dict:
         self.points[memory_id] = {**self.points[memory_id], 'data': content}
         return {'message': 'Memory updated successfully!'}
+
+    async def redact(self, memory_id: str, content: str, scope: Any, *, metadata: Any = None) -> dict:
+        return await FakeMem0Points.update(self, memory_id, content, scope, metadata=metadata)
 
 
 class RecordingStormEscalator:

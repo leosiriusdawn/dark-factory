@@ -7,16 +7,16 @@ import importlib.util
 import inspect
 import json
 import logging
+import os
 import re
 import time
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any, TypedDict, TypeVar
-from urllib.parse import urlparse
 
 import httpx
 from falkordb.asyncio import FalkorDB
@@ -52,13 +52,10 @@ from fused_memory.backends.falkor_indices import (
     IndexProvisionResult,
     IndexRecordShapeError,
     IndexSpec,
-    await_index_catalog_settled,
     expected_index_set,
     normalize_index_records,
     plan_index_statements,
     read_index_records,
-    vector_drop_statement,
-    vector_index_properties,
 )
 from fused_memory.backends.falkor_server_identity import (
     FalkorServerIdentity,
@@ -76,6 +73,15 @@ from fused_memory.backends.graph_access import (
     GraphAccess,
     OpBoundReader,
     paged_ro_query,
+)
+from fused_memory.backends.identity_holds import Holder, default_namespace
+from fused_memory.backends.identity_lock import (
+    IdentityLockBusy,
+    foreign_hold,
+    held_here,
+    hold_groups,
+    identity_holder,
+    in_process_lock,
 )
 from fused_memory.backends.llm_clients import (
     CategoryRoutedLLMClient,
@@ -129,8 +135,10 @@ from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.backends.timeout_budget import await_within
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.config.schema import (
     ExtractionRouteConfig,
+    FalkorDBProviderConfig,
     FusedMemoryConfig,
     OpenAIProviderConfig,
 )
@@ -145,7 +153,7 @@ from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.scope import configured_known_projects_map
 from fused_memory.utils.async_utils import gather_or_raise
 from fused_memory.utils.toolcall_xml_leak import has_toolcall_xml_leak
-from fused_memory.utils.validation import canonicalize_project_id
+from fused_memory.utils.validation import canonicalize_project_id, is_path_shaped_name
 
 logger = logging.getLogger(__name__)
 
@@ -649,62 +657,27 @@ class AmbiguousEntityError(Exception):
         self.uuids = tuple(uuids)
 
 
-class IdentityLockBusy(Exception):
-    """A bounded wait for :meth:`GraphitiBackend.identity_lock` expired.
+def lock_groups(group_ids: Iterable[str]) -> list[str]:
+    """The groups an identity-lock call on *group_ids* holds: canonical, deduplicated, sorted.
 
-    Expected contention, not a fault: the call touched nothing and is safe to
-    retry.  ``group_id`` and ``waited_s`` carry the refusal's evidence.
+    Path-shaped ids are skipped: no writer in any process can lock one, so
+    skipping it gives up no exclusion.
+    """
+    return sorted({canonicalize_project_id(g) for g in group_ids if not is_path_shaped_name(g)})
+
+
+class IdentityCaller(StrEnum):
+    """Who is taking identity locks, which selects the bound on the wait (contract C2).
+
+    QUEUE_WORKER is the one unbounded holder and never goes through
+    :meth:`GraphitiBackend.bounded_identity_locks`: it holds
+    ``identity_lock(group_id, timeout=None, defer_foreign_after=...)`` at
+    ``MemoryService._execute_graphiti_write``.
     """
 
-    def __init__(self, group_id: str, waited_s: float) -> None:
-        super().__init__(
-            f'identity lock for group {group_id!r} is still held by another holder '
-            f'after waiting {waited_s:.3f}s (the durable-queue worker holds it across '
-            'LLM extraction); retry, or raise identity_lock.acquire_timeout_seconds'
-        )
-        self.group_id = group_id
-        self.waited_s = waited_s
-
-
-class IdentityLockReentry(RuntimeError):
-    """The task holding a group's identity lock asked for it again.
-
-    asyncio.Lock is not reentrant, so waiting would deadlock; refusing names
-    the bug instead.
-    """
-
-    def __init__(self, group_id: str) -> None:
-        super().__init__(
-            f'identity lock for group {group_id!r} re-entered by the task holding it '
-            '(or by a task spawned under that hold)'
-        )
-        self.group_id = group_id
-
-
-_HELD_IDENTITY_LOCKS: ContextVar[frozenset[asyncio.Lock]] = ContextVar(
-    'held_identity_locks', default=frozenset(),
-)
-
-
-async def _acquire_identity_lock(
-    lock: asyncio.Lock, group_id: str, timeout: float | None,
-) -> None:
-    if timeout is not None and (
-        isinstance(timeout, bool) or not isinstance(timeout, int | float) or not timeout > 0
-    ):
-        raise ValueError(
-            f'identity_lock timeout must be None or a positive number of seconds, '
-            f'got {timeout!r}'
-        )
-    if timeout is None:
-        await lock.acquire()
-        return
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    try:
-        await asyncio.wait_for(lock.acquire(), timeout)
-    except TimeoutError:
-        raise IdentityLockBusy(group_id, loop.time() - started) from None
+    QUEUE_WORKER = 'queue_worker'
+    INTERACTIVE = 'interactive'
+    MAINTENANCE = 'maintenance'
 
 
 class IncompleteEnumerationError(Exception):
@@ -777,36 +750,10 @@ _ENTITY_NODES_PAGE_TEMPLATE = (
 )
 _ENTITY_NODES_CENSUS = _ENTITY_NODES_MATCH + 'RETURN count(*)'
 
-# Embedded entity nodes, for the stale-embedding read (task 4869). `n.uuid` is
-# total for the reason above. The page cut happens in WITH, before RETURN
-# projects the vector, so each page sorts node refs and materialises only
-# page_size vectors rather than carrying every matched vector through the sort.
-_EMBEDDED_ENTITY_NODES_MATCH = 'MATCH (n:Entity) WHERE n.name_embedding IS NOT NULL '
-_EMBEDDED_ENTITY_NODES_PAGE_TEMPLATE = (
-    _EMBEDDED_ENTITY_NODES_MATCH
-    + 'WITH n ORDER BY n.uuid SKIP {skip} LIMIT {limit} '
-    'RETURN n.uuid, n.name, n.name_embedding'
-)
-_EMBEDDED_ENTITY_NODES_CENSUS = _EMBEDDED_ENTITY_NODES_MATCH + 'RETURN count(*)'
-
-# Embedded edges, for the stale-embedding read (task 4869), with the same late
-# vector projection. Here `e.uuid` alone IS total, unlike _ALL_VALID_EDGES: the
-# DIRECTED pattern yields exactly one row per edge, and RELATES_TO uuids are
-# unique graph-wide (tasks 2207/2210, the invariant get_all_valid_edges' dedup
-# rests on). No invalid_at filter: superseded edges still need re-embedding.
-_EMBEDDED_EDGES_MATCH = (
-    'MATCH (n)-[e:RELATES_TO]->(m) WHERE e.fact_embedding IS NOT NULL '
-)
-_EMBEDDED_EDGES_PAGE_TEMPLATE = (
-    _EMBEDDED_EDGES_MATCH
-    + 'WITH e ORDER BY e.uuid SKIP {skip} LIMIT {limit} '
-    'RETURN e.uuid, e.name, e.fact_embedding'
-)
-_EMBEDDED_EDGES_CENSUS = _EMBEDDED_EDGES_MATCH + 'RETURN count(*)'
-
-# Edges whose valid_at falls in a window (task 4869). `e.uuid` is total for the
-# directed-pattern reason given at _EMBEDDED_EDGES_MATCH. No vector here, so the
-# plain RETURN-then-ORDER shape suffices. The upper bound goes through
+# Edges whose valid_at falls in a window (task 4869). `e.uuid` alone IS total,
+# unlike _ALL_VALID_EDGES: the DIRECTED pattern yields exactly one row per edge,
+# and RELATES_TO uuids are unique graph-wide (tasks 2207/2210, the invariant
+# get_all_valid_edges' dedup rests on). The plain RETURN-then-ORDER shape suffices. The upper bound goes through
 # exact_string_upper_bound because FalkorDB's RANGE index over-returns on a
 # string `<=` (task 7543).
 _EDGES_IN_VALID_AT_WINDOW_MATCH = (
@@ -830,7 +777,7 @@ _EDGES_IN_VALID_AT_WINDOW_CENSUS = _EDGES_IN_VALID_AT_WINDOW_MATCH + 'RETURN cou
 # plans/falkordb-resultset-cap-audit.md, section 'String < / <= on
 # RANGE-indexed properties (task 7543)'). No invalid_at filter: a superseded
 # edge's uuid is still an id a prefix can cite. The edge pattern is DIRECTED
-# for the one-row-per-edge reason given at _EMBEDDED_EDGES_MATCH.
+# for the one-row-per-edge reason given at _EDGES_IN_VALID_AT_WINDOW_MATCH.
 _ENTITY_UUID_PREFIX_MATCH = (
     'MATCH (n:Entity) '
     'WHERE n.uuid >= $prefix AND n.uuid < $upper AND n.uuid STARTS WITH $prefix '
@@ -1065,17 +1012,6 @@ def _first_row_per_uuid(rows: list[list], *, reader: str) -> list[list]:
     return unique
 
 
-def _embedding_dim(raw) -> int:
-    """Dimension of a raw vector property, parsed from its ``<v1, v2, ...>`` text.
-
-    FalkorDB's ``size()`` does not work on Vectorf32, so the dimension is
-    counted client-side.
-    """
-    if isinstance(raw, bytes):
-        raw = raw.decode('utf-8', errors='replace')
-    return len(str(raw).strip('<>').split(', '))
-
-
 def _as_sortable_utc(created_at: datetime) -> datetime:
     """Coerce an episode's created_at to a tz-aware UTC datetime for sorting.
 
@@ -1203,6 +1139,31 @@ class _MultiTenantFalkorDriver(FalkorDriver):
             return self
         cloned = _MultiTenantFalkorDriver(falkor_db=self.client, database=database)
         return cloned
+
+
+def _driver_connected_to(falkordb: FalkorDBProviderConfig) -> _MultiTenantFalkorDriver:
+    """A driver on the server *falkordb*'s URI addresses, with its password (empty means none) and socket timeout."""
+    endpoint = FalkorEndpoint.from_uri(falkordb.uri)
+    return _MultiTenantFalkorDriver(
+        host=endpoint.host,
+        port=endpoint.port,
+        password=falkordb.password or None,
+        socket_timeout=falkordb.socket_timeout_seconds,
+    )
+
+
+@contextlib.asynccontextmanager
+async def open_falkor_graph_access(
+    falkordb: FalkorDBProviderConfig, *, read_budget_s: float, write_budget_s: float,
+) -> AsyncIterator[GraphAccess]:
+    """Budgeted graph access over one FalkorDB connection whose driver provisions no index, for tools that need no GraphitiBackend; the connection is closed on exit."""
+    driver = _driver_connected_to(falkordb)
+    try:
+        yield FalkorGraphAccess(
+            driver, read_budget_s=read_budget_s, write_budget_s=write_budget_s,
+        )
+    finally:
+        await driver.client.aclose()
 
 
 # The one copy of the ``uuid=`` contract that ``GraphitiBackend.add_episode``
@@ -1361,8 +1322,10 @@ class GraphitiBackend:
         *,
         registered_graph_ids: Iterable[str] | None = None,
         width_guard: EmbedderWidthGuard | None = None,
+        hold_namespace: str | None = None,
     ):
         self.config = config
+        self._hold_namespace = default_namespace() if hold_namespace is None else hold_namespace
         self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
         self._registered_graph_ids: frozenset[str] = (
             _derive_registered_graph_ids(config)
@@ -1382,9 +1345,8 @@ class GraphitiBackend:
         self._index_provision_timeout: float = self._read_timeout
         self._indexed_graphs: set[str] = set()
         self._cloned_drivers: dict[str, GraphDriver] = {}
-        self._identity_locks: dict[str, asyncio.Lock] = {}
         # Guards ensure_indices' read-diff-write critical section, one Lock per
-        # graph.  Deliberately SEPARATE from _identity_locks: asyncio.Lock is not
+        # graph.  Deliberately SEPARATE from the identity locks: asyncio.Lock is not
         # reentrant, and γ's first-write choke point provisions from a write
         # path that may already hold identity_lock(group_id) —
         # reusing that lock would deadlock rather than serialize.
@@ -1406,6 +1368,7 @@ class GraphitiBackend:
         cross_encoder: CrossEncoderClient | None = None,
         graph_access: GraphAccess | None = None,
         width_guard: EmbedderWidthGuard | None = None,
+        hold_namespace: str | None = None,
     ) -> 'GraphitiBackend':
         """A backend over *driver* and the given sub-clients, wired without ``initialize()``.
 
@@ -1417,7 +1380,12 @@ class GraphitiBackend:
         An injected *graph_access* serves every raw Cypher call until ``close()``;
         graphiti_core calls still run over *driver*.
         """
-        backend = cls(config, registered_graph_ids=registered_graph_ids, width_guard=width_guard)
+        backend = cls(
+            config,
+            registered_graph_ids=registered_graph_ids,
+            width_guard=width_guard,
+            hold_namespace=hold_namespace,
+        )
         backend._attach(
             driver,
             llm_client=llm_client,
@@ -1529,7 +1497,7 @@ class GraphitiBackend:
         and the base ``self.client``.
 
         ``_group_clients`` is unbounded and never evicted, mirroring
-        ``_cloned_drivers``/``_identity_locks`` above — safe because
+        ``_cloned_drivers`` above — safe because
         *group_id* is always a project_id, so cardinality is bounded by the
         (small, fixed) number of projects, not by request volume. If
         *group_id* ever becomes an ephemeral/per-session value, this cache
@@ -1572,81 +1540,142 @@ class GraphitiBackend:
 
     @_canonicalize_group_args
     def _identity_lock_for(self, group_id: str) -> asyncio.Lock:
-        """Return the per-group_id write-time-identity lock, creating it lazily.
+        """Return the group's in-process write-time-identity lock in this backend's namespace.
 
-        Mirrors the DurableWriteQueue._group_locks idiom (durable_queue.py:136,
-        259-260): one asyncio.Lock per group_id, created on first access and
-        cached thereafter so repeated calls for the same group_id return the
-        exact same Lock instance.
+        One asyncio.Lock per (namespace, group_id) in the process
+        (``identity_lock.in_process_lock``), shared by every backend of the
+        namespace, so two backends never each sit on their own lock while waiting
+        on the other's host-wide hold.
 
-        This registry is SEPARATE from DurableWriteQueue._group_locks, which
-        only guards _claim_next — not _process_item/add_episode — so with
+        It is SEPARATE from DurableWriteQueue._group_locks, which only guards
+        _claim_next — not _process_item/add_episode — so with
         workers_per_group > 1 two add_episode calls for the same group can run
         concurrently and would race on entity-name resolution without their
         own lock.
 
-        The private registry under :meth:`identity_lock`, which is how every
+        The private seam under :meth:`identity_lock`, which is how every
         caller holds it.
         """
-        lock = self._identity_locks.get(group_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._identity_locks[group_id] = lock
-        return lock
+        return in_process_lock(self._hold_namespace, group_id)
 
     @_canonicalize_group_args
-    @contextlib.asynccontextmanager
-    async def identity_lock(
-        self, group_id: str, *, timeout: float | None,
-    ) -> AsyncIterator[None]:
+    def identity_lock(
+        self,
+        group_id: str,
+        *,
+        timeout: float | None,
+        defer_foreign_after: float | None = None,
+    ) -> contextlib.AbstractAsyncContextManager[None]:
         """Hold the group's write-time-identity lock for the ``async with`` body.
 
-        It serializes every in-process identity mutation for one group.  MCP
-        and reconciliation callers pass ``identity_lock.acquire_timeout_seconds``
-        and get :class:`IdentityLockBusy` when it expires.  The durable-queue
+        It serializes every identity mutation for one group, in this process
+        through :meth:`_identity_lock_for` and host-wide through the group's
+        identity hold in this backend's namespace, both under one deadline of
+        *timeout* seconds.  MCP and reconciliation callers pass a bound and get
+        ``identity_lock.IdentityLockBusy`` when it expires.  The durable-queue
         worker (``MemoryService._execute_graphiti_write``) is the ONE unbounded
-        holder (``timeout=None``), across graphiti_core's LLM extraction.  Never
-        hold it across a Mem0 write (task 2202 B3).
+        holder (``timeout=None``), across graphiti_core's LLM extraction.  It
+        also passes *defer_foreign_after*, so it never waits on another
+        process's hold beyond one window: ``identity_lock.ForeignHoldDeferred``
+        returns its row to the queue.  Never hold it across a Mem0 write (task
+        2202 B3).
 
         A task created under the hold inherits the holder's context (D8).  That
         is right for an awaited child: its lock-taking call raises
-        :class:`IdentityLockReentry` instead of deadlocking.  It is also why a
-        detached task that outlives the hold must never be spawned under it.
-
-        In-process only; the cross-process design is gate σ.
+        ``identity_lock.IdentityLockReentry`` instead of deadlocking.  It is also
+        why a detached task that outlives the hold must never be spawned under it.
         """
-        lock = self._identity_lock_for(group_id)
-        held = _HELD_IDENTITY_LOCKS.get()
-        if lock in held:
-            raise IdentityLockReentry(group_id)
-        await _acquire_identity_lock(lock, group_id, timeout)
-        token = _HELD_IDENTITY_LOCKS.set(held | {lock})
-        try:
-            yield
-        finally:
-            _HELD_IDENTITY_LOCKS.reset(token)
-            lock.release()
+        return hold_groups(
+            self._hold_namespace, (group_id,), lock_for=self._identity_lock_for,
+            timeout=timeout, defer_foreign_after=defer_foreign_after,
+        )
 
     @_canonicalize_group_args
     def identity_lock_held(self, group_id: str) -> bool:
         """Whether the current task holds :meth:`identity_lock` for the group."""
-        return self._identity_lock_for(group_id) in _HELD_IDENTITY_LOCKS.get()
+        return held_here(self._hold_namespace, group_id)
 
     @_canonicalize_group_args
-    @contextlib.asynccontextmanager
-    async def identity_locks(
-        self, group_ids: Iterable[str], *, timeout: float | None,
-    ) -> AsyncIterator[None]:
-        """Hold :meth:`identity_lock` for every group, each wait bounded by *timeout*.
+    def foreign_hold(self, group_id: str) -> bool:
+        """Whether another process holds the group's host-wide identity hold, without waiting."""
+        return foreign_hold(self._hold_namespace, group_id)
 
-        Groups are entered in sorted canonical order, which is what keeps two
-        multi-group callers from deadlocking.  Duplicates are dropped after
-        canonicalization, so two spellings of one group take its lock once.
+    @_canonicalize_group_args
+    def identity_holder(self, group_id: str) -> Holder | None:
+        """The process holding the group's host-wide identity hold, or None when none is visible.
+
+        Sync /proc reads: async callers run it via asyncio.to_thread (INV-8).
         """
-        async with contextlib.AsyncExitStack() as stack:
-            for group_id in sorted(set(group_ids)):
-                await stack.enter_async_context(self.identity_lock(group_id, timeout=timeout))
-            yield
+        return identity_holder(self._hold_namespace, group_id)
+
+    def identity_locks(
+        self, group_ids: Iterable[str], *, timeout: float | None,
+    ) -> contextlib.AbstractAsyncContextManager[None]:
+        """Hold :meth:`identity_lock` for every group at once, under one deadline of *timeout*.
+
+        The groups held are :func:`lock_groups` of *group_ids*.  Their
+        in-process locks are taken in sorted order and their host-wide holds
+        all-or-none, which keeps two multi-group callers from deadlocking.
+        """
+        return hold_groups(
+            self._hold_namespace, lock_groups(group_ids),
+            lock_for=self._identity_lock_for, timeout=timeout,
+        )
+
+    @contextlib.asynccontextmanager
+    async def bounded_identity_locks(
+        self, group_ids: Iterable[str], *, caller: IdentityCaller,
+    ) -> AsyncIterator[None]:
+        """:meth:`identity_locks` under the caller class's bound, read live from ``config.identity_lock``.
+
+        INTERACTIVE (MCP tools, reconciliation, the server's startup dup-uuid
+        edge repair) waits ``acquire_timeout_seconds``;
+        MAINTENANCE (the maintenance/cross_graph_move.py moves, and the raw
+        maintenance sites once δ of plans/fm-cross-process-identity-exclusion-prd.md
+        puts them under the lock) waits ``maintenance_acquire_timeout_seconds``
+        and, when its hold outlasts ``maintenance_max_hold_seconds`` on the loop
+        clock, logs ``identity_hold_overrun`` naming the :func:`lock_groups` it
+        held, on release.  The overrun is reported, not enforced.  Any other
+        *caller* raises ValueError before anything is held.
+        """
+        bounds = self.config.identity_lock
+        match caller:
+            case IdentityCaller.INTERACTIVE:
+                timeout, reports_overrun = bounds.acquire_timeout_seconds, False
+            case IdentityCaller.MAINTENANCE:
+                timeout, reports_overrun = bounds.maintenance_acquire_timeout_seconds, True
+            case IdentityCaller.QUEUE_WORKER:
+                raise ValueError(
+                    'bounded_identity_locks refuses caller queue_worker: the durable-queue '
+                    'worker holds identity_lock(group_id, timeout=None, defer_foreign_after=...) '
+                    'at its one call site (MemoryService._execute_graphiti_write), where '
+                    'defer_foreign_after bounds its host-wide wait'
+                )
+            case _:
+                raise ValueError(
+                    f'bounded_identity_locks: unknown caller {caller!r}; expected an IdentityCaller'
+                )
+        groups = lock_groups(group_ids)
+        async with self.identity_locks(groups, timeout=timeout):
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            try:
+                yield
+            finally:
+                if reports_overrun:
+                    self._report_hold_overrun(groups, loop.time() - started)
+
+    def _report_hold_overrun(self, groups: list[str], held_s: float) -> None:
+        max_hold_s = self.config.identity_lock.maintenance_max_hold_seconds
+        if held_s <= max_hold_s:
+            return
+        logger.warning('identity_hold_overrun: %s', json.dumps({
+            'caller': IdentityCaller.MAINTENANCE.value,
+            'groups': groups,
+            'held_s': held_s,
+            'max_hold_s': max_hold_s,
+            'pid': os.getpid(),
+        }, sort_keys=True))
 
     def _index_provision_lock_for(self, group_id: str) -> asyncio.Lock:
         """Return the per-graph index-provisioning lock, creating it lazily.
@@ -1730,7 +1759,7 @@ class GraphitiBackend:
         graph does not (see :meth:`_ensure_indices`).
 
         The WHOLE sweep shares one provisioning budget, so a hung FalkorDB
-        delays ``initialize()`` by at most that budget rather than by one budget
+        delays :meth:`run_startup_maintenance` by at most that budget rather than by one budget
         per registered graph.  Graphs the sweep did not reach stay uncached and
         are provisioned by their first write.
         """
@@ -1746,6 +1775,24 @@ class GraphitiBackend:
                 self._index_provision_timeout,
             )
 
+    async def run_startup_maintenance(self) -> None:
+        """The server's graph startup maintenance; reached only through MemoryService.run_startup_maintenance, which server/main.py::run_server calls."""
+        self._require_driver()
+
+        # Provision the registered project graphs that already exist (PRD D6).
+        try:
+            await self.provision_registered_graphs()
+        except Exception:
+            logger.warning('Could not enumerate existing graphs for index setup', exc_info=True)
+
+        # Startup identity-integrity sweep (task 2210, W6-ε): dup-NODE alarm +
+        # one-shot dup-uuid-EDGE repair, per graph. A scan failure must never
+        # break server startup — this is a safety net, not a startup gate.
+        try:
+            await self._run_startup_identity_scan()
+        except Exception:
+            logger.warning('Startup identity-integrity scan failed', exc_info=True)
+
     async def _provision_existing_registered_graphs(self) -> None:
         for graph_name in await self._existing_registered_graphs():
             await self._ensure_indices(graph_name)
@@ -1757,19 +1804,15 @@ class GraphitiBackend:
     async def initialize(
         self,
         *,
-        skip_maintenance: bool = False,
         llm_client: LLMClient | None = None,
         embedder: EmbedderClient | None = None,
     ) -> None:
-        """Create FalkorDriver + Graphiti client from unified config.
+        """Create FalkorDriver + Graphiti client from unified config; write nothing to the graph.
 
-        skip_maintenance: when True, skip both startup maintenance blocks
-        (the registered-graph index provisioning sweep and the W6-ε startup
-        identity scan, which REPAIRS dup-uuid edges — a write). Default False
-        preserves current behavior. Intended for lean, read-only callers (e.g.
-        the ζ migrate_cross_graph_leak.py dry-run/census) that need a
-        driver/client-wired backend without mutating on init or contending
-        with a running service's maintenance sweep.
+        Graph startup maintenance (the index provisioning sweep and the
+        startup identity scan, whose dup-uuid edge repair writes) is
+        :meth:`run_startup_maintenance`, which only the server calls
+        (plans/fm-cross-process-identity-exclusion-prd.md ε).
 
         llm_client, embedder: when given, used instead of
         ``build_llm_client(cfg)`` and ``build_embedder(cfg)`` respectively, so a
@@ -1795,16 +1838,7 @@ class GraphitiBackend:
                 'derived from group_id at request time',
                 falkor_cfg.database,
             )
-        parsed = urlparse(falkor_cfg.uri)
-        host = parsed.hostname or 'localhost'
-        port = parsed.port or 6379
-
-        driver = _MultiTenantFalkorDriver(
-            host=host,
-            port=port,
-            password=falkor_cfg.password,
-            socket_timeout=falkor_cfg.socket_timeout_seconds,
-        )
+        driver = _driver_connected_to(falkor_cfg)
 
         # --- Cross-encoder (reranker) ---
         # Shared across the base client and every per-group client (see
@@ -1850,23 +1884,8 @@ class GraphitiBackend:
 
         warn_on_shortfalls(await self.read_server_settings())
 
-        # Provision the registered project graphs that already exist (PRD D6).
-        if not skip_maintenance:
-            try:
-                await self.provision_registered_graphs()
-            except Exception:
-                logger.warning('Could not enumerate existing graphs for index setup', exc_info=True)
-
-        # Startup identity-integrity sweep (task 2210, W6-ε): dup-NODE alarm +
-        # one-shot dup-uuid-EDGE repair, per graph. A scan failure must never
-        # break backend startup — this is a safety net, not a startup gate.
-        if not skip_maintenance:
-            try:
-                await self._run_startup_identity_scan()
-            except Exception:
-                logger.warning('Startup identity-integrity scan failed', exc_info=True)
-
-        logger.info(f'GraphitiBackend initialized (FalkorDB {host}:{port})')
+        endpoint = FalkorEndpoint.from_uri(falkor_cfg.uri)
+        logger.info(f'GraphitiBackend initialized (FalkorDB {endpoint.host}:{endpoint.port})')
 
     def _require_client(self) -> Graphiti:
         if self.client is None:
@@ -2495,90 +2514,6 @@ class GraphitiBackend:
                 ),
                 'build_communities',
             )
-
-    @_canonicalize_group_args
-    async def query_stale_node_embeddings(
-        self, expected_dim: int, *, group_id: str
-    ) -> list[tuple[str, str, int]]:
-        """Return (uuid, name, dim) for Entity nodes whose embedding dim != expected_dim.
-
-        FalkorDB's ``size()`` does not work on Vectorf32 properties, so we
-        return all nodes with embeddings and filter client-side by parsing the
-        raw vector text representation (``<v1, v2, ...>``).
-
-        PAGINATED (task 4869) through ``paged_ro_query``, because the embedded
-        population exceeds the server's result-set cap; incompleteness follows
-        the shared ``apply_incompleteness_policy``.  Measured counts are in
-        plans/falkordb-resultset-cap-audit.md.
-
-        Raises:
-            IncompleteEnumerationError: The read was structurally incomplete.
-        """
-        return await self._query_stale_embeddings(
-            expected_dim,
-            group_id=group_id,
-            page_template=_EMBEDDED_ENTITY_NODES_PAGE_TEMPLATE,
-            census_cypher=_EMBEDDED_ENTITY_NODES_CENSUS,
-            method='query_stale_node_embeddings',
-            noun='stale node embeddings',
-        )
-
-    @_canonicalize_group_args
-    async def query_stale_edge_embeddings(
-        self, expected_dim: int, *, group_id: str
-    ) -> list[tuple[str, str, int]]:
-        """Return (uuid, name, dim) for RELATES_TO edges whose embedding dim != expected_dim.
-
-        See ``query_stale_node_embeddings`` for why client-side filtering is
-        needed, and for the pagination (task 4869) this read shares.
-
-        Raises:
-            IncompleteEnumerationError: The read was structurally incomplete.
-        """
-        return await self._query_stale_embeddings(
-            expected_dim,
-            group_id=group_id,
-            page_template=_EMBEDDED_EDGES_PAGE_TEMPLATE,
-            census_cypher=_EMBEDDED_EDGES_CENSUS,
-            method='query_stale_edge_embeddings',
-            noun='stale edge embeddings',
-        )
-
-    async def _query_stale_embeddings(
-        self,
-        expected_dim: int,
-        *,
-        group_id: str,
-        page_template: str,
-        census_cypher: str,
-        method: str,
-        noun: str,
-    ) -> list[tuple[str, str, int]]:
-        """Page (uuid, name, vector) rows; return those whose dim != expected_dim.
-
-        The one body of the two stale-embedding reads, which differ only in the
-        population paged (``page_template``/``census_cypher``, as for
-        ``paged_ro_query``) and the ``method``/``noun`` they report under.
-        """
-        graph = self.graph_access.graph(group_id)
-        paged = await paged_ro_query(graph, page_template, census_cypher, op=method)
-        stale = [
-            (row[0], row[1], dim)
-            for row in _first_row_per_uuid(paged.rows, reader=method)
-            if (dim := _embedding_dim(row[2])) != expected_dim
-        ]
-        apply_incompleteness_policy(
-            paged,
-            method=method,
-            group_id=group_id,
-            returned_count=len(stale),
-            noun=noun,
-            consequence=(
-                'must not be taken as the full stale set, because a reindex '
-                'driven by it would look finished when it is not'
-            ),
-        )
-        return stale
 
     @_canonicalize_group_args
     async def entity_uuids_with_prefix(
@@ -3492,19 +3427,11 @@ class GraphitiBackend:
         dup-uuid-group count are logged at DEBUG so this cost is observable;
         see also _run_startup_identity_scan's aggregate elapsed_ms.
 
-        Concurrency note: repair writes are NOT serialized against another
-        process's concurrent initialize() (no cross-process lock is taken).
-        `identity_lock` is an in-process asyncio.Lock keyed on this
-        instance's own `_identity_locks` dict — a second orchestrator process
-        has an entirely separate registry, so acquiring it here would not
-        actually prevent two processes from racing on the same dup-uuid
-        group. This is accepted as safe: each racing writer targets the same
-        ID(e) with its own fresh uuid4, so the last SET simply wins — the
-        per-uuid uniqueness postcondition still holds either way. The only
-        cost is harmless churn (an extra re-mint) and the possibility that
-        `superseded_edge_uuid` ends up recording whichever writer's original
-        `old_uuid` lost the race, which is acceptable for an audit-only
-        property.
+        Concurrency note: its caller, _run_startup_identity_scan, runs it
+        under the graph's INTERACTIVE identity lock (ε of
+        plans/fm-cross-process-identity-exclusion-prd.md), so it is
+        serialized against every process's identity writes. A graph held
+        elsewhere is skipped, and repaired at the next start.
 
         Deleted-graph note: detection is read over GRAPH.RO_QUERY, so a graph
         deleted after the startup scan listed it is refused rather than
@@ -4205,25 +4132,33 @@ class GraphitiBackend:
         dup-uuid-EDGE repair (_repair_duplicate_edge_uuids). The scope rule's
         home is docs/prds/falkordb-index-provisioning.md D5. Each graph is
         processed best-effort: a failure on one graph is caught and logged,
-        never aborting the sweep over the rest — mirrors the initialize()
-        index-setup loop idiom (graphiti_client.py:378-385, try/except
-        Exception: logger.warning).
+        never aborting the sweep over the rest — the same try/except
+        Exception: logger.warning idiom as run_startup_maintenance().
 
-        Called from initialize() (itself wrapped in a try/except there) so a
-        total scan failure never breaks backend startup — this sweep is a
-        safety net, not a startup gate.
+        Called from run_startup_maintenance() (itself wrapped in a try/except
+        there) so a total scan failure never breaks server startup — this
+        sweep is a safety net, not a startup gate.
 
-        This runs synchronously on the initialize() critical path on every
-        boot (not just once), scanning every RELATES_TO edge and every
+        This runs synchronously on the server's startup critical path on
+        every boot (not just once), scanning every RELATES_TO edge and every
         Entity node grouping in every project graph — see the performance
         note on _repair_duplicate_edge_uuids. The aggregate elapsed_ms below,
         plus each sub-method's per-graph DEBUG timing log, make that cost
         observable so a startup slowdown can be diagnosed without guessing.
 
+        The dup-uuid repair runs under the graph's INTERACTIVE identity lock;
+        a graph another holder keeps past ``acquire_timeout_seconds`` is
+        skipped with a ``startup_identity_repair_skipped`` WARNING naming the
+        holder, and repaired at the next start. The read-only dup-name alarm
+        takes no lock.
+
         Returns:
             Aggregate stats dict:
             - graphs_scanned: graphs attempted (counted whether or not that
               graph's scan/repair completed cleanly).
+            - graphs_skipped: graphs whose repair was skipped because another
+              holder kept the graph's identity lock; each is repaired at the
+              next start.
             - dup_name_groups: total duplicated names found across all graphs
               (sum of len(...) of each graph's _scan_duplicate_entity_names
               result).
@@ -4235,7 +4170,7 @@ class GraphitiBackend:
         """
         graphs = await self._existing_registered_graphs()
         stats: dict[str, int | float] = {
-            'graphs_scanned': 0, 'dup_name_groups': 0, 'edges_repaired': 0,
+            'graphs_scanned': 0, 'graphs_skipped': 0, 'dup_name_groups': 0, 'edges_repaired': 0,
         }
         start = time.monotonic()
         for graph_name in graphs:
@@ -4243,8 +4178,17 @@ class GraphitiBackend:
             try:
                 duplicates = await self._scan_duplicate_entity_names(graph_name)
                 stats['dup_name_groups'] += len(duplicates)
-                repaired = await self._repair_duplicate_edge_uuids(graph_name)
+                async with self.bounded_identity_locks((graph_name,), caller=IdentityCaller.INTERACTIVE):
+                    repaired = await self._repair_duplicate_edge_uuids(graph_name)
                 stats['edges_repaired'] += repaired
+            except IdentityLockBusy as exc:
+                stats['graphs_skipped'] += 1
+                logger.warning('startup_identity_repair_skipped: %s', json.dumps({
+                    'group': graph_name,
+                    'holder_pid': exc.holder_pid,
+                    'pid': os.getpid(),
+                    'waited_s': exc.waited_s,
+                }, sort_keys=True))
             except Exception:
                 logger.warning(
                     'Startup identity-integrity scan failed for graph %r',
@@ -4252,10 +4196,10 @@ class GraphitiBackend:
                 )
         stats['elapsed_ms'] = (time.monotonic() - start) * 1000
         logger.info(
-            'startup identity scan complete: graphs_scanned=%d dup_name_groups=%d '
-            'edges_repaired=%d elapsed_ms=%.1f',
-            stats['graphs_scanned'], stats['dup_name_groups'], stats['edges_repaired'],
-            stats['elapsed_ms'],
+            'startup identity scan complete: graphs_scanned=%d graphs_skipped=%d '
+            'dup_name_groups=%d edges_repaired=%d elapsed_ms=%.1f',
+            stats['graphs_scanned'], stats['graphs_skipped'], stats['dup_name_groups'],
+            stats['edges_repaired'], stats['elapsed_ms'],
         )
         return stats
 
@@ -5323,21 +5267,6 @@ class GraphitiBackend:
         await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_node_embedding')
 
     @_canonicalize_group_args
-    async def update_edge_embedding(self, uuid: str, embedding: list[float], *, group_id: str) -> None:
-        """Update the fact_embedding vector for a RELATES_TO edge using vecf32()."""
-        graph = self.graph_access.graph(group_id)
-        cypher = (
-            'MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() '
-            'SET e.fact_embedding = vecf32($embedding)'
-        )
-        require_vector_width(
-            len(embedding), expected=self.config.embedder.dimensions,
-            family=ContainerFamily.GRAPH, container=group_id,
-        )
-        await self._require_width(group_id, Access.WRITE)
-        await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_edge_embedding')
-
-    @_canonicalize_group_args
     async def list_indices(self, *, group_id: str) -> list[dict]:
         """Return parsed index records from the graph.
 
@@ -5374,11 +5303,10 @@ class GraphitiBackend:
 
         ``status`` is the READINESS column — ``'OPERATIONAL'`` once an index is
         serving, a build-progress string until then — and is what
-        :meth:`drop_vector_indices` settles on before it acts.  It is REQUIRED
+        ``falkor_indices.await_index_catalog_settled`` settles on.  It is REQUIRED
         like the rest, so a header without it makes this method raise for EVERY
-        consumer, not only the drop path: ``ensure_indices`` and the
-        reconciliation harness's index-health check read no ``status``, yet they
-        lose their index read too.  That coupling is accepted: requiring the
+        consumer: ``ensure_indices`` and the reconciliation harness's index-health
+        check read no ``status``, yet they lose their index read too.  That coupling is accepted: requiring the
         column for some callers only would put a per-caller flag on the by-name
         resolution this method keeps in one place.
 
@@ -5386,9 +5314,8 @@ class GraphitiBackend:
         property -> list of index-type strings, e.g. ``{'uuid': ['RANGE']}`` —
         NOT a scalar.  ``fused_memory.backends.falkor_indices.normalize_index_record``
         models that shape, as does ``falkor_indices.vector_index_properties``,
-        through which ``drop_vector_indices`` consumes it PER PROPERTY.  Reading
-        it as a scalar is exactly the defect task 3769 fixed; see that method's
-        docstring.
+        through which ``arm_harness/scratch_indices.py`` consumes it PER
+        PROPERTY.  Reading it as a scalar is exactly the defect task 3769 fixed.
 
         Note on the CALL db.indexes() procedure and the read-only path:
         ``CALL db.indexes()`` is the *only* stored-procedure call sent on the
@@ -5441,7 +5368,7 @@ class GraphitiBackend:
           FalkorDB's error wording (D2).
         * **Serialized per graph.**  The read-diff-write section runs under a
           per-``group_id`` ``asyncio.Lock`` (``_index_provision_locks``, an
-          in-process registry separate from ``_identity_locks``; see ``__init__``
+          in-process registry separate from the identity locks; see ``__init__``
           for why reusing the identity lock would deadlock).  Without it two
           concurrent calls for one graph both observe the same pre-write ``actual``
           and both issue the whole plan, so the loser collects ~30
@@ -5626,209 +5553,13 @@ class GraphitiBackend:
     async def drop_index(self, label: str, field: str, *, group_id: str) -> None:
         """Drop a RANGE index on the given label and field (FalkorDB syntax).
 
-        RANGE ONLY — measured, the old-style ``DROP INDEX ON :label(field)`` form
-        this issues fails with ``no such index`` against a live VECTOR index.  A
-        VECTOR index must go through :meth:`drop_vector_index`; see
-        :meth:`drop_vector_indices` for the measurement and why it matters.
+        RANGE ONLY — measured 2026-08-16, the old-style ``DROP INDEX ON
+        :label(field)`` form this issues fails with ``no such index`` against a
+        live VECTOR index, which needs FalkorDB's ``DROP VECTOR INDEX`` verb.
         """
         graph = self.graph_access.graph(group_id)
         cypher = f'DROP INDEX ON :{label}({field})'
         await graph.query(cypher, op='drop_index')
-
-    @_canonicalize_group_args
-    async def drop_vector_index(
-        self, label: str, field: str, *, entity_type: str, group_id: str,
-    ) -> None:
-        """Drop ONE VECTOR index, on the given label/property/entity type.
-
-        The VECTOR-specific sibling of :meth:`drop_index`, which is RANGE-only.
-        The statement shape comes from
-        :func:`fused_memory.backends.falkor_indices.vector_drop_statement`, which
-        raises on an unrecognised ``entity_type`` rather than guessing; see
-        :meth:`drop_vector_indices` for the measurements behind both.
-
-        Args:
-            label: Node label or relationship type carrying the index.
-            field: A SINGLE property name (not a list).
-            entity_type: ``'NODE'`` or ``'RELATIONSHIP'``.  KEYWORD-ONLY: it is
-                load-bearing (measured, the NODE statement against a RELATIONSHIP
-                vector index fails with ``no such index``) and it is a plain
-                ``str`` just like *field*, so a positional swap would type-check.
-                The argument order matches ``vector_drop_statement`` exactly —
-                ``(label, field)`` positional, ``entity_type`` by keyword — so
-                neither call site has to re-order to reach the other.
-            group_id: The graph to act on.
-        """
-        graph = self.graph_access.graph(group_id)
-        await graph.query(vector_drop_statement(label, field, entity_type=entity_type), op='drop_vector_index')
-
-    @_canonicalize_group_args
-    async def drop_vector_indices(
-        self, *, group_id: str, settle_timeout_s: float = 30.0,
-    ) -> list[dict]:
-        """Drop every VECTOR index in the graph, one property at a time.
-
-        Calls :meth:`list_indices`, asks
-        :func:`fused_memory.backends.falkor_indices.vector_index_properties`
-        which properties of each record carry a VECTOR index, and issues one
-        :meth:`drop_vector_index` per (label, property).
-
-        Until task 3769 this was a PERMANENT NO-OP with THREE distinct defects,
-        each of which alone would have been enough to break it:
-
-        1. The predicate was ``entry.get('type') == 'VECTOR'``, comparing the
-           ``types`` COLUMN — a dict of property -> list of type strings, e.g.
-           ``{'name_embedding': ['VECTOR']}`` — against a bare string.  Never
-           true, so nothing was ever dropped.
-        2. It passed ``entry['field']`` — a LIST of properties, because FalkorDB
-           MERGES every index on a label into one record — where a per-property
-           string is required.  A list renders as ``ON (n.['name_embedding'])``.
-        3. It routed through :meth:`drop_index`, whose old-style
-           ``DROP INDEX ON :label(field)`` form targets RANGE indices ONLY.
-           MEASURED 2026-08-16: it fails against a live VECTOR index with
-           ``ERR Unable to drop index on :Entity(emb): no such index.``  So
-           repairing (1) and (2) alone would have converted a silent no-op into a
-           drop path that RAISES on the first vector index — a worse regression
-           than the bug, since ``reindex(drop_indices=True)`` would go from
-           quietly doing nothing to failing outright.
-
-        The measured-WORKING replacements, synthesized by
-        :func:`fused_memory.backends.falkor_indices.vector_drop_statement`, are
-        ``DROP VECTOR INDEX FOR (n:Label) ON (n.prop)`` for nodes and
-        ``DROP VECTOR INDEX FOR ()-[e:Label]-() ON (e.prop)`` for relationships
-        (``Indices deleted: 1`` each).  ``entity_type`` selects between them and
-        is load-bearing, not cosmetic: measured, the node form against a
-        RELATIONSHIP vector index also fails with ``no such index``.
-
-        The ``logger.info`` line below was therefore a measured-FALSE report: it
-        emitted "Dropped 0 VECTOR index(es)" on graphs that demonstrably had
-        vector indices.  An operator reading an old log line must not treat that
-        0 as evidence of an index-free graph.
-
-        Per-statement failures are NOT absorbed — deliberately the inverse of
-        :meth:`ensure_indices`, which tolerates them because a partial provision
-        beats none.  The sole caller (``maintenance/reindex.py``) drops indices
-        immediately BEFORE re-embedding, so a partial drop reported as success
-        would leave stale fixed-dimension indices behind while the operator
-        believes the rebuild was clean — the same silent fail-soft this method's
-        defect was.
-
-        Propagating is not the same as saying nothing, though.  A mid-loop failure
-        leaves the graph GENUINELY half-dropped, and neither the exception nor
-        ``ReindexManager.reindex_and_replay`` reports which indices are already
-        gone: ``indices_dropped`` is never assigned because this never returns, and
-        the local list dies with the frame.  So the partial list is logged at ERROR
-        before the re-raise — structured facts at failure, so the operator
-        recovering from it knows what already changed.  The propagate-don't-absorb
-        contract is unchanged.
-
-        THE REBUILD WINDOW, and why the catalog is SETTLED before it is READ
-        (task 4777).  MEASURED against FalkorDB module v41800: ``DROP VECTOR
-        INDEX`` against a label whose merged index carries SURVIVING fields is
-        not an in-place catalog mutation.  FalkorDB builds a REPLACEMENT index,
-        and until that build finishes one ``CALL db.indexes()`` returns BOTH the
-        new ``['name']`` row at ``'[Indexing] N/M: UNDER CONSTRUCTION'`` AND the
-        stale ``['name_embedding','name']`` row at ``'OPERATIONAL'``, still
-        advertising the VECTOR property that is already gone.  Not a read-path
-        artifact — ``RO_QUERY`` and ``QUERY`` agree at every instant.  The window
-        is ~4 ms on a 1-node graph and 0.21-0.75 s at 50k nodes; the live pin and
-        the full measurements are
-        ``tests/test_drop_vector_indices_integration.py::TestDropRebuildWindow``.
-
-        THE EXPOSURE that closed.  A SINGLE call was already safe: it read once,
-        before any drop.  But a SECOND call — or any retry — landing in the
-        window read the stale row, re-issued ``DROP VECTOR INDEX``, and got
-        ``'Unable to drop index on :Entity(name_embedding): no such index.'``
-        back, which this method deliberately does not absorb, so it propagated
-        after the ``'after dropping 0 index(es)'`` ERROR line.
-
-        THE SHAPE OF THE FIX: the barrier is on the READ, not on the DROP.
-        Settling BEFORE the read — rather than settling before RETURNING, the
-        other option weighed — protects the call that needs protecting no matter
-        WHO opened the window: a previous run killed between its drop and its
-        settle, a different fused-memory process, or a concurrent
-        :meth:`ensure_indices` build.  A post-drop settle only helps a
-        well-behaved successor inside the same process, and buys the sole caller
-        nothing anyway: ``reindex_and_replay`` re-embeds immediately after the
-        drop and never re-reads the catalog.  Framing it as a barrier on the READ
-        is also what leaves everything below literally untouched — the drop loop,
-        the ``{'label', 'field'}`` return shape, the ERROR-log-then-re-raise
-        partial-drop reporting and the propagate-don't-absorb contract are all
-        unchanged.  Only the trustworthiness of the read that feeds the loop
-        changes.
-
-        WHY NOT treat ``'no such index'`` as an already-satisfied no-op.  It
-        would be a load-bearing sentinel on FalkorDB's error WORDING, which D2
-        forbids repo-wide, and it would silently swallow the OTHER measured
-        producer of that identical string: the NODE drop statement issued against
-        a RELATIONSHIP vector index (see
-        :func:`~fused_memory.backends.falkor_indices.vector_drop_statement`) —
-        a drop that removes nothing while reporting success, i.e. the exact
-        silent fail-soft this method's contract exists to prevent.  The two
-        cannot be told apart from the string.
-
-        WHY :meth:`ensure_indices` IS DELIBERATELY NOT BARRIERED.  INV-6 makes
-        its no-wait behaviour a documented contract, and a stale diff read there
-        costs at worst an "already indexed" rejection it absorbs into ``failed``
-        by design.  A stale read HERE produces a hard propagating failure and, in
-        the other direction, a silent under-drop.  This barrier is scoped to the
-        DROP path.
-
-        Args:
-            group_id: The graph to act on.
-            settle_timeout_s: How long to wait for the index catalog to settle
-                before refusing to act.  The 30 s default comes from the same
-                measurement as
-                ``tests/test_drop_vector_indices_integration.py::_BULK_BARRIER_S``
-                — FalkorDB's initial HNSW build and its post-drop rebuild under
-                contention — and costs nothing on a settled graph, which pays one
-                catalog read and no wait.  Widen it for a graph large enough that
-                an in-flight index build can outlast it.
-
-        Returns:
-            One ``{'label': ..., 'field': ...}`` dict per dropped index, with
-            ``field`` a single property STRING.  The shape is deliberately
-            unchanged: ``reindex.py``'s docstring documents it and
-            ``test_returns_list_of_dropped_indices`` asserts exact dict equality,
-            and ``label`` already disambiguates Entity from RELATES_TO.
-
-        Raises:
-            IndexCatalogUnsettledError: The index catalog did not settle within
-                *settle_timeout_s*, and nothing was dropped.  Fail closed: this
-                never drops against an index state that was never determined,
-                the silent-fail-soft class ``ensure_indices`` refuses for
-                provisioning (INV-4); the exception class says why.
-            Exception: Whatever a failing DROP statement raised, re-raised
-                unchanged after the partial-``dropped`` ERROR line.
-        """
-        indices = await await_index_catalog_settled(
-            functools.partial(self.list_indices, group_id=group_id),
-            graph_name=group_id,
-            timeout_s=settle_timeout_s,
-        )
-        dropped: list[dict] = []
-        try:
-            for record in indices:
-                for prop in vector_index_properties(record):
-                    await self.drop_vector_index(
-                        record['label'],
-                        prop,
-                        entity_type=record['entity_type'],
-                        group_id=group_id,
-                    )
-                    dropped.append({'label': record['label'], 'field': prop})
-        except Exception:
-            # The exception names the drop that FAILED; only this names the ones
-            # that already SUCCEEDED.  Without it the graph is half-dropped and
-            # nothing on the wire or in the logs says which half.
-            logger.error(
-                'drop_vector_indices failed on graph %r after dropping %d '
-                'index(es) — those are already gone, the rest remain: %r',
-                group_id, len(dropped), dropped,
-            )
-            raise
-        logger.info(f'Dropped {len(dropped)} VECTOR index(es)')
-        return dropped
 
     async def list_graphs(self) -> list[str]:
         """Enumerate non-empty FalkorDB graphs (excluding default_db)."""

@@ -1202,6 +1202,11 @@ _ABSENT_CONFIG_PATH_IS_THE_PRECONDITION = frozenset({
      'test_missing_config_exits_1_with_the_error_and_never_runs_the_body'),
     ('test_cli_config.py',
      'test_every_config_loading_command_fails_the_same_way_without_a_config'),
+    ('test_cli_config.py',
+     'test_a_loader_command_runs_without_a_config_while_it_never_loads_one'),
+    ('test_cli_config.py',
+     'test_loading_with_no_config_fails_as_pass_config_does'),
+    ('test_verify_cache_stage1_report_checks.py', 'TestCli._no_config'),
 })
 
 

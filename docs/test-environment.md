@@ -29,8 +29,9 @@ right under both.
   - `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` point at an empty file, so git
     reports no configuration from outside the repository it runs in.
   - The locations `uv` needs (its interpreters, its cache and its user
-    config) are read from the real environment first and handed on by name, so
-    `uv run` inside a test still works.
+    config) and rustup's home (its installed toolchains, `RUSTUP_HOME`) are
+    read from the real environment first and handed on by name, so `uv run`
+    and `cargo` inside a test still work.
 - **Variable:** `DF_TEST_EMPTY_HOME=1` turns it on; `0` (the default) leaves
   it off. Any other value is a usage error.
 
@@ -67,7 +68,9 @@ with both set, and without them, is right under either state of the switches.
 - **Do not rely on a cache or configuration in the home directory** (npm's,
   pyright's, and so on). The home is empty at the start of the session; a
   test that needs such a directory makes it under its own temp directory and
-  points the tool at it.
+  points the tool at it. That includes cargo's own home (`CARGO_HOME`: its
+  registry cache and user config), which is not kept: a test's crates use path
+  dependencies, or the test points `CARGO_HOME` at its own temp directory.
 - **Open files by a path built from the test's own location,** such as
   `Path(__file__).parent / 'data.json'`, or from `tmp_path`, never by a
   relative path. The working directory is no longer the directory the test

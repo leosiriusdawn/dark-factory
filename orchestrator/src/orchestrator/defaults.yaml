@@ -107,8 +107,8 @@ verify_command_timeout_secs: 1800
 # use verify_command_timeout_secs.  Default = 3× warm (90 min) to accommodate
 # cold OCCT + Tauri + full workspace builds seen in the reify escalation cluster.
 verify_cold_command_timeout_secs: 5400
-# Per-command timeout for cold merge-verify runs (is_merge_verify=True, is_cold=True).
-# Wins over verify_cold_command_timeout_secs in _resolve_verify_timeout, letting ops
+# Per-command timeout for cold merge-verify runs (merge_cold=True, is_cold=True).
+# Wins over verify_cold_command_timeout_secs in verify_budget.resolve_verify_timeout, letting ops
 # raise the merge-path cold budget without lengthening task-phase cold verifies.
 # 7200 s = 4× warm (1800) and one step above the 90-min/5400 s general cold, giving
 # headroom for a cold full-workspace compile + frontend install (observed >30 min).
@@ -234,10 +234,13 @@ timeouts:
   # watchdog kills only after no NEW assistant turn for
   # max(working_idle_secs, the per-role ceiling above).
   working_idle_secs: 1800
+  # Pre-turn-1 bound once the transcript proves startup completed (C5);
+  # >= startup_grace_secs; capped by the per-role ceiling.
+  server_error_startup_grace_secs: 900
 
 # Model routing policy (task epsilon, plans/adaptive-model-routing-prd.md).
 # allowed_models is deliberately NOT set here -- it stays sourced from
-# routing.DEFAULT_ALLOWED_MODELS (task beta's "allowlist home"), so that
+# config.DEFAULT_ALLOWED_MODELS (RoutingConfig's field default), so that
 # schema and its default remain single-sourced. `ladder` orders models
 # weakest -> strongest for a policy rule's ladder-relative "+N" bumps
 # (RuleSet.model), clamped at the top.
@@ -716,15 +719,13 @@ git:
 
 # Deep merge-ahead chains (task 3183).  chain_cap is the KILL SWITCH only:
 # 0 (shipped default) is byte-identical to pre-PRD merge behaviour, and any
-# positive value turns chains on without bounding them.  depth_table sets the
-# depth: the first [min_pass_estimate, depth] row the rolling per-item pass
-# estimate meets, else 1 (task 8528).  Green-tier hot-reloadable, so
-# enable/retune/kill never needs a restart; set the switch with
-# scripts/merge-deep-set-cap.sh.  Policy: plans/merge-lane-policy-prd.md D6/D7.
+# positive value turns chains on without bounding them.  The batch rule
+# (plans/merge-pool-batches-prd.md 6.5, task 11055) sizes and fills each batch,
+# within the caps under merge_evidence.  Green-tier hot-reloadable, so
+# enable/kill never needs a restart; set the switch with
+# scripts/merge-deep-set-cap.sh.
 merge_deep:
   chain_cap: 0
-  depth_table: [[0.992, 12], [0.990, 11], [0.988, 10], [0.984, 9], [0.979, 8],
-                [0.972, 7], [0.959, 6], [0.934, 5], [0.876, 4], [0.75, 3]]
   # Chain-build deadline (s); above reify's measured whole-process build p99 (~1230 s).
   chain_build_timeout_secs: 1800
   # How long a built chain's links stay reserved for its tip verify (s).

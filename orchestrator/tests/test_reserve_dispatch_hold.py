@@ -21,6 +21,8 @@ from unittest.mock import DEFAULT, AsyncMock, MagicMock
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _run_loop_board import Board, build_board_harness, fleet_dir_env, plain, run_driven, until
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.account_reserve import ReserveRefusal, ReserveState, WorkClass, WorkKind
@@ -41,6 +43,7 @@ from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, Starvati
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
+from orchestrator.module_charter import derive_modules
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.reserve_dispatch_hold import (
     QUERY_WARNING_INTERVAL_SECS,
@@ -49,6 +52,7 @@ from orchestrator.reserve_dispatch_hold import (
     reserve_hold,
     reserve_refusal,
 )
+from orchestrator.restored_hold import RestoredHoldKind
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore
@@ -117,7 +121,7 @@ class _Scene:
         }
 
 
-def _scene(tmp_path: Path, *, hold: bool) -> _Scene:
+def _scene(schedulers: Schedulers, tmp_path: Path, *, hold: bool) -> _Scene:
     """The scene in state B2; *hold* False hands the scheduler no reserve question (the control)."""
     now = datetime.now(UTC)
     accounts = tmp_path / 'accounts'
@@ -139,7 +143,7 @@ def _scene(tmp_path: Path, *, hold: bool) -> _Scene:
     overrides.set_override(root, 'P', pinned=True)
     events = EventStore(tmp_path / 'runs.db', 'run-1')
     tasks = [_task('L', 'low'), _task('S', 'low'), _task('W', 'low'), _task('P', 'low'), _task('H', 'high')]
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config, events,
         mcp_session=HermeticMcpSession(),
         wall_time_source=lambda: now,
@@ -147,7 +151,7 @@ def _scene(tmp_path: Path, *, hold: bool) -> _Scene:
         state_snapshot_path=tmp_path / 'scheduler_state.json',
         eligibility_clock_store=clock_store,
         callbacks=SchedulerCallbacks(allowance_reserve_refusal=gate.reserve_refusal if hold else None),
-    )
+    ))
     scheduler.finish_startup()
 
     async def get_tasks(**_: object) -> list[dict]:
@@ -162,12 +166,12 @@ def _scene(tmp_path: Path, *, hold: bool) -> _Scene:
 
 
 class TestC3AndC4AtTheScheduler:
-    async def test_c3_only_admitted_tasks_start_and_the_rest_are_counted(self, tmp_path: Path) -> None:
-        control = _scene(tmp_path / 'control', hold=False)
+    async def test_c3_only_admitted_tasks_start_and_the_rest_are_counted(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        control = _scene(schedulers, tmp_path / 'control', hold=False)
         await control.tick()
         assert 'S' in control.watchdog_pinned()
 
-        scene = _scene(tmp_path / 'held', hold=True)
+        scene = _scene(schedulers, tmp_path / 'held', hold=True)
         started, ticks = await scene.drain()
 
         assert set(started) == {'P', 'H'}
@@ -181,8 +185,8 @@ class TestC3AndC4AtTheScheduler:
         assert isinstance(last, ReserveHoldTick)
         assert [hold.task_id for hold in last.holds] == ['L', 'S', 'W']
 
-    async def test_c4_at_release_the_held_tasks_start_at_once(self, tmp_path: Path) -> None:
-        scene = _scene(tmp_path, hold=True)
+    async def test_c4_at_release_the_held_tasks_start_at_once(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scene = _scene(schedulers, tmp_path, hold=True)
         await scene.drain()
         holds_before = len(scene.holds())
 
@@ -193,8 +197,8 @@ class TestC3AndC4AtTheScheduler:
         assert len(scene.holds()) == holds_before
         assert scene.scheduler.last_tick_reserve_hold is None
 
-    async def test_a_held_task_whose_merge_landed_is_still_driven_to_done(self, tmp_path: Path) -> None:
-        scene = _scene(tmp_path, hold=True)
+    async def test_a_held_task_whose_merge_landed_is_still_driven_to_done(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scene = _scene(schedulers, tmp_path, hold=True)
         consulted: list[str] = []
 
         async def landed_outbox(tid: str) -> bool:
@@ -351,6 +355,53 @@ class TestTheRunLoop:
             assert not board.started('L')
 
             board.gates['H'].set()
+            loop.release()
+            await board.until(lambda: board.started('L'), 'L starts once the reserve releases')
+
+        await loop.drive_then_release(drive)
+
+    @pytest.mark.defect('followup:13821:12ad55d2af37f56b')
+    async def test_c5b_a_waiting_rejoin_task_put_back_keeps_its_restored_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch)
+        board = loop.board
+        recorded = board.scheduler.acquire_next
+        picked: list[str] = []
+
+        async def cap_once_l_is_picked(scope: DispatchScope = DispatchScope.ANY) -> TaskAssignment | None:
+            assignment = await recorded(scope)
+            if assignment is not None and assignment.task_id == 'L' and not picked:
+                picked.append('L')
+                cap_all_but_reserve(loop.gate)
+            return assignment
+
+        monkeypatch.setattr(board.scheduler, 'acquire_next', cap_once_l_is_picked)
+
+        async def drive() -> None:
+            scheduler = board.scheduler
+            acquisition = scheduler.restore_hold(
+                'L', derive_modules(['rejoin_L.py'], scheduler.config.lock_depth, task_id='L'),
+                reason='rejoin_stamp', kind=RestoredHoldKind.WAITING_FOR_START,
+                waiting_since=datetime(2026, 12, 1, tzinfo=UTC),
+            )
+            assert acquisition.contested == ()
+            restored = frozenset(acquisition.acquired)
+
+            board.file(plain('L', 'low'))
+            await board.until(lambda: bool(picked), 'the loop picks L')
+            await board.settle()
+
+            assert not board.started('L')
+            assert loop.status_of('L') == ['pending']
+            assert scheduler.lock_table.held_modules('L') == restored
+            record = scheduler.restored_hold('L')
+            assert record is not None
+            assert record.kind is RestoredHoldKind.WAITING_FOR_START
+            assert record.under_claim is None
+            assert 'L' not in scheduler.held_task_ids()
+            assert not scheduler.is_actively_held('L')
+
             loop.release()
             await board.until(lambda: board.started('L'), 'L starts once the reserve releases')
 

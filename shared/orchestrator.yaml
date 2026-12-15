@@ -44,8 +44,11 @@ test_command: "uv run --directory shared pytest tests/ --tb=short -q --timeout=3
 type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 
 # Per-module verify budget (task 3473). Before this, shared declared nothing
-# here and fell HARD through to the repo-root whole-fleet ceiling — see the
-# cascade note below.
+# here and fell HARD through to the repo-root whole-fleet ceiling.
+# The module-independent rules (per-command scope, cold cascade, retries, the
+# full gather, sizing, the ceiling floor, raise-together) are in
+# docs/module-verify-budgets.md (hoisted from this block's paragraphs (1a),
+# (3), (4a), (5) and (6) by task 5280); this block keeps what is shared's own.
 #
 # (1) MEASUREMENT PROVENANCE. W is an ARCHIVE figure since task 11824: the
 # worst GREEN run of the VERBATIM test_command above in the main checkout's
@@ -77,8 +80,8 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 # Runs 2-10 below ran under a REAL NINE-WAY GATHER — the eight other
 # registered module test_commands running concurrently, reproducing
 # verify.run_full_verification's asyncio.gather over module_configs.values()
-# — the standard paragraph (1a) below then set for a hand re-measure,
-# superseded for shared by (1)'s dry-run; run 1 predates the wave.
+# — the full gather docs/module-verify-budgets.md rule (d) asks of a hand
+# re-measure, superseded for shared by (1)'s dry-run; run 1 predates the wave.
 #
 #    141.81s wall / 129.51s pytest  architect run 1; rc=0, 4779p/14s/9d;
 #                                   loadavg  73.42 ->  81.93
@@ -120,165 +123,51 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 # at measurement time (worktree-local scratch, scrubbed at merge); this block
 # is the single durable home for the figures themselves.
 #
-# (1a) BE PRECISE ABOUT WHAT THAT GATHER IS. This paragraph is the full
-# statement; the other five module yamls this task closed carry a one-line
-# pointer here rather than a sixth copy of it. For shared itself it is HISTORY
-# of the superseded task-5131 sweep since task 11824: an archive W comes from
-# a production verify run, so no gather is reproduced by hand, and (1)'s
-# dry-run is shared's only re-measure. It stays the full statement for the
-# siblings whose W is still a hand sweep.
-#   CORRECTED IN PLACE (task 5131): this paragraph used to open "it is a
-#   LOWER BOUND on the production shape, not a reproduction of it", reasoning
-#   from "the six-way wave measured above". The superseded sweep's ten runs
-#   were no longer that six-way wave — runs 2-10 ran under a REAL NINE-WAY
-#   gather, the eight other registered module configs launched concurrently
-#   exactly as verify.run_full_verification's asyncio.gather does — so the
-#   sweep's W then reflected the full gather this paragraph calls for, rather
-#   than an extrapolation from a smaller one. The two mechanisms below still
-#   bound the residual gap to a true production run and are otherwise
-#   unaffected by this change.
-#
-# verify.run_full_verification asyncio.gathers over module_configs.values(),
-# which is NINE registered configs today — the six this task closed plus
-# scripts, tests/scripts, and the dominant `orchestrator` segment measured at
-# 1366.23s in task 3062 (a pre-cap, 2026-07-31 figure — task 4902 superseded
-# it with a heavier post-cap measurement; the current canonical figure is
-# tests/scripts/test_fallback_verify_config.py::MEASURED_FLEET_SEGMENT_SECS,
-# key 'orchestrator', not repeated here. A heavier segment only strengthens
-# the "materially heavier" argument below, never weakens it).
-#
-# Two mechanisms bound the residual gap to a true production run. NEITHER is
-# credited in the sizing — they are stated so a reader can see the gap is
-# bounded, not to justify a tighter number:
-#
-#   * verify_plan.derive_verify_plan scopes most verifies to the modules a
-#     change actually touches, so the all-nine gather is the exception (full
-#     verification) rather than the common case.
-#   * On the task and background roles the pytest leg is gated by the
-#     shared.verify_admission flock semaphore at verify_admission_task_slots,
-#     and shared.verify_admission._acquire takes that wait BEFORE the timeout
-#     clock starts. So the gather WIDTH is not the real pytest concurrency,
-#     and time spent queueing for a slot does not count against the budget
-#     below. (The merge role no-ops in acquire_task_slot and is not gated.)
-#       CORRECTED IN PLACE (task 5131): this bullet used to say
-#       "verify_admission_task_slots (default 1)".
-#       dark-factory-orchestrator.yaml raised that to 3 on 2026-09-03, so the
-#       mitigation this bullet credits is now three times weaker than the
-#       prose claims. Hypothesis, NOT established here: that widening may
-#       have contributed to esc-4502-1's starvation. Not measured; this
-#       corrects only the stale default-1 premise.
-#
-# For a sibling still sized from a hand sweep, what remains after those is what
-# the 2.6x multiple absorbs. That is an ASSUMPTION with an error bar, not a
-# measurement, and false infra_timeout on the honest green path is precisely
-# the defect these blocks exist to avoid — so if such a suite ever does time
-# out under a full nine-way gather, RE-MEASURE with all nine in flight rather
-# than assuming the multiple still covers it. Task 5131 is the worked example
-# of doing exactly that, and HISTORY for shared: its budget no longer rests on
-# the multiple (see (3)), and its re-measure is (1)'s dry-run.
+# (1a) THE FULL GATHER (docs/module-verify-budgets.md, rule (d)) is HISTORY for
+# shared: the task-5131 sweep's runs 2-10 ran a REAL nine-way gather, the
+# other registered module test_commands launched concurrently exactly as
+# verify.run_full_verification does, and since task 11824 W is a production
+# archive run, so no gather is reproduced by hand.
 #
 # (2) SIZING (task 11824). W is the archive figure of (1), the worst GREEN
 #     verbatim run on record, never the mean. The key declares the larger of
-#     the two gated floors (see (7)); at this W that is
+#     the two gated floors (rule (e)); at this W that is
 #     min_leg_budget_for_ceiling(W, ceiling), the CEILING FLOOR stated just above
 #     the key.
 #     HISTORY (task 5131 re-measurement): W = 296.88s, the WORST of the ten
 #     verbatim runs then on record; B ~= 2.6 x W = 771.9 -> rounded up to 800,
-#     the 2.6x-convention figure, until task 8402's CEILING FLOOR.
-# Max-not-mean is forced by recorded evidence, not preference:
-# scripts/orchestrator.yaml logs a ~3x spread (310.33s -> 914.61s) for a
-# BYTE-IDENTICAL command on a BYTE-IDENTICAL tree, which is host load at
-# measurement time rather than suite variance. Task 5131's sweep reproduced the
-# effect again — its ten runs in (1) span 141.81s -> 296.88s, ~2.09x. The
-# ten-run MEAN (225.41s) would derive only a 400s floor and round to ~600 at
-# 2.6x — the budget this module then had, and already below the family's
-# convention band (see (3)). The worst run, not the mean, is what makes this
-# a real raise rather than a relabelling.
+#     the 2.6x-convention figure, until task 8402's CEILING FLOOR. Those ten
+#     runs span 141.81s -> 296.88s, ~2.09x; their MEAN (225.41s) would have
+#     derived only a 400s floor and ~600 at 2.6x, the budget shared then had.
 #
-# (3) THE 2.6x MULTIPLE IS THIS FAMILY'S OWN CONVENTION, drawn from every
-# sibling that sizes a budget this way — not from any one of them by
-# coincidence. CORRECTED IN PLACE (task 5131): this paragraph used to cite
-# "tests/scripts' 600 ~= 2.6 x 233.50" as one of two anchor points for the
-# multiple. Task 4320 re-measured tests/scripts on 2026-08-22 and moved that
-# pair to 1000 / 397.47 (2.52x); the 233.50-based figure this paragraph went
-# on quoting had been stale since — a THIRD-copy drift of exactly the kind
-# this block exists to prevent, left uncorrected until this task touched the
-# paragraph. Family band as last recorded here (HISTORY: those keys have
-# been re-sized since, so read today's ratios from the keys themselves):
-# scripts 2400/930.59 = 2.58x, dashboard 1700/653.54 = 2.60x,
-# fused-memory 4500/1695.08 = 2.65x, escalation 1000/354.56 = 2.82x. shared's convention B/W = 800/296.88 = 2.69x sat inside
-# that band (as tests/scripts' 1000/397.47 = 2.52x did), against the then-
-# declared 600/296.88 = 2.02x — already the family's thinnest before task 5131,
-# and thinner still once W moved from 219.08 to 296.88. Task 8402's
-# CEILING FLOOR then lifted shared well ABOVE the band. Since task 8402
-# the gated floors, not the band, size the key below. The convention is a
-# sizing habit, not a gate; min_leg_budget_for_ceiling(W, ceiling) and min_budget(W)
-# are the gated floors (see (8) and the paragraph above the key).
-#
-# The claim that "600s is ... the absolute floor this task [3473] applies
-# underneath the arithmetic" is UNCHANGED as a statement about task 3473's
-# original policy for the six modules it closed, and this paragraph does not
-# revisit sampler's or cockpit's own budgets. What no longer holds is the
-# sentence that followed it, which was specific to shared: "For shared the
-# two agree: 2.6 x W rounds to exactly 600, so the floor is not doing the
-# work here." That coincidence is gone — shared's declared budget is now
-# derived from W (the larger gated floor, see (7)), not the ~600 that once
-# happened to satisfy both the floor and the multiple at once.
+# (3) HISTORY OF THE 2.6x CONVENTION (now a sizing habit, not a gate; rule
+# (e)). The family band as last recorded here: scripts 2400/930.59 = 2.58x,
+# dashboard 1700/653.54 = 2.60x, fused-memory 4500/1695.08 = 2.65x, escalation
+# 1000/354.56 = 2.82x, tests/scripts 1000/397.47 = 2.52x. shared's convention
+# B/W = 800/296.88 = 2.69x sat inside it, against the then-declared
+# 600/296.88 = 2.02x. Task 8402's CEILING FLOOR then lifted shared well ABOVE
+# the band; since then the gated floors, not the band, size the key below.
+# Read today's ratios from the keys themselves.
 #
 # (4) WHAT THIS ACTUALLY BUYS, stated plainly rather than oversold: a
 # narrowing from the repo-root warm ceiling
 # (dark-factory-orchestrator.yaml::verify_command_timeout_secs) to the budget
-# below, by their ratio. The ratios once quoted here (2.40x at 1500s, 4.5x at
-# 800s, 6x at 600s) were all against a 3600s ceiling and are superseded. It
-# does NOT make the suite faster and does not detect suite growth — see the GATED-BY
-# guard's own scope note. That gap is precisely why this re-measurement
-# needed to be a TASK (5131): the suite grew 3243 -> 4802 collected (+48%)
-# with no mechanism to notice, until esc-4502-1 surfaced it as a false
-# infra_timeout instead.
+# below, by their ratio. It does NOT make the suite faster and does not detect
+# suite growth — see the GATED-BY guard's own scope note. That gap is
+# precisely why this re-measurement needed to be a TASK (5131): the suite grew
+# 3243 -> 4802 collected (+48%) with no mechanism to notice, until esc-4502-1
+# surfaced it as a false infra_timeout instead.
 #
-# (4a) COUNT THE RETRIES — the wall-clock a hang really costs is a MULTIPLE of
-# the number below, not the number below. This paragraph is the full statement;
-# the other five module yamls this task closed carry their own arithmetic plus a
-# pointer here rather than a sixth copy of the mechanism.
+# (4a) A task-path hang costs up to (verify_timeout_retries + 1) x the budget
+# below (docs/module-verify-budgets.md, rule (c)).
 #
-# config.verify_timeout_retries defaults to 2 (orchestrator/src/orchestrator/
-# defaults.yaml) and dark-factory-orchestrator.yaml does NOT override it, and
-# verify.py's attempt loop re-runs a PURE TIMEOUT failure — it breaks only on
-# `attempt.passed or not attempt.pure_timeout_failure or retries >=
-# max_retries`. So on the TASK path a genuine hang burns up to 3 x the budget
-# below before it surfaces, not 1 x. Before task 3473's declaration it
-# burned up to 3 x 3600s = ~3 hours, not ~60 minutes.
+# (5) The budget bounds the TEST leg on its own (rule (a)).
 #
-# The narrowing RATIO of (4) is what the narrowing buys and is unaffected by
-# the multiplier — it divides out. The absolute
-# minutes are 3x larger than the budget alone suggests, and are written down
-# here because a block that promises to state things "plainly rather than
-# oversold" cannot quietly be 3x optimistic about the one number an operator
-# would act on.
-#
-# The MERGE-verify and background-sweep paths pass max_retries=0 explicitly,
-# so on those the bound is the budget below, once.
-#
-# (5) verify_command_timeout_secs is a PER-COMMAND budget, so this bounds the
-# TEST leg on its own — NOT test + lint + type summed. Each leg gets the whole
-# budget below.
-#
-# (6) verify_cold_command_timeout_secs is DELIBERATELY LEFT UNSET: shared has
-# no build step whose cold cost would justify a separate cold budget. Note what
-# that actually means, because the cascade is counter-intuitive and reads the
-# opposite way at a glance. Per verify._resolve_verify_timeout, an unset module
-# cold knob does NOT inherit the budget below — it falls through to
-# dark-factory-orchestrator.yaml::verify_cold_command_timeout_secs, and on a
-# MERGE-cold verify falls through first to
-# config.merge_verify_cold_command_timeout_secs (shipped by the
-# package-bundled orchestrator/src/orchestrator/defaults.yaml and not
-# overridden by the root yaml). A reader who assumes warm covers cold would
-# conclude this module is bounded by the budget below on a cold run when it
-# is bounded by those two cold keys. Gated by assertion (f) of the guard
-# named below.
+# (6) verify_cold_command_timeout_secs deliberately unset: a cold verify does
+# NOT inherit this warm value; see docs/module-verify-budgets.md, rule (b).
 #
 # (7) RAISE THEM TOGETHER. Whenever the re-measure of (1) moves W, raise BOTH
-# this value, to the larger of the two gated floors of (8),
+# this value, to the larger of the two gated floors (rule (e)),
 # max(min_leg_budget_for_ceiling(W, ceiling), min_budget(W)), and
 # MEASURED_MODULE_SUITE_WORST_SECS['shared'] in
 # tests/scripts/test_module_verify_budgets.py — never quietly widen one. That
@@ -329,29 +218,21 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 #     (b) A SEPARATE 646.13s GREEN run (mem0 956618f8, ticket
 #         tkt_0RT9WWEY36BA5BAEV5F2KRFXJV) recorded against this same
 #         escalation used a DIFFERENT, non-verbatim command — `-p no:xdist -o
-#         addopts=`, which blanks shared/pyproject.toml's own `-m 'not
-#         integration'` filter — so it is this module's own FALLBACK-PATH
-#         figure, the same shape tests/scripts/orchestrator.yaml already
-#         keeps separate from its sizing table, not a larger VERBATIM figure
-#         this block failed to use. KEPT OUT OF THE W TABLE FOR THAT REASON,
-#         but it is NOT unrelated to this budget: verify.py's ENV_TRANSIENT
-#         recovery path re-runs a timed-out test leg via `_serial_pytest_str`/
-#         `_run_or_skip_timed` under this SAME resolved
-#         verify_command_timeout_secs, and that rewrite also blanks the `-m
-#         'not integration'` filter — so the recovery leg is strictly LARGER
-#         than the verbatim command and genuinely shares this budget. Against
-#         800s, this one observed run left only 800/646.13 = ~1.24x
-#         headroom, on a host this block documents producing a ~2.1x
-#         run-to-run spread on the verbatim command alone (141.81s-296.88s
-#         across ten runs) — so the recovery leg could plausibly manufacture
-#         a false infra_timeout even though the verbatim leg had 2.69x
-#         (800/296.88). The raises of tasks 8402 and 11824 grow that
-#         headroom (the budget below over 646.13) as a side effect, not as
-#         a fix.
-#         Filed as a follow-up (tkt_0RTA9VTCQ7W92QZBK2QB94XJJN)
-#         rather than fixed here: treating 646.13s as a second sizing input,
-#         or giving the recovery path its own bound, is a design change
-#         beyond this task's re-measurement scope.
+#         addopts=`, which blanked shared/pyproject.toml's own marker filter —
+#         so it is KEPT OUT OF THE W TABLE. It once stood for verify.py's
+#         ENV_TRANSIENT recovery leg, which re-runs a timed-out test leg via
+#         `_serial_pytest_str` under this SAME verify_command_timeout_secs and
+#         then also blanked that filter. That premise is RETIRED (task 5280):
+#         since task 5079, verify_cmd.py::serial_pytest re-supplies the
+#         governing addopts minus the xdist tokens, so the recovery leg renders
+#         `cd shared && uv run pytest ... -p no:xdist -o 'addopts=-m ...not
+#         integration and not large and not host...' tests/`, the same test set
+#         as the verbatim command, run serially. A merge-role leg is serial too:
+#         verify.run_verification appends the `-n` cap only for slot-gated
+#         roles, and shared's addopts carry no `-n`. So W, a merge-role run, is
+#         already a serial run of the recovery leg's test set and covers it.
+#         The follow-up filed for this (tkt_0RTA9VTCQ7W92QZBK2QB94XJJN, task
+#         5136) is discharged by tasks 5079 and 5280; no budget change.
 #
 #   IT FIRED AGAIN (task 11824): the archive W of (1), 1060.15s, moved
 #   MEASURED_MODULE_SUITE_WORST_SECS['shared'] and the key below in one change.
@@ -359,14 +240,11 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 # (8) GATED BY tests/scripts/test_module_verify_budgets.py::
 # test_module_carries_its_own_measured_verify_budget[shared].
 #
-# CEILING FLOOR (task 8402; generalised by task 9396). This leg runs tests
-# holding the sweep ceiling, the longest anchored per-test ceiling they spell:
-# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
-# A budget below W + that ceiling kills the leg before a member's backstop
-# fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
-# is ~2W and this floor ~W + that ceiling, so this floor binds only while W
-# stays below about that ceiling; the key below declares the larger of the two,
-# which at today's W is this one. Gated by
+# CEILING FLOOR (task 8402; generalised by task 9396; rule (f)). This leg runs
+# tests holding the sweep ceiling,
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT,
+# the longest anchored per-test ceiling they spell; at today's W this floor is
+# the larger of the two. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 # Task 13236 raised this key with the sweep ceiling, 1800 -> 2340; the gate above owns W and the floor.
 verify_command_timeout_secs: 3500

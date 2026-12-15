@@ -118,7 +118,7 @@ class TestVocabulary:
     def test_measurement_stage_values(self):
         assert {s.value for s in MeasurementStage} == {
             'architect', 'judge', 'pairwise_judge', 'matcher', 'assessor',
-            'synthesizer', 'label_proposer', 'workflow',
+            'synthesizer', 'label_proposer', 'workflow', 'landed_test_adapter', 'landed_test_auditor',
         }
 
 

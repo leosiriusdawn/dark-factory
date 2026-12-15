@@ -76,6 +76,10 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/_amendment_delivery_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/_dispatch_base_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/_landing_git_scenarios.py': 'LandingRepo wraps the tmp_path git_repo fixture',
+    'orchestrator/tests/_lane_scene_reads.py': (
+        "landed_task_files reads only the repo root its caller passes, a lane scene's tmp_path repo"
+    ),
+    'orchestrator/tests/_task_verify_red_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_atomic_train_merge.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_branch_base.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_branch_stack.py': _SEEDS_ITS_OWN_REPO,
@@ -94,6 +98,9 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_harness_plan_step_rederive.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_harness_warm_lane_wiring.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_info_l0_router_boundary.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_landed_test_trees.py': (
+        'every history call runs in the blinded tree materialise_blinded_tree builds under tmp_path'
+    ),
     'orchestrator/tests/test_merge_chain_unstack.py': 'GitOps over a tmp_path repo',
     'orchestrator/tests/test_merge_gate_already_on_main.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_gates_descope_dispositions.py': (
@@ -142,6 +149,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_warm_lane_integration_gate.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_warm_lane_pool.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_warm_lane_resume_foreign_head.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_warm_lane_same_task_reuse.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_e2e.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_helpers.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_review_suggestion_deferral.py': _SEEDS_ITS_OWN_REPO,

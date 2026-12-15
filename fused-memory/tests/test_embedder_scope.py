@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
-import yaml
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
 from fused_memory.config.embedder_scope import EmbedderScopeConfig, ExcludedContainerPattern
@@ -21,7 +20,7 @@ from fused_memory.embedder.scope import (
     in_scope,
 )
 from fused_memory.embedder.width import ContainerFamily, Store
-from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME, configured_known_projects_map
+from fused_memory.models.scope import configured_known_projects_map
 
 ROOTED = 'alpha_proj'
 SECOND_ROOTED = 'test_rooted'
@@ -30,17 +29,16 @@ EXTRA = 'extra_proj'
 UNREGISTERED = 'stranger'
 
 
-def _project_root(parent: Path, dirname: str, project_id: str) -> Path:
-    root = parent / dirname
+def _project_root(parent: Path, project_id: str) -> Path:
+    root = parent / project_id
     root.mkdir()
-    (root / ORCHESTRATOR_CONFIG_NAME).write_text(yaml.safe_dump({'project_id': project_id}))
     return root
 
 
 @pytest.fixture
 def registry(tmp_path) -> ProjectRegistry:
-    rooted = _project_root(tmp_path, 'alpha-checkout', ROOTED)
-    second = _project_root(tmp_path, 'second-checkout', SECOND_ROOTED)
+    rooted = _project_root(tmp_path, ROOTED)
+    second = _project_root(tmp_path, SECOND_ROOTED)
     phantom = tmp_path / PHANTOM
     return ProjectRegistry(primary_root=str(rooted), extra_roots=(str(second), str(phantom)))
 
@@ -94,8 +92,8 @@ class FakeInventory:
 
 class TestProjectRegistry:
     def test_from_environment_projects_to_the_configured_known_projects_map(self, tmp_path, monkeypatch):
-        primary = _project_root(tmp_path, 'primary', ROOTED)
-        extra = _project_root(tmp_path, 'extra', SECOND_ROOTED)
+        primary = _project_root(tmp_path, ROOTED)
+        extra = _project_root(tmp_path, SECOND_ROOTED)
         monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f'{extra},{tmp_path / PHANTOM}')
         taskmaster = TaskmasterConfig(project_root=str(primary))
 

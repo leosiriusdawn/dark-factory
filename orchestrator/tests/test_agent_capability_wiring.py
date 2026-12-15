@@ -841,6 +841,7 @@ class TestInvokeArgvDeniesTheUncalledBuiltins:
 class TestInvokeForwardsClaudeMdSwitch:
     """TaskWorkflow._invoke forwards each role's claude_md_in_system_prompt decision (task 10454)."""
 
+    @pytest.mark.usefixtures('code_default_config')
     @pytest.mark.parametrize('role', _roles_invoke_dispatches())
     async def test_the_default_config_switches_no_role_on(
         self, role, config, git_ops, task_assignment,

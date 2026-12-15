@@ -16,7 +16,13 @@ from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     split_managed_metadata,
 )
-from fused_memory.memory_metadata import ParentHasChildrenError
+from fused_memory.content_amend_contract import (
+    is_removal_only,
+    parent_content_amend_refused,
+    redaction_adds_text,
+    removed_char_count,
+)
+from fused_memory.memory_metadata import DECLARED_LINK_KEYS, ParentHasChildrenError
 from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.reconciliation import (
@@ -106,7 +112,10 @@ def apply_metadata_delta(
 
     ``metadata_mode='replace'`` replaces the custom subset with exactly what
     *metadata_patch* supplies, PLUS any ``_FUSED_MEMORY_OWNED_METADATA_KEYS``
-    carried over from *existing_custom* — never the whole Qdrant payload.
+    or ``memory_metadata.DECLARED_LINK_KEYS`` carried over from
+    *existing_custom* — never the whole Qdrant payload. A note's declared
+    links are written only by ``stamp_declaration``, so no re-tag may drop
+    them by omission.
     The carry-through is what stops a routine re-tag from silently evicting
     the record from every category-scoped search (``category`` is a Qdrant
     payload filter, so losing it has no symptom at all); a *metadata_patch*
@@ -120,7 +129,7 @@ def apply_metadata_delta(
         # not be destroyable by omission.
         new_custom = {
             k: v for k, v in existing_custom.items()
-            if k in _FUSED_MEMORY_OWNED_METADATA_KEYS
+            if k in _FUSED_MEMORY_OWNED_METADATA_KEYS | DECLARED_LINK_KEYS
         }
     else:
         new_custom = dict(existing_custom)
@@ -128,6 +137,41 @@ def apply_metadata_delta(
     for key in metadata_delete_keys or ():
         new_custom.pop(key, None)
     return new_custom
+
+
+def _without_declared_links(
+    metadata_patch: dict | None, metadata_delete_keys: list[str] | None,
+) -> tuple[dict | None, list[str] | None, list[str]]:
+    """The patch and delete keys minus every declared-link key, and the sorted keys removed."""
+    ignored = sorted(
+        DECLARED_LINK_KEYS & (set(metadata_patch or ()) | set(metadata_delete_keys or ()))
+    )
+    if not ignored:
+        return metadata_patch, metadata_delete_keys, []
+    patch = {k: v for k, v in (metadata_patch or {}).items() if k not in DECLARED_LINK_KEYS}
+    delete_keys = [k for k in metadata_delete_keys or () if k not in DECLARED_LINK_KEYS]
+    return patch or None, delete_keys or None, ignored
+
+
+def _with_ignored_keys(result: dict[str, Any], ignored_keys: list[str]) -> dict[str, Any]:
+    return {**result, 'ignored_metadata_keys': ignored_keys} if ignored_keys else result
+
+
+def _log_parent_redaction(
+    memory_id: str,
+    children: DescendantScan,
+    *,
+    removed_chars: int,
+    agent_id: str | None,
+    reason: str | None,
+) -> None:
+    """The WARNING audit line for an admitted redaction of a record that has children."""
+    logger.warning(
+        'update_memory: redaction of parent memory %s cutting %d character(s), '
+        'with %s%d child record(s) %s, by agent %r: %s',
+        memory_id, removed_chars, 'at least ' if children.truncated else '',
+        len(children.ids), ', '.join(children.ids), agent_id, reason,
+    )
 
 
 class MemoryMutations:
@@ -749,6 +793,36 @@ class MemoryMutations:
                 label, project_id, storm['count'],
             )
 
+    async def _gate_content_amend(
+        self,
+        memory_id: str,
+        *,
+        project_id: str,
+        before: str,
+        after: str,
+        redaction: bool,
+        agent_id: str | None,
+        reason: str | None,
+    ) -> dict | None:
+        """Gate a content amend of *memory_id*: the refusal it earns, or None to let it land.
+
+        A redaction of a record that has children is admitted and audited.
+        """
+        if redaction and not is_removal_only(before, after):
+            return redaction_adds_text(memory_id)
+        children = await self.list_child_ids(memory_id, project_id=project_id)
+        if not (children.ids or children.truncated):
+            return None
+        if not redaction:
+            return parent_content_amend_refused(
+                memory_id, children.ids, truncated=children.truncated,
+            )
+        _log_parent_redaction(
+            memory_id, children, removed_chars=removed_char_count(before, after),
+            agent_id=agent_id, reason=reason,
+        )
+        return None
+
     async def update_memory(
         self,
         memory_id: str,
@@ -763,6 +837,7 @@ class MemoryMutations:
         causation_id: str | None = None,
         emit_event: bool = False,
         _source: str = 'mcp_tool',
+        redaction: bool = False,
     ) -> dict:
         """Amend a Mem0 record's content and/or patch its metadata IN PLACE.
 
@@ -819,7 +894,31 @@ class MemoryMutations:
         in this ship, because no concrete consumer needs it yet and an
         unexercised knob on the event channel is one more thing to get wrong.
         A content amend always emits, flag or not.
+
+        DECLARED LINKS are never written here. ``task_links``,
+        ``task_link_relations`` and ``file_links`` have one writer,
+        ``memory_metadata.stamp_declaration`` at add time, so they are removed
+        from *metadata_patch* and *metadata_delete_keys* before anything else
+        reads them, and named under ``ignored_metadata_keys`` in the result. A
+        call left with nothing to write returns ``status='unchanged'`` without
+        a backend write.
+
+        A PARENT'S TEXT IS FROZEN (task 7163). A content amend of a record
+        that has children is refused before validation and journaling, and the
+        refusal is RETURNED as ``ParentContentAmendRefused`` naming the
+        children and the supersede remedy, like ``MemoryNotFound``. Metadata-only
+        updates are unaffected. *redaction* is the one escape: content that only
+        cuts text out of the stored text (``RedactionAddsText`` otherwise, on
+        any record) lands even on a parent, logged at WARNING and journaled
+        with ``redaction`` and ``redaction_removed_chars`` and without the
+        ``content_before`` pre-image it removes. A redaction writes through
+        ``Mem0Backend.redact``, which also erases the record's prior texts
+        from mem0's history DB. Rationale: the "a parent's text is frozen"
+        addendum in ``plans/mem0-in-place-update-decision.md``.
         """
+        metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
+            metadata_patch, metadata_delete_keys,
+        )
         # Journal params: truncated copies for the audit row only. The full
         # values go to the backend — same convention as update_edge's fact.
         params: dict[str, Any] = {'memory_id': memory_id, 'metadata_mode': metadata_mode}
@@ -848,6 +947,21 @@ class MemoryMutations:
         existing = await get_memory_by_id(self._mem0, project_id=project_id, memory_id=memory_id)
         if existing is None:
             return memory_not_found('mem0', memory_id, project_id, nothing_was='updated')
+        if content is None and not metadata_patch and not metadata_delete_keys:
+            return _with_ignored_keys({
+                'status': 'unchanged',
+                'store': 'mem0',
+                'id': memory_id,
+                'content_amended': False,
+                'metadata_patched': False,
+            }, ignored_keys)
+        if content is not None:
+            refusal = await self._gate_content_amend(
+                memory_id, project_id=project_id, before=existing.get('content') or '',
+                after=content, redaction=redaction, agent_id=agent_id, reason=reason,
+            )
+            if refusal is not None:
+                return refusal
 
         # The FULL raw Qdrant payload — mem0-owned keys and custom provenance
         # keys alike. Copied so the arms below can compute a delta against it
@@ -939,7 +1053,17 @@ class MemoryMutations:
             # to diff against, which is exactly the forensic evidence a
             # silent-rewrite alarm exists to make reachable. Truncated at 200
             # like `content`, same convention update_edge uses for `fact`.
-            params['content_before'] = (existing.get('content') or '')[:200]
+            # A redaction is the exception: its pre-image is the secret being
+            # removed, and params is also the backend row payload. It journals
+            # the scale of the cut instead, which carries none of the text,
+            # and Mem0Backend.redact erases the prior texts from mem0's history DB.
+            if redaction:
+                params['redaction'] = True
+                params['redaction_removed_chars'] = removed_char_count(
+                    existing.get('content') or '', content,
+                )
+            else:
+                params['content_before'] = (existing.get('content') or '')[:200]
 
         async with self._journaled_op(
             'update_memory', params, source=_source, project_id=project_id,
@@ -957,6 +1081,7 @@ class MemoryMutations:
                 # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
                 # mem0-owned keys are deliberately NOT forwarded because mem0
                 # restores or recomputes each of them itself.
+                write = self._mem0.redact if redaction else self._mem0.update
                 result_data = await journaled_backend_call(
                     self._write_journal,
                     write_op_id=op.write_op_id,
@@ -964,9 +1089,7 @@ class MemoryMutations:
                     backend='mem0',
                     operation='update_memory',
                     payload=params,
-                    coro=self._mem0.update(
-                        memory_id, content, scope, metadata=new_custom,
-                    ),
+                    coro=write(memory_id, content, scope, metadata=new_custom),
                 )
                 result: dict[str, Any] = {
                     'status': 'updated',
@@ -1079,6 +1202,7 @@ class MemoryMutations:
                     'content_amended': False,
                     'metadata_patched': True,
                 }
+            result = _with_ignored_keys(result, ignored_keys)
             op.result_summary = result
 
         # Event on the content arm always; on a metadata-only route only when a

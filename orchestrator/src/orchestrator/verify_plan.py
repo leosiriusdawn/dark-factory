@@ -40,9 +40,11 @@ from orchestrator.verify_cmd import (
     describe_dropped_clauses,
     has_unpreserved_chain_clauses,
     keyword_truncation_end,
+    names_a_config_file,
     parse_config_command,
     promote_cwd_to_project,
     render,
+    retargetable_pytest_parse,
     scope_to,
     split_chain_tail,
     strip_cwd,
@@ -306,6 +308,36 @@ class PlannedRun:
         return replace(self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=())
 
 
+_PYTEST_REASON_PREFIX = 'pytest:'
+
+
+@dataclass(frozen=True)
+class PytestSlotRewrite:
+    """How the execution layer rewrote a pytest slot after the decision: to its
+    full suite when it names no targets, else FILE_SCOPED to exactly them."""
+
+    reason: str
+    scoped_targets: tuple[str, ...] = ()
+    kept_by: tuple[tuple[str, SelectionReason], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.reason.startswith(_PYTEST_REASON_PREFIX):
+            raise ValueError(
+                f'a pytest-slot rewrite reason must start with {_PYTEST_REASON_PREFIX!r}: reason={self.reason!r}',
+            )
+        stray = sorted({target for target, _ in self.kept_by} - set(self.scoped_targets))
+        if stray:
+            raise ValueError(f'every kept_by key must be a scoped target: stray={stray!r}')
+
+    def applied_to(self, run: PlannedRun) -> PlannedRun:
+        if not self.scoped_targets:
+            return run.widened_to_full_suite(self.reason)
+        return replace(
+            run, scope_kind=ScopeKind.FILE_SCOPED, reason=self.reason,
+            scoped_targets=self.scoped_targets, kept_by=self.kept_by,
+        )
+
+
 @dataclass(frozen=True)
 class ScreenNote:
     """A task-role merge screen check that could not run: a note, never a failure.
@@ -452,14 +484,19 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     commands; ``verify._scope_to_keyword`` is this function rendered to a
     string.
 
-    Within the matched segment, *raw* is ALWAYS truncated to everything up to
-    and including the first occurrence of *keyword* before being (re-)parsed,
-    regardless of whether the untruncated segment would itself have parsed as
-    one structured command. Any flags trailing the target are therefore
-    dropped: a value-taking flag after the target (e.g. ``'ruff check src/
+    A pytest command that ``verify_cmd.py::retargetable_pytest_parse``
+    accepts is scoped WHOLE: its targets are replaced and every flag is kept,
+    so a module's ``-n auto --dist loadgroup`` reaches each of its scoped runs
+    (task 14032), and every pytest consumer of this function inherits that.
+    The flake-confirm isolation re-run deliberately does not call it: see
+    :func:`scope_truncated_to_keyword`.
+    Everything else — the ruff and pyright slots, chains, OPAQUE commands and
+    the pytest commands that function refuses — is truncated within the
+    matched segment to everything up to and including the first occurrence of
+    *keyword* before being (re-)parsed, dropping any flags trailing the
+    target: a value-taking flag after the target (e.g. ``'ruff check src/
     --select E'``) would otherwise have its value misread as an extra target
-    by ``scope_to``, so truncating first — not scoping the whole parsed
-    command — is what keeps this safe as well as byte-identical.
+    by ``scope_to``.
 
     A trailing ``&&``-chained clause is decided by the gate, not by that
     truncation. A SIBLING CHECKER (a different tool, no ``cd`` sequencing —
@@ -509,6 +546,21 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     argv-equivalent, not guaranteed byte-identical, to the original string
     (e.g. a ``--directory`` flag renders back as a leading ``cd``).
     """
+    whole = retargetable_pytest_parse(raw) if keyword == 'pytest' else None
+    if whole is not None:
+        return strip_cwd(promote_cwd_to_project(scope_to(whole, files)))
+    return scope_truncated_to_keyword(raw, keyword, files)
+
+
+def scope_truncated_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyCmd:
+    """Scope *raw* to *files* after truncating it at *keyword*, for every command.
+
+    :func:`scope_prefix_to_keyword` without its whole-parse pytest branch: the
+    flags trailing *keyword* are dropped even for a retargetable pytest
+    command. That function's docstring holds the truncation and chain rules.
+    Its one direct pytest caller is the flake-confirm isolation re-run
+    (``verify.py::_isolation_scope_str``), whose docstring says why.
+    """
     parsed = parse_config_command(raw)
     unscoped = parsed if parsed.raw is not None else VerifyCmd(tool=parsed.tool, raw=raw)
 
@@ -536,13 +588,6 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     if not tail:
         return scoped
     return VerifyCmd(tool=scoped.tool, raw=f'{render(scoped)} {tail}')
-
-
-def _names_a_config_file(flag: str) -> bool:
-    """True for an explicit ``-c``/``--config-file`` in any spelling, which overrides pytest's walk."""
-    if flag == '--config-file' or flag.startswith('--config-file='):
-        return True
-    return flag.startswith('-c') and not flag.startswith('--')
 
 
 def escapes_reader_root(path: str) -> bool:
@@ -608,7 +653,7 @@ def pytest_config_path_for_command(
     """
     if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
         return None
-    if any(_names_a_config_file(flag) for flag in cmd.base_flags):
+    if any(names_a_config_file(flag) for flag in cmd.base_flags):
         return None
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
     paths = _resolved_target_paths(cmd)
@@ -1454,7 +1499,7 @@ def _derive_fallback_runs(
     over-fire above is structurally impossible. It rewrites the ``ModuleConfig``
     that is about to run (this branch executes the config, not the plan — see
     the paragraph below), and ``verify._executed_fallback_plan``'s
-    ``pytest_reason`` keyword reconciles the record to match, so what a
+    ``pytest_rewrite`` keyword reconciles the record to match, so what a
     consumer of ``VerifyResult.plan`` sees is FULL_SUITE even though this
     function decided FILE_SCOPED.
 
@@ -2251,7 +2296,7 @@ def executed_module_prefixes(plan: VerifyPlan) -> frozenset[str]:
 _LEG_BY_REASON_PREFIX: tuple[tuple[str, Leg], ...] = (
     ('lint:', Leg.LINT),
     ('pyright:', Leg.TYPE),
-    ('pytest:', Leg.TEST),
+    (_PYTEST_REASON_PREFIX, Leg.TEST),
 )
 
 

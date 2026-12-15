@@ -398,6 +398,24 @@ one more full merge verify before the workflow's handling sees the failure. R5 a
 - A graceful-shutdown outcome is never in `REJOIN_ON` and is left alone (the defect noted on task 7277
   on 2026-11-14).
 
+*Amendment 2026-12-13 (Leo's ruling, task 13822).* A red-verify rejoin is repaired before it is
+resubmitted. The stamp records the failure's typed identity (`RejoinStamp.verify_failure`: category,
+cause hint, disposition). The started workflow's first merge attempt hands the recorded failure to the
+one blocked-outcome handling the live path uses (`workflow.py::TaskWorkflow._handle_blocked_merge_outcome`),
+so the steward gets the same L0, review file and `merge_blocked` event, before any request is
+submitted. After the repair the merge phase resubmits as the live loop does. A content conflict and a
+needed rebase (stored as `content_conflict`) enter the merge phase directly
+(`merge_rejoin.py::merge_entry`). The work-present check compares patch content
+(`git_ops.py::GitOps.head_carries_changes_of`), so the start-time rebase onto a moved main no longer
+reads as missing work. That is safe because the stamp is consumed fail-closed before any path is
+chosen (task 10216), so a stamp a start reads has never been acted on. The fall-through causes as built
+are `no_plan`, `plan_has_no_files`, `tip_unrecorded`, `work_missing` and `work_unreadable` (git could
+not answer whether HEAD carries the tip). The event's steps are
+`stamped`, `entered_merge_phase`, `repair_then_merge` and `fell_through`. A started task closes its
+rejoin-wait L1 (`rejoin_wait.py::close_wait_alarms`) once its stamp consume lands. For red verify
+only, this supersedes "No outcome is serialized into the stamp and no new failure-handling entry
+point is extracted".
+
 **D19. The file hold survives the rejoin; this is a contract with task 10093.** Leo's standing rule: a
 lock is never released before its holder's merge lands. Leaf B requires, and decompose verifies against
 10093 as landed:

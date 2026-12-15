@@ -65,8 +65,7 @@ from shared.project_layout import (
 )
 from shared.routing_exp2_metadata import ARM_KEY_METADATA_KEY, COMPLEXITY_HINT_METADATA_KEY
 from shared.routing_split import split_bucket
-from shared.sqlite_readonly import connect_readonly
-from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
+from shared.tasks_db_readonly import TaskDbUnreadable, connect_readonly, connect_ro
 from split_resampling import null_cuts, permuted_arms
 from systemd_unit_environment import (
     SystemdUnanswered,

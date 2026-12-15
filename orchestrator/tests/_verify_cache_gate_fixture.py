@@ -47,7 +47,6 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import (
-    FusedMemoryConfig,
     GitConfig,
     LaneCommand,
     ModuleConfig,
@@ -282,19 +281,30 @@ class GateWorkspace:
     code: str
 
     @classmethod
-    async def build(cls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace:
-        repo, control, markers = tmp_path / 'repo', tmp_path / 'control.txt', tmp_path / 'markers.txt'
+    async def build(cls, root: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace:
+        cls.seed(root)
+        return await cls.attach(root, monkeypatch)
+
+    @staticmethod
+    def seed(root: Path) -> None:
+        """Put the workspace on disk under *root*: its control file, repo and pinned interpreter."""
+        control = root / 'control.txt'
         control.write_text(_GREEN)
-        build_repo(repo, gate_seed(control))
-        pin_interpreter(repo, INTERPRETER)
-        use_real_legs(tmp_path, monkeypatch, markers)
+        build_repo(root / 'repo', gate_seed(control))
+        pin_interpreter(root / 'repo', INTERPRETER)
+
+    @classmethod
+    async def attach(cls, root: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace:
+        """The workspace seeded under *root*, its real legs and config env set through *monkeypatch*."""
+        repo, markers = root / 'repo', root / 'markers.txt'
+        use_real_legs(root, monkeypatch, markers)
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(repo))
         monkeypatch.setenv('ORCH_CONFIG_PATH', str(repo / ROOT_CONFIG))
         loaded = load_config(repo / ROOT_CONFIG)
         assert set(loaded.module_configs_or_empty) == {*KEYED_MODULES, NEVER_MODULE}, loaded.module_configs_or_empty
         return cls(
-            repo, markers, control, loaded, Registry(registry_db_path(repo)),
-            EventStore(tmp_path / 'runs.db', run_id='r'), await gate_code(),
+            repo, markers, root / 'control.txt', loaded, Registry(registry_db_path(repo)),
+            EventStore(root / 'runs.db', run_id='r'), await gate_code(),
         )
 
     @property
@@ -323,7 +333,7 @@ class GateWorkspace:
     def add_remote_host(self, *, interpreter: str = INTERPRETER, modes: VerifyCacheConfig = _HOST_OFF) -> RemoteHost:
         """Create host R: a second checkout of the repo, outside it, running under *interpreter* and
         verifying under the loaded config with its own host *modes*. A workspace has room for one."""
-        checkout = self.repo.parent / 'remote'
+        checkout = self.repo.parent / 'remote' / self.repo.name
         workspace_git(self.repo, 'worktree', 'add', '-q', '--detach', str(checkout))
         pin_interpreter(checkout, interpreter)
         return RemoteHost(checkout, modes, self.loaded.model_copy(update={'project_root': checkout}))
@@ -455,8 +465,6 @@ class GateWorkspace:
         return await entries_for(self.registry, result)
 
 
-#: The project a lane pass files its flake-ledger rows under.
-_LANE_PROJECT_ID = 'verify_cache_gate'
 #: Above every audit row's timeout, so only the merge-landed trigger arms a pass.
 _LANE_POLL_OUT_OF_REACH_SECS = 3600.0
 
@@ -495,7 +503,6 @@ class GateLane:
                 offline_lane_legacy_numeric_enabled=False, offline_lane_commands=[audit_lane_command()],
                 offline_lane_poll_interval_secs=_LANE_POLL_OUT_OF_REACH_SECS,
             ),
-            fused_memory=FusedMemoryConfig(project_id=_LANE_PROJECT_ID),
         )
         client, queue, clock = FakeLedgerClient([]), EscalationQueue(scratch / 'escalations'), Clock()
         worker = OfflineLaneWorker(

@@ -16,7 +16,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from escalation.queue import EscalationQueue
 
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_exception_backstop import block_repeated_slot_failure
 from orchestrator.slot_lease import SlotLease

@@ -825,6 +825,7 @@ def _make(
     main_sha: str = 'mainsha123',
     landing_citation: str | None = 'citationsha123',
     landing_effect_present: bool = True,
+    steward_factory: type | None = None,
 ) -> _Fixture:
     """A workflow wired to git stubs for the already-merged recovery guards.
 
@@ -893,6 +894,7 @@ def _make(
         scheduler=scheduler,
         briefing=MagicMock(),
         mcp=MagicMock(),
+        steward_factory=steward_factory,
     )
 
     worktree.mkdir(parents=True, exist_ok=True)
@@ -1134,6 +1136,7 @@ class AgentStub:
         # Last env_overrides seen per role — set by invoke_agent before dispatch.
         self.env_overrides_by_role: dict[str, dict[str, str] | None] = {}
         self.sandbox_extras_by_role: dict[str, list[str] | None] = {}
+        self.canon_root_by_role: dict[str, str] = {}
         self._impl_iteration = 0
         # Sequence of verify results to return (pops from front)
         self._verify_results = list(verify_results or [VerifyResult(
@@ -1171,17 +1174,20 @@ class AgentStub:
         env_overrides: dict[str, str] | None = None,
         spawn_env: dict[str, str] | None = None,
         startup_grace_secs: float = 120.0,
+        server_error_startup_grace_secs: float | None = None,
         working_idle_secs: float | None = None,
         absolute_cap_secs: float | None = None,
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
+        canon_root: str = '',
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)
         self.calls.append(role)
         self.env_overrides_by_role[role] = env_overrides
         self.sandbox_extras_by_role[role] = sandbox_extras
+        self.canon_root_by_role[role] = canon_root
 
         if role == 'architect':
             return await self._architect(cwd)
@@ -1532,10 +1538,11 @@ def _make_git_ops(git_repo: Path, **kwargs) -> GitOps:
     )
 
 
-async def _make_transcript_workflow(config, git_ops, task_assignment):
+async def _make_transcript_workflow(config, git_ops, task_assignment, *, event_store=None):
     """Build a probe TaskWorkflow over a REAL worktree, with ``_config_dir``
     set manually (driving ``_invoke`` directly skips ``run()``'s setup where
-    ``_config_dir`` is normally created).
+    ``_config_dir`` is normally created). *event_store* is forwarded to the
+    constructor.
 
     Named ``_make_transcript_workflow`` rather than the bare ``_make_workflow``
     for the same reason Group B's ``_make_warmlane_workflow`` was: that bare
@@ -1552,6 +1559,7 @@ async def _make_transcript_workflow(config, git_ops, task_assignment):
         scheduler=FakeScheduler(),  # type: ignore[arg-type]
         briefing=FakeBriefing(),  # type: ignore[arg-type]
         mcp=FakeMcp(),  # type: ignore[arg-type]
+        event_store=event_store,
     )
     workflow.artifacts = None
     workflow._config_dir = TaskConfigDir(task_assignment.task_id, base_dir=cwd / '.task')

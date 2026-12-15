@@ -1,0 +1,42 @@
+{
+  "task_id": "3235",
+  "reason": "Review amendments to the task-3235 phantom finalize-head detector: observe() carries an unassessable request forward instead of ending its episode (one escalation per episode, not per registry flap), _worktree_registry raises CheckoutRootError naming a gitfile with no main-checkout registry behind it, and one heartbeat-level regression test drives the flap through the established _maybe_log_queue_heartbeat seam. Net-additive guards, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py",
+      "baseline": 33,
+      "current": 35
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py::PhantomHeadMonitor::observe",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py::_worktree_registry",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_phantom_finalize_head.py",
+      "baseline": 15,
+      "current": 16
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6483,
+      "current": 6485
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6068,
+      "current": 6069
+    }
+  ]
+}

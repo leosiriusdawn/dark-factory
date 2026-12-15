@@ -133,7 +133,9 @@ async def invoke_agent(
     *,
     setting_sources: list[str] | None = None,
     claude_md_in_system_prompt: bool = False,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner = run_cli_subprocess,
+    canon_root: str = '',
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
 
@@ -169,6 +171,9 @@ async def invoke_agent(
     *working_idle_secs* / *absolute_cap_secs*, when BOTH set (claude backend
     only), extend the working-regime watchdog past *timeout_seconds* while
     the transcript keeps advancing. Default ``None`` for both → no extension.
+    *server_error_startup_grace_secs* (claude backend only) extends the
+    pre-turn-1 bound for a proven-started session; see
+    ``shared.cli_invoke.TranscriptWatch``.
     *prices*, when set (codex/gemini/zcode/mimo backends only — claude reports native
     cost), is forwarded to the parser's cost estimator in place of the
     packaged default price table; see ``_estimate_cost``.
@@ -176,6 +181,9 @@ async def invoke_agent(
     sandbox (see ``codex_exec_argv``).
     *runner* spawns every backend's CLI; tests inject one in place of
     ``run_cli_subprocess``.
+    *canon_root*, when set, is the canonical build path a sandboxed session
+    sees its worktree at (``build_canon.root``, PRD C8); an unsandboxed
+    launch ignores it.
     """
     if backend == 'claude':
         return await _invoke_claude_with_sandbox(
@@ -199,7 +207,9 @@ async def invoke_agent(
             resume_prior_total_cost_usd=resume_prior_total_cost_usd,
             setting_sources=setting_sources,
             claude_md_in_system_prompt=claude_md_in_system_prompt,
+            server_error_startup_grace_secs=server_error_startup_grace_secs,
             runner=runner,
+            canon_root=canon_root,
         )
     elif backend == 'codex':
         return await _invoke_codex(
@@ -211,6 +221,7 @@ async def invoke_agent(
             max_turns=max_turns,
             allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
             runner=runner,
+            canon_root=canon_root,
         )
     elif backend == 'gemini':
         return await _invoke_gemini(
@@ -220,6 +231,7 @@ async def invoke_agent(
             effort=effort,
             timeout_seconds=timeout_seconds, prices=prices,
             runner=runner,
+            canon_root=canon_root,
         )
     elif backend == 'pi':
         return await _invoke_pi(
@@ -232,6 +244,7 @@ async def invoke_agent(
             session_id=session_id, timeout_seconds=timeout_seconds,
             env_overrides=env_overrides, prices=prices,
             runner=runner,
+            canon_root=canon_root,
         )
     elif backend == 'zcode':
         return await _invoke_zcode(
@@ -242,6 +255,7 @@ async def invoke_agent(
             sandbox_extras=sandbox_extras, effort=effort,
             timeout_seconds=timeout_seconds, env_overrides=env_overrides, prices=prices,
             runner=runner,
+            canon_root=canon_root,
         )
     elif backend == 'mimo':
         return await _invoke_mimo(
@@ -252,6 +266,7 @@ async def invoke_agent(
             sandbox_extras=sandbox_extras, effort=effort,
             timeout_seconds=timeout_seconds, env_overrides=env_overrides, prices=prices,
             runner=runner,
+            canon_root=canon_root,
         )
     else:
         raise ValueError(f'Unknown backend: {backend!r}')
@@ -261,6 +276,8 @@ def _sandbox_wrap(
     cwd: Path,
     sandbox_modules: list[str] | None,
     sandbox_extras: list[str] | None,
+    *,
+    canon_root: str,
 ) -> ArgvWrapper | None:
     """The argv wrap a requested sandbox applies, or None when none is requested."""
     if sandbox_modules is None:
@@ -268,7 +285,7 @@ def _sandbox_wrap(
     from orchestrator.agents.sandbox_dispatch import wrap_command
 
     def wrap(cmd: list[str]) -> list[str]:
-        return wrap_command(cmd, cwd, sandbox_modules, writable_extras=sandbox_extras)
+        return wrap_command(cmd, cwd, sandbox_modules, writable_extras=sandbox_extras, canon_root=canon_root)
     return wrap
 
 
@@ -285,9 +302,11 @@ def _sandbox_spawn(
     cwd: Path,
     sandbox_modules: list[str] | None,
     sandbox_extras: list[str] | None,
+    *,
+    canon_root: str,
 ) -> tuple[list[str], dict[str, str]]:
     """The argv and env every backend spawns: a requested sandbox wraps *cmd* and turns rerere off."""
-    wrap = _sandbox_wrap(cwd, sandbox_modules, sandbox_extras)
+    wrap = _sandbox_wrap(cwd, sandbox_modules, sandbox_extras, canon_root=canon_root)
     return (wrap(cmd) if wrap is not None else cmd), _sandbox_env(env, sandbox_modules)
 
 
@@ -342,7 +361,9 @@ async def _invoke_claude_with_sandbox(
     *,
     setting_sources: list[str] | None = None,
     claude_md_in_system_prompt: bool = False,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner,
+    canon_root: str = '',
 ) -> AgentResult:
     """Invoke Claude Code CLI with optional bwrap sandboxing.
 
@@ -425,13 +446,14 @@ async def _invoke_claude_with_sandbox(
                     model=model,
                     timeout_seconds=timeout_seconds,
                     stdin_data=stdin_data,
-                    wrap_argv=_sandbox_wrap(cwd, sandbox_modules, sandbox_extras),
+                    wrap_argv=_sandbox_wrap(cwd, sandbox_modules, sandbox_extras, canon_root=canon_root),
                     transcript=TranscriptWatch(
                         session_id=(resume_session_id or session_id),
                         config_dir=config_dir,
                         startup_grace_secs=startup_grace_secs,
                         working_idle_secs=working_idle_secs,
                         absolute_cap_secs=absolute_cap_secs,
+                        server_error_startup_grace_secs=server_error_startup_grace_secs,
                     ),
                 )
                 agent_result = parse_claude_output(
@@ -467,6 +489,7 @@ async def _invoke_claude_with_sandbox(
         strict_mcp_config=strict_mcp_config,
         resume_prior_total_cost_usd=resume_prior_total_cost_usd,
         setting_sources=setting_sources,
+        server_error_startup_grace_secs=server_error_startup_grace_secs,
         runner=runner,
     )
 
@@ -603,6 +626,7 @@ async def _invoke_codex(
     disallowed_tools: list[str] | None = None,
     *,
     runner: CliRunner,
+    canon_root: str = '',
 ) -> AgentResult:
     """Invoke OpenAI Codex CLI.
 
@@ -649,7 +673,7 @@ async def _invoke_codex(
 
     cmd, env = _sandbox_spawn(
         cmd, agent_subprocess_env(os.environ, credentials=CODEX_CREDENTIAL_VARS),
-        cwd, sandbox_modules, sandbox_extras,
+        cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
     )
 
     result = await runner(
@@ -854,6 +878,7 @@ async def _invoke_gemini(
     prices: dict[str, Any] | None = None,
     *,
     runner: CliRunner,
+    canon_root: str = '',
 ) -> AgentResult:
     """Invoke Google Gemini CLI."""
     temp_files: list[Path] = []
@@ -874,7 +899,7 @@ async def _invoke_gemini(
 
         cmd, env = _sandbox_spawn(
             cmd, agent_subprocess_env(os.environ, credentials=GEMINI_CREDENTIAL_VARS),
-            cwd, sandbox_modules, sandbox_extras,
+            cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
         )
 
         result = await runner(
@@ -1241,6 +1266,7 @@ async def _invoke_pi(
     prices: dict[str, Any] | None = None,
     *,
     runner: CliRunner,
+    canon_root: str = '',
 ) -> AgentResult:
     """Invoke the pi coding agent CLI (@earendil-works/pi-coding-agent).
 
@@ -1348,7 +1374,7 @@ async def _invoke_pi(
         if env_overrides:
             env.update(env_overrides)
 
-        cmd, env = _sandbox_spawn(cmd, env, cwd, sandbox_modules, sandbox_extras)
+        cmd, env = _sandbox_spawn(cmd, env, cwd, sandbox_modules, sandbox_extras, canon_root=canon_root)
         _warn_if_argv_near_arg_max(cmd)
 
         result = await runner(
@@ -1452,6 +1478,7 @@ async def _invoke_zcode(
     prices: dict[str, Any] | None,
     *,
     runner: CliRunner,
+    canon_root: str = '',
 ) -> AgentResult:
     """Invoke the ZCode CLI in a private run home; the wall clock is its only bound."""
     endpoint = ZCodeEndpoint.from_env_overrides(env_overrides)
@@ -1474,7 +1501,7 @@ async def _invoke_zcode(
         cmd, env = _sandbox_spawn(
             zcode_argv(prompt, home, disallowed_tools),
             zcode_spawn_env(base_env, home),
-            cwd, sandbox_modules, [*(sandbox_extras or []), str(home.root)],
+            cwd, sandbox_modules, [*(sandbox_extras or []), str(home.root)], canon_root=canon_root,
         )
         result = await runner(
             cmd, cwd, env, backend='zcode', model=model, timeout_seconds=timeout_seconds,
@@ -1510,6 +1537,7 @@ async def _invoke_mimo(
     prices: dict[str, Any] | None,
     *,
     runner: CliRunner,
+    canon_root: str = '',
 ) -> AgentResult:
     """Run one ``mimo run`` in a private MIMOCODE_HOME, then read its usage from that home's session store."""
     endpoint = MimoEndpoint.from_env_overrides(env_overrides)
@@ -1536,7 +1564,7 @@ async def _invoke_mimo(
         extras = [*(sandbox_extras or []), str(home.root)]
 
         async def spawn(argv: list[str], timeout: float, stdin: bytes = b'') -> SubprocessResult:
-            cmd, wrapped_env = _sandbox_spawn(argv, env, cwd, sandbox_modules, extras)
+            cmd, wrapped_env = _sandbox_spawn(argv, env, cwd, sandbox_modules, extras, canon_root=canon_root)
             return await runner(
                 cmd, cwd, wrapped_env, backend='mimo', model=model, timeout_seconds=timeout,
                 stdin_data=stdin, transcript=None,

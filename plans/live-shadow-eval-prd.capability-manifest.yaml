@@ -359,6 +359,7 @@ tasks:
       pattern: orphaned_by_restart
       paths:
       - orchestrator/src/orchestrator/shadow_eval.py
+      - orchestrator/src/orchestrator/shadow_run_contract.py
       expect: present
   - name: cost-ratio-guard-does-not-compare-unlike-bases
     binding: FAIL-shaped as originally specified, resolved in ε1 — cost_ratio_ceiling

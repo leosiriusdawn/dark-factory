@@ -88,6 +88,7 @@ _COLD_START = {
     'pin_reservations': {},
     'effective_priorities': {},
     'pin_queue': [],
+    'start_first_queue': [],
     'overrides': {},
     'current_holders': {},
     'held_by_task': {},

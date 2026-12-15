@@ -823,6 +823,14 @@ def test_b38_a_report_ruled_after_filing_is_withdrawn_and_its_fix_then_gate_canc
         REF,
         operator_acceptance_event(REF),
     )
+    cancel_reasons = [
+        arguments['cancel_reason'] for name, arguments in gated.fake.calls[sent_before:]
+        if name == 'set_task_status'
+    ]
+    assert len(cancel_reasons) == 2
+    for reason in cancel_reasons:
+        assert reason['kind'] == 'moot'
+        assert REF in reason['note']
     _assert_withdrawn_and_cancelled(gated)
     assert report.converged == (REF,)
     carrier = carrier_for(REF, project_id=PROJECT, task_id=fix['id'], gated=True)

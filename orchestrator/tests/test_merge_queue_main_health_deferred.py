@@ -66,6 +66,8 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.verify import _PROBE_CACHE, VerifyResult
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def reset_probe_cache():

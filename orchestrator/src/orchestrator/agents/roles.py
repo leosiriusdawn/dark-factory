@@ -45,6 +45,7 @@ from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_R
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
+from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
 from orchestrator.routing import RoleDefaults
@@ -450,6 +451,11 @@ _MEMORY_TOOLS = [
 # attack surface narrow.
 _NO_TASK_STATUS_WRITE = ['mcp__fused-memory__set_task_status']
 
+# A defect's proof and ruling are recorded only by the orchestrator workflow and
+# non-dispatched writers (plans/defect-tests-prd.md decision 7), so every role,
+# steward included, is denied this.
+_NO_DEFECT_OUTCOME_WRITE = ['mcp__fused-memory__' + RECORD_DEFECT_OUTCOME_TOOL]
+
 # --- Verdict-tools stdio server (PRD task β, task 2482) ---
 # The server registers exactly one submit_* tool per --verdict-role
 # invocation (judge -> submit_completion_verdict, merger ->
@@ -719,8 +725,8 @@ Parameters:
 - `category`: One of `observations_and_summaries`, `procedural_knowledge`, or `preferences_and_norms`
 - `project_id`: Use the project_id from your Agent Identity section
 - `agent_id`: Use the agent_id from your Agent Identity section
-- `entities`: The tasks the memory is about, or `[]` if you considered it and none apply. Name each declared task as `task NNN` in the content too, for example:
-  `add_memory(content="Task 3127's retry loop swallows the timeout", category="procedural_knowledge", project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`
+- `entities`: The tasks the memory is about, or `[]` if you considered it and none apply. Name each declared task as `task NNN` in the content too. A task entry may carry a `relation`: 'blocker' (what the memory says holds only until the task finishes), 'fix' (the task is meant to remove the problem), 'cause' (the task introduced it) or 'relevant' (related only). Declare `{'kind': 'file', 'path': <repo-relative path>}` (at most ten) when the memory describes that file and should be re-read when it changes; for example:
+  `add_memory(content="Task 3127 is to fix the retry loop that swallows the timeout", category="procedural_knowledge", project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127, 'relation': 'fix'}])`
 
 Write immediately when you discover something — don't batch until the end.
 """ + MEMORY_AMEND_ROUTING_RULE + MEMORY_READ_INSTRUCTIONS + METADATA_VOCABULARY_INSTRUCTIONS
@@ -1140,7 +1146,7 @@ ARCHITECT = AgentRole(
         'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
         'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS, *_PREMISE_CORRECTION_TOOLS,
     ],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
@@ -1198,7 +1204,7 @@ IMPLEMENTER = AgentRole(
     name='implementer',
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=10.0,
     default_max_turns=80,
@@ -1216,6 +1222,7 @@ You are a debugger. You fix test, lint, and type-check failures.
 You will be given:
 - The failure output (test errors, lint violations, type errors). A section headed `## Test Output` or `## Type Check Output` means no failure marker matched, so read that raw tail and the full logs under `## Verify Logs` before concluding there is nothing to fix; an "Excerpt: N of M characters shown" line under a block means the output was cut.
 - Which verify attempt this is and, from the second attempt on, the causes of the earlier failed attempts in this loop (a # Verify Attempt section)
+- When the base the verify ran on trails main: how far, and which verify-harness files main changed since (a # Base Staleness section). Check main for an existing fix before deriving one.
 - The task plan from `.task/plan.json`
 - The iteration history from `.task/iterations.jsonl`
 
@@ -1245,7 +1252,7 @@ DEBUGGER = AgentRole(
     name='debugger',
     system_prompt=_debugger_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
@@ -1492,7 +1499,7 @@ def build_reviewer_role(
         name=f'reviewer_{name}',
         system_prompt=spec.in_code_constant,
         allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
-        disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+        disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
         default_model='sonnet',
         default_budget=2.0,
         default_max_turns=30,
@@ -1608,7 +1615,7 @@ reasoning, uncovered_plan_steps, substantive_work). Do not print the
 verdict as prose or JSON — the tool call is how your verdict is recorded.
 """,
     allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=0.50,
     default_max_turns=15,
@@ -1692,7 +1699,7 @@ git add -- .
 - If the conflict involves architectural changes where both sides restructured the same code differently, call `submit_merge_disposition(blocked=true, reason="<why>")` — don't attempt a creative merge.
 """ + _ESCALATION_INSTRUCTIONS,
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_VERDICT_TOOLS],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
@@ -2269,6 +2276,7 @@ STEWARD = AgentRole(
         'mcp__escalation__merge_status',
         *_STEWARD_MEMORY_TOOLS,
     ],
+    disallowed_tools=[*_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=100,
@@ -2396,7 +2404,7 @@ or expired tickets as a follow-up escalation):
         *_DEEP_REVIEW_TOOLS,
         ESCALATE_INFO_TOOL,
     ],
-    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
+    disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='opus',
     default_budget=15.0,
     default_max_turns=100,
@@ -2499,7 +2507,7 @@ SIMPLE_TASK = AgentRole(
         *_PLAN_CREATOR_TOOLS,
         *_PLAN_STATUS_TOOLS,
     ],
-    disallowed_tools=[*_NO_TASK_STATUS_WRITE],
+    disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=2.50,
     default_max_turns=50,

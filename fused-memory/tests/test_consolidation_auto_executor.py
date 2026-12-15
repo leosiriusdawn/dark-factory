@@ -2229,6 +2229,28 @@ class TestApplyAutoVerdict:
         assert bare.snapshot(stamped) == stamped_before
 
     @pytest.mark.asyncio
+    async def test_a_stamped_member_left_untagged_still_gives_the_canonical_its_links(self, bare):
+        """to_tag drops the already-stamped member; the canonical's links come from the whole group."""
+        fresh = bare.seed_many(2)
+        stamped = bare.seed(
+            topic=TOPIC,
+            task_links=[f'{PROJECT_ID}:3127'],
+            task_link_relations={f'{PROJECT_ID}:3127': 'blocker'},
+            file_links=['scripts/x.py'],
+        )
+        verdict, facts = await _verdict(bare, [*fresh, stamped])
+        assert verdict.outcome is AutoOutcome.PASS
+
+        await _apply(bare, verdict, facts, claim=VALID_CLAIM)
+
+        assert stamped not in [c.kwargs['memory_id'] for c in bare.update_memory.await_args_list]
+        declared = bare.add_memory.await_args.kwargs['declared_referents']
+        assert {'kind': 'file', 'path': 'scripts/x.py'} in declared
+        [task_entry] = [entry for entry in declared if entry.get('kind') == 'task']
+        assert task_entry['id'] == '3127'
+        assert task_entry['relation'] == 'blocker'
+
+    @pytest.mark.asyncio
     async def test_tag_only_with_no_claim_leaves_the_incumbent_untouched(self, bare):
         canonical, stamped = _seed_consolidated(bare)
         fresh = bare.seed_many(2)

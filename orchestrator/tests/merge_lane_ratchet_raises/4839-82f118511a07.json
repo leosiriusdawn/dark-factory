@@ -1,0 +1,18 @@
+{
+  "task_id": "4839",
+  "reason": "The harness-wiring test of task 4839 reads h._merge_queue and h._merge_store: the harness exposes neither publicly, and the test must show the harness's one merge queue journals into the harness's own journal at acceptance, so it enqueues on the one and loads the other.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_merge_store_wiring.py",
+      "baseline": 10,
+      "current": 12
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6153,
+      "current": 6155
+    }
+  ]
+}

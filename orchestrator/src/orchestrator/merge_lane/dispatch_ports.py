@@ -33,7 +33,6 @@ from orchestrator.merge_lane.types import (
     InflightEntrySlot,
     InflightVerifyResult,
     ItemLifecycleState,
-    MergeOutcome,
     MergeRequest,
     RealMergeItem,
     RemergeBase,
@@ -43,7 +42,6 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
 from orchestrator.merge_lane.vouching_verdict import Vouch
-from orchestrator.merge_verify_facts import ChainDepthReason
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
 
@@ -109,7 +107,6 @@ class ChainPlanning:
     it returns, and an external cancel propagates after releasing it."""
     decide_successor_base: Callable[[InflightEntrySlot], None]
     """Decide what the merger held on the slot's entry stacks on."""
-    note_tip_result: Callable[[ChainDepthReason | None, int, MergeOutcome | None], None]
     note_verdict: Callable[[EntryVerdict], bool]
     """Settle a verdict over the dispatch's own members in the batch state,
     before their reservation ends; True when it began a culprit scan."""
@@ -151,7 +148,7 @@ class DispatchRemerge:
     remerge: Callable[[MergeRequest, float | None, RemergeClaim], Awaitable[SpeculativeItem]]
     """``(req, started_monotonic, claim)``: re-merge *req* onto the claim's anchor."""
     dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
-    """(item, main_sha): the base policy for *item* and whether its tree lacks the live tip (merge_lane/remerge_base.py::dispatch_anchor)"""
+    """(item, main_sha): the base policy for *item*, whether its tree lacks the live tip, and whether that tip is still provisional (``tip_pending``, task 12569) (merge_lane/remerge_base.py::dispatch_anchor)"""
 
 
 @dataclass(frozen=True)

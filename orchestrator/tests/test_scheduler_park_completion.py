@@ -24,6 +24,8 @@ import pytest
 from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import event_data_for, event_payloads, make_task, make_withheld_task
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import Scheduler
@@ -36,13 +38,13 @@ def _foreign_owner(files: list[str]) -> dict:
     return make_withheld_task('F', 'high', files)
 
 
-def _scheduler() -> tuple[Scheduler, _RecordingEventStore]:
+def _scheduler(schedulers: Schedulers) -> tuple[Scheduler, _RecordingEventStore]:
     config = OrchestratorConfig(max_per_module=1, lock_depth=2)
     config.fairness.skip_threshold = 1
     store = _RecordingEventStore()
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config, event_store=store, mcp_session=HermeticMcpSession(),
-    )
+    ))
     scheduler.finish_startup()
     return scheduler, store
 
@@ -53,8 +55,8 @@ def _owners(scheduler: Scheduler, module: str) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_an_empty_install_emits_no_reservation_installed_and_one_blocked_event():
-    scheduler, store = _scheduler()
+async def test_an_empty_install_emits_no_reservation_installed_and_one_blocked_event(schedulers: Schedulers):
+    scheduler, store = _scheduler(schedulers)
     assert scheduler.lock_table.try_acquire('seed', [M1])
     scheduler.lock_table.install_parks('F', [M1, M2], 'high')
     t = make_task('T', 'high', [M1, M2])
@@ -80,8 +82,8 @@ async def test_an_empty_install_emits_no_reservation_installed_and_one_blocked_e
 
 
 @pytest.mark.asyncio
-async def test_a_blocked_install_is_retried_every_tick_but_reported_geometrically():
-    scheduler, store = _scheduler()
+async def test_a_blocked_install_is_retried_every_tick_but_reported_geometrically(schedulers: Schedulers):
+    scheduler, store = _scheduler(schedulers)
     assert scheduler.lock_table.try_acquire('seed', [M1])
     scheduler.lock_table.install_parks('F', [M1, M2], 'high')
     t = make_task('T', 'high', [M1, M2])
@@ -101,8 +103,8 @@ async def test_a_blocked_install_is_retried_every_tick_but_reported_geometricall
 
 
 @pytest.mark.asyncio
-async def test_a_partial_install_parks_what_it_can_and_reports_the_rest():
-    scheduler, store = _scheduler()
+async def test_a_partial_install_parks_what_it_can_and_reports_the_rest(schedulers: Schedulers):
+    scheduler, store = _scheduler(schedulers)
     scheduler.lock_table.install_parks('F', [M2], 'high')
     t = make_task('T', 'high', [M1, M2])
     f = _foreign_owner([M2])
@@ -129,8 +131,8 @@ async def test_a_partial_install_parks_what_it_can_and_reports_the_rest():
 
 
 @pytest.mark.asyncio
-async def test_a_partial_park_is_completed_once_the_foreign_park_clears():
-    scheduler, store = _scheduler()
+async def test_a_partial_park_is_completed_once_the_foreign_park_clears(schedulers: Schedulers):
+    scheduler, store = _scheduler(schedulers)
     scheduler.lock_table.install_parks('F', [M3], 'high')
     assert scheduler.lock_table.try_acquire('seed', [M1])
     t = make_task('T', 'high', [M1, M2, M3])
@@ -174,8 +176,8 @@ async def test_a_partial_park_is_completed_once_the_foreign_park_clears():
 
 
 @pytest.mark.asyncio
-async def test_a_fully_parked_top_makes_no_further_install_attempt():
-    scheduler, store = _scheduler()
+async def test_a_fully_parked_top_makes_no_further_install_attempt(schedulers: Schedulers):
+    scheduler, store = _scheduler(schedulers)
     assert scheduler.lock_table.try_acquire('seed', [M1])
     t = make_task('T', 'high', [M1, M2])
     scheduler.get_tasks = AsyncMock(return_value=[t])
@@ -205,8 +207,8 @@ async def test_a_fully_parked_top_makes_no_further_install_attempt():
 
 
 @pytest.mark.asyncio
-async def test_a_grown_lock_set_is_parked_on_the_next_qualifying_skip():
-    scheduler, store = _scheduler()
+async def test_a_grown_lock_set_is_parked_on_the_next_qualifying_skip(schedulers: Schedulers):
+    scheduler, store = _scheduler(schedulers)
     assert scheduler.lock_table.try_acquire('seed', [M1])
     t = make_task('T', 'high', [M1, M2])
     scheduler.get_tasks = AsyncMock(return_value=[t])

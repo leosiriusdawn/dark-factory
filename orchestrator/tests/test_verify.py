@@ -428,121 +428,6 @@ class TestVerifyWarmMarker:
         assert (task_dir / expected_name).exists()
 
 
-class TestResolveVerifyTimeout:
-    """Tests for the updated _resolve_verify_timeout(config, module_config, *, is_cold) helper."""
-
-    def _make_config(self, warm=1800.0, cold=None, merge_cold=None):
-        """Build a minimal OrchestratorConfig with the given timeout values."""
-        from orchestrator.config import OrchestratorConfig
-        return OrchestratorConfig(
-            verify_command_timeout_secs=warm,
-            verify_cold_command_timeout_secs=cold,
-            merge_verify_cold_command_timeout_secs=merge_cold,
-        )
-
-    def _make_mc(self, warm=None, cold=None):
-        """Build a minimal ModuleConfig with the given timeout values."""
-        from orchestrator.config import ModuleConfig
-        return ModuleConfig(
-            prefix='test',
-            verify_command_timeout_secs=warm,
-            verify_cold_command_timeout_secs=cold,
-        )
-
-    def test_warm_no_module_override_returns_config_warm(self):
-        """is_cold=False + no module override → config.verify_command_timeout_secs."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        assert _resolve_verify_timeout(config, None, is_cold=False) == 1800.0
-
-    def test_cold_config_cold_set_returns_cold(self):
-        """is_cold=True + config.verify_cold_command_timeout_secs=5400 → 5400."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True) == 5400.0
-
-    def test_cold_all_none_falls_back_to_warm(self):
-        """is_cold=True + cold values all None at every level → warm timeout."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=None)
-        mc = self._make_mc(warm=None, cold=None)
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 1800.0
-
-    def test_module_cold_wins_over_config_cold(self):
-        """module_config.verify_cold_command_timeout_secs wins over config-level when is_cold=True."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        mc = self._make_mc(cold=7200.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 7200.0
-
-    def test_module_warm_wins_when_cold_false(self):
-        """module_config.verify_command_timeout_secs wins for the warm track when is_cold=False."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        mc = self._make_mc(warm=2000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=False) == 2000.0
-
-    def test_module_warm_only_cold_fallthrough(self):
-        """module has warm override but no cold; is_cold=True falls through to config.cold, then module.warm.
-
-        Fallthrough order: module.cold (None) → top.cold (None) → module.warm.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=None)
-        mc = self._make_mc(warm=2000.0, cold=None)
-        # cold cascade: mc.cold=None → config.cold=None → mc.warm=2000
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 2000.0
-
-    # ── is_merge_verify branch tests (step-3 RED) ────────────────────────
-
-    def test_merge_cold_wins_when_is_merge_verify_and_cold(self):
-        """is_merge_verify=True + is_cold=True + merge_cold=7200 → 7200 (merge knob wins)."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=True) == 7200.0
-
-    def test_merge_cold_none_falls_back_to_config_cold(self):
-        """is_merge_verify=True + is_cold=True + merge_cold=None → falls back to config.cold (5400)."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=None)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=True) == 5400.0
-
-    def test_merge_cold_ignored_when_not_is_merge_verify(self):
-        """is_merge_verify=False + is_cold=True + merge_cold=7200 → config.cold (5400); merge knob ignored."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=False) == 5400.0
-
-    def test_merge_cold_ignored_when_is_cold_false(self):
-        """is_merge_verify=True + is_cold=False + merge_cold=7200 → warm (1800); knob never applies."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=False, is_merge_verify=True) == 1800.0
-
-    def test_merge_cold_wins_over_module_cold_when_is_merge_verify(self):
-        """Global merge budget (7200) beats a per-module cold override (3000) when is_merge_verify=True.
-
-        This exercises the documented precedence: config.merge_verify_cold_command_timeout_secs
-        wins *before* the per-module cold knob, confirming the resolver itself honours the
-        global-beats-module invariant even when a module cold value is present.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        mc = self._make_mc(cold=3000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True, is_merge_verify=True) == 7200.0
-
-    def test_merge_cold_none_falls_back_to_module_cold(self):
-        """When merge_cold is None, the resolver falls back to mc.cold (3000) on the merge path.
-
-        Mirror of test_merge_cold_wins_over_module_cold_when_is_merge_verify: confirms that
-        clearing the global merge knob (None) still honours a per-module cold override.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=None)
-        mc = self._make_mc(cold=3000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True, is_merge_verify=True) == 3000.0
-
-
 class TestRunVerificationColdFirstUse:
     """Integration tests for cold-first-use timeout selection in run_verification.
 
@@ -801,7 +686,7 @@ class TestRunVerificationColdFirstUse:
         Worktree has NO .task/ dir — filesystem heuristic would say "warm" — but
         is_merge_verify=True forces is_cold=True, and the merge-verify cold budget
         (7200) wins over the general cold (5400).  Fails until step-6 threads
-        is_merge_verify into the _resolve_verify_timeout call.
+        is_merge_verify into the verify_budget.resolve_verify_timeout call.
         """
         from orchestrator.verify import run_verification
         # No .task/ — filesystem says warm, is_merge_verify overrides it.
@@ -2215,6 +2100,146 @@ class TestParsePytestFailures:
             'tests/c.py',
             'tests/d.py::test_4',
         ]
+
+    _DIRECT_CAUSE = 'The above exception was the direct cause of the following exception:'
+    _DURING_HANDLING = 'During handling of the above exception, another exception occurred:'
+
+    @pytest.mark.parametrize('separator', [_DIRECT_CAUSE, _DURING_HANDLING], ids=['direct-cause', 'during-handling'])
+    def test_a_chained_failure_without_a_reason_takes_the_outermost_exceptions_e_line(self, separator):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            "base_events.py:723: in run_until_complete\n"
+            'E   RuntimeError: Event loop stopped before Future completed.\n'
+            '\n'
+            f'{separator}\n'
+            'pytest_timeout_delivery.py:122: in pytest_runtest_call\n'
+            'pytest_timeout_delivery.py:76: in _enforce_fired_timeout\n'
+            'E   Failed: Timeout (>10.0s) from pytest-timeout.\n'
+            '----------------------------- Captured stdout call -----------------------------\n'
+            '+++ Timeout +++\n'
+            'stack line\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [
+            ('tests/a.py::TestBox::test_x', 'failed', 'Failed: Timeout (>10.0s) from pytest-timeout.'),
+        ]
+
+    def test_a_three_exception_chain_takes_the_last_exceptions_e_line(self):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'E   KeyError: first\n'
+            '\n'
+            f'{self._DURING_HANDLING}\n'
+            'E   ValueError: second\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            'E   OSError: third\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', 'OSError: third')]
+
+    def test_a_chained_failures_first_line_is_the_same_with_or_without_the_summary_reason(self):
+        section = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'E   RuntimeError: inner cause\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            'E   ValueError: outer reason\n'
+            '=== short test summary info ===\n'
+        )
+        wide = self._parse(section + 'FAILED tests/a.py::TestBox::test_x - ValueError: outer reason\n')
+        narrow = self._parse(section + 'FAILED tests/a.py::TestBox::test_x\n')
+        assert wide == narrow == [('tests/a.py::TestBox::test_x', 'failed', 'ValueError: outer reason')]
+
+    def test_a_chain_separator_quoted_in_captured_output_does_not_move_the_reading(self):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'tests/a.py:3: in test_x\n'
+            'E   AssertionError: body\n'
+            '------------------------------ Captured log call -------------------------------\n'
+            'ERROR root:a.py:9 handler failed\n'
+            'Traceback (most recent call last):\n'
+            '  File "a.py", line 5, in f\n'
+            'KeyError: k\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            '\n'
+            'Traceback (most recent call last):\n'
+            '  File "a.py", line 7, in g\n'
+            'ValueError: v\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', 'AssertionError: body')]
+
+    _TRIMMED_TIMEOUT_OUTPUT = (
+        '=================================== FAILURES ===================================\n'
+        '___________________ TestMidLength.test_a_mid_length_node_id ____________________\n'
+        '\n'
+        'self = <test_t.TestMidLength object at 0x739bf2dc7610>\n'
+        '\n'
+        '    def test_a_mid_length_node_id(self):\n'
+        '>       pytest.fail("Timeout (>10.0s) from pytest-timeout.")\n'
+        'E       Failed: Timeout (>10.0s) from pytest-timeout.\n'
+        '\n'
+        'tests/test_t.py:6: Failed\n'
+        '=========================== short test summary info ============================\n'
+        'FAILED tests/test_t.py::TestMidLength::test_a_mid_length_node_id - Failed: Ti...\n'
+        '============================== 1 failed in 0.20s ===============================\n'
+    )
+
+    def test_a_reason_pytest_trimmed_to_fit_the_terminal_reads_in_full_from_the_section(self):
+        assert self._parse(self._TRIMMED_TIMEOUT_OUTPUT) == [
+            (
+                'tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed',
+                'Failed: Timeout (>10.0s) from pytest-timeout.',
+            ),
+        ]
+
+    def test_a_trimmed_reason_the_section_does_not_extend_is_kept_as_stated(self):
+        output = self._TRIMMED_TIMEOUT_OUTPUT.replace('E       Failed: Timeout', 'E       Other: Timeout')
+        assert self._parse(output) == [
+            ('tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed', 'Failed: Ti...'),
+        ]
+
+    def test_a_trimmed_reason_with_no_section_is_kept_as_stated(self):
+        output = (
+            '=== short test summary info ===\n'
+            'FAILED tests/test_t.py::TestMidLength::test_a_mid_length_node_id - Failed: Ti...\n'
+        )
+        assert self._parse(output) == [
+            ('tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed', 'Failed: Ti...'),
+        ]
+
+    @pytest.mark.parametrize('chained', [True, False], ids=['chained', 'unchained'])
+    def test_an_e_line_printed_in_captured_output_is_never_read_as_the_reason(self, chained):
+        cause = (
+            'Traceback (most recent call last):\n'
+            '  File "tests/a.py", line 5, in test_x\n'
+            "KeyError: 'inner'\n"
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            '\n'
+        ) if chained else ''
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            f'{cause}'
+            'Traceback (most recent call last):\n'
+            '  File "tests/a.py", line 7, in test_x\n'
+            'ValueError: outer\n'
+            '----------------------------- Captured stdout call -----------------------------\n'
+            'E   fake from stdout\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', '')]
 
 
 class TestReproducedFailures:

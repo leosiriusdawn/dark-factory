@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,21 @@ def resolve_fleet_dir(env: Mapping[str, str] | None = None) -> Path:
     return DEFAULT_FLEET_DIR
 
 
+_BENCH_FIELDS = ('quarantine_class', 'kind', 'reason', 'unavailable_since')
+
+
+def verify_host_benches(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The benched verify hosts among *rows*, shaped as the heartbeat carries them (task 9050).
+
+    *rows* are ``HostQuarantine.host_states`` rows (the merge worker's
+    ``snapshot()['hosts']``); only the quarantined ones are kept, in order.
+    """
+    return [
+        {'host': row['name'], **{field: row.get(field) for field in _BENCH_FIELDS}}
+        for row in rows if row.get('quarantined')
+    ]
+
+
 def build_heartbeat_payload(
     unit: str,
     merge_idle: bool,
@@ -58,12 +73,13 @@ def build_heartbeat_payload(
     drain: Mapping[str, Any] | None,
     verifies_in_flight: Sequence[Mapping[str, Any]],
     deployed_sha: Mapping[str, Any] | None,
+    verify_host_benches: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Build the on-disk heartbeat payload.
 
-    Returns a dict with exactly the eight fields ``{unit, merge_idle, depth,
-    queue_empty, ts_epoch, drain, verifies_in_flight, deployed_sha}`` in that
-    key order, with values passed through unchanged (no coercion) — this is
+    Returns a dict with exactly the nine fields ``{unit, merge_idle, depth,
+    queue_empty, ts_epoch, drain, verifies_in_flight, deployed_sha,
+    verify_host_benches}`` in that key order, with values passed through unchanged (no coercion) — this is
     the single definition of the on-disk contract shared with the readers
     (``scripts/drain_check.py``, the watchdog's ``--report``).
 
@@ -71,9 +87,12 @@ def build_heartbeat_payload(
     (task 5371): the acknowledgement of this unit's drain request (``None``
     when there is none) and the merge verifies in flight.  ``deployed_sha``
     (task 6565) is ``orchestrator.deployed_sha.DeployedSha.to_wire()`` for the
-    code this unit runs, or ``None`` when it could not be read.  All three are
-    keyword-only and required so no producer can omit them; the drain shapes
-    are defined in ``orchestrator.fleet_drain``.
+    code this unit runs, or ``None`` when it could not be read.
+    ``verify_host_benches`` (task 9050) is :func:`verify_host_benches` of the
+    merge worker's host rows: each benched verify host with its quarantine
+    class, kind, reason and since-when.  All four are keyword-only and
+    required so no producer can omit them; the drain shapes are defined in
+    ``orchestrator.fleet_drain``.
     """
     return {
         'unit': unit,
@@ -84,6 +103,7 @@ def build_heartbeat_payload(
         'drain': None if drain is None else dict(drain),
         'verifies_in_flight': [dict(v) for v in verifies_in_flight],
         'deployed_sha': None if deployed_sha is None else dict(deployed_sha),
+        'verify_host_benches': [dict(bench) for bench in verify_host_benches],
     }
 
 

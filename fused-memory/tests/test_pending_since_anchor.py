@@ -1361,7 +1361,7 @@ class TestAnchorlessPendingRepair:
         assert repaired_siblings['files'] == ['a.py']
         for task_id in (2, 3, 4):
             assert after[task_id] == before[task_id], f'row {task_id} must be untouched'
-        assert user_version == 7
+        assert user_version == 8
 
         lines = self._v6_to_v7_lines(caplog)
         assert len(lines) == 1, f'expected exactly one v6->v7 line; got {lines}'

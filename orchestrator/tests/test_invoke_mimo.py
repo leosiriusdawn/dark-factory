@@ -287,7 +287,7 @@ class TestInvokeMimo:
     ):
         wrapped: list[dict[str, Any]] = []
 
-        def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None):
+        def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None, canon_root=''):
             wrapped.append({'modules': writable_modules, 'extras': list(writable_extras or [])})
             return inner_cmd
 

@@ -15,6 +15,7 @@ import pytest
 import yaml
 from _fm_git_repos import _init_git_repo, git_stdout
 from _hermetic_task_stack import HermeticTaskStack, hermetic_task_stack
+from _manifest_stamping_envelope import sole_sidecar_report
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.asyncio, pytest.mark.medium]
 
@@ -98,7 +99,10 @@ async def test_prd_family_only_in_a_worktree_is_stamped_there(
         })
 
         assert result['manifest_stamping'] == {
-            'path': _SIDECAR_REL, 'stamped': ['alpha'], 'missing_labels': [], 'errors': [],
+            'sidecars': [
+                {'path': _SIDECAR_REL, 'stamped': ['alpha'], 'missing_labels': [], 'errors': []},
+            ],
+            'errors': [],
         }, result
         assert 'manifest_stamping_action_required' not in result
         task = await stack.call('get_task', {'id': task_id, 'project_root': str(main)})
@@ -254,9 +258,7 @@ async def test_absent_sidecar_is_reported_with_the_root_searched(
         result = await stack.call('commit_planning', {**args, 'task_ids': task_id})
 
         assert result['manifest_stamping'] == {
-            'path': None,
-            'stamped': [],
-            'missing_labels': [],
+            'sidecars': [],
             'errors': [],
             'sidecar_not_found': {'root': str(root.resolve()), 'paths': [_SIDECAR_REL]},
         }, result
@@ -281,9 +283,53 @@ async def test_absent_sidecar_beside_a_found_one_is_reported(
             'project_root': str(main), 'task_ids': f'{alpha},{beta}', 'manifest_root': str(wt),
         })
 
-        report = result['manifest_stamping']
-        assert report['path'] == _SIDECAR_REL, result
-        assert report['stamped'] == ['alpha']
-        assert report['sidecar_not_found'] == {
-            'root': str(wt.resolve()), 'paths': ['plans/bar-prd.capability-manifest.yaml'],
-        }
+        sidecar_report = sole_sidecar_report(
+            result['manifest_stamping'],
+            sidecar_not_found={
+                'root': str(wt.resolve()), 'paths': ['plans/bar-prd.capability-manifest.yaml'],
+            },
+        )
+        assert sidecar_report['path'] == _SIDECAR_REL, result
+        assert sidecar_report['stamped'] == ['alpha']
+
+
+async def test_two_prd_families_in_one_batch_both_stamp(
+    repo_layout: tuple[Path, Path],
+) -> None:
+    main, wt = repo_layout
+    foo_sidecar = write_prd_family(wt, 'foo', 'alpha')
+    bar_sidecar = write_prd_family(wt, 'bar', 'beta')
+    git_stdout(wt, 'add', '-A')
+    git_stdout(wt, 'commit', '-q', '--no-verify', '-m', 'prd: foo and bar')
+    bar_rel = 'plans/bar-prd.capability-manifest.yaml'
+
+    async with hermetic_task_stack(main) as stack:
+        alpha = await submit_planned(stack, main, _producer_metadata(label='alpha'))
+        beta = await submit_planned(
+            stack, main, _producer_metadata(prd_path='plans/bar-prd.md', label='beta'),
+        )
+
+        result = await stack.call('commit_planning', {
+            'project_root': str(main), 'task_ids': f'{alpha},{beta}', 'manifest_root': str(wt),
+        })
+
+        assert result['manifest_stamping'] == {
+            'sidecars': [
+                {'path': bar_rel, 'stamped': ['beta'], 'missing_labels': [], 'errors': []},
+                {'path': _SIDECAR_REL, 'stamped': ['alpha'], 'missing_labels': [], 'errors': []},
+            ],
+            'errors': [],
+        }, result
+        assert 'manifest_stamping_action_required' not in result
+        for task_id in (alpha, beta):
+            task = await stack.call('get_task', {'id': task_id, 'project_root': str(main)})
+            assert task['status'] == 'pending'
+            assert [check['name'] for check in task['metadata']['delivered_checks']] == [
+                _CHECK_NAME,
+            ]
+
+    for sidecar, task_id in ((foo_sidecar, alpha), (bar_sidecar, beta)):
+        reloaded = yaml.safe_load(sidecar.read_text(encoding='utf-8'))
+        assert reloaded['tasks'][0]['task_id'] == int(task_id)
+    modified = {line.strip() for line in git_stdout(wt, 'status', '--porcelain').splitlines()}
+    assert modified == {f'M {bar_rel}', f'M {_SIDECAR_REL}'}

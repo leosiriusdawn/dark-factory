@@ -1065,7 +1065,7 @@ class TestRequeueCauseRecorded:
 
 
 def _build_report(outcome, *, cost_usd: float = 5.0, steward_cost_usd: float = 2.5):
-    from orchestrator.harness import TaskReport
+    from orchestrator.run_reports import TaskReport
 
     return TaskReport(
         task_id='t1',
@@ -1092,7 +1092,7 @@ def _build_529_report(
     marker prose; ``_build_field_only_529_report`` flips it to the structured
     field instead.  Both shapes share this one construction site so the pair
     of tests that contrast them cannot drift apart."""
-    from orchestrator.harness import TaskReport
+    from orchestrator.run_reports import TaskReport
 
     return TaskReport(
         task_id='t1',
@@ -1471,7 +1471,7 @@ class TestHarnessThreadsRequeueCause:
     EscalationQueue reads back from the digest as an annotated share."""
 
     def _report(self, cause: RequeueCause):
-        from orchestrator.harness import TaskReport
+        from orchestrator.run_reports import TaskReport
         from orchestrator.workflow import WorkflowOutcome
 
         return TaskReport(

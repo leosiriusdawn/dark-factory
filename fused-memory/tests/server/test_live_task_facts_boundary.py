@@ -62,6 +62,7 @@ class TestSearchReplyOverTheGraph:
         assert result['entities'] == [f'Task {task_id}', 'Redis']
         assert reply['task_facts']['tasks'] == [{
             'ref': f'{PROJECT}:{task_id}', 'binding': 'structural', 'result_ids': ['e1'],
+            'links': [{'result_id': 'e1', 'binding': 'structural', 'relation': None, 'reading': None}],
             'lookup': 'found', 'status': 'done', 'title': 'Wire the reply',
             'waits_on': [], 'finished': {'how': 'merged', 'commit': 'c0ffee1234'},
         }]
@@ -84,10 +85,12 @@ class TestSearchReplyOverTheGraph:
         assert reply['task_facts']['tasks'] == [
             {
                 'ref': 'nowhere:5', 'binding': 'structural', 'result_ids': ['e1'],
+                'links': [{'result_id': 'e1', 'binding': 'structural', 'relation': None, 'reading': None}],
                 'lookup': 'could_not_check', 'reason': 'project not registered',
             },
             {
                 'ref': f'{PROJECT}:999999', 'binding': 'mentioned', 'result_ids': ['e2'],
+                'links': [{'result_id': 'e2', 'binding': 'mentioned', 'relation': None, 'reading': None}],
                 'lookup': 'no_such_task',
             },
         ]

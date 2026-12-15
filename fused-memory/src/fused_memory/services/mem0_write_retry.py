@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 import openai
 
+from fused_memory.embedder.width import EmbedderWidthUnverified
 from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
 from fused_memory.services.provider_billing import classify_billing_exhaustion
 from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
@@ -30,6 +31,7 @@ class TransientProviderFailure(StrEnum):
     RATE_LIMITED = 'rate_limited'
     SERVER_ERROR = 'server_error'
     CONNECTION = 'connection'
+    WIDTH_UNVERIFIED = 'width_unverified'
 
 
 def classify_transient_provider_failure(
@@ -37,10 +39,17 @@ def classify_transient_provider_failure(
 ) -> TransientProviderFailure | None:
     """Name the transient provider failure ``exc`` is, or ``None`` if it is not one.
 
-    Matched on openai SDK errors only, never by message text. Re-issuing such a
-    write cannot duplicate it: ``Mem0Backend.add`` pins ``infer=False``, and
-    mem0's ``_add_to_vector_store`` embeds BEFORE ``vector_store.insert``, so an
-    openai error proves nothing was persisted.
+    Matched by type, never by message text, on openai SDK errors and on the
+    width guard's ``EmbedderWidthUnverified``. Re-issuing such a write cannot
+    duplicate it. ``Mem0Backend.add`` pins ``infer=False``, and mem0's
+    ``_add_to_vector_store`` embeds BEFORE ``vector_store.insert``, so an openai
+    error proves nothing was persisted. ``Mem0Backend.add`` and
+    ``Mem0Backend.add_system_record`` pass the width guard before any embed or
+    insert, so its unverified refusal proves the same; the guard's unknown
+    verdict clears once a re-probe succeeds (``embedder/width_guard.py``).
+
+    ``EmbedderWidthMismatch`` is deliberately not transient: the guard holds a
+    mismatch terminal for the process, so a retry could never land.
 
     An exhausted balance is a 429 too, told apart by its structured code
     (``provider_billing.py::classify_billing_exhaustion``). It is retried like
@@ -59,6 +68,8 @@ def classify_transient_provider_failure(
         return TransientProviderFailure.SERVER_ERROR
     if isinstance(exc, openai.APIConnectionError):
         return TransientProviderFailure.CONNECTION
+    if isinstance(exc, EmbedderWidthUnverified):
+        return TransientProviderFailure.WIDTH_UNVERIFIED
     return None
 
 

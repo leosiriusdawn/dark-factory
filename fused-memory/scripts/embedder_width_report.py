@@ -74,26 +74,18 @@ async def open_live_stores(
     """FalkorDB through the server's budgeted graph access (no index provisioning), and an async Qdrant client."""
     from qdrant_client import AsyncQdrantClient
 
-    from fused_memory.backends.graph_access import FalkorGraphAccess
-    from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
-    from fused_memory.config.falkordb_endpoints import FalkorEndpoint
+    from fused_memory.backends.graphiti_client import open_falkor_graph_access
 
-    endpoint = FalkorEndpoint.from_uri(falkordb_uri)
-    falkordb = config.graphiti.falkordb
-    driver = _MultiTenantFalkorDriver(
-        host=endpoint.host, port=endpoint.port, password=falkordb.password or None,
-        socket_timeout=falkordb.socket_timeout_seconds,
-    )
-    qdrant = AsyncQdrantClient(url=qdrant_url, timeout=30)
     budget_s = config.queue.backend_read_timeout_seconds
-    try:
-        yield ReportStores(
-            graph_access=FalkorGraphAccess(driver, read_budget_s=budget_s, write_budget_s=budget_s),
-            qdrant=qdrant,
-        )
-    finally:
-        await qdrant.close()
-        await driver.client.aclose()
+    async with open_falkor_graph_access(
+        config.graphiti.falkordb.model_copy(update={'uri': falkordb_uri}),
+        read_budget_s=budget_s, write_budget_s=budget_s,
+    ) as graph_access:
+        qdrant = AsyncQdrantClient(url=qdrant_url, timeout=30)
+        try:
+            yield ReportStores(graph_access=graph_access, qdrant=qdrant)
+        finally:
+            await qdrant.close()
 
 
 def _build_parser() -> LoudArgumentParser:

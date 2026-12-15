@@ -48,7 +48,7 @@ from orchestrator.evals.shadow_runner import (
 )
 from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
 from orchestrator.run_store import ShadowCell
-from orchestrator.shadow_eval import CellRequest, RunEnd, ShadowRunner
+from orchestrator.shadow_run_contract import CellRequest, RunEnd, ShadowRunner
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowSubject
 
 pytestmark = pytest.mark.medium

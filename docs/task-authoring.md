@@ -173,6 +173,10 @@ saying what ends the hold (refused `deferral_required` without one), a
 and every exit from `deferred` removes the record in the same write. See §9
 "Deferring a task".
 
+**`cancelled` carries a reason.** A cancel names its `cancel_reason`, and
+leaving `cancelled` removes a stamped record in the same write. See §9
+"Retiring a task".
+
 Load-bearing enforcement of who may perform which transition lives in
 fused-memory's `TaskInterceptor`, keyed by actor class — for example, a
 reconciliation actor may never transition a task away from `in-progress`.
@@ -748,9 +752,10 @@ with two deliberately different contracts:
   blocking, so it cannot reject. A declared-filename `filename_shaped` reject
   carries the `kind: "path"`, `expect: "present"` descriptor it prescribes;
   the stamper **substitutes** that descriptor when it passes the lint, reports
-  it under `manifest_stamping.substitutions` with an action line asking for
-  the sidecar descriptor to be resynced, and otherwise **refuses to copy** the
-  offending check and names it in `manifest_stamping.errors`. Dropping
+  it under `manifest_stamping.sidecars[].substitutions` with an action line
+  asking for the sidecar descriptor to be resynced, and otherwise **refuses to
+  copy** the offending check and names it in
+  `manifest_stamping.sidecars[].errors`. Dropping
   degrades toward the safe direction (a dependent dispatched ungated, the
   pre-gate status quo) rather than the wedge (a dependent blocked forever).
 
@@ -774,8 +779,14 @@ successful write, so a refused or failed write never carries it:
 | Key | On | Carries |
 |---|---|---|
 | `delivered_check_warnings` | the result of `commit_planning`, `update_task`, `submit_task` and `set_task_status` | every `warn`- and `errored`-severity finding — the latter coded `unevaluable` — as `{task_id, name, code, severity, message}`; `task_id` is null for a submission |
-| `polarity_warnings` | the `manifest_stamping` report | warn-tier findings for checks that were still copied |
-| `substitutions` | the `manifest_stamping` report | `{task_id, label, name, code, replaced, substitute}` for each declared-filename grep copied as the `kind: "path"` check it prescribes |
+| `polarity_warnings` | each per-sidecar report under `manifest_stamping.sidecars` | warn-tier findings for checks that were still copied |
+| `substitutions` | each per-sidecar report under `manifest_stamping.sidecars` | `{task_id, label, name, code, replaced, substitute}` for each declared-filename grep copied as the `kind: "path"` check it prescribes |
+
+The full `manifest_stamping` report shape is the contract in the
+`fused-memory/src/fused_memory/server/manifest_stamping.py` module docstring,
+the home `commit_planning`'s own docstring names;
+`skills/prd/references/decompose-mode.md` Step 5.5 summarises it for decompose
+sessions.
 
 **Auditing the existing population.** `scripts/audit_delivered_checks.py` is a
 read-only, status-aware sweep over the descriptors already committed, which the
@@ -2243,8 +2254,8 @@ merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, p
 pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at, premise_correction,
 main_health_signature, ptodo_fingerprints, superseded_by,
-cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
-filed_from_project, review_suggestions_not_filed
+cancel_dispositions, cancel_reason, trigger_chain, predicate_recheck,
+predicate_verdict, filed_from_project, review_suggestions_not_filed
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 
@@ -2257,8 +2268,8 @@ copy was hand-maintained prose: task 4372 had to mirror two keys across in a
 separate follow-up commit, and the frozenset's own header comment sat stale
 across two blessings.
 
-`recurrence` (§6.1), `cancel_dispositions` and `trigger_chain`
-(`plans/completion-driven-triggers-prd.md` C2) are unusual for Tier-A
+`recurrence` (§6.1), `cancel_dispositions`, `cancel_reason` (§9) and
+`trigger_chain` (`plans/completion-driven-triggers-prd.md` C2) are unusual for Tier-A
 entries: each is *also* a registered submodel, so each is doubly exempt from
 the `unknown_key` scan (a registered key is already in `known_fields`). The
 blessing is deliberate belt-and-braces — it keeps the key suppressed if the
@@ -2313,6 +2324,16 @@ Tier-A blessed. Only the status writers write it: `set_task_status` and
 `deferral_write_authority`; an unchanged echo of the stored record passes.
 Its shapes and use are §9 "Deferring a task".
 
+`merge_rejoin` is a registered submodel
+(`shared/src/shared/merge_rejoin_record.py::MergeRejoinRecord`, cardinality
+dict), machine-only and deliberately neither Tier-A blessed nor
+`x_`-namespaced. It holds a restart rejoin's `stamp` and the `count` of
+rejoins since the task last landed (plans/one-merge-request-per-task-prd.md
+D18, D19). Its writers are the recovered-merge owner, which stamps it; the
+rejoining workflow, which consumes the stamp; and `Scheduler.mark_done`,
+which resets it. Each writes the one key in merge mode. Authors must not
+write it. Operator meaning: `OPERATIONS.md` §"Restart rejoin".
+
 `superseded_by` and `cancel_dispositions` are the cancel-with-children
 vocabulary (contract `plans/cancel-with-children-prd.md` §4.8). Their shapes
 live in `shared/src/shared/cancel_dispositions.py`; read them there. A
@@ -2321,6 +2342,19 @@ it. Each child carries `cancel_dispositions`, a list holding one entry per
 cancelled parent. An entry's `parent` is always qualified as
 `"<project_id>:<id>"`, because an external dependent's entry lives in another
 project's store, where a bare id names a different task.
+
+`cancel_reason` is the record of why a task was cancelled (§9 "Retiring a
+task"); its shapes live in `shared/src/shared/cancel_dispositions.py`
+(`CancelReason`, `CancelReasonRecord`). Its writer is the status write that
+enters `cancelled`, plus `scripts/migrate_cancel_reasons.py`, which stamps
+the `legacy` kind on cancelled rows filed before the gate. A stored
+`cancel_reason` that is not a record (pre-gate free text, or any other value,
+kept as its JSON) moves aside in the write that stamps a record, whether the
+migration's or a later cancel's: to `x_cancel_reason`, or, when that already
+holds other text, to the first free `x_cancel_reason_<n>` (n from 2). A null
+one is simply overwritten. So no stored value ever refuses a cancel
+(`shared/src/shared/cancel_dispositions.py::preserved_text_fields`). Authors
+pass it as the `cancel_reason` argument, never through `update_task`.
 
 `declared_scope` is the size a task declared when it was filed. It is a
 registered submodel (`shared/src/shared/declared_scope.py::DeclaredScope`,
@@ -2648,6 +2682,7 @@ re-creating that task's defect, where authors were told to migrate to
 | `related_tasks` | `related_task`, `related_df_tasks`, `related_task_examples` |
 | `source_finding_id` | `origin_finding_id`, `origin_finding`, `origin_stage1_finding_id`, `source_finding`, `finding_id` |
 | `superseded_by` | `x_superseded_by`, `x_subsumed_by`, `subsumed_by`, `x_coalesced_into`, `x_replacement` |
+| `cancel_reason` | `x_cancel_reason`, `cancellation_reason`, `cancelled_reason`, `x_cancelled_reason`, `cancellation_rationale`, `superseded_reason` |
 
 <!-- tier-b-canonical-keys:end -->
 
@@ -2681,8 +2716,8 @@ key in its own right, naming the Stage-1 finding specifically, and is
 deliberately **not** something to migrate to `source_finding_id` — only the
 `origin_`-prefixed near-miss `origin_stage1_finding_id` is drift.
 
-**The `superseded_by` row's `x_`-prefixed spellings emit no drift line**
-(`esc-8142-1`). They sit in the Tier-C `x_` namespace below, which the parser
+**The `superseded_by` and `cancel_reason` rows' `x_`-prefixed spellings emit
+no drift line** (`esc-8142-1`). They sit in the Tier-C `x_` namespace below, which the parser
 never warns on, so the row lists them only as spellings to avoid in new
 writes. Only `subsumed_by` warns, pinned by
 `test_superseded_by_tier_b_alias_still_warns`
@@ -3035,12 +3070,15 @@ through `shared/src/shared/defects.py::require_unique_refs`.
 `fused-memory/src/fused_memory/backends/defect_records.py`, which holds the
 creation floor, the per-ref event fold and the typed refusals; read the
 rules there rather than here. `record_defect_outcome` is meant for the
-orchestrator workflow and `scripts/prove_defect.py` alone. No dispatched
-role's `allowed_tools` grants it (pinned by
-`orchestrator/tests/test_role_defect_outcome_authority.py`), but that list
-is a permission allow list, not a denial, so a dispatched session that
-mounts fused-memory can still reach the tool: no role denies it through
-`disallowed_tools` yet. A `duplicate_of` or `superseded_by` ref must already
+orchestrator workflow, `scripts/prove_defect.py` and the client defect filer
+(`client-feed/src/client_feed/filer.py`, calling it from
+`client-feed/src/client_feed/filer_tools.py`) alone. No role in
+`orchestrator.agents.roles.ROLES` grants it through `allowed_tools`, and every
+one denies it through `disallowed_tools`
+(`orchestrator/src/orchestrator/agents/roles.py::_NO_DEFECT_OUTCOME_WRITE`),
+both pinned by `orchestrator/tests/test_role_defect_outcome_authority.py`. That
+deny removes the tool on the claude backend only: the codex backend drops MCP
+deny specs. A `duplicate_of` or `superseded_by` ref must already
 be declared on some task, which `lookup_defect_ref` answers. `update_task`
 never writes either key: it refuses one with
 `error == 'defect_records_via_update_task'`, except under
@@ -3147,6 +3185,36 @@ attached to it. To retire a task instead of correcting it, cancel it
 remain resolvable by anything that referenced it. A task with live children
 is retired with `/cancel-with-children <id>`, which decides and passes a
 disposition for every child (contract `plans/cancel-with-children-prd.md`).
+
+**Retiring a task: every cancel says why.** Pass
+`cancel_reason={'kind': ...}` on the cancel (`set_task_status`, or
+`commit_planning(target_status='cancelled')`, where it applies to every id).
+The kinds:
+
+- `superseded_by`: replaced by other work. Name the replacements in the same
+  call's `superseded_by` list; the reason itself carries no `target`.
+- `folded_into` and `duplicate_of`: name the absorbing or original task as
+  `target` (a live task, not one of the ids being cancelled).
+- `wont_fix`, `false_positive`, `moot`: no `target`.
+- Every kind takes an optional `note` (at most 500 characters).
+- `legacy` is written only by `scripts/migrate_cancel_reasons.py`, pointing
+  at the old reason keys a pre-gate row carries (`legacy_keys`); a caller
+  sending it is refused. A free-text `cancel_reason` on such a row moves to
+  `x_cancel_reason` (or the next free `x_cancel_reason_<n>`), which
+  `legacy_keys` then names (§8).
+
+A malformed reason is refused `cancel_reason_invalid`, with `reason_code`,
+`field` and `value`; a missing one, while required, is refused
+`cancel_reason_required`. Both carry `accepted_kinds` and write nothing. A
+landed reason is stamped as `metadata.cancel_reason` (with `stamped_at` and
+`stamped_by`) and echoed as `cancel_reason`: no echo means none was written.
+Reopening a cancelled task clears a stamped record; a pre-gate free-text
+reason stays until the next cancel moves it aside (§8). Children the cancel-with-children gate
+folds or moots get a reason derived from their disposition. A missing reason
+is refused only while fused-memory's `cancel_reason.enforce` leaf is on. It
+ships off until every orchestrator runs callers that pass a reason, and
+after the flip it stays a hot-reloadable kill switch until task 13129
+removes it. A supplied reason is checked and stamped either way.
 
 **Adding an escalation category.** Every filed category must be a member of
 `escalation/src/escalation/categories.py::EscalationCategory`; its module
@@ -3329,6 +3397,14 @@ before the timer was armed, run this from the main checkout, adding
 ```bash
 uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --range BASE..HEAD
 ```
+
+### Where a run event or merge outcome is declared
+
+An orchestrator event type is declared in `shared/src/shared/run_events.py`, and
+a merge outcome in `shared/src/shared/merge_outcomes.py` (task 9766). A task
+that adds a member declares that file, not
+`orchestrator/src/orchestrator/event_store.py` or
+`orchestrator/src/orchestrator/merge_lane/types.py`.
 
 ### Superseding another task's plan
 

@@ -69,7 +69,7 @@ from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.types import (
     InflightStatus,
-    NoHost,
+    ParkedDispatch,
     QueuedBranch,
     RemergeBase,
     RemergeReason,
@@ -284,7 +284,7 @@ async def _dispatch(
     git_ops: GitOps,
     item: SpeculativeItem,
     get_main_sha: Callable[..., Awaitable[str]],
-) -> InflightEntry | NoHost:
+) -> InflightEntry | ParkedDispatch:
     """Drive *item* through the lane's dispatch step while git's main read is
     *get_main_sha*.  The verify the dispatch launches is a no-op, so a row
     observes only what dispatch itself decided."""

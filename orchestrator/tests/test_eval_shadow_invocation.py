@@ -28,6 +28,8 @@ from _campaign_gate_helpers import eval_base_config
 from _eval_diff_repo import repo_with_commit
 from _eval_workflow_cell import executor_task, stub_workflow_cell
 from _terminal_report_doubles import ended
+from shared import project_layout
+from shared.project_layout import verify_logs_dir
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.wait_ledger import SpanKind, waiting
 
@@ -776,8 +778,22 @@ async def test_the_scoped_final_gate_verifies_the_modules_the_diff_touches(
     assert sorted(call['task_files']) == sorted(changed)
     assert (call['worktree'], call['config'], call['role']) == (repo, config, 'task')
     assert (call['task_id'], call['attempt_id']) == ('shadow_1_a', 3)
-    assert call['archive_root'] == config.project_root / 'data' / 'verify-logs'
     assert result is _PASSED
+
+
+@pytest.mark.asyncio
+async def test_the_scoped_final_gate_archives_under_the_layout_verify_logs_dir(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
+    repo, base = repo_with_commit(tmp_path / 'repo', {_ORCH_FILE: 'x = 1\n'})
+    config = _config_with_modules(monkeypatch, tmp_path / 'proj', 'orchestrator')
+    verify = _RecordingVerify()
+
+    await ScopedFinalGate(verify=verify)(repo, config, base_commit=base, task_id='shadow_1_a', attempt_id=1)
+
+    [call] = verify.calls
+    assert call['archive_root'] == verify_logs_dir(config.project_root)
 
 
 @pytest.mark.asyncio

@@ -52,6 +52,7 @@ __all__ = [
     'PinQueueEntry',
     'RequeueCooldown',
     'SchedulerStateSnapshot',
+    'StartFirstEntry',
     'read_scheduler_state_checked',
 ]
 
@@ -80,6 +81,16 @@ class PinQueueEntry(BaseModel):
 
     task_id: str
     order: int | None = None
+
+
+class StartFirstEntry(BaseModel):
+    """A restored hold that waits for a start: ``kind`` is the wire value of ``orchestrator/src/orchestrator/restored_hold.py::RestoredHoldKind`` and ``waiting_since`` the ISO-8601 time it began waiting."""
+
+    model_config = _RECORD_CONFIG
+
+    task_id: str
+    kind: str
+    waiting_since: str
 
 
 class OverrideRecord(BaseModel):
@@ -148,7 +159,9 @@ class SchedulerStateSnapshot(BaseModel):
     holders into writers and sealed holders exactly as the producer's count does
     (plans/start-on-queued-work-prd.md section 5.1), and ``built_on`` lists each
     task's edges. ``successor_of`` maps a task built on exactly one attempt by a
-    dependency edge to that attempt's task.
+    dependency edge to that attempt's task. ``start_first_queue`` lists the
+    restored holds that wait for a start, in the order the start-first phase
+    tries them; a member the next pass's gates refuse is still listed.
 
     Frozen means no field can be reassigned. The mappings are plain dicts that
     validation copies from its input, so a snapshot never aliases its producer's
@@ -163,6 +176,7 @@ class SchedulerStateSnapshot(BaseModel):
     pin_reservations: Mapping[str, ParkRecord] = Field(default_factory=dict)
     effective_priorities: Mapping[str, str] = Field(default_factory=dict)
     pin_queue: tuple[PinQueueEntry, ...] = ()
+    start_first_queue: tuple[StartFirstEntry, ...] = ()
     overrides: Mapping[str, OverrideRecord] = Field(default_factory=dict)
     current_holders: Mapping[str, str] = Field(default_factory=dict)
     held_by_task: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)

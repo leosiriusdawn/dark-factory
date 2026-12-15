@@ -12,6 +12,7 @@ from shared.watchdog_bounds import (
     WatchdogKill,
     render_kill_stderr,
     require_non_negative_bound,
+    require_startup_extension_covers_grace,
 )
 
 
@@ -21,6 +22,7 @@ def test_kill_regime_members_match_task_3326_vocabulary():
         'WORKING_IDLE': 'working_idle',
         'ABSOLUTE_CAP': 'absolute_cap',
         'ROLE_CEILING': 'role_ceiling',
+        'SERVER_ERROR_STARTUP_GRACE': 'server_error_startup_grace',
     }
 
 
@@ -44,6 +46,17 @@ def test_an_empty_cli_stderr_appends_nothing_whichever_signal_ended_the_run(sigk
     line = render_kill_stderr(_STARTUP_KILL, sigkilled=sigkilled)
 
     assert line.endswith('(SIGTERM+SIGKILL)' if sigkilled else '(SIGTERM)')
+
+
+def test_server_error_startup_grace_line_names_the_extended_bound():
+    kill = WatchdogKill(
+        KillRegime.SERVER_ERROR_STARTUP_GRACE, bound_secs=900.0, elapsed_secs=900.4
+    )
+
+    assert render_kill_stderr(kill, sigkilled=True) == (
+        'Process killed after 900.4s: server_error_startup_grace timeout (bound=900.0s) '
+        '(SIGTERM+SIGKILL)'
+    )
 
 
 def test_working_idle_line_names_the_idle_time_its_bound_governs_beside_total_elapsed():
@@ -134,3 +147,24 @@ def test_an_unset_zero_or_positive_bound_is_accepted(value):
 def test_a_negative_bound_is_rejected_naming_its_label_and_value():
     with pytest.raises(ValueError, match=r'timeouts\.startup_grace_secs.*-450\.0'):
         require_non_negative_bound('timeouts.startup_grace_secs', -450.0)
+
+
+def test_an_extension_below_the_grace_is_rejected_naming_label_fields_and_values():
+    with pytest.raises(ValueError) as excinfo:
+        require_startup_extension_covers_grace(
+            'timeouts', startup_grace_secs=0.5, server_error_startup_grace_secs=0.1
+        )
+
+    message = str(excinfo.value)
+    for fragment in ('timeouts', 'server_error_startup_grace_secs', 'startup_grace_secs', '0.5', '0.1'):
+        assert fragment in message
+
+
+@pytest.mark.parametrize('extension', [None, 120.0, 900.0], ids=['unset', 'equal', 'above'])
+def test_an_unset_equal_or_larger_extension_is_accepted(extension):
+    assert (
+        require_startup_extension_covers_grace(
+            'timeouts', startup_grace_secs=120.0, server_error_startup_grace_secs=extension
+        )
+        is None
+    )

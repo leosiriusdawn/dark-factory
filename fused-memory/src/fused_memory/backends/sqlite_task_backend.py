@@ -35,6 +35,7 @@ from shared.async_sqlite_base import (
     apply_wal_pragmas,
     connect_daemon,
 )
+from shared.cancel_dispositions import CANCEL_REASON_KEY
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
@@ -67,6 +68,14 @@ from fused_memory.backends.defect_records import (
     require_creation_floor,
 )
 from fused_memory.backends.defect_ref_lookup import require_refs_live
+from fused_memory.backends.landed_files_index import (
+    LandedFileHit,
+    LandedFilesQuery,
+    LandedFilesResult,
+    Landing,
+    MergedCompletion,
+    rank_landed_tasks,
+)
 from fused_memory.backends.metadata_lookup import (
     DEFAULT_LOOKUP_LIMIT,
     validate_metadata_lookup,
@@ -152,7 +161,11 @@ logger = logging.getLogger(__name__)
 #       rows an ``update_task`` replace left anchorless before it carried the
 #       stored anchor (task 13268). No column or index change. See
 #       ``_migrate_v6_to_v7``.
-_SCHEMA_VERSION = 7
+#   v8: + task_landed_files table and its (path, landed_at) index, and the
+#       task_landings table (task 12462,
+#       PRD plans/fused-recall-relations-and-routes-prd.md C5), + the
+#       ix_tasks_done_provenance index on tasks. See ``_migrate_v7_to_v8``.
+_SCHEMA_VERSION = 8
 
 # Per-process dedup set for the malformed-metadata WARNING below.  `_row_to_task`
 # is invoked once per row on every `get_tasks` / `get_task` call, so a project
@@ -396,6 +409,12 @@ async def _migrate(
     * v6 → v7: see :func:`_migrate_v6_to_v7` — the same one-shot
       ``metadata.pending_since`` back-fill as v4 → v5 (task 13268). Only a
       store that reached v6 runs it.
+    * v7 → v8: see :func:`_migrate_v7_to_v8` — ``task_landed_files`` and
+      ``task_landings`` (task 12462). ``TASK_STORE_DDL`` declares both
+      tables, so every open creates them,
+      a store the self-gating v3 → v4 step held below v4 included; this step
+      adds the ``ix_tasks_done_provenance`` index and stamps the version on a
+      store that reached v7.
 
     Each ALTER step is column-presence-guarded, so a fresh DB whose
     ``TASK_STORE_DDL`` already created every column runs all steps as no-op
@@ -512,6 +531,10 @@ async def _migrate(
 
     if version == 6:
         await _migrate_v6_to_v7(conn)
+        version = 7
+
+    if version == 7:
+        await _migrate_v7_to_v8(conn)
 
 
 async def _migrate_v1_to_v2(conn: aiosqlite.Connection) -> None:
@@ -1120,6 +1143,19 @@ async def _migrate_v6_to_v7(conn: aiosqlite.Connection) -> None:
     """
     await _backfill_anchorless_pending(conn, step='v6->v7')
     await conn.execute('PRAGMA user_version = 7')
+    await conn.commit()
+
+
+async def _migrate_v7_to_v8(conn: aiosqlite.Connection) -> None:
+    """v7 -> v8 (task 12462, PRD C5): the landed-files index.
+
+    ``TASK_STORE_DDL``, run on every open before this ladder, creates the
+    ``task_landed_files`` table with its index and the ``task_landings``
+    table. This step adds ``ix_tasks_done_provenance``, which lets the
+    unindexed-merged count read no task's metadata, and stamps.
+    """
+    await conn.execute(_DONE_PROVENANCE_INDEX_SQL)
+    await conn.execute('PRAGMA user_version = 8')
     await conn.commit()
 
 
@@ -1753,6 +1789,72 @@ SELECT id, title, status,
        {_done_provenance_text_sql('commit')} AS done_commit
 FROM tasks WHERE tag = ? AND id IN ({{placeholders}})
 """
+
+_DONE_PROVENANCE_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS ix_tasks_done_provenance ON tasks (
+    tag, status, ({_done_provenance_text_sql('kind')}), ({_done_provenance_text_sql('commit')}), id
+)
+"""
+
+_UNINDEXED_MERGED_SQL = f"""
+tag = ? AND status = 'done' AND {_done_provenance_text_sql('kind')} = 'merged'
+AND NOT EXISTS (
+    SELECT 1 FROM task_landings g
+    WHERE g.task_id = tasks.id AND g.commit_sha = {_done_provenance_text_sql('commit')}
+)
+"""
+
+_UNINDEXED_MERGED_COMPLETIONS_SQL = f"""
+SELECT id, {_done_provenance_text_sql('commit')} AS done_commit
+FROM tasks WHERE {_UNINDEXED_MERGED_SQL} ORDER BY id
+"""
+
+_LANDED_FILES_STATE_SQL = f"""
+SELECT (SELECT MAX(landed_at) FROM task_landings) AS indexed_through,
+       (SELECT COUNT(*) FROM tasks WHERE {_UNINDEXED_MERGED_SQL}) AS unindexed
+"""
+
+_LANDED_FILE_HITS_SQL = """
+SELECT task_id, path, commit_sha, landed_at FROM task_landed_files
+WHERE path IN (SELECT value FROM json_each(?)) AND landed_at >= ?
+"""
+
+_LANDED_TASK_FACTS_SQL = """
+SELECT id, title, status FROM tasks
+WHERE tag = ? AND id IN (SELECT value FROM json_each(?))
+"""
+
+_INSERT_LANDING_SQL = """
+INSERT OR IGNORE INTO task_landings (task_id, commit_sha, landed_at) VALUES (?, ?, ?)
+"""
+
+_INSERT_LANDED_FILE_SQL = """
+INSERT OR IGNORE INTO task_landed_files (task_id, path, commit_sha, landed_at)
+VALUES (?, ?, ?, ?)
+"""
+
+
+async def _read_landed_files(
+    read_all: _ReadAll, query: LandedFilesQuery,
+) -> LandedFilesResult:
+    """The reply behind :meth:`SqliteTaskBackend.find_tasks_by_landed_files`, ranked by the index module."""
+    hit_rows = await read_all(_LANDED_FILE_HITS_SQL, (json.dumps(query.paths), query.since or ''))
+    hits = [
+        LandedFileHit(row['task_id'], row['path'], row['commit_sha'], row['landed_at'])
+        for row in hit_rows
+    ]
+    hit_ids = sorted({hit.task_id for hit in hits})
+    fact_rows = await read_all(_LANDED_TASK_FACTS_SQL, (DEFAULT_TAG, json.dumps(hit_ids)))
+    facts = {row['id']: (row['title'], _stored_status(row['status'])) for row in fact_rows}
+    [state] = await read_all(_LANDED_FILES_STATE_SQL, (DEFAULT_TAG,))
+    tasks, omitted = rank_landed_tasks(hits, facts, query)
+    return LandedFilesResult(
+        indexed_through=state['indexed_through'],
+        unindexed_merged_tasks=state['unindexed'],
+        tasks=tasks,
+        omitted=omitted,
+    )
+
 
 _TASK_FACT_DEPENDENCIES_SQL = """
 SELECT d.task_id, d.depends_on, t.id AS dep_row, t.status AS dep_status
@@ -2444,6 +2546,39 @@ class SqliteTaskBackend:
             return {}
         access = await self._get_read_access(project_root)
         return await _read_task_facts(access.read_all, DEFAULT_TAG, int_ids)
+
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """The tasks whose merges landed on *query*'s paths, ranked (PRD C5)."""
+        await self.ensure_connected()
+        access = await self._get_read_access(project_root)
+        return await _read_landed_files(access.read_all, query)
+
+    async def unindexed_merged_completions(
+        self, project_root: str,
+    ) -> list[MergedCompletion]:
+        """The merged done tasks of the default tag whose completion's landing is not recorded, by id (PRD C5)."""
+        await self.ensure_connected()
+        access = await self._get_read_access(project_root)
+        rows = await access.read_all(_UNINDEXED_MERGED_COMPLETIONS_SQL, (DEFAULT_TAG,))
+        return [MergedCompletion(row['id'], _text_or_none(row['done_commit'])) for row in rows]
+
+    async def record_landed_files(self, project_root: str, landing: Landing) -> int:
+        """Record *landing* and its paths in one unit; return how many path rows were new (PRD C5)."""
+        await self.ensure_connected()
+        rows = [
+            (landing.task_id, path, landing.commit_sha, landing.landed_at)
+            for path in landing.paths
+        ]
+        async with self._write_unit(project_root) as conn:
+            await conn.execute(
+                _INSERT_LANDING_SQL, (landing.task_id, landing.commit_sha, landing.landed_at),
+            )
+            if not rows:
+                return 0
+            cursor = await conn.executemany(_INSERT_LANDED_FILE_SQL, rows)
+            return cursor.rowcount
 
     async def get_statuses_raw(
         self,
@@ -4801,7 +4936,9 @@ def _assert_passthrough_only_keys(
             raise refusal(task_id)
 
 
-_STATUS_CLEARABLE_KEYS: frozenset[str] = frozenset({'deferral'}) | GATE_EPISODE_STAMP_KEYS
+_STATUS_CLEARABLE_KEYS: frozenset[str] = (
+    frozenset({'deferral', CANCEL_REASON_KEY}) | GATE_EPISODE_STAMP_KEYS
+)
 
 
 def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:

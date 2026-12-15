@@ -361,8 +361,8 @@ class TestGitEnvWithCeiling:
 # Recurrence guard: no NEW unguarded git-writing helper in test_git_ops.py
 # ===========================================================================
 #
-# The behavioural tests above and in test_git_ops.py cover the two helpers that
-# exist today.  They would not notice a THIRD one added next month — and the
+# The behavioural tests above and in test_git_ops.py cover the helpers that
+# exist today.  They would not notice a new one added next month — and the
 # incident report frames esc-3072-3 as an ongoing recurrence risk for every task
 # that touches test_git_ops.py, not a one-off.  This guard closes that gap.
 #
@@ -379,7 +379,6 @@ _TARGET_MODULE = Path(__file__).parent / 'test_git_ops.py'
 # below asserts each entry really does contain that init/clone, so the
 # allowlist cannot quietly rot into a blanket exemption.
 _SELF_INITIALISING_HELPERS = frozenset({
-    '_setup_repo_with_remote',
     '_push_n_commits_to_origin',
 })
 

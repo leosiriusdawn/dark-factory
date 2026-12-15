@@ -25,6 +25,8 @@ from _park_test_helpers import (
     park_world,
 )
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.config import PRIORITY_RANK, OrchestratorConfig
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
@@ -45,8 +47,8 @@ def _stack_owners(scheduler: Scheduler) -> set[str]:
 
 
 @pytest.mark.asyncio
-async def test_a_pin_dispatch_clears_its_own_park_and_restores_the_shadow(tmp_path):
-    w = park_world(tmp_path, pinned=('P',))
+async def test_a_pin_dispatch_clears_its_own_park_and_restores_the_shadow(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path, pinned=('P',))
     w.scheduler.lock_table.install_parks('L', ['p1.py'], 'low')
     w.scheduler.lock_table.install_parks('P', ['p1.py', 'p2.py'], 'high')
     tasks = [
@@ -75,8 +77,8 @@ async def test_a_pin_dispatch_clears_its_own_park_and_restores_the_shadow(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_a_non_top_scored_dispatch_clears_its_own_park(tmp_path):
-    w = park_world(tmp_path)
+async def test_a_non_top_scored_dispatch_clears_its_own_park(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('seed', ['t1.py'])
     w.scheduler.lock_table.install_parks('N', ['n1.py'], 'medium')
     tasks = [make_task('T', 'critical', ['t1.py']), make_task('N', 'medium', ['n1.py'])]
@@ -95,8 +97,8 @@ async def test_a_non_top_scored_dispatch_clears_its_own_park(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_dispatched_tasks_park_no_longer_starves_the_top_in_the_same_tick(tmp_path):
-    w = park_world(tmp_path)
+async def test_the_dispatched_tasks_park_no_longer_starves_the_top_in_the_same_tick(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('seed', ['a.py'])
     w.scheduler.lock_table.install_parks('N', ['b.py'], 'critical')
     tasks = [make_task('T', 'critical', ['a.py', 'b.py']), make_task('N', 'high', ['b.py'])]
@@ -115,8 +117,8 @@ async def test_the_dispatched_tasks_park_no_longer_starves_the_top_in_the_same_t
 
 
 @pytest.mark.asyncio
-async def test_a_dispatch_restarts_the_blocked_install_streak(tmp_path):
-    w = park_world(tmp_path)
+async def test_a_dispatch_restarts_the_blocked_install_streak(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     lock_table = w.scheduler.lock_table
     tasks = [
         make_task('T', 'high', ['a.py', 'b.py']),
@@ -152,8 +154,8 @@ async def test_a_dispatch_restarts_the_blocked_install_streak(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_release_clears_a_park_installed_after_dispatch_and_restores_the_shadow(tmp_path):
-    w = park_world(tmp_path)
+async def test_release_clears_a_park_installed_after_dispatch_and_restores_the_shadow(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     low = make_task('L', 'low', ['r1.py'])
     w.scheduler.get_tasks = AsyncMock(return_value=[make_task('R', 'medium', ['r1.py']), low])
     result = await w.scheduler.acquire_next()
@@ -190,8 +192,8 @@ MEDIUM = '4700'
 
 
 @pytest.mark.asyncio
-async def test_4541_replay_the_starved_top_keeps_cfg_from_the_medium_task(tmp_path):
-    w = park_world(tmp_path, pinned=(PIN_OWNER,))
+async def test_4541_replay_the_starved_top_keeps_cfg_from_the_medium_task(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path, pinned=(PIN_OWNER,))
     lock_table = w.scheduler.lock_table
     assert lock_table.try_acquire('H', ['x.py'])
     assert lock_table.try_acquire('Y', ['y.py'])
@@ -250,8 +252,8 @@ def _a_entries(scheduler: Scheduler, module: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_reserve_now_parks_at_the_boosted_tier(tmp_path):
-    w = park_world(tmp_path)
+async def test_reserve_now_parks_at_the_boosted_tier(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('seed', ['r1.py', 'r2.py'])
     w.overrides.set_override(w.root, 'A', boost_tier='critical', reserve_now=True)
     w.scheduler.get_tasks = AsyncMock(return_value=[make_task('A', 'medium', ['r1.py', 'r2.py'])])
@@ -271,8 +273,8 @@ async def test_reserve_now_parks_at_the_boosted_tier(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reserve_now_never_duplicates_a_park_the_owner_already_holds(tmp_path):
-    w = park_world(tmp_path)
+async def test_reserve_now_never_duplicates_a_park_the_owner_already_holds(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('seed', ['r1.py', 'r2.py'])
     w.scheduler.lock_table.install_parks('A', ['r1.py'], 'critical')
     w.overrides.set_override(w.root, 'A', boost_tier='critical', reserve_now=True)
@@ -290,8 +292,8 @@ async def test_reserve_now_never_duplicates_a_park_the_owner_already_holds(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_reserve_now_raises_a_lower_tier_park_to_the_boosted_rank(tmp_path):
-    w = park_world(tmp_path)
+async def test_reserve_now_raises_a_lower_tier_park_to_the_boosted_rank(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('seed', ['r1.py', 'r2.py'])
     w.scheduler.lock_table.install_parks('A', ['r1.py'], 'medium')
     w.overrides.set_override(w.root, 'A', boost_tier='critical', reserve_now=True)
@@ -316,8 +318,8 @@ async def test_reserve_now_raises_a_lower_tier_park_to_the_boosted_rank(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_completion_events_carry_the_fairness_source(tmp_path):
-    w = park_world(tmp_path)
+async def test_completion_events_carry_the_fairness_source(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     lock_table = w.scheduler.lock_table
     assert lock_table.try_acquire('seed', ['s.py'])
     lock_table.install_parks('L', ['s.py'], 'low')
@@ -339,8 +341,8 @@ async def test_completion_events_carry_the_fairness_source(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_park_gc_expiry_and_restore_carry_the_fairness_source(tmp_path):
-    w = park_world(tmp_path)
+async def test_park_gc_expiry_and_restore_carry_the_fairness_source(schedulers: Schedulers, tmp_path):
+    w = park_world(schedulers, tmp_path)
     w.scheduler.lock_table.install_parks('L', ['g.py'], 'low')
     w.scheduler.lock_table.install_parks('D', ['g.py'], 'high')
     w.scheduler.get_tasks = AsyncMock(return_value=[
@@ -359,15 +361,15 @@ async def test_park_gc_expiry_and_restore_carry_the_fairness_source(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_park_eviction_drain_carries_the_fairness_source(tmp_path):
+async def test_the_park_eviction_drain_carries_the_fairness_source(schedulers: Schedulers, tmp_path):
     config = OrchestratorConfig(max_per_module=1, lock_depth=2, project_root=tmp_path)
     evictions = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
     store = _RecordingEventStore()
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config,
         event_store=store,  # type: ignore[arg-type]
         park_eviction_store=evictions,
-    )
+    ))
     scheduler.finish_startup()
     scheduler.lock_table.install_parks('L', ['e.py'], 'low')
     scheduler.lock_table.install_parks('X', ['e.py'], 'high')

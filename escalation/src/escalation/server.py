@@ -57,7 +57,6 @@ from escalation.abandon_children import (
     PreflightVerdict,
     Refused,
     UnverifiedCause,
-    WouldRefuse,
     cascade_task_ids,
     parse_abandon_dispositions,
     unverified,
@@ -607,7 +606,7 @@ def _abandon_preflight(
             cause=UnverifiedCause.RAISED,
             task_id=rec.task_id,
         )
-    if isinstance(verdict, Clear | Refused | WouldRefuse):
+    if isinstance(verdict, Clear | Refused):
         return verdict
     logger.warning('abandon pre-flight for %s answered %r, not a verdict', rec.id, verdict)
     return unverified(
@@ -2645,9 +2644,7 @@ def create_server(
         ``cancel_children_parent_terminal`` (dispositions on a head task already
         done or cancelled: use the late path, then ``close_only``) and
         ``cancel_children_unverified`` (the children could not be read; fails
-        closed). With ``cancel_children.enforce`` off an undispositioned abandon
-        proceeds, and the response carries the refusal it would have returned
-        as ``cancel_children_would_refuse``. The archived record keeps
+        closed). The archived record keeps
         ``children`` and ``superseded_by``, the audit of what was decided, and
         the harness cancels from them. With no orchestrator attached an abandon
         cancels nothing, and the response says so with ``task_status_effect:
@@ -3116,7 +3113,6 @@ def create_server(
         # the declared-pin gate and before queue.resolve, for the declared-pin gate's
         # reason: the head is archived before its members cascade, so a refusal
         # here is the last point at which nothing has been written.
-        preflight: PreflightVerdict | None = None
         if action == ABANDON_ACTION and rec.status == 'pending':
             preflight = _abandon_preflight(harness, rec, members, dispositions)
             if isinstance(preflight, Refused):
@@ -3189,8 +3185,6 @@ def create_server(
             workflow_disposition=effect.workflow_disposition,
             applied=resolve_outcome['applied'],
         )
-        if isinstance(preflight, WouldRefuse):
-            payload['cancel_children_would_refuse'] = dict(preflight.payload)
         if action == ABANDON_ACTION and harness is None:
             payload['task_status_effect'] = NO_ORCHESTRATOR_TASK_STATUS_EFFECT
         return _attach_related_pending(payload, esc)
@@ -5400,13 +5394,19 @@ def create_server(
 
     @mcp.tool()
     async def unhalt_merge_queue(reason: str) -> dict[str, Any]:
-        """Force-unhalt the orchestrator merge queue when a halt was orphaned.
+        """Force-unhalt the orchestrator merge queue when a lane halt was orphaned.
 
         REFUSES to act if the halt has an active owning escalation — for those,
         use resolve_issue(escalation_id, resolution).  Use this tool only when
-        get_merge_halt_status reports halted=True with owner_esc_id=None or a
-        stale owner_esc_id whose escalation no longer exists / is already
+        get_merge_halt_status reports lane_halted=True with owner_esc_id=None or
+        a stale owner_esc_id whose escalation no longer exists / is already
         resolved.
+
+        It lifts the lane halt only.  A non-null admission_halt is the restart
+        drain's admission halt: this tool names it (holder, since_ts, reason)
+        in its answer and never lifts it.  It lifts when its holder withdraws
+        it — for the drain, when the request is removed, its sweep exits, or
+        it ages out (OPERATIONS.md §"Reading a drain").
         """
         if harness is None:
             return {
@@ -5441,7 +5441,15 @@ def create_server(
 
     @mcp.tool()
     def get_merge_halt_status() -> dict[str, Any]:
-        """Inspect the orchestrator merge queue's halt state."""
+        """Inspect the orchestrator merge queue's halt state.
+
+        Wired, the answer carries: ``halted`` — true while any halt holds new
+        merges, the lane halt or the restart drain's admission halt;
+        ``lane_halted`` — the lane halt alone, the one unhalt_merge_queue
+        lifts; ``owner_esc_id`` — the escalation owning the lane halt, or
+        null; ``admission_halt`` — the restart drain's admission halt as
+        {holder, since_ts, reason} (since_ts in epoch seconds), or null.
+        """
         if harness is None:
             return {'wired': False, 'error': 'escalation server running standalone'}
         return harness.get_merge_halt_status()
@@ -6157,10 +6165,13 @@ def create_server(
              worker delivered an outcome but the _waiters.pop done-callback hasn't run yet):
              {cancelled: False, state: <coarse terminal via map_terminal_state>, reason: ...}.
              Excepted futures (abnormal) map to state='blocked'.
-          4. Waiter present, future pending: cancel the future, then FULLY RETIRE
-             the entry (release the branch slot, reap the in-flight worktree via
-             the C1 primitive, clear the sticky per-task result) BEFORE returning
-             {cancelled: True, state: 'abandoned', reason: None}.
+          4. Waiter present, future pending: cancel the future with an
+             OperatorMergeCancel message, so the durable merge journal drops the
+             request rather than replaying it at the next boot
+             (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart),
+             then FULLY RETIRE the entry (release the branch slot, reap the
+             in-flight worktree via the C1 primitive, clear the sticky per-task
+             result) BEFORE returning {cancelled: True, state: 'abandoned', reason: None}.
 
         RETIREMENT (task ε): on the pending path, after cancelling the future the
         entry is fully retired BEFORE returning via retire_cancelled_merge_request:
@@ -6234,11 +6245,15 @@ def create_server(
         # BEFORE returning: release the branch slot, reap the in-flight worktree
         # via the C1 primitive, and clear the sticky retention result, so an
         # immediate resubmit gets a FRESH entry.  lookup→cancel above stays
-        # await-free (I10); the only awaits are here, after cancel.
-        rec.future.cancel()
+        # await-free (I10; an import is not an await); the only awaits are
+        # here, after cancel.  The cancel carries OperatorMergeCancel, as the
+        # lane's own cancel_request does, so the durable journal drops the
+        # request instead of replaying it at the next boot (task 7494).
         from orchestrator.merge_lane import (
+            OperatorMergeCancel,
             retire_cancelled_merge_request,
         )
+        rec.future.cancel(OperatorMergeCancel(request_id))
         await retire_cancelled_merge_request(
             request_id=request_id,
             branch=rec.branch,

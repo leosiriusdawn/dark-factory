@@ -47,7 +47,7 @@ legitimately constructs two, and each copy in the tree must be matched by a
 copy here, so a third added to an already-listed function still trips the gate.
 
 The same drift argument applies to the PROSE below, which is why it names
-functions (``GitOps.cleanup_worktree``, ``TaskWorkflow._invoke``,
+functions (``GitOps.cleanup_worktree``, ``TaskWorkflow._invoke_session``,
 ``gc_run_config_dir``) rather than ``file.py:1234``. Line citations in an
 earlier revision of this file had already rotted into unrelated code by the
 first review pass — a stale pointer in a record whose entire value is being
@@ -202,7 +202,7 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
         ),
         'disposition': ARCHIVED,
         'archives_in': (
-            ('orchestrator/src/orchestrator/workflow.py', 'TaskWorkflow._invoke'),
+            ('orchestrator/src/orchestrator/workflow.py', 'TaskWorkflow._invoke_session'),
             ('orchestrator/src/orchestrator/git_ops.py', 'GitOps.cleanup_worktree'),
             (
                 'orchestrator/src/orchestrator/workflow.py',
@@ -211,7 +211,7 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
         ),
         'rationale': (
             'The main per-task config dir (~:2390). Covered three ways as of '
-            'task 3619. The TaskWorkflow._invoke producer hook archives each '
+            'task 3619. The TaskWorkflow._invoke_session producer hook archives each '
             'finished session; GitOps.cleanup_worktree\'s teardown backstop '
             'sweeps the whole dir at cold worktree removal; and '
             'TaskWorkflow._archive_then_cleanup_config_dir archives at the '

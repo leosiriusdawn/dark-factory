@@ -73,6 +73,24 @@ class TestRoundTrip:
 
             assert cache.missing([stored, absent]) == [absent]
 
+    def test_get_many_returns_only_the_stored_keys_with_their_vectors(self, cache_path):
+        graph, mem0, absent = _key('a'), _key('a', family=ContainerFamily.QDRANT_MEM0), _key('absent')
+        other = [0.25, 0.25, -0.5, 2.0]
+        with EmbeddingCache.open(cache_path, model=MODEL, dims=DIMS) as cache:
+            cache.put_many({graph: VECTOR, mem0: other})
+
+            assert cache.get_many([graph, mem0, absent, graph]) == {graph: VECTOR, mem0: other}
+            assert cache.get_many([]) == {}
+
+    def test_get_many_reads_more_keys_than_one_lookup_chunk(self, cache_path):
+        keys = [_key(f'text {index}') for index in range(1_100)]
+        with EmbeddingCache.open(cache_path, model=MODEL, dims=DIMS) as cache:
+            cache.put_many(dict.fromkeys(keys, VECTOR))
+
+            found = cache.get_many([*keys, _key('absent')])
+
+        assert set(found) == set(keys)
+
     def test_entries_persist_across_close_and_reopen(self, cache_path):
         with EmbeddingCache.open(cache_path, model=MODEL, dims=DIMS) as cache:
             cache.put_many({_key('a'): VECTOR})
@@ -105,6 +123,7 @@ class TestRefusals:
         [
             pytest.param(lambda cache, key: cache.get(key), id='get'),
             pytest.param(lambda cache, key: cache.missing([key]), id='missing'),
+            pytest.param(lambda cache, key: cache.get_many([key]), id='get_many'),
             pytest.param(lambda cache, key: cache.put_many({key: VECTOR}), id='put_many'),
         ],
     )

@@ -916,7 +916,7 @@ class MemoryRecall:
         if caller_task_id:
             arguments['caller_task_id'] = caller_task_id
         subject = f'Memory search for {query!r}'
-        text = await self._call_tool('search', arguments, subject)
+        text = await self.call_tool('search', arguments, subject)
         if isinstance(text, MemoryFailure):
             return MemoryQueryOutcome(failure=text)
         return _search_outcome(text, subject, self._project_id)
@@ -924,7 +924,7 @@ class MemoryRecall:
     async def _task_entity(self, task_id: str) -> MemoryQueryOutcome:
         """What the knowledge graph records ABOUT this task: D3's second channel."""
         expected_name = f'Task {task_id}'
-        text = await self._call_tool(
+        text = await self.call_tool(
             'get_entity',
             {'name': expected_name, 'project_id': self._project_id},
             f'MCP get_entity for {expected_name!r}',
@@ -933,7 +933,7 @@ class MemoryRecall:
             return MemoryQueryOutcome(failure=text)
         return _entity_outcome(text, expected_name)
 
-    async def _call_tool(
+    async def call_tool(
         self, tool_name: str, arguments: dict[str, Any], subject: str,
     ) -> str | MemoryFailure:
         """Call one fused-memory tool: its joined text blocks, or why there are none.

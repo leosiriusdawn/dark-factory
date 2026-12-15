@@ -1,4 +1,4 @@
-"""Worktree identity helpers — guard against task-id recycling collisions.
+"""Worktree identity helpers: which task a worktree holds.
 
 Otherwise standalone (no other orchestrator imports) so both :mod:`git_ops`
 and the harness can use it without re-introducing an import cycle. The one
@@ -9,15 +9,13 @@ cycle-safe because ``artifacts.py`` imports only :mod:`orchestrator.config`
 (a leaf with no orchestrator imports) and never imports :mod:`git_ops` or
 this module, so ``worktree_identity -> artifacts -> config`` is a DAG.
 
-A worktree is keyed purely on its numeric task id.  When an id is recycled —
-an abandoned task is deleted and its id re-minted onto unrelated work (reify
-task 3770) — an orphaned worktree on disk can be adopted for the WRONG task,
-because the only structural guard compares ``plan.task_id`` to the directory
-name (both equal the recycled id).  These helpers compare the worktree's
-STORED title against the live DB task's title so a content mismatch is caught.
+A worktree's identity is the task id its lane root records:
+:func:`worktree_records_another_task`.  A title is display text that
+retitles change, so it never decides identity.
 
-Match on **title only** — descriptions get edited/truncated, which would
-produce false-positive quarantines.
+:func:`identities_match` and :func:`read_worktree_title` remain only for the
+title-compare sites task 5493 will migrate onto
+:func:`worktree_records_another_task`.
 """
 
 from __future__ import annotations
@@ -82,3 +80,17 @@ def read_worktree_title(worktree: Path) -> str | None:
         if title is not None:
             return title
     return None
+
+
+def worktree_records_another_task(worktree: Path, task_id: str) -> bool:
+    """Whether *worktree*'s lane root records a task id other than *task_id*.
+
+    A task's id is never reissued (sqlite ``id_counters``), while its title is
+    display text that a premise correction, a ruling or ``update_task`` can
+    change; so the title is never consulted.  A lane that records no task id
+    answers ``False``: it is no evidence of another owner, and no evidence of
+    *task_id*'s ownership either.
+    """
+    meta_root = TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
+    recorded = TaskArtifacts.read_lane_task_id(meta_root)
+    return recorded is not None and recorded != task_id

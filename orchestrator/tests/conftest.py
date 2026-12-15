@@ -90,6 +90,7 @@ from _orch_helpers import (  # noqa: E402
     CLAIMANT_TTL_SECS,
     ExitContractViolationCollector,
     ample_disk_usage,
+    give_lane_timing_inputs,
     idle_psi_sample,
     pydantic_spec,
     reap_leaked_aiosqlite_connections,
@@ -102,6 +103,10 @@ from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 )
 from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     scrub_secret_env as scrub_secret_env,
+)
+from shared.sqlite_durability import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    Durability,
+    use_durability,
 )
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
@@ -270,7 +275,7 @@ def repo_root() -> Path | None:
 
 @pytest.fixture(scope='session', autouse=True)
 def pristine_repo_templates(
-    tmp_path_factory: pytest.TempPathFactory,
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest,
 ) -> Iterator[RepoTemplates]:
     """Install the process-wide ``_git_fixtures`` templates that ``seed_repo`` copies from.
 
@@ -280,8 +285,21 @@ def pristine_repo_templates(
     gets its own, mirroring the set-and-restore shape of
     ``df_pytest_isolation.py::_df_git_ceiling_at_basetemp``.  Templates build
     lazily: an unused worker pays one mkdir.
+
+    Scene templates are the exception to per-worker: loadgroup hands a class's
+    tests to many workers, so scenes publish into the controller's per-run
+    basetemp (an xdist worker's basetemp parent) and publish once per RUN; a
+    worker that finds the build in flight builds its own instead of waiting.
     """
-    with session_templates(tmp_path_factory.mktemp('git-templates')) as templates:
+    if hasattr(request.config, 'workerinput'):
+        scene_root = tmp_path_factory.getbasetemp().parent / 'git-scenes'
+    else:
+        scene_root = tmp_path_factory.mktemp('git-scenes')
+    with session_templates(
+        tmp_path_factory.mktemp('git-templates'),
+        scene_root=scene_root,
+        build_root=tmp_path_factory.mktemp('git-scene-builds'),
+    ) as templates:
         yield templates
 
 
@@ -305,7 +323,7 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
     The suite's one shared ``briefing``, so no test module imports one.
     """
     config = OrchestratorConfig(
-        project_root=tmp_path,
+        project_root=tmp_path / 'dark-factory',
         git=GitConfig(
             main_branch='main',
             branch_prefix='task/',
@@ -319,13 +337,19 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
 #: Guaranteed-absent ORCH_VERIFY_HOSTS_FILE (orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV); fixed like _ABSENT_WARM_LANE_SCRIPT_DIR below.
 _ABSENT_VERIFY_HOSTS_FILE = "/nonexistent/df-verify-hosts.yaml"
 
-#: The roster-locating inputs as the session inherited them, before any test pins them.
-_SESSION_ROSTER_LOCATING_ENV = {
-    name: value for name in ("HOME", "XDG_CONFIG_HOME") if (value := os.environ.get(name)) is not None
-}
+@pytest.fixture(scope="session")
+def _session_roster_locating_env() -> dict[str, str]:
+    """HOME and XDG_CONFIG_HOME as the session holds them before any test pins them.
+
+    Read at session setup, not at import, because DF_TEST_EMPTY_HOME masks both in
+    pytest_configure, after this conftest loads.
+    """
+    return {
+        name: value for name in ("HOME", "XDG_CONFIG_HOME") if (value := os.environ.get(name)) is not None
+    }
 
 
-def _refuse_the_operators_roster_file(monkeypatch) -> None:
+def _refuse_the_operators_roster_file(monkeypatch, session_roster_locating_env: dict[str, str]) -> None:
     """Make any config load that would resolve the session's default roster path fail the test.
 
     The ORCH_VERIFY_HOSTS_FILE pin alone cannot see a test that rebuilds the
@@ -334,7 +358,7 @@ def _refuse_the_operators_roster_file(monkeypatch) -> None:
     from orchestrator.verify_host_roster_file import RosterFileError, roster_file_path
 
     try:
-        operators_roster = roster_file_path(_SESSION_ROSTER_LOCATING_ENV)
+        operators_roster = roster_file_path(session_roster_locating_env)
     except RosterFileError:
         return
 
@@ -351,7 +375,7 @@ def _refuse_the_operators_roster_file(monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_orch_config(monkeypatch, tmp_path):
+def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env):
     """Isolate OrchestratorConfig from the real project tree for every test.
 
     ORCH_CONFIG_PATH is pinned to the canonical top-level
@@ -389,7 +413,7 @@ def _isolate_orch_config(monkeypatch, tmp_path):
     monkeypatch.setenv("ORCH_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCH_VERIFY_RUNNERS", "[]")
     monkeypatch.setenv("ORCH_VERIFY_HOSTS_FILE", _ABSENT_VERIFY_HOSTS_FILE)
-    _refuse_the_operators_roster_file(monkeypatch)
+    _refuse_the_operators_roster_file(monkeypatch, _session_roster_locating_env)
     monkeypatch.setenv("ORCH_VERIFY_HOST_POLICY", "prefer_local")
     monkeypatch.setenv("ORCH_VERIFY_USE_CGROUP_SCOPE", "false")
     monkeypatch.setenv("ORCH_VERIFY_COLD_PREPROVISION_COMMAND", "")
@@ -772,6 +796,27 @@ def _hermetic_disk_usage(monkeypatch):
     patches ``shutil.disk_usage`` over this one with its own numbers.
     """
     monkeypatch.setattr(shutil, 'disk_usage', ample_disk_usage)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _scratch_sqlite_durability():
+    """The suite's throwaway tmp-dir stores apply ``shared.sqlite_durability.SCRATCH_TRIAD``: synchronous OFF only.
+
+    A ``production_durability`` test sees FULL. Guard: test_scratch_sqlite_durability.py. The selection
+    lasts the whole session, so a package tested after this one in a shared session would inherit SCRATCH.
+    """
+    with use_durability(Durability.SCRATCH):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _production_durability_when_marked(request):
+    """A ``production_durability`` test's stores apply ``shared.sqlite_durability.DURABILITY_TRIAD``."""
+    if request.node.get_closest_marker('production_durability') is None:
+        yield
+        return
+    with use_durability(Durability.FULL):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -1368,6 +1413,7 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # Always-on services (task 5344): no enable gate, so the interval must be real.
     config.merge_heartbeat_interval_secs = 15.0
     config.stale_service_restart_interval_secs = 15.0
+    give_lane_timing_inputs(config)
     point_harness_stores_at(config, tmp_path)
     # Production default (task 4757). Unassigned, TaskWorkflow._invoke would
     # read a truthy Mock and run every mock-config workflow test strictly scoped.

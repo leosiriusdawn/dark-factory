@@ -34,7 +34,11 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
-from shared.cancel_dispositions import CancelDispositionEntry
+from shared.cancel_dispositions import (
+    CANCEL_REASON_KEY,
+    CancelDispositionEntry,
+    CancelReasonRecord,
+)
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.early_start_mark import EARLY_START_METADATA_KEY, EarlyStartMark
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
@@ -46,6 +50,7 @@ from shared.followup_hold_records import (
     FollowupHold,
     FollowupHolder,
 )
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
@@ -1239,6 +1244,9 @@ register_metadata_submodel('routing', RoutingState, cardinality='dict')
 # None-noise on every task).
 register_metadata_submodel('merge_retry_pending', MergeRetryPending, cardinality='dict')
 
+# merge_rejoin: plans/one-merge-request-per-task-prd.md D18.
+register_metadata_submodel(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, cardinality='dict')
+
 # recurrence (PRD docs/prds/recurring-deterministic-tasks.md R-D4, task
 # 4676): registered at import time like milestone/routing/merge_retry_pending
 # so the slice is typed and validated before any of parse_metadata's
@@ -1253,6 +1261,9 @@ register_metadata_submodel('deferral', DeferralRecord, cardinality='dict')
 
 # cancel_dispositions: plans/cancel-with-children-prd.md §4.8.
 register_metadata_submodel('cancel_dispositions', CancelDispositionEntry, cardinality='list')
+
+# cancel_reason: plans/cancel-with-children-prd.md, the task-8264 amendment.
+register_metadata_submodel(CANCEL_REASON_KEY, CancelReasonRecord, cardinality='dict')
 
 # strand_converted: shared/src/shared/strand_conversion.py.
 register_metadata_submodel(STRAND_CONVERTED_METADATA_KEY, StrandConverted, cardinality='dict')
@@ -1385,9 +1396,9 @@ _WHOLE_METADATA_FIELD = '<metadata>'
 # disjoint from TaskMetadata.model_fields and _SUBMODEL_REGISTRY — a typed
 # field or a registered submodel already suppresses unknown_key via
 # known_fields, so blessing it too would be redundant. 'recurrence',
-# 'cancel_dispositions' and 'trigger_chain' are the three deliberate overlaps:
-# task 4676 / PRD docs/prds/recurring-deterministic-tasks.md R-D4,
-# plans/cancel-with-children-prd.md §4.8 and
+# 'cancel_dispositions', 'cancel_reason' and 'trigger_chain' are the four
+# deliberate overlaps: task 4676 / PRD docs/prds/recurring-deterministic-tasks.md
+# R-D4, plans/cancel-with-children-prd.md §4.8 and its task-8264 amendment, and
 # plans/completion-driven-triggers-prd.md C2 each specify both, so the key
 # stays suppressed if its registration is ever moved or made lazy, and so
 # migrate_task_metadata_to_x_namespace.py refuses to x_-namespace it, which
@@ -1626,7 +1637,7 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'merge_first_enqueued_at',
         'merge_phase_liveness',
         # recurrence (task 4676, PRD docs/prds/recurring-deterministic-tasks.md
-        # R-D4), trigger_chain (below) and cancel_dispositions (below) are the
+        # R-D4), trigger_chain, cancel_dispositions and cancel_reason (below) are the
         # blessed keys that are also registered submodels — see the header note
         # above on why the overlap is deliberate.
         'recurrence',
@@ -1785,10 +1796,15 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # the residue backstop, get_cancel_children and /review phase 3.
         'superseded_by',
         # Each child's per-parent disposition record; also a registered list
-        # submodel (one of the three deliberate overlaps, header note above). Writer:
+        # submodel (one of the four deliberate overlaps, header note above). Writer:
         # the cancel gate, task β. Readers: the residue backstop,
         # get_cancel_children (existing_disposition) and /review phase 3.
         'cancel_dispositions',
+        # A cancel's own reason, a registered submodel and a deliberate overlap
+        # (plans/cancel-with-children-prd.md, task-8264 amendment). Writers: the
+        # status write and scripts/migrate_cancel_reasons.py, which also skips a row
+        # already carrying one.
+        CANCEL_REASON_KEY,
         # shared/src/shared/filing_origin.py: the follow-up parent edge reads it.
         FILED_FROM_PROJECT_KEY,
         # TaskWorkflow._note_unfiled_suggestions writes it additively (task 8031); shape: orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion.

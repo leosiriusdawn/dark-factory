@@ -285,11 +285,11 @@ def append_amendment_capped(
     its unchanged statement stays a repeat whatever other roles wrote in
     between (task 3587).
 
-    Mutates *esc* in memory only.  The caller holds
-    ``escalation/src/escalation/queue.py::escalation_id_lock``, owns the single
-    ``escalation/src/escalation/queue.py::EscalationQueue._rewrite``, and decides
-    whether to bump ``updated_at``, so the append stays atomic with whatever
-    else that caller writes.  The timestamp is stamped HERE, so the write
+    Mutates *esc* in memory only.  The caller runs it inside the mutate of
+    ``escalation/src/escalation/queue.py::EscalationQueue._mutate_pending``,
+    whose single locked write carries it, and decides whether to bump
+    ``updated_at``, so the append stays atomic with whatever else that caller
+    writes.  The timestamp is stamped HERE, so the write
     chokepoint owns the clock and no caller can backdate an entry.  *caller*
     only prefixes the WARNING lines.
 

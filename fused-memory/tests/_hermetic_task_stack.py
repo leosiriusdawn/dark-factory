@@ -23,6 +23,10 @@ A test that needs the corpus passes its own *curator* (say
 and is what the interceptor uses, so nothing is built that reaches a service.
 A test that reads the journal passes a *write_journal*, which the MCP server
 journals to. The stack closes both on exit.
+
+The server's memory service is an ``AsyncMock`` unless a test passes its own
+*memory_service* (say ``_overtaken_claims_harness.py``'s real one), and
+*known_projects* is the server's project registry, empty by default.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 
@@ -87,6 +92,8 @@ async def hermetic_task_stack(
     *,
     curator: TaskCurator | None = None,
     write_journal: WriteJournal | None = None,
+    memory_service: MemoryService | None = None,
+    known_projects: dict[str, str] | None = None,
 ) -> AsyncIterator[HermeticTaskStack]:
     """Yield a ``HermeticTaskStack`` over a fresh store rooted at *tmp_path*.
 
@@ -108,7 +115,12 @@ async def hermetic_task_stack(
     try:
         with patch('fused_memory.server.tools.resolve_main_checkout', _project_root_unchanged):
             yield HermeticTaskStack(
-                create_mcp_server(AsyncMock(), task_interceptor=interceptor, write_journal=write_journal),
+                create_mcp_server(
+                    AsyncMock() if memory_service is None else memory_service,
+                    task_interceptor=interceptor,
+                    write_journal=write_journal,
+                    known_projects=known_projects,
+                ),
                 interceptor, backend, curator, str(tmp_path),
             )
     finally:

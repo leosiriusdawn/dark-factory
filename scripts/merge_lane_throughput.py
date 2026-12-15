@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
+from shared.merge_outcomes import NON_TERMINAL_OUTCOMES
 from shared.project_layout import default_project_root, runs_db
 
 # `<N>d`, N a positive integer.  Anchored: '14' and '14x' must both be
@@ -1062,18 +1063,6 @@ def compute_speculation(
 # Section: queue depth and the outcome/state mixes.
 # ---------------------------------------------------------------------------
 
-# Mirrors `orchestrator/src/orchestrator/merge_lane/types.py::_NON_TERMINAL_OUTCOMES` — the OutcomeKind members
-# for which the attempt/merge is still live. Copied as literal strings, NOT
-# imported: scripts/ must stay importable without the orchestrator package
-# (this module's test gate runs under `uv run --project shared`). The name is
-# public because the set is a cross-layer contract:
-# `orchestrator/tests/test_outcome_kind.py::TestOutcomeKindFrozenContract`
-# loads this file by path and fails if the two sets differ.
-NON_TERMINAL_OUTCOMES = frozenset({
-    'cas_retry', 'gate_retry', 'post_merge_generation_chained',
-    'plan_files_narrowed',
-})
-
 
 def compute_queue_depth(
     heartbeat_events: Sequence[dict[str, Any]],
@@ -1118,9 +1107,9 @@ def compute_mixes(
     Values are tallied AS OBSERVED, never validated against an imported
     vocabulary.  Two reasons: `scripts/` must import without the orchestrator
     package, and — more importantly — the vocabularies are not closed in
-    practice.  `merge_types.py::OutcomeKind` is the documented outcome
-    vocabulary, but `workflow.py` emits ``'superseded'`` deliberately OUTSIDE
-    it; `MergeOutcome.status` is the finalize-state Literal, to which
+    practice.  `shared/src/shared/merge_outcomes.py::OutcomeKind` is the
+    documented outcome vocabulary, but `workflow.py` emits ``'superseded'``
+    deliberately OUTSIDE it; `MergeOutcome.status` is the finalize-state Literal, to which
     `event_store.py` documents ``'abandoned'`` as an addition.  A value this
     script has never seen must appear in the report, not vanish from it.  A
     row with the key missing buckets under :data:`UNKNOWN`.

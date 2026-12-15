@@ -3,7 +3,8 @@
 A verify scope is spawned under its project's ``df-<project_id>.slice``, and a
 slice created implicitly by ``systemd-run --slice=`` stays active after its
 scope is collected. A real-systemd test therefore takes this fixture: it gets
-a project id no other test or project shares, and teardown stops that one
+a project id no other test or project shares, a ``project_root`` directory
+named by it (a project's id is always its root's basename), and teardown stops that one
 slice (never ``df.slice``, the shared parent of every production project
 slice) and reverts any runtime property set on it.
 
@@ -22,6 +23,7 @@ import subprocess
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from shared.cgroup_slice import project_slice_name
@@ -31,13 +33,16 @@ from shared.cgroup_slice import project_slice_name
 class RealProjectSlice:
     project_id: str
     slice_name: str
+    project_root: Path
 
 
 @pytest.fixture
-def real_project_slice() -> Iterator[RealProjectSlice]:
+def real_project_slice(tmp_path: Path) -> Iterator[RealProjectSlice]:
     project_id = f'dftest_{uuid.uuid4().hex[:10]}'
     slice_name = project_slice_name(project_id)
-    yield RealProjectSlice(project_id=project_id, slice_name=slice_name)
+    project_root = tmp_path / project_id
+    project_root.mkdir()
+    yield RealProjectSlice(project_id=project_id, slice_name=slice_name, project_root=project_root)
     for verb in ('stop', 'revert'):
         with contextlib.suppress(Exception):
             subprocess.run(

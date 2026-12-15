@@ -125,7 +125,8 @@ The user's answer sets the disposition:
                   details="Accepted by <who> on <date>. Reopen if <condition>.",
                   metadata={"source": "review", "x_finding_key": finding["key"], "x_finding_run": run_id,
                             "x_acceptance_reason": "<the reason, as the user gave it>"})
-  set_task_status(id=r["task_id"], status="cancelled", project_root=project_root)
+  set_task_status(id=r["task_id"], status="cancelled", project_root=project_root,
+                  cancel_reason={"kind": "wont_fix", "note": "accepted: see x_acceptance_reason"})
   ```
 
   The reason goes in at submit, so the task is never seen cancelled without it. The acceptance task was filed a moment ago, so nothing depends on it or was spawned from it, and the cancel needs no `children`. A `cancel_children_undispositioned` refusal means something attached to it since: run `/cancel-with-children <task_id>`. Never accept by deferring: a `deferred` task is postponed work (contract §7).

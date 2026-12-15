@@ -232,8 +232,10 @@ UV_PATH="$(command -v uv)"
 # KNOWN_PROJECT_ROOTS_ENV, and reconciliation/harness.py raises
 # UnknownProjectError for a project outside the resulting set. Collapsing it
 # de-registers every OTHER project from RECONCILIATION — and invisibly, because
-# the post-install parity gate (section 12) checks only host-invariant safety
-# directives and is structurally incapable of seeing this variable's value.
+# the post-install parity gate (section 11) cannot see this variable's value:
+# its required directives exclude host-local names, and its comparison against
+# a fresh render of the template is a PRESERVING render, which keeps this
+# host's value from the installed unit before comparing.
 #
 # THE RENDERER OWNS THE DESTINATION rather than being redirected into it.
 # `python3 render_systemd_unit.py ... > "$UNIT_DIR/<unit>"` would be the same
@@ -1221,9 +1223,13 @@ else
 fi
 
 # Fused-memory unit parity check — guard host-invariant safety switches
-# (Environment=MEM0_TELEMETRY=false, WatchdogSec=120).  Warn-only: drift does
-# not abort the install; re-run with --fix to correct in-place without clobbering
-# host-specific lines (e.g. extra DASHBOARD_KNOWN_PROJECT_ROOTS entries).
+# (Environment=MEM0_TELEMETRY=false, WatchdogSec=120), and compare the whole
+# unit file with a fresh preserving render of the template: rendered with the
+# same REPO_ROOT and UV_PATH section 4 used, keeping this host's ENV_POLICY
+# host-local values (e.g. extra DASHBOARD_KNOWN_PROJECT_ROOTS entries), so it
+# cannot see their values either.  Warn-only: drift does not abort the install;
+# --fix corrects missing required directives in place without clobbering
+# host-specific lines, and never applies a render difference.
 #
 # POST-INSTALL HEALTH CHECK, not a gate on anything: the fused-memory unit is
 # rendered and installed back in section 4, and nothing installs after this
@@ -1255,7 +1261,9 @@ else
   # The `&& x=0 || x=$?` idiom is what keeps `set -e` from aborting here.
   _fm_parity_out="$(python3 "$_fm_parity_script" \
        --installed "$UNIT_DIR/fused-memory.service" \
-       --template  "$REPO_ROOT/scripts/fused-memory.service.template" 2>&1)" \
+       --template  "$REPO_ROOT/scripts/fused-memory.service.template" \
+       --repo-root "$REPO_ROOT" \
+       --uv-path   "$UV_PATH" 2>&1)" \
        && _fm_parity_exit=0 || _fm_parity_exit=$?
   printf '%s\n' "$_fm_parity_out"
 
@@ -1269,7 +1277,7 @@ else
     fail "  nothing about this host. Check the script path and its flags."
     ;;
   parity)
-    ok "Fused-memory unit: parity with template (all safety directives present)"
+    ok "Fused-memory unit: parity with template (required directives present, matches a fresh render)"
     ;;
   absent)
     warn "Fused-memory unit: not installed at $UNIT_DIR/fused-memory.service (skipping parity check)"
@@ -1303,6 +1311,9 @@ else
     warn "Fused-memory unit: DRIFT detected or unverifiable state — see the"
     warn "  [fused_memory_unit_parity] report above for which it was."
     warn "  Missing directives: run python3 $_fm_parity_script --fix."
+    warn "  A render difference ([render-missing]/[render-extra]): --fix CANNOT"
+    warn "  resolve it — re-run this script to re-render the unit, or move a"
+    warn "  host-only setting into a drop-in."
     warn "  A drop-in override: --fix CANNOT resolve it — it appends to the"
     warn "  unit FILE and the override lives in a different one, so it needs"
     warn "  manual removal (or move the setting into the committed template)."

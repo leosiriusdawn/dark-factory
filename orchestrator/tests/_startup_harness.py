@@ -12,14 +12,19 @@ import dataclasses
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import branch_merge_request, lane_scene_config
+from _task_store_session import AppliedWritesTaskStoreSession
+from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 
-from orchestrator.config import GitConfig
+from orchestrator.config import GitConfig, PsiAdmissionConfig
+from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
+from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 #: The stubbed table steps in run() order, as (step name, Harness attribute).
@@ -61,21 +66,31 @@ _SCENE_GIT = GitConfig(
 _REAL_STARTUP_STEPS = UNSTUBBED_STEPS | {'1c0a'}
 
 
-def merge_lane_harness_factory(
-    tmp_path: Path, *, real_steps: frozenset[str] = frozenset(),
-) -> Callable[[], Harness]:
-    """Build Harnesses over ONE seeded repo, each running the real 1b and 1c0a.
+class HarnessMaker(Protocol):
+    def __call__(self, *, real_steps: frozenset[str] | None = None) -> Harness: ...
 
-    *real_steps* names further ``STUBBED_STEPS`` steps each Harness keeps real.
-    A later Harness sees the journal and runs.db an earlier one left.
-    """
+
+def _kept_real(real_steps: frozenset[str]) -> frozenset[str]:
     unknown = real_steps - {step for step, _attr in STUBBED_STEPS}
     if unknown:
         raise ValueError(f'not stubbed startup steps: {sorted(unknown)}')
-    kept_real = _REAL_STARTUP_STEPS | real_steps
+    return _REAL_STARTUP_STEPS | real_steps
+
+
+def merge_lane_harness_factory(
+    tmp_path: Path, *, real_steps: frozenset[str] = frozenset(),
+) -> HarnessMaker:
+    """Build Harnesses over ONE seeded repo, each running the real 1b and 1c0a.
+
+    *real_steps* names further ``STUBBED_STEPS`` steps each Harness keeps real;
+    one call may name its own instead. A later Harness sees the journal and
+    runs.db an earlier one left.
+    """
+    factory_kept_real = _kept_real(real_steps)
     repo = seed_repo(tmp_path / 'repo')
 
-    def make() -> Harness:
+    def make(*, real_steps: frozenset[str] | None = None) -> Harness:
+        kept_real = factory_kept_real if real_steps is None else _kept_real(real_steps)
         with patch('orchestrator.harness.McpLifecycle') as mock_mcp_cls, \
              patch('orchestrator.harness.Scheduler'), \
              patch('orchestrator.harness.BriefingAssembler'):
@@ -139,6 +154,20 @@ MERGE_WORKER_SHUTDOWN_OUTCOME = SimpleNamespace(
 )
 
 
+#: A content conflict and a merge-screen block, spelled out for the same reason.
+#: ``EscalationCategory`` values equal the lane's ``MergeBlockCategory`` members.
+CONTENT_CONFLICT_OUTCOME = SimpleNamespace(
+    status='conflict', reason='rebase conflict with main',
+    block_category=EscalationCategory.MERGE_ERROR,
+    failure_category=None, failure_cause_hint=None, merge_sha=None,
+)
+MERGE_SCREEN_OUTCOME = SimpleNamespace(
+    status='blocked', reason='merge screen refused the branch',
+    block_category=EscalationCategory.MERGE_SCREEN,
+    failure_category=None, failure_cause_hint=None, merge_sha=None,
+)
+
+
 def recovered_request(task_id: str, *, task_files: list[str] | None = None) -> SimpleNamespace:
     """A merge request of task *task_id* as step 1c0a recovers it, its outcome unset."""
     return SimpleNamespace(
@@ -158,7 +187,81 @@ async def recover_requests(h: Harness, *requests: SimpleNamespace) -> dict:
         return await h._recover_pending_merges()
 
 
+async def run_startup_steps(h: Harness, *steps: str) -> None:
+    """Await *h*'s startup-table steps named *steps* (``STUBBED_STEPS`` names), in that order."""
+    attrs = dict(STUBBED_STEPS)
+    unknown = [step for step in steps if step not in attrs]
+    if unknown:
+        raise ValueError(f'not startup-table steps: {unknown}')
+    for step in steps:
+        result = getattr(h, attrs[step])()
+        if attrs[step] not in SYNC_STEPS:
+            await result
+
+
 async def drain_background_tasks(h: Harness) -> None:
     """Await the background work *h* has scheduled, such as a recovered outcome's settle."""
     await asyncio.sleep(0)
     await asyncio.gather(*h._background_tasks)
+
+
+@dataclasses.dataclass(frozen=True)
+class RejoinScene:
+    """One start of the merge-lane harness over a real Scheduler whose task store applies its writes.
+
+    The task store, event store and override store outlive a :meth:`restarted` scene,
+    as the fused-memory server and runs.db outlive an orchestrator restart. Each
+    start's Harness has its own run id, ``run-rejoin-<start>``, so a restart
+    carries a new claimant-lease identity.
+    """
+
+    make: HarnessMaker
+    harness: Harness
+    scheduler: Scheduler
+    session: AppliedWritesTaskStoreSession
+    store: EventStore
+    overrides: OverrideStore
+    start: int
+
+    async def restarted(self, *, real_steps: frozenset[str] = frozenset()) -> RejoinScene:
+        """The next start: a fresh Harness and Scheduler over the same stores, the journal kept.
+
+        *real_steps* names the ``STUBBED_STEPS`` steps the new Harness keeps real.
+        """
+        return await _start(
+            self.make, self.session, self.store, self.overrides,
+            start=self.start + 1, real_steps=real_steps,
+        )
+
+
+async def rejoin_scene(
+    tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (),
+    real_steps: frozenset[str] = frozenset(),
+) -> RejoinScene:
+    """A harness with a real merge worker over a task store holding *rows*; *pinned* are pinned.
+
+    *real_steps* names the ``STUBBED_STEPS`` steps the Harness keeps real.
+    """
+    make = merge_lane_harness_factory(tmp_path)
+    overrides = OverrideStore(tmp_path / 'overrides.db')
+    session = AppliedWritesTaskStoreSession(rows)
+    store = EventStore(tmp_path / 'runs.db', 'run-rejoin')
+    scene = await _start(make, session, store, overrides, start=1, real_steps=real_steps)
+    for task_id in pinned:
+        overrides.set_override(str(scene.harness.config.project_root), task_id, pinned=True)
+    return scene
+
+
+async def _start(
+    make: HarnessMaker, session: AppliedWritesTaskStoreSession,
+    store: EventStore, overrides: OverrideStore, *, start: int, real_steps: frozenset[str],
+) -> RejoinScene:
+    h = make(real_steps=real_steps)
+    h._run_id = f'run-rejoin-{start}'
+    h.config.psi_admission = PsiAdmissionConfig(enabled=False)
+    h.event_store = store
+    scheduler = Scheduler(
+        h.config, event_store=store, override_store=overrides, mcp_session=session,
+    )
+    await start_real_merge_worker(h, scheduler)
+    return RejoinScene(make, h, scheduler, session, store, overrides, start)

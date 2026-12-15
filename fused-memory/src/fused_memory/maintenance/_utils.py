@@ -48,8 +48,9 @@ class ServiceOpen(StrEnum):
     """How :func:`maintenance_stores` opens the service it yields.
 
     * ``FULL`` opens the write journal, then awaits ``initialize()``: every
-      backend, startup maintenance and the durable queue's store, which is
-      opened but runs no worker.
+      backend and the durable queue's store, which is opened but runs no
+      worker. It writes nothing to the graph: graph startup maintenance is the
+      server's (``MemoryService.run_startup_maintenance``).
     * ``READS`` opens the write journal, then awaits ``initialize_for_reads()``:
       the stores a read-only run needs, and no queue store.
     * ``NONE`` opens nothing; only the backends that connect lazily on first

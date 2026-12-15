@@ -4,9 +4,10 @@ THE INVARIANT UNDER TEST
 ────────────────────────
 Every on-disk transcript read reachable from ``run_cli_subprocess`` —
 ``count_transcript_turns`` in the startup-regime poll and in the working-regime
-progress-extension poll, plus ``read_transcript_records`` in the post-kill
-``except TimeoutError:`` re-read and on the normal-exit path — must execute on a
-worker thread (``asyncio.to_thread``), NOT on the thread running the event loop.
+progress-extension poll, ``startup_complete_for_session`` at the startup-kill
+site, plus ``read_transcript_records`` in the post-kill ``except TimeoutError:``
+re-read and on the normal-exit path — must execute on a worker thread
+(``asyncio.to_thread``), NOT on the thread running the event loop.
 
 WHY IT MATTERS.  The orchestrator runs every role of every concurrent task on
 ONE event loop (``orchestrator/src/orchestrator/cli.py``, ``asyncio.run(_main())``).
@@ -60,38 +61,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _transcript_fixtures import assistant_record, confirmed_bash_launch
+from _watchdog_fakes import make_watchdog_proc
 
 from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
 
 pytestmark = pytest.mark.medium
 
 # ── Fake process builders ───────────────────────────────────────────────────
-# Copied in spirit from TestRunSubprocessWatchdog._make_hanging_proc
-# (in shared/tests/test_cli_invoke.py) so this file stands alone, matching how
-# test_cli_invoke_background.py / test_cli_invoke_sandbox_wrap.py each carry
-# their own fixtures rather than importing across test modules.
-
-
-def _make_hanging_proc():
-    """Return (proc, call_count) whose communicate() hangs on call 1 and raises
-    TimeoutError on call 2 (the post-SIGTERM retry) → SIGKILL branch."""
-    call_count = [0]
-
-    async def communicate_side_effect(input=None):
-        call_count[0] += 1
-        if call_count[0] == 1:
-            # Hang until the watchdog cancels comm_task — CancelledError lands here.
-            await asyncio.Event().wait()
-        raise TimeoutError
-
-    proc = MagicMock()
-    proc.communicate = communicate_side_effect
-    proc.terminate = MagicMock()
-    proc.kill = MagicMock()
-    proc.wait = AsyncMock()
-    proc.returncode = None
-    proc.pid = 12345
-    return proc, call_count
+# The hanging (watchdog-kill) proc is the shared one in _watchdog_fakes.py;
+# the builders below are specific to this file's reads.
 
 
 def _make_delayed_success_proc(
@@ -274,7 +252,7 @@ class TestStartupRegimePollOffLoop:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = _make_hanging_proc()
+        proc = make_watchdog_proc()
         ticks = [0]
         deltas: list[int] = []
         slept = [False]
@@ -410,6 +388,50 @@ class TestWorkingRegimeExtensionPollOffLoop:
         )
 
 
+class TestStartupCompletionReadOffLoop:
+    """The startup-completion predicate read at ``run_cli_subprocess``'s startup-kill site.
+
+    It runs only when a server-error extension is set and the grace has passed
+    on an explicit 0-turn read. The stand-in answers False, so the kill
+    follows at the grace and the run ends.
+    """
+
+    async def test_startup_completion_read_runs_off_the_loop_thread(self, tmp_path):
+        loop_ident = threading.get_ident()
+        cfg_dir = tmp_path / 'cfg'
+        cfg_dir.mkdir()
+        proc = make_watchdog_proc()
+        recorded: list[int] = []
+
+        with (
+            patch(
+                'shared.cli_invoke.asyncio.create_subprocess_exec',
+                side_effect=_fake_exec_returning(proc),
+            ),
+            patch('shared.cli_invoke.terminate_process_group', AsyncMock()),
+            patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+            patch(
+                'shared.cli_invoke.startup_complete_for_session',
+                side_effect=_ident_recorder(recorded, False),
+            ),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(
+                    session_id=str(uuid.uuid4()), config_dir=cfg_dir,
+                    startup_grace_secs=0.05, server_error_startup_grace_secs=0.2,
+                ),
+            )
+
+        assert result.timed_out is True
+        assert recorded, 'Expected the startup-kill site to read the startup-completion predicate'
+        assert loop_ident not in recorded, (
+            f'startup_complete_for_session ran on the event-loop thread ({loop_ident}). '
+            f'Recorded idents: {sorted(set(recorded))}'
+        )
+
+
 class TestTimeoutPathRereadOffLoop:
     """The one-shot post-kill re-read inside ``run_cli_subprocess``'s
     ``except TimeoutError:`` handler must run off the loop.
@@ -434,7 +456,7 @@ class TestTimeoutPathRereadOffLoop:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = _make_hanging_proc()
+        proc = make_watchdog_proc()
         handler_reads: list[int] = []
         records = [{'type': 'assistant', 'message': {'model': 'claude-sonnet-5'}}] * 7
 
@@ -488,7 +510,7 @@ class TestTimeoutPathRereadOffLoop:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = _make_hanging_proc()
+        proc = make_watchdog_proc()
         recorded: list[int] = []
 
         with (

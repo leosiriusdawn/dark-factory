@@ -29,6 +29,7 @@ from shared.task_claimant import CLAIMANT_LIVENESS, compose_claimant_run_id
 from orchestrator.claimant_lease import ClaimantLease, Ownership, lease_claimant_run_id
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.types import InFlightMergeRegistry
+from orchestrator.restored_hold import RestoredHoldKind
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_ground_truth import TaskGroundTruth
 
@@ -92,7 +93,9 @@ class _Scene:
         request = asyncio.get_running_loop().create_future()
         self.requests.append(request)
         assert self.registry.acquire(TID, TID, request, request_id='req-1', source='recovery')
-        assert self.scheduler.restore_hold(TID, ['lib.py'], reason='recovered merge request').acquired
+        assert self.scheduler.restore_hold(
+            TID, ['lib.py'], reason='recovered merge request', kind=RestoredHoldKind.RECOVERED_REQUEST,
+        ).acquired
 
 
 async def _live_workflow(scene: _Scene) -> None:

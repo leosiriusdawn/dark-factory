@@ -10,7 +10,6 @@ import itertools
 import json
 import logging
 import os
-import re
 import sys
 import tempfile
 import uuid
@@ -22,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import startup_completion_fixtures as scf
 from _transcript_fixtures import assistant_record, bash_launch, bg_launch_result
+from _watchdog_fakes import ELAPSED_ROUNDING_SECS, make_watchdog_proc, parse_kill_stderr
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import (
@@ -2465,6 +2465,34 @@ class TestInvokeClaudeAgentForwardsStartupGraceSecs:
         )
 
 
+class TestInvokeClaudeAgentForwardsServerErrorStartupGrace:
+    """invoke_claude_agent hands server_error_startup_grace_secs to the runner's TranscriptWatch (C5)."""
+
+    @staticmethod
+    async def _captured_watch(tmp_path, **kwargs) -> TranscriptWatch:
+        captured: dict = {}
+
+        async def capturing_run_subprocess(cmd, cwd, env, **runner_kwargs):
+            captured.update(runner_kwargs)
+            return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
+
+        await invoke_claude_agent(
+            prompt='x', system_prompt='s', cwd=tmp_path,
+            runner=capturing_run_subprocess, **kwargs,
+        )
+        return captured['transcript']
+
+    async def test_a_set_extension_reaches_the_transcript_watch(self, tmp_path):
+        watch = await self._captured_watch(tmp_path, server_error_startup_grace_secs=444.0)
+
+        assert watch.server_error_startup_grace_secs == 444.0
+
+    async def test_an_omitted_extension_leaves_it_unset(self, tmp_path):
+        watch = await self._captured_watch(tmp_path)
+
+        assert watch.server_error_startup_grace_secs is None
+
+
 class TestInvokeClaudeAgentForwardsProgressExtensionParams:
     """invoke_claude_agent must forward working_idle_secs/absolute_cap_secs to run_cli_subprocess.
 
@@ -4240,43 +4268,13 @@ def _kill_decision_clock():
     return _side_effect, decided_at
 
 
-@pytest.mark.asyncio
-def _make_watchdog_proc(*, flush: tuple[bytes, bytes] | None = None) -> MagicMock:
-    """A fake CLI proc that drives ``run_cli_subprocess``'s watchdog kill path.
-
-    communicate() hangs on its first call until the watchdog cancels it. Its
-    second call, inside the SIGTERM grace, raises TimeoutError when *flush* is
-    None (the SIGKILL branch, so ``terminate_process_group`` is called) and
-    returns *flush* otherwise (the SIGTERM-flush branch).
-    """
-    calls = 0
-
-    async def communicate(input=None):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            await asyncio.Event().wait()
-        if flush is None:
-            raise TimeoutError
-        return flush
-
-    proc = MagicMock()
-    proc.communicate = communicate
-    proc.terminate = MagicMock()
-    proc.kill = MagicMock()
-    proc.wait = AsyncMock()
-    proc.returncode = None
-    proc.pid = 12345
-    return proc
-
-
 class TestRunSubprocessWatchdog:
     """Two-regime liveness watchdog tests for run_cli_subprocess.
 
     These tests verify that the new watchdog param ``startup_grace_secs``
     enables a fast pre-turn-1 kill when a zero-turn startup wedge is detected,
     distinct from the per-role post-turn-1 ceiling. They drive the kill path
-    with ``_make_watchdog_proc``'s SIGKILL-branch fake.
+    with ``make_watchdog_proc``'s SIGKILL-branch fake.
     """
 
     async def test_startup_wedge_killed_at_grace_not_ceiling(self, tmp_path):
@@ -4293,7 +4291,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -4340,7 +4338,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4381,7 +4379,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         _write_model_transcript(cfg_dir, sid, [{'type': 'assistant'}] * 5)
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4427,7 +4425,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4470,7 +4468,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4501,18 +4499,7 @@ class TestRunSubprocessWatchdog:
         terminate_pg_mock.assert_called_once()
 
 
-_KILL_STDERR_RE = re.compile(
-    r'after (\d+\.\d)s: (\w+) timeout \(bound=([^),]+)(?:, idle=(\d+\.\d)s)?\)'
-)
-_ELAPSED_ROUNDING_SECS = 0.05
 _SLOW_SPAWN_SECS = 0.5
-
-
-def _parse_kill_stderr(stderr: str) -> tuple[float, str, str, float | None]:
-    match = _KILL_STDERR_RE.search(stderr)
-    assert match is not None, f'stderr names no attributed watchdog kill: {stderr!r}'
-    idle = None if match.group(4) is None else float(match.group(4))
-    return float(match.group(1)), match.group(2), match.group(3), idle
 
 
 @pytest.mark.asyncio
@@ -4522,7 +4509,7 @@ def _parse_kill_stderr(stderr: str) -> tuple[float, str, str, float | None]:
 class TestWatchdogKillAttribution:
     """Each watchdog kill tier names its own regime, bound and real elapsed time in stderr.
 
-    Drives ``run_cli_subprocess`` with ``_make_watchdog_proc``, through both
+    Drives ``run_cli_subprocess`` with ``make_watchdog_proc``, through both
     its SIGKILL and its SIGTERM-flush branch. No poll cadence is patched: in
     both regimes each poll already wakes at the nearest kill deadline.
     """
@@ -4552,7 +4539,7 @@ class TestWatchdogKillAttribution:
     @staticmethod
     def _assert_attributed(result, *, regime, bound, timeout_seconds):
         assert result.timed_out is True
-        elapsed, named_regime, named_bound, idle = _parse_kill_stderr(result.stderr)
+        elapsed, named_regime, named_bound, idle = parse_kill_stderr(result.stderr)
         assert named_regime == regime.value
         assert named_bound == bound
         if regime is not KillRegime.ROLE_CEILING:
@@ -4560,15 +4547,15 @@ class TestWatchdogKillAttribution:
         bound_secs = float(bound.removesuffix('s'))
         governed = idle if regime is KillRegime.WORKING_IDLE else elapsed
         assert governed is not None, f'a {regime.value} kill names no idle time: {result.stderr!r}'
-        assert governed + _ELAPSED_ROUNDING_SECS >= bound_secs, (
+        assert governed + ELAPSED_ROUNDING_SECS >= bound_secs, (
             f'kill reported at {governed}s, before its own {bound} bound'
         )
         if idle is not None:
             assert regime is KillRegime.WORKING_IDLE, result.stderr
-            assert idle - _ELAPSED_ROUNDING_SECS <= elapsed, (
+            assert idle - ELAPSED_ROUNDING_SECS <= elapsed, (
                 f'idle {idle}s exceeds the total elapsed {elapsed}s'
             )
-        assert elapsed - _ELAPSED_ROUNDING_SECS <= result.duration_ms / 1000, (
+        assert elapsed - ELAPSED_ROUNDING_SECS <= result.duration_ms / 1000, (
             f'kill reported at {elapsed}s, after the run ended ({result.duration_ms}ms)'
         )
 
@@ -4579,7 +4566,7 @@ class TestWatchdogKillAttribution:
         return TranscriptWatch(session_id=str(uuid.uuid4()), config_dir=cfg_dir, **bounds)
 
     async def test_startup_grace_sigkill_names_the_grace_not_the_ceiling(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=12.0,
@@ -4594,7 +4581,7 @@ class TestWatchdogKillAttribution:
 
     async def test_startup_grace_sigterm_flush_keeps_the_cli_tail(self, tmp_path):
         result = await self._run(
-            tmp_path, _make_watchdog_proc(flush=(b'', b'cli tail')), timeout_seconds=12.0,
+            tmp_path, make_watchdog_proc(flush=(b'', b'cli tail')), timeout_seconds=12.0,
             transcript=self._watch(tmp_path, startup_grace_secs=0.05),
             turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=0),
         )
@@ -4606,7 +4593,7 @@ class TestWatchdogKillAttribution:
         assert result.stderr.endswith('cli tail')
 
     async def test_working_idle_names_the_idle_bound(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.05,
@@ -4622,7 +4609,7 @@ class TestWatchdogKillAttribution:
         )
 
     async def test_absolute_cap_names_the_cap(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.05,
@@ -4636,8 +4623,23 @@ class TestWatchdogKillAttribution:
             result, regime=KillRegime.ABSOLUTE_CAP, bound='0.2s', timeout_seconds=0.05
         )
 
+    async def test_server_error_startup_grace_names_the_extended_bound(self, tmp_path):
+        watch = self._watch(tmp_path, startup_grace_secs=0.05, server_error_startup_grace_secs=0.2)
+        assert watch.config_dir is not None and watch.session_id is not None
+        _write_model_transcript(watch.config_dir, watch.session_id, [{'type': 'user'}])
+
+        result = await self._run(
+            tmp_path, make_watchdog_proc(), timeout_seconds=12.0,
+            transcript=watch, turns_patch=None,
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.SERVER_ERROR_STARTUP_GRACE, bound='0.2s',
+            timeout_seconds=12.0,
+        )
+
     async def test_unreadable_transcript_kill_names_the_role_ceiling(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.3,
@@ -4650,7 +4652,7 @@ class TestWatchdogKillAttribution:
         )
 
     async def test_flat_path_without_transcript_names_the_role_ceiling(self, tmp_path):
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.2, transcript=None, turns_patch=None,
@@ -4675,9 +4677,9 @@ class TestWatchdogKillAttribution:
             spawn_secs=_SLOW_SPAWN_SECS,
         )
 
-        elapsed, regime, _, _ = _parse_kill_stderr(result.stderr)
+        elapsed, regime, _, _ = parse_kill_stderr(result.stderr)
         assert regime == KillRegime.ROLE_CEILING.value
-        assert elapsed + _SLOW_SPAWN_SECS <= result.duration_ms / 1000 + _ELAPSED_ROUNDING_SECS, (
+        assert elapsed + _SLOW_SPAWN_SECS <= result.duration_ms / 1000 + ELAPSED_ROUNDING_SECS, (
             f'kill elapsed {elapsed}s counts the {_SLOW_SPAWN_SECS}s spawn '
             f'(duration {result.duration_ms}ms)'
         )
@@ -4695,7 +4697,7 @@ class TestWatchdogKillAttribution:
         (``docs/startup-completion-artifact-matrix.md`` F2).
         """
         config_dir, sid = scf.materialize_config_dir(row, tmp_path / row['id'])
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         startup_killable = row['substrate_returns']['count_transcript_turns'] == 0
 
         result = await self._run(
@@ -4915,7 +4917,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -5021,7 +5023,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -5069,7 +5071,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc = _make_watchdog_proc()
+        proc = make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 

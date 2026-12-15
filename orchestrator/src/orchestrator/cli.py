@@ -20,11 +20,24 @@ import click
 from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
-from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, load_program_dotenv, pass_config
-from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
+from orchestrator.cli_config import (
+    CONFIG_OPTION_HELP_PREFIX,
+    load_program_dotenv,
+    pass_config,
+    pass_config_loader,
+)
+from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
+from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
+from orchestrator.verify_cache.stage1_report_limits import (
+    FILE_EVERY_HOURS_DEFAULT,
+    FILING_CAP,
+    KEY_FILES_PER_MODULE_DEFAULT,
+    KEY_UNITS_PER_RUN_DEFAULT,
+    LANDINGS_PER_RUN_DEFAULT,
+)
 from orchestrator.verify_cancel import (
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
@@ -576,17 +589,29 @@ def verify_cache_audit_run_cmd(config: OrchestratorConfig, nodes: tuple[str, ...
     sys.exit(asyncio.run(run_audit(tree, config, store_of(tree), nodes)))
 
 
+def _checked_plain_every_option(_ctx: click.Context, _param: click.Parameter, value: int) -> int:
+    try:
+        return checked_plain_every(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
 @verify_cache_group.command('observe-run')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree observed.')
 @click.option('--every-hours', type=click.FloatRange(min=0, min_open=True), required=True,
-              help='How long a usable observed pass stays current before the next is due.')
-def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float):
+              help='How long a usable pass of either kind, observed or plain, stays current before the next is due.')
+@click.option('--plain-every', type=int, default=PLAIN_EVERY_DEFAULT, show_default=True,
+              callback=_checked_plain_every_option,
+              help='One due pass in this many runs plain, without the observer, as the baseline for what '
+                   'observing costs; 0 means never.')
+def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float, plain_every: int):
     """Run every module's test leg under the verify cache's observer, when a pass is due.
 
     The offline lane's verify-cache-observe command (plans/verify-result-cache-prd-a7-per-test.md O6b).
     Each test that failed under observation is re-run unobserved and flagged; the pass record goes
-    to the observation store under the tree's main checkout's data/. Exits 0 when no pass is due or
-    the pass left a usable record, 1 when it could not run or left none; it never names a test.
+    to the observation store under the tree's main checkout's data/. One due pass in --plain-every
+    runs plain instead: each module once, unobserved, timed as the baseline (A7.22). Exits 0 when no
+    pass is due or the pass left a usable record, 1 when it could not run or left none; it never names a test.
     """
     from orchestrator.verify_cache.audit_run import drop_runner_only_env
     from orchestrator.verify_cache.observation_store import store_of
@@ -594,7 +619,7 @@ def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float)
 
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
-    inputs = ObservedPassInputs(tree, config, store_of(tree), every_hours)
+    inputs = ObservedPassInputs(tree, config, store_of(tree), every_hours, plain_every=plain_every)
     sys.exit(asyncio.run(observe_run(inputs, real_seams(tree, config))))
 
 
@@ -609,6 +634,98 @@ def verify_cache_observed_pass_check_cmd():
     from orchestrator.verify_cache.observed_pass import run_check
 
     sys.exit(run_check(store_of(Path.cwd())))
+
+
+@verify_cache_group.command('report')
+@pass_config_loader(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree. '
+                         'Not needed with --check or --capstone-check.')
+@click.option('--file-every-hours', type=click.FloatRange(min=0, min_open=True), default=FILE_EVERY_HOURS_DEFAULT,
+              help=f'At most {FILING_CAP} defect tasks are filed per this many hours; '
+                   f'the report\'s own window ({FILE_EVERY_HOURS_DEFAULT:g}) when omitted.')
+@click.option('--key-units-per-run', type=click.IntRange(min=1), default=KEY_UNITS_PER_RUN_DEFAULT,
+              help='At most this many units are keyed per run; a unit keys one (observed pass, commit) pair '
+                   'or compares two observations of one pass\'s sampled tests.')
+@click.option('--landings-per-run', type=click.IntRange(min=1), default=LANDINGS_PER_RUN_DEFAULT,
+              help='At most this many landings on main have their fall-back places computed per run.')
+@click.option('--key-files-per-module', type=click.IntRange(min=1), default=KEY_FILES_PER_MODULE_DEFAULT,
+              help='Every test of this many test files per module is sampled for the key figures.')
+@click.option('--check', is_flag=True,
+              help='Run no report: answer whether the newest report run measured every section and its filing is '
+                   'done (predicate πR), reading the records of the current directory\'s main checkout.')
+@click.option('--capstone-check', is_flag=True,
+              help='Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes '
+                   'since its anchor (predicate πC), reading the current directory\'s main checkout.')
+def verify_cache_report_cmd(
+    config_loader: Callable[[], OrchestratorConfig], file_every_hours: float, key_units_per_run: int,
+    landings_per_run: int, key_files_per_module: int, check: bool, capstone_check: bool,
+):
+    """Print the stage-1 report's four defect tables from the observation store, filing the first and the third,
+    its key figures, the cost of observing and the capstone's anchor.
+
+    plans/verify-result-cache-prd-a7-per-test.md A7.4 and leaves R2 and R3. Every line is a '# ' comment naming no
+    test. The key figures say how often a narrow key would have held at a merge verify, what differed between runs
+    under the same key, and which fall-back places tests reach; they file nothing.
+    The work per run is bounded: each run keys at most the given units and landings and keeps the rest for later.
+    Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
+    an unreachable task server or a filing already in progress is printed and exits 0.
+
+    --check and --capstone-check (A7.20's πR and πC) run no report and need no config: each reads the records of
+    the current directory's main checkout, writes nothing, ends with a compact JSON note, and exits 0 on pass,
+    75 on not yet and 1 when a record cannot be read or the directory is in no checkout.
+    """
+    from datetime import UTC, datetime
+
+    from shared.project_layout import CheckoutRootError, main_checkout_of, runs_db
+
+    from orchestrator.verify_cache.defect_filing import file_rows
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.stage1.keying_run import KeyingLimits
+    from orchestrator.verify_cache.stage1_report import (
+        EXIT_COULD_NOT_READ,
+        ReportInputs,
+        run_report,
+    )
+    from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+
+    if check and capstone_check:
+        raise click.UsageError('give at most one of --check and --capstone-check')
+    if check or capstone_check:
+        from orchestrator.verify_cache.stage1_report_checks import (
+            run_capstone_check,
+            run_report_check,
+            run_unreadable,
+        )
+
+        try:
+            checkout = main_checkout_of(Path.cwd())
+        except CheckoutRootError as exc:
+            sys.exit(run_unreadable(f'no main checkout for {Path.cwd()}: {exc}'))
+        if check:
+            sys.exit(run_report_check(checkout))
+        main_ref = GitConfig.model_fields['main_branch'].default
+        sys.exit(asyncio.run(run_capstone_check(checkout, main_ref, datetime.now(UTC))))
+
+    config = config_loader()
+    tree = Path(config.project_root)
+    try:
+        main_checkout = main_checkout_of(tree)
+    except CheckoutRootError as exc:
+        say(f'{STATE_TEXT[SectionState.COULD_NOT_READ]}: no main checkout for {tree}: {exc}')
+        sys.exit(EXIT_COULD_NOT_READ)
+    inputs = ReportInputs(
+        tree=tree,
+        store=store_of(tree),
+        main_checkout=main_checkout,
+        filer=functools.partial(file_rows, config.fused_memory.url),
+        file_every_hours=file_every_hours,
+        now=datetime.now(UTC),
+        home=Path.home(),
+        runs_db=runs_db(main_checkout),
+        main_ref=config.git.main_branch,
+        keying=KeyingLimits(key_units_per_run, landings_per_run, key_files_per_module),
+    )
+    sys.exit(asyncio.run(run_report(inputs)))
 
 
 @verify_cache_group.command('record-run')

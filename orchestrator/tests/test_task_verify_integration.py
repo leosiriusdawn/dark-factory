@@ -657,8 +657,7 @@ class TestHostHealthWithTheMergeWorker:
             since_recovery = len(scene.laptop.calls)
             scene.laptop.publish_connect_fails = False
             scene.laptop.ensure = Ensure()
-            if not skew:
-                scene.laptop.healthy = True
+            scene.laptop.healthy = True
             await scene.until(
                 lambda: not scene.laptop_row()['quarantined'], what='the sweep to readmit the laptop',
             )

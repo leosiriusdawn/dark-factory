@@ -283,6 +283,28 @@ class TestVerifyRecordsItsOutcomes:
         )
 
     @pytest.mark.large
+    def test_a_dispatch_reason_is_recorded_on_the_run(self, tmp_path):
+        project = _Project(tmp_path)
+
+        result = project.verify(dispatch_reason='cross_check')
+
+        assert result.passed, result.test_output
+        assert result.run_key
+        run = verify_outcome_store.run_identity(project.store, result.run_key)
+        assert run is not None and run.dispatch_reason == 'cross_check'
+
+    @pytest.mark.large
+    def test_a_verify_given_no_dispatch_reason_records_none(self, tmp_path):
+        project = _Project(tmp_path)
+
+        result = project.verify()
+
+        assert result.passed, result.test_output
+        assert result.run_key
+        run = verify_outcome_store.run_identity(project.store, result.run_key)
+        assert run is not None and run.dispatch_reason is None
+
+    @pytest.mark.large
     def test_a_verify_without_an_archive_records_nothing(self, tmp_path):
         project = _Project(tmp_path)
 
@@ -351,3 +373,20 @@ class TestLocalRunnerHandsRunScopedTheChain:
         _merge_verify(tmp_path, scoped)
 
         assert scoped.options and all('chain_task_ids' not in options for options in scoped.options)
+
+
+class TestLocalRunnerHandsRunScopedTheReason:
+    def test_the_dispatch_reason_reaches_run_scoped(self, tmp_path):
+        scoped = _ScopedCalls()
+
+        result = _merge_verify(tmp_path, scoped, dispatch_reason='cross_check')
+
+        assert result.passed
+        assert [options['dispatch_reason'] for options in scoped.options] == ['cross_check']
+
+    def test_without_a_reason_run_scoped_gets_no_dispatch_reason_keyword(self, tmp_path):
+        scoped = _ScopedCalls()
+
+        _merge_verify(tmp_path, scoped)
+
+        assert scoped.options and all('dispatch_reason' not in options for options in scoped.options)

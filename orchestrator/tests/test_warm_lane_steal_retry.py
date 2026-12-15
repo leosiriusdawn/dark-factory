@@ -35,6 +35,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _orch_helpers import assert_isolated_git_repo
 from _seed_script_stubs import seed_default_warm_base
+from _warm_lane_assignment import assert_map_matches_record
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeInfo, _run
@@ -511,12 +512,15 @@ class TestStealRetriesAnotherLane:
         )
         hostile_lane = next(iter(hostile))
         assert pool.state(hostile_lane) is LaneState.FREE, (
-            f'the vetoed lane {hostile_lane} was only HELD to see past it and '
-            f'must be handed back FREE, not leaked ASSIGNED'
+            f'the vetoed lane {hostile_lane} must be left FREE, not leaked ASSIGNED'
+        )
+        assert hostile_lane not in pool.assignments_snapshot().values(), (
+            f'no task may stay mapped to the vetoed lane {hostile_lane}'
         )
         assert seen.count(hostile_lane) == 1, (
             f'the hostile lane must not be re-handed: {seen}'
         )
+        assert_map_matches_record(git_ops, 'Z', result)
 
 
 # ---------------------------------------------------------------------------

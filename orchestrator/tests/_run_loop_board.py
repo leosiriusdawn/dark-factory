@@ -32,8 +32,9 @@ from _fake_verify_scope_reaper import stub_verify_scope_reaper
 from _orch_helpers import HermeticMcpSession, wait_responsive
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, ReviewConfig
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
 from orchestrator.main_health_fix_owner import SIGNATURE_KEY
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.slot_lease import SlotLease
