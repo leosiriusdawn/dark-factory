@@ -8,7 +8,9 @@ keeps them. The rules are pre-registered in plans/live-shadow-eval-prd.md
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import logging
 import re
 from collections.abc import Callable, Iterator
 from datetime import timedelta
@@ -391,6 +393,60 @@ async def test_a_record_naming_another_control_cell_is_replaced(tmp_path):
 
     assert len(judges.calls) == 2
     assert _record(candidate).control_cell_id == control.cell_id
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_record_is_named_in_a_warning_before_it_is_replaced(tmp_path, caplog):
+    project = make_project(tmp_path)
+    [task_id] = task_ids(CANDIDATE, 1, sampled=False)
+    candidate = seed_judged_task(project, task_id, candidates=(CANDIDATE,))[1][CANDIDATE]
+    path = judgements_path(_result_of(candidate))
+    path.write_text('{not json')
+    judges = _Judges()
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.evals.shadow_judging'):
+        run = await _run(project, judges)
+
+    assert run.judged == (path,)
+    assert _record(candidate).complete
+    [warning] = [r for r in caplog.records if r.name == 'orchestrator.evals.shadow_judging']
+    assert warning.levelno == logging.WARNING
+    assert str(path) in warning.getMessage() and 'JSONDecodeError' in warning.getMessage()
+
+
+class _Overlapping(_Judges):
+    """Each call waits, briefly, for the other backend's first call to begin: only concurrent seats overlap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = {'claude': asyncio.Event(), 'codex': asyncio.Event()}
+        self.overlapped: list[bool] = []
+
+    async def invoke(self, **kwargs: Any) -> AgentResult:
+        backend = kwargs['backend']
+        self.started[backend].set()
+        other = self.started['codex' if backend == 'claude' else 'claude']
+        try:
+            await asyncio.wait_for(other.wait(), timeout=10.0)
+            self.overlapped.append(True)
+        except TimeoutError:
+            self.overlapped.append(False)
+        return await super().invoke(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_the_two_seats_judge_a_pair_concurrently(tmp_path):
+    project = make_project(tmp_path)
+    [task_id] = task_ids(CANDIDATE, 1, sampled=False)
+    candidate = seed_judged_task(project, task_id, candidates=(CANDIDATE,))[1][CANDIDATE]
+    judges = _Overlapping()
+
+    await _run(project, judges)
+
+    assert judges.overlapped == [True, True]
+    record = _record(candidate)
+    assert [seat.judge for seat in record.seats] == list(JudgeName)
+    assert record.complete
 
 
 def test_reading_a_population_sorts_each_pair_into_a_record_an_unreadable_or_an_unjudged(tmp_path):

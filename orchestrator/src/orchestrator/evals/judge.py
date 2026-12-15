@@ -38,6 +38,8 @@ from .measurement import (
     MeasurementStage,
     Scored,
     Unmeasured,
+    UnmeasuredCause,
+    exception_reason,
     json_answer,
     measured_call,
     require_answer_iff_measured,
@@ -270,7 +272,11 @@ class ClaudeJudge:
 
 
 class CodexJudge:
-    """A codex seat on the ChatGPT login, never an API key: read-only, in a fresh empty git repo."""
+    """A codex seat on the ChatGPT login, never an API key: read-only, in a fresh empty git repo.
+
+    A repo it cannot make is an unmeasured verdict, never a raise, so the
+    pair stays resumable and the other seat's verdict is kept.
+    """
 
     def __init__(
         self, model: str, effort: str, *, max_budget_usd: float = 5.0, timeout_seconds: float = 1800.0,
@@ -290,7 +296,13 @@ class CodexJudge:
     ) -> Scored[PairwiseAnswer] | Unmeasured:
         with tempfile.TemporaryDirectory(prefix='pairwise-judge-') as empty:
             cwd = Path(empty)
-            await init_empty_repo(cwd)
+            try:
+                await init_empty_repo(cwd)
+            except RuntimeError as e:
+                logger.warning('%s: unmeasured, its empty repo could not be made: %s', label, e)
+                return Unmeasured(
+                    MeasurementStage.PAIRWISE_JUDGE, UnmeasuredCause.HARNESS_ERROR, exception_reason(e), cost_usd=0.0,
+                )
             return await measured_call(
                 self._invoke or invoke_agent,
                 _parse_pairwise_answer,

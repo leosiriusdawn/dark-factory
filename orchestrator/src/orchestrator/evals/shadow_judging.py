@@ -6,7 +6,9 @@ Every parameter is pre-registered in plans/live-shadow-eval-prd.md
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -54,6 +56,8 @@ from orchestrator.shadow_types import ShadowCellState, ShadowShape
 
 if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     'JUDGE_BUDGET_USD',
@@ -286,10 +290,12 @@ class JudgingRun:
 async def run_judging(population: JudgingPopulation, deps: JudgingDeps, *, force: bool = False) -> JudgingRun:
     """Judge every pair of *population* by both seats, saving each record beside the candidate's result.
 
-    A complete record naming the same control cell is kept unless *force*.
+    The two seats judge a pair concurrently, on their own backends. A
+    complete record naming the same control cell is kept unless *force*.
     Otherwise its measured verdicts and swap checks are kept (unless
-    *force*) and only the rest are asked for. A pair whose result or kept
-    inputs cannot be read is reported and never judged.
+    *force*) and only the rest are asked for; an unreadable record is
+    replaced, with a WARNING naming it. A pair whose result or kept inputs
+    cannot be read is reported and never judged.
     """
     brief = shadow_brief()
     registry = registry_names()
@@ -309,10 +315,10 @@ async def run_judging(population: JudgingPopulation, deps: JudgingDeps, *, force
             cell = pair.candidate_cell
             unreadable.append(UnreadableArm(cell.cell_id, cell.task_id, path, f'{type(e).__name__}: {e}'))
             continue
-        seats = [
-            await _judge_seat(judge, deps.seats[judge], pair, case, brief, None if stored is None else stored.seat(judge))
+        seats = await asyncio.gather(*(
+            _judge_seat(judge, deps.seats[judge], pair, case, brief, None if stored is None else stored.seat(judge))
             for judge in JudgeName
-        ]
+        ))
         save_judgement(_record(pair, verdicts, tuple(seats)), _result_path(pair.candidate_cell))
         judged.append(path)
     return JudgingRun(tuple(judged), tuple(kept), tuple(unreadable), population.skipped)
@@ -330,10 +336,14 @@ def _pair_record(pair: JudgingPair) -> PairJudgement | None:
 
 
 def _stored_for(pair: JudgingPair) -> PairJudgement | None:
-    """The pair's stored record, None when absent, unreadable or naming another control cell."""
+    """The pair's stored record, None when absent, unreadable or naming another control cell.
+
+    An unreadable one is named in a WARNING, because the run replaces it.
+    """
     try:
         return _pair_record(pair)
-    except JudgementLoadError:
+    except JudgementLoadError as e:
+        logger.warning('%s: unreadable judgement record, re-judging the pair and replacing it: %s', e.path, e.detail)
         return None
 
 

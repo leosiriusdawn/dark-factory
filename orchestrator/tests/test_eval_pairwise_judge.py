@@ -28,7 +28,7 @@ from orchestrator.evals.judge import (
     run_judge,
     strip_metadata,
 )
-from orchestrator.evals.measurement import MeasurementStage, Scored, Unmeasured
+from orchestrator.evals.measurement import MeasurementStage, Scored, Unmeasured, UnmeasuredCause
 
 pytestmark = pytest.mark.medium
 
@@ -155,6 +155,28 @@ async def test_codex_judge_runs_sol_on_the_chatgpt_login_in_an_empty_repo():
     ((_cmd, _cwd, env), _kwargs) = inner.calls[0]
     assert env == {'KEEP': '1'}
     assert outcome == Scored(PairwiseAnswer('tie', 0.4, 'same'), cost_usd=0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_codex_seat_whose_empty_repo_cannot_be_made_is_unmeasured_at_the_pairwise_stage(tmp_path, monkeypatch):
+    """A failing ``git init`` costs only this verdict: the pair stays resumable and the other seat's survives."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    failing_git = bin_dir / 'git'
+    failing_git.write_text('#!/bin/sh\necho "git: refused" >&2\nexit 1\n')
+    failing_git.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}:/usr/bin:/bin')
+    invoke, calls = _recording_invoke(answered({'winner': 'A', 'confidence': 0.5, 'reasoning': 'r'}))
+
+    outcome = await CodexJudge(model=CODEX_SOL_MODEL, effort='xhigh', invoke=invoke, cli_runner=_RecordingRunner()).answer(
+        'PROMPT', 'SYSTEM', label='a pairwise judgement',
+    )
+
+    assert calls == []
+    assert isinstance(outcome, Unmeasured)
+    assert (outcome.stage, outcome.cause) == (MeasurementStage.PAIRWISE_JUDGE, UnmeasuredCause.HARNESS_ERROR)
+    assert 'git init' in outcome.reason
+    assert outcome.cost_usd == 0.0
 
 
 def _claude_seat(invoke: Callable[..., Awaitable[AgentResult]]) -> ClaudeJudge:
