@@ -302,11 +302,16 @@ class TestCouldNotRun:
         assert not project.history().exists() and filer.calls == []
         assert 'nothing written' in capsys.readouterr().out
 
-    def test_a_measurement_that_raises_writes_and_files_nothing(self, project, capsys):
+    @pytest.mark.parametrize('raised', [
+        ValueError('no verify module'), OSError('an archived junit file is unreadable'),
+    ], ids=['value-error', 'os-error'])
+    def test_a_measurement_that_raises_writes_and_files_nothing(self, project, capsys, raised):
         filer = _RecordingFiler()
-        assert project.run(_Measure(raises=ValueError('no verify module')), filer) == 2
+        assert project.run(_Measure(raises=raised), filer) == cadence.COULD_NOT_RUN
         assert not project.history().exists() and filer.calls == []
-        assert 'no verify module' in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert str(raised) in out
+        assert all(line.startswith('# ') for line in out.splitlines())
 
     def test_a_corrupt_newest_record_is_named(self, project, capsys):
         project.add_record(date(2026, 11, 30), PREVIOUS, 'a' * 40)
@@ -436,11 +441,12 @@ class TestUnsettledGrowth:
         )
         assert (later, len(filer.calls)) == (0, 2)
 
-    def test_a_state_that_cannot_be_rewritten_after_filing_is_named_and_could_not_run(self, tmp_path, capsys):
+    def test_a_state_that_cannot_be_rewritten_after_filing_is_named_and_could_not_record(self, tmp_path, capsys):
         project = self._project(tmp_path)
         filer = _StateBlockingFiler(project.unsettled())
 
-        assert project.run(_Measure(_baseline(GROWN)), filer) == cadence.COULD_NOT_RUN
+        assert project.run(_Measure(_baseline(GROWN)), filer) == cadence.COULD_NOT_RECORD
+        assert cadence.COULD_NOT_RECORD == 4
         assert filer.offered()
         assert str(project.unsettled()) in capsys.readouterr().out
 
