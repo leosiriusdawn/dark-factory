@@ -8581,41 +8581,42 @@ class TestResolveCapturesLateResolution:
 
 
 class TestLateResolutionCaptureFailsClosed:
-    """The capture WRITE did not land — so nothing may be reported as captured.
+    """The capture did not land — so nothing may be reported as captured.
 
-    `_write_late_resolution` is fail-closed by contract: a missing
-    `_locate_path` or a raising write returns False, and the capture then rolls
-    back FOUR pieces of in-memory state (the entry list, the truncation
-    counter, the elision counter and the corrected stamp) so the record the
-    caller gets back is what is actually on disk.  Nothing else pins that, and
-    every way it can break is silent: a reported capture that never reached
-    disk, a returned record disagreeing with disk on one un-rolled-back field,
-    or the exception escaping and killing the `resolve()` it rode in on — the
-    call whose real business (reporting the record's terminal state) is already
-    done.
+    `resolve()` on a closed record runs two critical sections: the pending
+    mutation that finds the record not pending, then the terminal mutation
+    that captures the late text.  The capture fails closed in two ways:
+
+    - its write raises: the record handed back is the one on disk, on all four
+      fields the capture touches (the entry list, the truncation counter, the
+      elision counter and the stamp), and the call still answers;
+    - the record vanished between the two sections: the call answers None and
+      the text survives in a WARNING.
+
+    Every way this can break is silent: a reported capture that never reached
+    disk, a returned record disagreeing with disk on one field, or the
+    exception escaping and killing the `resolve()` it rode in on.
     """
 
     #: Long enough to be ELIDED, so the elision counter's rollback is
     #: observable, and prefixed so the fail-closed WARNING can be identified.
     LATE_TEXT = 'UNPERSISTABLE FINDING: ' + 'detail. ' * 300
 
-    def _break_the_write(self, monkeypatch, mode: str) -> None:
-        """Install one of the two ways `_write_late_resolution` returns False.
+    @staticmethod
+    def _fail_the_write(monkeypatch) -> None:
+        def _boom(self, path: Path, content: str, *, durable: bool = False) -> None:
+            raise OSError(28, 'No space left on device')
+        monkeypatch.setattr(EscalationQueue, '_atomic_write_path', _boom)
 
-        `missing_path` lets the FIRST `_locate_path` call through — the one
-        `resolve()`'s in-lock `get()` makes to read the record — and loses the
-        file for every call after it, which is exactly the window the
-        fail-closed branch defends: another process moved or removed the
-        archived file between that read and the capture's write.  A blanket
-        None would instead make `get()` itself miss, and `resolve()` would
-        return None long before reaching the code under test.
+    @staticmethod
+    def _vanish_after_the_pending_check(monkeypatch) -> None:
+        """Lose the record between `resolve()`'s two critical sections.
+
+        The FIRST `_locate_path` call is the pending mutation's: it finds the
+        record in the archive and answers not-pending without reading it.  The
+        SECOND is the terminal capture's, and finds nothing — another process
+        pruned the archived file in between.
         """
-        if mode == 'write_raises':
-            def _boom(self, path: Path, content: str) -> None:
-                raise OSError(28, 'No space left on device')
-            monkeypatch.setattr(EscalationQueue, '_atomic_write_path', _boom)
-            return
-
         real_locate = EscalationQueue._locate_path
         seen: list[str] = []
 
@@ -8649,16 +8650,15 @@ class TestLateResolutionCaptureFailsClosed:
             )
         return queue
 
-    @pytest.mark.parametrize('mode', ['write_raises', 'missing_path'])
     def test_a_capture_that_never_reached_disk_is_not_reported_as_one(
-        self, tmp_path: Path, caplog, monkeypatch, mode: str,
+        self, tmp_path: Path, caplog, monkeypatch,
     ):
         queue = self._at_the_cap(tmp_path)
         before = queue.get('esc-3902-1')
         assert before is not None
         assert len(before.late_resolutions) == _MAX_LATE_RESOLUTIONS, 'setup: at the cap'
         assert before.resolution_class == 'benign', f'setup: {before.resolution_class!r}'
-        self._break_the_write(monkeypatch, mode)
+        self._fail_the_write(monkeypatch)
 
         out: ResolveOutcome = {
             'applied': True, 'prior_status': None, 'prior_resolved_by': None,
@@ -8732,6 +8732,50 @@ class TestLateResolutionCaptureFailsClosed:
         assert not any('CAPTURED in late_resolutions' in m for m in warnings), (
             f'nothing was captured, so no capture may be announced: {warnings}'
         )
+
+    def test_a_record_pruned_before_the_capture_answers_none_and_logs_the_text(
+        self, tmp_path: Path, caplog, monkeypatch,
+    ):
+        queue = self._at_the_cap(tmp_path)
+        before = queue.get('esc-3902-1')
+        assert before is not None
+        self._vanish_after_the_pending_check(monkeypatch)
+
+        out: ResolveOutcome = {
+            'applied': True, 'prior_status': 'poison', 'prior_resolved_by': 'poison',
+            'late_resolution_captured': True, 'resolution_class_corrected': 'poison',
+        }
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
+            returned = queue.resolve(
+                'esc-3902-1', self.LATE_TEXT,
+                resolved_by='claude-task-3902-steward', outcome=out,
+            )
+        monkeypatch.undo()
+
+        # The capture never read the record, so there is no record to return
+        # and no prior state to report.
+        assert returned is None
+        assert out == {
+            'applied': False, 'prior_status': None, 'prior_resolved_by': None,
+            'late_resolution_captured': False, 'resolution_class_corrected': None,
+        }
+
+        on_disk = queue.get('esc-3902-1')
+        assert on_disk is not None
+        assert on_disk.late_resolutions == before.late_resolutions
+        assert on_disk.late_resolutions_truncated == before.late_resolutions_truncated
+        assert on_disk.late_resolutions_chars_elided == before.late_resolutions_chars_elided
+        assert on_disk.resolution_class == before.resolution_class
+
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+        ]
+        assert any(
+            'esc-3902-1' in m and 'UNPERSISTABLE FINDING' in m for m in warnings
+        ), f'the unpersisted text must survive in a WARNING; got: {warnings}'
+        assert not any('CAPTURED in late_resolutions' in m for m in warnings), warnings
 
 
 class TestLateResolutionCapturePredicate:

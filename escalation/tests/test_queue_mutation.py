@@ -15,6 +15,7 @@ write. These tests pin that contract's boundary rows from the outside:
 
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from typing import Any
 
 import pytest
 
+import escalation.queue as queue_module
 from escalation import archive
 from escalation.amendments import MAX_AMENDMENTS
 from escalation.models import Escalation
@@ -266,3 +268,78 @@ class TestUnchangedWritesNothing:
         assert again.halt_released_at == first.halt_released_at
         assert again.halt_release_note == 'first'
         assert root.stat().st_mtime_ns == mtime_before
+
+
+# ---------------------------------------------------------------------------
+# Structural guard: one write path (C4)
+# ---------------------------------------------------------------------------
+
+#: The EscalationQueue methods allowed to write a file through the atomic
+#: writers: the mutation core, the creators' helper, the root writer itself
+#: and the seq counter.
+_ALLOWED_WRITERS = frozenset({'_mutate', '_write_created', '_atomic_write', '_write_seq_counter'})
+#: The EscalationQueue methods allowed to take ``escalation_id_lock``.
+_ALLOWED_LOCKERS = frozenset({'_mutate', '_write_created', 'make_id'})
+_WRITE_HELPERS = frozenset({'_atomic_write', '_atomic_write_path'})
+
+
+def _escalation_queue_methods() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    tree = ast.parse(Path(queue_module.__file__).read_text())
+    [cls] = [
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == 'EscalationQueue'
+    ]
+    return {
+        node.name: node for node in cls.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+
+
+def _calls_self_method(fn: ast.AST, names: frozenset[str]) -> bool:
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == 'self'
+        and node.func.attr in names
+        for node in ast.walk(fn)
+    )
+
+
+def _calls_function(fn: ast.AST, name: str) -> bool:
+    return any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+        for node in ast.walk(fn)
+    )
+
+
+class TestOneWritePath:
+    """No EscalationQueue method writes a record or takes its lock on its own.
+
+    Behavioural tests cannot catch a NEW mutator that writes correctly but
+    outside the primitives; this reads the call structure instead.
+    """
+
+    def test_only_the_primitives_and_helpers_call_the_atomic_writers(self):
+        writers = {
+            name for name, fn in _escalation_queue_methods().items()
+            if _calls_self_method(fn, _WRITE_HELPERS)
+        }
+        unexpected = sorted(writers - _ALLOWED_WRITERS)
+        assert not unexpected, (
+            f'EscalationQueue methods writing outside _mutate/_write_created: {unexpected}. '
+            'Route a single-record change through _mutate_pending or _mutate_terminal.'
+        )
+        assert writers == _ALLOWED_WRITERS, f'missing writer(s): {sorted(_ALLOWED_WRITERS - writers)}'
+
+    def test_only_the_primitives_and_helpers_take_the_id_lock(self):
+        lockers = {
+            name for name, fn in _escalation_queue_methods().items()
+            if _calls_function(fn, 'escalation_id_lock')
+        }
+        unexpected = sorted(lockers - _ALLOWED_LOCKERS)
+        assert not unexpected, (
+            f'EscalationQueue methods taking escalation_id_lock on their own: {unexpected}. '
+            'Route a single-record change through _mutate_pending or _mutate_terminal.'
+        )
+        assert lockers == _ALLOWED_LOCKERS, f'missing locker(s): {sorted(_ALLOWED_LOCKERS - lockers)}'
