@@ -59,7 +59,7 @@ from git_env import scrubbed_git_env
 from shared.project_layout import runs_db
 from shared.quality_series.landings import UnrecognisedTrainEvent, parse_utc, recorded_landings
 from shared.routing_split import split_bucket
-from shared.sqlite_readonly import connect_readonly
+from shared.tasks_db_readonly import connect_readonly
 from split_resampling import bootstrap_arms, null_cuts, percentile_interval, permuted_arms
 
 __all__ = [
