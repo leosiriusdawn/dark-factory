@@ -7,7 +7,7 @@ Every parameter is pre-registered in plans/live-shadow-eval-prd.md
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,6 +69,7 @@ __all__ = [
     'judging_seats',
     'read_population_judgements',
     'redacted_names',
+    'registry_names',
     'run_judging',
     'shadow_brief',
 ]
@@ -214,25 +215,38 @@ def shadow_brief() -> JudgeBrief:
     return JudgeBrief(system_prompt=f'{_SHADOW_SYSTEM_PROMPT}\n{guidance()}', criteria=_SHADOW_CRITERIA)
 
 
-def redacted_names(pair: JudgingPair) -> tuple[str, ...]:
-    """Every name that could identify an arm: both cells' own, and every registered config's name and model."""
-    names = [
+def registry_names() -> tuple[str, ...]:
+    """Every registered config's name and model, the names that could identify an arm of any pair.
+
+    Walking the registry builds every endpoint bundle, each logging its
+    missing-credential WARNING, so a run takes these once, not once per pair.
+    """
+    return _distinct(name for config in configs.registered_configs() for name in (config.name, config.model))
+
+
+def redacted_names(pair: JudgingPair, registry: Sequence[str]) -> tuple[str, ...]:
+    """Every name that could identify an arm: both cells' own, and every name in *registry*."""
+    own = (
         name
         for cell in (pair.candidate_cell, pair.control_cell)
         for name in (cell.candidate, cell.configured_model, cell.served_model)
-        if name
-    ]
-    for config in configs.registered_configs():
-        names.extend((config.name, config.model))
+    )
+    return _distinct((*own, *registry))
+
+
+def _distinct(names: Iterable[str | None]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(name for name in names if name and name.strip()))
 
 
-def blinded_case(pair: JudgingPair) -> PairwiseCase:
-    """The pair as the judge sees it: the control's kept task text and plan, the candidate's diff as A."""
+def blinded_case(pair: JudgingPair, registry: Sequence[str]) -> PairwiseCase:
+    """The pair as the judge sees it: the control's kept task text and plan, the candidate's diff as A.
+
+    *registry* is :func:`registry_names`, taken once by the caller.
+    """
     fixture = json.loads(cell_kept_fixture_path(_result_path(pair.control_cell)).read_text(encoding='utf-8'))
     definition = fixture['task_definition']
     plan = fixture.get('plan')
-    names = redacted_names(pair)
+    names = redacted_names(pair, registry)
 
     def blind(text: str) -> str:
         return strip_metadata(text, names=names)
@@ -278,6 +292,7 @@ async def run_judging(population: JudgingPopulation, deps: JudgingDeps, *, force
     inputs cannot be read is reported and never judged.
     """
     brief = shadow_brief()
+    registry = registry_names()
     judged: list[Path] = []
     kept: list[Path] = []
     unreadable: list[UnreadableArm] = []
@@ -289,7 +304,7 @@ async def run_judging(population: JudgingPopulation, deps: JudgingDeps, *, force
             continue
         try:
             verdicts = (_cell_verdict(pair.candidate_cell), _cell_verdict(pair.control_cell))
-            case = blinded_case(pair)
+            case = blinded_case(pair, registry)
         except (ResultLoadError, OSError, ValueError, KeyError, TypeError) as e:
             cell = pair.candidate_cell
             unreadable.append(UnreadableArm(cell.cell_id, cell.task_id, path, f'{type(e).__name__}: {e}'))

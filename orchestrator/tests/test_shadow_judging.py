@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,8 @@ from _shadow_report_seed import BLOCKED_REVIEW_METRICS, PROJECT_ID, SETTLED_AT, 
 from shared.cli_invoke import AgentResult, SubprocessResult
 
 from orchestrator.agents.code_quality import guidance
-from orchestrator.evals.configs import registered_configs
+from orchestrator.evals import configs
+from orchestrator.evals.configs import EvalConfig, registered_configs
 from orchestrator.evals.shadow_judge_records import (
     JudgeName,
     JudgingSkip,
@@ -250,6 +251,27 @@ async def test_the_judge_prompt_carries_no_model_or_candidate_name(tmp_path):
         assert any(candidate_line(task_id, index) in text for index in (1, 2))
         assert f'Write the failing test for task {task_id}' in text
         assert guidance_title in call['system_prompt']
+
+
+@pytest.mark.asyncio
+async def test_a_run_walks_the_config_registry_once_however_many_pairs_it_judges(tmp_path, monkeypatch):
+    """Walking the registry builds every endpoint bundle, each logging its missing-credential WARNING."""
+    project = make_project(tmp_path)
+    for task_id in task_ids(CANDIDATE, 3, sampled=False):
+        seed_judged_task(project, task_id)
+    walks: list[int] = []
+
+    def counted() -> Iterator[EvalConfig]:
+        walks.append(1)
+        return registered_configs()
+
+    monkeypatch.setattr(configs, 'registered_configs', counted)
+    judges = _Judges()
+
+    run = await _run(project, judges)
+
+    assert len(run.judged) == 6
+    assert len(walks) == 1
 
 
 @pytest.mark.asyncio
