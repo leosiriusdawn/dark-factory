@@ -35,7 +35,6 @@ from orchestrator.evals.landed_test_llm import (
     OfferedTest,
     TestFileView,
     apply_edits,
-    chatgpt_login_runner,
 )
 from orchestrator.evals.landed_test_records import (
     AdapterVerdict,
@@ -282,22 +281,6 @@ class TestCodexTestAuditor:
 
         assert isinstance(outcome, Unmeasured)
         assert outcome.stage is MeasurementStage.LANDED_TEST_AUDITOR
-
-
-@pytest.mark.asyncio
-async def test_chatgpt_login_runner_drops_only_the_codex_credentials_and_forwards_the_rest():
-    inner = _RecordingRunner()
-    env = {'OPENAI_API_KEY': 'k1', 'CODEX_API_KEY': 'k2', 'CODEX_ACCESS_TOKEN': 'k3', 'HOME': '/home/x'}
-
-    await chatgpt_login_runner(inner)(
-        ['codex', 'exec', '-'], Path('/w'), env, backend='codex', model='m', timeout_seconds=9.0, stdin_data=b'in',
-    )
-
-    ((cmd, cwd, forwarded), kwargs) = inner.calls[0]
-    assert forwarded == {'HOME': '/home/x'}
-    assert (cmd, cwd) == (['codex', 'exec', '-'], Path('/w'))
-    assert kwargs == {'backend': 'codex', 'model': 'm', 'timeout_seconds': 9.0, 'stdin_data': b'in'}
-    assert 'OPENAI_API_KEY' in env
 
 
 def test_each_reader_declares_its_own_measurement_stage():
