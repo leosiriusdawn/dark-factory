@@ -248,9 +248,9 @@ class TestRelease:
         assert rig.scheduler.lock_table.blockers('N', ['a.py']) == [Blocker('a.py', 'S', SEALED)]
 
 
-async def test_pin_blocked_names_a_sealed_holder(tmp_path):
+async def test_pin_blocked_names_a_sealed_holder(schedulers: Schedulers, tmp_path):
     """W writes b.py, so the pin stays blocked though it could be built on H."""
-    world = park_world(tmp_path, pinned=('P1',), early_start=EarlyStartConfig(enabled=True))
+    world = park_world(schedulers, tmp_path, pinned=('P1',), early_start=EarlyStartConfig(enabled=True))
     attempts = world.scheduler.attempts
     attempts.create('H', AttemptOrigin.CLAIM)
     assert world.scheduler.lock_table.try_acquire('H', ['a.py'])

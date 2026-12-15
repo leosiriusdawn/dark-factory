@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _park_test_helpers import ParkWorld, event_payloads, make_task, park_world
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.main_health_fix_owner import SIGNATURE_KEY
 from orchestrator.run_slots import DispatchScope
@@ -30,8 +32,8 @@ PLAIN = make_task('P', 'critical', ['p.py'])
 FIX = _fix_task('F', ['f.py'])
 
 
-def _world(tmp_path: Path, tasks: list[dict], *, pinned: tuple[str, ...] = ()) -> ParkWorld:
-    w = park_world(tmp_path, pinned=pinned)
+def _world(schedulers: Schedulers, tmp_path: Path, tasks: list[dict], *, pinned: tuple[str, ...] = ()) -> ParkWorld:
+    w = park_world(schedulers, tmp_path, pinned=pinned)
     w.scheduler.get_tasks = AsyncMock(return_value=tasks)
     return w
 
@@ -41,8 +43,8 @@ def _ticks(w: ParkWorld) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_a_restricted_tick_returns_the_fix_over_an_outranking_plain_task(tmp_path):
-    w = _world(tmp_path, [PLAIN, FIX])
+async def test_a_restricted_tick_returns_the_fix_over_an_outranking_plain_task(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [PLAIN, FIX])
 
     result = await w.scheduler.acquire_next(DispatchScope.MAIN_HEALTH_FIX)
 
@@ -52,8 +54,8 @@ async def test_a_restricted_tick_returns_the_fix_over_an_outranking_plain_task(t
 
 
 @pytest.mark.asyncio
-async def test_a_restricted_tick_with_no_fix_takes_nothing_and_skips_nobody(tmp_path):
-    w = _world(tmp_path, [PLAIN])
+async def test_a_restricted_tick_with_no_fix_takes_nothing_and_skips_nobody(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [PLAIN])
 
     result = await w.scheduler.acquire_next(DispatchScope.MAIN_HEALTH_FIX)
 
@@ -63,17 +65,17 @@ async def test_a_restricted_tick_with_no_fix_takes_nothing_and_skips_nobody(tmp_
 
 
 @pytest.mark.asyncio
-async def test_a_pinned_plain_task_does_not_dispatch_on_a_restricted_tick(tmp_path):
-    w = _world(tmp_path, [PLAIN], pinned=('P',))
+async def test_a_pinned_plain_task_does_not_dispatch_on_a_restricted_tick(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [PLAIN], pinned=('P',))
 
     assert await w.scheduler.acquire_next(DispatchScope.MAIN_HEALTH_FIX) is None
     assert not w.scheduler.lock_table.is_held('P')
 
 
 @pytest.mark.asyncio
-async def test_a_restricted_tick_that_dispatches_a_fix_keeps_a_blocked_pin_s_reservation(tmp_path):
+async def test_a_restricted_tick_that_dispatches_a_fix_keeps_a_blocked_pin_s_reservation(schedulers: Schedulers, tmp_path):
     holder = make_task('H', 'low', ['p.py'], status='in-progress')
-    w = _world(tmp_path, [PLAIN, holder], pinned=('P',))
+    w = _world(schedulers, tmp_path, [PLAIN, holder], pinned=('P',))
     assert w.scheduler.lock_table.try_acquire('H', ['p.py'])
     assert await w.scheduler.acquire_next() is None
     assert list(w.scheduler.get_state_snapshot().pin_reservations) == ['P'], 'premise: P reserves'
@@ -86,8 +88,8 @@ async def test_a_restricted_tick_that_dispatches_a_fix_keeps_a_blocked_pin_s_res
 
 
 @pytest.mark.asyncio
-async def test_a_pinned_plain_task_yields_to_the_fix_on_a_restricted_tick(tmp_path):
-    w = _world(tmp_path, [PLAIN, FIX], pinned=('P',))
+async def test_a_pinned_plain_task_yields_to_the_fix_on_a_restricted_tick(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [PLAIN, FIX], pinned=('P',))
 
     result = await w.scheduler.acquire_next(DispatchScope.MAIN_HEALTH_FIX)
 
@@ -96,8 +98,8 @@ async def test_a_pinned_plain_task_yields_to_the_fix_on_a_restricted_tick(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_a_pinned_plain_task_still_dispatches_on_a_default_tick(tmp_path):
-    w = _world(tmp_path, [PLAIN, FIX], pinned=('P',))
+async def test_a_pinned_plain_task_still_dispatches_on_a_default_tick(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [PLAIN, FIX], pinned=('P',))
 
     result = await w.scheduler.acquire_next()
 
@@ -106,8 +108,8 @@ async def test_a_pinned_plain_task_still_dispatches_on_a_default_tick(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_pinned_fix_dispatches_through_the_scored_path_on_a_restricted_tick(tmp_path):
-    w = _world(tmp_path, [PLAIN, FIX], pinned=('F',))
+async def test_a_pinned_fix_dispatches_through_the_scored_path_on_a_restricted_tick(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [PLAIN, FIX], pinned=('F',))
 
     result = await w.scheduler.acquire_next(DispatchScope.MAIN_HEALTH_FIX)
 
@@ -116,8 +118,8 @@ async def test_a_pinned_fix_dispatches_through_the_scored_path_on_a_restricted_t
 
 
 @pytest.mark.asyncio
-async def test_the_default_scope_is_any(tmp_path):
-    w = _world(tmp_path, [PLAIN, FIX])
+async def test_the_default_scope_is_any(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [PLAIN, FIX])
 
     result = await w.scheduler.acquire_next()
 
@@ -126,8 +128,8 @@ async def test_the_default_scope_is_any(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_tick_telemetry_names_the_scope(tmp_path):
-    w = _world(tmp_path, [PLAIN, FIX])
+async def test_tick_telemetry_names_the_scope(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [PLAIN, FIX])
 
     await w.scheduler.acquire_next(DispatchScope.MAIN_HEALTH_FIX)
     await w.scheduler.acquire_next(DispatchScope.ANY)
@@ -136,8 +138,8 @@ async def test_tick_telemetry_names_the_scope(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_an_empty_project_tick_names_the_scope(tmp_path):
-    w = _world(tmp_path, [])
+async def test_an_empty_project_tick_names_the_scope(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [])
 
     assert await w.scheduler.acquire_next(DispatchScope.MAIN_HEALTH_FIX) is None
 
