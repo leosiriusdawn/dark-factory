@@ -613,7 +613,7 @@ async def boundary_scene(
     monkeypatch.setattr(
         'orchestrator.workflow.verify_failure_is_preexisting_on_main', AsyncMock(return_value=(False, '')),
     )
-    launch.harness._task_verify_dispatcher = verify
+    monkeypatch.setattr(launch.harness, '_task_verify_dispatcher', verify)
     # As start-up wires it, so a resolution wakes the workflow waiting on it.
     launch.escalations.set_resolve_callback(launch.harness._on_escalation_resolved)
     for build in _PROMPT_BUILDERS:
