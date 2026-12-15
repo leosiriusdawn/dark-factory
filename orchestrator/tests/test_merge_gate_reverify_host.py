@@ -1,7 +1,8 @@
 """The single-branch gate's full re-verify is a dispatch of the rebased head
 (task 8525): it runs with the lane's own verify handles (task 6278, folding
 6344), on whichever host the configured policy picks, while a declared
-history leg still runs on local.
+history leg still runs on local. The dispatched rebased head re-verifies
+under the request's own verify scope (task 14086).
 
 Every scene drives one request through the lane's own queue over a real tmp
 git repo. Main moves from inside the request's first verify, so
@@ -37,7 +38,7 @@ from _orch_helpers import git_env_with_ceiling
 from _recording_event_store import _RecordingEventStore
 from df_pytest_isolation import git_redirect_env
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
@@ -127,24 +128,31 @@ def remote_scene(tmp_path: Path) -> _Scene:
     return _remote_scene(tmp_path, verify_cross_check_remote_green=False)
 
 
-def _request(scene: _Scene, name: str, worktree: Path) -> MergeRequest:
+def _request(
+    scene: _Scene, name: str, worktree: Path, *,
+    task_files: list[str] | None = None, module_configs: list[ModuleConfig] | None = None,
+) -> MergeRequest:
     return MergeRequest(
         task_id=name,
         branch=QueuedBranch.parse(name, _GIT.branch_prefix),
         worktree=worktree,
         pre_rebased=False,
-        task_files=None,
-        module_configs=[],
+        task_files=task_files,
+        module_configs=[] if module_configs is None else module_configs,
         config=scene.config,
         result=asyncio.get_running_loop().create_future(),
     )
 
 
-async def _single(scene: _Scene, name: str) -> MergeRequest:
+async def _single(
+    scene: _Scene, name: str, *,
+    task_files: list[str] | None = None, module_configs: list[ModuleConfig] | None = None,
+) -> MergeRequest:
+    """A request for one task branch that adds ``<name>.txt``, under the given scope."""
     worktree = (await scene.git_ops.create_worktree(name)).path
     (worktree / f'{name}.txt').write_text(f'{name}\n')
     await scene.git_ops.commit(worktree, f'{name}: own work')
-    return _request(scene, name, worktree)
+    return _request(scene, name, worktree, task_files=task_files, module_configs=module_configs)
 
 
 class _SamplesHeads(FakeVerifier):
@@ -364,6 +372,32 @@ async def test_a_remote_rebased_head_dispatch_keeps_the_local_cross_check(
         for name, event in store.events if name == 'verdict_parity_ok'
     ]
     assert parity == [(host.calls[0], 'laptop'), (scene.main_sha(), 'laptop')]
+
+
+# ─── The gate re-verifies under the request's own scope ─────────────────────
+
+
+async def test_the_gate_reverify_carries_the_first_verifys_task_files_and_modules(
+    scene: _Scene,
+) -> None:
+    """``declared.py`` is in no git diff, so a dropped request scope cannot be
+    masked by post_merge_verify.py::_PostMergeVerify._task_files re-deriving it."""
+    request = await _single(
+        scene, 'gate',
+        task_files=['gate.txt', 'declared.py'],
+        module_configs=[ModuleConfig(prefix='.', test_command='true')],
+    )
+    verifier = _MovesMainOnFirstCall(scene.repo)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(scene.git_ops, queue, verifier=verifier)
+
+    outcome = await merge_through_lane(lane, queue, request)
+
+    assert outcome.status == 'done', outcome
+    assert len(verifier.verify_calls) == 2, verifier.verify_calls
+    first, gate = verifier.verify_calls
+    assert gate.task_files == first.task_files == ('gate.txt', 'declared.py')
+    assert gate.module_configs == first.module_configs != ()
 
 
 # ─── A declared history leg stays local whatever the head holds ─────────────

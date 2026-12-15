@@ -47,11 +47,13 @@ class TestFakeVerifierRecordsEachScopedVerify:
         m1, m2 = object(), object()
 
         await verifier.run_scoped(Path('wt-a'), None, [m1, m2], task_id='a')
-        await verifier.run_scoped(Path('wt-b'), None, [], task_id='b')
+        await verifier.run_scoped(Path('wt-b'), None, [], task_files=['x.py'], task_id='b')
 
         assert verifier.verify_calls == [
             ScopedVerifyCall(task_id='a', worktree=Path('wt-a'), module_configs=(m1, m2)),
-            ScopedVerifyCall(task_id='b', worktree=Path('wt-b'), module_configs=()),
+            ScopedVerifyCall(
+                task_id='b', worktree=Path('wt-b'), module_configs=(), task_files=('x.py',),
+            ),
         ]
         assert verifier.verified == ['a', 'b']
 
