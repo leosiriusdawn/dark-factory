@@ -25,6 +25,7 @@ from _scan_race_helpers import (
     unreadable_read_text,
 )
 
+from escalation import archive
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
@@ -8609,22 +8610,36 @@ class TestLateResolutionCaptureFailsClosed:
         monkeypatch.setattr(EscalationQueue, '_atomic_write_path', _boom)
 
     @staticmethod
-    def _vanish_after_the_pending_check(monkeypatch) -> None:
-        """Lose the record between `resolve()`'s two critical sections.
+    def _closed_record_left_in_the_root(queue: EscalationQueue, escalation_id: str) -> Path:
+        """Put the archived record back in the queue root, as a failed archive move leaves it.
 
-        The FIRST `_locate_path` call is the pending mutation's: it finds the
-        record in the archive and answers not-pending without reading it.  The
-        SECOND is the terminal capture's, and finds nothing — another process
-        pruned the archived file in between.
+        Only a terminal record the pending section actually READ makes a
+        vanish between the sections a lost capture rather than an unknown id.
         """
-        real_locate = EscalationQueue._locate_path
-        seen: list[str] = []
+        [archived] = (queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob(f'{escalation_id}.json')
+        root = queue.queue_dir / f'{escalation_id}.json'
+        root.write_bytes(archived.read_bytes())
+        archived.unlink()
+        return root
 
-        def _vanishing(self, escalation_id: str) -> Path | None:
-            seen.append(escalation_id)
-            return real_locate(self, escalation_id) if len(seen) == 1 else None
+    @staticmethod
+    def _prune_before_the_capture(monkeypatch, queue: EscalationQueue, root: Path) -> None:
+        """Delete the record from disk between `resolve()`'s two critical sections.
 
-        monkeypatch.setattr(EscalationQueue, '_locate_path', _vanishing)
+        The deletion is real; only its timing is arranged.  No public hook
+        runs between the pending section and the terminal capture, so the
+        capture's entry point, `_mutate_terminal`, is wrapped on this instance
+        to unlink the file before delegating.  Keyed on the terminal tier
+        rather than on a call count, it lands in that window however many
+        lookups either section makes.
+        """
+        real = queue._mutate_terminal
+
+        def _pruned_first(escalation_id, mutate):
+            root.unlink()
+            return real(escalation_id, mutate)
+
+        monkeypatch.setattr(queue, '_mutate_terminal', _pruned_first)
 
     def _at_the_cap(self, tmp_path: Path) -> EscalationQueue:
         """A dismissed record already holding a FULL `late_resolutions` list.
@@ -8737,9 +8752,8 @@ class TestLateResolutionCaptureFailsClosed:
         self, tmp_path: Path, caplog, monkeypatch,
     ):
         queue = self._at_the_cap(tmp_path)
-        before = queue.get('esc-3902-1')
-        assert before is not None
-        self._vanish_after_the_pending_check(monkeypatch)
+        root = self._closed_record_left_in_the_root(queue, 'esc-3902-1')
+        self._prune_before_the_capture(monkeypatch, queue, root)
 
         out: ResolveOutcome = {
             'applied': True, 'prior_status': 'poison', 'prior_resolved_by': 'poison',
@@ -8761,12 +8775,10 @@ class TestLateResolutionCaptureFailsClosed:
             'late_resolution_captured': False, 'resolution_class_corrected': None,
         }
 
-        on_disk = queue.get('esc-3902-1')
-        assert on_disk is not None
-        assert on_disk.late_resolutions == before.late_resolutions
-        assert on_disk.late_resolutions_truncated == before.late_resolutions_truncated
-        assert on_disk.late_resolutions_chars_elided == before.late_resolutions_chars_elided
-        assert on_disk.resolution_class == before.resolution_class
+        # Nothing was written back: the capture did not recreate the record.
+        assert queue.get('esc-3902-1') is None
+        assert not root.exists()
+        assert list(queue.queue_dir.glob('*.tmp')) == []
 
         warnings = [
             r.getMessage() for r in caplog.records
@@ -8776,6 +8788,20 @@ class TestLateResolutionCaptureFailsClosed:
             'esc-3902-1' in m and 'UNPERSISTABLE FINDING' in m for m in warnings
         ), f'the unpersisted text must survive in a WARNING; got: {warnings}'
         assert not any('CAPTURED in late_resolutions' in m for m in warnings), warnings
+
+    def test_an_unknown_id_answers_none_without_a_warning(self, tmp_path: Path, caplog):
+        """A resolve of an id that never existed is not a lost capture."""
+        queue = EscalationQueue(tmp_path / 'queue')
+
+        with caplog.at_level(logging.INFO, logger='escalation.queue'):
+            returned = queue.resolve('esc-absent-1', self.LATE_TEXT)
+
+        assert returned is None
+        assert not [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
+        ]
+        assert list(queue.queue_dir.glob('esc-*.json')) == []
 
 
 class TestLateResolutionCapturePredicate:

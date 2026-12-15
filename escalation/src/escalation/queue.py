@@ -317,8 +317,12 @@ AmendResult = AmendWithRecord | AmendWithoutRecord
 
 #: What :meth:`EscalationQueue._mutate` did to one record.
 #: ``not_pending`` / ``not_terminal`` name a record the tier gate refused.
+#: ``not_in_root`` is the pending tier's answer when the queue root holds no
+#: file for the id: absent and archived are not told apart, because telling
+#: them apart means walking the archive (see :meth:`EscalationQueue._mutate`).
 MutationOutcome = Literal[
-    'mutated', 'unchanged', 'not_found', 'not_pending', 'not_terminal', 'unparseable',
+    'mutated', 'unchanged', 'not_found', 'not_in_root', 'not_pending', 'not_terminal',
+    'unparseable',
 ]
 
 
@@ -328,13 +332,36 @@ class MutationResult:
 
     ``record`` is the record as written (``mutated``), as the mutate saw it
     (``unchanged``), or as the tier gate found it (``not_pending`` /
-    ``not_terminal``).  It is ``None`` for ``not_found``, ``unparseable``, and a
-    pending-tier ``not_pending`` whose record lives outside the queue root:
-    that file is located but never read.
+    ``not_terminal``).  It is ``None`` for ``not_found``, ``not_in_root`` and
+    ``unparseable``.
     """
 
     outcome: MutationOutcome
     record: Escalation | None
+
+
+# Side outputs of a mutate closure (see EscalationQueue._mutate). ONE idiom for
+# every closure: it assigns what it learned under the lock to an enclosing local
+# through `nonlocal`, read back after the mutation returns.  A single value is a
+# plain local; several values are one of these frozen holders, so a misspelt
+# field is a type error rather than a runtime KeyError on the mutated path only.
+@dataclass(frozen=True)
+class _LateCapture:
+    """What :meth:`EscalationQueue._capture_late_resolution`'s mutate appended."""
+
+    entry: LateResolution
+    prior_class: str | None
+    corrected: str | None
+    dropped: int
+    chars_elided: int
+
+
+@dataclass(frozen=True)
+class _MemberFold:
+    """What :meth:`EscalationQueue.add_members_to_l2`'s mutate wrote."""
+
+    appended: int
+    promoted: bool
 
 
 def _parse_record(escalation_id: str, text: str) -> Escalation | None:
@@ -1036,8 +1063,10 @@ class EscalationQueue:
         (``_archive_resolved``) and hard-capped at
         ``_ARCHIVE_NEGATIVE_CACHE_MAX_SIZE``.
 
-        Shared by ``get()`` and ``patch_resolution_metadata()`` so that the archive
-        fallback and newest-by-date selection logic live in exactly one place.
+        Shared by ``get()`` and the terminal tier of ``_mutate()`` so that the
+        archive fallback and newest-by-date selection logic live in exactly one
+        place.  The pending tier of ``_mutate()`` deliberately does NOT call it:
+        see that method.
         """
         path = self.queue_dir / f'{escalation_id}.json'
         if path.exists():
@@ -1635,11 +1664,12 @@ class EscalationQueue:
           is a safe no-op.
 
         Ordering note (for resolve-callback consumers):
-        The resolve callback fires for the L2 **before** the cascade to member
-        L1s begins.  Consumers of the callback that inspect member state will see
-        members still pending at callback time; they should re-query member state
-        rather than assuming terminality.  This ordering is stable — do not rely
-        on members being resolved at the moment the L2 callback fires.
+        The L2's callback is DELIVERED before the cascade to member L1s begins,
+        but whether it RUNS before them depends on the subscription: inline
+        delivery runs it with every member still pending, while a ``deliver_on``
+        loop reached from another thread runs it later, usually after the whole
+        cascade has completed.  So members may or may not be terminal when the
+        L2 callback runs; re-query member state rather than assuming either.
 
         **Declared pins (task 4377): this method WARNS but never REFUSES.**
         Closing a record carrying ``pin_declared_by`` logs a WARNING naming the
@@ -1706,11 +1736,13 @@ class EscalationQueue:
             return True
 
         result = self._mutate_pending(escalation_id, apply, archive_after=True)
-        if result.outcome == 'not_pending':
+        if result.outcome in ('not_pending', 'not_in_root'):
             # NON-LOSSY no-op (task 4495): the incoming text is refused, not
-            # DISCARDED.  See _capture_late_resolution.
+            # DISCARDED.  See _capture_late_resolution.  A root miss is either
+            # archived or absent; only the capture's terminal tier tells which.
             return self._capture_late_resolution(
                 escalation_id,
+                seen_terminal=result.outcome == 'not_pending',
                 resolution=resolution,
                 resolved_by=resolved_by,
                 dismiss=dismiss,
@@ -1761,7 +1793,7 @@ class EscalationQueue:
         return esc
 
     def _capture_late_resolution(
-        self, escalation_id: str, *,
+        self, escalation_id: str, *, seen_terminal: bool,
         resolution: str, resolved_by: str | None, dismiss: bool,
         resolution_class: str | None, ruled_by_human: bool | None,
         outcome: ResolveOutcome | None,
@@ -1769,7 +1801,7 @@ class EscalationQueue:
         """Preserve one late resolution on an already-terminal record; return the record.
 
         THE one caller is :meth:`resolve`, after its pending mutation found the
-        record not pending.  Terminal is absorbing, so that stays true; the
+        record not pending, or found no file in the queue root.  Terminal is absorbing, so that stays true; the
         capture is its own terminal-tier mutation (:meth:`_mutate_terminal`),
         which re-reads the record under the lock, so the predicate
         (:func:`_is_late_resolution_worth_capturing`), the outcome fields and
@@ -1781,15 +1813,20 @@ class EscalationQueue:
           on-disk record (``get``) is returned, so nothing unpersisted is
           handed back;
         - the record gone before the capture (pruned between the two critical
-          sections) → WARNING carrying the text, and ``None``.
+          sections) → WARNING carrying the text, and ``None``.  That needs
+          *seen_terminal*: the pending section READ a terminal record in the
+          root.  Without it the pending section only missed the root, so a
+          record found nowhere is most likely one that never existed, and a
+          resolve of an unknown id answers ``None`` and logs at INFO only.
 
         Fills *outcome*'s ``prior_*`` keys from the record it reads, and
         ``late_resolution_captured`` / ``resolution_class_corrected`` only when
         the entry reached disk.
         """
-        captured: dict[str, Any] = {}
+        captured: _LateCapture | None = None
 
         def capture(esc: Escalation) -> bool:
+            nonlocal captured
             if outcome is not None:
                 outcome['prior_status'] = esc.status
                 outcome['prior_resolved_by'] = esc.resolved_by
@@ -1849,7 +1886,7 @@ class EscalationQueue:
                 esc.late_resolutions_truncated += dropped_entries
             if corrected is not None:
                 esc.resolution_class = corrected
-            captured.update(
+            captured = _LateCapture(
                 entry=entry, prior_class=prior_class, corrected=corrected,
                 dropped=dropped_entries, chars_elided=chars_elided,
             )
@@ -1861,22 +1898,23 @@ class EscalationQueue:
             logger.warning(
                 'Failed to persist late resolution for %s: %s; it survives only in '
                 'this log line: %s',
-                escalation_id, exc, captured.get('entry', resolution),
+                escalation_id, exc, captured.entry if captured is not None else resolution,
             )
             return self.get(escalation_id)
 
         if result.outcome == 'not_found':
-            logger.warning(
+            logger.log(
+                logging.WARNING if seen_terminal else logging.INFO,
                 'Could not locate on-disk record for %s; late resolution NOT '
                 'persisted and survives only in this log line: %s',
                 escalation_id, resolution,
             )
             return None
         esc = result.record
-        if result.outcome != 'mutated' or esc is None:
+        if result.outcome != 'mutated' or esc is None or captured is None:
             return esc
 
-        corrected = captured['corrected']
+        corrected = captured.corrected
         if outcome is not None:
             outcome['late_resolution_captured'] = True
             outcome['resolution_class_corrected'] = corrected
@@ -1905,27 +1943,27 @@ class EscalationQueue:
             ),
             resolved_by,
             (
-                f"; resolution_class corrected {captured['prior_class']!r} -> "
+                f'; resolution_class corrected {captured.prior_class!r} -> '
                 f'{corrected!r}'
             ) if corrected is not None else '',
             resolution[:200],
         )
-        if captured['dropped']:
+        if captured.dropped:
             logger.warning(
                 'resolve: %s shed %d oldest late resolution(s) at '
                 'the _MAX_LATE_RESOLUTIONS=%d cap (running total '
                 "truncated=%d); the record's own terminal state is "
                 'unaffected',
-                escalation_id, captured['dropped'], _MAX_LATE_RESOLUTIONS,
+                escalation_id, captured.dropped, _MAX_LATE_RESOLUTIONS,
                 esc.late_resolutions_truncated,
             )
-        if captured['chars_elided']:
+        if captured.chars_elided:
             logger.warning(
                 'resolve: %s elided %d char(s) from a captured late '
                 'resolution at the _MAX_LATE_RESOLUTION_CHARS=%d cap '
                 '(running total elided=%d); the kept text is the HEAD '
                 'of what was submitted and says so in-band',
-                escalation_id, captured['chars_elided'], _MAX_LATE_RESOLUTION_CHARS,
+                escalation_id, captured.chars_elided, _MAX_LATE_RESOLUTION_CHARS,
                 esc.late_resolutions_chars_elided,
             )
         return esc
@@ -1977,12 +2015,12 @@ class EscalationQueue:
             return True
 
         result = self._mutate_pending(escalation_id, stamp_park)
-        if result.outcome in ('not_found', 'unparseable'):
+        if result.outcome == 'unparseable':
             return None
         esc = result.record
         if result.outcome != 'mutated' or esc is None:
-            # A closed record outside the root is located but never read by the
-            # mutation; answer with it as stored.
+            # A root miss is never located by the mutation (archived, or
+            # absent); answer with the record as stored, if any.
             found = esc if esc is not None else self.get(escalation_id)
             if found is not None:
                 logger.info(
@@ -2310,7 +2348,10 @@ class EscalationQueue:
             outcome['dropped'] = 0
             outcome['variant_added'] = False
             outcome['variants'] = 0
+        folded: _MemberFold | None = None
+
         def apply(esc: Escalation) -> bool:
+            nonlocal folded
             incoming_framing = has_framing(
                 root_cause=root_cause, summary=summary, evidence=evidence,
                 options=options,
@@ -2421,19 +2462,17 @@ class EscalationQueue:
             # re-assess trigger the watcher's stamp-then-skip protocol keys
             # off (updated_at > triaged_at).
             esc.updated_at = now
-            written['appended'] = len(appended)
-            written['promoted'] = severity_changed
+            folded = _MemberFold(appended=len(appended), promoted=severity_changed)
             return True
 
-        written: dict[str, int | bool] = {}
         result = self._mutate_pending(escalation_id, apply)
-        if result.outcome == 'mutated' and result.record is not None:
+        if result.outcome == 'mutated' and result.record is not None and folded is not None:
             esc = result.record
             logger.info(
                 'add_members_to_l2: added %d new member(s) to %s '
                 '(total=%d, severity=%s%s, amendments=%d)',
-                written['appended'], escalation_id, len(esc.members), esc.severity,
-                ' [promoted]' if written['promoted'] else '', len(esc.amendments),
+                folded.appended, escalation_id, len(esc.members), esc.severity,
+                ' [promoted]' if folded.promoted else '', len(esc.amendments),
             )
         if result.outcome in ('mutated', 'unchanged'):
             return result.record
@@ -2543,12 +2582,12 @@ class EscalationQueue:
         method owns ``claimed_at``'s clock, as :meth:`stamp_triage` owns
         ``triaged_at``'s.
         """
-        refusals: list[R] = []
+        refusal: R | None = None
 
         def claim(esc: Escalation) -> bool:
+            nonlocal refusal
             refusal = refuse(esc)
             if refusal is not None:
-                refusals.append(refusal)
                 return False
             esc.policy_class = policy_class
             esc.claimed_at = datetime.now(UTC).isoformat()
@@ -2556,8 +2595,8 @@ class EscalationQueue:
             return True
 
         result = self._mutate_pending(escalation_id, claim)
-        if refusals:
-            return ClaimResult(record=None, refusal=refusals[0])
+        if refusal is not None:
+            return ClaimResult(record=None, refusal=refusal)
         if result.outcome != 'mutated':
             return ClaimResult(record=None, refusal=None)
         logger.info(
@@ -2638,9 +2677,10 @@ class EscalationQueue:
             root_cause=root_cause, summary=summary, evidence=detail, options=options,
         ):
             return {'status': 'no_framing', 'escalation': None, 'recorded': False, 'dropped': 0}
-        shed: list[int] = []
+        shed = 0
 
         def append(esc: Escalation) -> bool:
+            nonlocal shed
             recorded, dropped = append_amendment_capped(
                 esc, root_cause=root_cause, summary=summary, evidence=detail,
                 options=options, agent_role=agent_role, caller='amend',
@@ -2648,7 +2688,7 @@ class EscalationQueue:
             )
             if not recorded:
                 return False
-            shed.append(dropped)
+            shed = dropped
             esc.updated_at = datetime.now(UTC).isoformat()
             return True
 
@@ -2665,9 +2705,9 @@ class EscalationQueue:
             return {'status': 'repeat_framing', 'escalation': esc, 'recorded': False, 'dropped': 0}
         logger.info(
             'amend: %s recorded an amendment by %r (amendments=%d, shed=%d)',
-            escalation_id, agent_role, len(esc.amendments), shed[0],
+            escalation_id, agent_role, len(esc.amendments), shed,
         )
-        return {'status': 'amended', 'escalation': esc, 'recorded': True, 'dropped': shed[0]}
+        return {'status': 'amended', 'escalation': esc, 'recorded': True, 'dropped': shed}
 
     def declare_pin(
         self, escalation_id: str, *, declared_by: list[str], reason: str = '',
@@ -2719,14 +2759,15 @@ class EscalationQueue:
         added: list[str] = []
 
         def declare(esc: Escalation) -> bool:
+            nonlocal added
             existing = list(esc.pin_declared_by)
             # Shared normalisation (strip / drop blanks / order-preserving
             # de-dup), then the write-side-only step: drop entries the record
             # already carries, so a re-declaration never duplicates one.
-            added.extend(
+            added = [
                 declarer for declarer in normalise_declarers(declared_by)
                 if declarer not in existing
-            )
+            ]
             if not added:
                 return False
             esc.pin_declared_by = existing + added
@@ -2984,16 +3025,16 @@ class EscalationQueue:
 
         Under ``escalation_id_lock``, in order:
 
-        1. Locate the record (``_locate_path``); nowhere → ``not_found``.
-        2. Pending tier: a record found outside the queue root is
-           ``not_pending`` with no record. That file is never read, so an
-           archived record cannot be rewritten into the root.
-        3. Read and parse (``_parse_record``) → ``unparseable`` on failure. A
-           file gone by the read (a prune under another process) → ``not_found``.
-        4. Tier gate: the pending tier needs ``status == 'pending'``, the
+        1. Find the file. The pending tier looks in the queue root only, and a
+           root miss is ``not_in_root``. The terminal tier locates root then
+           archive (``_locate_path``), and nowhere is ``not_found``.
+        2. Read and parse (``_parse_record``) → ``unparseable`` on failure. A
+           file gone by the read (archived or pruned under another process) is
+           the tier's miss outcome again.
+        3. Tier gate: the pending tier needs ``status == 'pending'``, the
            terminal tier anything else; a refusal carries the parsed record.
-        5. ``mutate(record)``; False → ``unchanged``, nothing written.
-        6. Write in place at the located path. With *archive_after*, then move
+        4. ``mutate(record)``; False → ``unchanged``, nothing written.
+        5. Write in place at the located path. With *archive_after*, then move
            the record into the archive; a mutate that left it pending raises
            ``ValueError`` before the write (as does a missing ``resolved_at``),
            since an archived pending record would vanish from the root scan.
@@ -3002,6 +3043,17 @@ class EscalationQueue:
         and logging that read the result belong after this returns, outside
         the lock.
 
+        Why the pending tier never locates into the archive: a pending record
+        lives only in the root, so the archive cannot change its answer, and
+        ``_locate_path`` on a root miss can rglob the whole archive while this
+        lock is held. Two pending-tier callers run on the orchestrator's event
+        loop (``add_members_to_l2`` from ``escalation/server.py::create_server``'s
+        async ``promote_to_l2``, and ``attach_dedupe_child`` from
+        ``escalation/dedupe.py::attach_or_submit``), and their parent being
+        resolved in the find→write window is exactly the case they guard. A
+        caller that wants the archived record asks for it after this returns:
+        ``park`` through ``get()``, ``resolve`` through its terminal-tier capture.
+
         Not every holder of ``escalation_id_lock`` comes through here. Callers
         outside this class take it and write on their own: the relocation
         passes in ``escalation/src/escalation/sweep.py``,
@@ -3009,16 +3061,18 @@ class EscalationQueue:
         and ``fused-memory/scripts/backfill_gate_backlog_summaries.py``.
         """
         root = self.queue_dir / f'{escalation_id}.json'
+        miss: MutationOutcome = 'not_in_root' if tier == 'pending' else 'not_found'
         with escalation_id_lock(self.queue_dir, escalation_id):
-            path = self._locate_path(escalation_id)
+            if tier == 'pending':
+                path: Path | None = root if root.exists() else None
+            else:
+                path = self._locate_path(escalation_id)
             if path is None:
-                return MutationResult('not_found', None)
-            if tier == 'pending' and path != root:
-                return MutationResult('not_pending', None)
+                return MutationResult(miss, None)
             try:
                 text = path.read_text()
             except FileNotFoundError:
-                return MutationResult('not_found', None)
+                return MutationResult(miss, None)
             esc = _parse_record(escalation_id, text)
             if esc is None:
                 return MutationResult('unparseable', None)

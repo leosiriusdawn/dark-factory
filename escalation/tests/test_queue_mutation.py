@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _escalation_seed import seed_escalation
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
 import escalation.queue as queue_module
@@ -42,18 +43,11 @@ _CHILD_OWN_TIME_BUDGET_S = 25.0
 
 
 def _seed(queue: EscalationQueue, *, task_id: str = 'task-1', level: int = 0) -> Escalation:
-    esc = Escalation(
-        id=queue.make_id(task_id),
-        task_id=task_id,
-        agent_role='orchestrator',
-        severity='blocking',
-        category='design_concern',
-        summary='mutation contract record',
-        level=level,
+    return seed_escalation(
+        queue, level=level, task_id=task_id, agent_role='orchestrator',
+        summary='mutation contract record', category='design_concern',
         root_cause='seeded root cause',
     )
-    queue.submit(esc)
-    return esc
 
 
 def _root_file(queue: EscalationQueue, escalation_id: str) -> Path:
@@ -157,6 +151,33 @@ class TestArchivedRecordIsNeverTouched:
         assert not _root_file(queue, esc_id).exists(), 'archived record resurrected into the root'
         assert _tmp_files(queue) == []
 
+    @pytest.mark.parametrize('name', sorted(_PENDING_TIER_CALLS))
+    def test_mutator_never_looks_into_the_archive(self, archived, monkeypatch, name: str):
+        """A root miss is answered from the root alone, without an archive walk.
+
+        A pending record lives only in the root, so the archive cannot change
+        the answer, and locating into it can rglob the whole archive under the
+        per-id lock. add_members_to_l2 and attach_dedupe_child run on the
+        orchestrator's event loop, where that walk would stall it. No public
+        surface shows whether the archive was searched, so this spies on the
+        one private seam that searches it, ``_locate_path``.
+        """
+        queue, esc_id, _archived_path, _before = archived
+        located: list[str] = []
+        real_locate = queue._locate_path
+
+        def spy(escalation_id: str) -> Path | None:
+            located.append(escalation_id)
+            return real_locate(escalation_id)
+
+        monkeypatch.setattr(queue, '_locate_path', spy)
+        call, nothing = _PENDING_TIER_CALLS[name]
+
+        assert call(queue, esc_id) == nothing
+        assert call(queue, 'esc-absent-1') == nothing
+
+        assert located == []
+
     def test_amend_answers_not_found(self, archived):
         queue, esc_id, archived_path, before = archived
 
@@ -254,14 +275,16 @@ class TestUnchangedWritesNothing:
         esc = _seed(queue)
         assert queue.amend(esc.id, summary='a ruling')['status'] == 'amended'
         root = _root_file(queue, esc.id)
-        mtime_before = root.stat().st_mtime_ns
+        inode_before = root.stat().st_ino
         bytes_before = root.read_bytes()
 
         result = queue.amend(esc.id, summary='a ruling')
 
         assert result['status'] == 'repeat_framing'
         assert result['escalation'] is not None
-        assert root.stat().st_mtime_ns == mtime_before
+        # Every write is tmp + rename, so any write, even of identical bytes,
+        # gives the path a new inode; mtime is too coarse to see one.
+        assert root.stat().st_ino == inode_before
         assert root.read_bytes() == bytes_before
 
     def test_repeat_release_returns_the_record_and_leaves_the_file(self, tmp_path: Path):
@@ -270,14 +293,15 @@ class TestUnchangedWritesNothing:
         first = queue.release_merge_halt(esc.id, note='first')
         assert first is not None
         root = _root_file(queue, esc.id)
-        mtime_before = root.stat().st_mtime_ns
+        inode_before = root.stat().st_ino
 
         again = queue.release_merge_halt(esc.id, note='second')
 
         assert again is not None
         assert again.halt_released_at == first.halt_released_at
         assert again.halt_release_note == 'first'
-        assert root.stat().st_mtime_ns == mtime_before
+        # tmp + rename: any write, even of identical bytes, is a new inode.
+        assert root.stat().st_ino == inode_before
 
 
 # ---------------------------------------------------------------------------

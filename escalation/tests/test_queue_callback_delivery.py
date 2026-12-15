@@ -18,6 +18,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from _escalation_seed import seed_escalation
 
 from escalation.models import Escalation, cascade_resolved_by
 from escalation.queue import EscalationQueue
@@ -25,7 +26,8 @@ from escalation.queue import EscalationQueue
 pytestmark = pytest.mark.medium
 
 
-def _record(queue: EscalationQueue, *, level: int = 0, members: list[str] | None = None) -> Escalation:
+def _record(queue: EscalationQueue, *, level: int = 0) -> Escalation:
+    """An UNSUBMITTED record, for the tests whose subject is ``submit`` itself."""
     return Escalation(
         id=queue.make_id('task-1'),
         task_id='task-1',
@@ -35,14 +37,15 @@ def _record(queue: EscalationQueue, *, level: int = 0, members: list[str] | None
         summary='callback delivery record',
         level=level,
         root_cause='seeded',
-        members=members or [],
     )
 
 
-def _seed(queue: EscalationQueue, **kwargs) -> Escalation:
-    esc = _record(queue, **kwargs)
-    queue.submit(esc)
-    return esc
+def _seed(queue: EscalationQueue, *, level: int = 0, members: list[str] | None = None) -> Escalation:
+    return seed_escalation(
+        queue, level=level, task_id='task-1', agent_role='orchestrator',
+        summary='callback delivery record', category='design_concern',
+        root_cause='seeded', members=members or [],
+    )
 
 
 def _seed_cluster(queue: EscalationQueue) -> tuple[Escalation, Escalation, Escalation]:
@@ -86,8 +89,6 @@ class TestDeliveredOnTheLoop:
 
         def on_resolved(record: Escalation) -> None:
             seen['ident'] = threading.get_ident()
-            # Completes only if resolve() released the per-id lock first.
-            seen['patched'] = queue.patch_resolution_metadata(record.id, resolution_turns=1)
             ran.set()
             woke.set()
 
@@ -108,8 +109,6 @@ class TestDeliveredOnTheLoop:
         await woke.wait()
 
         assert seen['ident'] == loop_ident
-        on_disk = queue.get(esc.id)
-        assert on_disk is not None and on_disk.resolution_turns == 1
 
     @pytest.mark.asyncio
     async def test_on_loop_resolve_runs_the_callback_inline(self, tmp_path: Path):
@@ -117,11 +116,21 @@ class TestDeliveredOnTheLoop:
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _seed(queue)
         ran: list[str] = []
-        queue.set_resolve_callback(lambda record: ran.append(record.id), deliver_on=loop)
+
+        def on_resolved(record: Escalation) -> None:
+            ran.append(record.id)
+            # The callback runs before resolve() returns, so this same-id
+            # mutator completes only if resolve() released the per-id lock
+            # first: a callback fired inside the lock deadlocks on it.
+            queue.patch_resolution_metadata(record.id, resolution_turns=1)
+
+        queue.set_resolve_callback(on_resolved, deliver_on=loop)
 
         queue.resolve(esc.id, 'done')
 
         assert ran == [esc.id]
+        on_disk = queue.get(esc.id)
+        assert on_disk is not None and on_disk.resolution_turns == 1
 
     @pytest.mark.asyncio
     async def test_off_loop_notify_is_delivered_on_the_loop(self, tmp_path: Path):
@@ -196,8 +205,12 @@ class TestNoLoop:
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _seed(queue)
         seen: dict[str, object] = {}
-        def record_ident(_record: Escalation) -> None:
+
+        def record_ident(record: Escalation) -> None:
             seen.setdefault('ident', threading.get_ident())
+            # Inline, so before resolve() returns: completes only if the
+            # per-id lock was released before the callback fired.
+            queue.patch_resolution_metadata(record.id, resolution_turns=1)
 
         queue.set_resolve_callback(record_ident)
 
@@ -210,6 +223,8 @@ class TestNoLoop:
 
         assert seen['ran_at_return'] is True
         assert seen['ident'] == seen['worker']
+        on_disk = queue.get(esc.id)
+        assert on_disk is not None and on_disk.resolution_turns == 1
 
     def test_a_closed_loop_drops_the_delivery_loudly_and_counts_it(
         self, tmp_path: Path, caplog,
