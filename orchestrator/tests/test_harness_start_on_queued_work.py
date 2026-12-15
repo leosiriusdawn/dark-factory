@@ -161,3 +161,33 @@ class TestRow16ARecoveredRequestsHold:
         await rig.answer(request, ok=True)
 
         assert rig.scheduler.attempts.current('S') is None
+
+
+class TestTheBrief:
+    async def test_the_first_prompt_names_the_work_under_the_branch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        main, s_tip = await rig.main(), await rig.tip('S')
+
+        view = _seen((await rig.launch(pending('N', 'f.py'))).agent.view)
+
+        base, _ = await _base_and_edges(rig, 'N')
+        assert view.prompt.startswith('Do the task.')
+        assert '## Unmerged work under this branch' in view.prompt
+        assert f'task S ({LOCK}) at {s_tip[:12]}' in view.prompt
+        assert f'git log --oneline {main}..{base}' in view.prompt
+        assert 'did not change' in view.prompt
+        assert 'escalate_blocker' in view.prompt
+        assert 'do not repair' in view.prompt
+
+    async def test_an_ordinary_start_has_no_such_section(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+
+        view = _seen((await rig.launch(pending('N', 'g.py'))).agent.view)
+
+        assert view.prompt == 'Do the task.'
