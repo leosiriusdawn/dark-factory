@@ -70,8 +70,8 @@ HISTORY_RELPATH = Path('data/cost_class_baseline')
 RECORD_PREFIX = 'cost-class-baseline-'
 UNSETTLED_RELPATH = HISTORY_RELPATH / 'unsettled-growth.json'
 _UNSETTLED_FORMAT = 1
-#: At most this many growth findings per FILING_INTERVAL_HOURS, which sits under the weekly cadence so a run
-#: that starts a few hours early still finds the window open.
+#: At most this many growth findings per FILING_INTERVAL_HOURS, a bound on reviewer load. A due run can find the
+#: window shut after a mid-week filing of carried growth; its growth is then carried until the window reopens.
 FILING_CAP = 3
 FILING_INTERVAL_HOURS = 144
 COULD_NOT_RUN = 2

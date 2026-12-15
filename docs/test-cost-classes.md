@@ -269,8 +269,11 @@ Notable growth becomes a finding, one per verify module:
 - Its seconds are the summed notable growth. Its severity is therefore `low`
   below 30 s, `medium` from 30 s and `high` from 300 s.
 - Its tests are the grown cells' costliest tests now.
-- At most 3 are filed per 144 hours, largest growth first. That window is
-  shorter than the week, so each weekly run finds it open.
+- At most 3 are filed per 144 hours, largest growth first. The window
+  bounds reviewer load. A not-due pass also files carried growth, so a
+  weekly run may find the window shut when carried growth was filed
+  mid-week. Its growth is then carried, and filed when the window reopens.
+  Nothing is lost, but filing can lag by days.
 - A finding whose every carrying task is done is filed again, with
   `x_supersedes_task` naming the newest of those tasks. The weekly
   re-measurement is the re-verification that contract §8 step 1c asks for.
