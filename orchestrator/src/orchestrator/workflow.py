@@ -16493,6 +16493,8 @@ class TaskWorkflow:
                     prices=self.config.prices,
                     timeout_seconds=timeout_val,
                     startup_grace_secs=timeouts_cfg.startup_grace_secs,
+                    # C5 (plans/server-side-api-error-handling-prd.md): a proven-started run's pre-turn-1 bound.
+                    server_error_startup_grace_secs=timeouts_cfg.server_error_startup_grace_secs,
                     # Working-regime progress extension (task 2360 fix #1): once the
                     # transcript proves liveness (≥1 turn), the watchdog no longer
                     # kills at the flat per-role timeout_val ceiling — it extends to
