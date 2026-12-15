@@ -5328,6 +5328,15 @@ class HostAllocator:
         """
         return self._remote_runners.get(name)
 
+    def health_probe(self, name: str) -> SshHealthProbe | None:
+        """The health probe of the RemoteRunner held under *name*.
+
+        None means this allocator holds no RemoteRunner of that name: the local
+        host, an unknown name, or a remote that is not a RemoteRunner (a test double).
+        """
+        runner = self._remote_runners.get(name)
+        return runner.health_probe if isinstance(runner, RemoteRunner) else None
+
     def quarantined_remote_runners(self) -> list[tuple[str, Any]]:
         """Return (name, runner) pairs for remote runners currently in quarantine.
 
