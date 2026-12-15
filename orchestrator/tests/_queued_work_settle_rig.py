@@ -42,6 +42,7 @@ from _merge_worker_drive import make_merge_request
 from _poll_responsive import poll_responsive
 from _queued_work_launch_rig import LaunchRig, build_launch_rig
 from _queued_work_rig import Rig, build_rig, offer, rig_config, running
+from _scheduler_owner import Schedulers
 from _stacked_repo import add_worktree, commit_files, git, make_repo, rev_parse
 from _workflow_helpers import agent_side_artifacts
 from escalation.queue import EscalationQueue
@@ -246,6 +247,7 @@ class SettleScene:
 
 
 async def build_settle_scene(
+    schedulers: Schedulers,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -258,7 +260,7 @@ async def build_settle_scene(
     config = rig_config(git_ops.project_root, early_start=early_start or EarlyStartConfig(enabled=True))
     clock = VirtualClock()
     rig = build_rig(
-        tmp_path, monkeypatch, config=config, time_source=clock, escalations=tmp_path / 'escalations',
+        schedulers, tmp_path, monkeypatch, config=config, time_source=clock, escalations=tmp_path / 'escalations',
     )
     queue = rig.scheduler.escalation_queue
     assert isinstance(queue, EscalationQueue)
@@ -601,10 +603,10 @@ _PROMPT_BUILDERS = (
 
 @contextlib.asynccontextmanager
 async def boundary_scene(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, settle_poll_secs: float = 0.05,
+    schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, settle_poll_secs: float = 0.05,
 ) -> AsyncIterator[BoundaryScene]:
     """The boundary scene (module docstring), its lane running for the body of the block."""
-    launch = await build_launch_rig(tmp_path, monkeypatch, settle_poll_secs=settle_poll_secs)
+    launch = await build_launch_rig(schedulers, tmp_path, monkeypatch, settle_poll_secs=settle_poll_secs)
     # As this repo's own root .gitignore does: what a workflow leaves under
     # <worktree>/.task is never committed (GitOps.commit relies on it).
     await commit_files(launch.git_ops.project_root, {'.gitignore': '.task/\n'}, 'ignore .task/')

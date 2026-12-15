@@ -24,6 +24,8 @@ from _queued_work_settle_rig import (
     boundary_scene,
     conflict_answer,
 )
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from _stacked_repo import commit_files, git, ledger_of
 from _startup_harness import merge_lane_harness_factory
 from _workflow_helpers import submit_blocking_l0
@@ -63,9 +65,9 @@ def _requests_of(scene: BoundaryScene, task_id: str) -> list:
 
 class TestAnOrdinaryTask:
     async def test_merges_as_before_with_no_settle_event_and_a_request_not_submitted_by_a_settle(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             scene.agents.work['O'] = {'o.py': 'o\n'}
             main_before = await scene.main()
 
@@ -108,9 +110,9 @@ class TestRows17And39AWaitThenAReplayOntoMain:
     """Rows 17 and 39, invariants 5, 6 and 11: N waits sealed for S, then lands only its own commits."""
 
     async def test_n_waits_sealed_without_a_request_then_replays_onto_main_and_lands(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             s_request = await scene.queue_in_lane('S', {'f.py': 's\n'}, files=('f.py',))
             scene.agents.work['N'] = {'f.py': 's\nn\n'}
             n_slot = scene.start(pending('N', 'f.py'))
@@ -148,9 +150,9 @@ class TestRows17And39AWaitThenAReplayOntoMain:
 
 class TestRow29AGatingEscalationAtMergeEntry:
     async def test_n_is_not_sealed_and_neither_replays_nor_submits_until_it_is_resolved(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             s_request = await scene.queue_in_lane('S', {'f.py': 's\n'}, files=('f.py',))
             scene.agents.work['N'] = {'f.py': 's\nn\n'}
             gates: list[Escalation] = []
@@ -215,9 +217,9 @@ async def _on_main(scene: BoundaryScene, path: str) -> str:
 
 class TestRow18TheWorkLandedChanged:
     async def test_n_verifies_once_more_then_submits_and_lands(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s'), 's.txt': 's\n'})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
@@ -237,9 +239,9 @@ class TestRow18TheWorkLandedChanged:
 
 class TestRow22TheWorkBuiltOnWasCancelled:
     async def test_n_replays_without_s_verifies_and_lands_and_s_keeps_its_commits(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py')
             await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             s_tip = await scene.tip('S')
@@ -260,9 +262,9 @@ class TestRow22TheWorkBuiltOnWasCancelled:
 
 class TestRow42OneCancelledOneQueued:
     async def test_n_restacks_onto_main_and_s2_waits_and_lands_after_s2(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py', 'g.py')
             await scene.launch.queue('S1', ('f.py',), {'f.py': _text(l1='s1')})
             s1_tip = await scene.tip('S1')
@@ -290,9 +292,9 @@ class TestRow42OneCancelledOneQueued:
 
 class TestRow23ADependencyDropsOut:
     async def test_n_returns_to_pending_uncounted_with_its_branch_and_record(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await scene.launch.queue('P', ('p.py',), {'p.py': 'p\n'})
             scene.agents.work['N'] = {'n.py': 'n\n'}
             n_task = pending('N', 'n.py')
@@ -322,9 +324,9 @@ class TestRow23ADependencyDropsOut:
 @pytest.mark.mocks_dry_run_unblock
 class TestABlockedSettle:
     async def test_a_declined_conflict_blocks_n_naming_the_paths_and_leaves_its_branch(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
@@ -391,9 +393,9 @@ class TestRow28TheWayBackToTheDebugLoop:
     """Row 28, PRD 5.6 step 5: a red verify at the settle sends the task back to its debug loop, not out of its slot."""
 
     async def test_a_red_verify_after_a_restack_goes_back_to_the_debugger_then_settles_and_lands(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
@@ -424,9 +426,9 @@ class TestRow28TheWayBackToTheDebugLoop:
             assert _first_enqueue_times(scene, 'N') == stamped and len(stamped) == 1
 
     async def test_a_red_verify_after_the_replay_goes_back_and_the_later_submission_is_the_settles(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
@@ -451,9 +453,9 @@ class TestRow28TheWayBackToTheDebugLoop:
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_a_verify_budget_spent_on_the_way_back_blocks_n_as_verification_attempts_exhausted(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
@@ -480,9 +482,9 @@ class TestRows26And27TheMergeConflictAgentAtTheSettle:
     """Rows 26 and 27: N's own commit conflicts with what S landed; the merger resolves the paused replay in place, or declines."""
 
     async def test_the_merger_resolves_the_paused_replay_and_n_verifies_submits_and_lands(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
@@ -509,9 +511,9 @@ class TestRows26And27TheMergeConflictAgentAtTheSettle:
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_a_declined_merger_blocks_n_naming_the_paths_with_its_branch_and_record_as_before(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
@@ -610,9 +612,9 @@ class TestRow32TheBackstop:
     """Row 32, PRD 5.8 first paragraph: a branch that reaches the lane still built on unlanded work settles in its slot."""
 
     async def test_the_lanes_refusal_files_no_escalation_and_n_settles_resubmits_and_lands(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
             scene.agents.work['N'] = {'f.py': 's\nn\n'}
             late = _write_record_late(scene, monkeypatch, 'N')
@@ -641,9 +643,9 @@ class TestRow32TheBackstop:
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_a_record_naming_no_edge_keeps_todays_blocked_handling(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
             scene.agents.work['N'] = {'f.py': 's\nn\n'}
             _write_record_late(scene, monkeypatch, 'N', drop_edges=True)
@@ -661,9 +663,9 @@ class TestNoWholeBranchRebaseWhileARecordIsPresent:
     """While N's branch has a record, the settle's replay is the only replay of its own commits."""
 
     async def test_the_architects_blocking_dependency_recovery_leaves_the_tip_and_record(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
             scene.agents.work['N'] = {'f.py': 's\nn\n'}
             scene.agents.blocking_dependencies['N'] = 'D'
@@ -695,9 +697,9 @@ class TestNoWholeBranchRebaseWhileARecordIsPresent:
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_the_conflict_path_of_a_resubmission_leaves_the_tip_and_record(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
             scene.agents.work['N'] = {'f.py': 's\nn\n'}
             late = _write_record_late(scene, monkeypatch, 'N')
@@ -743,9 +745,9 @@ class TestRow30AChain:
     """Row 30: M built on N built on S; each lands after what it was built on, M re-stacking once onto N's new tip."""
 
     async def test_s_then_n_then_m_land_in_order_and_m_restacks_once(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        async with boundary_scene(tmp_path, monkeypatch) as scene:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
             s_request = await scene.queue_in_lane('S', {'f.py': 's\n'}, files=('f.py',))
             scene.agents.work['N'] = {'f.py': 's\nn\n'}
             scene.agents.work['M'] = {'f.py': 's\nn\nm\n'}

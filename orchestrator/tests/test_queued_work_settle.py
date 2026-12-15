@@ -27,6 +27,8 @@ from _queued_work_settle_rig import (
     key_of,
     own_file,
 )
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from _stacked_repo import commit_files, git
 from escalation.models import Escalation
 
@@ -97,8 +99,8 @@ async def _state(scene: SettleScene, task_id: str = 'S') -> EdgeState:
 
 
 class TestReadSettleEntry:
-    async def test_a_branch_with_no_record_is_not_stacked(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_branch_with_no_record_is_not_stacked(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.ledger.forget(N_BRANCH)
 
         entry = await _entry(scene, metadata=_MARK)
@@ -106,8 +108,8 @@ class TestReadSettleEntry:
         assert entry.state is SettleEntryState.NOT_STACKED
         assert not entry.applies
 
-    async def test_a_record_whose_base_has_edges_is_stacked_and_carries_them(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('P', DEPENDENCY)))
+    async def test_a_record_whose_base_has_edges_is_stacked_and_carries_them(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('P', DEPENDENCY)))
 
         entry = await _entry(scene)
 
@@ -116,8 +118,8 @@ class TestReadSettleEntry:
         assert entry.base == scene.base
         assert entry.edges == frozenset(scene.edges)
 
-    async def test_a_record_whose_base_has_no_edges_is_todays_path(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_record_whose_base_has_no_edges_is_todays_path(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         main = await scene.main()
         await scene.ledger.record(N_BRANCH, main)
 
@@ -130,8 +132,8 @@ class TestReadSettleEntry:
         [(_MARK, SettleEntryState.UNREADABLE), (None, SettleEntryState.NOT_STACKED), ({}, SettleEntryState.NOT_STACKED)],
         ids=['marked', 'no-metadata', 'unmarked'],
     )
-    async def test_an_unreadable_record_settles_only_with_the_mark(self, tmp_path, monkeypatch, metadata, expected):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_an_unreadable_record_settles_only_with_the_mark(self, schedulers, tmp_path, monkeypatch, metadata, expected):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         failing = StackBaseLedger(scene.root, _failing_run)
 
         entry = await read_settle_entry(failing, N_BRANCH, task_metadata=metadata)
@@ -143,15 +145,15 @@ class TestReadSettleEntry:
 
 
 class TestLanded:
-    async def test_a_tip_merged_into_main_landed_as_built_on_while_its_attempt_is_live(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_tip_merged_into_main_landed_as_built_on_while_its_attempt_is_live(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.land_as_built_on('S')
 
         assert await _state(scene) is EdgeState.LANDED_AS_BUILT_ON
 
     @pytest.mark.parametrize('state', ['done', 'already_merged'])
-    async def test_commits_reapplied_onto_a_moved_main_landed_changed(self, tmp_path, monkeypatch, state):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_commits_reapplied_onto_a_moved_main_landed_changed(self, schedulers, tmp_path, monkeypatch, state):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.land_changed('S', state=state)
 
         answer = (await _answers(scene))['S']
@@ -161,8 +163,8 @@ class TestLanded:
 
 
 class TestLive:
-    async def test_a_reopened_attempt_is_live_working(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_reopened_attempt_is_live_working(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         scene.reopen('S')
 
         answer = (await _answers(scene))['S']
@@ -170,13 +172,13 @@ class TestLive:
         assert answer.state is EdgeState.LIVE_WORKING
         assert answer.attempt == scene.attempt('S')
 
-    async def test_a_sealed_attempt_not_resubmitted_is_live_in_order(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_sealed_attempt_not_resubmitted_is_live_in_order(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
 
         assert await _state(scene) is EdgeState.LIVE_IN_ORDER
 
-    async def test_a_reseal_on_a_new_tip_is_live_resubmitted_with_that_tip(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_reseal_on_a_new_tip_is_live_resubmitted_with_that_tip(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         scene.reopen('S')
         new_tip = await scene.reseal('S', new_tip=True)
 
@@ -186,8 +188,8 @@ class TestLive:
         assert answer.tip == new_tip
         assert answer.tip != answer.edge.tip
 
-    async def test_a_reseal_on_the_same_tip_is_live_in_order(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_reseal_on_the_same_tip_is_live_in_order(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         scene.reopen('S')
         await scene.reseal('S', new_tip=False)
 
@@ -195,14 +197,14 @@ class TestLive:
 
 
 class TestDroppedOut:
-    async def test_an_ended_attempt_whose_work_is_not_on_main_dropped_out(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_an_ended_attempt_whose_work_is_not_on_main_dropped_out(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         scene.end('S')
 
         assert await _state(scene) is EdgeState.DROPPED_OUT
 
-    async def test_an_edge_the_lock_table_does_not_name_dropped_out(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_an_edge_the_lock_table_does_not_name_dropped_out(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         entry = await _entry(scene)
 
         answers = await answer_edges(
@@ -217,8 +219,8 @@ class TestDroppedOut:
 
         assert [answer.state for answer in answers] == [EdgeState.DROPPED_OUT]
 
-    async def test_a_dependency_edge_ended_unlanded_dropped_out(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S', LOCK), ('P', DEPENDENCY)))
+    async def test_a_dependency_edge_ended_unlanded_dropped_out(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S', LOCK), ('P', DEPENDENCY)))
         scene.end('P')
 
         answers = await _answers(scene)
@@ -228,8 +230,8 @@ class TestDroppedOut:
 
 
 class TestUnknown:
-    async def test_main_that_does_not_resolve_is_unknown(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_main_that_does_not_resolve_is_unknown(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         entry = await _entry(scene)
         start = built_on_start(scene.store, N, entry.base)
         monkeypatch.setattr(scene.git_ops.config, 'main_branch', 'no-such-main')
@@ -247,8 +249,8 @@ class TestUnknown:
         assert [answer.state for answer in answers] == [EdgeState.UNKNOWN]
         assert 'no-such-main' in answers[0].detail
 
-    async def test_a_landing_read_that_raises_is_unknown(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_landing_read_that_raises_is_unknown(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
 
         def raising(*_args, **kwargs):
             assert kwargs.get('fire_safe') is False
@@ -261,8 +263,8 @@ class TestUnknown:
         assert answer.state is EdgeState.UNKNOWN
         assert 'injected read failure' in answer.detail
 
-    async def test_no_dispatched_row_naming_the_base_is_unknown(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_no_dispatched_row_naming_the_base_is_unknown(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         entry = await _entry(scene)
 
         assert built_on_start(scene.store, N, scene.main_at_start) is None
@@ -278,8 +280,8 @@ class TestUnknown:
 
         assert [answer.state for answer in answers] == [EdgeState.UNKNOWN]
 
-    async def test_the_dispatched_row_gives_main_and_its_time(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_the_dispatched_row_gives_main_and_its_time(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
 
         start = built_on_start(scene.store, N, scene.base)
 
@@ -351,9 +353,9 @@ async def _settling(scene: SettleScene) -> Settling:
     return settling
 
 
-async def _wait_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, enabled: bool) -> SettleScene:
+async def _wait_scene(schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, enabled: bool) -> SettleScene:
     """The module scene; with *enabled* False the switch is turned off once N has started (row 45)."""
-    scene = await build_settle_scene(tmp_path, monkeypatch)
+    scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
     monkeypatch.setattr(scene.config.early_start, 'enabled', enabled)
     return scene
 
@@ -368,8 +370,8 @@ def _n_state(scene: SettleScene) -> AttemptState:
 
 @pytest.mark.parametrize('enabled', [True, False], ids=['switch-on', 'switch-off'])
 class TestTheWait:
-    async def test_a_working_edge_keeps_the_task_working_and_moves_nothing(self, tmp_path, monkeypatch, enabled):
-        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
+    async def test_a_working_edge_keeps_the_task_working_and_moves_nothing(self, schedulers, tmp_path, monkeypatch, enabled):
+        scene = await _wait_scene(schedulers, tmp_path, monkeypatch, enabled=enabled)
         scene.reopen('S')
         n_tip = await scene.tip(N)
 
@@ -384,8 +386,8 @@ class TestTheWait:
         assert settling.windows_left == [scene.clock.now]
         await settling.stop()
 
-    async def test_a_reseal_on_the_recorded_tip_seals_the_task_and_says_so_once(self, tmp_path, monkeypatch, enabled):
-        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
+    async def test_a_reseal_on_the_recorded_tip_seals_the_task_and_says_so_once(self, schedulers, tmp_path, monkeypatch, enabled):
+        scene = await _wait_scene(schedulers, tmp_path, monkeypatch, enabled=enabled)
         scene.reopen('S')
         settling = await _settling(scene)
         await settling.waits(1)
@@ -411,8 +413,8 @@ class TestTheWait:
         assert settling.verify.calls == 0
         await settling.stop()
 
-    async def test_the_edge_ending_wakes_the_settle_before_the_poll(self, tmp_path, monkeypatch, enabled):
-        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
+    async def test_the_edge_ending_wakes_the_settle_before_the_poll(self, schedulers, tmp_path, monkeypatch, enabled):
+        scene = await _wait_scene(schedulers, tmp_path, monkeypatch, enabled=enabled)
         settling = await _settling(scene)
         await settling.waits(1)
         assert _n_state(scene) is AttemptState.SEALED
@@ -426,9 +428,9 @@ class TestTheWait:
         assert settling.wait.timeouts == [_POLL]
 
     async def test_with_no_change_the_settle_asks_again_each_poll_and_time_never_ends_the_wait(
-        self, tmp_path, monkeypatch, enabled,
+        self, schedulers, tmp_path, monkeypatch, enabled,
     ):
-        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
+        scene = await _wait_scene(schedulers, tmp_path, monkeypatch, enabled=enabled)
         settling = await _settling(scene)
         await settling.waits(1)
 
@@ -444,8 +446,8 @@ class TestTheWait:
         assert len(settling.windows_left) == 1
         await settling.stop()
 
-    async def test_the_poll_is_read_live(self, tmp_path, monkeypatch, enabled):
-        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
+    async def test_the_poll_is_read_live(self, schedulers, tmp_path, monkeypatch, enabled):
+        scene = await _wait_scene(schedulers, tmp_path, monkeypatch, enabled=enabled)
         settling = await _settling(scene)
         await settling.waits(1)
 
@@ -478,8 +480,8 @@ async def _starts_at_main(scene: SettleScene) -> bool:
 
 
 class TestTheReplay:
-    async def test_work_that_landed_as_built_on_settles_without_a_verify(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_work_that_landed_as_built_on_settles_without_a_verify(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.land_as_built_on('S')
 
         verdict, settling = await _settle_to_the_end(scene)
@@ -499,8 +501,8 @@ class TestTheReplay:
         assert scene.rig.scheduler.built_on_of(N) == ()
         assert _n_state(scene) is AttemptState.WORKING
 
-    async def test_work_that_landed_changed_settles_with_one_verify(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_work_that_landed_changed_settles_with_one_verify(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.land_changed('S')
 
         verdict, settling = await _settle_to_the_end(scene)
@@ -513,8 +515,8 @@ class TestTheReplay:
         assert row['edges'] == [{'task_id': 'S', 'kind': 'lock', 'outcome': 'landed_changed'}]
         assert row['verify_rerun'] is True
 
-    async def test_a_lock_edge_that_dropped_out_is_cut_and_the_replay_leaves_its_work_behind(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_lock_edge_that_dropped_out_is_cut_and_the_replay_leaves_its_work_behind(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         s_tip = await scene.tip('S')
         scene.end('S')
 
@@ -530,8 +532,8 @@ class TestTheReplay:
         [row] = _settled_rows(scene)
         assert row['edges'] == [{'task_id': 'S', 'kind': 'lock', 'outcome': 'cut'}]
 
-    async def test_uncommitted_work_is_committed_before_the_replay(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_uncommitted_work_is_committed_before_the_replay(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.land_as_built_on('S')
         (scene.n_worktree / 'wip.txt').write_text('wip\n')
         (scene.n_worktree / N_FILE).write_text('n, edited\n')
@@ -543,8 +545,8 @@ class TestTheReplay:
         assert (await git(scene.n_worktree, 'status', '--porcelain')).strip() == ''
         assert (await git(scene.n_worktree, 'show', 'HEAD:n.txt')).strip() == 'n, edited'
 
-    async def test_a_red_verify_answers_verify_red_with_the_record_already_dropped(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_red_verify_answers_verify_red_with_the_record_already_dropped(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.land_changed('S')
 
         verdict, settling = await _settle_to_the_end(scene, verify=[False])
@@ -557,8 +559,8 @@ class TestTheReplay:
 
 
 class TestKeepEdges:
-    async def test_keep_edges_drops_the_others_and_never_adds(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+    async def test_keep_edges_drops_the_others_and_never_adds(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
         scheduler = scene.rig.scheduler
         s2 = scene.attempt('S2')
 
@@ -598,8 +600,8 @@ async def _commit_on(scene: SettleScene, task_id: str, writes: dict[str, str]) -
 
 
 class TestTheRestack:
-    async def test_a_resubmission_on_a_new_tip_restacks_and_the_task_waits_again(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_resubmission_on_a_new_tip_restacks_and_the_task_waits_again(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         settling = await _settling(scene)
         await settling.waits(1)
 
@@ -631,9 +633,9 @@ class TestTheRestack:
         assert await _own_paths_above_main(scene) == [N_FILE]
 
     async def test_a_cut_edge_restacks_onto_the_live_ones_and_frees_its_task_to_build_on_this_one(
-        self, tmp_path, monkeypatch,
+        self, schedulers, tmp_path, monkeypatch,
     ):
-        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
         s1_tip, s2_tip = await scene.tip('S1'), await scene.tip('S2')
         scene.rig.scheduler.release('S1')
         settling = await _settling(scene)
@@ -652,8 +654,8 @@ class TestTheRestack:
         assert scene.rig.built_on('S1', key_of('S1'), on=(N,))
         await settling.stop()
 
-    async def test_own_commits_that_conflict_with_the_new_tip_requeue_uncounted(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_own_commits_that_conflict_with_the_new_tip_requeue_uncounted(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await commit_files(scene.n_worktree, {own_file('S'): 'N edits S\n'}, 'N: edit S')
         n_tip = await scene.tip(N)
         noted = _uncounted_requeues(scene, monkeypatch)
@@ -670,8 +672,8 @@ class TestTheRestack:
         assert noted == [N]
         assert settling.verify.calls == 0
 
-    async def test_tips_that_no_longer_merge_together_requeue_uncounted(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+    async def test_tips_that_no_longer_merge_together_requeue_uncounted(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
         n_tip = await scene.tip(N)
         noted = _uncounted_requeues(scene, monkeypatch)
         scene.reopen('S2')
@@ -686,8 +688,8 @@ class TestTheRestack:
         assert (await scene.ledger.read(N_BRANCH)).base == scene.base
         assert noted == [N]
 
-    async def test_a_git_fault_while_building_the_base_is_an_unknown_round(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_git_fault_while_building_the_base_is_an_unknown_round(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         n_tip = await scene.tip(N)
         faulty = {'on': True}
 
@@ -715,8 +717,8 @@ class TestTheRestack:
         assert settling.verify.calls == 1
         await settling.stop()
 
-    async def test_a_red_verify_after_the_restack_is_verify_red_on_the_new_base(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_red_verify_after_the_restack_is_verify_red_on_the_new_base(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         scene.reopen('S')
         new_tip = await scene.reseal('S', new_tip=True)
 
@@ -739,8 +741,8 @@ class TestADependencyThatDropsOut:
         [(('P', DEPENDENCY),), (('S', LOCK), ('P', DEPENDENCY))],
         ids=['alone', 'beside-a-live-lock-edge'],
     )
-    async def test_the_task_returns_with_its_branch_and_record(self, tmp_path, monkeypatch, built_on):
-        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=built_on)
+    async def test_the_task_returns_with_its_branch_and_record(self, schedulers, tmp_path, monkeypatch, built_on):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=built_on)
         n_tip, p_tip = await scene.tip(N), await scene.tip('P')
         noted = _uncounted_requeues(scene, monkeypatch)
         settling = await _settling(scene)
@@ -758,8 +760,8 @@ class TestADependencyThatDropsOut:
         assert settling.verify.calls == 0
         assert _settled_rows(scene) == []
 
-    async def test_a_dependency_that_landed_changed_is_not_a_return(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('P', DEPENDENCY),))
+    async def test_a_dependency_that_landed_changed_is_not_a_return(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('P', DEPENDENCY),))
         await scene.land_changed('P')
         scene.end('P')
 
@@ -773,9 +775,10 @@ class TestADependencyThatDropsOut:
 _S_FILE = own_file('S')
 
 
-async def _conflict_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, commits: int = 1) -> SettleScene:
+async def _conflict_scene(
+    schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, commits: int = 1) -> SettleScene:
     """N's own commits rewrite S's file; S's work landed changed and its attempt ended, so the replay onto main conflicts."""
-    scene = await build_settle_scene(tmp_path, monkeypatch)
+    scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
     for n in range(commits):
         await commit_files(scene.n_worktree, {_S_FILE: f'N edits S {n}\n'}, f'N: edit S {n}')
     await scene.land_changed('S')
@@ -791,8 +794,8 @@ async def _settle_with(scene: SettleScene, merger: ScriptedMerger, *, verify: li
 
 
 class TestThePausedReplay:
-    async def test_the_merger_resolves_the_paused_replay_and_the_settle_completes_it(self, tmp_path, monkeypatch):
-        scene = await _conflict_scene(tmp_path, monkeypatch)
+    async def test_the_merger_resolves_the_paused_replay_and_the_settle_completes_it(self, schedulers, tmp_path, monkeypatch):
+        scene = await _conflict_scene(schedulers, tmp_path, monkeypatch)
         merger = ScriptedMerger(resolution='resolved\n')
 
         verdict, settling = await _settle_with(scene, merger)
@@ -808,8 +811,8 @@ class TestThePausedReplay:
         [row] = _settled_rows(scene)
         assert row['conflict_resolved'] is True
 
-    async def test_a_second_paused_commit_goes_back_to_the_merger(self, tmp_path, monkeypatch):
-        scene = await _conflict_scene(tmp_path, monkeypatch, commits=2)
+    async def test_a_second_paused_commit_goes_back_to_the_merger(self, schedulers, tmp_path, monkeypatch):
+        scene = await _conflict_scene(schedulers, tmp_path, monkeypatch, commits=2)
         merger = ScriptedMerger(resolution='resolved\n')
 
         verdict, _ = await _settle_with(scene, merger)
@@ -817,8 +820,8 @@ class TestThePausedReplay:
         assert isinstance(verdict, Settled)
         assert len(merger.calls) == 2
 
-    async def test_more_pauses_than_the_merge_retries_abort_and_block(self, tmp_path, monkeypatch):
-        scene = await _conflict_scene(tmp_path, monkeypatch, commits=2)
+    async def test_more_pauses_than_the_merge_retries_abort_and_block(self, schedulers, tmp_path, monkeypatch):
+        scene = await _conflict_scene(schedulers, tmp_path, monkeypatch, commits=2)
         monkeypatch.setattr(scene.config, 'max_merge_retries', 1)
         n_tip = await scene.tip(N)
         merger = ScriptedMerger(resolution='resolved\n')
@@ -831,8 +834,8 @@ class TestThePausedReplay:
         assert await scene.tip(N) == n_tip
         assert (await scene.ledger.read(N_BRANCH)).base == scene.base
 
-    async def test_a_declining_merger_aborts_the_replay_and_blocks_naming_the_conflict(self, tmp_path, monkeypatch):
-        scene = await _conflict_scene(tmp_path, monkeypatch)
+    async def test_a_declining_merger_aborts_the_replay_and_blocks_naming_the_conflict(self, schedulers, tmp_path, monkeypatch):
+        scene = await _conflict_scene(schedulers, tmp_path, monkeypatch)
         n_tip = await scene.tip(N)
 
         verdict, settling = await _settle_with(scene, ScriptedMerger())
@@ -847,8 +850,8 @@ class TestThePausedReplay:
         assert settling.verify.calls == 0
         assert _settled_rows(scene) == []
 
-    async def test_a_continue_that_fails_its_check_blocks_with_its_detail(self, tmp_path, monkeypatch):
-        scene = await _conflict_scene(tmp_path, monkeypatch)
+    async def test_a_continue_that_fails_its_check_blocks_with_its_detail(self, schedulers, tmp_path, monkeypatch):
+        scene = await _conflict_scene(schedulers, tmp_path, monkeypatch)
         real = queued_work_settle.continue_own_work_replay
 
         async def failing_check(run: GitRunner, paused: OwnWorkReplay, *, ledger: StackBaseLedger) -> OwnWorkReplay:
@@ -862,8 +865,8 @@ class TestThePausedReplay:
         assert isinstance(verdict, Blocked)
         assert 'injected check failure' in verdict.reason
 
-    async def test_an_abort_that_fails_blocks_with_its_detail(self, tmp_path, monkeypatch):
-        scene = await _conflict_scene(tmp_path, monkeypatch)
+    async def test_an_abort_that_fails_blocks_with_its_detail(self, schedulers, tmp_path, monkeypatch):
+        scene = await _conflict_scene(schedulers, tmp_path, monkeypatch)
         real = queued_work_settle.abort_own_work_replay
 
         async def failing_abort(run: GitRunner, paused: OwnWorkReplay) -> OwnWorkReplay:
@@ -892,9 +895,9 @@ def _alerting(scene: SettleScene, monkeypatch: pytest.MonkeyPatch, *, alert_secs
 
 class TestTheWaitAlarm:
     async def test_a_long_wait_files_one_non_gating_escalation_that_closes_when_the_wait_ends(
-        self, tmp_path, monkeypatch,
+        self, schedulers, tmp_path, monkeypatch,
     ):
-        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
         _alerting(scene, monkeypatch)
         settling = await _settling(scene)
         await settling.waits(1)
@@ -926,8 +929,8 @@ class TestTheWaitAlarm:
         [closed] = _alarms(scene, status=None)
         assert closed.id == alarm.id and closed.status == 'resolved'
 
-    async def test_a_cancelled_settle_closes_its_wait_alarm(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_cancelled_settle_closes_its_wait_alarm(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         _alerting(scene, monkeypatch, alert_secs=300.0)
         settling = await _settling(scene)
         await settling.waits(1)
@@ -942,8 +945,8 @@ class TestTheWaitAlarm:
 
 
 class TestTheUnknownStreakAlarm:
-    async def test_unknown_rounds_in_a_row_file_one_escalation_and_nothing_moves(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_unknown_rounds_in_a_row_file_one_escalation_and_nothing_moves(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         n_tip = await scene.tip(N)
         await scene.land_as_built_on('S')
 
@@ -968,8 +971,8 @@ class TestTheUnknownStreakAlarm:
         await settling.stop()
         assert _alarms(scene) == []
 
-    async def test_a_known_round_resets_the_streak(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_a_known_round_resets_the_streak(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         real = scene.store.latest_merge_finalized
         faulty = {'on': True}
 
@@ -996,8 +999,8 @@ class TestTheUnknownStreakAlarm:
 
 
 class TestCloseSettleAlarms:
-    async def test_it_resolves_every_pending_alarm_of_the_settle(self, tmp_path, monkeypatch):
-        scene = await build_settle_scene(tmp_path, monkeypatch)
+    async def test_it_resolves_every_pending_alarm_of_the_settle(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         queue = scene.escalations
         for task_id, category in (('N', 'merge_request_stuck'), ('M', 'landing_detector_git_error')):
             queue.submit(Escalation(
