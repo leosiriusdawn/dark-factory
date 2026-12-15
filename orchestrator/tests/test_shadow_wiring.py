@@ -194,11 +194,10 @@ class TestBuild:
         task = {'id': _TASK, 'title': 'Wire it', 'description': 'Wire it.', 'metadata': {
             'branch_base_sha': 'a' * 40,
         }}
-        candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
 
-        before = await built.should_open(task, ShadowShape.IMPLEMENTER, candidate)
+        before = await built.should_open(task, ShadowShape.IMPLEMENTER)
         config.shadow_eval.enabled = True
-        after = await built.should_open(task, ShadowShape.IMPLEMENTER, candidate)
+        after = await built.should_open(task, ShadowShape.IMPLEMENTER)
 
         assert before.reason is ShadowSkipReason.SHAPE_DISABLED
         assert after.reason is ShadowSkipReason.SAMPLED_OUT
