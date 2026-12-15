@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import sqlite3
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -700,7 +701,16 @@ async def test_re_entry_opens_nothing_new_even_for_a_candidate_added_since(tmp_p
 
 @pytest.mark.asyncio
 async def test_concurrent_exits_of_one_task_open_one_block(tmp_path, costs):
-    rig = _block_rig(tmp_path, costs)
+    # The probe runs inside each opener's snapshot. Without the lock both
+    # snapshots are taken before any insert, and the unique-key backstop alone
+    # would still produce the same already_open skips; the counts tell them apart.
+    cells_at_snapshot: list[int] = []
+
+    def isolation_probe() -> bool:
+        cells_at_snapshot.append(len(_cells(rig)))
+        return True
+
+    rig = _block_rig(tmp_path, costs, isolation_probe=isolation_probe)
     release_runs = asyncio.Event()
     for name in _SLATE:
         rig.runner.script(ShadowShape.IMPLEMENTER, name, block=release_runs)
@@ -710,9 +720,43 @@ async def test_concurrent_exits_of_one_task_open_one_block(tmp_path, costs):
     release_runs.set()
     await rig.coordinator.join()
 
+    assert cells_at_snapshot == [0, len(_SLATE)]
     assert sorted(len(ids) for ids in opened) == [0, len(_SLATE)]
     assert sorted(cell.candidate for cell in _cells(rig)) == sorted(_SLATE)
     assert _skips(rig) == sorted((name, 'already_open') for name in _SLATE)
+
+
+class _SecondInsertLocked(RunStore):
+    """A store whose second shadow-cell insert fails as a busy database does."""
+
+    def __init__(self, db_path: Path) -> None:
+        super().__init__(db_path)
+        self.inserts = 0
+
+    def insert_shadow_cell(self, cell: ShadowCell) -> None:
+        self.inserts += 1
+        if self.inserts == 2:
+            raise sqlite3.OperationalError('database is locked')
+        super().insert_shadow_cell(cell)
+
+
+@pytest.mark.asyncio
+async def test_an_arm_inserted_before_a_failed_insert_is_still_announced_and_driven(
+    tmp_path, costs,
+):
+    store = _SecondInsertLocked(tmp_path / 'runs.db')
+    rig = _block_rig(tmp_path, costs, store=store)
+
+    await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    cell = _only_cell(rig)
+    assert cell.candidate == _SLATE[0]
+    assert cell.state is _S.AWAITING_REFERENCE
+    assert [request.cell.cell_id for request in rig.runner.prepared] == [cell.cell_id]
+    assert [row['data']['cell_id'] for row in rig.events_of(EventType.shadow_cell_opened)] == [
+        cell.cell_id,
+    ]
 
 
 @pytest.mark.asyncio

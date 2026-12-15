@@ -21,7 +21,7 @@ import logging
 import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -258,6 +258,18 @@ class _BlockSpec:
     parent_cell_id: str | None = None
     plan: dict | None = None
     steward: StewardL0 | None = None
+
+
+@dataclass
+class _BlockOpening:
+    """What one block's locked section decided, announced and driven once the lock is released.
+
+    ``host`` is the load gate's verdict, set when the block is admitted.
+    """
+
+    host: HostVerdict | None = None
+    skips: list[tuple[str, ShadowSkipReason]] = field(default_factory=list)
+    inserted: list[tuple[ShadowCell, EvalConfig]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -749,46 +761,72 @@ class ShadowCoordinator:
         skips every arm with its reason; an arm gate drops only its own arm.
         The daily cap still counts spend already incurred, so the runs in
         flight can overshoot it by their own cost until the budget storm
-        guard pauses. Once inserted, every cell gets its drive even if an
-        announcement is cancelled, unless the coordinator is closing. A shape
-        the config refuses is skipped before the snapshot's store, host and
-        isolation reads. Returns the ids of the cells opened.
+        guard pauses. Skips and announcements are emitted after the lock is
+        released. Every inserted cell gets its drive, even when a later arm's
+        insert raises or an announcement is cancelled, unless the coordinator
+        is closing; the raise still reaches the caller. A shape the config
+        refuses is skipped before the snapshot's store, host and isolation
+        reads. Returns the ids of the cells opened.
         """
-        shape = spec.shape
-        if self._config_refuses(shape):
+        if self._config_refuses(spec.shape):
             await self._skip_arms(spec, arms, ShadowSkipReason.SHAPE_DISABLED)
             return []
-        inserted: list[tuple[ShadowCell, EvalConfig]] = []
-        async with self._open_lock:
-            block, arm_inputs = await asyncio.to_thread(self._block_snapshot, spec, arms)
-            decision = decide_block(block)
-            if decision.reason is not None:
-                await self._skip_arms(spec, arms, decision.reason)
-                return []
-            for candidate, facts in zip(arms, arm_inputs, strict=True):
-                reason = decide_arm(facts)
-                if reason is not None:
-                    await self._emit_skip(spec.task_id, shape, candidate.name, reason)
-                    continue
-                cell = self._sampled_cell(block, spec, candidate)
-                try:
-                    await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
-                except sqlite3.IntegrityError:
-                    await self._emit_skip(
-                        spec.task_id, shape, candidate.name, ShadowSkipReason.ALREADY_OPEN,
-                    )
-                    continue
-                inserted.append((cell, candidate))
+        opening = _BlockOpening()
         try:
-            for cell, _candidate in inserted:
-                await self._emit(EventType.shadow_cell_opened, cell, host=decision.host.value)
+            async with self._open_lock:
+                await self._decide_and_insert(spec, arms, opening)
         finally:
-            for cell, candidate in inserted:
+            await self._announce_and_drive(spec, opening)
+        return [cell.cell_id for cell, _candidate in opening.inserted]
+
+    async def _decide_and_insert(
+        self, spec: _BlockSpec, arms: Sequence[EvalConfig], opening: _BlockOpening,
+    ) -> None:
+        """The locked part of an open: decide the block, then each arm, inserting those that open.
+
+        The arms' candidate facts are read only once the block is admitted.
+        Each outcome is recorded on *opening* as it happens, so the cells
+        inserted before a raise are still announced and driven.
+        """
+        block = await asyncio.to_thread(
+            self._block_inputs, spec, tuple(candidate.name for candidate in arms),
+        )
+        decision = decide_block(block)
+        if decision.reason is not None:
+            opening.skips.extend((candidate.name, decision.reason) for candidate in arms)
+            return
+        opening.host = decision.host
+        arm_inputs = await asyncio.to_thread(self._arm_inputs, arms)
+        for candidate, facts in zip(arms, arm_inputs, strict=True):
+            reason = decide_arm(facts)
+            if reason is not None:
+                opening.skips.append((candidate.name, reason))
+                continue
+            cell = self._sampled_cell(block, spec, candidate)
+            try:
+                await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
+            except sqlite3.IntegrityError:
+                opening.skips.append((candidate.name, ShadowSkipReason.ALREADY_OPEN))
+                continue
+            opening.inserted.append((cell, candidate))
+
+    async def _announce_and_drive(self, spec: _BlockSpec, opening: _BlockOpening) -> None:
+        """Emit the block's skips and opened events, then start every inserted cell's drive.
+
+        The drives start even if an emit is cancelled.
+        """
+        try:
+            for name, reason in opening.skips:
+                await self._emit_skip(spec.task_id, spec.shape, name, reason)
+            for cell, _candidate in opening.inserted:
+                assert opening.host is not None  # only an admitted block inserts (_decide_and_insert)
+                await self._emit(EventType.shadow_cell_opened, cell, host=opening.host.value)
+        finally:
+            for cell, candidate in opening.inserted:
                 self._spawn(CellRequest(
                     cell=cell, task=spec.task, candidate=candidate, plan=spec.plan,
                     steward=spec.steward,
                 ))
-        return [cell.cell_id for cell, _candidate in inserted]
 
     async def _skip_arms(
         self, spec: _BlockSpec, arms: Sequence[EvalConfig], reason: ShadowSkipReason,
@@ -803,13 +841,10 @@ class ShadowCoordinator:
             shape, enabled=config.enabled, enabled_shapes=frozenset(config.shapes),
         )
 
-    def _block_snapshot(
-        self, spec: _BlockSpec, arms: Sequence[EvalConfig],
-    ) -> tuple[BlockInputs, tuple[ArmInputs, ...]]:
-        """One snapshot of the block's facts, then each arm's candidate facts."""
-        block = self._block_inputs(spec, tuple(candidate.name for candidate in arms))
+    def _arm_inputs(self, arms: Sequence[EvalConfig]) -> tuple[ArmInputs, ...]:
+        """Each arm's candidate facts, read once its block is admitted."""
         since = self._deps.clock() - CREDIT_WINDOW
-        return block, tuple(
+        return tuple(
             ArmInputs(
                 candidate=candidate.name,
                 has_credentials=candidate_has_credentials(candidate),
