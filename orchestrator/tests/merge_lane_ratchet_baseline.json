@@ -2699,6 +2699,7 @@
     "orchestrator/tests/test_merge_lane_observation.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_package.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_parked_custody.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_merge_lane_pending_request_getter.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_pool_order.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_pool_recording.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_post_merge_verify.py": {"patch_targets": [], "private_reads": 0},
