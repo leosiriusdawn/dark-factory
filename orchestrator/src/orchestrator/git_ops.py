@@ -660,7 +660,8 @@ _TASK_VERIFY_LEASE_WAIT_SECS: float = 300.0
 # these callers forever against a wedged holder.
 #
 # 30s does NOT outlast every legitimate holder: a warm-lane GC re-seed holds a
-# FREE lane's lock for p50 ~150s. For these callers a timeout fails closed and
+# FREE lane's lock far longer (measured durations: the module docstring of
+# spec_lane_seed_lock_wait.py). For these callers a timeout fails closed and
 # that is accepted: prewarm tears the lane down, and an interactive worktree
 # proceeds unseeded. A plain module constant, no config knob and no env
 # override — keeps this fix inside git_ops.py rather than reaching into
