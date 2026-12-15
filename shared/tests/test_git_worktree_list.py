@@ -10,6 +10,8 @@ import pytest
 
 from shared.git_worktree_list import WorktreeEntry, parse_worktree_list
 
+pytestmark = pytest.mark.whole_tree_guard
+
 _HEAD = 'a' * 40
 
 
