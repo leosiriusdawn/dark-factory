@@ -57,6 +57,7 @@ from orchestrator.lock_table import EdgeKind
 from orchestrator.mcp.verdict_tools import _submit_review_verdict
 from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
+from orchestrator.merge_lane.worker import InFlightMergeRegistry
 from orchestrator.own_work_replay import OwnWorkReplay
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler
@@ -444,6 +445,9 @@ class BoundaryScene:
     verify: ScriptedTaskVerify
     lane_verifier: _LaneVerifier
     lane: LaneRun
+    #: The harness's merge queue and in-flight registry, which its workflows submit through.
+    merge_queue: asyncio.Queue
+    registry: InFlightMergeRegistry
     requests: list[MergeRequest] = field(default_factory=list)
 
     @property
@@ -485,7 +489,7 @@ class BoundaryScene:
             task_id, f'task/{task_id}', self.git_ops.worktree_base / task_id, self.launch.harness.config,
         )
         await register_and_enqueue_merge_request(
-            self.launch.harness._merge_queue, request, self.store, self.launch.harness._merge_inflight_registry,
+            self.merge_queue, request, self.store, self.registry,
         )
         return request
 
@@ -547,6 +551,8 @@ async def boundary_scene(
     monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', agents)
     monkeypatch.setattr('orchestrator.workflow.run_scoped_verification', verify)
     launch.harness._task_verify_dispatcher = verify
+    # As start-up wires it, so a resolution wakes the workflow waiting on it.
+    launch.escalations.set_resolve_callback(launch.harness._on_escalation_resolved)
     for build in _PROMPT_BUILDERS:
         setattr(launch.harness.briefing, build, AsyncMock(return_value='Do the task.'))
     requests: list[MergeRequest] = []
@@ -561,13 +567,13 @@ async def boundary_scene(
     monkeypatch.setattr(queue, 'put_nowait', recording_put)
     lane_verifier = _LaneVerifier()
     lane = make_lane(
-        launch.git_ops, launch.harness._merge_queue, verifier=lane_verifier,
+        launch.git_ops, queue, verifier=lane_verifier,
         escalation_queue=launch.escalations, event_store=launch.store,
     )
     async with running_lane(lane) as run:
         yield BoundaryScene(
             launch=launch, agents=agents, verify=verify, lane_verifier=lane_verifier, lane=run,
-            requests=requests,
+            merge_queue=queue, registry=launch.harness._merge_inflight_registry, requests=requests,
         )
 
 

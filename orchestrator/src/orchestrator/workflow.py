@@ -57,6 +57,7 @@ from shared.cost_store import CostStore
 from shared.declared_checks import declared_checks
 from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
+from shared.early_start_mark import has_early_start_mark
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
@@ -137,6 +138,7 @@ from orchestrator.branch_base import own_work_base
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
 from orchestrator.branch_stack import (
     RestackConflict,
+    StackBaseLedger,
     StackInspectionError,
     StackRecordState,
     StackTarget,
@@ -277,6 +279,7 @@ from orchestrator.merge_rejoin import (
 from orchestrator.merger_failure import merger_failure_report
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.narrow_gate_delta import train_exclusions
+from orchestrator.own_work_replay import OwnWorkReplay
 from orchestrator.plan_descope import (
     DoneStepIntegrityVerdict,
     check_done_step_integrity,
@@ -284,6 +287,15 @@ from orchestrator.plan_descope import (
     done_step_records,
 )
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
+from orchestrator.queued_work_settle import (
+    QueuedWorkSettle,
+    Settled,
+    SettleEntry,
+    SettleEntryState,
+    SettleScheduler,
+    read_settle_entry,
+    wait_for_change_or_timeout,
+)
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
 from orchestrator.rejoin_wait import close_wait_alarms
@@ -1824,6 +1836,12 @@ class TaskWorkflow:
         # can diff base..merge_sha and write the actually-changed paths instead
         # of the architect's plan.files (which the merge may have squashed).
         self._base_commit: str | None = None
+        # The settle at merge entry (plans/start-on-queued-work-prd.md 5.6):
+        # built on first use and kept for the workflow's life, so a later merge
+        # entry carries on what it waited, cut and re-stacked; and whether its
+        # first submission (MergeRequest.submitted_by_settle) is still owed.
+        self._settle: QueuedWorkSettle | None = None
+        self._settle_submission_owed = False
         recorded_base = (self.task.get('metadata') or {}).get('branch_base_sha')
         self._recorded_branch_base: str | None = (
             recorded_base if isinstance(recorded_base, str) else None
@@ -4797,6 +4815,13 @@ class TaskWorkflow:
             return _defer
 
         self._enter_phase(WorkflowState.MERGE)
+        # The settle's entry read (PRD 5.6): a task built on queued work stamps
+        # its first-enqueue time before anything else, so it keeps its place in
+        # line however long it waits. An ordinary task's time is stamped at its
+        # first submission, as before.
+        settle_entry = await self._read_settle_entry()
+        if settle_entry.applies:
+            await self._stamp_first_merge_enqueue()
         # The in-memory pre-enqueue stamp is written here at merge entry, so it
         # covers the pre-loop git probes below, and again at each attempt. It is
         # the signal of the self-redeploy coordinator and of the merge-phase
@@ -4855,6 +4880,14 @@ class TaskWorkflow:
             _gate = await self._handle_merge_gate_escalations(gating)
             if _gate is not None:
                 return _gate
+
+        # The settle runs after the gate and before every step that can close
+        # the task or move its branch, so none of them sees a branch built on
+        # unlanded work.
+        if settle_entry.applies:
+            _settle_exit = await self._run_settle(settle_entry)
+            if _settle_exit is not None:
+                return _settle_exit
 
         # Ghost-loop early exit (PRD workflow-state-machine α, MP-1/MP-2): a
         # MergeProvenance hit or the _has_prior_implementation fallback both
@@ -4987,6 +5020,7 @@ class TaskWorkflow:
         pre_rebased = await self._rebase_before_enqueue()
 
         # Phase 2: submit to merge queue (replaces _merge_lock)
+        submitted_by_settle, self._settle_submission_owed = self._settle_submission_owed, False
         self._last_merge_block_reason = None
         self._last_merge_failure_category = ''
         self._last_merge_failure_cause_hint = ''
@@ -5006,9 +5040,73 @@ class TaskWorkflow:
         # call site is only safe under the same condition: the caller keeps
         # a LIVE claimant and retries in-slot.  Never add one on a path that
         # EXITS the slot — that leaves an unclaimed in-progress row.
+        # Named only when set, so an ordinary task's submission calls exactly as
+        # before (many test doubles replace this method with its old signature).
+        settle_mark = {'submitted_by_settle': True} if submitted_by_settle else {}
         return await self._submit_to_merge_queue(
             branch_name, pre_rebased=pre_rebased,
-            merge_phase=True,
+            merge_phase=True, **settle_mark,
+        )
+
+    async def _read_settle_entry(self) -> SettleEntry:
+        """Whether the settle at merge entry applies to this task's branch (queued_work_settle.py::read_settle_entry).
+
+        A read that raises is an unreadable read: the settle applies, as an
+        unknown round, only to a task carrying the early-start mark.
+        """
+        metadata = self.task.get('metadata')
+        try:
+            return await read_settle_entry(
+                StackBaseLedger(self.git_ops.project_root, _run),
+                f'{self.git_ops.config.branch_prefix}{self.task_id}',
+                task_metadata=metadata,
+            )
+        except Exception as exc:
+            detail = f'the stack-base record of task {self.task_id} could not be read: {exc!r}'
+            if has_early_start_mark(metadata):
+                return SettleEntry(SettleEntryState.UNREADABLE, detail=detail)
+            logger.warning('%s; the task carries no early-start mark, so its merge phase is today\'s', detail)
+            return SettleEntry(SettleEntryState.NOT_STACKED, detail=detail)
+
+    async def _run_settle(self, entry: SettleEntry) -> WorkflowOutcome | None:
+        """Settle the task at merge entry (PRD 5.6); None once its own commits are on main and the merge phase goes on."""
+        assert self.worktree is not None
+        scheduler = self.scheduler
+        if self.event_store is None or not isinstance(scheduler, SettleScheduler):
+            return await self._mark_blocked(
+                'The settle at merge entry stopped: this workflow has no event store or no attempt register '
+                'to tell where the work this task is built on is',
+                merge_phase=True,
+            )
+        if self._settle is None:
+            self._settle = QueuedWorkSettle(
+                self.task_id, entry,
+                worktree=self.worktree, git_ops=self.git_ops, run=_run,
+                scheduler=scheduler, events=self.event_store,
+                escalations=self.escalation_queue, config=self.config,
+                verify=self._post_rebase_reverify_passed, merger=self._settle_merger,
+                wait=self._settle_wait, leave_pre_enqueue_window=self._leave_pre_enqueue_window,
+                monotonic=time.monotonic,
+            )
+        verdict = await self._settle.run()
+        if isinstance(verdict, Settled):
+            main = await self.git_ops.get_main_sha()
+            if self.artifacts is not None:
+                self.artifacts.update_base_commit(main)
+            self._base_commit = main
+            self._settle_submission_owed = True
+            return None
+        return await self._mark_blocked(f'The settle at merge entry ended {verdict!r}', merge_phase=True)
+
+    async def _settle_wait(self, change: Awaitable[int], timeout: float) -> bool:
+        """The settle's wait port: the register's change or *timeout*, ended early by a soft cancel."""
+        return await self._await_cancellable(wait_for_change_or_timeout(change, timeout))
+
+    async def _settle_merger(self, paused: OwnWorkReplay) -> MergerDisposition:
+        """The settle's merger port: the merge-conflict agent on a paused replay."""
+        return await self._merger_disposition(
+            f'The replay of {paused.branch} onto {paused.onto} paused at a conflict in: '
+            f'{", ".join(paused.conflicted_paths)}',
         )
 
     async def _leave_pre_enqueue_window(self) -> None:
@@ -13693,7 +13791,7 @@ class TaskWorkflow:
 
     async def _submit_to_merge_queue(
         self, branch_name: str, pre_rebased: bool = False,
-        *, merge_phase: bool = False,
+        *, merge_phase: bool = False, submitted_by_settle: bool = False,
     ) -> WorkflowOutcome:
         """Submit a merge request to the queue and await the result.
 
@@ -13705,6 +13803,8 @@ class TaskWorkflow:
         When *merge_phase* is True, escalations created by failure
         paths suppress task-status transitions — the caller retries
         the merge in-place instead of requeueing via the scheduler.
+        *submitted_by_settle* marks the first submission after the settle
+        at merge entry (``MergeRequest.submitted_by_settle``).
         """
         from orchestrator.merge_lane import (
             OperatorMergeCancel,
@@ -14026,6 +14126,7 @@ class TaskWorkflow:
             lane=lane_for_task_metadata(self.task.get('metadata')),
             merge_first_enqueued_at=first_enqueued_at,
             awaited_by_workflow=True,
+            submitted_by_settle=submitted_by_settle,
         )
 
         attached = False

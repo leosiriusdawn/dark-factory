@@ -302,6 +302,9 @@ class Settling:
     run: Callable[..., Awaitable[tuple[int, str, str]]] = _run
     task: asyncio.Task | None = None
 
+    async def _leave_window(self) -> None:
+        self.windows_left.append(self.scene.clock.now)
+
     async def start(self) -> None:
         entry = await _entry(self.scene)
         settle = QueuedWorkSettle(
@@ -317,7 +320,7 @@ class Settling:
             verify=self.verify,
             merger=self.merger,
             wait=self.wait,
-            leave_pre_enqueue_window=lambda: self.windows_left.append(self.scene.clock.now),
+            leave_pre_enqueue_window=self._leave_window,
             monotonic=self.scene.clock,
         )
         self.task = asyncio.create_task(settle.run())

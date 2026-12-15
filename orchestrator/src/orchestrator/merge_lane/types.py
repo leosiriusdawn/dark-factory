@@ -1150,6 +1150,12 @@ class MergeRequest:
     reaper and journal recovery, whose submitters never park. Not journaled: a
     recovered request's workflow died with the process. Read only on single
     requests; a GroupMergeRequest is never a coalesce candidate."""
+    submitted_by_settle: bool = field(default=False, kw_only=True)
+    """True only on the first submission after the settle at merge entry
+    (``orchestrator/src/orchestrator/queued_work_settle.py``): the task's own
+    commits were replayed onto main and its stack-base record dropped
+    (plans/start-on-queued-work-prd.md section 7). Every other submission,
+    a retry after that first one included, says False. Not journaled."""
 
     @property
     def first_enqueued_at(self) -> float:

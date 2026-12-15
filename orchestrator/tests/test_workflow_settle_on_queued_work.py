@@ -102,7 +102,7 @@ class TestRows17And39AWaitThenAReplayOntoMain:
             assert s_outcome.status == 'done', s_outcome
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             main = await scene.main()
-            assert (await git(scene.git_ops.project_root, 'show', f'{main}:f.py')) == 's\nn\n'
+            assert (await git(scene.git_ops.project_root, 'show', f'{main}:f.py')).strip() == 's\nn'
             assert not is_ancestor(scene.git_ops.project_root, base, main), 'the base landed with N'
             assert scene.verify.count('N') == verifies_before_landing, 'S landed as built on: no verify'
             assert (await ledger_of(scene.git_ops).read('task/N')).state is StackRecordState.ABSENT

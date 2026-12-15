@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from escalation.models import Escalation
 from shared.early_start_mark import has_early_start_mark
@@ -340,7 +340,10 @@ class SettleAttempts(SettleRegister, Protocol):
     def wait_for_change(self, after: int) -> Awaitable[int]: ...
 
 
+@runtime_checkable
 class SettleScheduler(Protocol):
+    """What the settle needs of the scheduler; ``Scheduler`` is one, a workflow's narrower test doubles are not."""
+
     @property
     def attempts(self) -> SettleAttempts: ...
 
@@ -350,7 +353,7 @@ class SettleScheduler(Protocol):
 
     def note_uncounted_requeue(self, task_id: str) -> None: ...
 
-    async def get_task(self, task_id: str) -> dict | None: ...
+    async def get_task(self, task_id: str, /) -> dict | None: ...
 
 
 class SettleEvents(DispatchedRows, LandingRows, Protocol):
@@ -525,7 +528,7 @@ class QueuedWorkSettle:
         verify: Callable[[], Awaitable[bool]],
         merger: MergerPort,
         wait: WaitPort = wait_for_change_or_timeout,
-        leave_pre_enqueue_window: Callable[[], None],
+        leave_pre_enqueue_window: Callable[[], Awaitable[None]],
         monotonic: Callable[[], float],
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
@@ -795,7 +798,7 @@ class QueuedWorkSettle:
         """Until the register changes after *moment*, or ``early_start.settle_poll_secs`` (read live) pass."""
         if not self._left_window:
             self._left_window = True
-            self._leave_pre_enqueue_window()
+            await self._leave_pre_enqueue_window()
         began = self._monotonic()
         try:
             await self._wait(self._register.wait_for_change(moment), self._config.early_start.settle_poll_secs)
