@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from orchestrator.event_store import ShadowSkipReason
-from orchestrator.shadow_open_policy import HostVerdict, OpenInputs, budget_exhausted, decide_open
+from orchestrator.shadow_open_policy import BlockInputs, HostVerdict, budget_exhausted, decide_block
 from orchestrator.shadow_storm_policy import (
     COST_UNREADABLE_PAUSE,
     PRODUCTION_COST_BASIS,
@@ -203,27 +203,20 @@ class TestEvaluateStorm:
         ]
 
 
-def _inputs_with_budget(spent: float, cap: float) -> OpenInputs:
-    return OpenInputs(
+def _inputs_with_budget(spent: float, cap: float) -> BlockInputs:
+    return BlockInputs(
         task_id='5387',
         shape=ShadowShape.IMPLEMENTER,
-        candidate='c',
-        stratum=('df', 'feature', 'full'),
         base_sha='a' * 40,
         seed=0,
         sample_rate=1.0,
         enabled=True,
         enabled_shapes=frozenset({ShadowShape.IMPLEMENTER}),
-        end_to_end_candidates=frozenset(),
         paused=False,
         already_open=False,
-        has_credentials=True,
         isolation_available=True,
-        credits_exhausted_recently=False,
         spent_usd=spent,
         daily_budget_usd=cap,
-        held_cells=0,
-        max_concurrent=1,
         host=HostVerdict.CLEAR,
     )
 
@@ -232,7 +225,7 @@ def _inputs_with_budget(spent: float, cap: float) -> OpenInputs:
 def test_the_open_gate_and_the_storm_share_one_budget_rule(spent, cap):
     expected = budget_exhausted(spent, cap)
     storm = evaluate_storm(dataclasses.replace(_CALM, spent_usd=spent, daily_budget_usd=cap))
-    decision = decide_open(_inputs_with_budget(spent, cap))
+    decision = decide_block(_inputs_with_budget(spent, cap))
 
     assert (storm is not None and storm.cause is ShadowStormCause.DAILY_BUDGET) is expected
     assert (decision.reason is ShadowSkipReason.BUDGET_EXHAUSTED) is expected
