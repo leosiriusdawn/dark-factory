@@ -93,7 +93,7 @@ class RecordingMcpSession(HermeticMcpSession):
     async def call_tool(self, name: str, arguments: dict, timeout: float = 30) -> dict:
         if name == 'update_task':
             metadata = arguments.get('metadata')
-            parsed = json.loads(metadata) if isinstance(metadata, str) else metadata
+            parsed = json.loads(metadata) if isinstance(metadata, str) else dict(metadata or {})
             self.updates.append((str(arguments.get('id')), parsed))
         return await super().call_tool(name, arguments, timeout)
 
@@ -272,7 +272,7 @@ async def build_launch_rig(
             StatusWrite(task_id, str(status), rig.scheduler.lock_table.is_held(task_id)),
         )
 
-    rig.scheduler.set_task_status = AsyncMock(side_effect=record_status)  # type: ignore[method-assign]
+    monkeypatch.setattr(rig.scheduler, 'set_task_status', AsyncMock(side_effect=record_status))
     return launch_rig
 
 

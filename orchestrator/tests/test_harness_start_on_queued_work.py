@@ -90,7 +90,7 @@ class TestRow1AStartBuiltOnASealedHolder:
 
         fork_point = await rig.git_ops.merge_base_with_main(view.head)
         assert fork_point == main
-        assert 'f.py' in await rig.git_ops.get_changed_files(fork_point, view.head)
+        assert 'f.py' in await rig.git_ops.get_changed_files(main, view.head)
 
 
 class TestRow3TwoSealedHolders:
