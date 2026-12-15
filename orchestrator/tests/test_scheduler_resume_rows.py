@@ -39,9 +39,9 @@ _LOCK_DEPTH = 2
 
 
 #: The attempt a test's restored hold of each kind is (recovered_merge_holds.py's owners name it).
-_ORIGIN_OF_KIND: dict[RestoredHoldKind, AttemptOrigin | None] = {
+_ORIGIN_OF_KIND: dict[RestoredHoldKind, AttemptOrigin] = {
     RestoredHoldKind.RECOVERED_REQUEST: AttemptOrigin.RECOVERED_REQUEST,
-    RestoredHoldKind.WAITING_FOR_START: None,
+    RestoredHoldKind.WAITING_FOR_START: AttemptOrigin.REJOIN_STAMP,
 }
 
 

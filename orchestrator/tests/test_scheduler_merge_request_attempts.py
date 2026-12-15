@@ -80,16 +80,18 @@ async def test_a_recovered_request_hold_is_sealed_at_restore_and_ended_when_answ
     assert attempts.state(attempt) is AttemptState.ENDED
 
 
-async def test_a_hold_waiting_for_a_start_gets_no_attempt(schedulers: Schedulers, tmp_path, monkeypatch):
+async def test_a_hold_waiting_for_a_start_is_a_working_attempt(schedulers: Schedulers, tmp_path, monkeypatch):
     rig = build_rig(schedulers, tmp_path, monkeypatch)
 
     result = rig.scheduler.restore_hold(
-        'S', ['f.py'], reason='rejoin stamp', kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
+        'S', ['f.py'], reason='rejoin stamp', kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
         waiting_since=SINCE,
     )
 
     assert result.acquired
-    assert rig.scheduler.attempts.current('S') is None
+    attempt = rig.scheduler.attempts.current('S')
+    assert attempt is not None
+    assert rig.scheduler.attempts.state(attempt) is AttemptState.WORKING
 
 
 async def test_a_recovered_hold_handed_to_a_stamp_holds_its_keys_as_a_writer(schedulers: Schedulers, tmp_path, monkeypatch):
@@ -99,7 +101,7 @@ async def test_a_recovered_hold_handed_to_a_stamp_holds_its_keys_as_a_writer(sch
     rig.scheduler.merge_request_closed('S')
     assert rig.scheduler.mark_restored_hold_waiting('S', SINCE)
 
-    assert rig.scheduler.attempts.current('S') is None
+    assert _state(rig, 'S') is AttemptState.WORKING
     assert rig.scheduler.lock_table.is_held('S')
     assert rig.scheduler.lock_table.blockers('N', ['f.py']) == [Blocker('f.py', 'S', BlockerKind.HELD)]
 

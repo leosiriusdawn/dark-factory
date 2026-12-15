@@ -39,6 +39,7 @@ from shared.testing_reserve import (
 from shared.usage_gate import UsageGate
 
 from orchestrator import reserve_dispatch_hold
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
@@ -382,7 +383,7 @@ class TestTheRunLoop:
             scheduler = board.scheduler
             acquisition = scheduler.restore_hold(
                 'L', derive_modules(['rejoin_L.py'], scheduler.config.lock_depth, task_id='L'),
-                reason='rejoin_stamp', kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
+                reason='rejoin_stamp', kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
                 waiting_since=datetime(2026, 12, 1, tzinfo=UTC),
             )
             assert acquisition.contested == ()

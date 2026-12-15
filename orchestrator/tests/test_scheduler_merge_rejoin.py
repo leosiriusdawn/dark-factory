@@ -34,9 +34,9 @@ _CLAIMANT = {'claimant_run_id': 'run-old', 'heartbeat_at': '2026-12-09T00:00:00+
 
 
 #: The attempt a test's restored hold of each kind is (recovered_merge_holds.py's owners name it).
-_ORIGIN_OF_KIND: dict[RestoredHoldKind, AttemptOrigin | None] = {
+_ORIGIN_OF_KIND: dict[RestoredHoldKind, AttemptOrigin] = {
     RestoredHoldKind.RECOVERED_REQUEST: AttemptOrigin.RECOVERED_REQUEST,
-    RestoredHoldKind.WAITING_FOR_START: None,
+    RestoredHoldKind.WAITING_FOR_START: AttemptOrigin.REJOIN_STAMP,
 }
 
 
@@ -416,7 +416,7 @@ class TestAWaitingHoldRecordsWhenItBeganWaiting:
 
         scheduler.restore_hold(
             _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
-            kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
+            kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
             waiting_since=_WAIT_START,
         )
 
@@ -429,7 +429,7 @@ class TestAWaitingHoldRecordsWhenItBeganWaiting:
         with pytest.raises(ValueError, match=RestoredHoldKind.WAITING_FOR_START.value):
             scheduler.restore_hold(
                 _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
-                kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
+                kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
             )
 
         assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
@@ -441,7 +441,7 @@ class TestAWaitingHoldRecordsWhenItBeganWaiting:
         with pytest.raises(WaitStartMismatch, match=RestoredHoldKind.WAITING_FOR_START.value):
             scheduler.restore_hold(
                 _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
-                kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
+                kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
                 waiting_since=_WAIT_START.replace(tzinfo=None),
             )
 

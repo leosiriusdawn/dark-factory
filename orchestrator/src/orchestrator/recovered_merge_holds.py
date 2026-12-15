@@ -60,7 +60,7 @@ class _RequestOwner:
     request_id: str
 
     kind = RestoredHoldKind.RECOVERED_REQUEST
-    attempt_origin: AttemptOrigin | None = AttemptOrigin.RECOVERED_REQUEST
+    attempt_origin = AttemptOrigin.RECOVERED_REQUEST
     waiting_since = None
 
 
@@ -69,7 +69,7 @@ class _StampOwner:
     stamp: RejoinStamp
 
     kind = RestoredHoldKind.WAITING_FOR_START
-    attempt_origin: AttemptOrigin | None = None
+    attempt_origin = AttemptOrigin.REJOIN_STAMP
 
     @property
     def request_id(self) -> str:
@@ -122,7 +122,7 @@ class HoldTasks(Protocol):
     ) -> tuple[dict[str, str], Exception | None]: ...
     def restore_hold(
         self, task_id: str, modules: list[str], /, *, reason: str, kind: RestoredHoldKind,
-        attempt_origin: AttemptOrigin | None, waiting_since: datetime | None = ...,
+        attempt_origin: AttemptOrigin, waiting_since: datetime | None = ...,
     ) -> UncontestedAcquisition: ...
     def restored_hold(self, tid: str, /) -> RestoredHold | None: ...
     def mark_restored_hold_waiting(self, task_id: str, since: datetime, /) -> bool: ...

@@ -79,7 +79,7 @@ class _Rig(NamedTuple):
         """Give *tid* a restored hold on its own file that waits for a start since *waiting_since*."""
         acquisition = self.scheduler.restore_hold(
             tid, sorted(self.keys(tid)), reason='rejoin_stamp',
-            kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
+            kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=AttemptOrigin.REJOIN_STAMP,
             waiting_since=waiting_since,
         )
         assert acquisition.contested == ()

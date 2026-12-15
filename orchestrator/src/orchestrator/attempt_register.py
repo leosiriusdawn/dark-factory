@@ -30,12 +30,17 @@ class AttemptOrigin(StrEnum):
     CLAIM = 'claim'
     RECOVERED_REQUEST = 'recovered_request'
     HAND_CARRY = 'hand_carry'
+    REJOIN_STAMP = 'rejoin_stamp'
+    """A hold a rejoin stamp owns: the task is owed a start, not a merge, so it works."""
 
     @property
     def initial_state(self) -> AttemptState:
-        if self is AttemptOrigin.CLAIM:
+        if self in _WORKING_ORIGINS:
             return AttemptState.WORKING
         return AttemptState.SEALED
+
+
+_WORKING_ORIGINS: frozenset[AttemptOrigin] = frozenset({AttemptOrigin.CLAIM, AttemptOrigin.REJOIN_STAMP})
 
 
 @dataclass(frozen=True, order=True)
