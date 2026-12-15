@@ -97,7 +97,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_queue_orphan_reaper.py': 4,
     'orchestrator/tests/test_orch_helpers_wait_responsive.py': 4,
     'orchestrator/tests/test_session_lease_shared_host.py': 1,
-    'orchestrator/tests/test_shadow_coordinator.py': 4,
+    'orchestrator/tests/test_shadow_coordinator.py': 3,
     'orchestrator/tests/test_steward.py': 4,
     'orchestrator/tests/test_task_verify_host_race.py': 4,
     'orchestrator/tests/test_verify_plan_latch.py': 4,

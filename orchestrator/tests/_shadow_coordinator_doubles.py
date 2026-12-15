@@ -258,7 +258,6 @@ def shadow_config(**overrides: Any) -> ShadowEvalConfig:
         'sample_rate': 1.0,
         'shapes': [ShadowShape.IMPLEMENTER],
         'candidates': ['claude-sonnet-max'],
-        'max_concurrent': 10,
     }
     fields.update(overrides)
     return ShadowEvalConfig(**fields)
@@ -317,6 +316,7 @@ def build_coordinator(
     run_id: str = RUN_ID,
     psi_config: PsiAdmissionConfig | None = None,
     isolation_probe: Callable[[], bool] | None = None,
+    read_host_sample: Callable[[], PsiSample] | None = None,
     reader: FakeTaskReader | None = None,
     plan_reader: FakePlanReader | None = None,
     steward: StewardShapeDeps | None = None,
@@ -341,7 +341,7 @@ def build_coordinator(
         escalate=escalator,
         clock=clock.now,
         isolation=isolation_probe or (lambda: isolation[0]),
-        read_host_sample=lambda: host[0],
+        read_host_sample=read_host_sample or (lambda: host[0]),
         psi_config=psi_config or PsiAdmissionConfig(),
         resolve_candidate=resolve_candidate or candidates.get,
         read_task=reader,

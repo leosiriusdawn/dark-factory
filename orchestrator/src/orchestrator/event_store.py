@@ -80,7 +80,6 @@ class ShadowSkipReason(StrEnum):
     ISOLATION_UNAVAILABLE = 'isolation_unavailable'
     BUDGET_EXHAUSTED = 'budget_exhausted'
     CREDITS_EXHAUSTED = 'credits_exhausted'
-    CONCURRENCY_FULL = 'concurrency_full'
     HOST_SATURATED = 'host_saturated'
     SHAPE_DISABLED = 'shape_disabled'
     ALREADY_OPEN = 'already_open'
