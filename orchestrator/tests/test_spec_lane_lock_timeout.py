@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 from _cold_fallback_fixtures import ReportedStores, bound_reporter
-from _flock_waiters import flock_waiter_pids
+from _flock_waiters import a_child_flock_waits_on
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 from _seed_script_stubs import (
@@ -47,7 +47,7 @@ pytestmark = [
     pytest.mark.timing(reason='the seed lane-lock bounded wait expiring is the behaviour under test'),
 ]
 
-#: Half a second for every lane, and so for the whole acquire.
+#: A half-second budget: the first lane waits it out, any later lane only try-locks.
 _HALF_SECOND = SpecLaneSeedLockWait(budget_secs=0.5, while_another_lane_free_secs=0.5)
 
 #: A budget no test outlasts, and no wait at all while another FREE lane remains.
@@ -127,7 +127,8 @@ def _lock_inode(lane: Path) -> int:
 async def _kill_once_a_seed_queues(lane: Path, holder: subprocess.Popen[str]) -> None:
     inode = _lock_inode(lane)
     await poll_responsive(
-        lambda: flock_waiter_pids(inode), label=f'a seed queued on {lane.name}.lock',
+        lambda: a_child_flock_waits_on(os.getpid(), inode),
+        label=f'a seed queued on {lane.name}.lock',
     )
     holder.kill()
 
@@ -148,7 +149,7 @@ async def test_a_held_lane_lock_builds_cold_and_the_record_names_the_holder(
 
     assert warm is False
     [record] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.SEED_LANE_LOCK_TIMEOUT)
-    for fact in (f'pid {child.pid}', 'sleep 3517', '_spec-0'):
+    for fact in (f'pid {child.pid}', 'sleep 3517', '_spec-0: seed waited 0.5s'):
         assert fact in record.detail
     [event] = stores.events()
     assert f'pid {child.pid}' in event['detail']
@@ -283,7 +284,7 @@ async def test_the_last_free_lane_waits_for_its_holder_and_comes_back_warm(
         acquire = asyncio.ensure_future(git_ops.acquire_spec_lane(head))
         inode = _lock_inode(lane)
         await poll_responsive(
-            lambda: acquire.done() or flock_waiter_pids(inode),
+            lambda: acquire.done() or a_child_flock_waits_on(os.getpid(), inode),
             label='a seed queued on the only lane lock',
         )
         assert not acquire.done(), (

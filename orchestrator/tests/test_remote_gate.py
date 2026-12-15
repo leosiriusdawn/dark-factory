@@ -32,7 +32,7 @@ from typing import Any, ClassVar
 
 import pytest
 from _drift_probes import UncalledProbe
-from _flock_waiters import flock_waiter_pids
+from _flock_waiters import a_child_flock_waits_on
 from _gate_fixtures import RecordingEvents, is_tag_listing, is_tag_push, without_push_ssh_config
 from _task_verify_fixtures import task_verify_spec
 from click.testing import CliRunner
@@ -631,18 +631,6 @@ def test_an_ensure_that_times_out_on_the_build_lock_leaves_it_in_place(
         assert os.fstat(held.fileno()).st_ino == lock_path.stat().st_ino
 
 
-def _a_child_flock_waits_on(parent: int, handle: typing.IO[str]) -> bool:
-    """Whether a child of *parent* is blocked in flock on the file *handle* has open.
-
-    The parent keeps another process's waiter on the same file from matching.
-    """
-    for pid in flock_waiter_pids(os.fstat(handle.fileno()).st_ino):
-        waiter = read_stat_fields(Path('/proc', str(pid)), skip_malformed=True)
-        if waiter is not None and waiter.ppid == parent:
-            return True
-    return False
-
-
 _ENSURE_EXIT_CEILING_SECS = 60
 
 
@@ -655,7 +643,8 @@ def test_an_ensure_whose_lock_file_is_replaced_while_it_waits_locks_the_new_file
     proc = remote.popen()
     try:
         first = handles[0]
-        assert _holds_within(lambda: _a_child_flock_waits_on(proc.pid, first), 30)
+        first_inode = os.fstat(first.fileno()).st_ino
+        assert _holds_within(lambda: a_child_flock_waits_on(proc.pid, first_inode), 30)
 
         lock.unlink()
         second = lock.open('w')
@@ -663,7 +652,8 @@ def test_an_ensure_whose_lock_file_is_replaced_while_it_waits_locks_the_new_file
         fcntl.flock(second, fcntl.LOCK_EX)
         first.close()
 
-        assert _holds_within(lambda: _a_child_flock_waits_on(proc.pid, second), 10)
+        second_inode = os.fstat(second.fileno()).st_ino
+        assert _holds_within(lambda: a_child_flock_waits_on(proc.pid, second_inode), 10)
         assert remote.builds() == 0
 
         second.close()
