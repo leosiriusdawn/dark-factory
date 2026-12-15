@@ -2329,6 +2329,10 @@ class Scheduler:
         """The lock table's edges of *task_id*'s live attempt (``ModuleLockTable.built_on_of``); the settle's read of them. A READ."""
         return self.lock_table.built_on_of(task_id)
 
+    def keep_edges(self, task_id: str, kept: Collection[AttemptId]) -> tuple[Edge, ...]:
+        """The settle's trim of *task_id*'s edges to *kept* (``ModuleLockTable.keep_edges``); never adds one."""
+        return self.lock_table.keep_edges(task_id, kept)
+
     def _depends_on(self, dependent: str, dependency: str) -> bool:
         """Whether *dependent* depends on *dependency* through unfinished dependencies, as of the last pass's task records."""
         return self._unfinished_deps.depends_on(dependent, dependency)

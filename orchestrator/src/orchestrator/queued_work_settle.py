@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -34,6 +34,7 @@ from orchestrator.attempt_register import AttemptId, AttemptState
 from orchestrator.branch_stack import (
     BaseEdge,
     BaseEdgesRead,
+    StackBaseLedger,
     StackBaseRead,
     StackRecordState,
 )
@@ -45,6 +46,7 @@ from orchestrator.landed_question import (
     answer_landed_question,
 )
 from orchestrator.lock_table import Edge
+from orchestrator.own_work_replay import ReplayOutcome, replay_own_work_onto_main
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
@@ -56,8 +58,12 @@ logger = logging.getLogger(__name__)
 __all__ = [
     'EdgeAnswer',
     'EdgeState',
+    'SETTLE_BLOCK_REASON_PREFIX',
+    'Blocked',
     'QueuedWorkSettle',
+    'SettleVerdict',
     'Settled',
+    'VerifyRed',
     'SettleEntry',
     'SettleEntryState',
     'answer_edges',
@@ -318,6 +324,8 @@ class SettleScheduler(Protocol):
 
     def built_on_of(self, task_id: str) -> tuple[Edge, ...]: ...
 
+    def keep_edges(self, task_id: str, kept: Collection[AttemptId]) -> tuple[Edge, ...]: ...
+
 
 class SettleEvents(DispatchedRows, LandingRows, Protocol):
     def emit(self, event_type: EventType, *, task_id: str | None = ..., data: dict | None = ...) -> Any: ...
@@ -336,6 +344,17 @@ async def wait_for_change_or_timeout(change: Awaitable[int], timeout: float) -> 
     return True
 
 
+#: How an edge ended in early_start_settled: it landed, or it was cut.
+_SETTLED_OUTCOME = {
+    EdgeState.LANDED_AS_BUILT_ON: 'landed_as_built_on',
+    EdgeState.LANDED_CHANGED: 'landed_changed',
+    EdgeState.DROPPED_OUT: 'cut',
+}
+
+#: The prefix of every block reason the settle gives.
+SETTLE_BLOCK_REASON_PREFIX = 'The settle at merge entry stopped'
+
+
 @dataclass(frozen=True)
 class Settled:
     """The task's own commits are on main and its record is dropped: the merge phase runs from its top."""
@@ -345,6 +364,35 @@ class Settled:
     waited_secs: float
     conflict_resolved: bool
     verify_rerun: bool
+
+    def event_data(self) -> dict[str, Any]:
+        return {
+            'edges': [
+                {'task_id': answer.edge.task, 'kind': answer.edge.kind.value, 'outcome': _SETTLED_OUTCOME[answer.state]}
+                for answer in self.edges
+            ],
+            'restacks': self.restacks,
+            'waited_secs': self.waited_secs,
+            'conflict_resolved': self.conflict_resolved,
+            'verify_rerun': self.verify_rerun,
+        }
+
+
+@dataclass(frozen=True)
+class VerifyRed:
+    """The verify after the replay (or after a re-stack) is red: the task does not submit and goes back to its debug loop (PRD 5.6 step 5)."""
+
+    after_restack: bool
+
+
+@dataclass(frozen=True)
+class Blocked:
+    """The settle cannot go on: the task is blocked with an escalation naming *reason*."""
+
+    reason: str
+
+
+SettleVerdict = Settled | VerifyRed | Blocked
 
 
 #: The answers that let the task wait sealed: every edge live and in order.
@@ -391,6 +439,15 @@ class QueuedWorkSettle:
         self._waited_secs = 0.0
         self._announced_waiting = False
         self._left_window = False
+        self._restacks = 0
+
+    @property
+    def _full_branch(self) -> str:
+        return f'{self._git_ops.config.branch_prefix}{self._task_id}'
+
+    @property
+    def _ledger(self) -> StackBaseLedger:
+        return StackBaseLedger(self._git_ops.project_root, self._run)
 
     @property
     def _register(self) -> SettleAttempts:
@@ -413,7 +470,7 @@ class QueuedWorkSettle:
             built_at=built_at,
         )
 
-    async def run(self) -> Settled:
+    async def run(self) -> SettleVerdict:
         attempt = self._own_attempt()
         built_at = attempt.serial
         while True:
@@ -463,8 +520,26 @@ class QueuedWorkSettle:
         finally:
             self._waited_secs += self._monotonic() - began
 
-    async def _onto_main(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> Settled:
+    async def _onto_main(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
+        """PRD 5.6 steps 3 and 4: commit what is uncommitted, replay the own commits onto main, verify once more unless nothing changed."""
         self._register.work(attempt)
-        return Settled(
-            edges=answers, restacks=0, waited_secs=self._waited_secs, conflict_resolved=False, verify_rerun=False,
+        await self._git_ops.commit(self._worktree, f'WIP of task {self._task_id} before its settle onto main')
+        replay = await replay_own_work_onto_main(
+            self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
+            main_ref=self._git_ops.config.main_branch,
         )
+        if replay.outcome is not ReplayOutcome.COMPLETED:
+            return Blocked(
+                f'{SETTLE_BLOCK_REASON_PREFIX}: the replay of {self._full_branch} onto main ended '
+                f'{replay.outcome.value}: {replay.detail or ", ".join(replay.conflicted_paths)}',
+            )
+        self._scheduler.keep_edges(self._task_id, ())
+        verify_rerun = not all(answer.state is EdgeState.LANDED_AS_BUILT_ON for answer in answers)
+        settled = Settled(
+            edges=answers, restacks=self._restacks, waited_secs=self._waited_secs,
+            conflict_resolved=False, verify_rerun=verify_rerun,
+        )
+        self._events.emit(EventType.early_start_settled, task_id=self._task_id, data=settled.event_data())
+        if verify_rerun and not await self._verify():
+            return VerifyRed(after_restack=False)
+        return settled

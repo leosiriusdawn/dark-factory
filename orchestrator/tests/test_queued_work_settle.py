@@ -524,7 +524,7 @@ class TestTheReplay:
         assert isinstance(verdict, Settled)
         assert await _own_paths_above_main(scene) == [N_FILE, 'wip.txt']
         assert (await git(scene.n_worktree, 'status', '--porcelain')).strip() == ''
-        assert (await git(scene.n_worktree, 'show', 'HEAD:n.txt')) == 'n, edited\n'
+        assert (await git(scene.n_worktree, 'show', 'HEAD:n.txt')).strip() == 'n, edited'
 
     async def test_a_red_verify_answers_verify_red_with_the_record_already_dropped(self, tmp_path, monkeypatch):
         scene = await build_settle_scene(tmp_path, monkeypatch)

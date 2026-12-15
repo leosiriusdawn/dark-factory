@@ -1312,6 +1312,25 @@ class ModuleLockTable:
         """The edges of *task_id*'s live attempt, ordered by built-on attempt; empty for none. A READ."""
         return self._edges.get(task_id, ())
 
+    def keep_edges(self, task_id: str, kept: Collection[AttemptId]) -> tuple[Edge, ...]:
+        """Drop *task_id*'s edges to attempts outside *kept*, and return the edges left; never adds one.
+
+        The settle's trim (plans/start-on-queued-work-prd.md invariant 4): after a cut,
+        a re-stack or the replay onto main, the edges equal those of the branch's new
+        recorded base.  ValueError naming any attempt in *kept* that *task_id* has no
+        edge to, before anything is dropped.
+        """
+        edges = self._edges.get(task_id, ())
+        unknown = sorted(set(kept) - {edge.built_on for edge in edges})
+        if unknown:
+            raise ValueError(f'task {task_id!r} has no edge to {unknown!r}; keep_edges never adds one')
+        remaining = tuple(edge for edge in edges if edge.built_on in set(kept))
+        if remaining:
+            self._edges[task_id] = remaining
+        else:
+            self._edges.pop(task_id, None)
+        return remaining
+
     def snapshot_holder_roles(self) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
         """``{key: (sorted writers, sorted sealed holders)}`` for every held key, split by the count's own :meth:`_sealed_for_count`."""
         roles: dict[str, tuple[set[str], set[str]]] = {}
