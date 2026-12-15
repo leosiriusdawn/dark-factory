@@ -16,6 +16,7 @@ from orchestrator.config import (
     OrchestratorConfig,
     diff_config,
     load_config,
+    package_defaults_config,
 )
 from orchestrator.harness import Harness
 from orchestrator.merge_lane import liveness
@@ -166,14 +167,31 @@ class TestWorkerHoldsItsTiming:
         assert lane.timing_budgets == timing
         assert lane.snapshot()['timing_budgets'] == dataclasses.asdict(timing)
 
-    async def test_a_bare_lane_takes_the_package_defaults_derivation_hermetically(
+    async def test_a_bare_lane_takes_the_package_defaults_derivation(self) -> None:
+        lane = make_lane(MagicMock())
+        assert lane.timing_budgets == LaneTimingBudgets.derive(package_defaults_config(), [None])
+
+
+class TestPackageDefaultsAreHermetic:
+    @pytest.mark.defect('review:9140:3ee0bd2f5ebc')
+    def test_neither_the_project_yaml_nor_the_orch_env_reaches_the_package_defaults(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        other = tmp_path / 'other.yaml'
-        other.write_text(yaml.safe_dump({'verify_command_timeout_secs': 20000}))
-        monkeypatch.setenv('ORCH_CONFIG_PATH', str(other))
-        lane = make_lane(MagicMock())
-        assert _timing_tuple(lane.timing_budgets)[1:] == (7800.0, 60.0, 9000.0, 18000.0)
+        leak = tmp_path / 'leak.yaml'
+        leak.write_text(yaml.safe_dump(
+            {'merge_verify_progress': {'no_progress_margin_secs': 5, 'reap_margin_secs': 1}},
+        ))
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(leak))
+        monkeypatch.setenv('ORCH_ORCHESTRATOR_RESTART_MIN_INTERVAL_SECS', '1000')
+        monkeypatch.setenv('ORCH_MERGE_VERIFY_PROGRESS__WORKTREE_GRACE_MARGIN_SECS', '7')
+
+        config = package_defaults_config()
+
+        assert config.merge_verify_progress == MergeVerifyProgressConfig()
+        assert config.orchestrator_restart_min_interval_secs == 259200.0
+        assert _timing_tuple(LaneTimingBudgets.derive(config, [None]))[1:] == (
+            7800.0, 60.0, 9000.0, 18000.0,
+        )
 
 
 @pytest.mark.asyncio
