@@ -6334,12 +6334,13 @@ class SpeculativeMergeWorker:
         illegal-transition alarm. The merger's own exits end what they hold
         through :meth:`_end_merging_requests` (task 7494).
 
-        A request only ever sits at registry MERGING while the merger loop
-        holds it mid-processing — between the dequeue-time
-        LANE_BUFFERED -> MERGING transition and the eventual hand-off to
-        AWAITING_VERIFY (or REDISPATCH_PARKED, for the dispatch-time
-        remerge) — so ``isinstance(obj, MergeRequest)`` narrowed by the
-        MERGING state check identifies exactly that window; a MergeRequest
+        A MergeRequest sits at registry MERGING while the merger loop holds
+        it mid-processing — between the dequeue-time LANE_BUFFERED -> MERGING
+        transition and the eventual hand-off to AWAITING_VERIFY — or while a
+        verifier dispatch re-merges it
+        (``orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._remerge_stale``),
+        so ``isinstance(obj, MergeRequest)`` narrowed by the MERGING state
+        check identifies those windows; a MergeRequest
         resident in ``_live_items`` at any OTHER non-terminal state (QUEUED,
         LANE_BUFFERED, ...) is deliberately left alone — stop()'s own
         queue/buffer drains resolve those.
