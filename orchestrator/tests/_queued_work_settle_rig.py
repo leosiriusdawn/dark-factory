@@ -39,6 +39,7 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _merge_worker_drive import make_merge_request
+from _poll_responsive import poll_responsive
 from _queued_work_launch_rig import LaunchRig, build_launch_rig
 from _queued_work_rig import Rig, build_rig, offer, rig_config, running
 from _stacked_repo import add_worktree, commit_files, git, make_repo, rev_parse
@@ -564,15 +565,17 @@ class BoundaryScene:
         self, condition: Callable[[], bool], *, label: str, slot: asyncio.Task | None = None, within: float = 60.0,
     ) -> None:
         """Until *condition* holds; fails at once if the lane stops or *slot* ends first, and after *within* seconds."""
-        deadline = asyncio.get_running_loop().time() + within
-        while not condition():
-            if asyncio.get_running_loop().time() > deadline:
-                raise AssertionError(f'{label}: not within {within}s')
+
+        def held() -> bool:
+            if condition():
+                return True
             for ended, what in ((slot, 'the slot'), (self.lane.task, 'the lane')):
                 if ended is not None and ended.done():
                     ended.result()
                     raise AssertionError(f'{label}: {what} ended first')
-            await asyncio.sleep(0.02)
+            return False
+
+        await poll_responsive(held, timeout=within, label=label, interval=0.02)
 
 
 def conflict_answer(details: str) -> MergeOutcome:
