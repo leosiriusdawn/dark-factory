@@ -1,16 +1,25 @@
-"""A reader sees a declared relation's live reading through the MCP tools (plans/fused-recall-relations-and-routes-prd.md C3, rows B2, B9, B10, B11 and B13).
+"""A reader sees a declared relation's live reading through the MCP tools (plans/fused-recall-relations-and-routes-prd.md C3, rows B2 and B9 to B13).
 
 A real task store, a real ``MemoryService`` over the Mem0 notes double or a
 routed graph, a real ``WriteJournal`` where the journal row is read, and the
 orchestrator's own parser and renderer over the reply. B2 writes through a
 graph backend over ``FakeGraphitiClient`` and runs the queued write
 (``tests/_declared_link_graph_writes.py``), then reads through a routed graph
-sharing the same declared link registry.
+sharing the same declared link registry. B12 parses and renders a reply with
+plan 1's reader, loaded from the blob main shipped just before β
+(``PLAN_ONE_READER_COMMIT``), because a running orchestrator may still be on it.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import logging
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -33,7 +42,7 @@ from server.journal_rows import search_rows
 from server.notes_store_harness import NotesStore
 from server.task_facts_harness import task_facts_store_fixture
 
-pytestmark = [pytest.mark.whole_tree_guard]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 PROJECT = 'dark_factory'
 UNREADABLE = 'declared link registry could not be read: '
@@ -268,3 +277,51 @@ class TestB2AGraphWritesLinkReachesItsFacts:
             {'result_id': 'e1', 'binding': 'structural', 'relation': 'blocker', 'reading': 'blocker open'},
         ]
         assert 'declared_links_unavailable' not in reply['task_facts']
+
+
+PLAN_ONE_READER_COMMIT = '281752502fad2bc36d13cb1103df976b51ffe179'
+PLAN_ONE_READER_PATH = 'orchestrator/src/orchestrator/agents/live_task_status.py'
+CHECKOUT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _plan_ones_reader(tmp_path: Path) -> ModuleType:
+    """The orchestrator's task_facts reader as main last shipped it before β, loaded from its pinned blob."""
+    blob = subprocess.run(
+        ['git', '-C', str(CHECKOUT_ROOT), 'show', f'{PLAN_ONE_READER_COMMIT}:{PLAN_ONE_READER_PATH}'],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    source = tmp_path / 'plan_one_live_task_status.py'
+    source.write_text(blob)
+    name = f'plan_one_live_task_status_{uuid.uuid4().hex}'
+    spec = importlib.util.spec_from_file_location(name, source)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[name]
+    return module
+
+
+class TestB12PlanOnesReaderReadsANewReply:
+    @pytest.mark.asyncio
+    async def test_a_reply_carrying_links_parses_and_renders_without_them(
+        self, store: TaskFactsStore, mock_config, build_memory_service, journal, tmp_path,
+    ):
+        old_reader = _plan_ones_reader(tmp_path)
+        task_id = await store.add('Unpark the merge lane')
+        server = _server(store, build_memory_service(mock_config, mem0=NotesStore(), write_journal=journal), journal)
+        await _write_note(
+            server, 'The merge lane stays parked behind verify.',
+            entities=[{'id': int(task_id), 'relation': 'fix'}],
+        )
+
+        reply = json.loads(json.dumps(await _call(server, 'search', query='merge lane', stores=['mem0'])))
+        assert _entry(reply, task_id)['links'], 'the reply carries no links; this row tests nothing'
+
+        facts = old_reader.parse_task_facts(reply['task_facts'])
+        assert isinstance(facts, old_reader.LiveTaskFacts), facts
+        rendered = old_reader.render_live_task_status(facts, project_id=PROJECT, own_task_id=None)
+        assert f'- pending: {task_id} "Unpark the merge lane"' in rendered.splitlines(), rendered
+        assert '(declared' not in rendered
