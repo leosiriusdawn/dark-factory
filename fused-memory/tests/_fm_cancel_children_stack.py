@@ -229,12 +229,15 @@ class StackFactory:
         other_projects: int = 0,
         register_roots: bool = False,
         backstop: bool = False,
+        reason_enforce: bool = False,
     ) -> Stack:
         """The factories let a test inject a subclass; ``other_projects`` adds that many more
         git checkouts served by the same store, and ``register_roots`` names every project's
         root in a BacklogPolicy through register_known_project_roots. ``backstop`` wires a
         TargetedReconciler both ways as server/main.py does, so a cancel's own post-write
-        reconcile runs the backstop sweep and the sweep's writes re-enter the interceptor."""
+        reconcile runs the backstop sweep and the sweep's writes re-enter the interceptor.
+        ``reason_enforce`` sets the stack config's ``cancel_reason.enforce`` (task 8264), so
+        a cancel that names no ``cancel_reason`` is refused; off, as shipped, it lands."""
         base = self._base / f'stack{self._built}'
         self._built += 1
         base.mkdir()
@@ -256,6 +259,7 @@ class StackFactory:
         await ticket_store.initialize()
         self._closers.append(ticket_store.close)
         config = FusedMemoryConfig()
+        config.cancel_reason.enforce = reason_enforce
         project = Project(root, backend)
         policy: BacklogPolicy | None = None
         if register_roots:
