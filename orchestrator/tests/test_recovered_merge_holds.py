@@ -41,11 +41,12 @@ from shared.merge_rejoin_record import RejoinKind, RejoinStamp
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
 
+from orchestrator.attempt_register import AttemptState
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.module_charter import derive_modules
-from orchestrator.pin_reservation import PinOrder
+from orchestrator.pin_reservation import Blocker, BlockerKind, PinOrder
 from orchestrator.recovered_merge_holds import (
     HoldShortfall,
     LockRestoreReason,
@@ -928,3 +929,62 @@ class TestOneStatusRuleForAStampOwnedHold:
 
         assert (_TID in _held(scene.scheduler)) is kept
         assert (holds.stamp_owned(_TID) is not None) is kept
+
+
+_ROW35_FILES = ['shared.py']
+
+
+@pytest.mark.asyncio
+class TestRow35TwoRecoveredHoldersOfOneKey:
+    """Row 35 and the restore half of row 38 (plans/start-on-queued-work-prd.md 5.8).
+
+    A restored hold is an attempt created before its keys are counted, so a
+    recovered request is a SEALED requester: with the switch on, a sealed
+    first holder of a one-holder key does not refuse the second; with it off,
+    the count reads every holder as a writer and the second is refused as
+    before (invariant 12).
+    """
+
+    async def _recover_two(self, schedulers: Schedulers, tmp_path: Path, *, switch: bool) -> _Scene:
+        scene = _scene(schedulers, tmp_path)
+        scene.harness.config.early_start.enabled = switch
+        for tid in ('40', '41'):
+            await journal_merge_request(scene.harness, tid, task_files=list(_ROW35_FILES))
+        await scene.harness._recover_pending_merges()
+        return scene
+
+    async def test_both_sealed_holders_keep_the_key_with_the_switch_on(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene = await self._recover_two(schedulers, tmp_path, switch=True)
+        scheduler = scene.scheduler
+        [key] = _keys(scene.harness, _ROW35_FILES)
+
+        for tid in ('40', '41'):
+            assert key in scheduler.lock_table.held_modules(tid)
+            attempt = scheduler.attempts.current(tid)
+            assert attempt is not None
+            assert scheduler.attempts.state(attempt) is AttemptState.SEALED
+        assert scene.store.fetch_events_by_type('recovered_merge_hold_incomplete') == []
+
+        keys = list(_keys(scene.harness, _ROW35_FILES, 'P'))
+        assert not scheduler.lock_table.admits('P', keys)
+        assert scheduler.lock_table.blockers('P', keys) == [
+            Blocker(key, '40', BlockerKind.SEALED),
+            Blocker(key, '41', BlockerKind.SEALED),
+        ]
+
+    async def test_the_second_restore_is_refused_with_the_switch_off(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene = await self._recover_two(schedulers, tmp_path, switch=False)
+        scheduler = scene.scheduler
+        [key] = _keys(scene.harness, _ROW35_FILES)
+
+        holders = [tid for tid in ('40', '41') if key in scheduler.lock_table.held_modules(tid)]
+        [first] = holders
+        [other] = [tid for tid in ('40', '41') if tid != first]
+        [incomplete] = scene.store.fetch_events_by_type('recovered_merge_hold_incomplete')
+        assert incomplete['task_id'] == other
+        assert incomplete['data']['cause'] == HoldShortfall.CONTESTED
+        assert scheduler.attempts.current(other) is None
