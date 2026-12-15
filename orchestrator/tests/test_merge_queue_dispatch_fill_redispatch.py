@@ -84,7 +84,7 @@ from test_merge_queue_concurrent_verify import git_ops as git_ops
 from test_merge_queue_concurrent_verify import git_repo as git_repo
 from test_merge_queue_rebased_landing_dead_base import _git_until_it_takes, _land_foreign_commit
 
-from orchestrator.config import MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import MergeDeepConfig, OrchestratorConfig, VerifyHostPolicy
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MERGE_WORKER_SHUTDOWN_REASON, MergeLane, MergeRequest
@@ -880,6 +880,12 @@ class TestHostFreedWhileHeadVerifies:
 # ---------------------------------------------------------------------------
 
 
+def _close_shutdown_window(lane: _Lane) -> None:
+    """Give stop() no shutdown window: it stops waiting for the loops at once,
+    so work the loop is still doing deterministically outlives stop()."""
+    lane.worker._shutdown_timeout = 0.0
+
+
 async def _hold_head_finalizing_with_no_shutdown_window(
     lane: _Lane, task_id: str,
 ) -> MergeRequest:
@@ -889,7 +895,7 @@ async def _hold_head_finalizing_with_no_shutdown_window(
 
     With no window, stop() re-drains its queues at once, so the head
     deterministically outlives it."""
-    lane.worker._shutdown_timeout = 0.0
+    _close_shutdown_window(lane)
     head = await lane.enqueue(task_id)
     lane.local_gate.set()
     lane.remote_gate.set()
@@ -993,7 +999,9 @@ class _HeldAcquireAllocator(HostAllocator):
     def release_hold(self) -> None:
         self.released.set()
 
-    async def acquire(self, local_factory: Any, *, policy: Any) -> HostLease | None:
+    async def acquire(
+        self, local_factory: Any, *, policy: VerifyHostPolicy,
+    ) -> HostLease | None:
         if not self.released.is_set():
             self.entered.set()
             await self.released.wait()
@@ -1005,24 +1013,32 @@ def _held(lane: _Lane) -> _HeldAcquireAllocator:
     return lane.allocator
 
 
-async def _stop_across_the_held_dispatch(lane: _Lane, request: MergeRequest) -> None:
+async def _stop_across_the_held_dispatch(
+    lane: _Lane, request: MergeRequest, *, stop_returns_first: bool,
+) -> None:
     """Start stop() while *request*'s dispatch is held, then let the dispatch
     return: the request must still end with the shutdown outcome and leave
-    every host slot free."""
-    await lane.settle(
-        lambda: (
-            _held(lane).entered.is_set()
-            and lane.states().get(request.task_id) == 'dispatching'
-        ),
-        expected=f'{request.task_id} held mid-dispatch in acquire',
-        why='the held allocator parks the dispatch before it takes a host.',
+    every host slot free.
+
+    With *stop_returns_first*, stop() has no shutdown window and has returned
+    before the dispatch does, so no drain of stop()'s is left to catch the
+    late entry. That mode holds whatever stop() awaits internally."""
+    await wait_responsive(
+        _held(lane).entered.wait(),
+        label=f'{request.task_id} held mid-dispatch in acquire',
     )
-    stop_task = asyncio.ensure_future(lane.worker.stop())
-    # With nothing to drain, stop() runs past its _inflight drain to its
-    # shutdown wait without suspending.
-    await asyncio.sleep(0)
-    _held(lane).release_hold()
-    await stop_task
+    assert lane.states().get(request.task_id) == 'dispatching', lane.observed()
+    if stop_returns_first:
+        _close_shutdown_window(lane)
+        await lane.worker.stop()
+        _held(lane).release_hold()
+    else:
+        stop_task = asyncio.ensure_future(lane.worker.stop())
+        # With nothing to drain, stop() runs past its _inflight drain to its
+        # shutdown wait without suspending.
+        await asyncio.sleep(0)
+        _held(lane).release_hold()
+        await stop_task
 
     outcome = await wait_responsive(
         request.result,
@@ -1039,22 +1055,29 @@ async def _stop_across_the_held_dispatch(lane: _Lane, request: MergeRequest) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'stop_returns_first', [False, True],
+    ids=['dispatch-returns-in-shutdown-wait', 'dispatch-returns-after-stop'],
+)
 class TestADispatchUnderWayWhenStopDrains:
     """Task 7664: an item inside its dispatch when stop() drains _inflight is
     in no container that drain sees, so the dispatch's return must end it
-    rather than append it to a deque nothing will drain again."""
+    rather than append it to a deque nothing will drain again -- including
+    when it returns after stop() itself has returned."""
 
     async def test_a_fresh_item_mid_dispatch_is_ended_with_the_shutdown_outcome(
-        self, git_ops: GitOps, config: OrchestratorConfig,
+        self, git_ops: GitOps, config: OrchestratorConfig, stop_returns_first: bool,
     ) -> None:
         config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
         async with _running_lane(git_ops, config, allocator_cls=_HeldAcquireAllocator) as lane:
             _held(lane).hold()
             request = await lane.enqueue('held-fresh')
-            await _stop_across_the_held_dispatch(lane, request)
+            await _stop_across_the_held_dispatch(
+                lane, request, stop_returns_first=stop_returns_first,
+            )
 
     async def test_a_parked_item_mid_redispatch_is_ended_with_the_shutdown_outcome(
-        self, git_ops: GitOps, config: OrchestratorConfig,
+        self, git_ops: GitOps, config: OrchestratorConfig, stop_returns_first: bool,
     ) -> None:
         config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
         async with _running_lane(git_ops, config, allocator_cls=_HeldAcquireAllocator) as lane:
@@ -1071,7 +1094,9 @@ class TestADispatchUnderWayWhenStopDrains:
 
             _held(lane).hold()
             await lane.allocator.release(local)
-            await _stop_across_the_held_dispatch(lane, request)
+            await _stop_across_the_held_dispatch(
+                lane, request, stop_returns_first=stop_returns_first,
+            )
 
 
 # ---------------------------------------------------------------------------
