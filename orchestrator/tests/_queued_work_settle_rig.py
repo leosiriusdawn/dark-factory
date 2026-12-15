@@ -66,6 +66,7 @@ from orchestrator.scheduler import Scheduler
 from orchestrator.slot_lease import SlotLease
 from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 from orchestrator.verify import VerifyResult
+from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
 
 N = 'N'
 N_BRANCH = 'task/N'
@@ -585,6 +586,42 @@ def conflict_answer(details: str) -> MergeOutcome:
     return MergeOutcome('conflict', conflict_details=details)
 
 
+class _ResolvingSteward:
+    """A steward that resolves every pending level-0 escalation of its task when it starts.
+
+    Built as the harness's ``_make_steward`` builds a ``TaskSteward``, from
+    keyword arguments; follows ``_workflow_helpers.py::_make_resolving_steward``.
+    """
+
+    def __init__(self, *, task_id: str, escalation_queue: EscalationQueue, **_kwargs: Any) -> None:
+        self._task_id = task_id
+        self._queue = escalation_queue
+        self._channel: asyncio.Queue | None = None
+
+    def set_outcome_channel(self, channel: asyncio.Queue) -> None:
+        self._channel = channel
+
+    def set_wip_probe(self, probe: object) -> None:
+        pass
+
+    async def start(self) -> None:
+        for esc in self._queue.get_by_task(self._task_id, status='pending', level=0):
+            self._queue.resolve(esc.id, 'Resolved by the scripted steward', resolved_by='scripted-steward')
+            if self._channel is not None:
+                self._channel.put_nowait(PublishedStewardOutcome(
+                    esc.id, StewardResolved(resolution_text='Resolved by the scripted steward'),
+                ))
+
+    async def stop(self) -> None:
+        pass
+
+
+def install_resolving_steward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every task's steward in the boundary scene resolves its pending level-0 escalations as it starts."""
+    monkeypatch.setattr('orchestrator.harness.HAS_STEWARD', True)
+    monkeypatch.setattr('orchestrator.harness.TaskSteward', _ResolvingSteward, raising=False)
+
+
 #: How the boundary scene's paused-replay brief starts, so a test can tell which builder briefed the merger.
 PAUSED_REPLAY_BRIEF = 'BRIEF FOR A PAUSED REPLAY'
 
@@ -668,6 +705,7 @@ __all__ = [
     'boundary_scene',
     'build_settle_scene',
     'conflict_answer',
+    'install_resolving_steward',
     'key_of',
     'own_file',
 ]

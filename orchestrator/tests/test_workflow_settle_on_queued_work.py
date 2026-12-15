@@ -23,6 +23,7 @@ from _queued_work_settle_rig import (
     BoundaryScene,
     boundary_scene,
     conflict_answer,
+    install_resolving_steward,
 )
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
@@ -341,6 +342,32 @@ class TestABlockedSettle:
             assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
             filed = [esc for esc in scene.escalations.get_by_task('N') if 'f.py' in f'{esc.summary} {esc.detail}']
             assert filed, scene.escalations.get_by_task('N')
+            assert await scene.tip('N') == n_tip
+            assert await ledger_of(scene.git_ops).read('task/N') == record
+            assert _requests_of(scene, 'N') == []
+
+    @pytest.mark.defect('review:12590:7786c1ee7842')
+    async def test_a_steward_resolved_block_requeues_n_as_pending_with_no_merge_retry_stamp(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            install_resolving_steward(monkeypatch)
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            n_tip = await scene.tip('N')
+            record = await ledger_of(scene.git_ops).read('task/N')
+
+            await scene.land_changed('S', {'f.py': _text(l1='s', l10='x')}, s_request)
+            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+
+            assert report is not None and report.outcome == WorkflowOutcome.REQUEUED, report
+            n_writes = [write.status for write in scene.launch.status_writes if write.task_id == 'N']
+            assert n_writes and n_writes[-1] == 'pending', n_writes
+            stamped = [written for written in scene.launch.mcp.metadata_written('N') if written.get('merge_retry_pending')]
+            assert stamped == [], stamped
             assert await scene.tip('N') == n_tip
             assert await ledger_of(scene.git_ops).read('task/N') == record
             assert _requests_of(scene, 'N') == []
