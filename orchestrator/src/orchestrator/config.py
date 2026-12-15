@@ -1528,9 +1528,13 @@ class EarlyStartConfig(BaseModel):
         ),
     )
     merge_entry_alert_secs: float = Field(
-        default=43200,
+        default=129600,
         gt=0,
-        description="Seconds a dependent may wait at its merge phase for its predecessor's slot to end before one escalation; the wait stays.",
+        description=(
+            'Seconds a task may wait at merge entry on the attempts it is built on before one '
+            'non-gating escalation names them; the wait stays (plans/start-on-queued-work-prd.md '
+            'section 5.6; 36 h, as queue-to-land runs near 19 to 34 h at its 90th percentile).'
+        ),
     )
     unknown_streak_alert: int = Field(
         default=3,

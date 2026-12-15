@@ -624,6 +624,10 @@ COMPLETION_JUDGE_SCHEMA = {
 }
 
 
+#: The first line of the merger's brief for a paused replay at merge entry (BriefingAssembler.build_paused_replay_prompt).
+PAUSED_REPLAY_PROMPT_HEADING = '# A paused replay of this task\'s own commits'
+
+
 class BriefingAssembler:
     """Builds prompts for agent invocations."""
 
@@ -1697,6 +1701,42 @@ diff is empty or trivial, `substantive_work=false` and `complete=false`.
 4. Run tests to verify the resolution.
 5. If you cannot confidently resolve, call `submit_merge_disposition(blocked=true, reason="<why>")` and stop.
 6. Once you have resolved, tested, and committed successfully, call `submit_merge_disposition(blocked=false, reason="")`.
+
+Your disposition is read from the `submit_merge_disposition` tool call, not from your prose output — you MUST call it before finishing.
+"""
+
+    async def build_paused_replay_prompt(
+        self, conflicted_paths: Sequence[str], onto: str, task_intent: str,
+    ) -> str:
+        """Build the merger's brief for a replay of the task's own commits that paused at a conflict.
+
+        The settle at merge entry (``orchestrator/src/orchestrator/queued_work_settle.py``)
+        replays the task's own commits onto main and pauses at a conflict; the
+        merger resolves it in place and stages it, and the settle continues the
+        replay itself. Like :meth:`build_merger_prompt` it carries no memory block.
+        """
+        paths = '\n'.join(f'- {path}' for path in conflicted_paths) or '- (git lists none: see `git status`)'
+        return f"""\
+{PAUSED_REPLAY_PROMPT_HEADING}
+
+A replay of this task's own commits onto main ({onto}) paused at a conflict.
+The worktree is in the middle of that replay: one of the task's commits is
+being applied and these paths conflict:
+
+{paths}
+
+# Task Intent
+
+{task_intent}
+
+# Action
+
+1. Read both sides of each conflicted path: main's side is work that has landed, the other is this task's commit.
+2. Resolve each conflict in place, preserving both intents.
+3. Stage every resolved path with `git add -- <path>`. Do not commit and do not continue the replay: the orchestrator continues it.
+4. Never `git merge` main in, never rebase the whole branch, and never run `git rebase --abort`: each of those discards the replay the orchestrator is driving.
+5. If you cannot confidently resolve, call `submit_merge_disposition(blocked=true, reason="<why>")` and stop; the orchestrator aborts the replay and leaves the branch as it was.
+6. Once every conflicted path is resolved and staged, call `submit_merge_disposition(blocked=false, reason="")`.
 
 Your disposition is read from the `submit_merge_disposition` tool call, not from your prose output — you MUST call it before finishing.
 """

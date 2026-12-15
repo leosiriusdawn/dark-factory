@@ -1,0 +1,12 @@
+{
+  "task_id": "12590",
+  "reason": "The settle's boundary scene (orchestrator/tests/_queued_work_settle_rig.py) drives the real Harness._run_slot with a real merge lane on the harness's own merge queue and in-flight registry, swaps in a scripted task-verify dispatcher and wires the harness's escalation-resolved callback as start-up does: five reads of Harness seams no public surface exposes, the same kind T5 recorded for _queued_work_launch_rig.py.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6079,
+      "current": 6084
+    }
+  ]
+}

@@ -249,6 +249,7 @@ from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
 from orchestrator.queued_work_launch import launch_for
+from orchestrator.queued_work_settle import close_settle_alarms
 from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (
@@ -3236,6 +3237,7 @@ class Harness:
                     filing_claimant_run_id=self._filing_claimant_run_id,
                 )),
                 StartupStep('1c', self._dismiss_stale_escalations),
+                StartupStep('1c-settle-alarms', self._close_settle_alarms),
                 StartupStep(
                     '1c0-dirty',
                     functools.partial(self._file_dirty_tree_escalation, force_dirty_start),
@@ -11949,7 +11951,7 @@ class Harness:
         # guard (whose established role as a test no-op hook is preserved) and
         # BEFORE the outcome branch below: requeues accumulate, DONE/BLOCKED
         # reset.  A requeue whose cause was not a dispatch attempt skips the
-        # tracker (orchestrator/src/orchestrator/requeue_cause.py::NOT_A_DISPATCH_ATTEMPT).
+        # tracker (orchestrator/src/orchestrator/requeue_cause.py::UNCOUNTED_REQUEUE_CAUSES).
         #
         # Deliberately independent of report.counts_against_requeue_cap: if you
         # are editing the cap logic below, see
@@ -12075,6 +12077,21 @@ class Harness:
                 'Task %s: zero-progress requeue check failed (non-fatal): %s',
                 task_id, exc,
             )
+
+    def _close_settle_alarms(self) -> None:
+        """Resolve the alarms a prior process's settle at merge entry left pending.
+
+        Startup step ``1c-settle-alarms``, serving the restart row of
+        plans/start-on-queued-work-prd.md section 5.8: a task waiting at merge
+        entry goes back to pending at a restart and its next start asks again
+        from the ledger, so a wait alarm or an unknown-streak alarm filed for
+        that wait describes nothing still happening.  Only alarms of agent_role
+        ``queued_work_settle.py::SETTLE_AGENT_ROLE`` are touched; a no-op
+        without an escalation queue.
+        """
+        closed = close_settle_alarms(self._escalation_queue)
+        if closed:
+            logger.info('Resolved %d settle alarm(s) left pending by a prior process: %s', len(closed), ', '.join(closed))
 
     def _inherit_pending_streak_alarms(self) -> None:
         """Seed the streak detectors from the alarms a prior process left pending.

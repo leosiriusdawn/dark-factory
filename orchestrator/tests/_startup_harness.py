@@ -30,6 +30,7 @@ from orchestrator.scheduler import Scheduler
 #: The stubbed table steps in run() order, as (step name, Harness attribute).
 STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('1c', '_dismiss_stale_escalations'),
+    ('1c-settle-alarms', '_close_settle_alarms'),
     ('1c0-dirty', '_file_dirty_tree_escalation'),
     ('1c0-config-keys', '_file_config_unknown_keys_escalation'),
     ('1c0-reserve-tiers', '_file_reserve_tier_names_escalation'),
@@ -52,7 +53,7 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('2g', '_run_scheduled_deploy_settle_pass'),
 )
 SYNC_STEPS = frozenset({
-    '_file_restored_pause_escalation', '_inherit_pending_streak_alarms',
+    '_close_settle_alarms', '_file_restored_pause_escalation', '_inherit_pending_streak_alarms',
 })
 #: Table steps the fixtures run for real against their mocked services.
 UNSTUBBED_STEPS = frozenset({'1b', '1b-crash-loop', '2c0-first-eligible-seed', '2f'})

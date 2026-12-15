@@ -621,6 +621,11 @@ class FakeBriefing:
     async def build_merger_prompt(self, conflicts: str, task_intent: str) -> str:
         return f'Merge: {conflicts[:100]}'
 
+    async def build_paused_replay_prompt(
+        self, conflicted_paths: Sequence[str], onto: str, task_intent: str,
+    ) -> str:
+        return f'Replay onto {onto}: {", ".join(conflicted_paths)[:100]}'
+
     async def build_resume_prompt(
         self,
         task: dict,

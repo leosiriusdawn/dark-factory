@@ -68,14 +68,28 @@ class RequeueCause(StrEnum):
     QUEUED_WORK_START_ABANDONED = 'queued_work_start_abandoned'
     """A start on queued work was abandoned before its first agent ran (plans/start-on-queued-work-prd.md 5.5)."""
 
+    QUEUED_WORK_RETURNED = 'queued_work_returned'
+    """A dependency the task was built on dropped out while it waited at merge entry (plans/start-on-queued-work-prd.md 5.6)."""
+
+    QUEUED_WORK_RESTACK_CONFLICT = 'queued_work_restack_conflict'
+    """The settle at merge entry could not re-stack the task: its own commits conflict with the new base, or the tips no longer merge (plans/start-on-queued-work-prd.md 5.6)."""
+
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""
 
     @property
     def counts_toward_no_progress(self) -> bool:
-        """Whether this requeue feeds the zero-progress alert; one that was not a dispatch attempt does not."""
-        return self not in NOT_A_DISPATCH_ATTEMPT
+        """Whether this requeue feeds the zero-progress alert; a requeue that does not count (UNCOUNTED_REQUEUE_CAUSES) does not."""
+        return self not in UNCOUNTED_REQUEUE_CAUSES
 
 
-#: Requeues that were not an attempt at the task: they do not feed the no-progress alert; Scheduler.note_uncounted_requeue is their backstop.
-NOT_A_DISPATCH_ATTEMPT: frozenset[RequeueCause] = frozenset({RequeueCause.QUEUED_WORK_START_ABANDONED})
+#: Requeues that do not count (plans/start-on-queued-work-prd.md section 1): the
+#: task was not tried, or was sent back by the work it is built on. They feed
+#: neither the requeue cap nor the no-progress alert; Scheduler.note_uncounted_requeue
+#: is their backstop. A re-stack conflict raised at a start (RESTACK_CONFLICT)
+#: still feeds the alert; one raised by the settle has its own cause.
+UNCOUNTED_REQUEUE_CAUSES: frozenset[RequeueCause] = frozenset({
+    RequeueCause.QUEUED_WORK_START_ABANDONED,
+    RequeueCause.QUEUED_WORK_RETURNED,
+    RequeueCause.QUEUED_WORK_RESTACK_CONFLICT,
+})
