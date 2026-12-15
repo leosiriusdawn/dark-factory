@@ -41,6 +41,7 @@ from orchestrator.branch_stack import (
     restack_own_delta,
 )
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
+from orchestrator.dispatch_base import MergerDisposition
 from orchestrator.event_store import EventType
 from orchestrator.landed_question import (
     BuiltOnStart,
@@ -49,7 +50,13 @@ from orchestrator.landed_question import (
     answer_landed_question,
 )
 from orchestrator.lock_table import Edge
-from orchestrator.own_work_replay import ReplayOutcome, replay_own_work_onto_main
+from orchestrator.own_work_replay import (
+    OwnWorkReplay,
+    ReplayOutcome,
+    abort_own_work_replay,
+    continue_own_work_replay,
+    replay_own_work_onto_main,
+)
 from orchestrator.queued_work_launch import first_enqueued_at
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.stack_base_builder import BaseRefusal, BaseRefusalReason, BaseTip, build_base
@@ -343,6 +350,9 @@ class SettleEvents(DispatchedRows, LandingRows, Protocol):
     def emit(self, event_type: EventType, *, task_id: str | None = ..., data: dict | None = ...) -> Any: ...
 
 
+#: The merge-conflict agent at the settle: resolves a paused replay's conflicts in place and stages them, or declines.
+MergerPort = Callable[[OwnWorkReplay], Awaitable[MergerDisposition]]
+
 #: Waits for *change* at most *timeout* seconds; True when it came first.  It cancels *change* otherwise.
 WaitPort = Callable[[Awaitable[int], float], Awaitable[bool]]
 
@@ -467,7 +477,7 @@ class QueuedWorkSettle:
         escalations: object | None,
         config: OrchestratorConfig,
         verify: Callable[[], Awaitable[bool]],
-        merger: Callable[..., Awaitable[Any]],
+        merger: MergerPort,
         wait: WaitPort = wait_for_change_or_timeout,
         leave_pre_enqueue_window: Callable[[], None],
         monotonic: Callable[[], float],
@@ -598,6 +608,17 @@ class QueuedWorkSettle:
             return VerifyRed(after_restack=True)
         return built_at
 
+    async def _abort(self, paused: OwnWorkReplay, why: str) -> Blocked:
+        """Abort the paused replay, leaving the branch on its old tip and the record as it was, and block naming the conflict (PRD 5.6 step 3)."""
+        aborted = await abort_own_work_replay(self._run, paused)
+        reason = (
+            f'{SETTLE_BLOCK_REASON_PREFIX}: the replay of {self._full_branch} onto main paused at a conflict in '
+            f'{", ".join(paused.conflicted_paths) or "unlisted paths"} and was aborted: {why}'
+        )
+        if aborted.outcome is not ReplayOutcome.ABORTED:
+            reason += f'; the abort ended {aborted.outcome.value}: {aborted.detail}'
+        return Blocked(reason)
+
     def _return(self, answer: EdgeAnswer) -> Returned:
         """A dependency dropped out: back to pending with the branch and record untouched (PRD 5.6 step 2, row 23)."""
         edge = answer.edge
@@ -657,6 +678,17 @@ class QueuedWorkSettle:
             self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
             main_ref=self._git_ops.config.main_branch,
         )
+        conflict_resolved = False
+        merges = 0
+        while replay.outcome is ReplayOutcome.PAUSED:
+            if merges >= self._config.max_merge_retries:
+                return await self._abort(replay, f'it paused more than max_merge_retries ({merges}) times')
+            merges += 1
+            disposition = await self._merger(replay)
+            if not disposition.resolved:
+                return await self._abort(replay, disposition.detail or disposition.reason)
+            conflict_resolved = True
+            replay = await continue_own_work_replay(self._run, replay, ledger=self._ledger)
         if replay.outcome is not ReplayOutcome.COMPLETED:
             return Blocked(
                 f'{SETTLE_BLOCK_REASON_PREFIX}: the replay of {self._full_branch} onto main ended '
@@ -664,10 +696,10 @@ class QueuedWorkSettle:
             )
         self._scheduler.keep_edges(self._task_id, ())
         edges = (*self._cut, *answers)
-        verify_rerun = not all(answer.state is EdgeState.LANDED_AS_BUILT_ON for answer in edges)
+        verify_rerun = conflict_resolved or not all(answer.state is EdgeState.LANDED_AS_BUILT_ON for answer in edges)
         settled = Settled(
             edges=edges, restacks=self._restacks, waited_secs=self._waited_secs,
-            conflict_resolved=False, verify_rerun=verify_rerun,
+            conflict_resolved=conflict_resolved, verify_rerun=verify_rerun,
         )
         self._events.emit(EventType.early_start_settled, task_id=self._task_id, data=settled.event_data())
         if verify_rerun and not await self._verify():
