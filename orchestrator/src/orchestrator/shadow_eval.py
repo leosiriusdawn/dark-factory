@@ -791,7 +791,7 @@ class ShadowCoordinator:
             stratum=live_stratum(spec.task, project=self.project_id),
             base_sha=spec.base_sha,
             seed=config.seed,
-            sample_rate=config.sample_rate_for(candidate.name),
+            sample_rate=config.sample_rate,
             enabled=config.enabled,
             enabled_shapes=frozenset(config.shapes),
             end_to_end_candidates=frozenset(config.end_to_end_candidates),

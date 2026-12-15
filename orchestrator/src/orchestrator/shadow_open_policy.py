@@ -48,25 +48,19 @@ __all__ = [
 
 
 # --------------------------------------------------------------------------- #
-# Deterministic sampling (PRD decision 8)                                      #
+# Sampling: one deterministic draw per task (PRD decision 8)                   #
 # --------------------------------------------------------------------------- #
 
 
-def sample_point(
-    task_id: str,
-    candidate: str,
-    shape: ShadowShape,
-    stratum: tuple[str, str, str],
-    seed: int,
-) -> float:
-    """The cell's fixed point in ``[0, 1)``, identical in every process.
+def sample_point(task_id: str, seed: int) -> float:
+    """The task's one fixed point in ``[0, 1)``: one draw per task.
 
-    sha256 rather than ``hash()``, which is salted per process, so both
-    projects' coordinators cut the same set.
+    The same in every process and on every re-dispatch of the task, so a
+    sampled task runs every candidate of each triggered shape. sha256 rather
+    than ``hash()``, which is salted per process, so both projects'
+    coordinators cut the same set.
     """
-    canonical = json.dumps(
-        [task_id, candidate, shape.value, list(stratum), seed], separators=(',', ':'),
-    )
+    canonical = json.dumps([task_id, seed], separators=(',', ':'))
     digest = hashlib.sha256(canonical.encode()).digest()
     return int.from_bytes(digest[:8], 'big') / 2**64
 
@@ -268,10 +262,7 @@ def _sampled_out(inputs: OpenInputs) -> bool:
     """A child cell was sampled with its parent; sampling it again would compound the rate."""
     if inputs.parent_cell_id is not None:
         return False
-    point = sample_point(
-        inputs.task_id, inputs.candidate, inputs.shape, inputs.stratum, inputs.seed,
-    )
-    return not sampled_in(point, inputs.sample_rate)
+    return not sampled_in(sample_point(inputs.task_id, inputs.seed), inputs.sample_rate)
 
 
 # Walked in order: the first refusing gate is the reason. Sampling precedes
