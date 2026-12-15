@@ -14,7 +14,6 @@ a real MemoryService runs its queue over mocked backends.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import signal
@@ -24,9 +23,11 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fastmcp_tool_result import tool_result_dict
 from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
 from _identity_hold_children import holding
+from _json_event_records import json_event_records
 from _parked_queue_fixtures import Exhausted, RecordingParkPolicy
 from _queued_write_fixtures import queued
 from shared.testing_fake_clock import FakeClock
@@ -109,15 +110,24 @@ def _episodes_completed(tmp_path, group_id: str):
 
 
 class _HeldGroups:
-    """A dict-backed gate: the groups in ``held`` are held by pid 4242, stopped or not."""
+    """A dict-backed gate: the groups in ``held`` are held by pid 4242, stopped or not.
 
-    def __init__(self, *held: str, state: str = 'S') -> None:
+    A group in ``gaps`` reads unheld to the claim gate once: a probe landing in a
+    gap between two holds.
+    """
+
+    def __init__(self, *held: str, state: str = 'S', alarm_after_seconds: float = 1800.0) -> None:
         self.held = set(held)
+        self.gaps: set[str] = set()
         self.state = state
+        self.alarm_after_seconds = alarm_after_seconds
         self.asked: list[str] = []
 
     def claim_gate(self, group_id: str) -> bool:
         self.asked.append(group_id)
+        if group_id in self.gaps:
+            self.gaps.discard(group_id)
+            return False
         return group_id in self.held
 
     def holder_of(self, group_id: str) -> Holder | None:
@@ -128,7 +138,7 @@ class _HeldGroups:
             claim_gate=self.claim_gate,
             holder_of=self.holder_of,
             poll_seconds=_POLL_S,
-            alarm_after_seconds=1800.0,
+            alarm_after_seconds=self.alarm_after_seconds,
         )
 
 
@@ -144,15 +154,6 @@ def _recording_execute(*side_effects: BaseException | None) -> tuple[AsyncMock, 
             raise outcome
 
     return AsyncMock(side_effect=execute), ran
-
-
-def _deferral_records(caplog: pytest.LogCaptureFixture, event: str) -> list[dict[str, object]]:
-    prefix = f'{event}: '
-    return [
-        json.loads(record.getMessage().removeprefix(prefix))
-        for record in caplog.records
-        if record.getMessage().startswith(prefix)
-    ]
 
 
 def _foreign_hold_open(q: DurableWriteQueue, group_id: str):
@@ -194,10 +195,14 @@ class TestClaimGate:
 
             groups.held.clear()
             await poll_until(_status_is(tmp_path, g_row, 'completed'))
+            await poll_until(
+                lambda: json_event_records(caplog, 'queue_foreign_hold_deferral_ended'),
+                message='the deferral never ended once the write ran',
+            )
 
             assert _row(tmp_path, g_row)['attempts'] == 1
             assert (await q.get_stats(group_id='g'))['foreign_hold'] is None
-            assert len(_deferral_records(caplog, 'queue_foreign_hold_deferral_ended')) == 1
+            assert len(json_event_records(caplog, 'queue_foreign_hold_deferral_ended')) == 1
         finally:
             await q.close()
 
@@ -303,6 +308,45 @@ class TestLostRace:
             await q.close()
 
 
+class TestLostRaceInsideADeferral:
+    @pytest.mark.asyncio
+    async def test_a_race_lost_in_a_gap_between_holds_keeps_the_deferral_and_its_alarm(
+        self, tmp_path, caplog,
+    ):
+        caplog.set_level(logging.INFO, logger=_DEFERRALS_LOGGER)
+        alarm_after_s = 60.0
+        clock = FakeClock(_CLOCK_START)
+        groups = _HeldGroups('g', alarm_after_seconds=alarm_after_s)
+        execute, ran = _recording_execute(ForeignHoldDeferred('g', window_s=_WINDOW_S))
+        q = _queue(tmp_path, execute, foreign_hold_gate=groups.gate(), clock=clock)
+        await q.initialize()
+        await q.start()
+        try:
+            g_row = await q.enqueue(_write('g'))
+            await poll_until(_foreign_hold_open(q, 'g'))
+
+            groups.gaps.add('g')
+            await poll_until(lambda: ran == ['g'] and _row(tmp_path, g_row)['status'] == 'pending')
+            clock.advance(_WINDOW_S)
+            asked_after_the_race = len(groups.asked)
+            await poll_until(lambda: len(groups.asked) > asked_after_the_race)
+
+            assert (await q.get_stats(group_id='g'))['foreign_hold']['since'] == _iso(_CLOCK_START)
+            assert json_event_records(caplog, 'queue_foreign_hold_deferral_ended') == []
+
+            clock.advance(alarm_after_s + 1 - _WINDOW_S)
+            (alarm,) = await poll_until(
+                lambda: json_event_records(caplog, 'queue_foreign_hold_alarm'),
+                message='no alarm at since + alarm_after_seconds',
+            )
+
+            assert alarm['deferred_s'] == alarm_after_s + 1
+            assert len(json_event_records(caplog, 'queue_foreign_hold_deferral_started')) == 1
+            assert _row(tmp_path, g_row)['attempts'] == 0
+        finally:
+            await q.close()
+
+
 def _service_config(config: FusedMemoryConfig, **queue_overrides: float) -> FusedMemoryConfig:
     """One queue slot, one worker per group, and a short foreign-hold poll."""
     config.queue.semaphore_limit = 1
@@ -331,6 +375,11 @@ def _host_wide_name(group_id: str) -> str:
     return hold_name(default_namespace(), group_id)
 
 
+def _referent_sources_counted(svc: MemoryService) -> int:
+    """INV-4's in-process count of add_episode attempts, every referent source summed."""
+    return sum(svc.identity.counts.referent_sources.values())
+
+
 class TestPrdBoundaryRows:
     """PRD γ rows 10-12: another process H holds group g's identity hold."""
 
@@ -350,9 +399,9 @@ class TestPrdBoundaryRows:
                     _foreign_hold_open(svc.durable_queue, 'g'),
                     message='the queue never reported the foreign hold on g',
                 )
-                tool_stats = await create_mcp_server(svc)._tool_manager.call_tool(
+                tool_stats = tool_result_dict(await create_mcp_server(svc)._tool_manager.call_tool(
                     'get_queue_stats', {'project_id': 'g'},
-                )
+                ))
 
                 (g_row,) = _episode_rows(tmp_path, 'g')
                 assert (g_row['status'], g_row['attempts']) == ('pending', 0)
@@ -375,6 +424,7 @@ class TestPrdBoundaryRows:
         deferred_until = _CLOCK_START + _SERVICE_POLL_S
 
         async with _running(svc):
+            attempts_counted = _referent_sources_counted(svc)
             with holding(_host_wide_name('g')):
                 await svc.add_episode(content='about g', project_id='g')
                 await poll_until(
@@ -387,14 +437,17 @@ class TestPrdBoundaryRows:
                 (g_row,) = _episode_rows(tmp_path, 'g')
                 assert g_row['attempts'] == 0
                 assert 'g' not in _graphiti_groups(backends['graphiti'])
+                assert _referent_sources_counted(svc) == attempts_counted
 
                 await svc.add_episode(content='about h', project_id='h')
                 await poll_until(_episodes_completed(tmp_path, 'h'))
+                assert _referent_sources_counted(svc) == attempts_counted + 1
 
             clock.advance(_SERVICE_POLL_S)
             await poll_until(_episodes_completed(tmp_path, 'g'))
             (g_row,) = _episode_rows(tmp_path, 'g')
             assert g_row['attempts'] == 1
+            assert _referent_sources_counted(svc) == attempts_counted + 2
 
     @pytest.mark.asyncio
     async def test_row_12_a_stopped_holder_raises_one_alarm_naming_state_t(
@@ -426,11 +479,11 @@ class TestPrdBoundaryRows:
 
                 clock.advance(61.0)
                 (alarm,) = await poll_until(
-                    lambda: _deferral_records(caplog, 'queue_foreign_hold_alarm'),
+                    lambda: json_event_records(caplog, 'queue_foreign_hold_alarm'),
                     message='no queue_foreign_hold_alarm past the alarm age',
                 )
                 assert (alarm['holder_pid'], alarm['holder_state']) == (holder.pid, 'T')
 
                 polls_at_alarm = len(gate_calls)
                 await poll_until(lambda: len(gate_calls) >= polls_at_alarm + 3)
-                assert len(_deferral_records(caplog, 'queue_foreign_hold_alarm')) == 1
+                assert len(json_event_records(caplog, 'queue_foreign_hold_alarm')) == 1

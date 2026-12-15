@@ -371,6 +371,13 @@ class _NoClaim(Enum):
     FOREIGN_HELD = 'foreign_held'
 
 
+class _Processed(Enum):
+    """Whether a claimed write was deferred at the identity lock by another process's hold."""
+
+    DEFERRED = 'deferred'
+    NOT_DEFERRED = 'not_deferred'
+
+
 class DurableWriteQueue:
     """SQLite WAL-backed write queue with per-group workers and global semaphore.
 
@@ -616,6 +623,12 @@ class DurableWriteQueue:
             ev.set()
 
     async def _worker_loop(self, group_id: str) -> None:
+        """Claim and process the group's due writes until the queue closes.
+
+        A foreign-hold deferral ends only once a claimed write of the group is
+        processed without being deferred at the identity lock.  A write that is
+        deferred there is not due for a window, so nothing-due leaves it open.
+        """
         event = self._group_events[group_id]
         while not self._closed:
             claimed = await self._claim_next(group_id)
@@ -623,15 +636,15 @@ class DurableWriteQueue:
                 # Holding no slot and spending no attempt (PRD γ D3).
                 await self._deferrals.held(group_id)
                 await asyncio.sleep(self._deferrals.poll_seconds)
-                continue
-            self._deferrals.released(group_id)
-            if claimed is _NoClaim.NOTHING_DUE:
+            elif claimed is _NoClaim.NOTHING_DUE:
                 event.clear()
                 # Short poll interval so retries with backoff are picked up promptly
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(event.wait(), timeout=0.5)
-                continue
-            await self._process_item(claimed)
+            elif await self._process_item(claimed) is _Processed.DEFERRED:
+                await self._deferrals.deferred_at_lock(group_id)
+            else:
+                self._deferrals.released(group_id)
 
     async def _claim_next(self, group_id: str) -> QueueItem | _NoClaim:
         """Claim the next due pending/retry/parked item for this group.
@@ -662,8 +675,8 @@ class DurableWriteQueue:
                 )
             return item
 
-    async def _process_item(self, item: QueueItem) -> None:
-        """Execute the write, handle success/failure.
+    async def _process_item(self, item: QueueItem) -> _Processed:
+        """Execute the write, handle success/failure, and say whether it was deferred.
 
         The attempt budget bounds the attempt until its backend write lands
         (``release_attempt_budget``), never the post-landing tail. It doubles
@@ -683,7 +696,8 @@ class DurableWriteQueue:
         item back through ``_handle_failure``.
 
         A write deferred at the identity lock (``ForeignHoldDeferred``) is
-        neither: ``_defer`` returns it to the queue and no hook runs.
+        neither: ``_defer`` returns it to the queue, no hook runs, and the
+        result is ``_Processed.DEFERRED``.
         """
         completed = False
         failure: WriteFailure | None = None
@@ -724,6 +738,7 @@ class DurableWriteQueue:
                 landed_after_park = item.status == 'parked'
             except ForeignHoldDeferred as exc:
                 await self._defer(item, exc)
+                return _Processed.DEFERRED
             except Exception as exc:
                 decision = self._park_decision(exc, executed=executed)
                 if decision is None:
@@ -747,6 +762,7 @@ class DurableWriteQueue:
             await self._notify_dead_letter(
                 item, value, write_op_id, failure, post_execute=executed
             )
+        return _Processed.NOT_DEFERRED
 
     async def _execute_within_budget(self, item: QueueItem, value: QueuedWrite) -> Any:
         """Run the write under this attempt's budget; its expiry is an AttemptBudgetOverrun.

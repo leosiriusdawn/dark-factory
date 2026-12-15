@@ -7,13 +7,13 @@ every since, age and alarm is exact; no process holds anything here.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import threading
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
+from _json_event_records import json_event_records
 from shared.testing_fake_clock import FakeClock
 
 from fused_memory.backends.identity_holds import Holder
@@ -24,17 +24,6 @@ _CLOCK_START = 1_800_000_000.0
 _SINCE = datetime.fromtimestamp(_CLOCK_START, tz=UTC).isoformat()
 _ALARM_S = 60.0
 _THREAD_HANDOFF_BOUND_S = 5.0
-
-
-def _records(
-    caplog: pytest.LogCaptureFixture, event: str, *, level: int | None = None,
-) -> list[dict[str, object]]:
-    prefix = f'{event}: '
-    return [
-        json.loads(record.getMessage().removeprefix(prefix))
-        for record in caplog.records
-        if record.getMessage().startswith(prefix) and level in (None, record.levelno)
-    ]
 
 
 class _Holders:
@@ -103,7 +92,7 @@ class TestClaimBlocked:
 
         assert _deferrals(claim_gate=gate).claim_blocked('g') is False
 
-        (failed,) = _records(events, 'queue_foreign_hold_gate_failed', level=logging.WARNING)
+        (failed,) = json_event_records(events, 'queue_foreign_hold_gate_failed', level=logging.WARNING)
         assert failed['group'] == 'g'
         assert 'no abstract sockets here' in str(failed['error'])
 
@@ -112,7 +101,7 @@ class TestClaimBlocked:
 
         assert _deferrals(claim_gate=lambda _g: answer).claim_blocked('g') is False
 
-        (failed,) = _records(events, 'queue_foreign_hold_gate_failed', level=logging.WARNING)
+        (failed,) = json_event_records(events, 'queue_foreign_hold_gate_failed', level=logging.WARNING)
         assert failed['group'] == 'g'
         assert repr(answer) in str(failed['error'])
 
@@ -124,7 +113,7 @@ class TestHeld:
 
         await deferrals.held('g')
 
-        assert _records(events, 'queue_foreign_hold_deferral_started', level=logging.INFO) == [{
+        assert json_event_records(events, 'queue_foreign_hold_deferral_started', level=logging.INFO) == [{
             'group': 'g', 'holder_pid': 4242, 'holder_state': 'S', 'since': _SINCE,
         }]
 
@@ -144,7 +133,7 @@ class TestHeld:
 
         await asyncio.gather(deferrals.held('g'), deferrals.held('g'))
 
-        assert len(_records(events, 'queue_foreign_hold_deferral_started')) == 1
+        assert len(json_event_records(events, 'queue_foreign_hold_deferral_started')) == 1
 
     @pytest.mark.asyncio
     async def test_repeated_helds_up_to_the_alarm_age_log_nothing_more(self, events):
@@ -155,8 +144,8 @@ class TestHeld:
         clock.advance(_ALARM_S)
         await deferrals.held('g')
 
-        assert len(_records(events, 'queue_foreign_hold_deferral_started')) == 1
-        assert _records(events, 'queue_foreign_hold_alarm') == []
+        assert len(json_event_records(events, 'queue_foreign_hold_deferral_started')) == 1
+        assert json_event_records(events, 'queue_foreign_hold_alarm') == []
 
     @pytest.mark.asyncio
     async def test_past_the_alarm_age_one_warning_names_the_holder_read_at_alarm_time(
@@ -174,7 +163,7 @@ class TestHeld:
         await deferrals.held('g')
         await deferrals.held('g')
 
-        assert _records(events, 'queue_foreign_hold_alarm', level=logging.WARNING) == [{
+        assert json_event_records(events, 'queue_foreign_hold_alarm', level=logging.WARNING) == [{
             'group': 'g',
             'holder_pid': 4242,
             'holder_state': 'T',
@@ -206,7 +195,7 @@ class TestReleased:
 
         deferrals.released('g')
 
-        assert _records(events, 'queue_foreign_hold_deferral_ended', level=logging.INFO) == [{
+        assert json_event_records(events, 'queue_foreign_hold_deferral_ended', level=logging.INFO) == [{
             'group': 'g', 'holder_pid': 4242, 'holder_state': 'S', 'deferred_s': 2.5,
         }]
         assert await deferrals.view('g') is None
@@ -255,9 +244,65 @@ class TestReleased:
             await deferrals.held('g')
             deferrals.released('g')
 
-        assert len(_records(events, 'queue_foreign_hold_alarm')) == 2
-        assert len(_records(events, 'queue_foreign_hold_deferral_started')) == 2
-        assert len(_records(events, 'queue_foreign_hold_deferral_ended')) == 2
+        assert len(json_event_records(events, 'queue_foreign_hold_alarm')) == 2
+        assert len(json_event_records(events, 'queue_foreign_hold_deferral_started')) == 2
+        assert len(json_event_records(events, 'queue_foreign_hold_deferral_ended')) == 2
+
+
+class TestDeferredAtLock:
+    @pytest.mark.asyncio
+    async def test_the_open_deferral_continues_with_its_since(self, events):
+        clock = FakeClock(_CLOCK_START)
+        deferrals = _deferrals(clock=clock)
+        await deferrals.held('g')
+        clock.advance(1.0)
+
+        await deferrals.deferred_at_lock('g')
+        await deferrals.held('g')
+
+        assert await deferrals.view('g') == {'pid': 4242, 'state': 'S', 'since': _SINCE}
+        assert len(json_event_records(events, 'queue_foreign_hold_deferral_started')) == 1
+        assert json_event_records(events, 'queue_foreign_hold_deferral_ended') == []
+
+    @pytest.mark.asyncio
+    async def test_past_the_alarm_age_it_raises_the_deferrals_one_alarm(self, events):
+        clock = FakeClock(_CLOCK_START)
+        deferrals = _deferrals(clock=clock)
+        await deferrals.held('g')
+        clock.advance(_ALARM_S + 1)
+
+        await deferrals.deferred_at_lock('g')
+        await deferrals.held('g')
+
+        assert json_event_records(events, 'queue_foreign_hold_alarm', level=logging.WARNING) == [{
+            'group': 'g',
+            'holder_pid': 4242,
+            'holder_state': 'S',
+            'deferred_s': _ALARM_S + 1,
+            'alarm_after_s': _ALARM_S,
+        }]
+
+    @pytest.mark.asyncio
+    async def test_with_no_open_deferral_it_opens_none(self, events):
+        deferrals = _deferrals()
+
+        await deferrals.deferred_at_lock('g')
+
+        assert events.records == []
+        assert await deferrals.view('g') is None
+
+
+class _ReadTogether:
+    """holder_of: once *together* is set, each read waits at it for a concurrent read."""
+
+    def __init__(self, holders: _Holders) -> None:
+        self.holders = holders
+        self.together: threading.Barrier | None = None
+
+    def __call__(self, group_id: str) -> Holder | None:
+        if self.together is not None:
+            self.together.wait()
+        return self.holders(group_id)
 
 
 class TestViews:
@@ -283,6 +328,18 @@ class TestViews:
             },
         }
 
+    @pytest.mark.asyncio
+    async def test_the_open_groups_holders_are_read_concurrently(self):
+        reads = _ReadTogether(_Holders(g=Holder(pid=4242, state='S'), h=Holder(pid=99, state='T')))
+        deferrals = _deferrals(reads)
+        await deferrals.held('g')
+        await deferrals.held('h')
+        reads.together = threading.Barrier(2, timeout=_THREAD_HANDOFF_BOUND_S)
+
+        views = await deferrals.views()
+
+        assert {group_id: view['pid'] for group_id, view in views.items()} == {'g': 4242, 'h': 99}
+
 
 class TestUnreadableHolder:
     @pytest.mark.asyncio
@@ -299,12 +356,12 @@ class TestUnreadableHolder:
         clock.advance(_ALARM_S + 1)
         await deferrals.held('g')
 
-        assert _records(events, 'queue_foreign_hold_deferral_started') == [{
+        assert json_event_records(events, 'queue_foreign_hold_deferral_started') == [{
             'group': 'g', 'holder_pid': None, 'holder_state': None, 'since': _SINCE,
         }]
         assert view == {'pid': None, 'state': None, 'since': _SINCE}
-        (alarm,) = _records(events, 'queue_foreign_hold_alarm')
+        (alarm,) = json_event_records(events, 'queue_foreign_hold_alarm')
         assert (alarm['holder_pid'], alarm['holder_state']) == (None, None)
-        unread = _records(events, 'queue_foreign_hold_holder_unread', level=logging.WARNING)
+        unread = json_event_records(events, 'queue_foreign_hold_holder_unread', level=logging.WARNING)
         assert unread and all(record['group'] == 'g' for record in unread)
         assert '/proc is hidden' in str(unread[0]['error'])

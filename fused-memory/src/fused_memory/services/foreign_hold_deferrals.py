@@ -50,8 +50,23 @@ class _Deferral:
     alarmed: bool = False
 
 
-def _log(level: int, event: str, fields: dict[str, object]) -> None:
-    logger.log(level, '%s: %s', event, json.dumps(fields, sort_keys=True))
+class _Events:
+    """Writes this module's ``'<event>: <sorted JSON>'`` records: the one home of that format."""
+
+    def __init__(self, sink: logging.Logger) -> None:
+        self._sink = sink
+
+    def info(self, event: str, fields: dict[str, object]) -> None:
+        self._write(logging.INFO, event, fields)
+
+    def warning(self, event: str, fields: dict[str, object]) -> None:
+        self._write(logging.WARNING, event, fields)
+
+    def _write(self, level: int, event: str, fields: dict[str, object]) -> None:
+        self._sink.log(level, '%s: %s', event, json.dumps(fields, sort_keys=True))
+
+
+_events = _Events(logger)
 
 
 def _holder_fields(holder: Holder | None) -> dict[str, object]:
@@ -68,13 +83,16 @@ def _iso(timestamp: float) -> str:
 class ForeignHoldDeferrals:
     """The open deferral of each group whose due write waits on another process's hold.
 
-    The queue asks :meth:`claim_blocked` before claiming a due row, calls
-    :meth:`held` each poll it skips, and :meth:`released` once a claim of the
-    group is no longer blocked.  Each deferral logs one start, one end and at
-    most one alarm.  A gate that raises or answers a non-bool fails open with a
-    WARNING: the identity lock remains the correctness guard, the gate only
-    keeps a slot free.  State is in memory only; after a restart the first due
-    claim finds a live hold again.
+    The queue asks :meth:`claim_blocked` before claiming a due row and calls
+    :meth:`held` each poll it skips.  Once it has processed a claimed write it
+    calls :meth:`deferred_at_lock` if the write lost the race at the identity
+    lock, which continues an open deferral and opens none, and
+    :meth:`released` otherwise, which ends it.  So a probe that lands in a gap
+    between two holds neither ends the deferral nor resets its alarm age.
+    Each deferral logs one start, one end and at most one alarm.  A gate that
+    raises or answers a non-bool fails open with a WARNING: the identity lock
+    remains the correctness guard, the gate only keeps a slot free.  State is
+    in memory only; after a restart the first due claim finds a live hold again.
     """
 
     def __init__(self, gate: ForeignHoldGate | None, *, clock: Callable[[], float]) -> None:
@@ -103,8 +121,13 @@ class ForeignHoldDeferrals:
         deferral = self._open.get(group_id)
         if deferral is None:
             await self._start(group_id)
-        elif not deferral.alarmed and self._age(deferral) > self._alarm_after_seconds:
-            await self._alarm(group_id, deferral)
+        else:
+            await self._alarm_if_overdue(group_id, deferral)
+
+    async def deferred_at_lock(self, group_id: str) -> None:
+        deferral = self._open.get(group_id)
+        if deferral is not None:
+            await self._alarm_if_overdue(group_id, deferral)
 
     def released(self, group_id: str) -> None:
         deferral = self._open.pop(group_id, None)
@@ -126,10 +149,12 @@ class ForeignHoldDeferrals:
         }
 
     async def views(self) -> dict[str, dict[str, object]]:
+        group_ids = sorted(self._open)
+        views = await asyncio.gather(*(self.view(group_id) for group_id in group_ids))
         return {
             group_id: view
-            for group_id in sorted(self._open)
-            if (view := await self.view(group_id)) is not None
+            for group_id, view in zip(group_ids, views, strict=True)
+            if view is not None
         }
 
     def _require_gate(self) -> ForeignHoldGate:
@@ -150,18 +175,22 @@ class ForeignHoldDeferrals:
         deferral = _Deferral(since=self._clock())
         self._open[group_id] = deferral
         deferral.holder = await self._read_holder(group_id)
-        _log(logging.INFO, 'queue_foreign_hold_deferral_started', {
+        _events.info('queue_foreign_hold_deferral_started', {
             'group': group_id, **_holder_fields(deferral.holder), 'since': _iso(deferral.since),
         })
         deferral.start_logged = True
         if deferral.ended_at is not None:
             self._log_ended(group_id, deferral, deferral.ended_at)
 
+    async def _alarm_if_overdue(self, group_id: str, deferral: _Deferral) -> None:
+        if not deferral.alarmed and self._age(deferral) > self._alarm_after_seconds:
+            await self._alarm(group_id, deferral)
+
     async def _alarm(self, group_id: str, deferral: _Deferral) -> None:
         deferral.alarmed = True
         deferred_s = self._age(deferral)
         holder = await self._read_holder(group_id)
-        _log(logging.WARNING, 'queue_foreign_hold_alarm', {
+        _events.warning('queue_foreign_hold_alarm', {
             'group': group_id,
             **_holder_fields(holder),
             'deferred_s': deferred_s,
@@ -169,7 +198,7 @@ class ForeignHoldDeferrals:
         })
 
     def _log_ended(self, group_id: str, deferral: _Deferral, ended_at: float) -> None:
-        _log(logging.INFO, 'queue_foreign_hold_deferral_ended', {
+        _events.info('queue_foreign_hold_deferral_ended', {
             'group': group_id,
             **_holder_fields(deferral.holder),
             'deferred_s': ended_at - deferral.since,
@@ -179,10 +208,10 @@ class ForeignHoldDeferrals:
         try:
             return await asyncio.to_thread(self._require_gate().holder_of, group_id)
         except Exception as exc:
-            logger.warning('%s: %s', 'queue_foreign_hold_holder_unread', json.dumps(
-                {'group': group_id, 'error': f'{type(exc).__name__}: {exc}'}, sort_keys=True,
-            ))
+            _events.warning('queue_foreign_hold_holder_unread', {
+                'group': group_id, 'error': f'{type(exc).__name__}: {exc}',
+            })
             return None
 
     def _gate_failed(self, group_id: str, error: str) -> None:
-        _log(logging.WARNING, 'queue_foreign_hold_gate_failed', {'group': group_id, 'error': error})
+        _events.warning('queue_foreign_hold_gate_failed', {'group': group_id, 'error': error})
