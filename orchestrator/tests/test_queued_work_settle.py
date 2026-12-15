@@ -42,6 +42,7 @@ from orchestrator.queued_work_settle import (
     Settled,
     SettleEntry,
     SettleEntryState,
+    SettleVerdict,
     VerifyRed,
     answer_edges,
     built_on_start,
@@ -445,7 +446,7 @@ class TestTheWait:
         await settling.stop()
 
 
-async def _settle_to_the_end(scene: SettleScene, *, verify: list[bool] | None = None) -> tuple[object, Settling]:
+async def _settle_to_the_end(scene: SettleScene, *, verify: list[bool] | None = None) -> tuple[SettleVerdict, Settling]:
     settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify(list(verify or [])))
     await settling.start()
     assert settling.task is not None
@@ -650,7 +651,8 @@ class TestTheRestack:
 
         verdict, settling = await _settle_to_the_end(scene)
 
-        assert verdict == Requeued(RequeueCause.RESTACK_CONFLICT, verdict.detail)
+        assert isinstance(verdict, Requeued)
+        assert verdict.cause is RequeueCause.RESTACK_CONFLICT
         assert own_file('S') in verdict.detail
         assert await scene.tip(N) == n_tip
         assert (await scene.ledger.read(N_BRANCH)).base == scene.base

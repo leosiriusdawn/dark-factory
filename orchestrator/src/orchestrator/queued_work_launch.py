@@ -61,6 +61,7 @@ __all__ = [
     'QueuedWorkLaunch',
     'QueuedWorkStart',
     'QueuedWorkStartAbandoned',
+    'first_enqueued_at',
     'launch_for',
 ]
 
@@ -236,7 +237,7 @@ def _finite_epoch(stamp: object) -> float | None:
     return epoch if math.isfinite(epoch) else None
 
 
-def _first_enqueued_at(task_id: str, task: Mapping[str, Any] | None, now: float) -> float:
+def first_enqueued_at(task_id: str, task: Mapping[str, Any] | None, now: float) -> float:
     """When *task_id* first entered the merge queue, as TaskWorkflow._stamp_first_merge_enqueue stamps it; *now* when unknown.
 
     The ledger's ``merge_first_enqueued_at`` is read first, then the legacy
@@ -352,7 +353,7 @@ class QueuedWorkLaunch:
             base_edge = _base_edge(edge, tip)
             await self._require_settled(base_edge, worktrees.get(f'refs/heads/{self._prefix}{task}'))
             self._require_sealed(edge, (base_edge,))
-            tips.append(BaseTip(base_edge, _first_enqueued_at(task, await self._scheduler.get_task(task), now)))
+            tips.append(BaseTip(base_edge, first_enqueued_at(task, await self._scheduler.get_task(task), now)))
         return tuple(tips)
 
     def _require_sealed(self, edge: Edge, tips: tuple[BaseEdge, ...]) -> None:

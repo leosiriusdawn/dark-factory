@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -37,6 +38,7 @@ from orchestrator.branch_stack import (
     StackBaseLedger,
     StackBaseRead,
     StackRecordState,
+    restack_own_delta,
 )
 from orchestrator.event_store import EventType
 from orchestrator.landed_question import (
@@ -47,6 +49,9 @@ from orchestrator.landed_question import (
 )
 from orchestrator.lock_table import Edge
 from orchestrator.own_work_replay import ReplayOutcome, replay_own_work_onto_main
+from orchestrator.queued_work_launch import first_enqueued_at
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.stack_base_builder import BaseRefusal, BaseRefusalReason, BaseTip, build_base
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
@@ -61,6 +66,7 @@ __all__ = [
     'SETTLE_BLOCK_REASON_PREFIX',
     'Blocked',
     'QueuedWorkSettle',
+    'Requeued',
     'SettleVerdict',
     'Settled',
     'VerifyRed',
@@ -326,6 +332,10 @@ class SettleScheduler(Protocol):
 
     def keep_edges(self, task_id: str, kept: Collection[AttemptId]) -> tuple[Edge, ...]: ...
 
+    def note_uncounted_requeue(self, task_id: str) -> None: ...
+
+    async def get_task(self, task_id: str) -> dict | None: ...
+
 
 class SettleEvents(DispatchedRows, LandingRows, Protocol):
     def emit(self, event_type: EventType, *, task_id: str | None = ..., data: dict | None = ...) -> Any: ...
@@ -392,11 +402,31 @@ class Blocked:
     reason: str
 
 
-SettleVerdict = Settled | VerifyRed | Blocked
+@dataclass(frozen=True)
+class Requeued:
+    """The task returns to pending with its work and record, as a requeue that does not count (its *cause*)."""
+
+    cause: RequeueCause
+    detail: str
+
+
+SettleVerdict = Settled | VerifyRed | Blocked | Requeued
 
 
 #: The answers that let the task wait sealed: every edge live and in order.
 _IN_ORDER = frozenset({EdgeState.LIVE_IN_ORDER})
+#: The answers of an attempt that has not ended.
+_LIVE = frozenset({EdgeState.LIVE_WORKING, EdgeState.LIVE_IN_ORDER, EdgeState.LIVE_RESUBMITTED})
+
+
+def _needs_restack(answers: tuple[EdgeAnswer, ...]) -> bool:
+    """Nothing unknown or working, and a live edge was resubmitted on a new tip or a lock edge dropped out beside a live one."""
+    states = {answer.state for answer in answers}
+    if states & {EdgeState.UNKNOWN, EdgeState.LIVE_WORKING}:
+        return False
+    if EdgeState.LIVE_RESUBMITTED in states:
+        return True
+    return EdgeState.DROPPED_OUT in states and bool(states & _LIVE)
 #: The answers that leave something to wait for.
 _WAITING = frozenset({EdgeState.LIVE_WORKING, EdgeState.LIVE_IN_ORDER, EdgeState.LIVE_RESUBMITTED, EdgeState.UNKNOWN})
 
@@ -421,6 +451,7 @@ class QueuedWorkSettle:
         wait: WaitPort = wait_for_change_or_timeout,
         leave_pre_enqueue_window: Callable[[], None],
         monotonic: Callable[[], float],
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self._task_id = task_id
         self._entry = entry
@@ -440,6 +471,9 @@ class QueuedWorkSettle:
         self._announced_waiting = False
         self._left_window = False
         self._restacks = 0
+        self._cut: list[EdgeAnswer] = []
+        self._start: BuiltOnStart | None = None
+        self._wall_clock = wall_clock
 
     @property
     def _full_branch(self) -> str:
@@ -460,10 +494,11 @@ class QueuedWorkSettle:
         return attempt
 
     async def _ask(self, built_at: int) -> tuple[EdgeAnswer, ...]:
+        start = self._start or built_on_start(self._events, self._task_id, self._entry.base)
         return await answer_edges(
             self._entry,
             git_ops=self._git_ops,
-            start=built_on_start(self._events, self._task_id, self._entry.base),
+            start=start,
             landings=self._events,
             register=self._register,
             built_on=self._scheduler.built_on_of(self._task_id),
@@ -478,12 +513,73 @@ class QueuedWorkSettle:
             answers = await self._ask(built_at)
             if not any(answer.state in _WAITING for answer in answers):
                 return await self._onto_main(attempt, answers)
-            quiet = self._register.moment == moment
-            self._hold(attempt, answers)
-            if quiet:
-                # Only the settle's own move changed the register since it asked: that is no news.
+            if _needs_restack(answers):
+                restacked = await self._restack(attempt, answers)
+                if isinstance(restacked, int):
+                    built_at = restacked
+                    continue
+                if restacked is not None:
+                    return restacked
                 moment = self._register.moment
+            else:
+                quiet = self._register.moment == moment
+                self._hold(attempt, answers)
+                if quiet:
+                    # Only the settle's own move changed the register since it asked: that is no news.
+                    moment = self._register.moment
             await self._wait_once(moment)
+
+    async def _restack(
+        self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...],
+    ) -> int | SettleVerdict | None:
+        """PRD 5.6 step 2: build a fresh base from main and every live edge's current tip, replay the own commits onto it, verify.
+
+        Answers the register moment the task is now built on its edges at, a
+        verdict that ends the settle, or None for an unknown round (a git or
+        ledger fault: nothing moved, ask again).
+        """
+        self._register.work(attempt)
+        live = [answer for answer in answers if answer.state in _LIVE]
+        now = self._wall_clock()
+        tips = []
+        for answer in live:
+            tip = answer.tip or answer.edge.tip
+            task = await self._scheduler.get_task(answer.edge.task)
+            tips.append(BaseTip(BaseEdge(answer.edge.task, tip, answer.edge.kind), first_enqueued_at(answer.edge.task, task, now)))
+        await self._git_ops.commit(self._worktree, f'WIP of task {self._task_id} before its settle re-stacks it')
+        built = await build_base(self._run, self._git_ops.project_root, main=self._git_ops.config.main_branch, tips=tips)
+        if isinstance(built, BaseRefusal):
+            if built.reason is BaseRefusalReason.TIPS_DO_NOT_MERGE:
+                return self._requeue(f'the tips {self._full_branch} is built on no longer merge together: {built.detail}')
+            logger.warning('Task %s: the settle could not build a base (%s): %s', self._task_id, built.reason.value, built.detail)
+            return None
+        record = await self._ledger.read(self._full_branch)
+        if record.state is not StackRecordState.RECORDED or record.base is None:
+            logger.warning('Task %s: the settle could not read its stack-base record: %s', self._task_id, record.detail)
+            return None
+        result = await restack_own_delta(
+            self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
+            onto=built.commit, record=record, upstream=record.base,
+        )
+        if result.requeues:
+            return self._requeue(result.failure_message())
+        if result.blocks:
+            return Blocked(f'{SETTLE_BLOCK_REASON_PREFIX}: {result.failure_message()}')
+        self._restacks += 1
+        self._cut.extend(answer for answer in answers if answer.state is EdgeState.DROPPED_OUT)
+        self._entry = SettleEntry(SettleEntryState.STACKED, built.commit, built.edges)
+        self._start = BuiltOnStart(built.main, now)
+        self._scheduler.keep_edges(self._task_id, [answer.attempt for answer in live if answer.attempt is not None])
+        built_at = self._register.moment
+        if not await self._verify():
+            return VerifyRed(after_restack=True)
+        return built_at
+
+    def _requeue(self, detail: str) -> Requeued:
+        """The task returns to pending with its work and record, a requeue that does not count (noted toward the storm escape)."""
+        self._scheduler.note_uncounted_requeue(self._task_id)
+        logger.info('Task %s: the settle returns it to pending: %s', self._task_id, detail)
+        return Requeued(RequeueCause.RESTACK_CONFLICT, detail)
 
     def _hold(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> None:
         """Sealed only while every edge is live and in order (PRD 5.2); working otherwise."""
@@ -534,9 +630,10 @@ class QueuedWorkSettle:
                 f'{replay.outcome.value}: {replay.detail or ", ".join(replay.conflicted_paths)}',
             )
         self._scheduler.keep_edges(self._task_id, ())
-        verify_rerun = not all(answer.state is EdgeState.LANDED_AS_BUILT_ON for answer in answers)
+        edges = (*self._cut, *answers)
+        verify_rerun = not all(answer.state is EdgeState.LANDED_AS_BUILT_ON for answer in edges)
         settled = Settled(
-            edges=answers, restacks=self._restacks, waited_secs=self._waited_secs,
+            edges=edges, restacks=self._restacks, waited_secs=self._waited_secs,
             conflict_resolved=False, verify_rerun=verify_rerun,
         )
         self._events.emit(EventType.early_start_settled, task_id=self._task_id, data=settled.event_data())
