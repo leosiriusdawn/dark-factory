@@ -1,6 +1,6 @@
 ---
 name: team-xhigh
-description: "A /team seat pinned to xhigh reasoning effort, for the hardest reasoning — tricky concurrency, a proof-shaped argument, a root cause that survived a high-effort attempt. Only /team picks this type; pass `model` on the Agent call to choose the tier (the call's model wins over this definition, which sets none)."
+description: "A /team seat pinned to xhigh reasoning effort, for the hardest reasoning — tricky concurrency, a proof-shaped argument, a root cause that survived a high-effort attempt. Only /team, and the Workflow scripts that follow its §3 Dispatch, pick this type; pass `model` on the call to choose the tier (the call's model wins over this definition, which sets none)."
 effort: xhigh
 disallowedTools: Agent, ListAgents, Skill, Workflow, ReportFindings, ScheduleWakeup, mcp__t3-code, mcp__playwright
 ---

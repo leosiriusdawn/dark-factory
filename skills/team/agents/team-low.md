@@ -1,6 +1,6 @@
 ---
 name: team-low
-description: "A /team seat pinned to low reasoning effort, for mechanical, fully specified work — lookups, edits by a decided pattern, running commands. Only /team picks this type; pass `model` on the Agent call to choose the tier (the call's model wins over this definition, which sets none)."
+description: "A /team seat pinned to low reasoning effort, for mechanical, fully specified work — lookups, edits by a decided pattern, running commands. Only /team, and the Workflow scripts that follow its §3 Dispatch, pick this type; pass `model` on the call to choose the tier (the call's model wins over this definition, which sets none)."
 effort: low
 disallowedTools: Agent, ListAgents, Skill, Workflow, ReportFindings, ScheduleWakeup, mcp__t3-code, mcp__playwright
 ---

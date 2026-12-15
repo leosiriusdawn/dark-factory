@@ -1,6 +1,6 @@
 ---
 name: team-max
-description: "A /team seat pinned to max reasoning effort, for reasoning where a wrong answer costs far more than the tokens; reserve for one seat, not a tier. Only /team picks this type; pass `model` on the Agent call to choose the tier (the call's model wins over this definition, which sets none)."
+description: "A /team seat pinned to max reasoning effort, for reasoning where a wrong answer costs far more than the tokens; reserve for one seat, not a tier. Only /team, and the Workflow scripts that follow its §3 Dispatch, pick this type; pass `model` on the call to choose the tier (the call's model wins over this definition, which sets none)."
 effort: max
 disallowedTools: Agent, ListAgents, Skill, Workflow, ReportFindings, ScheduleWakeup, mcp__t3-code, mcp__playwright
 ---

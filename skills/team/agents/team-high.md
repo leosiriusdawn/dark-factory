@@ -1,6 +1,6 @@
 ---
 name: team-high
-description: "A /team seat pinned to high reasoning effort, for judgment-dense work — design, debugging, synthesis, adversarial verification of anything subtle. Only /team picks this type; pass `model` on the Agent call to choose the tier (the call's model wins over this definition, which sets none)."
+description: "A /team seat pinned to high reasoning effort, for judgment-dense work — design, debugging, synthesis, adversarial verification of anything subtle. Only /team, and the Workflow scripts that follow its §3 Dispatch, pick this type; pass `model` on the call to choose the tier (the call's model wins over this definition, which sets none)."
 effort: high
 disallowedTools: Agent, ListAgents, Skill, Workflow, ReportFindings, ScheduleWakeup, mcp__t3-code, mcp__playwright
 ---

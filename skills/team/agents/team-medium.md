@@ -1,6 +1,6 @@
 ---
 name: team-medium
-description: "A /team seat pinned to medium reasoning effort, for routine work — a scoped implementation, a standard review, checking one concrete claim against the code. Only /team picks this type; pass `model` on the Agent call to choose the tier (the call's model wins over this definition, which sets none)."
+description: "A /team seat pinned to medium reasoning effort, for routine work — a scoped implementation, a standard review, checking one concrete claim against the code. Only /team, and the Workflow scripts that follow its §3 Dispatch, pick this type; pass `model` on the call to choose the tier (the call's model wins over this definition, which sets none)."
 effort: medium
 disallowedTools: Agent, ListAgents, Skill, Workflow, ReportFindings, ScheduleWakeup, mcp__t3-code, mcp__playwright
 ---
