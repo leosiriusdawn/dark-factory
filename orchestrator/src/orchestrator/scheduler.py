@@ -2700,6 +2700,7 @@ class Scheduler:
         children: Mapping[str, Any] | None = None,
         superseded_by: Sequence[int] | None = None,
         co_cancelled: Sequence[int] | None = None,
+        cancel_reason: Mapping[str, Any] | None = None,
     ) -> None:
         """Update task status via fused-memory.
 
@@ -2755,6 +2756,7 @@ class Scheduler:
         ``cancel_call_timeout`` of the map and co-cancel sizes, since the gate
         writes every child before the parent. A ``cancel_children_*`` refusal
         raises ``CancelChildrenRejection``, carrying the payload and its rows.
+        ``cancel_reason`` (task 8264) is the cancel's own reason, sent only when given.
         """
         status = TaskStatus(status)
         arguments: dict = {
@@ -2776,6 +2778,8 @@ class Scheduler:
             arguments['superseded_by'] = list(superseded_by)
         if co_cancelled is not None:
             arguments['co_cancelled'] = list(co_cancelled)
+        if cancel_reason is not None:
+            arguments['cancel_reason'] = dict(cancel_reason)
         attempt_timeout = cancel_call_timeout(len(children or {}) + len(co_cancelled or ()))
 
         # C3.2 (task 1620, β Pair E): action-teardown suppression guard.

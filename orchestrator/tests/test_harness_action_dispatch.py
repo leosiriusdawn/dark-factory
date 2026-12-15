@@ -46,6 +46,8 @@ from orchestrator.scheduler import CancelChildrenRejection, SetTaskStatusRejecte
 pytestmark = pytest.mark.medium
 
 _ABANDON_MOOT = {'kind': 'moot', 'note': ABANDON_REASON_NOTE}
+_MOOT = {'cancel_reason': _ABANDON_MOOT}
+_SUPERSEDED = {'cancel_reason': {'kind': 'superseded_by'}}
 
 # ---------------------------------------------------------------------------
 # Fixture — same pattern as test_cascade_unblock.py
@@ -747,7 +749,7 @@ class TestTeardownKillSequence:
         """Set up harness for kill-sequence tests: live workflow initially active."""
         call_log: list[str] = []
 
-        async def fake_set_status(tid, status):
+        async def fake_set_status(tid, status, **_cancel_kwargs):
             call_log.append(f'set_status:{tid}:{status}')
 
         def fake_cancel(tid):
@@ -1025,7 +1027,7 @@ class TestTeardownStampClear:
         stamped_at_cancel: dict[str, bool] = {}
         call_log: list[str] = []
 
-        async def fake_set_status(tid: str, status: str) -> None:
+        async def fake_set_status(tid: str, status: str, **_cancel_kwargs: object) -> None:
             call_log.append(f'set_status:{tid}:{status}')
 
         def fake_cancel(tid: str) -> None:
@@ -1417,7 +1419,7 @@ class TestRestartClearsMergeRetryPending:
             'abandon must make no stamp-clearing write'
         )
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            'task-1', 'cancelled', cancel_reason=_ABANDON_MOOT,
+            'task-1', 'cancelled',
         )
 
     async def test_restart_reclears_a_stamp_resurrected_during_the_kill_window(
@@ -1893,8 +1895,8 @@ class TestAbandonCascadeOrder:
         rig.abandon(head, children={_C2: _KEEP, _D1: _KEEP}, superseded_by=[30])
         await rig.drain()
 
-        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'superseded_by': [30]}
-        assert rig.cancel_args(_Q) == {'children': {_D1: _KEEP}, 'superseded_by': [30]}
+        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'superseded_by': [30], **_SUPERSEDED}
+        assert rig.cancel_args(_Q) == {'children': {_D1: _KEEP}, 'superseded_by': [30], **_SUPERSEDED}
 
     async def test_a_member_that_is_a_child_is_cancelled_first_and_co_cancelled(
         self, harness: Harness, tmp_path: Path,
@@ -1908,8 +1910,8 @@ class TestAbandonCascadeOrder:
         await rig.drain()
 
         assert rig.order == [_C1, _P]
-        assert rig.cancel_args(_C1) == {}
-        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'co_cancelled': [int(_C1)]}
+        assert rig.cancel_args(_C1) == _MOOT
+        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'co_cancelled': [int(_C1)], **_MOOT}
         assert rig.queue.get_pending() == []
 
     async def test_two_levels_cancel_grandchild_child_parent(
@@ -1924,8 +1926,8 @@ class TestAbandonCascadeOrder:
         await rig.drain()
 
         assert rig.order == [_G1, _C1, _P]
-        assert rig.cancel_args(_C1) == {'co_cancelled': [int(_G1)]}
-        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+        assert rig.cancel_args(_C1) == {'co_cancelled': [int(_G1)], **_MOOT}
+        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)], **_MOOT}
 
     async def test_a_head_that_depends_on_a_member_is_cancelled_first(
         self, harness: Harness, tmp_path: Path,
@@ -1937,7 +1939,7 @@ class TestAbandonCascadeOrder:
         await rig.drain()
 
         assert rig.order == [_P, _M]
-        assert rig.cancel_args(_M) == {'co_cancelled': [int(_P)]}
+        assert rig.cancel_args(_M) == {'co_cancelled': [int(_P)], **_MOOT}
 
     async def test_a_member_whose_arm_never_fires_is_still_cancelled_first(
         self, harness: Harness, tmp_path: Path,
@@ -1955,7 +1957,7 @@ class TestAbandonCascadeOrder:
         await rig.drain()
 
         assert rig.order == [_C1, _P]
-        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)], **_MOOT}
 
     async def test_an_eval_lane_member_names_no_task_to_cancel(
         self, harness: Harness, tmp_path: Path,
@@ -1969,7 +1971,7 @@ class TestAbandonCascadeOrder:
         assert rig.order == [_P]
         read = [call.args[0] for call in rig.get_cancel_children.await_args_list]
         assert int(_C1) not in read
-        assert rig.cancel_args(_P) == {}
+        assert rig.cancel_args(_P) == _MOOT
 
 
 @virtual_clock_test
@@ -1989,4 +1991,4 @@ async def test_a_member_cancel_past_its_bound_does_not_hold_the_parent(
 
     assert asyncio.get_running_loop().time() >= bound
     assert rig.order == [_C1, _P]
-    assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+    assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)], **_MOOT}

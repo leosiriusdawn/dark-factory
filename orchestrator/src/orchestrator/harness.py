@@ -599,6 +599,18 @@ _STRANDED_MERGE_RESUBMIT_GRACE_S: float = MERGE_REQUEST_RESUBMIT_GRACE_S
 # excluded by that re-check and left alone).
 _AUTO_EVAL_SUPERSEDE_SAFE_STATUSES: frozenset[str] = frozenset({'pending'})
 
+# Every auto-eval cancel says why (task 8264; docs/task-authoring.md §9).
+_AUTO_EVAL_FLIP_FAILED_NOTE = 'auto-eval redo cancelled: its deferred -> pending flip failed'
+_AUTO_EVAL_UNNAMED_SUPERSEDER_NOTE = 'auto-eval redo superseded by a newer redo'
+
+
+def _auto_eval_supersede_reason(new_task_id: str) -> dict[str, Any]:
+    """The cancel arguments naming the new redo as each prior redo's superseder; a
+    non-decimal id cannot be a superseded_by entry, so it is recorded as moot instead."""
+    if new_task_id.isdecimal():
+        return {'cancel_reason': {'kind': 'superseded_by'}, 'superseded_by': [int(new_task_id)]}
+    return {'cancel_reason': {'kind': 'moot', 'note': _AUTO_EVAL_UNNAMED_SUPERSEDER_NOTE}}
+
 # Grace period added to the watcher rotation timeout on top of
 # watcher_rotation_hours*3600.  Gives the agent time to emit its digest and
 # exit cleanly before the supervisor kills it with a SIGTERM timeout.
@@ -11683,7 +11695,10 @@ class Harness:
             # with the next trigger for this original on candidate key. Either
             # way, cancel the redo.
             try:
-                await self.scheduler.set_task_status(new_task_id, TaskStatus.CANCELLED)
+                await self.scheduler.set_task_status(
+                    new_task_id, TaskStatus.CANCELLED,
+                    cancel_reason={'kind': 'moot', 'note': _AUTO_EVAL_FLIP_FAILED_NOTE},
+                )
                 disposition = 'redo cancelled'
             except Exception as cancel_exc:
                 disposition = (
@@ -11752,6 +11767,7 @@ class Harness:
         cancellable_redo_ids = await self._filter_cancellable_redos(
             prior_redo_ids,
         )
+        supersede_reason = _auto_eval_supersede_reason(str(new_task_id))
         for stale_id in cancellable_redo_ids:
             try:
                 await self.scheduler.dispatch_tool(
@@ -11760,6 +11776,7 @@ class Harness:
                         'project_root': str(self.config.project_root),
                         'id': stale_id,
                         'status': 'cancelled',
+                        **supersede_reason,
                     },
                     timeout=15,
                 )
@@ -17882,7 +17899,8 @@ class Harness:
         try:
             try:
                 await self.scheduler.set_task_status(
-                    task_id, status, **(cancel.kwargs() if cancel else {}),
+                    task_id, status,
+                    **(cancel.kwargs() if cancel and status == TaskStatus.CANCELLED else {}),
                 )
             except CancelChildrenRejection as refusal:
                 logger.warning(
