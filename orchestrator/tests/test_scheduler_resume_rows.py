@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from _task_store_session import AppliedWritesTaskStoreSession
 from escalation.queue import EscalationQueue
 
@@ -97,17 +99,17 @@ class _Rig(NamedTuple):
         return assignment.task_id if assignment is not None else None
 
 
-def _rig(tmp_path: Path, rows: list[dict]) -> _Rig:
+def _rig(schedulers: Schedulers, tmp_path: Path, rows: list[dict]) -> _Rig:
     config = OrchestratorConfig(project_root=tmp_path, max_per_module=1, lock_depth=_LOCK_DEPTH)
     config.psi_admission = PsiAdmissionConfig(enabled=False)
     session = AppliedWritesTaskStoreSession(rows)
     db = tmp_path / 'resume_record.db'
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config, event_store=EventStore(tmp_path / 'runs.db', 'run-resume-rows'),
         override_store=OverrideStore(tmp_path / 'overrides.db'), mcp_session=session,
         state_snapshot_path=tmp_path / 'scheduler_state.json',
         resume_record=ResumeRecord(db, lock_depth=_LOCK_DEPTH),
-    )
+    ))
     scheduler.finish_startup()
     return _Rig(scheduler, session, db)
 
@@ -126,8 +128,8 @@ def _reopen_when_reread(rig: _Rig, task_id: str, dependency: str) -> list[bool]:
 
 
 class TestAWorkflowsHoldHasARowOfItsKeys:
-    async def test_a_dispatch_writes_its_held_keys(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('10')])
+    async def test_a_dispatch_writes_its_held_keys(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('10')])
 
         assert await rig.start() == '10'
 
@@ -137,9 +139,9 @@ class TestAWorkflowsHoldHasARowOfItsKeys:
         assert row.lock_depth == _LOCK_DEPTH
 
     async def test_a_plan_refinement_swapping_a_file_leaves_the_refined_keys(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [_row('10')])
+        rig = _rig(schedulers, tmp_path, [_row('10')])
         assert await rig.start() == '10'
         refined = rig.keys('10', ['lib/other.py'])
 
@@ -151,8 +153,8 @@ class TestAWorkflowsHoldHasARowOfItsKeys:
         assert result.applied
         assert rig.rows() == {'10': refined}
 
-    async def test_an_implement_phase_widening_adds_the_new_key(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('10')])
+    async def test_an_implement_phase_widening_adds_the_new_key(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('10')])
         assert await rig.start() == '10'
         widened = rig.keys('10', ['lib/new.py'])
 
@@ -163,8 +165,8 @@ class TestAWorkflowsHoldHasARowOfItsKeys:
         assert acquisition.acquired == tuple(sorted(widened))
         assert rig.rows() == {'10': rig.keys('10') | widened}
 
-    async def test_a_release_removes_the_row(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('10')])
+    async def test_a_release_removes_the_row(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('10')])
         assert await rig.start() == '10'
         assert rig.rows() == {'10': rig.keys('10')}
 
@@ -173,9 +175,9 @@ class TestAWorkflowsHoldHasARowOfItsKeys:
         assert rig.rows() == {}
 
     async def test_a_claim_refused_at_the_store_re_read_leaves_no_row(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [
+        rig = _rig(schedulers, tmp_path, [
             _row('90', dependencies=['5']), _row('91'), _row('5', status='done'),
         ])
         reopened = _reopen_when_reread(rig, '90', '5')
@@ -185,8 +187,8 @@ class TestAWorkflowsHoldHasARowOfItsKeys:
         assert reopened == [True]
         assert rig.rows() == {'91': rig.keys('91')}
 
-    async def test_a_release_while_shutting_down_keeps_the_row(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('10')])
+    async def test_a_release_while_shutting_down_keeps_the_row(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('10')])
         assert await rig.start() == '10'
         held = rig.held()['10']
 
@@ -199,9 +201,9 @@ class TestAWorkflowsHoldHasARowOfItsKeys:
 
 class TestARestoredHoldNoWorkflowContinuesHasNoRow:
     async def test_restored_holds_of_the_rejoin_kinds_remove_the_old_row(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [])
+        rig = _rig(schedulers, tmp_path, [])
         rig.seed_old_row('90')
         rig.seed_old_row('91')
 
@@ -213,9 +215,9 @@ class TestARestoredHoldNoWorkflowContinuesHasNoRow:
         assert rig.rows() == {}
 
     async def test_a_rejoin_hold_taken_while_shutting_down_has_no_row(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [])
+        rig = _rig(schedulers, tmp_path, [])
         rig.seed_old_row('91')
         rig.scheduler.note_shutting_down()
 
@@ -224,9 +226,9 @@ class TestARestoredHoldNoWorkflowContinuesHasNoRow:
         assert rig.rows() == {}
 
     async def test_a_confirmed_claim_over_a_rejoin_hold_has_a_row_and_a_put_back_removes_it(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [_row('90')])
+        rig = _rig(schedulers, tmp_path, [_row('90')])
         restored = rig.rejoin_hold('90')
 
         assignment = await rig.assignment()
@@ -240,9 +242,9 @@ class TestARestoredHoldNoWorkflowContinuesHasNoRow:
         assert rig.scheduler.lock_table.held_modules('90') == restored
 
     async def test_a_claim_over_a_rejoin_hold_refused_at_the_re_read_leaves_no_row(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [_row('90', dependencies=['5']), _row('5', status='done')])
+        rig = _rig(schedulers, tmp_path, [_row('90', dependencies=['5']), _row('5', status='done')])
         restored = rig.rejoin_hold('90')
         reopened = _reopen_when_reread(rig, '90', '5')
 
@@ -253,9 +255,9 @@ class TestARestoredHoldNoWorkflowContinuesHasNoRow:
         assert rig.scheduler.lock_table.held_modules('90') == restored
 
     async def test_a_rejoin_hold_released_while_shutting_down_leaves_no_row(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [])
+        rig = _rig(schedulers, tmp_path, [])
         rig.rejoin_hold('90')
         rig.scheduler.note_shutting_down()
 
@@ -265,9 +267,10 @@ class TestARestoredHoldNoWorkflowContinuesHasNoRow:
 
 
 async def test_at_a_quiet_moment_the_rows_are_the_held_keys_of_every_workflow(
+    schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
-    rig = _rig(tmp_path, [_row('10'), _row('11')])
+    rig = _rig(schedulers, tmp_path, [_row('10'), _row('11')])
     assert await rig.start() == '10'
     assert await rig.start() == '11'
     refinement = await rig.scheduler.handle_blast_radius_expansion(
@@ -285,9 +288,10 @@ async def test_at_a_quiet_moment_the_rows_are_the_held_keys_of_every_workflow(
 
 
 async def test_a_failing_record_never_fails_a_lock_change(
+    schedulers: Schedulers,
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    rig = _rig(tmp_path, [_row('10')])
+    rig = _rig(schedulers, tmp_path, [_row('10')])
     rig.db.chmod(0o444)
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
@@ -302,9 +306,10 @@ async def test_a_failing_record_never_fails_a_lock_change(
 
 
 async def test_a_record_that_keeps_failing_files_one_l1_until_a_write_lands(
+    schedulers: Schedulers,
     tmp_path: Path,
 ) -> None:
-    rig = _rig(tmp_path, [_row('10')])
+    rig = _rig(schedulers, tmp_path, [_row('10')])
     queue = EscalationQueue(tmp_path / 'esc')
     rig.scheduler.escalation_queue = queue
     rig.db.chmod(0o444)
@@ -329,8 +334,8 @@ async def test_a_record_that_keeps_failing_files_one_l1_until_a_write_lands(
 
 
 @pytest.mark.defect('review:13855:1e3454d32864')
-async def test_a_release_while_shutting_down_leaves_the_fault_l1_open(tmp_path: Path) -> None:
-    rig = _rig(tmp_path, [_row('10')])
+async def test_a_release_while_shutting_down_leaves_the_fault_l1_open(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(schedulers, tmp_path, [_row('10')])
     queue = EscalationQueue(tmp_path / 'esc')
     rig.scheduler.escalation_queue = queue
     rig.db.chmod(0o444)
