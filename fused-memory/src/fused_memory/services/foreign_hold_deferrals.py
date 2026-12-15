@@ -179,9 +179,9 @@ class ForeignHoldDeferrals:
         try:
             return await asyncio.to_thread(self._require_gate().holder_of, group_id)
         except Exception as exc:
-            _log(logging.WARNING, 'queue_foreign_hold_holder_unread', {
-                'group': group_id, 'error': f'{type(exc).__name__}: {exc}',
-            })
+            logger.warning('%s: %s', 'queue_foreign_hold_holder_unread', json.dumps(
+                {'group': group_id, 'error': f'{type(exc).__name__}: {exc}'}, sort_keys=True,
+            ))
             return None
 
     def _gate_failed(self, group_id: str, error: str) -> None:
