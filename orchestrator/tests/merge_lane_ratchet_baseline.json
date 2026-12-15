@@ -109,7 +109,7 @@
     "complete": true
   },
   "files": {
-    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1593, "function_local_imports": 4, "lines": 17902, "prose_lines": 9928, "reexport_names": 1},
+    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1595, "function_local_imports": 4, "lines": 17912, "prose_lines": 9930, "reexport_names": 1},
     "orchestrator/src/orchestrator/lane_lifecycle.py": {"cognitive": 58, "function_local_imports": 1, "lines": 870, "prose_lines": 361, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/__init__.py": {"cognitive": 1, "function_local_imports": 0, "lines": 228, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/batch_rule.py": {"cognitive": 36, "function_local_imports": 0, "lines": 416, "prose_lines": 52, "reexport_names": 0},
@@ -182,7 +182,7 @@
     "orchestrator/src/orchestrator/merge_lane/worker.py": {"cognitive": 1554, "function_local_imports": 0, "lines": 16595, "prose_lines": 8121, "reexport_names": 0},
     "orchestrator/src/orchestrator/offline_lane.py": {"cognitive": 34, "function_local_imports": 0, "lines": 419, "prose_lines": 183, "reexport_names": 0},
     "orchestrator/src/orchestrator/recover_main.py": {"cognitive": 3, "function_local_imports": 0, "lines": 79, "prose_lines": 25, "reexport_names": 0},
-    "orchestrator/src/orchestrator/warm_lane_pool.py": {"cognitive": 74, "function_local_imports": 0, "lines": 938, "prose_lines": 494, "reexport_names": 0},
+    "orchestrator/src/orchestrator/warm_lane_pool.py": {"cognitive": 74, "function_local_imports": 0, "lines": 940, "prose_lines": 496, "reexport_names": 0},
     "orchestrator/tests/_merge_queue_harness.py": {"cognitive": 12, "function_local_imports": 0, "lines": 149, "prose_lines": 55, "reexport_names": 0},
     "orchestrator/tests/conftest.py": {"cognitive": 63, "function_local_imports": 10, "lines": 1419, "prose_lines": 778, "reexport_names": 2}
   },
@@ -214,6 +214,7 @@
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_confirm_stack_base": 1,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_conflicted_paths_or_none": 2,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_create_merge_worktree": 4,
+    "orchestrator/src/orchestrator/git_ops.py::GitOps::_create_once_resumes_branch": 1,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_create_or_reset_persistent_worktree": 2,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_create_persistent_worktree": 2,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_create_recovery_branch_from_park_ref": 1,
@@ -290,7 +291,7 @@
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_reuse_warm_lane": 6,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_reused_branch_record": 3,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_rev_parse_tree": 3,
-    "orchestrator/src/orchestrator/git_ops.py::GitOps::_route_acquired_lane": 72,
+    "orchestrator/src/orchestrator/git_ops.py::GitOps::_route_acquired_lane": 73,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_no_ff_merge": 1,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_warm_lane_audit": 6,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_run_warm_lane_disk_guard": 3,

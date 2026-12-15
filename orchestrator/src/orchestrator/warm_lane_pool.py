@@ -374,8 +374,8 @@ class WarmLanePool:
         warm-lane-exhaustion-hardening W2b I1 / boundary row 1). The REUSE
         branch does NOT re-write: the record is already ``ASSIGNED:branch_name``
         (``note_assigned`` would no-op anyway). Its ``updated_at`` reuse stamp
-        lives in ``refresh_assignment``, called once GitOps has decided the
-        REUSE route. ``title``/``branch`` are
+        lives in ``refresh_assignment``, called once GitOps holds the lane's
+        lock. ``title``/``branch`` are
         carry-forward hints threaded from GitOps so the durable record keeps
         its task_id/title/branch (used by the GitOps acquire consolidation).
 
@@ -713,11 +713,13 @@ class WarmLanePool:
         self._note_assigned_durable(task_id, matched)
 
     def refresh_assignment(self, task_id: str, lane: Path) -> None:
-        """Restamp the durable record's ``updated_at`` for a REUSE dispatch.
+        """Restamp the durable record's ``updated_at`` for a same-task re-dispatch.
 
-        Called only by ``GitOps._acquire_warm_lane_impl``'s REUSE route. The
+        Called only by ``GitOps._route_acquired_lane``, once for every map hit
+        (``acquire_for`` reused the task's lane), whichever route then
+        provisions the lane: the task keeps its lane on all of them. The
         record's ``updated_at`` is warm-lane-gc.sh's record-gate age clock, so
-        stamping each reuse makes that clock measure activity, not first
+        stamping each re-dispatch makes that clock measure activity, not first
         assignment. ``restore_assignment`` deliberately never calls it.
 
         Leaves the in-memory cache untouched; no-op when unwired. A refusal

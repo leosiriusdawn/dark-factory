@@ -8598,6 +8598,11 @@ class GitOps:
         # routing decision below and consumed by _note_assigned_via_route at
         # every success return (never on a path that faults).
         route: AcquireRoute | None = None
+        if reused:
+            # A map hit keeps this task's lane on every route below, so it is
+            # a re-dispatch: the GC record gate's activity stamp (see
+            # WarmLanePool.refresh_assignment).
+            self.warm_lane_pool.refresh_assignment(branch_name, lane)
 
         try:
             # ── Orphaned-lane reuse guard (task 2097) ───────────────────────
@@ -8640,11 +8645,6 @@ class GitOps:
             # nonzero exit, `_repair_orphaned_reuse_lane` already returned
             # True above and this demote never runs at all.
             _orphan_confirmed_unregistered = False
-            # Create-once's γ reattach test (below): a leftover task/<id>
-            # branch is resumed when it carries commits beyond main, and a
-            # lane demoted from this task's own REUSE resumes its own branch
-            # whenever that branch exists — never re-creating it with -b.
-            resumes_branch = self._orphan_has_commits
             # route=REUSE_REPAIR (W11 eta): distinguishes the repaired-in-
             # place route from plain REUSE below — set only when the lane
             # WAS unregistered and `_repair_orphaned_reuse_lane` restored its
@@ -8656,7 +8656,6 @@ class GitOps:
                 else:
                     reused = False
                     _orphan_confirmed_unregistered = True
-                    resumes_branch = self._branch_exists
             # else: not reused, already registered, or repair restored the
             # registration in place — proceed (possibly still reused) below.
 
@@ -8679,8 +8678,6 @@ class GitOps:
                 # .task/plan.json is preserved; WIP is committed + rebased.
                 if route is None:
                     route = AcquireRoute.REUSE
-                # Dispatch-activity stamp for the GC record gate; see WarmLanePool.refresh_assignment.
-                self.warm_lane_pool.refresh_assignment(branch_name, lane)
                 info = await self._reuse_warm_lane(lane, full_branch, stack_on=stack_on)
                 self._note_assigned_via_route(
                     info.path, route, branch_name, expected_title, full_branch,
@@ -8771,16 +8768,15 @@ class GitOps:
                 await self._clear_foreign_meta_root(lane)
 
                 # ── γ reattach guard (create-once site) ──────────────────────
-                # When `resumes_branch` (chosen above) says task/<id> is to be
-                # resumed, attach the worktree to it (no -b) rather than letting
-                # the -b create collide ('branch already exists').  Route
-                # through _reuse_warm_lane after seeding — the REUSE tail
-                # (commit-WIP → rebase_onto_main → re-provision), NOT the
-                # shared create tail (gitignore/scrub/merge-base below).
-                #
-                # _orphan_has_commits wraps _branch_exists +
-                # _branch_has_commits_beyond_main (fail-safe True on git error).
-                if await resumes_branch(full_branch):
+                # When task/<id> is to be resumed, attach the worktree to it
+                # (no -b) rather than letting the -b create collide ('branch
+                # already exists').  Route through _reuse_warm_lane after
+                # seeding — the REUSE tail (commit-WIP → rebase_onto_main →
+                # re-provision), NOT the shared create tail
+                # (gitignore/scrub/merge-base below).
+                if await self._create_once_resumes_branch(
+                    full_branch, own_demoted=_orphan_confirmed_unregistered,
+                ):
                     logger.info(
                         'acquire_warm_lane: reattach (create-once site) — %s '
                         'survives (demoted from this task\'s own reuse: %s); '
@@ -10299,6 +10295,20 @@ class GitOps:
             cwd=self.project_root,
         )
         return rc == 0
+
+    async def _create_once_resumes_branch(
+        self, full_branch: str, *, own_demoted: bool,
+    ) -> bool:
+        """Whether create-once's γ guard reattaches *full_branch* instead of ``-b``.
+
+        A lane demoted from this task's own REUSE (*own_demoted*) resumes its
+        own branch whenever it exists, never re-creating it.  Any other
+        create-once acquisition resumes a leftover branch only when it carries
+        commits beyond main (:meth:`_orphan_has_commits`).
+        """
+        if own_demoted:
+            return await self._branch_exists(full_branch)
+        return await self._orphan_has_commits(full_branch)
 
     async def _orphan_has_commits(self, full_branch: str) -> bool:
         """Whether *full_branch* exists AND carries commits beyond main.

@@ -770,8 +770,8 @@ class LaneLifecycle:
         """Restamp ``updated_at`` on a record *task_id* already holds.
 
         ``updated_at`` is the activity clock warm-lane-gc.sh's record gate
-        reads (``--max-record-age-days``). This is the REUSE-dispatch stamp,
-        called only via ``WarmLanePool.refresh_assignment``. It is not a
+        reads (``--max-record-age-days``). This is the same-task re-dispatch
+        stamp, called only via ``WarmLanePool.refresh_assignment``. It is not a
         transition: every other field is carried unchanged. A record that is
         absent, unreadable, held by another task or in any other state raises
         ``IllegalLaneTransition`` and is left untouched.
