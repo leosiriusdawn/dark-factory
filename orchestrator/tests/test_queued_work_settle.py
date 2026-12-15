@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -28,13 +28,17 @@ from _queued_work_settle_rig import (
 )
 from _stacked_repo import commit_files, git
 
+from orchestrator import queued_work_settle
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import BaseEdge, StackBaseLedger, StackRecordState
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
 from orchestrator.lock_table import EdgeKind
+from orchestrator.own_work_replay import OwnWorkReplay, ReplayOutcome
 from orchestrator.queued_work_settle import (
+    SETTLE_BLOCK_REASON_PREFIX,
+    Blocked,
     EdgeAnswer,
     EdgeState,
     QueuedWorkSettle,
@@ -49,6 +53,7 @@ from orchestrator.queued_work_settle import (
     built_on_start,
     read_settle_entry,
 )
+from orchestrator.ref_ledger import GitRunner
 from orchestrator.requeue_cause import RequeueCause
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
@@ -758,3 +763,112 @@ class TestADependencyThatDropsOut:
         assert isinstance(verdict, Settled)
         assert _returned_rows(scene) == []
         assert settling.verify.calls == 1
+
+
+_S_FILE = own_file('S')
+
+
+async def _conflict_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, commits: int = 1) -> SettleScene:
+    """N's own commits rewrite S's file; S's work landed changed and its attempt ended, so the replay onto main conflicts."""
+    scene = await build_settle_scene(tmp_path, monkeypatch)
+    for n in range(commits):
+        await commit_files(scene.n_worktree, {_S_FILE: f'N edits S {n}\n'}, f'N: edit S {n}')
+    await scene.land_changed('S')
+    scene.end('S')
+    return scene
+
+
+async def _settle_with(scene: SettleScene, merger: ScriptedMerger, *, verify: list[bool] | None = None) -> tuple[SettleVerdict, Settling]:
+    settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify(list(verify or [])), merger=merger)
+    await settling.start()
+    assert settling.task is not None
+    return await asyncio.wait_for(settling.task, timeout=120), settling
+
+
+class TestThePausedReplay:
+    async def test_the_merger_resolves_the_paused_replay_and_the_settle_completes_it(self, tmp_path, monkeypatch):
+        scene = await _conflict_scene(tmp_path, monkeypatch)
+        merger = ScriptedMerger(resolution='resolved\n')
+
+        verdict, settling = await _settle_with(scene, merger)
+
+        assert isinstance(verdict, Settled)
+        assert verdict.conflict_resolved
+        assert [paused.conflicted_paths for paused in merger.calls] == [(_S_FILE,)]
+        assert merger.calls[0].worktree == scene.n_worktree
+        assert settling.verify.calls == 1
+        assert (scene.n_worktree / _S_FILE).read_text() == 'resolved\n'
+        assert await _starts_at_main(scene)
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        [row] = _settled_rows(scene)
+        assert row['conflict_resolved'] is True
+
+    async def test_a_second_paused_commit_goes_back_to_the_merger(self, tmp_path, monkeypatch):
+        scene = await _conflict_scene(tmp_path, monkeypatch, commits=2)
+        merger = ScriptedMerger(resolution='resolved\n')
+
+        verdict, _ = await _settle_with(scene, merger)
+
+        assert isinstance(verdict, Settled)
+        assert len(merger.calls) == 2
+
+    async def test_more_pauses_than_the_merge_retries_abort_and_block(self, tmp_path, monkeypatch):
+        scene = await _conflict_scene(tmp_path, monkeypatch, commits=2)
+        monkeypatch.setattr(scene.config, 'max_merge_retries', 1)
+        n_tip = await scene.tip(N)
+        merger = ScriptedMerger(resolution='resolved\n')
+
+        verdict, _ = await _settle_with(scene, merger)
+
+        assert isinstance(verdict, Blocked)
+        assert _S_FILE in verdict.reason
+        assert len(merger.calls) == 1
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).base == scene.base
+
+    async def test_a_declining_merger_aborts_the_replay_and_blocks_naming_the_conflict(self, tmp_path, monkeypatch):
+        scene = await _conflict_scene(tmp_path, monkeypatch)
+        n_tip = await scene.tip(N)
+
+        verdict, settling = await _settle_with(scene, ScriptedMerger())
+
+        assert isinstance(verdict, Blocked)
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert _S_FILE in verdict.reason
+        assert 'the merger declined' in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await git(scene.n_worktree, 'rev-parse', 'HEAD')).strip() == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).base == scene.base
+        assert settling.verify.calls == 0
+        assert _settled_rows(scene) == []
+
+    async def test_a_continue_that_fails_its_check_blocks_with_its_detail(self, tmp_path, monkeypatch):
+        scene = await _conflict_scene(tmp_path, monkeypatch)
+        real = queued_work_settle.continue_own_work_replay
+
+        async def failing_check(run: GitRunner, paused: OwnWorkReplay, *, ledger: StackBaseLedger) -> OwnWorkReplay:
+            done = await real(run, paused, ledger=ledger)
+            return replace(done, outcome=ReplayOutcome.CHECK_FAILED, new_tip=None, detail='injected check failure')
+
+        monkeypatch.setattr(queued_work_settle, 'continue_own_work_replay', failing_check)
+
+        verdict, _ = await _settle_with(scene, ScriptedMerger(resolution='resolved\n'))
+
+        assert isinstance(verdict, Blocked)
+        assert 'injected check failure' in verdict.reason
+
+    async def test_an_abort_that_fails_blocks_with_its_detail(self, tmp_path, monkeypatch):
+        scene = await _conflict_scene(tmp_path, monkeypatch)
+        real = queued_work_settle.abort_own_work_replay
+
+        async def failing_abort(run: GitRunner, paused: OwnWorkReplay) -> OwnWorkReplay:
+            aborted = await real(run, paused)
+            return replace(aborted, outcome=ReplayOutcome.ABORT_FAILED, detail='injected abort failure')
+
+        monkeypatch.setattr(queued_work_settle, 'abort_own_work_replay', failing_abort)
+
+        verdict, _ = await _settle_with(scene, ScriptedMerger())
+
+        assert isinstance(verdict, Blocked)
+        assert 'injected abort failure' in verdict.reason
+        assert _S_FILE in verdict.reason

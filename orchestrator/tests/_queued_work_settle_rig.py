@@ -33,9 +33,11 @@ from orchestrator.attempt_register import AttemptId, AttemptRegister
 from orchestrator.branch_stack import BaseEdge, StackBaseLedger, StackTarget
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.config import EarlyStartConfig, OrchestratorConfig
+from orchestrator.dispatch_base import MergerDisposition
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.lock_table import EdgeKind
+from orchestrator.own_work_replay import OwnWorkReplay
 from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 
 N = 'N'
@@ -116,16 +118,16 @@ class ScriptedMerger:
     """The settle's merger port: resolves a paused replay by writing *resolution* to each conflicted path and staging it, or declines."""
 
     resolution: str | None = None
-    calls: list[tuple[Path, tuple[str, ...]]] = field(default_factory=list)
+    calls: list[OwnWorkReplay] = field(default_factory=list)
 
-    async def __call__(self, worktree: Path, conflicted: tuple[str, ...]) -> bool:
-        self.calls.append((worktree, conflicted))
+    async def __call__(self, paused: OwnWorkReplay) -> MergerDisposition:
+        self.calls.append(paused)
         if self.resolution is None:
-            return False
-        for path in conflicted:
-            (worktree / path).write_text(self.resolution)
-        await git(worktree, 'add', '--', *conflicted)
-        return True
+            return MergerDisposition(resolved=False, reason='the merger declined')
+        for path in paused.conflicted_paths:
+            (paused.worktree / path).write_text(self.resolution)
+        await git(paused.worktree, 'add', '--', *paused.conflicted_paths)
+        return MergerDisposition(resolved=True, reason='resolved')
 
 
 @dataclass
