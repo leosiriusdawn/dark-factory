@@ -3,8 +3,8 @@
 Which phase moves open which shadow shapes, which candidate roles a shape
 admits, and whether one cell opens.
 
-Sampling is a pure function of (task_id, candidate, shape, stratum, seed, rate),
-so both projects' coordinators cut identically (PRD decision 8); the gate walk
+Sampling is a pure function of (task_id, seed, rate), one draw per task, so
+both projects' coordinators cut identically (PRD decision 8); the gate walk
 is one ordered precedence, sampling first among the resource gates.
 """
 
@@ -102,13 +102,7 @@ class TestSamplePoint:
     def test_points_are_unit_interval_and_repeatable(self):
         rng = random.Random(5387)
         for _ in range(300):
-            args = (
-                str(rng.randrange(10_000)),
-                rng.choice(['glm-5.3-endpoint', 'minimax-m3.1-flash-endpoint']),
-                rng.choice(list(ShadowShape)),
-                (rng.choice(['df', 'reify']), rng.choice(['feature', 'fix']), 'full'),
-                rng.randrange(100),
-            )
+            args = (str(rng.randrange(10_000)), rng.randrange(100))
             point = sample_point(*args)
             assert 0.0 <= point < 1.0
             assert sample_point(*args) == point
@@ -120,15 +114,15 @@ class TestSamplePoint:
             assert decide_open(inputs) == decide_open(dataclasses.replace(inputs))
 
     def test_the_golden_point_pins_cross_process_reproducibility(self):
-        # sha256 over the canonical json, first 8 bytes / 2**64. A salted
-        # hash() would differ per process and so per project's coordinator.
-        point = sample_point('5387', 'glm-5.3-endpoint', ShadowShape.IMPLEMENTER, _STRATUM, 0)
-        assert point == 0.571306983043451
+        # sha256 over the canonical json ["5387",0], first 8 bytes / 2**64. A
+        # salted hash() would differ per process and so per project's coordinator.
+        point = sample_point('5387', 0)
+        assert point == 0.31958401639491785
 
     def test_raising_the_rate_only_ever_adds_tasks(self):
         rates = [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0]
         for task in range(200):
-            point = sample_point(str(task), 'c', ShadowShape.IMPLEMENTER, _STRATUM, 3)
+            point = sample_point(str(task), 3)
             admitted = [sampled_in(point, rate) for rate in rates]
             first_in = admitted.index(True)
             assert all(admitted[first_in:])
@@ -140,20 +134,16 @@ class TestSamplePoint:
             return {
                 task
                 for task in range(400)
-                if sampled_in(sample_point(str(task), 'c', ShadowShape.IMPLEMENTER, _STRATUM, seed), 0.5)
+                if sampled_in(sample_point(str(task), seed), 0.5)
             }
 
         assert 0.35 <= len(selected(0)) / 400 <= 0.65
         assert selected(0) != selected(1)
 
 
-def _sampled_out_point_task() -> str:
-    """A task id whose point lies above 0.5 at seed 0, so rate 0.5 samples it out."""
-    return next(
-        str(task)
-        for task in range(1000)
-        if sample_point(str(task), 'glm-5.3-endpoint', ShadowShape.IMPLEMENTER, _STRATUM, 0) >= 0.5
-    )
+def _sampled_out_task() -> str:
+    """A task id whose point is at least 0.5 at seed 0, so rate 0.5 samples it out."""
+    return next(str(task) for task in range(1000) if sample_point(str(task), 0) >= 0.5)
 
 
 # Each gate alone, failed, in the precedence order of decide_open.
@@ -214,7 +204,7 @@ class TestGatePrecedence:
     def test_a_sampled_out_task_never_reports_a_load_reason(self):
         decision = decide_open(
             _open_inputs(
-                task_id=_sampled_out_point_task(),
+                task_id=_sampled_out_task(),
                 sample_rate=0.5,
                 spent_usd=99.0,
                 held_cells=5,
@@ -240,20 +230,9 @@ class TestGatePrecedence:
         assert decide_open(_open_inputs(spent_usd=49.99)).open is True
 
 
-def _consequence_sampled_out_task() -> str:
-    """A task whose consequence-shape point lies above 0.5 at seed 0."""
-    return next(
-        str(task)
-        for task in range(1000)
-        if sample_point(
-            str(task), 'glm-5.3-endpoint', ShadowShape.ARCHITECT_CONSEQUENCE, _STRATUM, 0,
-        ) >= 0.5
-    )
-
-
 def _consequence_inputs(**overrides) -> OpenInputs:
     return _open_inputs(**{
-        'task_id': _consequence_sampled_out_task(),
+        'task_id': _sampled_out_task(),
         'shape': ShadowShape.ARCHITECT_CONSEQUENCE,
         'enabled_shapes': frozenset({ShadowShape.ARCHITECT_CONSEQUENCE}),
         'sample_rate': 0.5,

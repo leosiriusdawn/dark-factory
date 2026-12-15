@@ -45,7 +45,7 @@ from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import CREDIT_WINDOW, ShadowCoordinator, ShadowCoordinatorDeps
-from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of, sample_point
+from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of
 from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
@@ -905,33 +905,26 @@ async def test_an_unknown_candidate_is_still_named_for_each_shape_tried(tmp_path
     ])
 
 
-def _leg_two_resampled_out_task(seed: int) -> tuple[dict, float]:
-    """A task and a rate that sample leg 1 in and would sample leg 2 out on its own point."""
-    for number in range(5390, 7390):
-        task = make_task(str(number))
-        stratum = live_stratum(task, project=PROJECT_ID)
-        leg_one, leg_two = (
-            sample_point(task['id'], _ARCHITECT_CANDIDATE, shape, stratum, seed)
-            for shape in (ShadowShape.ARCHITECT, ShadowShape.ARCHITECT_CONSEQUENCE)
-        )
-        if leg_one < leg_two:
-            return task, leg_two
-    raise AssertionError('no task in range samples leg 1 in and leg 2 out')
-
-
 @pytest.mark.asyncio
 async def test_leg_two_inherits_leg_ones_sampling_below_full_rate(tmp_path, costs):
-    seed = shadow_config().seed
-    task, rate = _leg_two_resampled_out_task(seed)
+    # Leg 1 is sampled in at rate 1.0; the rate then drops to 0.0 while leg 1
+    # runs, so a leg 2 drawn afresh would be sampled out. It inherits leg 1's draw.
     rig = build_coordinator(tmp_path, costs, config=shadow_config(
         shapes=[ShadowShape.ARCHITECT_CONSEQUENCE],
         candidates=[_ARCHITECT_CANDIDATE],
-        sample_rate=rate,
-        seed=seed,
+        sample_rate=1.0,
     ))
-    _script_leg_one(rig, terminal_kind='planned', plan_steps=3, plan=_CANDIDATE_PLAN)
 
-    [leg_one_id] = await _plan_entry(rig, task)
+    def drop_the_rate(_request) -> None:
+        rig.config.sample_rate = 0.0
+
+    rig.runner.script(
+        ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE,
+        outcome=completed(plan=_CANDIDATE_PLAN, terminal_kind='planned', plan_steps=3),
+        after_prepare=drop_the_rate,
+    )
+
+    [leg_one_id] = await _plan_entry(rig, make_task('5390'))
 
     [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
     assert leg_two.parent_cell_id == leg_one_id
