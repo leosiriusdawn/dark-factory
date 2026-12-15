@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import wire_scheduler_liveness_mock
-from escalation.abandon_children import child_row_evidence
+from escalation.abandon_children import ABANDON_REASON_NOTE, child_row_evidence
 from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE, TaskEffect
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -44,6 +44,8 @@ from orchestrator.harness import Harness
 from orchestrator.scheduler import CancelChildrenRejection, SetTaskStatusRejected
 
 pytestmark = pytest.mark.medium
+
+_ABANDON_MOOT = {'kind': 'moot', 'note': ABANDON_REASON_NOTE}
 
 # ---------------------------------------------------------------------------
 # Fixture — same pattern as test_cascade_unblock.py
@@ -595,7 +597,7 @@ class TestDispatchTeardownNoKill:
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason=_ABANDON_MOOT,
         )
 
     async def test_terminal_task_not_overwritten(self, harness: Harness):
@@ -630,10 +632,10 @@ class TestDispatchTeardownNoKill:
         """
         harness.is_workflow_active = MagicMock(return_value=False)
 
-        for action, expected_target in (
-            ('restart', 'pending'),
-            ('park', 'blocked'),
-            ('abandon', 'cancelled'),
+        for action, expected_target, expected_kwargs in (
+            ('restart', 'pending', {}),
+            ('park', 'blocked', {}),
+            ('abandon', 'cancelled', {'cancel_reason': _ABANDON_MOOT}),
         ):
             harness.scheduler.get_status = AsyncMock(return_value='blocked')
             harness.scheduler.set_task_status = AsyncMock()
@@ -651,7 +653,7 @@ class TestDispatchTeardownNoKill:
             await asyncio.gather(*list(harness._background_tasks))
 
             harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-                task_id, expected_target,
+                task_id, expected_target, **expected_kwargs,
             ), f'level=0 {action} must write {expected_target}'
 
     async def test_l2_park_cascade_sets_both_members_blocked(
@@ -837,7 +839,7 @@ class TestTeardownKillSequence:
 
         harness.cancel_workflow.assert_called_once_with(task_id)  # type: ignore[attr-defined]
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason=_ABANDON_MOOT,
         )
 
     async def test_hard_cancel_called_if_slot_persists(self, harness: Harness):
@@ -1415,7 +1417,7 @@ class TestRestartClearsMergeRetryPending:
             'abandon must make no stamp-clearing write'
         )
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            'task-1', 'cancelled',
+            'task-1', 'cancelled', cancel_reason=_ABANDON_MOOT,
         )
 
     async def test_restart_reclears_a_stamp_resurrected_during_the_kill_window(
@@ -1729,6 +1731,7 @@ class TestAbandonCarriesItsDispositions:
 
         set_task_status.assert_awaited_once_with(
             _P, 'cancelled', children=children, superseded_by=[30],
+            cancel_reason={'kind': 'superseded_by'},
         )
 
     async def test_a_refused_cancel_is_refiled_for_a_human(
