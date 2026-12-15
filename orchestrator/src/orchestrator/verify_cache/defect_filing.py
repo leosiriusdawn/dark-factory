@@ -72,22 +72,34 @@ class Instrument(StrEnum):
         return _INSTRUMENT_FACTS[self].drops_lapse
 
     @property
+    def spec_doc(self) -> str:
+        """The repo-relative path of the instrument's spec."""
+        return _INSTRUMENT_FACTS[self].spec_doc
+
+    @property
     def spec(self) -> str:
-        return _INSTRUMENT_FACTS[self].spec
+        """The spec as a filed task cites it: the doc, then its section when one is named."""
+        facts = _INSTRUMENT_FACTS[self]
+        return facts.spec_doc if facts.spec_section is None else f'{facts.spec_doc} {facts.spec_section}'
 
 
 class _InstrumentFacts(NamedTuple):
     refiles_done: bool
     drops_lapse: bool
-    spec: str
+    spec_doc: str
+    spec_section: str | None = None
 
 
-_VERIFY_CACHE_SPEC = 'plans/verify-result-cache-prd-a7-per-test.md A7.4'
+_VERIFY_CACHE_SPEC_DOC = 'plans/verify-result-cache-prd-a7-per-test.md'
 _INSTRUMENT_FACTS = {
-    Instrument.REPORT: _InstrumentFacts(refiles_done=False, drops_lapse=False, spec=_VERIFY_CACHE_SPEC),
-    Instrument.CENSUS: _InstrumentFacts(refiles_done=False, drops_lapse=False, spec=_VERIFY_CACHE_SPEC),
+    Instrument.REPORT: _InstrumentFacts(
+        refiles_done=False, drops_lapse=False, spec_doc=_VERIFY_CACHE_SPEC_DOC, spec_section='A7.4',
+    ),
+    Instrument.CENSUS: _InstrumentFacts(
+        refiles_done=False, drops_lapse=False, spec_doc=_VERIFY_CACHE_SPEC_DOC, spec_section='A7.4',
+    ),
     Instrument.COST_CLASS_CADENCE: _InstrumentFacts(
-        refiles_done=True, drops_lapse=True, spec='docs/test-cost-classes.md',
+        refiles_done=True, drops_lapse=True, spec_doc='docs/test-cost-classes.md',
     ),
 }
 
