@@ -136,7 +136,11 @@ _RECIPES: Mapping[state.LeadActionOp, str] = types.MappingProxyType({
         '`children`, when present, is the disposition map for the task\'s live children (the '
         '`/cancel-with-children` table), passed verbatim. Merge `metadata.x_acceptance_reason` '
         '= `text`, then make ONE `set_task_status(status="cancelled", superseded_by=<target>, '
-        f'children=<children>)`. A `cancel_children_*` refusal goes to `{_REJECTED}` with its '
+        'children=<children>, cancel_reason=<reason>)`, where `<reason>` is '
+        '`{"kind": "superseded_by"}` when `target` is non-empty, else '
+        '`{"kind": "wont_fix", "note": <text cut to 500 characters>}` (docs/task-authoring.md '
+        '§9). A '
+        f'`cancel_children_*` or `cancel_reason_*` refusal goes to `{_REJECTED}` with its '
         '`error` and the ids it lists; never retry it without the map.'
     ),
     state.LeadActionOp.EDGE: (

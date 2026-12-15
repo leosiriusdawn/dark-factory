@@ -173,6 +173,9 @@ saying what ends the hold (refused `deferral_required` without one), a
 and every exit from `deferred` removes the record in the same write. See §9
 "Deferring a task".
 
+**`cancelled` carries a reason.** A cancel names its `cancel_reason`, and
+leaving `cancelled` removes it in the same write. See §9 "Retiring a task".
+
 Load-bearing enforcement of who may perform which transition lives in
 fused-memory's `TaskInterceptor`, keyed by actor class — for example, a
 reconciliation actor may never transition a task away from `in-progress`.
@@ -2339,6 +2342,13 @@ cancelled parent. An entry's `parent` is always qualified as
 `"<project_id>:<id>"`, because an external dependent's entry lives in another
 project's store, where a bare id names a different task.
 
+`cancel_reason` is the record of why a task was cancelled (§9 "Retiring a
+task"); its shapes live in `shared/src/shared/cancel_dispositions.py`
+(`CancelReason`, `CancelReasonRecord`). Its writer is the status write that
+enters `cancelled`, plus `scripts/migrate_cancel_reasons.py`, which stamps
+the `legacy` kind on cancelled rows filed before the gate. Authors pass it
+as the `cancel_reason` argument, never through `update_task`.
+
 `declared_scope` is the size a task declared when it was filed. It is a
 registered submodel (`shared/src/shared/declared_scope.py::DeclaredScope`,
 cardinality dict), machine-only and deliberately not Tier-A blessed. Its
@@ -2665,6 +2675,7 @@ re-creating that task's defect, where authors were told to migrate to
 | `related_tasks` | `related_task`, `related_df_tasks`, `related_task_examples` |
 | `source_finding_id` | `origin_finding_id`, `origin_finding`, `origin_stage1_finding_id`, `source_finding`, `finding_id` |
 | `superseded_by` | `x_superseded_by`, `x_subsumed_by`, `subsumed_by`, `x_coalesced_into`, `x_replacement` |
+| `cancel_reason` | `x_cancel_reason`, `cancellation_reason`, `cancelled_reason`, `x_cancelled_reason`, `cancellation_rationale`, `superseded_reason` |
 
 <!-- tier-b-canonical-keys:end -->
 
@@ -2698,8 +2709,8 @@ key in its own right, naming the Stage-1 finding specifically, and is
 deliberately **not** something to migrate to `source_finding_id` — only the
 `origin_`-prefixed near-miss `origin_stage1_finding_id` is drift.
 
-**The `superseded_by` row's `x_`-prefixed spellings emit no drift line**
-(`esc-8142-1`). They sit in the Tier-C `x_` namespace below, which the parser
+**The `superseded_by` and `cancel_reason` rows' `x_`-prefixed spellings emit
+no drift line** (`esc-8142-1`). They sit in the Tier-C `x_` namespace below, which the parser
 never warns on, so the row lists them only as spellings to avoid in new
 writes. Only `subsumed_by` warns, pinned by
 `test_superseded_by_tier_b_alias_still_warns`
@@ -3167,6 +3178,33 @@ attached to it. To retire a task instead of correcting it, cancel it
 remain resolvable by anything that referenced it. A task with live children
 is retired with `/cancel-with-children <id>`, which decides and passes a
 disposition for every child (contract `plans/cancel-with-children-prd.md`).
+
+**Retiring a task: every cancel says why.** Pass
+`cancel_reason={'kind': ...}` on the cancel (`set_task_status`, or
+`commit_planning(target_status='cancelled')`, where it applies to every id).
+The kinds:
+
+- `superseded_by`: replaced by other work. Name the replacements in the same
+  call's `superseded_by` list; the reason itself carries no `target`.
+- `folded_into` and `duplicate_of`: name the absorbing or original task as
+  `target` (a live task, not one of the ids being cancelled).
+- `wont_fix`, `false_positive`, `moot`: no `target`.
+- Every kind takes an optional `note` (at most 500 characters).
+- `legacy` is written only by `scripts/migrate_cancel_reasons.py`, pointing
+  at the old reason keys a pre-gate row carries (`legacy_keys`); a caller
+  sending it is refused.
+
+A malformed reason is refused `cancel_reason_invalid`, with `reason_code`,
+`field` and `value`; a missing one, while required, is refused
+`cancel_reason_required`. Both carry `accepted_kinds` and write nothing. A
+landed reason is stamped as `metadata.cancel_reason` (with `stamped_at` and
+`stamped_by`) and echoed as `cancel_reason`: no echo means none was written.
+Reopening a cancelled task clears it. Children the cancel-with-children gate
+folds or moots get a reason derived from their disposition. A missing reason
+is refused only while fused-memory's `cancel_reason.enforce` leaf is on. It
+ships off until every orchestrator runs callers that pass a reason, and
+after the flip it stays a hot-reloadable kill switch until task 13129
+removes it. A supplied reason is checked and stamped either way.
 
 **Adding an escalation category.** Every filed category must be a member of
 `escalation/src/escalation/categories.py::EscalationCategory`; its module

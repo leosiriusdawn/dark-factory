@@ -1,6 +1,6 @@
 ---
 name: cancel-with-children
-description: "Cancel a task together with a disposition for every live child: the tasks spawned from it, the tasks depending on it, and the tasks in other projects depending on it. Use it before cancelling ANY task, on a `cancel_children_undispositioned` refusal, and to resolve a cancel-children residue record (`--late`). Reads `get_cancel_children`, decides each child with the shared decision table, then makes ONE `set_task_status(<id>, 'cancelled', children=..., superseded_by=...)` call, or `resolve_issue(action='abandon', ...)` when an L2 holds the task."
+description: "Cancel a task together with a disposition for every live child: the tasks spawned from it, the tasks depending on it, and the tasks in other projects depending on it. Use it before cancelling ANY task, on a `cancel_children_undispositioned` refusal, and to resolve a cancel-children residue record (`--late`). Reads `get_cancel_children`, decides each child with the shared decision table, then makes ONE `set_task_status(<id>, 'cancelled', children=..., superseded_by=..., cancel_reason=...)` call, or `resolve_issue(action='abandon', ...)` when an L2 holds the task."
 argument-hint: "<task id> [--late] [superseded by <ids>]"
 ---
 
@@ -62,7 +62,7 @@ A `fold` or `moot` candidate whose row says `has_live_children` is refused until
 
 ## Step 5 — one call, then read the result
 
-Make ONE call: `set_task_status(<id>, 'cancelled', project_root, children={...}, superseded_by=[...])`. A child named in `superseded_by` with no entry defaults to `keep`.
+Make ONE call: `set_task_status(<id>, 'cancelled', project_root, children={...}, superseded_by=[...], cancel_reason={'kind': 'superseded_by'})`, or another `cancel_reason` kind when nothing supersedes it (docs/task-authoring.md §9). A child named in `superseded_by` with no entry defaults to `keep`.
 
 When an L2 escalation holds the task, abandon that L2 instead. An abandon cancels the L2's task and the task of each of its pending members, so run steps 1–4 for each of those tasks and send ONE flat `children` map covering all their children, plus `superseded_by`. `resolution_class` is required at L2. Set `ruled_by_human=True` only when a human ruled on this record and `resolution` cites the ruling; otherwise `False`.
 
