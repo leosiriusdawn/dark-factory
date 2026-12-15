@@ -636,7 +636,7 @@ async def file_rows(
 
 def _without_lapsed_drops(record: RunRecord, window: _Window) -> RunRecord:
     """*record* without the keys dropped a whole filing interval ago, which a later measurement may file again."""
-    kept = {key: entry for key, entry in record.dropped.items() if not window.a_full_interval_since(entry.at)}
+    kept = {key: entry for key, entry in record.dropped.items() if not window.a_full_interval_has_passed_since(entry.at)}
     return replace(record, dropped=kept)
 
 
@@ -1004,18 +1004,19 @@ class _Window:
     since_last_filing_hours: float
     cap: int
 
+    def _interval_after(self, moment: datetime) -> datetime:
+        return moment + timedelta(hours=self.since_last_filing_hours)
+
     @property
     def reopens_at(self) -> datetime | None:
-        if self.last_filing_at is None:
-            return None
-        return self.last_filing_at + timedelta(hours=self.since_last_filing_hours)
+        return None if self.last_filing_at is None else self._interval_after(self.last_filing_at)
 
     @property
     def is_open(self) -> bool:
-        return self.last_filing_at is None or self.a_full_interval_since(self.last_filing_at)
+        return self.last_filing_at is None or self.a_full_interval_has_passed_since(self.last_filing_at)
 
-    def a_full_interval_since(self, moment: datetime) -> bool:
-        return moment + timedelta(hours=self.since_last_filing_hours) <= self.at
+    def a_full_interval_has_passed_since(self, moment: datetime) -> bool:
+        return self._interval_after(moment) <= self.at
 
     def select(self, fileable: Sequence[str], keyed: Mapping[str, DefectRow]) -> tuple[str, ...]:
         """Up to the cap of *fileable*, largest summed test time first, while the window is open."""
