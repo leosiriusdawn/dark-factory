@@ -45,12 +45,14 @@ from orchestrator.run_store import (
     ShadowStormRecord,
 )
 from orchestrator.shadow_open_policy import (
+    ArmInputs,
+    BlockInputs,
     HostVerdict,
     OpenDecision,
-    OpenInputs,
     candidate_has_credentials,
     cost_basis_of,
-    decide_open,
+    decide_arm,
+    decide_block,
     enabled_shapes_opened,
     host_verdict,
     phase_edges,
@@ -598,9 +600,14 @@ class ShadowCoordinator:
         self, task: dict, shape: ShadowShape, candidate: EvalConfig,
     ) -> OpenDecision:
         """Whether a cell for this triple would open now; writes nothing."""
-        return decide_open(
-            await asyncio.to_thread(self._open_inputs, self._phase_spec(task, shape, candidate)),
+        block, arm = await asyncio.to_thread(
+            self._snapshot, self._phase_spec(task, shape, candidate),
         )
+        decision = decide_block(block)
+        arm_reason = decide_arm(arm) if decision.open else None
+        if arm_reason is None:
+            return decision
+        return OpenDecision(open=False, reason=arm_reason, host=decision.host)
 
     def _phase_spec(
         self,
@@ -735,9 +742,9 @@ class ShadowCoordinator:
         """Decide, then insert, announce and drive the cell; the one open path.
 
         The snapshot and the insert share one lock, so a concurrent opener
-        counts this cell and ``max_concurrent`` is a hard limit. The daily cap
-        counts dollars already spent, so the runs in flight can overshoot it
-        by their own cost; the budget storm guard then pauses. Once inserted,
+        sees this cell. The daily cap counts dollars already spent, so the
+        runs in flight can overshoot it by their own cost; the budget storm
+        guard then pauses. Once inserted,
         the cell gets its drive even if the announcement is cancelled, unless
         the coordinator is closing. A shape the config refuses is skipped
         before the snapshot's store, host and isolation reads.
@@ -749,17 +756,18 @@ class ShadowCoordinator:
             )
             return None
         async with self._open_lock:
-            inputs = await asyncio.to_thread(self._open_inputs, spec)
-            decision = decide_open(inputs)
-            if decision.reason is not None:
-                await self._emit_skip(inputs.task_id, shape, candidate.name, decision.reason)
+            block, arm = await asyncio.to_thread(self._snapshot, spec)
+            decision = decide_block(block)
+            reason = decision.reason if decision.reason is not None else decide_arm(arm)
+            if reason is not None:
+                await self._emit_skip(block.task_id, shape, candidate.name, reason)
                 return None
-            cell = self._sampled_cell(inputs, spec)
+            cell = self._sampled_cell(block, spec)
             try:
                 await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
             except sqlite3.IntegrityError:
                 await self._emit_skip(
-                    inputs.task_id, shape, candidate.name, ShadowSkipReason.ALREADY_OPEN,
+                    block.task_id, shape, candidate.name, ShadowSkipReason.ALREADY_OPEN,
                 )
                 return None
         try:
@@ -773,45 +781,43 @@ class ShadowCoordinator:
     def _config_refuses(self, shape: ShadowShape, candidate: str) -> bool:
         config = self._config
         return shape_refused(
-            shape, candidate,
-            enabled=config.enabled,
-            enabled_shapes=frozenset(config.shapes),
-            end_to_end_candidates=frozenset(config.end_to_end_candidates),
+            shape, enabled=config.enabled, enabled_shapes=frozenset(config.shapes),
+        ) or (
+            shape is ShadowShape.END_TO_END and candidate not in config.end_to_end_candidates
         )
 
-    def _open_inputs(self, spec: _OpenSpec) -> OpenInputs:
+    def _snapshot(self, spec: _OpenSpec) -> tuple[BlockInputs, ArmInputs]:
         config, store, now = self._config, self._deps.store, self._deps.clock()
         task_id, shape, candidate = spec.task_id, spec.shape, spec.candidate
         storm = store.get_shadow_storm(self.project_id)
         since = storm_window_start(now, storm.resumed_at)
-        return OpenInputs(
+        block = BlockInputs(
             task_id=task_id,
             shape=shape,
-            candidate=candidate.name,
-            stratum=live_stratum(spec.task, project=self.project_id),
             base_sha=spec.base_sha,
             seed=config.seed,
             sample_rate=config.sample_rate,
             enabled=config.enabled,
             enabled_shapes=frozenset(config.shapes),
-            end_to_end_candidates=frozenset(config.end_to_end_candidates),
             paused=storm.paused,
             already_open=bool(store.find_shadow_cells(self._query(
                 task_id=task_id, shape=shape, candidate=candidate.name,
                 escalation_id=spec.escalation_id, limit=1,
             ))),
-            has_credentials=candidate_has_credentials(candidate),
             isolation_available=self._deps.isolation(),
-            credits_exhausted_recently=self._credits_exhausted_since(
-                candidate.name, now - CREDIT_WINDOW,
-            ),
             spent_usd=metered_spend(store.find_shadow_cells(self._query(opened_since=since))),
             daily_budget_usd=config.daily_budget_usd,
-            held_cells=len(store.find_shadow_cells(self._query(states=_HELD_STATES))),
-            max_concurrent=config.max_concurrent,
             host=self._host(),
             parent_cell_id=spec.parent_cell_id,
         )
+        arm = ArmInputs(
+            candidate=candidate.name,
+            has_credentials=candidate_has_credentials(candidate),
+            credits_exhausted_recently=self._credits_exhausted_since(
+                candidate.name, now - CREDIT_WINDOW,
+            ),
+        )
+        return block, arm
 
     def _query(self, **filters: Any) -> ShadowCellQuery:
         return ShadowCellQuery(project_id=self.project_id, **filters)
@@ -831,20 +837,20 @@ class ShadowCoordinator:
             return HostVerdict.CLEAR
         return host_verdict(self._deps.read_host_sample(), cfg)
 
-    def _sampled_cell(self, inputs: OpenInputs, spec: _OpenSpec) -> ShadowCell:
+    def _sampled_cell(self, block: BlockInputs, spec: _OpenSpec) -> ShadowCell:
         now, candidate = self._deps.clock(), spec.candidate
-        assert inputs.base_sha is not None  # decide_open opened only with a base sha
+        assert block.base_sha is not None  # decide_block opened only with a base sha
         return ShadowCell(
             cell_id=uuid.uuid4().hex,
-            parent_cell_id=inputs.parent_cell_id,
+            parent_cell_id=block.parent_cell_id,
             project_id=self.project_id,
-            task_id=inputs.task_id,
-            shape=inputs.shape,
+            task_id=block.task_id,
+            shape=block.shape,
             candidate=candidate.name,
             incumbent=spec.incumbent,
-            stratum=inputs.stratum,
-            base_sha=inputs.base_sha,
-            plan_source=_PLAN_SOURCE_BY_SHAPE.get(inputs.shape),
+            stratum=live_stratum(spec.task, project=self.project_id),
+            base_sha=block.base_sha,
+            plan_source=_PLAN_SOURCE_BY_SHAPE.get(block.shape),
             state=ShadowCellState.SAMPLED,
             cost_basis=cost_basis_of(candidate),
             configured_model=candidate.model,

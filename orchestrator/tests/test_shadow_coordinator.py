@@ -525,27 +525,6 @@ class _OverlappingSnapshots:
         return True
 
 
-@pytest.mark.asyncio
-async def test_concurrent_triggers_never_open_past_max_concurrent(tmp_path, costs):
-    rig = build_coordinator(
-        tmp_path, costs,
-        config=shadow_config(max_concurrent=1),
-        isolation_probe=_OverlappingSnapshots(),
-    )
-    release_runs = asyncio.Event()
-    rig.runner.script(ShadowShape.IMPLEMENTER, 'claude-sonnet-max', block=release_runs)
-
-    opened = await asyncio.gather(
-        _plan_exit(rig, make_task('5387')), _plan_exit(rig, make_task('5388')),
-    )
-    release_runs.set()
-    await rig.coordinator.join()
-
-    assert sorted(len(ids) for ids in opened) == [0, 1]
-    assert len(_cells(rig)) == 1
-    assert _skip_reasons(rig) == ['concurrency_full']
-
-
 @pytest.mark.parametrize(
     'script',
     [

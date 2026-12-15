@@ -178,11 +178,6 @@ _ARM_GATE_FAILURES: list[tuple[ShadowSkipReason, dict]] = [
 ]
 
 
-def _sampled_out_task() -> str:
-    """A task id whose point is at least 0.5 at seed 0, so rate 0.5 samples it out."""
-    return next(str(task) for task in range(1000) if sample_point(str(task), 0) >= 0.5)
-
-
 class TestBlockGatePrecedence:
     def test_all_gates_passing_opens(self):
         assert decide_block(_block_inputs()) == OpenDecision(open=True, reason=None, host=HostVerdict.CLEAR)
