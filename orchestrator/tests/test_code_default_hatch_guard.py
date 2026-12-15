@@ -22,8 +22,9 @@ This module holds three things:
 * unit tests for the two AST detectors in ``_config_default_scan``, driven over
   a SYNTHETIC corpus written to ``tmp_path`` — never over real suite files, so
   these unit tests do not churn when the suite changes;
-* two sweep ratchets, each parametrized per ``test_*.py`` file so a future
-  regression names the offending file directly: one bans un-isolated
+* two sweep ratchets, each ONE test over the shared tree pass that first
+  checks the pass covered every collected ``test_*.py`` file and then fails
+  with one report naming every offending file: one bans un-isolated
   default assertions; the other bans blanking or deleting
   ``ORCH_CONFIG_PATH``, which isolates only by accident of cwd, except for the
   tests in ``_ABSENT_CONFIG_PATH_IS_THE_PRECONDITION``, whose every entry is
@@ -35,7 +36,7 @@ This module holds three things:
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1256,42 +1257,68 @@ def _tagged_assert_line(source: str) -> int:
         if line.lstrip().startswith('assert ')
     )
 
-#: One param per FILE, not one per suite, so a regression names the offending
-#: file directly and each repair turns a specific subset green.  Listed at
-#: collection so a newly added test module is covered automatically.
-_SUITE_FILES = orchestrator_test_modules()
+def uncovered_modules(facts: Mapping[Path, _HatchFacts], modules: Iterable[Path]) -> set[Path]:
+    """The *modules* the facts mapping holds no entry for."""
+    return set(modules) - facts.keys()
 
 
-@pytest.mark.parametrize('source', _SUITE_FILES, ids=lambda p: p.name)
-def test_no_unhatched_code_default_assertions(source, tree_pass: TreePass):
+def unhatched_default_report(facts: Mapping[Path, _HatchFacts]) -> str | None:
+    """One failure text naming every file that asserts a code default off an
+    un-isolated bare config, in path order; None when no file does."""
+    sections = []
+    for source, file_facts in facts.items():
+        findings = file_facts.default_assertions
+        if not findings:
+            continue
+        lines = '\n'.join(
+            f'  {cls or "<module>"}::{test}  line {lineno}  '
+            f'{attr} == {literal}'
+            for cls, test, lineno, attr, literal in findings
+        )
+        tests = {(cls, test) for cls, test, _, _, _ in findings}
+        sections.append(
+            f'{source.name}: {len(tests)} test(s) / {len(findings)} assertion(s) '
+            f'assert a CODE DEFAULT off a bare OrchestratorConfig() that is NOT '
+            f'isolated from the operational dark-factory-orchestrator.yaml:\n'
+            f'{lines}'
+        )
+    if not sections:
+        return None
+    return (
+        '\n\n'.join(sections) + '\n\n'
+        'Each of these passes only because the repo does not currently '
+        'declare that key. Declaring it — an ordinary ops edit — turns the '
+        'test red for a reason that has nothing to do with the change.\n'
+        "Blanking ORCH_CONFIG_PATH with setenv('') or removing it with delenv "
+        'does not count as isolation: both fall back to a cwd-relative '
+        'config.yaml.\n'
+        'Remedy: add @pytest.mark.usefixtures("code_default_config") to the '
+        'test (or to its class, if every test in the class is defaults-only), '
+        'so the assertion means what the test name already claims.'
+    )
+
+
+def _require_full_coverage(facts: Mapping[Path, _HatchFacts]) -> None:
+    """Fail as BROKEN, not clean, when the pass missed a collected module."""
+    modules = orchestrator_test_modules()
+    assert modules, 'orchestrator_test_modules() listed no test module: the sweep is broken, not clean'
+    missed = uncovered_modules(facts, modules)
+    assert not missed, (
+        f'the tree pass holds no facts for {len(missed)} collected test module(s): '
+        f'{sorted(p.name for p in missed)}; the sweep is broken, not clean'
+    )
+
+
+def test_no_unhatched_code_default_assertions(tree_pass: TreePass):
     """No test may assert a package default off an un-isolated bare config.
 
     See this module's docstring for the incident.  The remedy is one line.
     """
-    findings = tree_pass.facts(ANALYSIS)[source].default_assertions
-    if not findings:
-        return
-    lines = '\n'.join(
-        f'  {cls or "<module>"}::{test}  line {lineno}  '
-        f'{attr} == {literal}'
-        for cls, test, lineno, attr, literal in findings
-    )
-    tests = {(cls, test) for cls, test, _, _, _ in findings}
-    pytest.fail(
-        f'{source.name}: {len(tests)} test(s) / {len(findings)} assertion(s) '
-        f'assert a CODE DEFAULT off a bare OrchestratorConfig() that is NOT '
-        f'isolated from the operational dark-factory-orchestrator.yaml:\n'
-        f'{lines}\n\n'
-        f'Each of these passes only because the repo does not currently '
-        f'declare that key. Declaring it — an ordinary ops edit — turns the '
-        f'test red for a reason that has nothing to do with the change.\n'
-        f"Blanking ORCH_CONFIG_PATH with setenv('') or removing it with delenv "
-        f'does not count as isolation: both fall back to a cwd-relative '
-        f'config.yaml.\n'
-        f'Remedy: add @pytest.mark.usefixtures("code_default_config") to the '
-        f'test (or to its class, if every test in the class is defaults-only), '
-        f'so the assertion means what the test name already claims.'
-    )
+    facts = tree_pass.facts(ANALYSIS)
+    _require_full_coverage(facts)
+    report = unhatched_default_report(facts)
+    if report is not None:
+        pytest.fail(report)
 
 
 #: ``(file name, qualname)`` of the tests whose precondition IS an absent
@@ -1320,33 +1347,52 @@ _ABSENT_CONFIG_PATH_IS_THE_PRECONDITION = frozenset({
 })
 
 
-@pytest.mark.parametrize('source', _SUITE_FILES, ids=lambda p: p.name)
-def test_no_cwd_dependent_config_isolation(source, tree_pass: TreePass):
+def cwd_dependent_isolation_report(
+    facts: Mapping[Path, _HatchFacts], exempt: Collection[tuple[str, str]],
+) -> str | None:
+    """One failure text naming every file that blanks or deletes
+    ``ORCH_CONFIG_PATH`` outside *exempt* (``(file name, qualname)`` pairs),
+    in path order; None when no file does."""
+    sections = []
+    for source, file_facts in facts.items():
+        sites = [
+            (qualname, lineno, kind)
+            for qualname, lineno, kind in file_facts.blanking_sites
+            if (source.name, qualname) not in exempt
+        ]
+        if not sites:
+            continue
+        lines = '\n'.join(
+            f'  {qualname}  line {lineno}  {kind.name}'
+            for qualname, lineno, kind in sites
+        )
+        sections.append(
+            f'{source.name}: {len(sites)} site(s) blank or delete ORCH_CONFIG_PATH:\n'
+            f'{lines}'
+        )
+    if not sections:
+        return None
+    return (
+        '\n\n'.join(sections) + '\n\n'
+        'orchestrator/src/orchestrator/config.py::OrchestratorConfig.'
+        'settings_customise_sources maps an empty and an unset ORCH_CONFIG_PATH '
+        'alike to a config.yaml relative to the process cwd, so these isolate '
+        'only while no such file sits there.\n'
+        'Remedy: add @pytest.mark.usefixtures("code_default_config") to the '
+        'test and delete the line; or, if the test only loads an explicit path '
+        'through load_config/census_config_keys, just delete the line; or, if '
+        'the absent variable IS the precondition under test, add an entry to '
+        '_ABSENT_CONFIG_PATH_IS_THE_PRECONDITION.'
+    )
+
+
+def test_no_cwd_dependent_config_isolation(tree_pass: TreePass):
     """No test may blank or delete ``ORCH_CONFIG_PATH`` to isolate itself."""
-    sites = [
-        (qualname, lineno, kind)
-        for qualname, lineno, kind in tree_pass.facts(ANALYSIS)[source].blanking_sites
-        if (source.name, qualname) not in _ABSENT_CONFIG_PATH_IS_THE_PRECONDITION
-    ]
-    if not sites:
-        return
-    lines = '\n'.join(
-        f'  {qualname}  line {lineno}  {kind.name}'
-        for qualname, lineno, kind in sites
-    )
-    pytest.fail(
-        f'{source.name}: {len(sites)} site(s) blank or delete ORCH_CONFIG_PATH:\n'
-        f'{lines}\n\n'
-        f'orchestrator/src/orchestrator/config.py::OrchestratorConfig.'
-        f'settings_customise_sources maps an empty and an unset ORCH_CONFIG_PATH '
-        f'alike to a config.yaml relative to the process cwd, so these isolate '
-        f'only while no such file sits there.\n'
-        f'Remedy: add @pytest.mark.usefixtures("code_default_config") to the '
-        f'test and delete the line; or, if the test only loads an explicit path '
-        f'through load_config/census_config_keys, just delete the line; or, if '
-        f'the absent variable IS the precondition under test, add an entry to '
-        f'_ABSENT_CONFIG_PATH_IS_THE_PRECONDITION.'
-    )
+    facts = tree_pass.facts(ANALYSIS)
+    _require_full_coverage(facts)
+    report = cwd_dependent_isolation_report(facts, _ABSENT_CONFIG_PATH_IS_THE_PRECONDITION)
+    if report is not None:
+        pytest.fail(report)
 
 
 _EXEMPTIONS = sorted(_ABSENT_CONFIG_PATH_IS_THE_PRECONDITION)
