@@ -1087,6 +1087,21 @@ class TaskStatusConfig(BaseModel):
     )
 
 
+class CancelReasonConfig(BaseModel):
+    """The cancel-reason gate's rollout flag (docs/task-authoring.md §9, task 8264)."""
+
+    enforce: bool = Field(
+        default=False,
+        description=(
+            'Off: a cancel with no cancel_reason is allowed, while a supplied one is still '
+            'validated and stamped. On: a cancel with no cancel_reason is refused as '
+            'cancel_reason_required. Green-tier: read per call off the interceptor\'s '
+            'shared config. A follow-up turns it on once the fleet runs task 8264\'s '
+            'callers; task 13129 removes it.'
+        ),
+    )
+
+
 # --- Reconciliation ---
 
 class ProceduralTopicCluster(BaseModel):
@@ -4585,6 +4600,7 @@ class FusedMemoryConfig(BaseSettings):
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
     memory_metadata: MemoryMetadataConfig = Field(default_factory=MemoryMetadataConfig)
     task_status: TaskStatusConfig = Field(default_factory=TaskStatusConfig)
+    cancel_reason: CancelReasonConfig = Field(default_factory=CancelReasonConfig)
     reconciliation: ReconciliationConfig = Field(default_factory=ReconciliationConfig)
     # Bare (non-Optional) submodel on purpose — see WriteTriageConfig's docstring:
     # reload.py descends only into required submodels, so nullability here would

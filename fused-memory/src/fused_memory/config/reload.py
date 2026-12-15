@@ -355,6 +355,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'curator.pack_sweep.max_packs_per_run',
     'curator.pack_sweep.max_judge_calls_per_run',
     'curator.pack_sweep.write_failure_streak',
+    # The cancel-reason gate's enforce flag (task 8264; docs/task-authoring.md §9). Read per
+    # call by middleware/cancel_reason_gate.py::enforce_reader off the interceptor's config,
+    # which server/main.py constructs from the same FusedMemoryConfig instance
+    # memory_service.config holds; never captured by value. Restart-only would make the flip
+    # follow-up, and turning it back off, wait for a redeploy.
+    'cancel_reason.enforce',
 })
 
 # The nested submodels (``section.submodel``) whose own leaves are reloaded one by
