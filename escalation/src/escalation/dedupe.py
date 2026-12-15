@@ -780,7 +780,7 @@ def file_or_fold_l1(
 # from a worker thread posts the wake to the loop rather than running it on
 # that thread.  That premise for keeping the write here is gone; hopping the
 # write off the loop is a separate behaviour change with its own cost
-# analysis, filed as a follow-up of task 9157, not done here.
+# analysis, not done here: task 14097 decides it.
 #
 # What the yield point between the two halves costs here is ONE missed fold: a
 # same-key sibling submitted in the window mints its own pending record instead
