@@ -246,12 +246,14 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
 
 `sampled → opened → running → awaiting_reference → settled | cap_excluded | expired | failed`
 
-1. **Sample.** On the trigger event, `should_open(task, candidate, shape)` hashes
-   `(task_id, candidate, shape, seed)` against `sample_rate` within the task's stratum
-   (`task_sampler.py::classify_kind / classify_path / repo_of_project`), then checks the
-   daily USD cap, `max_concurrent`, the host `saturated()` gate and the candidate's
-   own key presence. Every negative decision is a `shadow_cell_skipped` event with a
-   reason (INV-11).
+1. **Sample.** On the trigger event, the block decision `should_open(task, shape)` hashes
+   `(task_id, seed)` against `sample_rate`: one draw per task (decision 8). It then checks,
+   once for the block, the pause, the base sha, isolation, the daily USD cap and the host
+   `saturated()` gate. Each candidate of the shape is an arm of the block; only the
+   candidate's own facts (a resolvable name, its key presence, a credits-exhausted hold)
+   drop one arm. The task's stratum (`task_sampler.py::classify_kind / classify_path /
+   repo_of_project`) is recorded on each cell for the report. Every negative decision is a
+   `shadow_cell_skipped` event with a reason, one per candidate (INV-11).
 2. **Open.** Write the `shadow_cells` row, build the live fixture, create the detached eval
    worktree at `branch_base_sha` via `snapshots.py::create_eval_worktree`, passing
    `task_id=f"shadow_{task}_{cell_id}"` — already the fixture `id` of contract C3, so the
@@ -633,12 +635,46 @@ The parameters the task left open, fixed here:
 
    A `cap_excluded` cell neither extends nor breaks a failure streak. Capped cells are not
    re-sampled.
-7. **Load policy.** A cell counts as a dispatch for the PSI/runqueue gate: it is opened
-   only when `saturated()` is false and `shadow_eval.max_concurrent` has a free slot
-   (default 1). It never pre-empts a production dispatch.
-8. **Sampling is deterministic and stratified.** `should_open` is a pure function of
-   `(task_id, candidate, shape, stratum, seed, sample_rate)`, so a cut is reproducible
-   and both projects' coordinators agree without coordination.
+7. **Load policy. Amended 2026-11-25 (Leo, task 11756).** When a task is sampled, every
+   candidate runs on it. There are no cell slots: the whole slate opens at once. Leo's
+   reason: an extra agent is a small load; the large part is the verify, and verify
+   admission already manages that.
+   - **The host gate, once per block.** A block opens only when `saturated()` is false,
+     decided once for the block from one snapshot.
+   - **No pre-emption, equal competition.** A cell never pre-empts a production
+     dispatch, and its verify takes its turn in the same queue as production task
+     verifies. Leo: "I'd like them to compete equally. The new host will at least verify
+     the production tasks."
+   - **A cell's config is production's,** derived by `model_copy` under three override
+     layers: `evals/profile.py::EVAL_PROFILE`, `evals/runner.py::build_eval_orch_config`,
+     and `evals/shadow_invocation.py::build_shadow_orch_config`'s `sandbox.enabled`.
+     None of the three names an admission key, so
+     `verify_admission_gate.py::gate_for`, keyed by the resolved slots dir, hands a cell
+     production's gate.
+   - **A cell verifies as a task.** `evals/shadow_invocation.py::SHADOW_PROFILE` gives a
+     cell `verify.py::run_scoped_verification` with role `'task'`, not the `'background'`
+     class.
+   - **Cell verifies stay local-only.** `task_verify_dispatch.py::TaskVerifyDispatcher` is
+     constructed only in `harness.py`, so no cell reaches the remote verify host.
+8. **Sampling is one deterministic draw per task. Amended 2026-11-25 (Leo, task 11756).**
+   - **The draw.** `shadow_open_policy.py::sample_point` is sha256 over `(task_id, seed)`,
+     compared with `sample_rate`. It is the same in every process and on every
+     re-dispatch, so a cut is reproducible and both projects' coordinators agree without
+     coordination.
+   - **What is not in the key.** Candidate, shape and stratum are not. The stratum is a
+     recorded column for the report only, because it never stratified anything.
+   - **A block per shape.** A sampled task opens a block of every candidate of each
+     triggered shape.
+   - **Block gates.** Shape disabled, paused, already open, sampled out, no base sha,
+     isolation unavailable, daily budget and host saturated are decided once per
+     (task, shape) and apply to every arm.
+   - **Arm gates.** Only the per-candidate gates (unknown candidate, no credentials,
+     credits exhausted) drop one arm, each with its own `shadow_cell_skipped` (INV-11).
+   - **Consequence leg 2** inherits its leg 1's draw.
+   - **The control arm.** `shadow_eval.control` names the incumbent control arm the report
+     compares with (task 5392). It runs as an ordinary arm of every block.
+   - **Incomplete blocks.** A `cap_excluded` arm still leaves a block incomplete
+     (decision 6 stands).
 9. **Isolation is a hard prerequisite, owned upstream.** Dispatching leaves depend on
    4757 (strict MCP + no live-store writes) and 3096 (eval-lane escalation containment).
    Until both land, the coordinator refuses to open cells and says so
@@ -937,10 +973,10 @@ class ShadowCoordinator:
     def __init__(self, config: ShadowEvalConfig, store: RunStore, events: EventStore,
                  runner: ShadowRunner, clock: Callable[[], datetime], seed: int) -> None: ...
 
-    def should_open(self, task: dict, shape: str, candidate: EvalConfig) -> OpenDecision:
+    def should_open(self, task: dict, shape: str) -> OpenDecision:
         """Pure. Returns OpenDecision(open: bool, reason: str). Reasons are a closed
         vocabulary: sampled_out | no_credentials | isolation_unavailable | budget_exhausted |
-        credits_exhausted | concurrency_full | host_saturated | shape_disabled | already_open."""
+        credits_exhausted | host_saturated | shape_disabled | already_open."""
 
     async def on_phase(self, task_id: str, phase: str, entering: bool) -> list[str]:
         """Harness-side hook: called for every phase_enter/phase_exit. Opens cells whose
@@ -978,13 +1014,15 @@ cell with the exception class in `reason`).
 >   in `deps` has no default.
 > - **`on_phase(task, phase: WorkflowState, entering)`** takes the task record, because the
 >   open decision needs the stratum and `branch_base_sha`.
-> - **`should_open` is async:** it gathers a store snapshot (`OpenInputs`). The pure part is
->   `shadow_open_policy.py::decide_open`. Two skip reasons were added: `unknown_candidate` and
->   `no_base_sha`. A resolver that raises is still `unknown_candidate`, logged at ERROR, and
+> - **`should_open` is async:** it gathers a store snapshot, one `BlockInputs` for the block
+>   and one `ArmInputs` per candidate. The pure parts are
+>   `shadow_open_policy.py::decide_block` and `shadow_open_policy.py::decide_arm` (task 11756).
+>   Two skip reasons were added: `unknown_candidate` and `no_base_sha`. A resolver that raises is still `unknown_candidate`, logged at ERROR, and
 >   its skip carries `resolver_error`.
-> - **The open snapshot and the insert share one lock** per coordinator, so `max_concurrent`
->   is a hard limit. The daily cap counts dollars already spent, so runs in flight can
->   overshoot it by their own cost before the budget storm guard pauses.
+> - **A block's snapshot, decision and inserts share one lock** per coordinator, so a block's
+>   decision and its inserts are atomic: a concurrent opener of the same block reads it as
+>   already open (task 11756). The daily cap still counts dollars already spent, so runs in
+>   flight can overshoot it by their own cost until the budget storm guard pauses.
 > - **A runner has three stages:** `ShadowRunner.prepare`, `run`, `release`. So `opened` and
 >   `running` are real states. `release` is called exactly once for every worktree that
 >   `prepare` returned, on every exit.
@@ -1115,12 +1153,13 @@ over decided, where decided is settled minus unreviewed. `--json` carries it on 
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
 
-`enabled` (default **false**), `sample_rate` (0..1, per candidate override map),
+`enabled` (default **false**), `sample_rate` (0..1, the probability a task is sampled),
 `shapes` (enabled set), `candidates` (list of `EvalConfig` names, optionally
-`<name>@<variant>`), `end_to_end_candidates`,
+`<name>@<variant>`), `end_to_end_candidates`, `control` (default none; the incumbent
+control arm, which must be listed in `candidates`, decision 8),
 `consequence_implementer` (`implementer-opus-xhigh-control` — the `EvalConfig` name of the
 incumbent implementer consequence leg 2 runs, resolved when the leg runs),
-`max_concurrent` (1), `daily_budget_usd` (50.0 — the `auto_eval_redo_budget_usd` budget
+`daily_budget_usd` (50.0 — the `auto_eval_redo_budget_usd` budget
 semantics, but **[S2]** *not* its reload tier: that field is restart-only, so `shadow_eval`
 is made green-tier by an explicit `_submodel_leaf_paths('shadow_eval', ShadowEvalConfig)`
 entry in `config.py::RELOADABLE_FIELDS`),
@@ -1128,13 +1167,15 @@ entry in `config.py::RELOADABLE_FIELDS`),
 `n_min` (12, provisional — see Open questions), `seed`,
 `stuck_active_hours` (24.0; a workflow cell's active-time budget, decision 6, which the
 config refuses when it is shorter than `config.py::production_work_limit_secs`).
+The retired keys `max_concurrent` (decision 7) and `candidate_sample_rates` (decision 8)
+are rejected when the config loads (task 11756).
 
 ## Boundary-test sketch (H) — the integration-gate signal
 
 | # | Scenario | Preconditions | Postconditions |
 |---|---|---|---|
 | 1 | Implementer cell opens on PLAN exit | `enabled`, candidate sampled in, plan.json present, isolation landed | one `shadow_cells` row `opened`, its `worktree_path` set to a **detached** eval worktree at `branch_base_sha`; fixture `plan` equal to plan.json as it stood at the PLAN → EXECUTE edge, with its items reopened |
-| 2 | Sampled-out task opens nothing | hash outside `sample_rate` | no row; one `shadow_cell_skipped(reason=sampled_out)` event |
+| 2 | Sampled-out task opens nothing | hash outside `sample_rate` | no row; one `shadow_cell_skipped(reason=sampled_out)` per candidate of the block |
 | 3 | Isolation not landed | 4757 or 3096 absent (probe: invocation kwargs lack `strict_mcp_config=True`) | no cell; `skipped(reason=isolation_unavailable)`; coordinator `storm_state.paused=False` |
 | 4 | Production lands | cell `awaiting_reference`; `merge_finalized(state=done, merge_sha=X)` | cell `settled`, `reference_kind=landed`, `reference_sha=X`; result JSON path set; one `shadow_cell_settled` |
 | 5 | Production blocks and is cancelled | cell awaiting; `merge_finalized` never fires; task status `cancelled` observed in its live record, by the `settle_observed` sweep or the completion catch-up | cell `settled`, `reference_kind=none`, `composite_score=None` |

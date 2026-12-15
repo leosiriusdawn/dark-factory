@@ -4661,10 +4661,13 @@ pointer; if it and the PRD disagree, the PRD wins.
 **Config.** The `shadow_eval:` block of `dark-factory-orchestrator.yaml`,
 schema `orchestrator/src/orchestrator/config.py::ShadowEvalConfig`; the leaves
 are green-tier hot-reloadable (see [§6](#6-config-reload-vs-restart)). Keys:
-`enabled` (master switch), `sample_rate`, `candidate_sample_rates`, `shapes`,
-`candidates`, `end_to_end_candidates`, `max_concurrent`, `daily_budget_usd`,
-`settle_deadline_hours`, `failure_streak_pause`, `cost_ratio_ceiling`,
-`n_min`, `seed`. Defaults and per-key meaning are in the model's field
+`enabled` (master switch), `sample_rate`, `shapes`, `candidates`,
+`end_to_end_candidates`, `control`, `consequence_implementer`,
+`daily_budget_usd`, `settle_deadline_hours`, `failure_streak_pause`,
+`cost_ratio_ceiling`, `n_min`, `seed`, `stuck_active_hours`. The retired
+`max_concurrent` and `candidate_sample_rates` are rejected at load: a sampled
+task runs every candidate at once, on one draw per task (PRD decisions 7 and
+8). Defaults and per-key meaning are in the model's field
 descriptions; confirm one with
 `uv run --project orchestrator orchestrator describe-config-key shadow_eval.<key>`.
 After an edit, read the `applied` / `restart_required` dispositions
