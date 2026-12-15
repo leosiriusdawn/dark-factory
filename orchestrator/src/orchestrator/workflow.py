@@ -16006,6 +16006,19 @@ class TaskWorkflow:
         self._last_invoke_resume_count = sidecar.record_start(session_id)
         self._last_invoke_session_id = session_id
 
+    def _with_queued_work_brief(self, build_prompt: PromptBuilder) -> PromptBuilder:
+        """*build_prompt*, followed by the start-on-queued-work brief once the launch has started this dispatch."""
+        started = self.queued_work_launch.started if self.queued_work_launch is not None else None
+        if started is None:
+            return build_prompt
+        brief = started.brief()
+
+        async def briefed() -> str | None:
+            prompt = await build_prompt()
+            return None if prompt is None else f'{prompt}\n\n{brief}'
+
+        return briefed
+
     async def _invoke(
         self,
         role: AgentRole,
@@ -16019,6 +16032,7 @@ class TaskWorkflow:
         every retry, so a retry is briefed from current state; it may return
         None only to cancel a retry.
         """
+        build_prompt = self._with_queued_work_brief(build_prompt)
         prompt = await build_prompt()
         if prompt is None:
             raise ValueError(

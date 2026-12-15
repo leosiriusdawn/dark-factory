@@ -146,6 +146,19 @@ class QueuedWorkStart:
     def event_data(self) -> dict[str, Any]:
         return {'base': self.base, 'main': self.main, 'edges': _edge_rows(self.tips)}
 
+    def brief(self) -> str:
+        """The prompt section that tells every agent of this dispatch what its branch is built on."""
+        bullets = '\n'.join(f'- task {edge.task} ({edge.kind.value}) at {edge.tip[:12]}' for edge in self.tips)
+        return (
+            '## Unmerged work under this branch\n\n'
+            f'This branch starts on base {self.base}, built from main at {self.main} and the tips of '
+            'work that is queued to merge but not merged yet:\n\n'
+            f'{bullets}\n\n'
+            f'`git log --oneline {self.main}..{self.base}` lists that work. '
+            'A failure in code you did not change may belong to that work: report it with '
+            'escalate_blocker, and do not repair it.'
+        )
+
 
 async def _run_git(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
     result = await run_git(cmd, cwd=cwd)
