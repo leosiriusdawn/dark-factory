@@ -401,28 +401,31 @@ class TestHappyPath:
                 req = await merge_queue.get()
                 req.result.set_result(MergeOutcome('done', merge_sha='FEEDFACE'))
 
-        asyncio.create_task(_stub_merge_worker(), name='test-stub-merge-worker')
+        stub_task = asyncio.create_task(_stub_merge_worker(), name='test-stub-merge-worker')
+        try:
+            workflow = TaskWorkflow(
+                assignment=task_assignment,
+                config=config,
+                git_ops=git_ops,
+                scheduler=scheduler,  # type: ignore[arg-type]
+                briefing=FakeBriefing(),  # type: ignore[arg-type]
+                mcp=FakeMcp(),  # type: ignore[arg-type]
+                merge_queue=merge_queue,
+            )
 
-        workflow = TaskWorkflow(
-            assignment=task_assignment,
-            config=config,
-            git_ops=git_ops,
-            scheduler=scheduler,  # type: ignore[arg-type]
-            briefing=FakeBriefing(),  # type: ignore[arg-type]
-            mcp=FakeMcp(),  # type: ignore[arg-type]
-            merge_queue=merge_queue,
-        )
+            monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+            monkeypatch.setattr(
+                'orchestrator.workflow.run_scoped_verification',
+                AsyncMock(return_value=VerifyResult(
+                    passed=True, test_output='OK', lint_output='',
+                    type_output='', summary='All checks passed',
+                )),
+            )
 
-        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, test_output='OK', lint_output='',
-                type_output='', summary='All checks passed',
-            )),
-        )
-
-        outcome = (await workflow.run()).outcome
+            outcome = (await workflow.run()).outcome
+        finally:
+            stub_task.cancel()
+            await asyncio.gather(stub_task, return_exceptions=True)
 
         assert outcome == WorkflowOutcome.DONE
         # After step-15: merge_sha 'FEEDFACE' from MergeOutcome must be recorded.
