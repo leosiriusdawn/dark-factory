@@ -6,6 +6,8 @@ Not collected by the suite (no ``test_`` prefix).  Each ``test_leaks_*`` /
 teardown, one that survives ONE cancel (a spawn cancelled before its pipes
 connect), one that refuses every cancel, and one whose cancel spawns a child
 (task 12356).  ``test_leaks_nothing`` must not be blamed for any of them.
+The last three shapes come from ``_leaked_task_shapes.py``, which the in-process
+tests share.
 """
 import asyncio
 import shutil
@@ -14,6 +16,11 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from _leaked_task_shapes import (
+    refuses_every_cancel,
+    spawns_a_child_when_cancelled,
+    survives_one_cancel,
+)
 
 #: Strong references, so no leaked task is garbage-collected before teardown.
 _KEEP: list[asyncio.Task] = []
@@ -29,34 +36,6 @@ async def _leaked_waiter() -> None:
 
 async def _leaked_by_fixture_teardown() -> None:
     await asyncio.Event().wait()
-
-
-async def _survives_one_cancel() -> None:
-    try:
-        await asyncio.Event().wait()
-    except asyncio.CancelledError:
-        await asyncio.Event().wait()
-
-
-async def _refuses_every_cancel() -> None:
-    while True:
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            continue
-
-
-async def _spawns_a_child_when_cancelled() -> None:
-    try:
-        await asyncio.Event().wait()
-    except asyncio.CancelledError:
-        proc = await asyncio.create_subprocess_exec(
-            'sleep', '1',
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        await proc.communicate()
-        raise
 
 
 @pytest_asyncio.fixture
@@ -83,13 +62,13 @@ async def test_an_inner_fixture_leaks_in_its_own_teardown(leaks_in_its_own_teard
 
 @pytest.mark.asyncio
 async def test_leaves_a_task_that_survives_one_cancel() -> None:
-    _keep(_survives_one_cancel(), 'survives-one-cancel')
+    _keep(survives_one_cancel(), 'survives-one-cancel')
     await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
 async def test_leaks_a_task_that_refuses_every_cancel() -> None:
-    _keep(_refuses_every_cancel(), 'refuses-every-cancel')
+    _keep(refuses_every_cancel(), 'refuses-every-cancel')
     await asyncio.sleep(0)
 
 
@@ -98,5 +77,5 @@ async def test_leaks_a_task_that_refuses_every_cancel() -> None:
 async def test_leaks_a_task_whose_cancel_spawns_a_child() -> None:
     if shutil.which('sleep') is None:
         pytest.skip('no `sleep` on PATH to spawn as the child')
-    _keep(_spawns_a_child_when_cancelled(), 'spawns-a-child-when-cancelled')
+    _keep(spawns_a_child_when_cancelled(), 'spawns-a-child-when-cancelled')
     await asyncio.sleep(0)

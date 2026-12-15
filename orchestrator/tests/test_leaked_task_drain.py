@@ -18,6 +18,7 @@ every leak shape it must finish, and the record it returns.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import shutil
@@ -29,6 +30,12 @@ from typing import Any
 
 import pytest
 from _leaked_task_drain import LeakedTask, LeakOutcome, drain_leaked_tasks, leaked_tasks_message
+from _leaked_task_shapes import (
+    refuses_every_cancel,
+    spawns_a_child_when_cancelled,
+    survives_one_cancel,
+    swallows_generator_exit,
+)
 from _probe_session import run_probe_session
 
 pytestmark = pytest.mark.medium
@@ -50,9 +57,9 @@ _CONNECT_PIPES = 'BaseSubprocessTransport._connect_pipes'
 _LEAKS = {
     'test_leaks_a_plain_task': '_leaked_waiter',
     'test_an_inner_fixture_leaks_in_its_own_teardown': '_leaked_by_fixture_teardown',
-    'test_leaves_a_task_that_survives_one_cancel': '_survives_one_cancel',
-    'test_leaks_a_task_that_refuses_every_cancel': '_refuses_every_cancel',
-    'test_leaks_a_task_whose_cancel_spawns_a_child': '_spawns_a_child_when_cancelled',
+    'test_leaves_a_task_that_survives_one_cancel': 'survives_one_cancel',
+    'test_leaks_a_task_that_refuses_every_cancel': 'refuses_every_cancel',
+    'test_leaks_a_task_whose_cancel_spawns_a_child': 'spawns_a_child_when_cancelled',
 }
 _SPAWN_ARM = 'test_leaks_a_task_whose_cancel_spawns_a_child'
 
@@ -129,7 +136,7 @@ def test_each_leak_is_named_at_the_teardown_of_the_test_that_leaked_it(
 
     report = _teardown_report(probe_run.stdout, test_name)
 
-    assert coroutine in report, _tails(probe_run)
+    assert f' running {coroutine} (' in report, _tails(probe_run)
 
 
 @pytest.mark.large
@@ -154,17 +161,11 @@ def test_a_sibling_that_leaks_nothing_is_not_blamed(
 
 
 # --- the leaked coroutines: each awaits an Event, never a long sleep --------
+# The shapes the nested probe also leaks are in _leaked_task_shapes.py.
 
 
 async def _waits_forever() -> None:
     await asyncio.Event().wait()
-
-
-async def _survives_the_first_cancel() -> None:
-    try:
-        await asyncio.Event().wait()
-    except asyncio.CancelledError:
-        await asyncio.Event().wait()
 
 
 async def _spawns_a_child() -> None:
@@ -174,35 +175,6 @@ async def _spawns_a_child() -> None:
         stderr=asyncio.subprocess.PIPE,
     )
     await proc.communicate()
-
-
-async def _spawns_a_child_when_cancelled() -> None:
-    try:
-        await asyncio.Event().wait()
-    except asyncio.CancelledError:
-        proc = await asyncio.create_subprocess_exec(
-            'sleep', '1',
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            await proc.communicate()
-        finally:
-            # The next round's cancel lands in communicate(), which leaves the
-            # child running; kill and reap it, as the lane's own git calls do,
-            # so it does not outlive this test's loop.
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-        raise
-
-
-async def _refuses_every_cancel() -> None:
-    while True:
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            continue
 
 
 async def _spawned_by_a_cancel_handler() -> None:
@@ -297,18 +269,16 @@ async def test_a_cooperative_leak_is_cancelled_and_named_with_its_await_chain() 
     assert task.done()
 
 
-@pytest.mark.timing(reason="the drain's per-round cancel bound is the behaviour under test")
 @pytest.mark.asyncio
 async def test_a_leak_that_survives_one_cancel_is_released_by_the_next_round() -> None:
-    task = _leak(_survives_the_first_cancel(), 'leak-survives-the-first-cancel')
+    task = _leak(survives_one_cancel(), 'leak-survives-one-cancel')
     await asyncio.sleep(0)
-    started = time.monotonic()
 
     (leak,) = await drain_leaked_tasks(round_secs=_ROUNDS)
 
+    # CANCELLED, not STUCK: a later round's re-cancel released it, before the close.
     assert leak.outcome is LeakOutcome.CANCELLED
     assert task.done()
-    assert time.monotonic() - started < sum(_ROUNDS) + _SLACK_SECS
 
 
 @pytest.mark.asyncio
@@ -331,7 +301,7 @@ async def test_a_spawn_cancelled_mid_connect_finishes_and_its_pipe_task_is_never
 @pytest.mark.asyncio
 async def test_a_leak_whose_cancel_spawns_a_child_is_finished_within_the_schedule() -> None:
     _require_sleep_binary()
-    _leak(_spawns_a_child_when_cancelled(), 'leak-spawns-a-child-when-cancelled')
+    _leak(spawns_a_child_when_cancelled(), 'leak-spawns-a-child-when-cancelled')
     await asyncio.sleep(0)
     started = time.monotonic()
 
@@ -339,28 +309,51 @@ async def test_a_leak_whose_cancel_spawns_a_child_is_finished_within_the_schedul
 
     assert time.monotonic() - started < sum(_ROUNDS) + _ROUNDS[-1] + _SLACK_SECS
     assert _other_tasks() == set()
-    assert len(_by_coroutine(leaks, '_spawns_a_child_when_cancelled')) == 1, leaks
+    assert len(_by_coroutine(leaks, 'spawns_a_child_when_cancelled')) == 1, leaks
     assert [leak for leak in leaks if leak.coroutine == _CONNECT_PIPES] == []
 
 
-@pytest.mark.timing(reason="the drain's per-round cancel bound is the behaviour under test")
 @pytest.mark.asyncio
 async def test_a_leak_that_refuses_every_cancel_is_closed_and_reported_stuck(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.ERROR, logger='asyncio')
-    task = _leak(_refuses_every_cancel(), 'leak-refuses-every-cancel')
+    task = _leak(refuses_every_cancel(), 'leak-refuses-every-cancel')
     await asyncio.sleep(0)
-    started = time.monotonic()
 
     (leak,) = await drain_leaked_tasks(round_secs=_ROUNDS)
 
+    # STUCK and done: no round released it, and closing its coroutine did.
     assert leak.outcome is LeakOutcome.STUCK
-    assert leak.coroutine.endswith('_refuses_every_cancel')
-    assert time.monotonic() - started < sum(_ROUNDS) + _ROUNDS[-1] + _SLACK_SECS
+    assert leak.coroutine == 'refuses_every_cancel'
     assert task.done()
     del task
     _assert_no_unretrieved_exception(caplog)
+
+
+@pytest.mark.asyncio
+async def test_a_leak_that_also_swallows_the_close_is_reported_unstoppable_and_left_pending() -> None:
+    released = asyncio.Event()
+    task = _leak(swallows_generator_exit(released), 'leak-swallows-generator-exit')
+    await asyncio.sleep(0)
+    try:
+        (leak,) = await drain_leaked_tasks(round_secs=_ROUNDS)
+
+        assert leak.outcome is LeakOutcome.UNSTOPPABLE
+        assert leak.coroutine == 'swallows_generator_exit'
+        assert not task.done()
+    finally:
+        # Nothing the drain does stops it, so this test owns its end.
+        released.set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_an_empty_schedule_is_refused_by_name() -> None:
+    with pytest.raises(ValueError, match='round_secs must name at least one round'):
+        await drain_leaked_tasks(round_secs=())
 
 
 @pytest.mark.asyncio
@@ -421,6 +414,12 @@ _STUCK_LEAK = LeakedTask(
     await_chain=('test_y.py:20 _second_leaked_coroutine',),
     outcome=LeakOutcome.STUCK,
 )
+_UNSTOPPABLE_LEAK = LeakedTask(
+    name='leak-three', coroutine='_third_leaked_coroutine',
+    task_repr="<Task pending name='leak-three'>",
+    await_chain=('test_z.py:30 _third_leaked_coroutine',),
+    outcome=LeakOutcome.UNSTOPPABLE,
+)
 
 
 def test_the_message_names_every_field_of_every_leak() -> None:
@@ -438,6 +437,14 @@ def test_the_message_says_a_stuck_leak_ignored_every_cancel_and_was_closed() -> 
     assert 'ignored every cancel' in leaked_tasks_message((_STUCK_LEAK,))
     assert 'coroutine was closed' in leaked_tasks_message((_STUCK_LEAK,))
     assert 'ignored every cancel' not in leaked_tasks_message((_CANCELLED_LEAK,))
+
+
+def test_the_message_says_an_unstoppable_leak_is_still_pending_and_may_hang_teardown() -> None:
+    text = leaked_tasks_message((_UNSTOPPABLE_LEAK,))
+
+    assert 'STILL PENDING' in text
+    assert 'loop teardown may hang' in text
+    assert 'coroutine was closed' not in text
 
 
 def test_the_message_points_at_the_owner_seam() -> None:

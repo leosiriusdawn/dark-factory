@@ -139,7 +139,10 @@ async def _drain_leaked_tasks(monkeypatch, _no_unexpected_exit_contract_violatio
     Task 5741; mechanism and bound in ``_leaked_task_drain.py``
     (``CANCEL_ROUND_SECS``). The drain re-cancels each round and, as a last
     resort, closes the coroutine of a task that ignores every cancel, so
-    ``asyncio.runners._cancel_all_tasks`` never meets a leak and cannot hang.
+    ``asyncio.runners._cancel_all_tasks`` meets no leak and cannot hang. The
+    one exception is a coroutine that also swallows that close's
+    ``GeneratorExit``: it is still pending, and the failure names it
+    ``unstoppable`` and warns that loop teardown may hang on it.
 
     Unlike the ``_reap_leaked_*`` fixtures, which silently clean up KNOWN leak
     classes and never fail a test, this backstop names whatever they leave:

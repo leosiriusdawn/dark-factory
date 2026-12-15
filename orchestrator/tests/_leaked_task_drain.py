@@ -12,6 +12,11 @@ a cancel handler that spawns a child (tasks 5741 and 12356).
 pipe-connecting task is never cancelled, and as a last resort the coroutine of
 a task that ignores every cancel is closed.  ``fail_on_leaked_tasks`` then
 fails the test that leaked them, naming each coroutine and where it waited.
+
+One shape survives even that: a coroutine that also swallows the
+``GeneratorExit`` of its close.  It is still pending when the drain returns,
+so loop teardown can still hang on it; the failure names it ``unstoppable``
+and says so.
 """
 
 from __future__ import annotations
@@ -33,7 +38,11 @@ class LeakOutcome(enum.Enum):
     CANCELLED = 'cancelled'
     FINISHED = 'finished'
     RAISED = 'raised'
+    #: Ignored every cancel round; closing its coroutine finished it.
     STUCK = 'stuck'
+    #: Ignored every cancel round AND the close: still pending, so loop
+    #: teardown may still hang on it.
+    UNSTOPPABLE = 'unstoppable'
 
 
 class _Sighting(NamedTuple):
@@ -80,8 +89,14 @@ async def drain_leaked_tasks(
     """Finish every task on the running loop but the caller's, within ``round_secs``.
 
     Returns one record per task found, in the order found; ``()`` at once when
-    there is none.  Every task it touched is done when it returns.
+    there is none.  Every task it touched is done when it returns, except one
+    recorded ``UNSTOPPABLE``: it swallowed the ``GeneratorExit`` of its close too.
     """
+    if not round_secs:
+        raise ValueError(
+            'drain_leaked_tasks: round_secs must name at least one round; '
+            'its last entry also bounds the wait after closing a stuck coroutine'
+        )
     sightings: dict[asyncio.Task[Any], _Sighting] = {}
     for secs in round_secs:
         pending = _pending_tasks()
@@ -118,6 +133,12 @@ def _describe(leak: LeakedTask) -> str:
     ]
     if leak.outcome is LeakOutcome.STUCK:
         lines.append('    it ignored every cancel, so its coroutine was closed')
+    elif leak.outcome is LeakOutcome.UNSTOPPABLE:
+        lines.append(
+            '    it ignored every cancel, and closing its coroutine did not stop it '
+            'either (as one that swallows GeneratorExit does): it is STILL PENDING, '
+            'so loop teardown may hang on it'
+        )
     return '\n'.join(lines)
 
 
@@ -148,7 +169,10 @@ async def _close_the_stuck(
     """Close the coroutine of every task still pending, then cancel it so it finishes.
 
     A closed coroutine can no longer refuse: the task's next step raises out of
-    it.  Its exception is retrieved by ``_records``.
+    it.  Its exception is retrieved by ``_records``.  A coroutine that swallows
+    the close's ``GeneratorExit`` makes ``close()`` raise ``RuntimeError`` and
+    stays suspended; whether the follow-up cancel then finished it is read off
+    ``task.done()`` by ``_outcome``.
     """
     pending = _pending_tasks()
     stuck = [task for task in pending if not _is_connect_pipes(task)]
@@ -202,14 +226,16 @@ def _records(
     sightings: dict[asyncio.Task[Any], _Sighting], stuck: Collection[asyncio.Task[Any]],
 ) -> tuple[LeakedTask, ...]:
     return tuple(
-        LeakedTask(*sighting, outcome=_outcome(task, stuck))
+        LeakedTask(**sighting._asdict(), outcome=_outcome(task, stuck))
         for task, sighting in sightings.items()
     )
 
 
 def _outcome(task: asyncio.Task[Any], stuck: Collection[asyncio.Task[Any]]) -> LeakOutcome:
     """Classify how *task* ended, retrieving its exception so asyncio never logs it."""
-    raised = task.exception() if task.done() and not task.cancelled() else None
+    if not task.done():
+        return LeakOutcome.UNSTOPPABLE
+    raised = task.exception() if not task.cancelled() else None
     if task in stuck:
         return LeakOutcome.STUCK
     if task.cancelled():
