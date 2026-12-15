@@ -47,7 +47,7 @@ from orchestrator.merge_lane.types import (
 from orchestrator.remote_gate import GateIdentityPair
 from orchestrator.verify_host_power import BatteryPolicy, HostPowerGate
 from orchestrator.verify_hosts import build_remote_runners
-from orchestrator.verify_runner import HostAllocator, RunnerUnavailable
+from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, SshHealthProbe
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -230,6 +230,11 @@ class HostQuarantine:
         """
         allocator = self._allocator()
         return allocator if isinstance(allocator, HostAllocator) else None
+
+    def _health_probe(self, host: str) -> SshHealthProbe | None:
+        """The health probe of the RemoteRunner the live allocator holds for *host*, else None."""
+        allocator = self._host_allocator()
+        return allocator.health_probe(host) if allocator is not None else None
 
     def is_quarantined(self, name: str) -> bool:
         """Whether *name* is out of the verify pool, for any reason."""
@@ -439,7 +444,7 @@ class HostQuarantine:
             entry.reason,
             streak=entry.streak,
             duration_s=duration_s,
-            ssh_target=self._runner_ssh_targets.get(host),
+            probe=self._health_probe(host),
             event_store=self._event_store(),
         )
 

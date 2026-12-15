@@ -48,10 +48,10 @@ from orchestrator.merge_lane.types import (
     _HostUnavailability,
 )
 from orchestrator.remote_gate import SHIM_REMEDY, shim_suspected
-from orchestrator.verify_runner import _SSH_BASE_OPTS
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
+    from orchestrator.verify_runner import SshHealthProbe
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -589,15 +589,10 @@ def _verify_host_skew_sentinel(host: str) -> str:
     return f'{_VERIFY_HOST_SKEW_SENTINEL_PREFIX}{host}'
 
 
-def ssh_health_probe_command(ssh_target: str) -> str:
-    """The shell line of the probe ``RemoteRunner.health`` runs against *ssh_target*."""
-    return shlex.join(['ssh', *_SSH_BASE_OPTS, ssh_target, 'true'])
-
-
-def _health_probe_lines(host: str, ssh_target: str | None) -> str:
-    if ssh_target is None:
-        return f'SSH target: unknown ({host!r} is not in the verify_runners config)\n'
-    return f'SSH target: {ssh_target}\nHealth probe: {ssh_health_probe_command(ssh_target)}\n'
+def _health_probe_lines(host: str, probe: SshHealthProbe | None) -> str:
+    if probe is None:
+        return f'SSH target: unknown (the host allocator holds no RemoteRunner for {host!r})\n'
+    return f'SSH target: {probe.ssh_target}\nHealth probe: {shlex.join(probe.argv)}\n'
 
 
 def _alarm_verify_host_unreachable(
@@ -607,7 +602,7 @@ def _alarm_verify_host_unreachable(
     *,
     streak: int,
     duration_s: float,
-    ssh_target: str | None,
+    probe: SshHealthProbe | None,
     event_store: Any = None,
 ) -> None:
     """Submit a dedup'd L1 escalation when a remote verify host is persistently unreachable.
@@ -618,10 +613,10 @@ def _alarm_verify_host_unreachable(
     is re-opened; recovery resolves it via
     :func:`_clear_verify_host_unreachable` (task 5290).
 
-    The detail names *ssh_target*, the configured ``ssh_host`` the runner
-    dials, which can differ from the runner name *host*, and the exact
-    health-probe command the reprobe runs against it, so a reader can repeat
-    the orchestrator's own recovery check.
+    The detail names *probe*'s ssh target, the host the runner dials, which
+    can differ from the runner name *host*, and the exact health-probe command
+    the reprobe runs against it, so a reader can repeat the orchestrator's own
+    recovery check.
 
     The escalation is:
 
@@ -642,9 +637,9 @@ def _alarm_verify_host_unreachable(
         reason: ``str(exc)`` from the most-recent ``RunnerUnavailable`` exception.
         streak: Consecutive RunnerUnavailable failure count for this episode.
         duration_s: Seconds since the first failure in this episode.
-        ssh_target: The runner's configured ``ssh_host``, or ``None`` when
-            *host* is not in the verify_runners config; the detail then says
-            so rather than guessing.
+        probe: The health probe of the RemoteRunner the worker's host
+            allocator holds for *host*, or ``None`` when it holds none; the
+            detail then says so rather than guessing.
         event_store: Optional event store; when provided a
             ``EventType.verify_host_unreachable`` event is emitted.
     """
@@ -664,7 +659,7 @@ def _alarm_verify_host_unreachable(
     )
     detail = (
         f'Host: {host}\n'
-        f'{_health_probe_lines(host, ssh_target)}'
+        f'{_health_probe_lines(host, probe)}'
         f'Reason: {reason}\n'
         f'Consecutive failures: {streak}\n'
         f'Duration since first failure: {duration_str}\n'
@@ -708,7 +703,8 @@ def _alarm_verify_host_unreachable(
         event_store.emit(
             EventType.verify_host_unreachable,
             data={
-                'host': host, 'ssh_target': ssh_target, 'reason': reason,
+                'host': host, 'ssh_target': probe.ssh_target if probe is not None else None,
+                'reason': reason,
                 'streak': streak, 'duration_s': duration_s,
             },
         )
