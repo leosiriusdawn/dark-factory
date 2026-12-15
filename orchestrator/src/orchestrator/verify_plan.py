@@ -1350,15 +1350,13 @@ def with_demanded_modules(
     executor's own call is then a no-op.
     """
     widened = with_artifact_consumer_modules(config, module_configs, existing_files, role)
-    if role == 'task' and _first_production_file(existing_files, widened) is not None:
-        present = {mc.prefix for mc in widened}
-        widened = [
-            *widened,
-            *(
-                mc for mc in config.module_configs_or_empty.values()
-                if _runs_on_every_production_diff(mc) and mc.prefix not in present
-            ),
-        ]
+    present = {mc.prefix for mc in widened}
+    never_cached = [
+        mc for mc in config.module_configs_or_empty.values()
+        if _runs_on_every_production_diff(mc) and mc.prefix not in present
+    ]
+    if role == 'task' and never_cached and _first_production_file(existing_files, widened) is not None:
+        widened = [*widened, *never_cached]
     if not _task_screen_applies(existing_files, widened, config, role):
         return widened
     runnable = screen.node_ids_by_module
@@ -2300,7 +2298,11 @@ def derive_verify_plan(
             {} if _source_owned_by_no_module(existing_files, module_configs)
             else _artifact_consumer_demand(existing_files, module_configs, role)
         )
-        never_cached_trigger = _first_production_file(existing_files, module_configs) if role == 'task' else None
+        never_cached_trigger = (
+            _first_production_file(existing_files, module_configs)
+            if role == 'task' and any(_runs_on_every_production_diff(mc) for mc in module_configs)
+            else None
+        )
         for mc in module_configs:
             if merge_full:
                 runs.extend(_derive_full_suite_runs(mc, role))
