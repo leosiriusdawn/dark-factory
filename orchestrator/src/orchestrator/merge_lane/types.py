@@ -16,7 +16,7 @@ import dataclasses
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -53,6 +53,7 @@ from orchestrator.merge_lane.vouching_verdict import (
 from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
+from orchestrator.verify_budget import derive_lane_timing
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -2907,3 +2908,25 @@ class EscalationRecord:
     summary: str
     detail: str
     suggested_action: str
+
+
+@dataclass(frozen=True)
+class LaneTimingBudgets:
+    """The merge lane's timing budgets, all derived from the merge-verify authorised budget (INV-16).
+
+    Built by :meth:`derive`, which checks every ordering of
+    ``orchestrator/src/orchestrator/verify_budget.py::derive_lane_timing``.
+    Direct construction checks nothing, so a test can pin small values.
+    """
+
+    authorised_command_budget_secs: float
+    no_progress_budget_secs: float
+    no_progress_probe_secs: float
+    worktree_grace_secs: float
+    periodic_reap_min_age_secs: float
+
+    @classmethod
+    def derive(
+        cls, config: OrchestratorConfig, covered: Sequence[ModuleConfig | None],
+    ) -> LaneTimingBudgets:
+        return cls(**derive_lane_timing(config, covered))

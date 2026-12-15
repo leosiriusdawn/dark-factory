@@ -72,12 +72,14 @@ from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.merge_verify_progress_config import MergeVerifyProgressConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
+from orchestrator.verify_budget import derive_lane_timing
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
 from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_battery_config import VerifyHostBatteryConfig
@@ -6535,6 +6537,10 @@ class OrchestratorConfig(BaseSettings):
     # plans/merge-pool-batches-prd.md 6.7): scanning, batch caps, checkpoints, rates.
     merge_evidence: MergeEvidenceConfig = Field(default_factory=MergeEvidenceConfig)
 
+    # The margins the lane timing budgets add to the merge-verify budget (task 9140,
+    # INV-16). Red tier: the merge worker derives its budgets once, at start.
+    merge_verify_progress: MergeVerifyProgressConfig = Field(default_factory=MergeVerifyProgressConfig)
+
     # The docs-only and comments-only merge gate (task 5411, docs/narrow-merge-gate.md). Off by default.
     narrow_merge_gate: NarrowMergeGateConfig = Field(default_factory=NarrowMergeGateConfig)
 
@@ -7743,6 +7749,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     # verify_env winning), and is a no-op when sccache is disabled.
     config.verify_env = config.effective_verify_env
     config._module_configs = _discover_module_configs(config.project_root)
+    derive_lane_timing(config, [None, *config.module_configs_or_empty.values()])
     # Warn when a discovered config prefix is deeper than lock_depth: its test/lint
     # commands will run in full verification, but scheduler and workflow consumers
     # truncate module paths to lock_depth components via normalize_lock, so the

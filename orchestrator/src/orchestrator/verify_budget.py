@@ -1,4 +1,9 @@
-"""The merge-verify budget: per-command verify timeouts and the longest one a merge verify can be granted.
+"""The merge-verify budget, and the merge-lane timing budgets derived from it.
+
+Holds the per-command verify timeout cascade, the longest timeout a merge
+verify can be granted, and INV-16 (``lane-budgets-exceed-verify-timeouts``):
+every lane timing budget is derived from that authorised budget and checked
+against one ordering table.
 
 A leaf: it imports the config types for annotations only, so config.py can
 import it at module level.
@@ -6,8 +11,10 @@ import it at module level.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+import operator
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -64,3 +71,118 @@ def merge_verify_command_budget_secs(
         for module in covered
         for is_cold in (False, True)
     )
+
+
+LANE_BUDGETS_INVARIANT = 'lane-budgets-exceed-verify-timeouts'
+
+Relation = Literal['>', '<', '>=']
+
+_RELATIONS: dict[Relation, Callable[[float, float], bool]] = {
+    '>': operator.gt,
+    '<': operator.lt,
+    '>=': operator.ge,
+}
+
+
+class LaneTimingConfigError(ValueError):
+    """A lane timing budget breaks one of INV-16's orderings."""
+
+    def __init__(
+        self, *, ordering: str, left_name: str, left_value: float,
+        relation: Relation, right_name: str, right_value: float,
+    ) -> None:
+        self.invariant = LANE_BUDGETS_INVARIANT
+        self.ordering = ordering
+        self.left_name = left_name
+        self.left_value = left_value
+        self.relation = relation
+        self.right_name = right_name
+        self.right_value = right_value
+        super().__init__(
+            f'{self.invariant}: {left_name}={left_value} must be {relation} '
+            f'{right_name}={right_value} ({ordering})',
+        )
+
+
+class LaneTimingFields(TypedDict):
+    authorised_command_budget_secs: float
+    no_progress_budget_secs: float
+    no_progress_probe_secs: float
+    worktree_grace_secs: float
+    periodic_reap_min_age_secs: float
+
+
+@dataclass(frozen=True)
+class _Ordering:
+    label: str
+    left_name: str
+    left_value: float
+    relation: Relation
+    right_name: str
+    right_value: float
+
+    def check(self) -> None:
+        if not _RELATIONS[self.relation](self.left_value, self.right_value):
+            raise LaneTimingConfigError(
+                ordering=self.label,
+                left_name=self.left_name, left_value=self.left_value,
+                relation=self.relation,
+                right_name=self.right_name, right_value=self.right_value,
+            )
+
+
+def derive_lane_timing(
+    config: OrchestratorConfig, covered: Sequence[ModuleConfig | None],
+) -> LaneTimingFields:
+    """The lane timing budgets for a merge lane verifying *covered*, checked against INV-16.
+
+    Raises :class:`LaneTimingConfigError` on the first ordering a budget breaks.
+    """
+    progress = config.merge_verify_progress
+    authorised = merge_verify_command_budget_secs(config, covered)
+    pinned = progress.no_progress_budget_secs
+    fields = LaneTimingFields(
+        authorised_command_budget_secs=authorised,
+        no_progress_budget_secs=(
+            pinned if pinned is not None else authorised + progress.no_progress_margin_secs
+        ),
+        no_progress_probe_secs=progress.probe_interval_secs,
+        worktree_grace_secs=authorised + progress.worktree_grace_margin_secs,
+        periodic_reap_min_age_secs=2 * authorised + progress.reap_margin_secs,
+    )
+    for ordering in _orderings(fields, pinned=pinned is not None, config=config):
+        ordering.check()
+    return fields
+
+
+def _orderings(
+    fields: LaneTimingFields, *, pinned: bool, config: OrchestratorConfig,
+) -> list[_Ordering]:
+    authorised = ('merge-verify authorised budget', fields['authorised_command_budget_secs'])
+    no_progress = (
+        'merge_verify_progress.no_progress_budget_secs' if pinned else 'no_progress_budget_secs',
+        fields['no_progress_budget_secs'],
+    )
+    grace = ('worktree_grace_secs', fields['worktree_grace_secs'])
+    reap = ('periodic_reap_min_age_secs', fields['periodic_reap_min_age_secs'])
+    rows = [
+        _Ordering('no-progress budget exceeds the authorised budget', *no_progress, '>', *authorised),
+        _Ordering(
+            'probe interval is shorter than the no-progress budget',
+            'merge_verify_progress.probe_interval_secs', fields['no_progress_probe_secs'],
+            '<', *no_progress,
+        ),
+        _Ordering('worktree grace exceeds the authorised budget', *grace, '>', *authorised),
+        _Ordering('periodic reap floor exceeds the worktree grace', *reap, '>', *grace),
+        _Ordering(
+            'periodic reap floor covers two authorised budgets', *reap,
+            '>=', 'twice the merge-verify authorised budget', 2 * fields['authorised_command_budget_secs'],
+        ),
+    ]
+    window = config.orchestrator_restart_min_interval_secs
+    if window > 0:
+        rows.append(_Ordering(
+            'periodic reap floor is inside the restart window', *reap,
+            '<', 'orchestrator_restart_min_interval_secs', window,
+        ))
+    return rows
