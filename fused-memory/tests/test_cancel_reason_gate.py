@@ -7,15 +7,23 @@ real stack _fm_cancel_children_stack builds; nothing private is patched.
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
 from _fm_cancel_children_stack import Stack, StackBuilder, StackFactory
-from shared.cancel_dispositions import CALLER_REASON_KINDS
+from shared.cancel_dispositions import (
+    CALLER_REASON_KINDS,
+    CancelReasonKind,
+    legacy_reason,
+    parse_reason_record,
+    reason_record_to_json,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -243,3 +251,242 @@ async def test_with_enforcement_off_a_supplied_reason_is_still_checked_and_stamp
     await _assert_untouched(stack, refused)
     assert valid['cancel_reason']['kind'] == 'false_positive'
     assert (await _metadata(stack, stamped))['cancel_reason'] == valid['cancel_reason']
+
+
+# --- the children gate: refused before any child write -----------------------------
+
+
+@dataclass(frozen=True)
+class StoreSnapshot:
+    statuses: dict[str, str]
+    edges: dict[int, list[int]]
+    stamped: frozenset[str]
+
+
+async def _snapshot(stack: Stack) -> StoreSnapshot:
+    tasks = (await stack.backend.get_tasks(stack.root))['tasks']
+    return StoreSnapshot(
+        statuses={str(task['id']): task['status'] for task in tasks},
+        edges=await stack.backend.get_dependency_edges(stack.root),
+        stamped=frozenset(
+            str(task['id']) for task in tasks
+            if {'cancel_dispositions', 'cancel_reason'} & set(task.get('metadata') or {})
+        ),
+    )
+
+
+async def _assert_nothing_written(stack: Stack, before: StoreSnapshot, parent: str) -> None:
+    assert await _snapshot(stack) == before
+    assert before.stamped == frozenset()
+    assert [
+        event for event in await stack.events('task_status_changed')
+        if event.payload.get('task_id') == parent
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_a_children_map_without_a_reason_is_refused_before_any_child_write(
+    stack: Stack,
+) -> None:
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C1', dependencies=[parent])
+    before = await _snapshot(stack)
+
+    result = await _cancel(stack, parent, children={child: {'action': 'keep'}})
+
+    _assert_required(result, parent)
+    await _assert_nothing_written(stack, before, parent)
+
+
+@pytest.mark.asyncio
+async def test_fold_and_moot_children_carry_the_reason_their_disposition_gives(
+    stack: Stack,
+) -> None:
+    parent = await stack.seed('pending', 'P')
+    superseder = await stack.seed('pending', 'S')
+    folded = await stack.seed('pending', 'C1', {'spawned_from': int(parent)})
+    mooted = await stack.seed('pending', 'C2', dependencies=[parent])
+
+    result = await _cancel(
+        stack, parent,
+        children={
+            folded: {'action': 'fold', 'into': int(superseder), 'reason': 'r1'},
+            mooted: {'action': 'moot', 'reason': 'r2'},
+        },
+        cancel_reason={'kind': 'superseded_by'},
+        superseded_by=[int(superseder)],
+    )
+
+    assert result.get('error') is None, result
+    assert (await _metadata(stack, parent))['cancel_reason']['kind'] == 'superseded_by'
+    fold_reason = (await _metadata(stack, folded))['cancel_reason']
+    assert (fold_reason['kind'], fold_reason['target'], fold_reason['note']) == (
+        'folded_into', int(superseder), 'r1',
+    )
+    moot_reason = (await _metadata(stack, mooted))['cancel_reason']
+    assert (moot_reason['kind'], moot_reason['note']) == ('moot', 'r2')
+
+
+@pytest.mark.asyncio
+async def test_a_late_call_needs_no_reason_and_its_moot_child_gets_one(stack: Stack) -> None:
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C2', dependencies=[parent])
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+
+    result = await _cancel(stack, parent, children={child: {'action': 'moot', 'reason': 'gone'}})
+
+    assert result['success'] is True, result
+    assert result['late_disposition'] is True, result
+    child_task = await stack.read(child)
+    assert child_task['status'] == 'cancelled'
+    assert child_task['metadata']['cancel_reason']['kind'] == 'moot'
+    assert 'cancel_reason' not in (await _metadata(stack, parent))
+
+
+# --- comma-separated calls -----------------------------------------------------------
+
+
+def _per_id(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {entry['task_id']: entry['result'] for entry in result['results']}
+
+
+@pytest.mark.asyncio
+async def test_one_reason_stamps_every_id_of_a_batch(stack: Stack) -> None:
+    first = await stack.seed('pending', 'A')
+    second = await stack.seed('pending', 'B')
+
+    result = await _cancel(stack, f'{first},{second}', cancel_reason={'kind': 'wont_fix'})
+
+    assert result['success'] is True, result
+    for task_id in (first, second):
+        assert (await _metadata(stack, task_id))['cancel_reason']['kind'] == 'wont_fix'
+        assert _per_id(result)[task_id]['cancel_reason']['kind'] == 'wont_fix'
+
+
+@pytest.mark.asyncio
+async def test_a_batch_without_a_reason_is_refused_per_id(stack: Stack) -> None:
+    first = await stack.seed('pending', 'A')
+    second = await stack.seed('pending', 'B')
+
+    result = await _cancel(stack, f'{first},{second}')
+
+    assert result['success'] is False, result
+    for task_id, per_id in _per_id(result).items():
+        _assert_required(per_id, task_id)
+        await _assert_untouched(stack, task_id)
+
+
+@pytest.mark.asyncio
+async def test_a_batch_reason_may_not_target_a_member(stack: Stack) -> None:
+    first = await stack.seed('pending', 'A')
+    second = await stack.seed('pending', 'B')
+
+    result = await _cancel(
+        stack, f'{first},{second}', cancel_reason={'kind': 'folded_into', 'target': int(first)},
+    )
+
+    _assert_invalid(result, 'target_is_task')
+    await _assert_untouched(stack, first)
+    await _assert_untouched(stack, second)
+
+
+# --- leaving cancelled -----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_reopen_clears_the_cancel_reason(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'T')
+    await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
+
+    reopened = await stack.interceptor.set_task_status(
+        task_id, 'pending', stack.root, reopen_reason='still needed', agent_id=_CANCELLER,
+    )
+
+    assert reopened.get('error') is None, reopened
+    task = await stack.read(task_id)
+    assert task['status'] == 'pending'
+    assert 'cancel_reason' not in (task.get('metadata') or {})
+
+
+# --- the MCP surface ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_set_task_status_tool_forwards_the_reason(stack: Stack) -> None:
+    task_id = await stack.seed('pending', 'T')
+
+    result = await stack.call(
+        'set_task_status', id=task_id, status='cancelled', cancel_reason={'kind': 'moot'},
+        agent_id=_CANCELLER,
+    )
+
+    assert result['cancel_reason']['kind'] == 'moot', result
+    assert (await _metadata(stack, task_id))['cancel_reason'] == result['cancel_reason']
+
+
+async def _planned(stack: Stack, *titles: str) -> list[str]:
+    born = [
+        await stack.call(
+            'submit_task', title=title, description=f'{title} body', planning_mode=True,
+            agent_id=_CANCELLER,
+        )
+        for title in titles
+    ]
+    assert all(task.get('status') == 'deferred' for task in born), born
+    return [str(task['task_id']) for task in born]
+
+
+@pytest.mark.asyncio
+async def test_commit_planning_forwards_the_reason_to_every_id(stack: Stack) -> None:
+    planned = await _planned(stack, 'planned A', 'planned B')
+
+    result = await stack.call(
+        'commit_planning', task_ids=','.join(planned), target_status='cancelled',
+        cancel_reason={'kind': 'moot'},
+    )
+
+    assert result['success'] is True, result
+    for task_id in planned:
+        assert (await _metadata(stack, task_id))['cancel_reason']['kind'] == 'moot'
+
+
+@pytest.mark.asyncio
+async def test_commit_planning_without_a_reason_is_refused_per_id(stack: Stack) -> None:
+    planned = await _planned(stack, 'planned A', 'planned B')
+
+    result = await stack.call(
+        'commit_planning', task_ids=','.join(planned), target_status='cancelled',
+    )
+
+    assert result['success'] is False, result
+    refusals = json.dumps(result)
+    assert refusals.count('cancel_reason_required') >= len(planned), result
+    for task_id in planned:
+        assert (await stack.read(task_id))['status'] == 'deferred'
+
+
+# --- the migration's premise -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_record_merges_onto_a_cancelled_task(stack: Stack) -> None:
+    task_id = await stack.seed('cancelled', 'T', {'x_cancel_reason': 'old text', 'files': ['a']})
+    record = reason_record_to_json(
+        legacy_reason(
+            legacy_keys=('x_cancel_reason',),
+            stamped_at=datetime(2026, 12, 15, tzinfo=UTC),
+            stamped_by='migrate-cancel-reasons',
+        )
+    )
+
+    result = await stack.interceptor.update_task(
+        task_id, stack.root, metadata=json.dumps({'cancel_reason': record}),
+        metadata_mode='merge', agent_id='migrate-cancel-reasons',
+    )
+
+    assert result.get('error') is None, result
+    metadata = await _metadata(stack, task_id)
+    stored = parse_reason_record(metadata['cancel_reason'])
+    assert (stored.kind, stored.legacy_keys) == (CancelReasonKind.LEGACY, ('x_cancel_reason',))
+    assert metadata['x_cancel_reason'] == 'old text'
+    assert metadata['files'] == ['a']
