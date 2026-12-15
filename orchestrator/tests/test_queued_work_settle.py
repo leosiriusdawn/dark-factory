@@ -9,7 +9,7 @@ injected runner.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,12 +23,14 @@ from _queued_work_settle_rig import (
     SettleScene,
     VirtualWait,
     build_settle_scene,
+    key_of,
     own_file,
 )
-from _stacked_repo import git
+from _stacked_repo import commit_files, git
 
 from orchestrator.attempt_register import AttemptState
-from orchestrator.branch_stack import StackBaseLedger, StackRecordState
+from orchestrator.branch_stack import BaseEdge, StackBaseLedger, StackRecordState
+from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
 from orchestrator.lock_table import EdgeKind
@@ -36,6 +38,7 @@ from orchestrator.queued_work_settle import (
     EdgeAnswer,
     EdgeState,
     QueuedWorkSettle,
+    Requeued,
     Settled,
     SettleEntry,
     SettleEntryState,
@@ -44,6 +47,7 @@ from orchestrator.queued_work_settle import (
     built_on_start,
     read_settle_entry,
 )
+from orchestrator.requeue_cause import RequeueCause
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
@@ -284,6 +288,7 @@ class Settling:
     verify: ScriptedVerify = field(default_factory=ScriptedVerify)
     merger: ScriptedMerger = field(default_factory=ScriptedMerger)
     windows_left: list[float] = field(default_factory=list)
+    run: Callable[..., Awaitable[tuple[int, str, str]]] = _run
     task: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -293,7 +298,7 @@ class Settling:
             entry,
             worktree=self.scene.n_worktree,
             git_ops=self.scene.git_ops,
-            run=_run,
+            run=self.run,
             scheduler=self.scene.rig.scheduler,
             events=self.scene.store,
             escalations=self.scene.escalations,
@@ -554,3 +559,158 @@ class TestKeepEdges:
         scheduler.keep_edges(N, ())
         assert scheduler.built_on_of(N) == ()
         assert not scheduler.lock_table.leads_to_task(N, 'S2')
+
+
+def _uncounted_requeues(scene: SettleScene, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    noted: list[str] = []
+    scheduler = scene.rig.scheduler
+    real = scheduler.note_uncounted_requeue
+
+    def note(task_id: str) -> None:
+        noted.append(task_id)
+        real(task_id)
+
+    monkeypatch.setattr(scheduler, 'note_uncounted_requeue', note)
+    return noted
+
+
+async def _base_edges(scene: SettleScene) -> tuple[str | None, frozenset[BaseEdge]]:
+    record = await scene.ledger.read(N_BRANCH)
+    if record.base is None:
+        return None, frozenset()
+    return record.base, (await scene.ledger.edges_of(record.base)).edges
+
+
+async def _commit_on(scene: SettleScene, task_id: str, writes: dict[str, str]) -> str:
+    return await commit_files(scene.worktree(task_id), writes, f'{task_id}: more work')
+
+
+class TestTheRestack:
+    async def test_a_resubmission_on_a_new_tip_restacks_and_the_task_waits_again(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        scene.reopen('S')
+        await settling.waits(2)
+        new_tip = await scene.reseal('S', new_tip=True)
+        await settling.waits(3)
+
+        base, edges = await _base_edges(scene)
+        assert base is not None and base != scene.base
+        assert edges == frozenset({BaseEdge('S', new_tip, BaseEdgeKind.LOCK)})
+        assert await scene.git_ops.is_ancestor_checked(new_tip, await scene.tip(N)) is True
+        assert await scene.git_ops.is_ancestor_checked(base, await scene.tip(N)) is True
+        assert settling.verify.calls == 1
+        assert _n_state(scene) is AttemptState.SEALED
+        assert [edge.built_on for edge in scene.rig.scheduler.built_on_of(N)] == [scene.attempt('S')]
+
+        await scene.land_as_built_on('S')
+        scene.end('S')
+        assert settling.task is not None
+        verdict = await asyncio.wait_for(settling.task, timeout=120)
+
+        assert isinstance(verdict, Settled)
+        assert verdict.restacks == 1
+        assert settling.verify.calls == 1
+        [row] = _settled_rows(scene)
+        assert row['restacks'] == 1
+        assert row['edges'] == [{'task_id': 'S', 'kind': 'lock', 'outcome': 'landed_as_built_on'}]
+        assert await _own_paths_above_main(scene) == [N_FILE]
+
+    async def test_a_cut_edge_restacks_onto_the_live_ones_and_frees_its_task_to_build_on_this_one(
+        self, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        s1_tip, s2_tip = await scene.tip('S1'), await scene.tip('S2')
+        scene.rig.scheduler.release('S1')
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        base, edges = await _base_edges(scene)
+        assert base is not None and base != scene.base
+        assert edges == frozenset({BaseEdge('S2', s2_tip, BaseEdgeKind.LOCK)})
+        n_tip = await scene.tip(N)
+        assert await scene.git_ops.is_ancestor_checked(s1_tip, n_tip) is False
+        assert not (scene.n_worktree / own_file('S1')).exists()
+        assert (scene.n_worktree / own_file('S2')).exists()
+        assert settling.verify.calls == 1
+        assert _n_state(scene) is AttemptState.SEALED
+        assert [edge.built_on for edge in scene.rig.scheduler.built_on_of(N)] == [scene.attempt('S2')]
+        assert scene.rig.built_on('S1', key_of('S1'), on=(N,))
+        await settling.stop()
+
+    async def test_own_commits_that_conflict_with_the_new_tip_requeue_uncounted(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        await commit_files(scene.n_worktree, {own_file('S'): 'N edits S\n'}, 'N: edit S')
+        n_tip = await scene.tip(N)
+        noted = _uncounted_requeues(scene, monkeypatch)
+        scene.reopen('S')
+        await scene.reseal('S', new_tip=True)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert verdict == Requeued(RequeueCause.RESTACK_CONFLICT, verdict.detail)
+        assert own_file('S') in verdict.detail
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).base == scene.base
+        assert noted == [N]
+        assert settling.verify.calls == 0
+
+    async def test_tips_that_no_longer_merge_together_requeue_uncounted(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        n_tip = await scene.tip(N)
+        noted = _uncounted_requeues(scene, monkeypatch)
+        scene.reopen('S2')
+        await _commit_on(scene, 'S2', {own_file('S1'): 'S2 writes it too\n'})
+        scene.register.seal(scene.attempt('S2'))
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Requeued)
+        assert verdict.cause is RequeueCause.RESTACK_CONFLICT
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).base == scene.base
+        assert noted == [N]
+
+    async def test_a_git_fault_while_building_the_base_is_an_unknown_round(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        n_tip = await scene.tip(N)
+        faulty = {'on': True}
+
+        async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+            if faulty['on'] and cmd[:2] == ['git', 'commit-tree']:
+                return 128, '', 'fatal: injected commit-tree failure'
+            return await _run(cmd, cwd=cwd)
+
+        scene.reopen('S')
+        await scene.reseal('S', new_tip=True)
+        settling = Settling(scene, VirtualWait(scene.clock), run=run)
+        await settling.start()
+        await settling.waits(1)
+
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).base == scene.base
+        assert settling.verify.calls == 0
+        assert _n_state(scene) is AttemptState.WORKING
+
+        faulty['on'] = False
+        await settling.wait.elapse()
+        await settling.waits(2)
+
+        assert (await scene.ledger.read(N_BRANCH)).base != scene.base
+        assert settling.verify.calls == 1
+        await settling.stop()
+
+    async def test_a_red_verify_after_the_restack_is_verify_red_on_the_new_base(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        scene.reopen('S')
+        new_tip = await scene.reseal('S', new_tip=True)
+
+        verdict, settling = await _settle_to_the_end(scene, verify=[False])
+
+        assert verdict == VerifyRed(after_restack=True)
+        base, edges = await _base_edges(scene)
+        assert base is not None and base != scene.base
+        assert edges == frozenset({BaseEdge('S', new_tip, BaseEdgeKind.LOCK)})
+        assert settling.verify.calls == 1
