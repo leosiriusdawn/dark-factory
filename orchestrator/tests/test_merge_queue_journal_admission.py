@@ -389,7 +389,7 @@ async def test_an_operator_merge_cancel_of_an_mcp_submitted_request_abandons_the
     await git_ops.commit(worktree, 'Add 206.txt')
     server = create_server(
         EscalationQueue(tmp_path / 'esc'), merge_queue=queue, orch_config=lane_config,
-        harness=types.SimpleNamespace(git_ops=git_ops, _merge_worker=None),
+        harness=types.SimpleNamespace(git_ops=git_ops),
     )
 
     async def call_tool(name: str, **kwargs: Any) -> Any:
