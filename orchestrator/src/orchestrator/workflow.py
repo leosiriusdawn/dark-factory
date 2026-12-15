@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeVar, assert_never, cast
 
 # escalation.pins is pure and imports only escalation.models, so it is
 # cycle-safe at module top (harness.py imports it the same way);
@@ -57,7 +57,7 @@ from shared.cost_store import CostStore
 from shared.declared_checks import declared_checks
 from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
-from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark, has_early_start_mark
+from shared.early_start_mark import has_early_start_mark
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
@@ -301,6 +301,7 @@ from orchestrator.queued_work_settle import (
     SettleScheduler,
     SettleVerifyRed,
     VerifyRed,
+    classify_settle_entry,
     read_settle_entry,
     wait_for_change_or_timeout,
 )
@@ -5108,68 +5109,63 @@ class TaskWorkflow:
         )
 
     async def _read_settle_entry(self) -> SettleEntry:
-        """Whether the settle at merge entry applies to this task's branch (queued_work_settle.py::read_settle_entry).
+        """Where this task's branch stands against the stack-base ledger (queued_work_settle.py::classify_settle_entry).
 
-        A read that raises is an unreadable read: the settle applies, as an
-        unknown round, only to a task carrying the early-start mark.
+        The settle at merge entry applies when the entry says so, and every
+        whole-branch rebase is withheld by the same read
+        (_whole_branch_rebase_withheld).  A read that raises is an unreadable
+        record, classified like any other.
         """
-        metadata = self._early_start_metadata()
+        branch = f'{self.git_ops.config.branch_prefix}{self.task_id}'
+        marked = self._early_start_marked()
         try:
-            return await read_settle_entry(
-                StackBaseLedger(self.git_ops.project_root, _run),
-                f'{self.git_ops.config.branch_prefix}{self.task_id}',
-                task_metadata=metadata,
-            )
+            return await read_settle_entry(StackBaseLedger(self.git_ops.project_root, _run), branch, marked=marked)
         except Exception as exc:
-            detail = f'the stack-base record of task {self.task_id} could not be read: {exc!r}'
-            if has_early_start_mark(metadata):
-                return SettleEntry(SettleEntryState.UNREADABLE, detail=detail)
-            logger.warning('%s; the task carries no early-start mark, so its merge phase is today\'s', detail)
-            return SettleEntry(SettleEntryState.NOT_STACKED, detail=detail)
+            entry = classify_settle_entry(
+                StackBaseRead(StackRecordState.UNREADABLE, detail=f'it could not be read: {exc!r}'), None, marked=marked,
+            )
+            if not entry.applies:
+                logger.warning(
+                    '%s: %s; the task carries no early-start mark, so its merge phase is today\'s', branch, entry.detail,
+                )
+            return entry
 
-    def _early_start_metadata(self) -> Mapping[str, Any] | None:
-        """The task's metadata, carrying the early-start mark once this run's launch has written it.
+    def _early_start_marked(self) -> bool:
+        """Whether this task carries the early-start mark, or this run's launch has just written it.
 
         The claimed row predates the mark the launch writes to the store
         (queued_work_launch.py::QueuedWorkLaunch._announce), so a task started
-        on queued work in this run would otherwise read as unmarked, and an
-        unreadable record as today's merge phase.
+        on queued work in this run is marked from its launch on.
         """
-        metadata = self.task.get('metadata')
         launched = self.queued_work_launch is not None and self.queued_work_launch.started is not None
-        if not launched or has_early_start_mark(metadata):
-            return metadata
-        return {**(metadata if isinstance(metadata, Mapping) else {}), EARLY_START_METADATA_KEY: early_start_mark()}
+        return launched or has_early_start_mark(self.task.get('metadata'))
 
     async def _whole_branch_rebase_withheld(self, site: str) -> bool:
-        """Whether *site* must not rebase the whole branch: its stack-base record is present or unreadable.
+        """Whether *site* must not rebase the whole branch, as the settle's entry read decides.
 
-        The settle's replay (queued_work_settle.py::QueuedWorkSettle) is the
-        only replay of such a branch's own commits; a whole-branch rebase
-        would carry the unlanded work it is built on onto main with it.  An
+        A branch built on a recorded base, with or without edges, keeps that
+        base out of main: a whole-branch rebase would carry the unlanded work
+        it is built on onto main with it, so only the settle's replay
+        (queued_work_settle.py::QueuedWorkSettle) moves its own commits.  An
         unreadable record withholds the rebase only for a task carrying the
-        early-start mark, as the settle's entry read decides
-        (queued_work_settle.py::read_settle_entry): a git fault never stalls an
-        ordinary task.
+        early-start mark: a git fault never stalls an ordinary task.
         """
-        branch = f'{self.git_ops.config.branch_prefix}{self.task_id}'
-        try:
-            record = await StackBaseLedger(self.git_ops.project_root, _run).read(branch)
-        except Exception as exc:
-            record = StackBaseRead(StackRecordState.UNREADABLE, detail=repr(exc))
-        if record.state is StackRecordState.ABSENT:
+        entry = await self._read_settle_entry()
+        if not entry.withholds_whole_branch_rebase:
             return False
-        if record.state is StackRecordState.UNREADABLE and not has_early_start_mark(self._early_start_metadata()):
+        detail = f': {entry.detail}' if entry.detail else ''
+        if entry.state is SettleEntryState.RECORDED_WITHOUT_EDGES:
             logger.warning(
-                'Task %s: the stack-base record of %s is unreadable (%s); the task carries no early-start '
-                'mark, so %s rebases the whole branch as before', self.task_id, branch, record.detail, site,
+                'Task %s: %s does not rebase the whole branch: it is built on recorded base %s, which names no '
+                'edge%s; its merge phase is today\'s, without a whole-branch rebase',
+                self.task_id, site, entry.base, detail,
             )
-            return False
-        logger.warning(
-            'Task %s: %s does not rebase the whole branch %s: its stack-base record is %s (base %s)%s; '
-            'only the settle at merge entry replays its own commits',
-            self.task_id, site, branch, record.state, record.base, f': {record.detail}' if record.detail else '',
-        )
+        else:
+            logger.warning(
+                'Task %s: %s does not rebase the whole branch: its stack-base entry is %s (base %s)%s; '
+                'only the settle at merge entry replays its own commits',
+                self.task_id, site, entry.state, entry.base, detail,
+            )
         return True
 
     async def _run_settle(self, entry: SettleEntry) -> WorkflowOutcome | None:
@@ -5196,40 +5192,42 @@ class TaskWorkflow:
                 monotonic=time.monotonic,
             )
         verdict = await self._settle.run()
-        if isinstance(verdict, NotStacked):
-            # Read again, the ledger names no edge: today's merge phase, with no
-            # submission mark and no base-commit update.
-            self._settle = None
-            return None
-        if isinstance(verdict, Settled):
-            main = await self.git_ops.get_main_sha()
-            if self.artifacts is not None:
-                self.artifacts.update_base_commit(main)
-            self._base_commit = main
-            self._settle_submission_owed = True
-            return None
-        if isinstance(verdict, Returned):
-            return await self._exit_requeued(
-                f'queued_work_returned: task {verdict.edge.task}, a dependency this task is built on, dropped out',
-                detail=f'{verdict.edge.task} at {verdict.edge.tip}; the branch and its stack-base record are kept',
-                api_error_status=None, requeue_cause=RequeueCause.QUEUED_WORK_RETURNED,
-                counts_against_requeue_cap=False,
-            )
-        if isinstance(verdict, Requeued):
-            return await self._exit_requeued(
-                f'{verdict.cause.value}: {verdict.detail}', detail=verdict.detail,
-                api_error_status=None, requeue_cause=verdict.cause, counts_against_requeue_cap=False,
-            )
-        if isinstance(verdict, Blocked):
-            return await self._mark_blocked(verdict.reason, detail=verdict.reason, dry_run_spawn=DryRunSpawn.NEVER)
-        if isinstance(verdict, VerifyRed):
-            # After the replay the record is gone, so the next merge entry
-            # reads no settle; its first submission is still the settle's.
-            if not verdict.after_restack:
+        match verdict:
+            case NotStacked():
+                # Read again, the ledger names no edge: today's merge phase, with no
+                # submission mark and no base-commit update.
+                self._settle = None
+                return None
+            case Settled():
+                main = await self.git_ops.get_main_sha()
+                if self.artifacts is not None:
+                    self.artifacts.update_base_commit(main)
+                self._base_commit = main
                 self._settle_submission_owed = True
-            await self._leave_pre_enqueue_window()
-            raise SettleVerifyRed(verdict)
-        return await self._mark_blocked(f'The settle at merge entry ended {verdict!r}', dry_run_spawn=DryRunSpawn.NEVER)
+                return None
+            case Returned():
+                return await self._exit_requeued(
+                    f'queued_work_returned: task {verdict.edge.task}, a dependency this task is built on, dropped out',
+                    detail=f'{verdict.edge.task} at {verdict.edge.tip}; the branch and its stack-base record are kept',
+                    api_error_status=None, requeue_cause=RequeueCause.QUEUED_WORK_RETURNED,
+                    counts_against_requeue_cap=False,
+                )
+            case Requeued():
+                return await self._exit_requeued(
+                    f'{verdict.cause.value}: {verdict.detail}', detail=verdict.detail,
+                    api_error_status=None, requeue_cause=verdict.cause, counts_against_requeue_cap=False,
+                )
+            case Blocked():
+                return await self._mark_blocked(verdict.reason, detail=verdict.reason, dry_run_spawn=DryRunSpawn.NEVER)
+            case VerifyRed():
+                # After the replay the record is gone, so the next merge entry
+                # reads no settle; its first submission is still the settle's.
+                if not verdict.after_restack:
+                    self._settle_submission_owed = True
+                await self._leave_pre_enqueue_window()
+                raise SettleVerifyRed(verdict)
+            case _:
+                assert_never(verdict)
 
     async def _settle_wait(self, change: Awaitable[int], timeout: float) -> bool:
         """The settle's wait port: the register's change or *timeout*, ended early by a soft cancel."""

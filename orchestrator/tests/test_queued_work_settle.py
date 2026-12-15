@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import functools
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -33,20 +33,22 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _stacked_repo import commit_files, git
 from escalation.models import Escalation
+from escalation.pins import needs_human
 
 from orchestrator import queued_work_settle
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import (
     STACK_BASE_REF_NAMESPACE,
     BaseEdge,
+    BaseEdgesRead,
     StackBaseLedger,
+    StackBaseRead,
     StackRecordState,
 )
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
 from orchestrator.lock_table import EdgeKind
-from orchestrator.own_work_replay import OwnWorkReplay, ReplayOutcome
 from orchestrator.queued_work_settle import (
     SETTLE_AGENT_ROLE,
     SETTLE_BLOCK_REASON_PREFIX,
@@ -63,25 +65,23 @@ from orchestrator.queued_work_settle import (
     VerifyRed,
     answer_edges,
     built_on_start,
+    classify_settle_entry,
     close_settle_alarms,
     read_settle_entry,
 )
-from orchestrator.ref_ledger import GitRunner
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.workflow import _is_gating_escalation
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
 LOCK, DEPENDENCY = EdgeKind.LOCK, EdgeKind.DEPENDENCY
-_MARK = {'early_start': {'ledger_record': True}}
 
 
 async def _failing_run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
     return 128, '', 'fatal: injected'
 
 
-async def _entry(scene: SettleScene, *, metadata: dict | None = None) -> SettleEntry:
-    return await read_settle_entry(scene.ledger, N_BRANCH, task_metadata=metadata)
+async def _entry(scene: SettleScene, *, marked: bool = False) -> SettleEntry:
+    return await read_settle_entry(scene.ledger, N_BRANCH, marked=marked)
 
 
 async def _answers(scene: SettleScene) -> dict[str, EdgeAnswer]:
@@ -110,10 +110,11 @@ class TestReadSettleEntry:
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.ledger.forget(N_BRANCH)
 
-        entry = await _entry(scene, metadata=_MARK)
+        entry = await _entry(scene, marked=True)
 
         assert entry.state is SettleEntryState.NOT_STACKED
         assert not entry.applies
+        assert not entry.withholds_whole_branch_rebase
 
     async def test_a_record_whose_base_has_edges_is_stacked_and_carries_them(self, schedulers, tmp_path, monkeypatch):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('P', DEPENDENCY)))
@@ -122,33 +123,79 @@ class TestReadSettleEntry:
 
         assert entry.state is SettleEntryState.STACKED
         assert entry.applies
+        assert entry.withholds_whole_branch_rebase
         assert entry.base == scene.base
         assert entry.edges == frozenset(scene.edges)
 
-    async def test_a_record_whose_base_has_no_edges_is_todays_path(self, schedulers, tmp_path, monkeypatch):
+    async def test_a_record_whose_base_has_no_edges_is_todays_path_without_a_whole_branch_rebase(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         main = await scene.main()
         await scene.ledger.record(N_BRANCH, main)
 
-        entry = await _entry(scene, metadata=_MARK)
+        entry = await _entry(scene, marked=True)
 
-        assert entry.state is SettleEntryState.NOT_STACKED
+        assert entry.state is SettleEntryState.RECORDED_WITHOUT_EDGES
+        assert entry.base == main
+        assert not entry.applies
+        assert entry.withholds_whole_branch_rebase
 
     @pytest.mark.parametrize(
-        ('metadata', 'expected'),
-        [(_MARK, SettleEntryState.UNREADABLE), (None, SettleEntryState.NOT_STACKED), ({}, SettleEntryState.NOT_STACKED)],
-        ids=['marked', 'no-metadata', 'unmarked'],
+        ('marked', 'expected'),
+        [(True, SettleEntryState.UNREADABLE), (False, SettleEntryState.NOT_STACKED)],
+        ids=['marked', 'unmarked'],
     )
-    async def test_an_unreadable_record_settles_only_with_the_mark(self, schedulers, tmp_path, monkeypatch, metadata, expected):
+    async def test_an_unreadable_record_settles_only_with_the_mark(self, schedulers, tmp_path, monkeypatch, marked, expected):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         failing = StackBaseLedger(scene.root, _failing_run)
 
-        entry = await read_settle_entry(failing, N_BRANCH, task_metadata=metadata)
+        entry = await read_settle_entry(failing, N_BRANCH, marked=marked)
 
         assert entry.state is expected
-        assert entry.applies is (expected is SettleEntryState.UNREADABLE)
+        assert entry.applies is marked
+        assert entry.withholds_whole_branch_rebase is marked
         if expected is SettleEntryState.UNREADABLE:
             assert 'injected' in entry.detail
+
+
+_SHA = 'a' * 40
+_EDGE = BaseEdge('S', 'b' * 40, BaseEdgeKind.LOCK)
+
+
+class TestClassifySettleEntry:
+    """The one decision both the settle and the whole-branch rebase guard read."""
+
+    @pytest.mark.parametrize(
+        ('record', 'edges', 'marked', 'expected'),
+        [
+            (StackBaseRead(StackRecordState.ABSENT), None, True, SettleEntryState.NOT_STACKED),
+            (StackBaseRead(StackRecordState.RECORDED, _SHA), BaseEdgesRead(StackRecordState.RECORDED, frozenset({_EDGE})),
+             False, SettleEntryState.STACKED),
+            (StackBaseRead(StackRecordState.RECORDED, _SHA), BaseEdgesRead(StackRecordState.ABSENT),
+             True, SettleEntryState.RECORDED_WITHOUT_EDGES),
+            (StackBaseRead(StackRecordState.RECORDED, _SHA), BaseEdgesRead(StackRecordState.UNREADABLE, detail='x'),
+             True, SettleEntryState.UNREADABLE),
+            (StackBaseRead(StackRecordState.RECORDED, _SHA), BaseEdgesRead(StackRecordState.UNREADABLE, detail='x'),
+             False, SettleEntryState.RECORDED_WITHOUT_EDGES),
+            (StackBaseRead(StackRecordState.UNREADABLE, detail='x'), None, True, SettleEntryState.UNREADABLE),
+            (StackBaseRead(StackRecordState.UNREADABLE, detail='x'), None, False, SettleEntryState.NOT_STACKED),
+        ],
+        ids=[
+            'absent', 'edges', 'no-edges', 'edges-unreadable-marked', 'edges-unreadable-unmarked',
+            'record-unreadable-marked', 'record-unreadable-unmarked',
+        ],
+    )
+    async def test_each_read_has_one_standing(self, record, edges, marked, expected):
+        entry = classify_settle_entry(record, edges, marked=marked)
+
+        assert entry.state is expected
+        assert entry.applies is (expected in (SettleEntryState.STACKED, SettleEntryState.UNREADABLE))
+        assert entry.withholds_whole_branch_rebase is (expected is not SettleEntryState.NOT_STACKED)
+
+    async def test_a_recorded_base_whose_edges_were_not_read_is_refused(self):
+        with pytest.raises(ValueError, match='not read'):
+            classify_settle_entry(StackBaseRead(StackRecordState.RECORDED, _SHA), None, marked=True)
 
 
 class TestLanded:
@@ -322,7 +369,7 @@ class Settling:
     async def start(self) -> None:
         entry = self.entry if self.entry is not None else await _entry(self.scene)
         read_entry = self.read_entry or functools.partial(
-            read_settle_entry, self.scene.ledger, N_BRANCH, task_metadata=_MARK,
+            read_settle_entry, self.scene.ledger, N_BRANCH, marked=True,
         )
         settle = QueuedWorkSettle(
             N,
@@ -799,8 +846,11 @@ async def _conflict_scene(
     return scene
 
 
-async def _settle_with(scene: SettleScene, merger: ScriptedMerger, *, verify: list[bool] | None = None) -> tuple[SettleVerdict, Settling]:
-    settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify(list(verify or [])), merger=merger)
+async def _settle_with(
+    scene: SettleScene, merger: ScriptedMerger, *, verify: list[bool] | None = None,
+    run: Callable[..., Awaitable[tuple[int, str, str]]] = _run,
+) -> tuple[SettleVerdict, Settling]:
+    settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify(list(verify or [])), merger=merger, run=run)
     await settling.start()
     assert settling.task is not None
     return await wait_responsive(settling.task, label='the settle returns its verdict'), settling
@@ -865,34 +915,44 @@ class TestThePausedReplay:
 
     async def test_a_continue_that_fails_its_check_blocks_with_its_detail(self, schedulers, tmp_path, monkeypatch):
         scene = await _conflict_scene(schedulers, tmp_path, monkeypatch)
-        real = queued_work_settle.continue_own_work_replay
+        run = _FailOnceAfter(after=('rebase', '--continue'), fails=('symbolic-ref',), stderr='injected check failure')
 
-        async def failing_check(run: GitRunner, paused: OwnWorkReplay, *, ledger: StackBaseLedger) -> OwnWorkReplay:
-            done = await real(run, paused, ledger=ledger)
-            return replace(done, outcome=ReplayOutcome.CHECK_FAILED, new_tip=None, detail='injected check failure')
+        verdict, _ = await _settle_with(scene, ScriptedMerger(resolution='resolved\n'), run=run)
 
-        monkeypatch.setattr(queued_work_settle, 'continue_own_work_replay', failing_check)
-
-        verdict, _ = await _settle_with(scene, ScriptedMerger(resolution='resolved\n'))
-
+        assert run.failed
         assert isinstance(verdict, Blocked)
         assert 'injected check failure' in verdict.reason
 
     async def test_an_abort_that_fails_blocks_with_its_detail(self, schedulers, tmp_path, monkeypatch):
         scene = await _conflict_scene(schedulers, tmp_path, monkeypatch)
-        real = queued_work_settle.abort_own_work_replay
+        run = _FailOnceAfter(after=('rebase', '--abort'), fails=('rev-parse', 'HEAD'), stderr='injected abort failure')
 
-        async def failing_abort(run: GitRunner, paused: OwnWorkReplay) -> OwnWorkReplay:
-            aborted = await real(run, paused)
-            return replace(aborted, outcome=ReplayOutcome.ABORT_FAILED, detail='injected abort failure')
+        verdict, _ = await _settle_with(scene, ScriptedMerger(), run=run)
 
-        monkeypatch.setattr(queued_work_settle, 'abort_own_work_replay', failing_abort)
-
-        verdict, _ = await _settle_with(scene, ScriptedMerger())
-
+        assert run.failed
         assert isinstance(verdict, Blocked)
         assert 'injected abort failure' in verdict.reason
         assert _S_FILE in verdict.reason
+
+
+@dataclass
+class _FailOnceAfter:
+    """The settle's git runner: once a command carrying every word of *after* has run, the next one carrying every word of *fails* fails with *stderr*."""
+
+    after: tuple[str, ...]
+    fails: tuple[str, ...]
+    stderr: str
+    armed: bool = False
+    failed: bool = False
+
+    async def __call__(self, cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        if self.armed and not self.failed and all(word in cmd for word in self.fails):
+            self.failed = True
+            return 128, '', f'fatal: {self.stderr}'
+        result = await _run(cmd, cwd=cwd)
+        if all(word in cmd for word in self.after):
+            self.armed = True
+        return result
 
 
 def _alarms(scene: SettleScene, *, status: str | None = 'pending', category: str | None = None) -> list[Escalation]:
@@ -927,7 +987,7 @@ class TestTheWaitAlarm:
         assert alarm.level == 1
         assert alarm.severity == 'blocking'
         assert alarm.category == 'merge_request_stuck'
-        assert not _is_gating_escalation(alarm)
+        assert not needs_human(alarm), 'an L1 blocking alarm that needs no human does not gate the workflow'
         for task_id in ('S1', 'S2'):
             assert f'task {task_id} attempt {scene.attempt(task_id).serial}' in alarm.detail
 
@@ -976,7 +1036,7 @@ class TestTheUnknownStreakAlarm:
         [alarm] = _alarms(scene)
         assert alarm.category == 'landing_detector_git_error'
         assert alarm.level == 1 and alarm.severity == 'blocking'
-        assert not _is_gating_escalation(alarm)
+        assert not needs_human(alarm), 'an L1 blocking alarm that needs no human does not gate the workflow'
         assert 'injected read failure' in alarm.detail
         assert settling.task is not None and not settling.task.done()
         assert await scene.tip(N) == n_tip
@@ -1055,7 +1115,7 @@ def _unreadable_settling(scene: SettleScene, ledger_run: _ToggledLedgerRun) -> S
         VirtualWait(scene.clock),
         entry=SettleEntry(SettleEntryState.UNREADABLE, detail='injected'),
         read_entry=functools.partial(
-            read_settle_entry, StackBaseLedger(scene.root, ledger_run), N_BRANCH, task_metadata=_MARK,
+            read_settle_entry, StackBaseLedger(scene.root, ledger_run), N_BRANCH, marked=True,
         ),
     )
 

@@ -33,7 +33,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from escalation.models import Escalation
-from shared.early_start_mark import has_early_start_mark
 
 from orchestrator.attempt_register import AttemptId, AttemptState
 from orchestrator.branch_stack import (
@@ -94,6 +93,7 @@ __all__ = [
     'SettleEntryState',
     'answer_edges',
     'built_on_start',
+    'classify_settle_entry',
     'close_settle_alarms',
     'read_settle_entry',
     'wait_for_change_or_timeout',
@@ -134,12 +134,22 @@ class LandingRows(Protocol):
 
 
 class SettleEntryState(StrEnum):
-    #: No record, or a record whose base has no edges: today's merge phase.
+    """Where a branch stands against the stack-base ledger: the one home of that decision (classify_settle_entry)."""
+
+    #: No record, or an unreadable read for a task without the early-start mark: today's merge phase.
     NOT_STACKED = 'not_stacked'
+    #: A record whose base names no edge (a train base, say), or whose edges
+    #: an unmarked task cannot read: today's merge phase, but the branch is
+    #: still built on its recorded base, so no whole-branch rebase.
+    RECORDED_WITHOUT_EDGES = 'recorded_without_edges'
     #: A record whose base has edges: the settle applies.
     STACKED = 'stacked'
     #: The ledger could not be read for a task that carries the early-start mark.
     UNREADABLE = 'unreadable'
+
+
+#: The states whose branch carries a stack-base record.
+_RECORDED_STATES = frozenset({SettleEntryState.RECORDED_WITHOUT_EDGES, SettleEntryState.STACKED})
 
 
 @dataclass(frozen=True)
@@ -153,39 +163,60 @@ class SettleEntry:
 
     def __post_init__(self) -> None:
         stacked = self.state is SettleEntryState.STACKED
-        if stacked != (self.base is not None and bool(self.edges)):
+        recorded = self.state in _RECORDED_STATES
+        if stacked != bool(self.edges) or recorded != (self.base is not None):
             raise ValueError(f'a {self.state} settle entry cannot have base {self.base} and {len(self.edges)} edges')
 
     @property
     def applies(self) -> bool:
+        """The settle runs: the base has edges, or a marked task's read failed (an unknown round)."""
+        return self.state in (SettleEntryState.STACKED, SettleEntryState.UNREADABLE)
+
+    @property
+    def withholds_whole_branch_rebase(self) -> bool:
+        """No whole-branch rebase: the branch is built on a recorded base, or a marked task's read failed."""
         return self.state is not SettleEntryState.NOT_STACKED
 
 
-async def read_settle_entry(
-    ledger: SettleLedger, full_branch: str, *, task_metadata: Mapping[str, Any] | None,
-) -> SettleEntry:
+def classify_settle_entry(record: StackBaseRead, edges: BaseEdgesRead | None, *, marked: bool) -> SettleEntry:
     """The ledger is the source of truth; the early-start mark only tells an unreadable read apart (PRD 5.3).
 
-    An unreadable read settles, as an unknown round, only a task that carries
-    the mark: a git fault must never stall an ordinary task's merge, and a
-    task with edges must never submit on a read that failed.
+    *edges* is the read of the recorded base's edges, None when *record*
+    names no base.  An unreadable read settles, as an unknown round, only a
+    task that carries the mark (*marked*): a git fault must never stall an
+    ordinary task's merge, and a task with edges must never submit on a read
+    that failed.
     """
-    record = await ledger.read(full_branch)
     if record.state is StackRecordState.RECORDED and record.base is not None:
-        edges = await ledger.edges_of(record.base)
+        if edges is None:
+            raise ValueError(f'the edges of recorded base {record.base} were not read')
         if edges.state is StackRecordState.RECORDED:
             return SettleEntry(SettleEntryState.STACKED, record.base, edges.edges)
         if edges.state is StackRecordState.ABSENT:
-            return SettleEntry(SettleEntryState.NOT_STACKED)
-        detail = f'the edges of base {record.base} of {full_branch} are unreadable: {edges.detail}'
-    elif record.state is StackRecordState.ABSENT:
+            return SettleEntry(SettleEntryState.RECORDED_WITHOUT_EDGES, record.base)
+        detail = f'the edges of base {record.base} are unreadable: {edges.detail}'
+        if marked:
+            return SettleEntry(SettleEntryState.UNREADABLE, detail=detail)
+        return SettleEntry(SettleEntryState.RECORDED_WITHOUT_EDGES, record.base, detail=detail)
+    if record.state is StackRecordState.ABSENT:
         return SettleEntry(SettleEntryState.NOT_STACKED)
-    else:
-        detail = f'the stack-base record of {full_branch} is unreadable: {record.detail}'
-    if has_early_start_mark(task_metadata):
+    detail = f'the stack-base record is unreadable: {record.detail}'
+    if marked:
         return SettleEntry(SettleEntryState.UNREADABLE, detail=detail)
-    logger.warning('%s; the task carries no early-start mark, so its merge phase is today\'s', detail)
     return SettleEntry(SettleEntryState.NOT_STACKED, detail=detail)
+
+
+async def read_settle_entry(ledger: SettleLedger, full_branch: str, *, marked: bool) -> SettleEntry:
+    """Read *full_branch*'s record, and its base's edges, and classify them (classify_settle_entry)."""
+    record = await ledger.read(full_branch)
+    edges = await ledger.edges_of(record.base) if record.state is StackRecordState.RECORDED and record.base else None
+    entry = classify_settle_entry(record, edges, marked=marked)
+    if entry.detail and not entry.applies:
+        logger.warning(
+            '%s: %s; the task carries no early-start mark, so its merge phase is today\'s',
+            full_branch, entry.detail,
+        )
+    return entry
 
 
 class EdgeState(StrEnum):
@@ -641,7 +672,7 @@ class QueuedWorkSettle:
             moment = self._register.moment
             if self._entry.state is SettleEntryState.UNREADABLE:
                 entry = await self._read_entry()
-                if entry.state is SettleEntryState.NOT_STACKED:
+                if not entry.applies:
                     return NotStacked(entry.detail)
                 if entry.state is SettleEntryState.UNREADABLE:
                     # An unknown round: nothing moves and nothing is asked.  No

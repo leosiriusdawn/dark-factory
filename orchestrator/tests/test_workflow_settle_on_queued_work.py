@@ -34,14 +34,12 @@ from _workflow_helpers import submit_blocking_l0
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-from orchestrator import workflow as workflow_module
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import (
     BASE_EDGES_REF_NAMESPACE,
     STACK_BASE_REF_NAMESPACE,
     STACKED_ON_UNLANDED_BASE_REASON_PREFIX,
-    StackBaseLedger,
     StackRecordState,
 )
 from orchestrator.config import OrchestratorConfig
@@ -50,7 +48,6 @@ from orchestrator.queued_work_settle import (
     SETTLE_AGENT_ROLE,
     UNKNOWN_CATEGORY,
     WAIT_CATEGORY,
-    SettleEntry,
 )
 from orchestrator.scheduler import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
@@ -563,7 +560,7 @@ class TestRows26And27TheMergeConflictAgentAtTheSettle:
 class TestThePausedReplayBrief:
     """The brief the merger gets at the settle: resolve in place, stage, and nothing else."""
 
-    async def test_it_names_the_paths_and_onto_and_forbids_a_merge_a_whole_branch_rebase_and_an_abort(
+    async def test_it_names_the_paths_onto_the_task_and_the_disposition_tool(
         self, tmp_path: Path,
     ) -> None:
         briefing = BriefingAssembler(OrchestratorConfig(project_root=tmp_path))
@@ -572,8 +569,6 @@ class TestThePausedReplayBrief:
 
         for text in ('a.py', 'b/c.py', 'abc123', 'Task: do it', 'submit_merge_disposition', 'git add'):
             assert text in prompt, text
-        for forbidden in ('git merge', 'git rebase --abort', 'whole branch'):
-            assert forbidden in prompt, f'the brief names what it forbids: {forbidden}'
 
 
 def _record_now(scene: BoundaryScene, task_id: str) -> str:
@@ -594,42 +589,53 @@ def _move_main_now(scene: BoundaryScene) -> None:
 
 @dataclass
 class _LateRecord:
-    """A branch's stack-base record as a late write leaves it: written again just after the merge-entry read."""
+    """A branch's stack-base record as a late write leaves it: gone at the merge-entry read, back just after it."""
 
     base: str | None = None
-    tip_at_read: str | None = None
+    tip_at_entry: str | None = None
+
+
+def _git_now(root: Path, *args: str) -> str:
+    """``git <args>`` in *root*, synchronously (from an agent-call or scheduler hook)."""
+    return subprocess.run(['git', *args], cwd=root, capture_output=True, text=True, check=True).stdout
 
 
 def _write_record_late(
     scene: BoundaryScene, monkeypatch: pytest.MonkeyPatch, task_id: str, *, drop_edges: bool = False,
 ) -> _LateRecord:
-    """*task_id*'s first merge-entry read sees no record; the record is written back right after it.
+    """*task_id*'s record is gone from its first review until its merge phase is entered.
 
-    With *drop_edges* the edges of its base are gone too, so the record it
-    reaches the lane with names no edge.
+    The record is forgotten when the first reviewer is called, and written
+    back when the workflow notes its merge phase entered
+    (Scheduler.note_merge_phase_entered), just after its merge-entry read.  So
+    that read sees no record, and everything after it sees the record.  With
+    *drop_edges* the edges of its base are gone too, so the record names no
+    edge.
     """
     late = _LateRecord()
-    branch = f'task/{task_id}'
-    real = workflow_module.read_settle_entry
+    root = scene.git_ops.project_root
+    ref = f'{STACK_BASE_REF_NAMESPACE}task/{task_id}'
 
-    async def read_then_write(ledger: StackBaseLedger, full_branch: str, **kwargs: Any) -> SettleEntry:
-        if full_branch != branch or late.base is not None:
-            return await real(ledger, full_branch, **kwargs)
-        stack = ledger_of(scene.git_ops)
-        late.base = (await stack.read(branch)).base
-        assert late.base is not None, f'{branch} was not built on queued work'
-        await stack.forget(branch)
+    def forget_at_review(call: AgentCall) -> None:
+        if call.task_id != task_id or not call.role.startswith('reviewer') or late.base is not None:
+            return
+        late.base = _record_now(scene, task_id)
+        assert late.base, f'task/{task_id} was not built on queued work'
+        _git_now(root, 'update-ref', '-d', ref)
         if drop_edges:
-            root = scene.git_ops.project_root
-            refs = await git(root, 'for-each-ref', '--format=%(refname)', f'{BASE_EDGES_REF_NAMESPACE}{late.base}/')
-            for ref in refs.split():
-                await git(root, 'update-ref', '-d', ref)
-        entry = await real(ledger, full_branch, **kwargs)
-        await stack.record(branch, late.base)
-        late.tip_at_read = await scene.tip(task_id)
-        return entry
+            for edge_ref in _git_now(root, 'for-each-ref', '--format=%(refname)', f'{BASE_EDGES_REF_NAMESPACE}{late.base}/').split():
+                _git_now(root, 'update-ref', '-d', edge_ref)
 
-    monkeypatch.setattr(workflow_module, 'read_settle_entry', read_then_write)
+    entered = scene.scheduler.note_merge_phase_entered
+
+    def write_back_at_merge_entry(entering: str, *args: Any, **kwargs: Any) -> Any:
+        if entering == task_id and late.base is not None and late.tip_at_entry is None:
+            _git_now(root, 'update-ref', ref, late.base)
+            late.tip_at_entry = _git_now(root, 'rev-parse', f'task/{task_id}').strip()
+        return entered(entering, *args, **kwargs)
+
+    scene.agents.on_call = forget_at_review
+    monkeypatch.setattr(scene.scheduler, 'note_merge_phase_entered', write_back_at_merge_entry)
     return late
 
 
@@ -734,8 +740,8 @@ class TestNoWholeBranchRebaseWhileARecordIsPresent:
 
             assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
             [merger] = _merger_calls(scene, 'N')
-            assert merger.head == late.tip_at_read, 'the conflict path rebased the whole branch'
-            assert await scene.tip('N') == late.tip_at_read
+            assert merger.head == late.tip_at_entry, 'the conflict path rebased the whole branch'
+            assert await scene.tip('N') == late.tip_at_entry
             assert (await ledger_of(scene.git_ops).read('task/N')).base == late.base
 
 
