@@ -12,6 +12,8 @@ import cost_class_baseline as ccb
 import cost_class_cadence as cadence
 import pytest
 from cost_class_baseline import Baseline, CellTotal, ClassCell, PassCost
+from cost_class_growth import GROWTH_TITLE
+from markdown_tables import markdown_tables
 from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
@@ -224,7 +226,7 @@ class TestWritten:
     def test_an_empty_history_compares_with_the_committed_baseline(self, project):
         assert project.run(_Measure(_baseline(GROWN)), _RecordingFiler()) == 0
         summary = project.record(TODAY, '.md').read_text()
-        assert '## Since the previous baseline' in summary
+        assert GROWTH_TITLE in summary
         assert '2026-12-05' in summary and 'e' * 40 in summary
 
     def test_the_weeks_json_reads_back_as_the_measured_cells(self, project):
@@ -246,7 +248,7 @@ class TestWritten:
         project.add_record(date(2026, 11, 30), PREVIOUS, 'a' * 40)
         project.add_record(date(2026, 12, 7), PREVIOUS, 'd' * 40)
         project.run(_Measure(_baseline(GROWN)), _RecordingFiler())
-        growth = project.record(TODAY, '.md').read_text().split('## Since the previous baseline')[1]
+        growth = project.record(TODAY, '.md').read_text().split(GROWTH_TITLE)[1]
         assert '2026-12-07' in growth and 'd' * 40 in growth
         assert 'e' * 40 not in growth and 'a' * 40 not in growth
 
@@ -255,7 +257,7 @@ class TestWritten:
         filer = _RecordingFiler()
         assert project.run(_Measure(_baseline(GROWN)), filer) == 0
         summary = project.record(TODAY, '.md').read_text()
-        assert '## Since the previous baseline' in summary and str(ccb.BASELINE_RELPATH) in summary
+        assert GROWTH_TITLE in summary and str(ccb.BASELINE_RELPATH) in summary
         assert project.record(TODAY).is_file()
         assert [rows for rows, *_ in filer.calls] == [()]
         assert str(ccb.BASELINE_RELPATH) in capsys.readouterr().out
@@ -578,13 +580,11 @@ class TestCouldNotFile:
 
 
 def _headings_after_growth(md: str) -> list[str]:
-    """The '## ' headings that follow the week's 'Since the previous baseline' section."""
-    after = md.split('## Since the previous baseline', 1)[1]
+    """The '## ' headings that follow the week's growth section."""
+    after = md.split(GROWTH_TITLE, 1)[1]
     return [line for line in after.splitlines() if line.startswith('## ')]
 
 
 def _marks(section: str) -> dict[tuple[str, str], str]:
-    """The growth table's last column, keyed by (module, class)."""
-    lines = [line for line in section.splitlines() if line.startswith('|')][2:]
-    cells = [[cell.strip() for cell in line.strip().strip('|').split('|')] for line in lines]
-    return {(row[0], row[1]): row[-1] for row in cells}
+    """The first table's last column, keyed by (module, class)."""
+    return {(row[0], row[1]): row[-1] for row in markdown_tables(section)[0].body}

@@ -6,6 +6,7 @@ from types import MappingProxyType
 import cost_class_growth as ccg
 import pytest
 from cost_class_baseline import CellTotal, PassCost, Snapshot
+from markdown_tables import markdown_tables
 
 from df_pytest_cost_class import CostClass
 
@@ -94,9 +95,6 @@ class TestCompared:
 
 
 class TestNotable:
-    def test_the_thresholds(self):
-        assert (ccg.GROWTH_FLOOR_S, ccg.GROWTH_SHARE) == (60.0, 0.10)
-
     @pytest.mark.parametrize(('before_s', 'after_s', 'notable'), [
         (100.0, 159.9, False),
         (100.0, 160.0, True),
@@ -117,9 +115,8 @@ class TestNotable:
 
 def _rows(text: str) -> dict[tuple[str, str], list[str]]:
     """The growth table's body rows, keyed by (module, class)."""
-    lines = [line for line in text.splitlines() if line.startswith('|')][2:]
-    cells = [[cell.strip() for cell in line.strip().strip('|').split('|')] for line in lines]
-    return {(row[0], row[1]): row[2:] for row in cells}
+    [table] = markdown_tables(text)
+    return {(row[0], row[1]): row[2:] for row in table.body}
 
 
 class TestRenderGrowth:
