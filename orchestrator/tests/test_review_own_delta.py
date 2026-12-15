@@ -29,7 +29,7 @@ from orchestrator.branch_stack import (
     restack_own_delta,
 )
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.review_own_delta import own_delta_review_key
+from orchestrator.review_own_delta import StackBaseReader, own_delta_review_key
 from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -55,7 +55,7 @@ class _Scene:
     def ledger(self) -> StackBaseLedger:
         return ledger_of(self.git_ops)
 
-    async def key(self, *, ledger: object | None = None, branch: str = 'task/N') -> str | None:
+    async def key(self, *, ledger: StackBaseReader | None = None, branch: str = 'task/N') -> str | None:
         return await own_delta_review_key(_run, self.worktree, ledger=ledger or self.ledger, branch=branch)
 
 
