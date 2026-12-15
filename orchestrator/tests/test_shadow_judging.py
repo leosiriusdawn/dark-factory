@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from _eval_reader_doubles import pairwise_sections
 from _eval_refusal import answered, refused_agent_result
+from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from _shadow_judge_seed import (
     CANDIDATE,
     CONTROL,
@@ -410,7 +411,10 @@ async def test_an_unreadable_record_is_named_in_a_warning_before_it_is_replaced(
 
 
 class _Overlapping(_Judges):
-    """Each call waits, briefly, for the other backend's first call to begin: only concurrent seats overlap."""
+    """Each call waits for the other backend's first call to begin: only concurrent seats overlap.
+
+    Sequential seats never see the other begin, so the wait gives up and fails the test by its label.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -421,11 +425,12 @@ class _Overlapping(_Judges):
         backend = kwargs['backend']
         self.started[backend].set()
         other = self.started['codex' if backend == 'claude' else 'claude']
-        try:
-            await asyncio.wait_for(other.wait(), timeout=10.0)
-            self.overlapped.append(True)
-        except TimeoutError:
-            self.overlapped.append(False)
+        await wait_responsive(
+            other.wait(),
+            timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            label=f'the {backend} seat waiting for the other seat to begin',
+        )
+        self.overlapped.append(True)
         return await super().invoke(**kwargs)
 
 
