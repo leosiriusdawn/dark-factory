@@ -35,6 +35,7 @@ This module holds three things:
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1145,6 +1146,115 @@ def test_the_ratchet_extract_reports_a_blanking_site_in_a_module_naming_no_confi
     assert [(qualname, kind) for qualname, _lineno, kind in facts.blanking_sites] == [
         ('test_isolated', ConfigPathWrite.DELETE),
     ]
+
+
+def _corpus_facts(*paths: Path) -> Mapping[Path, _HatchFacts]:
+    """The hatch facts of several synthetic files, through the public TreePass seam."""
+    probe = TreeAnalysis('hatch_corpus_probe', files=lambda: list(paths), extract=_hatch_facts)
+    return TreePass.run([probe]).facts(probe)
+
+
+def _default_asserting_source(test_name: str) -> str:
+    return (
+        f'from orchestrator.config import {CONFIG_CLASS_NAME}\n'
+        '\n'
+        '\n'
+        f'def {test_name}():\n'
+        f'    cfg = {CONFIG_CLASS_NAME}()\n'
+        f'    assert cfg.{_PROBE_SECTION}.{_PROBE_LEAF} == {_probe_default()!r}\n'
+    )
+
+
+_CLEAN_SOURCE = 'def test_clean():\n    assert True\n'
+
+
+class TestTheSweepReports:
+    """The collapsed sweeps' report helpers over a synthetic multi-file corpus."""
+
+    def test_the_default_report_names_every_offending_file_and_test(self, tmp_path):
+        root = tmp_path.resolve()
+        first = _write(root, 'test_synth_first.py', _default_asserting_source('test_first_default'))
+        second = _write(root, 'test_synth_second.py', _default_asserting_source('test_second_default'))
+        clean = _write(root, 'test_synth_clean.py', _CLEAN_SOURCE)
+        facts = _corpus_facts(first, second, clean)
+
+        report = unhatched_default_report(facts)
+
+        assert isinstance(report, str), f'expected one report; got {report!r}'
+        line = _tagged_assert_line(_default_asserting_source('test_first_default'))
+        for name, test in ((first.name, 'test_first_default'), (second.name, 'test_second_default')):
+            assert name in report, f'{name} offends but is not named:\n{report}'
+            assert f'{test}  line {line}' in report, f'{test} is not named with its line:\n{report}'
+        assert clean.name not in report, f'the clean file must not be named:\n{report}'
+        assert 'code_default_config' in report, f'the remedy is missing:\n{report}'
+
+    def test_the_default_report_is_none_over_a_clean_corpus(self, tmp_path):
+        root = tmp_path.resolve()
+        facts = _corpus_facts(
+            _write(root, 'test_synth_clean_a.py', _CLEAN_SOURCE),
+            _write(root, 'test_synth_clean_b.py', _CLEAN_SOURCE),
+        )
+
+        assert unhatched_default_report(facts) is None
+
+    def test_the_isolation_report_names_every_blanking_file_and_qualname(self, tmp_path):
+        facts, sites = self._blanking_corpus(tmp_path)
+
+        report = cwd_dependent_isolation_report(facts, frozenset())
+
+        assert isinstance(report, str), f'expected one report; got {report!r}'
+        for name, qualname in sites:
+            assert name in report, f'{name} blanks ORCH_CONFIG_PATH but is not named:\n{report}'
+            assert qualname in report, f'{qualname} is not named:\n{report}'
+
+    def test_the_isolation_report_is_none_when_every_site_is_exempt(self, tmp_path):
+        facts, sites = self._blanking_corpus(tmp_path)
+
+        assert cwd_dependent_isolation_report(facts, frozenset(sites)) is None
+
+    def test_the_isolation_report_names_only_the_unexempted_file(self, tmp_path):
+        facts, sites = self._blanking_corpus(tmp_path)
+        (exempt_name, exempt_qualname), (other_name, other_qualname) = sites
+
+        report = cwd_dependent_isolation_report(facts, frozenset({(exempt_name, exempt_qualname)}))
+
+        assert isinstance(report, str), f'expected one report; got {report!r}'
+        assert other_name in report and other_qualname in report, report
+        assert exempt_name not in report and exempt_qualname not in report, (
+            f'the exempt site must not be reported:\n{report}'
+        )
+
+    @staticmethod
+    def _blanking_corpus(tmp_path: Path) -> tuple[Mapping[Path, _HatchFacts], list[tuple[str, str]]]:
+        root = tmp_path.resolve()
+        deleting = _write(root, 'test_synth_deleting.py', (
+            'def test_deletes(monkeypatch):\n'
+            "    monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)\n"
+        ))
+        blanking = _write(root, 'test_synth_blanking.py', (
+            'class TestBlanks:\n'
+            '    def test_blanks(self, monkeypatch):\n'
+            "        monkeypatch.setenv('ORCH_CONFIG_PATH', '')\n"
+        ))
+        sites = [(deleting.name, 'test_deletes'), (blanking.name, 'TestBlanks.test_blanks')]
+        return _corpus_facts(deleting, blanking), sites
+
+    def test_uncovered_modules_names_the_listed_modules_the_pass_missed(self, tmp_path):
+        root = tmp_path.resolve()
+        covered = _write(root, 'test_synth_covered.py', _CLEAN_SOURCE)
+        missed = _write(root, 'test_synth_missed.py', _CLEAN_SOURCE)
+        facts = _corpus_facts(covered)
+
+        assert uncovered_modules(facts, (covered, missed)) == {missed}
+        assert uncovered_modules(facts, (covered,)) == set()
+
+
+def _tagged_assert_line(source: str) -> int:
+    """1-indexed line of *source*'s only ``assert``."""
+    return next(
+        lineno for lineno, line in enumerate(source.splitlines(), start=1)
+        if line.lstrip().startswith('assert ')
+    )
 
 #: One param per FILE, not one per suite, so a regression names the offending
 #: file directly and each repair turns a specific subset green.  Listed at
