@@ -2250,8 +2250,8 @@ merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, p
 pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at, premise_correction,
 main_health_signature, ptodo_fingerprints, superseded_by,
-cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
-filed_from_project, review_suggestions_not_filed
+cancel_dispositions, cancel_reason, trigger_chain, predicate_recheck,
+predicate_verdict, filed_from_project, review_suggestions_not_filed
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 
@@ -2264,8 +2264,8 @@ copy was hand-maintained prose: task 4372 had to mirror two keys across in a
 separate follow-up commit, and the frozenset's own header comment sat stale
 across two blessings.
 
-`recurrence` (§6.1), `cancel_dispositions` and `trigger_chain`
-(`plans/completion-driven-triggers-prd.md` C2) are unusual for Tier-A
+`recurrence` (§6.1), `cancel_dispositions`, `cancel_reason` (§9) and
+`trigger_chain` (`plans/completion-driven-triggers-prd.md` C2) are unusual for Tier-A
 entries: each is *also* a registered submodel, so each is doubly exempt from
 the `unknown_key` scan (a registered key is already in `known_fields`). The
 blessing is deliberate belt-and-braces — it keeps the key suppressed if the

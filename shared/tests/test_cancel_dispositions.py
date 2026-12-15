@@ -1372,6 +1372,7 @@ def test_an_id_wider_than_a_sqlite_integer_still_yields_both_forms():
 # --- the cancel's own reason (task 8264) --------------------------------------
 
 _REASON_TASK = 8264
+_NOTE = 'note'
 _CALLER_KIND_VALUES = sorted(kind.value for kind in CALLER_REASON_KINDS)
 
 
@@ -1414,15 +1415,15 @@ def test_the_reason_kinds_are_the_seven_and_callers_send_all_but_legacy():
             id='duplicate_of-with-note',
         ),
         *(
-            pytest.param(raw, None, CancelReason(kind=kind, **extra), id=f'{kind.value}-{label}')
+            pytest.param(raw, None, CancelReason(kind=kind, note=note), id=f'{kind.value}-{label}')
             for kind in (
                 CancelReasonKind.WONT_FIX,
                 CancelReasonKind.FALSE_POSITIVE,
                 CancelReasonKind.MOOT,
             )
-            for label, raw, extra in (
-                ('bare', {'kind': kind.value}, {}),
-                ('with-note', {'kind': kind.value, 'note': 'why'}, {'note': 'why'}),
+            for label, raw, note in (
+                ('bare', {'kind': kind.value}, None),
+                ('with-note', {'kind': kind.value, 'note': 'why'}, 'why'),
             )
         ),
     ],
@@ -1432,7 +1433,7 @@ def test_each_caller_reason_parses_to_a_frozen_reason(raw, superseded_by, expect
 
     assert parsed == expected
     with pytest.raises(ValidationError):
-        parsed.note = 'changed'  # type: ignore[misc]
+        setattr(parsed, _NOTE, 'changed')
 
 
 _TOO_LONG_NOTE = 'x' * 501
@@ -1531,7 +1532,7 @@ def test_target_is_task_checks_every_id_of_the_call():
 
 def test_an_invalid_reason_refusal_is_the_house_payload():
     refusal = CancelReasonInvalid(
-        CancelReasonInvalidReason.UNKNOWN_KIND, 'cancel_reason.kind', ('nope',)
+        CancelReasonInvalidReason.UNKNOWN_KIND, 'cancel_reason.kind', {'nope'}
     )
 
     payload = refusal.to_error_dict(task_id='42')
@@ -1542,7 +1543,7 @@ def test_an_invalid_reason_refusal_is_the_house_payload():
     assert payload['task_id'] == '42'
     assert payload['reason_code'] == 'unknown_kind'
     assert payload['field'] == 'cancel_reason.kind'
-    assert json.loads(json.dumps(payload['value'])) == payload['value']
+    assert payload['value'] == repr({'nope'})
     assert payload['accepted_kinds'] == _CALLER_KIND_VALUES
     assert payload['hint']
 

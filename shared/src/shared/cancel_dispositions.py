@@ -35,6 +35,7 @@ from shared.task_statuses import TaskStatus
 
 __all__ = [
     'CALLER_ACTIONS',
+    'CALLER_REASON_KINDS',
     'CANCEL_CHILDREN_SKILL',
     'CHILD_CANCELLING_ACTIONS',
     'DECISION_TABLE',
@@ -43,14 +44,21 @@ __all__ = [
     'MISSING_FILES_CAP',
     'PAYLOAD_ID_CAP',
     'REASON_MAX_CHARS',
+    'TARGETED_REASON_KINDS',
     'CancelAction',
     'CancelChildrenInvalid',
     'CancelChildrenInvalidReason',
     'CancelChildrenRefusalCode',
     'CancelChildrenView',
-    'CanonicalProjectId',
     'CancelDispositionEntry',
     'CancelDispositionEntryVariant',
+    'CancelReason',
+    'CancelReasonInvalid',
+    'CancelReasonInvalidReason',
+    'CancelReasonKind',
+    'CancelReasonRecord',
+    'CancelReasonRefusalCode',
+    'CanonicalProjectId',
     'ChildDisposition',
     'ChildDispositionVariant',
     'ChildKey',
@@ -70,21 +78,28 @@ __all__ = [
     'QualifiedTaskRefText',
     'RepointDisposition',
     'RepointEntry',
+    'cancel_reason_required_error',
     'capped',
     'check_targets',
     'children_to_json',
     'co_cancelled_entry',
     'entries_to_json',
     'entry_for_parent',
+    'legacy_reason',
+    'parse_cancel_reason',
     'parse_children',
     'parse_entries',
+    'parse_reason_record',
     'parse_superseded_by',
     'qualified_task_ref',
+    'reason_for_disposition',
+    'reason_record_to_json',
     'render_cancel_children_rules',
     'render_decision_table_markdown',
     'rows_to_json',
     'sibling_lookup_values',
     'stamp_entry',
+    'stamp_reason',
     'with_entry',
 ]
 
@@ -164,6 +179,11 @@ class ChildDisposition(RootModel[ChildDispositionVariant]):
     model_config = ConfigDict(frozen=True)
 
 
+def _camel_case(slug: str) -> str:
+    """A refusal slug's `error_type` spelling: `cancel_children_invalid` -> CancelChildrenInvalid."""
+    return ''.join(word.capitalize() for word in slug.split('_'))
+
+
 class CancelChildrenRefusalCode(StrEnum):
     """PRD §4.4's `error` slugs: the wire vocabulary of every cancel-with-children refusal."""
 
@@ -177,7 +197,7 @@ class CancelChildrenRefusalCode(StrEnum):
 
     @property
     def error_type(self) -> str:
-        return ''.join(word.capitalize() for word in self.value.split('_'))
+        return _camel_case(self.value)
 
 
 class CancelChildrenInvalidReason(StrEnum):
@@ -715,6 +735,236 @@ def parse_entries(raw: object) -> tuple[CancelDispositionEntryVariant, ...] | In
     return entries
 
 
+class CancelReasonKind(StrEnum):
+    """Why a task is cancelled: the `kind` of metadata.cancel_reason (task 8264)."""
+
+    SUPERSEDED_BY = 'superseded_by'
+    FOLDED_INTO = 'folded_into'
+    DUPLICATE_OF = 'duplicate_of'
+    WONT_FIX = 'wont_fix'
+    FALSE_POSITIVE = 'false_positive'
+    MOOT = 'moot'
+    LEGACY = 'legacy'
+
+
+CALLER_REASON_KINDS: Final = frozenset(set(CancelReasonKind) - {CancelReasonKind.LEGACY})
+TARGETED_REASON_KINDS: Final = frozenset(
+    {CancelReasonKind.FOLDED_INTO, CancelReasonKind.DUPLICATE_OF}
+)
+
+
+class CancelReasonInvalidReason(StrEnum):
+    """The `reason_code` of a cancel_reason_invalid refusal; the offending field is separate."""
+
+    INVALID_VALUE = 'invalid_value'
+    MISSING_FIELD = 'missing_field'
+    UNKNOWN_KIND = 'unknown_kind'
+    SERVER_ONLY_KIND = 'server_only_kind'
+    FIELD_NOT_ALLOWED = 'field_not_allowed'
+    TEXT_TOO_LONG = 'text_too_long'
+    TARGET_IS_TASK = 'target_is_task'
+    TARGET_NOT_FOUND = 'target_not_found'
+    TARGET_CANCELLED = 'target_cancelled'
+    STATUS_NOT_CANCELLED = 'status_not_cancelled'
+
+
+def _misfit_field(
+    reason: CancelReasonInvalidReason, field: str, value: object
+) -> PydanticCustomError:
+    return PydanticCustomError(
+        reason.value, '{field} does not fit this kind', {'field': field, 'value': value}
+    )
+
+
+class CancelReason(BaseModel):
+    """A cancel's own reason. Only folded_into and duplicate_of name a `target`; superseded_by
+    reads its superseders from metadata.superseded_by, and only legacy points at `legacy_keys`."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    kind: CancelReasonKind
+    target: TaskId | None = None
+    note: ReasonText | None = None
+    legacy_keys: tuple[str, ...] = ()
+
+    @model_validator(mode='after')
+    def _fields_fit_the_kind(self) -> Self:
+        targeted = self.kind in TARGETED_REASON_KINDS
+        if targeted and self.target is None:
+            raise _misfit_field(CancelReasonInvalidReason.MISSING_FIELD, 'target', None)
+        if not targeted and self.target is not None:
+            raise _misfit_field(CancelReasonInvalidReason.FIELD_NOT_ALLOWED, 'target', self.target)
+        if self.legacy_keys and self.kind != CancelReasonKind.LEGACY:
+            raise _misfit_field(
+                CancelReasonInvalidReason.FIELD_NOT_ALLOWED, 'legacy_keys', list(self.legacy_keys)
+            )
+        return self
+
+
+class CancelReasonRecord(CancelReason):
+    """metadata.cancel_reason: the reason as the status write stamped it."""
+
+    stamped_at: AwareDatetime
+    stamped_by: str | None = None
+
+
+class CancelReasonRefusalCode(StrEnum):
+    """The `error` slugs of a refused cancel reason."""
+
+    REQUIRED = 'cancel_reason_required'
+    INVALID = 'cancel_reason_invalid'
+
+    @property
+    def error_type(self) -> str:
+        return _camel_case(self.value)
+
+
+_REASON_FIELD: Final = 'cancel_reason'
+_ACCEPTED_KINDS: Final = sorted(kind.value for kind in CALLER_REASON_KINDS)
+def _reason_shape() -> str:
+    targeted = ' and '.join(f"'{kind.value}'" for kind in sorted(TARGETED_REASON_KINDS))
+    return (
+        "cancel_reason={'kind': <one of accepted_kinds>}; "
+        f"{targeted} add 'target': <the task id>, "
+        f"'{CancelReasonKind.SUPERSEDED_BY.value}' needs this call's superseded_by list, and "
+        "'note' is optional. See docs/task-authoring.md §9."
+    )
+
+
+class CancelReasonInvalid(Exception):
+    """A cancel_reason the gate refuses, with the reason code, field and value."""
+
+    def __init__(self, reason_code: CancelReasonInvalidReason, field: str, value: object) -> None:
+        super().__init__(
+            f'{CancelReasonRefusalCode.INVALID.value} {reason_code.value}: {field}={value!r}'
+        )
+        self.reason_code = reason_code
+        self.field = field
+        self.value = value
+
+    def to_error_dict(self, *, task_id: str) -> dict[str, Any]:
+        code = CancelReasonRefusalCode.INVALID
+        return {
+            'success': False,
+            'error': code.value,
+            'error_type': code.error_type,
+            'task_id': task_id,
+            'reason_code': self.reason_code.value,
+            'field': self.field,
+            'value': json_safe(self.value),
+            'accepted_kinds': list(_ACCEPTED_KINDS),
+            'hint': f'Nothing was written: correct `field` and re-send with {_reason_shape()}',
+        }
+
+
+def cancel_reason_required_error(task_id: str) -> dict[str, Any]:
+    """The refusal of a cancel that does not say why."""
+    code = CancelReasonRefusalCode.REQUIRED
+    return {
+        'success': False,
+        'error': code.value,
+        'error_type': code.error_type,
+        'task_id': task_id,
+        'accepted_kinds': list(_ACCEPTED_KINDS),
+        'hint': f'Nothing was written: a cancel must say why. Re-send with {_reason_shape()}',
+    }
+
+
+_REASON_ERROR_TYPES: Final[Mapping[str, CancelReasonInvalidReason]] = {
+    'enum': CancelReasonInvalidReason.UNKNOWN_KIND,
+    'missing': CancelReasonInvalidReason.MISSING_FIELD,
+    'extra_forbidden': CancelReasonInvalidReason.FIELD_NOT_ALLOWED,
+    'string_too_long': CancelReasonInvalidReason.TEXT_TOO_LONG,
+    **{reason.value: reason for reason in CancelReasonInvalidReason},
+}
+
+
+def _reason_refusal(error: ErrorDetails) -> CancelReasonInvalid:
+    reason_code = _REASON_ERROR_TYPES.get(error['type'], CancelReasonInvalidReason.INVALID_VALUE)
+    ctx = error.get('ctx', {})
+    if 'field' in ctx:
+        return CancelReasonInvalid(reason_code, _field_path(_REASON_FIELD, ctx['field']), ctx['value'])
+    value = None if error['type'] == 'missing' else error['input']
+    return CancelReasonInvalid(reason_code, _field_path(_REASON_FIELD, *error['loc']), value)
+
+
+def parse_cancel_reason(
+    raw: object, *, task_ids: Collection[int], superseded_by: Sequence[int] | None
+) -> CancelReason:
+    """Validate a caller's `cancel_reason` against the call's task ids and superseded_by list."""
+    if not isinstance(raw, Mapping):
+        raise CancelReasonInvalid(CancelReasonInvalidReason.INVALID_VALUE, _REASON_FIELD, raw)
+    if raw.get('kind') == CancelReasonKind.LEGACY.value:
+        raise CancelReasonInvalid(
+            CancelReasonInvalidReason.SERVER_ONLY_KIND,
+            _field_path(_REASON_FIELD, 'kind'),
+            CancelReasonKind.LEGACY.value,
+        )
+    try:
+        reason = CancelReason.model_validate(dict(raw))
+    except ValidationError as exc:
+        raise _reason_refusal(exc.errors()[0]) from exc
+    if reason.target is not None and reason.target in task_ids:
+        raise CancelReasonInvalid(
+            CancelReasonInvalidReason.TARGET_IS_TASK,
+            _field_path(_REASON_FIELD, 'target'),
+            reason.target,
+        )
+    if reason.kind == CancelReasonKind.SUPERSEDED_BY and not superseded_by:
+        raise CancelReasonInvalid(
+            CancelReasonInvalidReason.MISSING_FIELD, 'superseded_by', superseded_by
+        )
+    return reason
+
+
+def reason_for_disposition(entry: CancelDispositionEntryVariant) -> CancelReason:
+    """The reason of a child the cancel-with-children executor cancels: its fold or moot entry."""
+    match entry:
+        case FoldEntry():
+            return CancelReason(
+                kind=CancelReasonKind.FOLDED_INTO, target=entry.into, note=entry.reason
+            )
+        case MootEntry():
+            return CancelReason(kind=CancelReasonKind.MOOT, note=entry.reason)
+        case _:
+            raise ValueError(f'a {entry.action.value} entry cancels nothing, so it has no reason')
+
+
+def stamp_reason(
+    reason: CancelReason, *, stamped_at: datetime, stamped_by: str | None
+) -> CancelReasonRecord:
+    return CancelReasonRecord(
+        kind=reason.kind,
+        target=reason.target,
+        note=reason.note,
+        legacy_keys=reason.legacy_keys,
+        stamped_at=stamped_at,
+        stamped_by=stamped_by,
+    )
+
+
+def legacy_reason(
+    *, legacy_keys: Sequence[str], stamped_at: datetime, stamped_by: str | None
+) -> CancelReasonRecord:
+    """The record of a cancel made before reasons were required, pointing at its old keys."""
+    return CancelReasonRecord(
+        kind=CancelReasonKind.LEGACY,
+        legacy_keys=tuple(legacy_keys),
+        stamped_at=stamped_at,
+        stamped_by=stamped_by,
+    )
+
+
+def reason_record_to_json(record: CancelReasonRecord) -> dict[str, Any]:
+    """The one serialization of a record into metadata.cancel_reason."""
+    return record.model_dump(mode='json', exclude_defaults=True)
+
+
+def parse_reason_record(raw: object) -> CancelReasonRecord:
+    """A stored metadata.cancel_reason as its record; a malformed one raises ValidationError."""
+    return CancelReasonRecord.model_validate(raw)
+
+
 class ChildRelation(StrEnum):
     SPAWNED_FROM = 'spawned_from'
     DEPENDENT = 'dependent'
@@ -968,6 +1218,18 @@ def _quoted_or(actions: frozenset[CancelAction]) -> str:
     return ' or '.join(f'`{action.value}`' for action in sorted(actions))
 
 
+def _reason_rule() -> str:
+    caller_kinds = ', '.join(f'`{kind.value}`' for kind in sorted(CALLER_REASON_KINDS))
+    targeted = ' and '.join(f'`{kind.value}`' for kind in sorted(TARGETED_REASON_KINDS))
+    return (
+        "The same call says why the task is cancelled, in `cancel_reason`: "
+        f"`cancel_reason={{'kind': ...}}` with kind one of {caller_kinds}; "
+        f'{targeted} also name a `target` task, '
+        f'`{CancelReasonKind.SUPERSEDED_BY.value}` needs `superseded_by`, and a `note` is '
+        'optional.'
+    )
+
+
 def render_cancel_children_rules() -> str:
     """The cancel-with-children rules for a prompt: one `###` section composed from this module.
 
@@ -989,6 +1251,7 @@ def render_cancel_children_rules() -> str:
         '`superseded_by` names the task(s) replacing the cancelled one; a child it names '
         'defaults to `keep`. Each `children` value is one disposition:\n'
         f'{action_lines}\n\n'
+        f'{_reason_rule()}\n\n'
         f'Work bottom-up: a {child_cancelling} child that has live children of its own is '
         'refused, so decide and cancel its children first. You may not '
         f'{child_cancelling} a child whose status is `{TaskStatus.IN_PROGRESS.value}`. A child '
