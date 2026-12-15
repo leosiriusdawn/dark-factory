@@ -4018,6 +4018,7 @@ async def _invoke_claude(
     resume_prior_total_cost_usd: float | None = None,
     *,
     endpoint: ClaudeEndpoint | None = None,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner,
 ) -> AgentResult:
     """Invoke Claude Code CLI."""
@@ -4115,6 +4116,7 @@ async def _invoke_claude(
                 startup_grace_secs=startup_grace_secs,
                 working_idle_secs=working_idle_secs,
                 absolute_cap_secs=absolute_cap_secs,
+                server_error_startup_grace_secs=server_error_startup_grace_secs,
             ),
         )
         agent_result = parse_claude_output(
@@ -5256,6 +5258,7 @@ async def invoke_claude_agent(
     resume_prior_total_cost_usd: float | None = None,
     *,
     endpoint: ClaudeEndpoint | None = None,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner = run_cli_subprocess,
 ) -> AgentResult:
     """Invoke Claude Code CLI and return structured result.
@@ -5341,6 +5344,10 @@ async def invoke_claude_agent(
     whichever comes first.  Default ``None`` for both → no extension,
     *timeout_seconds* stays the hard wall (today's exact behavior).
 
+    *server_error_startup_grace_secs*, when set, lets a session whose
+    transcript proves startup completed outlive *startup_grace_secs* up to
+    this bound (C5); ``None`` leaves today's behaviour.
+
     *runner* spawns the CLI; tests inject one in place of
     ``run_cli_subprocess``.
     """
@@ -5373,5 +5380,6 @@ async def invoke_claude_agent(
         setting_sources=setting_sources,
         resume_prior_total_cost_usd=resume_prior_total_cost_usd,
         endpoint=endpoint,
+        server_error_startup_grace_secs=server_error_startup_grace_secs,
         runner=runner,
     )
