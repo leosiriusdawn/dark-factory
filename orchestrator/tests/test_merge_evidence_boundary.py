@@ -35,14 +35,18 @@ from _merge_lane_fakes import (
     TreeKeyedVerifier,
     TreeScanRunner,
     TreeVerdict,
+    healthy_verify_clock,
     no_tree,
     passes,
+    pinned_batch_size,
+    times_out,
 )
 from _scan_scene import (
     T,
     answers_by_tree,
     fails_where,
     holding,
+    observations,
     red_of,
     red_result,
     scan_on,
@@ -52,11 +56,14 @@ from _scan_scene import (
 )
 from shared.merge_evidence import Check, CheckKind
 
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem
-from orchestrator.merge_lane.types import MergeBlockCategory
+from orchestrator.merge_lane.types import DiskGuardOutcome, MergeBlockCategory
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_runner import UNSCOPED_TYPECHECK_FAILED_CATEGORY
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -119,6 +126,66 @@ class ProbeSeeingGitOps(GitOps):
             self.probed.append(name.removeprefix('main-health-probe-'))
             raise RuntimeError('the probe stops at its read of main')
         return await super().get_main_sha(*args, **kwargs)
+
+
+async def _git(repo: Path, *args: str) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        'git', *args, cwd=repo, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    assert proc.returncode == 0, f'git {args}: {err.decode()}'
+    return out.decode().strip()
+
+
+class MainMovesOnceGitOps(GitOps):
+    """The real GitOps, except that one direct commit lands on main as the dispatch reads main's tip,
+    as a concurrent direct-to-main commit lands mid-dispatch.
+
+    After the first merge is built the lane reads main twice: its freshness check
+    (a move seen there re-merges the item) and then the dispatch's own read, which
+    resolves the tree. The commit lands inside the second of those reads.
+    """
+
+    def __init__(self, config: Any, project_root: Path) -> None:
+        super().__init__(config, project_root)
+        self.main = config.main_branch
+        self.reads_to_go: int | None = None
+        self.moved_from: str | None = None
+        self.moved_to: str | None = None
+
+    async def merge_to_main(self, worktree: Path, branch: str, base_sha: str | None = None) -> Any:
+        if self.moved_to is None and self.reads_to_go is None:
+            self.reads_to_go = 2
+        return await super().merge_to_main(worktree, branch, base_sha)
+
+    async def get_main_sha(self, *args: Any, **kwargs: Any) -> str:
+        if self.reads_to_go is not None and self.moved_to is None:
+            self.reads_to_go -= 1
+            if self.reads_to_go == 0:
+                await self.land_a_direct_commit()
+        return await super().get_main_sha(*args, **kwargs)
+
+    async def land_a_direct_commit(self) -> None:
+        repo = self.project_root
+        self.moved_from = await _git(repo, 'rev-parse', self.main)
+        self.moved_to = await _git(
+            repo, 'commit-tree', f'{self.moved_from}^{{tree}}', '-p', self.moved_from, '-m', 'A direct commit',
+        )
+        await _git(repo, 'update-ref', f'refs/heads/{self.main}', self.moved_to, self.moved_from)
+
+
+class LowDiskOnceVerifier(TreeKeyedVerifier):
+    """A ``TreeKeyedVerifier`` whose first pre-verify disk guard finds too little free space."""
+
+    def __init__(self, verdict: TreeVerdict) -> None:
+        super().__init__(verdict)
+        self.guarded = 0
+
+    async def ensure_disk_space(self, *args: Any, **kwargs: Any) -> DiskGuardOutcome:
+        self.guarded += 1
+        if self.guarded == 1:
+            return DiskGuardOutcome(reason='merge verify skipped: free disk below the floor')
+        return await super().ensure_disk_space(*args, **kwargs)
 
 
 def _probing(scene: RestartScene) -> RestartScene:
@@ -433,3 +500,250 @@ class TestStackedScans:
         assert root is not None
         assert seen[ids['B2']] == root | {'B2.txt'}
         assert [row['verdict']['outcome'] for row in scan_rows(scene)] == ['attributed', 'attributed']
+
+
+def _green(files: frozenset[str]) -> VerifyResult:
+    return passes().result
+
+
+def _red_for_verifies(count: int, red: VerifyResult) -> TreeVerdict:
+    """*red* for the first *count* verifies, green for every later one."""
+    seen: list[frozenset[str]] = []
+
+    def verdict(files: frozenset[str]) -> VerifyResult:
+        seen.append(files)
+        return red if len(seen) <= count else passes().result
+    return verdict
+
+
+def _on_verify(n: int, result: VerifyResult) -> TreeVerdict:
+    """*result* for the *n*-th verify, green for every other one."""
+    seen: list[frozenset[str]] = []
+
+    def verdict(files: frozenset[str]) -> VerifyResult:
+        seen.append(files)
+        return result if len(seen) == n else passes().result
+    return verdict
+
+
+def _seen_at_last_verify(verifier: TreeKeyedVerifier, name: str) -> Any:
+    """What ``observe`` read for *name* at the last verify *name* owned."""
+    (*_earlier, (_owner, _files, observed)) = [call for call in verifier.calls if call[0] == name]
+    assert isinstance(observed, dict), observed
+    return observed[name]
+
+
+def _red_observation(scene: RestartScene) -> dict[str, Any]:
+    """The one ``merge_observation`` row whose verdict did not pass."""
+    rows = scene.events('reader').fetch_events_after([EventType.merge_observation], 0, 100_000)
+    (red,) = [row['data'] for row in rows if row['data']['facts']['evidence'] != 'pass']
+    return red
+
+
+def _alone_rows(scene: RestartScene) -> list[dict[str, Any]]:
+    return batch_rows(scene, 'alone')
+
+
+_NO_IDS = VerifyResult(
+    passed=False, test_output='', lint_output='', type_output='', summary='test leg red', category='test',
+    failing_test_ids_by_module={'orchestrator': []},
+    units=(VerifyUnit(module_leg_name('orchestrator', Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+)
+_UNSCOPED_GATE = dataclasses.replace(
+    red_result(T), category=UNSCOPED_TYPECHECK_FAILED_CATEGORY, summary='orchestrator',
+)
+
+
+class TestRow2:
+    """Row 2, case 1: an item built on a landed commit that is no longer main's tip is its own root."""
+
+    async def test_a_base_main_moved_past_is_the_root_with_no_built_on_members(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path)
+        moving = MainMovesOnceGitOps(INTAKE_GIT, scene.config.project_root)
+        unpure = scene.config.model_copy(update={'merge_gate_history_pure': False})
+        scene = dataclasses.replace(scene, git_ops=moving, config=unpure)
+        request = await task_request(scene, 'X')
+        async with scanning(scene, TreeKeyedVerifier(_green), None) as run:
+            run.put(request)
+            status = (await run.run.outcome(request)).status
+
+        assert status == 'done'
+        tree = observations(scene, 'X')[0]['tree']
+        assert moving.moved_to is not None
+        assert tree['root_commit'] == tree['base_commit'] == moving.moved_from
+        assert tree['root_commit'] != moving.moved_to
+        assert [member['own'] for member in tree['members']] == [True]
+
+
+class TestRow3:
+    """Row 3, the low-disk skip of a batch: no evidence, and every member verifies alone as one red set."""
+
+    async def test_a_skipped_batch_sends_every_member_alone(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path)
+        scene = dataclasses.replace(
+            scene, config=scene.config.model_copy(update={'merge_verify_min_free_disk_bytes': 1}),
+        )
+        reqs = await _requests(scene, *_BATCH)
+        async with scanning(scene, LowDiskOnceVerifier(_green), None) as run:
+            run.put(*reqs.values())
+            statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == dict.fromkeys(_BATCH, 'done')
+        skipped = observations(scene, 'S')[0]
+        assert (skipped['facts']['evidence'], skipped['facts']['no_evidence']) == ('none', 'skipped')
+        (alone,) = _alone_rows(scene)
+        assert (alone['reason'], alone['red_set']) == ('no_evidence', skipped['observation_id'])
+        assert sorted(alone['request_ids']) == sorted(_ids(reqs).values())
+        for name in _BATCH:
+            assert chain_items(scene, name)[-1:] == [1], name
+
+
+class TestRow20:
+    """Row 20: a red the scan cannot run sends every member alone as one red set, and no scan runs."""
+
+    @pytest.mark.parametrize('red', [
+        pytest.param(_UNSCOPED_GATE, id='unscoped_type_check_gate'),
+        pytest.param(_NO_IDS, id='red_test_leg_with_no_readable_ids'),
+    ])
+    async def test_every_member_verifies_alone_unscanned(self, tmp_path: Path, red: VerifyResult) -> None:
+        scene = deep_scene(tmp_path)
+        reqs = await _requests(scene, *_BATCH)
+        runner = TreeScanRunner(answers_by_tree({'tip': _says({_T: FAIL})}, _ids(reqs)))
+        async with scanning(scene, TreeKeyedVerifier(first_verdict(red, _green)), runner) as run:
+            run.put(*reqs.values())
+            statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == dict.fromkeys(_BATCH, 'done')
+        (alone,) = _alone_rows(scene)
+        assert (alone['reason'], alone['scanning'], alone['red_set']) == (
+            'unscannable', True, observation_ids(scene, 'S')[0],
+        )
+        assert sorted(alone['request_ids']) == sorted(_ids(reqs).values())
+        assert [call for call in runner.calls if call.startswith('run:')] == []
+        assert scan_rows(scene) == []
+
+
+class TestRow27:
+    """Row 27: with scan_queue_max scans waiting, the next red batch's members verify alone and no scan is begun."""
+
+    async def test_a_red_batch_behind_a_full_scan_queue_goes_alone(self, tmp_path: Path) -> None:
+        pairs = (('P1', 'Q1'), ('P2', 'Q2'), ('P3', 'Q3'))
+        names = [name for pair in pairs for name in pair]
+        scene = deep_scene(tmp_path, chain_cap=2)
+        reqs = await _requests(scene, *names)
+        runner = TreeScanRunner(answers_by_tree({}, _ids(reqs)))
+        runner.hold = asyncio.Event()
+        settings = scan_on(2).model_copy(update={'scan_queue_max': 1})
+        verifier = TreeKeyedVerifier(_red_for_verifies(3, red_result(T)))
+        async with scanning(scene, verifier, runner, merge_evidence=settings) as run:
+            run.put(*reqs.values())
+            await run.run.until(lambda: bool(_alone_rows(scene)), label='the third red pair sent alone')
+            queue_while_held = run.lane.snapshot()['evidence']['scan_queue']
+            runs_while_held = [call for call in runner.calls if call.startswith('run:')]
+            runner.hold.set()
+            statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == dict.fromkeys(names, 'done')
+        (alone,) = _alone_rows(scene)
+        third = observation_ids(scene, 'P3')[0]
+        assert (alone['reason'], alone['scanning'], alone['red_set']) == ('scan_busy', True, third)
+        assert sorted(alone['request_ids']) == sorted(reqs[name].request_id for name in pairs[2])
+        assert [(entry['observation_id'], entry['running']) for entry in queue_while_held] == [
+            (observation_ids(scene, 'P1')[0], True), (observation_ids(scene, 'P2')[0], False),
+        ]
+        assert len(runs_while_held) == 1
+        assert third not in {row['observation_id'] for row in scan_rows(scene)}
+        assert len(scan_rows(scene)) == 2
+
+
+class TestRow28:
+    """Row 28: a scan cancelled from outside, or held past its deadline, is abandoned and every member goes alone."""
+
+    @pytest.mark.parametrize('end', ['cancelled', 'overran'])
+    async def test_every_member_verifies_alone(self, tmp_path: Path, end: str) -> None:
+        scene = deep_scene(tmp_path)
+        reqs = await _requests(scene, *_BATCH)
+        runner = TreeScanRunner(answers_by_tree({'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL})}, _ids(reqs)))
+        runner.hold = asyncio.Event()
+        settings = scan_on()
+        clock = healthy_verify_clock()
+        verifier = TreeKeyedVerifier(_first_red(T)())
+        async with scanning(scene, verifier, runner, merge_evidence=settings, clock=clock) as run:
+            verifier.observe = lambda: _alone_reasons(run, reqs)
+            run.put(*reqs.values())
+            await run.run.reaches(runner.entered, label='the scan under way', unresolved=reqs.values())
+            budget = clock.deadlines[-1]
+            if end == 'cancelled':
+                assert runner.running is not None
+                runner.running.cancel()
+            else:
+                clock.expire_deadline()
+            statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert budget == settings.scan_tree_budget_secs * 2 * (2 + len(_BATCH))
+        assert statuses == dict.fromkeys(_BATCH, 'done')
+        (scan,) = scan_rows(scene)
+        assert (scan['outcome'], scan['reason']) == ('abandoned', end)
+        red_set = observation_ids(scene, 'S')[0]
+        for name in _BATCH:
+            alone = _seen_at_last_verify(verifier, name)
+            assert alone is not None, name
+            assert (alone.reason.value, alone.red_set) == ('scan_fallback', red_set), name
+            assert chain_items(scene, name)[-1:] == [1], name
+
+
+_FIRST = ('L1', 'L2', 'L3', 'C1', 'C2')
+_NEW = ('N1', 'N2', 'N3')
+
+
+class TestRow47:
+    """Row 47: a red batch of 3 new and 2 cleared requests takes the fallback three ways.
+
+    In each, the 3 new verify alone as one red set and the 2 cleared are new again.
+    The first batch, L1-L3 and C1, C2, is green and its landing walk stops at C1,
+    so C1 and C2 are cleared; N1-N3 wait behind it, and the five batch next.
+    """
+
+    @pytest.mark.parametrize('way, alone_reason', [
+        pytest.param('unscannable', 'unscannable', id='red_and_unscannable'),
+        pytest.param('scanned', 'scan_fallback', id='scanned_and_no_member_fails'),
+        pytest.param('timed_out', 'no_evidence', id='timed_out'),
+    ])
+    async def test_the_new_go_alone_and_the_cleared_are_new_again(
+        self, tmp_path: Path, way: str, alone_reason: str,
+    ) -> None:
+        scene = deep_scene(tmp_path, chain_cap=5, advance_fails_at=4)
+        reqs = await _requests(scene, *_FIRST, *_NEW)
+        ids = _ids(reqs)
+        second = times_out().result if way == 'timed_out' else red_result(T)
+        verifier = TreeKeyedVerifier(_on_verify(2, second))
+        scanned = way == 'scanned'
+        runner = TreeScanRunner(answers_by_tree({'tip': _says({_T: FAIL})}, ids)) if scanned else None
+        settings = scan_on(5) if scanned else pinned_batch_size(5)
+        async with scanning(scene, verifier, runner, merge_evidence=settings) as run:
+            verifier.observe = lambda: {
+                name: (run.lane.batch_state.alone_reason(rid), run.lane.batch_state.cleared_at(rid))
+                for name, rid in ids.items()
+            }
+            run.put(*reqs.values())
+            statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == dict.fromkeys(reqs, 'done')
+        red = _red_observation(scene)
+        assert sorted(member['request_id'] for member in red['tree']['members']) == sorted(
+            ids[name] for name in ('C1', 'C2', *_NEW)
+        )
+        assert sorted(row['request_id'] for row in batch_rows(scene, 'cleared')) == sorted((ids['C1'], ids['C2']))
+        for name in _NEW:
+            alone, _cleared = _seen_at_last_verify(verifier, name)
+            assert alone is not None, name
+            assert (alone.reason.value, alone.red_set) == (alone_reason, red['observation_id']), name
+            assert chain_items(scene, name)[-1:] == [1], name
+        (_owner, _files, at_next), *_later = [
+            call for call in verifier.calls[2:] if 'C1.txt' in call[1] or 'C2.txt' in call[1]
+        ]
+        assert isinstance(at_next, dict)
+        assert {name: at_next[name] for name in ('C1', 'C2')} == {'C1': (None, None), 'C2': (None, None)}
+        assert {name: kind for name, kind in _landed_kinds(scene, reqs).items() if name in ('C1', 'C2')} == {
+            'C1': 'new', 'C2': 'new',
+        }
