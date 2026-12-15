@@ -13,9 +13,11 @@ plans/fused-recall-relations-and-routes-prd.evidence/OMEGA-2026-12-15.md.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+import os
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -194,19 +196,30 @@ async def test_b22_the_briefing_says_when_nothing_or_not_everything_is_indexed(t
     assert _block(after, LANDED_CHANGES_LABEL) == f'{never}; 1 merged task is not in the index yet'
 
 
+@contextmanager
+def _committed_at(instant: datetime) -> Iterator[None]:
+    """Every commit git makes inside the block carries *instant* as its committer date."""
+    with patch.dict(os.environ, {'GIT_COMMITTER_DATE': instant.isoformat(timespec='seconds')}):
+        yield
+
+
 async def test_b21_a_busy_files_tasks_rank_below_a_lone_landing(tmp_path):
+    """The lone task has the highest id and the oldest landing, so only its score can list it first."""
     async with briefing_boundary(tmp_path) as boundary:
         busy = [await boundary.file(f'Busy change {n}') for n in range(10)]
+        lone = await boundary.file('Lone change')
+        with _committed_at(datetime.now(UTC) - timedelta(hours=1)):
+            await boundary.land(lone, ['y_only.py'])
         for n, task in enumerate(busy):
             await boundary.land(task, ['busy.py'] if n == 0 else ['busy.py', f'other_{n}.py'])
-        lone = await boundary.file('Lone change')
-        await boundary.land(lone, ['y_only.py'])
         dispatched = await boundary.file('Touch both files')
 
         prompt = await boundary.assembler.build_implementer_prompt(_plan(dispatched, ['busy.py', 'y_only.py']))
 
     header, *lines = _block(prompt, LANDED_CHANGES_LABEL).splitlines()
     *items, more = lines
-    assert _listed_ids('\n'.join([header, *items]))[0] == lone
+    first, *below = _listed_ids('\n'.join([header, *items]))
+    assert first == lone
+    assert set(below) <= set(busy)
     assert len(items) == LANDED_TASKS_LIMIT
     assert more == f'- and {len(busy) + 1 - LANDED_TASKS_LIMIT} more'
