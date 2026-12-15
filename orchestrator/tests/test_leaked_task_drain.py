@@ -272,10 +272,13 @@ def _assert_no_unretrieved_exception(caplog: pytest.LogCaptureFixture) -> None:
 
 @pytest.mark.asyncio
 async def test_a_loop_with_no_leak_drains_to_nothing_at_once() -> None:
-    started = time.monotonic()
-
-    assert await drain_leaked_tasks(round_secs=_ROUNDS) == ()
-    assert time.monotonic() - started < _ROUNDS[0]
+    coro = drain_leaked_tasks(round_secs=_ROUNDS)
+    try:
+        with pytest.raises(StopIteration) as stop:
+            coro.send(None)
+    finally:
+        coro.close()
+    assert stop.value.value == ()
 
 
 @pytest.mark.asyncio
@@ -294,6 +297,7 @@ async def test_a_cooperative_leak_is_cancelled_and_named_with_its_await_chain() 
     assert task.done()
 
 
+@pytest.mark.timing(reason="the drain's per-round cancel bound is the behaviour under test")
 @pytest.mark.asyncio
 async def test_a_leak_that_survives_one_cancel_is_released_by_the_next_round() -> None:
     task = _leak(_survives_the_first_cancel(), 'leak-survives-the-first-cancel')
@@ -323,6 +327,7 @@ async def test_a_spawn_cancelled_mid_connect_finishes_and_its_pipe_task_is_never
     assert [leak for leak in leaks if leak.coroutine == _CONNECT_PIPES] == []
 
 
+@pytest.mark.timing(reason="the drain's per-round cancel bound is the behaviour under test")
 @pytest.mark.asyncio
 async def test_a_leak_whose_cancel_spawns_a_child_is_finished_within_the_schedule() -> None:
     _require_sleep_binary()
@@ -338,6 +343,7 @@ async def test_a_leak_whose_cancel_spawns_a_child_is_finished_within_the_schedul
     assert [leak for leak in leaks if leak.coroutine == _CONNECT_PIPES] == []
 
 
+@pytest.mark.timing(reason="the drain's per-round cancel bound is the behaviour under test")
 @pytest.mark.asyncio
 async def test_a_leak_that_refuses_every_cancel_is_closed_and_reported_stuck(
     caplog: pytest.LogCaptureFixture,
