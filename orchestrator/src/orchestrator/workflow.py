@@ -137,8 +137,10 @@ from orchestrator.base_staleness import BaseStaleness, measure_base_staleness
 from orchestrator.branch_base import own_work_base
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
 from orchestrator.branch_stack import (
+    STACKED_ON_UNLANDED_BASE_REASON_PREFIX,
     RestackConflict,
     StackBaseLedger,
+    StackBaseRead,
     StackInspectionError,
     StackRecordState,
     StackTarget,
@@ -4749,6 +4751,8 @@ class TaskWorkflow:
         when the ``pre_merge_reverify`` rollback switch is on (task 6580).
         """
         assert self.worktree is not None
+        if await self._whole_branch_rebase_withheld('the pre-merge rebase'):
+            return False
         for _attempt in range(self.config.max_pre_merge_retries):
             main_before = await self.git_ops.get_main_sha()
             if not await self.git_ops.rebase_onto_main(self.worktree):
@@ -4986,6 +4990,15 @@ class TaskWorkflow:
             if self._cancel_event.is_set():
                 raise WorkflowCancelled('soft')
 
+            # The backstop (plans/start-on-queued-work-prd.md 5.8): a branch
+            # the lane refused as built on unlanded work settles here, in its
+            # slot, before it submits again. A no-op without a record.
+            retry_entry = await self._read_settle_entry()
+            if retry_entry.applies:
+                _settle_exit = await self._run_settle(retry_entry)
+                if _settle_exit is not None:
+                    return _settle_exit
+
             # Fix 3 — anti-thrash guard for repeated
             # steward-resolved merge-phase loops on the same
             # outcome signature.  At threshold escalates to L1
@@ -5112,6 +5125,37 @@ class TaskWorkflow:
                 return SettleEntry(SettleEntryState.UNREADABLE, detail=detail)
             logger.warning('%s; the task carries no early-start mark, so its merge phase is today\'s', detail)
             return SettleEntry(SettleEntryState.NOT_STACKED, detail=detail)
+
+    async def _whole_branch_rebase_withheld(self, site: str) -> bool:
+        """Whether *site* must not rebase the whole branch: its stack-base record is present or unreadable.
+
+        The settle's replay (queued_work_settle.py::QueuedWorkSettle) is the
+        only replay of such a branch's own commits; a whole-branch rebase
+        would carry the unlanded work it is built on onto main with it.  An
+        unreadable record withholds the rebase only for a task carrying the
+        early-start mark, as the settle's entry read decides
+        (queued_work_settle.py::read_settle_entry): a git fault never stalls an
+        ordinary task.
+        """
+        branch = f'{self.git_ops.config.branch_prefix}{self.task_id}'
+        try:
+            record = await StackBaseLedger(self.git_ops.project_root, _run).read(branch)
+        except Exception as exc:
+            record = StackBaseRead(StackRecordState.UNREADABLE, detail=repr(exc))
+        if record.state is StackRecordState.ABSENT:
+            return False
+        if record.state is StackRecordState.UNREADABLE and not has_early_start_mark(self.task.get('metadata')):
+            logger.warning(
+                'Task %s: the stack-base record of %s is unreadable (%s); the task carries no early-start '
+                'mark, so %s rebases the whole branch as before', self.task_id, branch, record.detail, site,
+            )
+            return False
+        logger.warning(
+            'Task %s: %s does not rebase the whole branch %s: its stack-base record is %s (base %s)%s; '
+            'only the settle at merge entry replays its own commits',
+            self.task_id, site, branch, record.state, record.base, f': {record.detail}' if record.detail else '',
+        )
+        return True
 
     async def _run_settle(self, entry: SettleEntry) -> WorkflowOutcome | None:
         """Settle the task at merge entry (PRD 5.6); None once its own commits are on main and the merge phase goes on."""
@@ -8907,6 +8951,8 @@ class TaskWorkflow:
                 'rebasing onto main and retrying architect once',
                 self.task_id, dep_id, dep_status,
             )
+            if await self._whole_branch_rebase_withheld('the blocking-dependency recovery'):
+                return None
             rebased = await self.git_ops.rebase_onto_main(self.worktree)
             new_main_sha = await self.git_ops.get_main_sha()
             if rebased:
@@ -14372,6 +14418,19 @@ class TaskWorkflow:
             DROPPED_PLAN_TARGETS_REASON_PREFIX,
             POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
         )
+        if (
+            merge_phase
+            and result.reason.startswith(STACKED_ON_UNLANDED_BASE_REASON_PREFIX)
+            and (await self._read_settle_entry()).applies
+        ):
+            # The backstop (plans/start-on-queued-work-prd.md 5.8): the branch
+            # is built on queued work after all; the merge phase's REQUEUED arm
+            # settles it in its slot. No escalation: nothing needs a ruling.
+            logger.info(
+                'Task %s: the lane refused a branch built on queued work (%s); settling it in its slot',
+                self.task_id, result.reason[:200],
+            )
+            return WorkflowOutcome.REQUEUED
         if result.reason.startswith(DROPPED_PLAN_TARGETS_REASON_PREFIX):
             self._write_merge_failure_review('dropped_plan_targets', result.reason)
             return await self._mark_blocked(
@@ -14769,7 +14828,10 @@ class TaskWorkflow:
             f'resolving outside queue'
         )
         # Rebase onto current main so MERGER works on up-to-date state
-        if await self.git_ops.rebase_onto_main(self.worktree):
+        if (
+            not await self._whole_branch_rebase_withheld('the conflict resolution')
+            and await self.git_ops.rebase_onto_main(self.worktree)
+        ):
             await self._restamp_branch_base_if_no_own_commits()
         merger_result, verdict = await self._invoke_merger(
             partial(self.briefing.build_merger_prompt, conflict_details),
