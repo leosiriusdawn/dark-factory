@@ -52,7 +52,7 @@ from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
-from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, ROLES, SIMPLE_TASK
+from orchestrator.agents.roles import IMPLEMENTER, REVIEWER_COMPREHENSIVE, ROLES, SIMPLE_TASK
 from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
@@ -251,6 +251,25 @@ class TestInvokeReviewerVariantOverrideStaysGreen:
         assert call_kwargs.get('effort') == 'max'
         assert call_kwargs.get('timeout_seconds') == 555.0
         assert call_kwargs.get('backend') == 'gemini'
+
+
+@pytest.mark.asyncio
+class TestInvokeForwardsServerErrorStartupGrace:
+    """``_invoke`` hands ``timeouts.server_error_startup_grace_secs`` to the watchdog (C5)."""
+
+    async def test_the_configured_extension_reaches_invoke_with_cap_retry(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        config = OrchestratorConfig(
+            **_base_config_kwargs(git_repo),
+            timeouts=TimeoutsConfig(server_error_startup_grace_secs=654.0),
+        )
+
+        call_kwargs, _workflow = await _invoke_probe(
+            IMPLEMENTER, config, git_ops, task_assignment,
+        )
+
+        assert call_kwargs.get('server_error_startup_grace_secs') == 654.0, call_kwargs
 
 
 @pytest.mark.asyncio
