@@ -384,6 +384,29 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
             'no session ever wrote to.'
         ),
     },
+    {
+        'path': 'orchestrator/src/orchestrator/harness.py',
+        'qualname': 'Harness._run_watcher_rotation',
+        'destroyed_by': (
+            'nothing: the fixed durable dir '
+            'data/orchestrator/claude-config-escalation-watcher-auto carries no '
+            '-<pid> suffix (so config_dir.py::sweep_stale_pid_dirs never '
+            'reclaims it), sets no cleanup_at_exit, and no caller runs '
+            'TaskConfigDir.cleanup on it'
+        ),
+        'disposition': UNARCHIVED_BY_DESIGN,
+        'rationale': (
+            'The escalation-watcher-auto rotation\'s config dir (task 3986), '
+            'paired with a pre-allocated UUID session_id so run_cli_subprocess '
+            'can read the transcript (model_id, transcript_turns, '
+            'ended_awaiting_background, startup-wedge fast-kill). Like '
+            'scripts/sitting/nightly_prepare.py::run, nothing destroys it, so '
+            'its transcripts are retained in place under gitignored data/ '
+            'rather than archived; the invocations row\'s session_id addresses '
+            'them. Its growth falls under the transcript-retention rethink '
+            '(task 12379). Operator ruling esc-3986-15 (2026-12-13).'
+        ),
+    },
 )
 
 
