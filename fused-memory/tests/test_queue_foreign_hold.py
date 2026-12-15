@@ -6,7 +6,9 @@ attempt.  A write that loses the race at the identity lock
 (ForeignHoldDeferred) goes back to the status it was claimed from, attempts
 unchanged.  get_stats names the holder.
 
-Part 1 drives DurableWriteQueue with fake gates and no processes.
+Part 1 drives DurableWriteQueue with fake gates and no processes.  Part 2
+is PRD rows 10-12: a real child process holds the group's host-wide name and
+a real MemoryService runs its queue over mocked backends.
 """
 
 from __future__ import annotations
@@ -14,20 +16,28 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import signal
 import sqlite3
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
+from _identity_hold_children import holding
 from _parked_queue_fixtures import Exhausted, RecordingParkPolicy
 from _queued_write_fixtures import queued
 from shared.testing_fake_clock import FakeClock
 
-from fused_memory.backends.identity_holds import Holder
+from fused_memory.backends.identity_holds import Holder, default_namespace, hold_name
 from fused_memory.backends.identity_lock import ForeignHoldDeferred
+from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.durable_queue import DurableWriteQueue
 from fused_memory.services.foreign_hold_deferrals import ForeignHoldGate
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.queued_writes import QueuedWrite
 
 pytestmark = pytest.mark.medium
@@ -35,6 +45,7 @@ pytestmark = pytest.mark.medium
 _CLOCK_START = 1_800_000_000.0
 _POLL_S = 0.02
 _WINDOW_S = 0.25
+_SERVICE_POLL_S = 0.05
 _DEFERRALS_LOGGER = 'fused_memory.services.foreign_hold_deferrals'
 
 
@@ -75,6 +86,26 @@ def _row(tmp_path, item_id: int) -> dict:
 
 def _status_is(tmp_path, item_id: int, status: str):
     return lambda: _row(tmp_path, item_id)['status'] == status
+
+
+def _episode_rows(tmp_path, group_id: str) -> list[dict]:
+    db_path = tmp_path / 'queue' / 'write_queue.db'
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM write_queue WHERE group_id = ? AND operation = 'add_episode' "
+            'ORDER BY id',
+            (group_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _episodes_completed(tmp_path, group_id: str):
+    def completed() -> bool:
+        rows = _episode_rows(tmp_path, group_id)
+        return bool(rows) and all(row['status'] == 'completed' for row in rows)
+
+    return completed
 
 
 class _HeldGroups:
@@ -270,3 +301,136 @@ class TestLostRace:
             assert len(policy.parked) == 1
         finally:
             await q.close()
+
+
+def _service_config(config: FusedMemoryConfig, **queue_overrides: float) -> FusedMemoryConfig:
+    """One queue slot, one worker per group, and a short foreign-hold poll."""
+    config.queue.semaphore_limit = 1
+    config.queue.workers_per_group = 1
+    config.queue.foreign_hold_poll_seconds = _SERVICE_POLL_S
+    for leaf, value in queue_overrides.items():
+        setattr(config.queue, leaf, value)
+    return config
+
+
+@contextlib.asynccontextmanager
+async def _running(svc: MemoryService) -> AsyncIterator[MemoryService]:
+    await svc.initialize()
+    try:
+        await svc.start()
+        yield svc
+    finally:
+        await svc.close()
+
+
+def _graphiti_groups(graphiti: MagicMock) -> list[str]:
+    return [call.kwargs['group_id'] for call in graphiti.add_episode.await_args_list]
+
+
+def _host_wide_name(group_id: str) -> str:
+    return hold_name(default_namespace(), group_id)
+
+
+class TestPrdBoundaryRows:
+    """PRD γ rows 10-12: another process H holds group g's identity hold."""
+
+    @pytest.mark.asyncio
+    async def test_row_10_the_worker_defers_g_holding_no_slot(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        backends = mock_memory_backends()
+        svc = build_memory_service(_service_config(mock_config), **backends)
+
+        async with _running(svc):
+            with holding(_host_wide_name('g')) as holder:
+                await svc.add_episode(content='about g', project_id='g')
+                await svc.add_episode(content='about h', project_id='h')
+                await poll_until(_episodes_completed(tmp_path, 'h'))
+                stats = await poll_until(
+                    _foreign_hold_open(svc.durable_queue, 'g'),
+                    message='the queue never reported the foreign hold on g',
+                )
+                tool_stats = await create_mcp_server(svc)._tool_manager.call_tool(
+                    'get_queue_stats', {'project_id': 'g'},
+                )
+
+                (g_row,) = _episode_rows(tmp_path, 'g')
+                assert (g_row['status'], g_row['attempts']) == ('pending', 0)
+                assert 'g' not in _graphiti_groups(backends['graphiti'])
+                assert stats['foreign_hold']['pid'] == holder.pid
+                assert tool_stats['foreign_hold']['pid'] == holder.pid
+
+            await poll_until(_episodes_completed(tmp_path, 'g'))
+            (g_row,) = _episode_rows(tmp_path, 'g')
+            assert g_row['attempts'] == 1
+
+    @pytest.mark.asyncio
+    async def test_row_11_a_race_lost_at_the_identity_lock_spends_no_attempt(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        clock = FakeClock(_CLOCK_START)
+        backends = mock_memory_backends()
+        backends['graphiti'].foreign_hold = lambda group_id: False
+        svc = build_memory_service(_service_config(mock_config), queue_clock=clock, **backends)
+        deferred_until = _CLOCK_START + _SERVICE_POLL_S
+
+        async with _running(svc):
+            with holding(_host_wide_name('g')):
+                await svc.add_episode(content='about g', project_id='g')
+                await poll_until(
+                    lambda: [(row['status'], row['next_retry_at'])
+                             for row in _episode_rows(tmp_path, 'g')]
+                    == [('pending', deferred_until)],
+                    message="g's row was never returned to pending one window out",
+                )
+
+                (g_row,) = _episode_rows(tmp_path, 'g')
+                assert g_row['attempts'] == 0
+                assert 'g' not in _graphiti_groups(backends['graphiti'])
+
+                await svc.add_episode(content='about h', project_id='h')
+                await poll_until(_episodes_completed(tmp_path, 'h'))
+
+            clock.advance(_SERVICE_POLL_S)
+            await poll_until(_episodes_completed(tmp_path, 'g'))
+            (g_row,) = _episode_rows(tmp_path, 'g')
+            assert g_row['attempts'] == 1
+
+    @pytest.mark.asyncio
+    async def test_row_12_a_stopped_holder_raises_one_alarm_naming_state_t(
+        self, tmp_path, mock_config, build_memory_service, caplog,
+    ):
+        caplog.set_level(logging.INFO, logger=_DEFERRALS_LOGGER)
+        clock = FakeClock(_CLOCK_START)
+        backends = mock_memory_backends()
+        real_foreign_hold = backends['graphiti'].foreign_hold
+        gate_calls: list[str] = []
+
+        def counting_foreign_hold(group_id: str) -> bool:
+            gate_calls.append(group_id)
+            return real_foreign_hold(group_id)
+
+        backends['graphiti'].foreign_hold = counting_foreign_hold
+        config = _service_config(mock_config, foreign_hold_alarm_seconds=60.0)
+        svc = build_memory_service(config, queue_clock=clock, **backends)
+
+        async with _running(svc):
+            with holding(_host_wide_name('g')) as holder:
+                os.kill(holder.pid, signal.SIGSTOP)
+                os.waitpid(holder.pid, os.WUNTRACED)
+                await svc.add_episode(content='about g', project_id='g')
+                stats = await poll_until(_foreign_hold_open(svc.durable_queue, 'g'))
+                assert (stats['foreign_hold']['pid'], stats['foreign_hold']['state']) == (
+                    holder.pid, 'T',
+                )
+
+                clock.advance(61.0)
+                (alarm,) = await poll_until(
+                    lambda: _deferral_records(caplog, 'queue_foreign_hold_alarm'),
+                    message='no queue_foreign_hold_alarm past the alarm age',
+                )
+                assert (alarm['holder_pid'], alarm['holder_state']) == (holder.pid, 'T')
+
+                polls_at_alarm = len(gate_calls)
+                await poll_until(lambda: len(gate_calls) >= polls_at_alarm + 3)
+                assert len(_deferral_records(caplog, 'queue_foreign_hold_alarm')) == 1
