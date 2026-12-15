@@ -135,16 +135,13 @@ def plan_stamp(
     """For a transition INTO cancelled: what to stamp, a refusal, or None (no reason,
     enforcement off). *enforce* is the call's one reading of cancel_reason.enforce.
 
-    A pre-gate free-text cancel_reason the row still holds moves to x_cancel_reason in the
-    same write (shared.cancel_dispositions::preserved_text_fields); a row where it cannot move
-    is refused rather than overwritten.
+    A pre-gate cancel_reason the row still holds that is not a record moves aside to
+    x_cancel_reason (or the first free x_cancel_reason_<n>) in the same write
+    (shared.cancel_dispositions::preserved_text_fields), so no stored value refuses a cancel.
     """
     if reason is None:
         return required_refusal(task_id) if enforce else None
-    try:
-        preserved = preserved_text_fields(coerce_task_metadata(stored_metadata) or {})
-    except CancelReasonInvalid as exc:
-        return ReasonRefusal(exc.to_error_dict(task_id=task_id))
+    preserved = preserved_text_fields(coerce_task_metadata(stored_metadata) or {})
     record = stamp_reason(reason, stamped_at=now, stamped_by=agent_id)
     return ReasonStamp(record=reason_record_to_json(record), preserved=preserved)
 
@@ -153,7 +150,7 @@ def exit_clear_keys(*, old_status: str, new_status: str, stored_metadata: object
     """The reason record a row leaving cancelled carries, cleared in the same status write.
 
     Only a value that parses as a record is cleared. A pre-gate free-text cancel_reason stays
-    through the reopen; the next reasoned cancel moves it to x_cancel_reason (plan_stamp).
+    through the reopen; the next reasoned cancel moves it aside (plan_stamp).
     """
     leaves_cancelled = old_status == TaskStatus.CANCELLED and new_status != TaskStatus.CANCELLED
     stored = coerce_task_metadata(stored_metadata) or {}

@@ -5,6 +5,7 @@ Contract: plans/cancel-with-children-prd.md §4 and §5.
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -770,7 +771,6 @@ class CancelReasonInvalidReason(StrEnum):
     TARGET_NOT_FOUND = 'target_not_found'
     TARGET_CANCELLED = 'target_cancelled'
     STATUS_NOT_CANCELLED = 'status_not_cancelled'
-    STORED_REASON_UNMOVABLE = 'stored_reason_unmovable'
 
 
 def _misfit_field(
@@ -979,33 +979,29 @@ def is_reason_record(raw: object) -> bool:
 
 
 PRESERVED_TEXT_KEY: Final = 'x_cancel_reason'
-"""Where a pre-gate free-text metadata.cancel_reason moves, so a record can take its key."""
+"""Where a pre-gate metadata.cancel_reason moves, so a record can take its key. When it already
+holds other text the old reason goes to the first free ``x_cancel_reason_<n>`` (n >= 2)."""
+
+
+def _preserved_text_key(stored_metadata: Mapping[str, Any], text: str) -> str:
+    key, suffix = PRESERVED_TEXT_KEY, 1
+    while stored_metadata.get(key, text) != text:
+        suffix += 1
+        key = f'{PRESERVED_TEXT_KEY}_{suffix}'
+    return key
 
 
 def preserved_text_fields(stored_metadata: Mapping[str, Any]) -> dict[str, str]:
     """What a write stamping a record over *stored_metadata* must also carry so its old reason
-    survives: nothing for an absent reason or a record, ``{x_cancel_reason: text}`` for a
-    pre-gate free-text one.
-
-    Raises CancelReasonInvalid (STORED_REASON_UNMOVABLE) when the old reason cannot move:
-    x_cancel_reason already holds other text, or the stored value is neither text nor a record.
+    survives: nothing for an absent or null reason or a record; otherwise the old value, as text
+    (a non-text value as its JSON), under x_cancel_reason or, when that already holds other text,
+    the first free x_cancel_reason_<n>. Never refuses: no stored value can block a cancel.
     """
-    if CANCEL_REASON_KEY not in stored_metadata:
+    stored = stored_metadata.get(CANCEL_REASON_KEY)
+    if stored is None or is_reason_record(stored):
         return {}
-    stored = stored_metadata[CANCEL_REASON_KEY]
-    if isinstance(stored, str):
-        if stored_metadata.get(PRESERVED_TEXT_KEY, stored) == stored:
-            return {PRESERVED_TEXT_KEY: stored}
-        blocking_key = PRESERVED_TEXT_KEY
-    elif is_reason_record(stored):
-        return {}
-    else:
-        blocking_key = CANCEL_REASON_KEY
-    raise CancelReasonInvalid(
-        CancelReasonInvalidReason.STORED_REASON_UNMOVABLE,
-        f'metadata.{blocking_key}',
-        stored_metadata[blocking_key],
-    )
+    text = stored if isinstance(stored, str) else json.dumps(json_safe(stored), sort_keys=True)
+    return {_preserved_text_key(stored_metadata, text): text}
 
 
 class ChildRelation(StrEnum):

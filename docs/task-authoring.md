@@ -2347,11 +2347,13 @@ project's store, where a bare id names a different task.
 task"); its shapes live in `shared/src/shared/cancel_dispositions.py`
 (`CancelReason`, `CancelReasonRecord`). Its writer is the status write that
 enters `cancelled`, plus `scripts/migrate_cancel_reasons.py`, which stamps
-the `legacy` kind on cancelled rows filed before the gate. A pre-gate
-free-text `cancel_reason` moves to `x_cancel_reason` in the write that stamps
-a record, whether the migration's or a later cancel's. A row whose
-`x_cancel_reason` already holds other text is reported by the migration, and
-refused by a cancel (`stored_reason_unmovable`); neither writes it. Authors
+the `legacy` kind on cancelled rows filed before the gate. A stored
+`cancel_reason` that is not a record (pre-gate free text, or any other value,
+kept as its JSON) moves aside in the write that stamps a record, whether the
+migration's or a later cancel's: to `x_cancel_reason`, or, when that already
+holds other text, to the first free `x_cancel_reason_<n>` (n from 2). A null
+one is simply overwritten. So no stored value ever refuses a cancel
+(`shared/src/shared/cancel_dispositions.py::preserved_text_fields`). Authors
 pass it as the `cancel_reason` argument, never through `update_task`.
 
 `declared_scope` is the size a task declared when it was filed. It is a
@@ -3198,7 +3200,8 @@ The kinds:
 - `legacy` is written only by `scripts/migrate_cancel_reasons.py`, pointing
   at the old reason keys a pre-gate row carries (`legacy_keys`); a caller
   sending it is refused. A free-text `cancel_reason` on such a row moves to
-  `x_cancel_reason`, which `legacy_keys` then names (§8).
+  `x_cancel_reason` (or the next free `x_cancel_reason_<n>`), which
+  `legacy_keys` then names (§8).
 
 A malformed reason is refused `cancel_reason_invalid`, with `reason_code`,
 `field` and `value`; a missing one, while required, is refused

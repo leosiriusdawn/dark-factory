@@ -2,11 +2,12 @@
 
 Contract: plans/cancel-with-children-prd.md, the task-8264 amendment. The record is
 ``{kind: 'legacy', legacy_keys: [...]}``: it points at the reason-ish keys the row already
-carries, which stay in place, and guesses no more specific kind. A pre-gate free-text
-cancel_reason is moved to x_cancel_reason in the same write, so the record can take its key; a
-row whose x_cancel_reason already holds other text, or whose cancel_reason mapping does not
-parse, is reported, never rewritten. That rule is shared.cancel_dispositions::preserved_text_fields,
-which a reasoned cancel of a reopened row follows too. Dry run by default; ``--apply`` writes.
+carries, which stay in place, and guesses no more specific kind. A pre-gate cancel_reason that
+is not a record (free text, or a value that does not parse, kept as its JSON) is moved in the same
+write to x_cancel_reason, or to the first free x_cancel_reason_<n> when that holds other text, so
+the record can take its key and the old text survives. That rule is
+shared.cancel_dispositions::preserved_text_fields, which a reasoned cancel of a reopened row
+follows too. Dry run by default; ``--apply`` writes.
 
     uv run --project shared python scripts/migrate_cancel_reasons.py [--project-root ROOT] [--apply]
 """
@@ -34,7 +35,7 @@ from project_report import UnreadableProject
 from shared.cancel_dispositions import (
     CANCEL_REASON_KEY,
     PRESERVED_TEXT_KEY,
-    CancelReasonInvalid,
+    is_reason_record,
     legacy_reason,
     preserved_text_fields,
     reason_record_to_json,
@@ -149,7 +150,6 @@ class ProjectReport:
     target: ProjectTarget
     applied: bool
     to_stamp: Mapping[str, LegacyStamp]
-    invalid: Mapping[str, str]
     unreadable_metadata: tuple[str, ...] = ()
     failed: str | None = None
     stamped: tuple[str, ...] = field(default=())
@@ -159,31 +159,23 @@ def _legacy_keys(metadata: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(LEGACY_REASON_KEYS.intersection(metadata)))
 
 
-def _row_outcome(metadata: Mapping[str, Any]) -> LegacyStamp | str | None:
-    """The row's legacy stamp, the problem reported instead, or None for a row already stamped."""
-    try:
-        moved = preserved_text_fields(metadata)
-    except CancelReasonInvalid as exc:
-        return str(exc)
-    if CANCEL_REASON_KEY in metadata and not moved:
+def _row_outcome(metadata: Mapping[str, Any]) -> LegacyStamp | None:
+    """The row's legacy stamp, or None for a row already stamped."""
+    if is_reason_record(metadata.get(CANCEL_REASON_KEY)):
         return None
+    moved = preserved_text_fields(metadata)
     return LegacyStamp(tuple(sorted({*_legacy_keys(metadata), *moved})), moved=moved)
 
 
-def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], dict[str, str], list[str]]:
+def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], list[str]]:
     to_stamp: dict[str, LegacyStamp] = {}
-    invalid: dict[str, str] = {}
     unreadable: list[str] = []
     for row in rows:
         if row.metadata is None:
             unreadable.append(row.task_id)
-            continue
-        outcome = _row_outcome(row.metadata)
-        if isinstance(outcome, LegacyStamp):
+        elif (outcome := _row_outcome(row.metadata)) is not None:
             to_stamp[row.task_id] = outcome
-        elif outcome is not None:
-            invalid[row.task_id] = outcome
-    return to_stamp, invalid, unreadable
+    return to_stamp, unreadable
 
 
 def migrate_project(
@@ -195,7 +187,7 @@ def migrate_project(
         rows = store.cancelled_rows(target.root)
     except StoreUnreachable as exc:
         return UnreadableProject(target, str(exc))
-    to_stamp, invalid, unreadable = _classify(rows)
+    to_stamp, unreadable = _classify(rows)
     stamped: list[str] = []
     failed: str | None = None
     if apply:
@@ -206,7 +198,7 @@ def migrate_project(
                 failed = str(exc)
                 break
             stamped.append(task_id)
-    return ProjectReport(target, apply, to_stamp, invalid, tuple(unreadable), failed, tuple(stamped))
+    return ProjectReport(target, apply, to_stamp, tuple(unreadable), failed, tuple(stamped))
 
 
 def _ids(task_ids: Iterable[str]) -> str:
@@ -221,8 +213,7 @@ def _report_lines(report: ProjectReport) -> list[str]:
     lines += [f'  {key}: {count}' for key, count in sorted(counts.items())]
     moved = [task_id for task_id, legacy_stamp in report.to_stamp.items() if legacy_stamp.moved]
     if moved:
-        lines.append(f'  free-text cancel_reason moved to {PRESERVED_TEXT_KEY}: {_ids(moved)}')
-    lines += [f'invalid cancel_reason, not written: {task_id}: {why}' for task_id, why in sorted(report.invalid.items())]
+        lines.append(f'  pre-gate cancel_reason moved aside to {PRESERVED_TEXT_KEY}[_<n>]: {_ids(moved)}')
     if report.unreadable_metadata:
         lines.append(f'unreadable metadata, not written: {_ids(report.unreadable_metadata)}')
     if report.failed is not None:

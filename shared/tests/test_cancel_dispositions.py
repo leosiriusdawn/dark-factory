@@ -1684,6 +1684,7 @@ _STAMPED_RECORD = reason_record_to_json(
     ('stored', 'preserved'),
     [
         pytest.param({}, {}, id='no-reason'),
+        pytest.param({'cancel_reason': None}, {}, id='null'),
         pytest.param({'cancel_reason': _STAMPED_RECORD}, {}, id='record'),
         pytest.param({'cancel_reason': 'text'}, {'x_cancel_reason': 'text'}, id='free-text'),
         pytest.param(
@@ -1691,29 +1692,26 @@ _STAMPED_RECORD = reason_record_to_json(
             {'x_cancel_reason': 'text'},
             id='free-text-already-preserved',
         ),
-    ],
-)
-def test_preserved_text_fields_move_only_free_text_aside(stored, preserved):
-    assert preserved_text_fields(stored) == preserved
-
-
-@pytest.mark.parametrize(
-    ('stored', 'field'),
-    [
         pytest.param(
             {'cancel_reason': 'text', 'x_cancel_reason': 'other'},
-            'metadata.x_cancel_reason',
+            {'x_cancel_reason_2': 'text'},
             id='preserved-key-holds-other-text',
         ),
-        pytest.param({'cancel_reason': {'why': 'x'}}, 'metadata.cancel_reason', id='malformed'),
+        pytest.param(
+            {'cancel_reason': 'text', 'x_cancel_reason': 'a', 'x_cancel_reason_2': 'b'},
+            {'x_cancel_reason_3': 'text'},
+            id='next-key-taken-too',
+        ),
+        pytest.param(
+            {'cancel_reason': {'why': 'x'}}, {'x_cancel_reason': '{"why": "x"}'}, id='malformed-as-json',
+        ),
+        pytest.param(
+            {'cancel_reason': {'kind': 'moot'}}, {'x_cancel_reason': '{"kind": "moot"}'}, id='unstamped',
+        ),
     ],
 )
-def test_preserved_text_fields_refuse_a_reason_that_cannot_move(stored, field):
-    with pytest.raises(CancelReasonInvalid) as raised:
-        preserved_text_fields(stored)
-
-    assert raised.value.reason_code is CancelReasonInvalidReason.STORED_REASON_UNMOVABLE
-    assert raised.value.field == field
+def test_preserved_text_fields_move_every_non_record_aside_and_never_refuse(stored, preserved):
+    assert preserved_text_fields(stored) == preserved
 
 
 def test_the_rules_name_cancel_reason_and_every_caller_kind_but_never_legacy():

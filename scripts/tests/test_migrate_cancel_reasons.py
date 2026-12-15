@@ -111,9 +111,10 @@ def test_a_dry_run_writes_nothing_and_reports_what_it_would_stamp(
     assert code == 0
     assert store.updates() == []
     assert str(root) in out
-    assert '1, 2, 3, 7' in out
-    assert 'x_cancel_reason: 2' in out
-    assert 'free-text cancel_reason moved to x_cancel_reason: 7' in out
+    assert '1, 2, 3, 5, 7, 8' in out
+    assert 'x_cancel_reason: 4' in out
+    assert 'x_cancel_reason_2: 1' in out
+    assert 'pre-gate cancel_reason moved aside to x_cancel_reason[_<n>]: 5, 7, 8' in out
     assert 'x_subsumed_by: 1' in out
     assert 'cancellation_reason: 1' in out
     assert 'superseded_by: 1' in out
@@ -124,7 +125,7 @@ def test_apply_stamps_a_legacy_record_naming_the_keys_present(root: Path, store:
 
     assert code == 0
     updates = {arguments['id']: arguments for arguments in store.updates()}
-    assert sorted(updates) == ['1', '2', '3', '7']
+    assert sorted(updates) == ['1', '2', '3', '5', '7', '8']
     for task_id in ('1', '2', '3'):
         assert list(updates[task_id]['metadata']) == ['cancel_reason']
     for arguments in updates.values():
@@ -139,17 +140,33 @@ def test_apply_stamps_a_legacy_record_naming_the_keys_present(root: Path, store:
     assert store.projects[str(root)]['1']['metadata']['x_cancel_reason'] == 'old'
 
 
-def test_a_valid_reason_is_skipped_and_an_invalid_one_reported_not_written(
-    root: Path, store: FakeStore, capsys: pytest.CaptureFixture[str],
+def test_a_valid_reason_is_skipped(root: Path, store: FakeStore) -> None:
+    _run(store, '--project-root', str(root), '--apply')
+
+    assert '4' not in {arguments['id'] for arguments in store.updates()}
+    assert store.projects[str(root)]['4']['metadata']['cancel_reason'] == _VALID
+
+
+def test_a_cancel_reason_that_does_not_parse_moves_aside_as_json_under_a_legacy_record(
+    root: Path, store: FakeStore,
 ) -> None:
     _run(store, '--project-root', str(root), '--apply')
 
-    out = capsys.readouterr().out
-    assert {arguments['id'] for arguments in store.updates()}.isdisjoint({'4', '5', '8'})
-    assert store.projects[str(root)]['5']['metadata']['cancel_reason'] == {'kind': 'nope'}
-    assert store.projects[str(root)]['8']['metadata'] == {'cancel_reason': 'free text', 'x_cancel_reason': 'other text'}
-    assert 'invalid cancel_reason, not written: 5:' in out
-    assert 'invalid cancel_reason, not written: 8:' in out
+    metadata = store.projects[str(root)]['5']['metadata']
+    assert metadata['x_cancel_reason'] == '{"kind": "nope"}'
+    record = parse_reason_record(metadata['cancel_reason'])
+    assert (record.kind, record.legacy_keys) == (CancelReasonKind.LEGACY, ('x_cancel_reason',))
+
+
+def test_free_text_beside_a_differing_x_cancel_reason_moves_to_the_next_free_key(
+    root: Path, store: FakeStore,
+) -> None:
+    _run(store, '--project-root', str(root), '--apply')
+
+    metadata = store.projects[str(root)]['8']['metadata']
+    assert (metadata['x_cancel_reason'], metadata['x_cancel_reason_2']) == ('other text', 'free text')
+    record = parse_reason_record(metadata['cancel_reason'])
+    assert record.legacy_keys == ('x_cancel_reason', 'x_cancel_reason_2')
 
 
 def test_a_free_text_cancel_reason_moves_to_x_cancel_reason_under_a_legacy_record(

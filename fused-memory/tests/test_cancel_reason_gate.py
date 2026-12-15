@@ -468,17 +468,63 @@ async def test_a_reasoned_cancel_of_a_reopened_row_moves_its_free_text_aside(sta
 
 
 @pytest.mark.asyncio
-async def test_a_reasoned_cancel_that_would_overwrite_free_text_is_refused(stack: Stack) -> None:
-    seeded = {'cancel_reason': 'free text', 'x_cancel_reason': 'other text'}
-    task_id = await stack.seed('pending', 'T', seeded)
+async def test_free_text_beside_a_differing_x_cancel_reason_moves_to_the_next_free_key(
+    stack: Stack,
+) -> None:
+    task_id = await stack.seed('pending', 'T', {'cancel_reason': 'free text', 'x_cancel_reason': 'other text'})
 
     result = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
 
-    _assert_invalid(result, 'stored_reason_unmovable')
-    assert result['field'] == 'metadata.x_cancel_reason'
+    assert result.get('error') is None, result
+    metadata = await _metadata(stack, task_id)
+    assert (metadata['x_cancel_reason'], metadata['x_cancel_reason_2']) == ('other text', 'free text')
+    assert parse_reason_record(metadata['cancel_reason']).kind is CancelReasonKind.MOOT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('stored', 'preserved'),
+    [
+        pytest.param(None, None, id='null'),
+        pytest.param({'kind': 'moot'}, '{"kind": "moot"}', id='unstamped-dict'),
+    ],
+)
+async def test_a_stored_cancel_reason_that_is_not_a_record_never_refuses_a_reasoned_cancel(
+    stack: Stack, stored: object, preserved: str | None,
+) -> None:
+    task_id = await stack.seed('pending', 'T')
+    written = await stack.interceptor.update_task(
+        task_id, stack.root, metadata=json.dumps({'cancel_reason': stored}),
+        metadata_mode='merge', agent_id=_CANCELLER,
+    )
+    assert written.get('error') is None, written
+
+    result = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
+
+    assert result.get('error') is None, result
     task = await stack.read(task_id)
-    assert task['status'] == 'pending'
-    assert {key: task['metadata'][key] for key in seeded} == seeded
+    assert task['status'] == 'cancelled'
+    metadata = task.get('metadata') or {}
+    assert parse_reason_record(metadata['cancel_reason']).kind is CancelReasonKind.MOOT
+    assert metadata.get('x_cancel_reason') == preserved
+
+
+@pytest.mark.asyncio
+async def test_a_children_map_cancel_over_a_parent_with_colliding_free_text_cancels_both(
+    stack: Stack,
+) -> None:
+    parent = await stack.seed('pending', 'P', {'cancel_reason': 'free text', 'x_cancel_reason': 'other text'})
+    child = await stack.seed('pending', 'C2', dependencies=[parent])
+
+    result = await _cancel(
+        stack, parent, children={child: {'action': 'moot', 'reason': 'gone'}},
+        cancel_reason={'kind': 'moot'},
+    )
+
+    assert result.get('error') is None, result
+    assert (await stack.read(parent))['status'] == 'cancelled'
+    assert (await stack.read(child))['status'] == 'cancelled'
+    assert (await _metadata(stack, parent))['x_cancel_reason_2'] == 'free text'
 
 # --- the MCP surface ----------------------------------------------------------------------
 
