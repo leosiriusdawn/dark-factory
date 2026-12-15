@@ -417,6 +417,12 @@ class TestDefaults:
         assert config.timeouts.startup_grace_secs == 120.0
 
     @pytest.mark.usefixtures("code_default_config")
+    def test_server_error_startup_grace_secs_default_is_900(self):
+        """The C5 pre-turn-1 bound for a run whose transcript proves startup completed."""
+        config = OrchestratorConfig()
+        assert config.timeouts.server_error_startup_grace_secs == 900.0
+
+    @pytest.mark.usefixtures("code_default_config")
     def test_verify_cold_command_timeout_secs_from_defaults_yaml(self):
         """verify_cold_command_timeout_secs is loaded from defaults.yaml (expected 5400)."""
         config = OrchestratorConfig()
@@ -3185,6 +3191,7 @@ class TestConfigReload:
         'effort.reviewer',
         'timeouts.steward',
         'timeouts.startup_grace_secs',
+        'timeouts.server_error_startup_grace_secs',
         'backends.merger',
         'unblock_auto.enabled',
         'steward_completion_timeout',
@@ -3944,6 +3951,17 @@ class TestProgressExtensionConfig:
 
         assert defaults['max_progress_resume_iterations'] == 20
         assert config.max_progress_resume_iterations == defaults['max_progress_resume_iterations']
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_defaults_yaml_round_trips_server_error_startup_grace_secs(self):
+        config = OrchestratorConfig()
+        defaults = load_packaged_defaults()
+
+        assert defaults['timeouts']['server_error_startup_grace_secs'] == 900
+        assert (
+            config.timeouts.server_error_startup_grace_secs
+            == defaults['timeouts']['server_error_startup_grace_secs']
+        )
 
 
 class TestPriceEntry:
