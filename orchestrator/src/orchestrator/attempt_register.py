@@ -2,15 +2,22 @@
 
 The one place that knows whether a holder is working, sealed or ended, as
 plans/start-on-queued-work-prd.md section 5.2 defines them; the lock table
-reads it through ``AttemptView``.
+reads it through ``AttemptView``.  Merge requests move attempts:
+:class:`MergeRequestAttempts` observes the in-flight merge registry for the
+scheduler, which applies :func:`note_request_opened` and
+:func:`note_request_closed`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
+
+logger = logging.getLogger(__name__)
 
 
 class AttemptState(StrEnum):
@@ -35,6 +42,21 @@ class AttemptOrigin(StrEnum):
 class AttemptId:
     serial: int
     task_id: str
+
+
+class RequestHolder(StrEnum):
+    """Who holds a task's keys while its merge request is live (PRD section 5.2)."""
+
+    WORKFLOW = 'workflow'
+    RESTORED_HOLD = 'restored_hold'
+    HAND_CARRY = 'hand_carry'
+    NONE = 'none'
+
+
+_ORIGIN_OF_HOLDER = {
+    RequestHolder.RESTORED_HOLD: AttemptOrigin.RECOVERED_REQUEST,
+    RequestHolder.HAND_CARRY: AttemptOrigin.HAND_CARRY,
+}
 
 
 class AttemptView(Protocol):
@@ -115,3 +137,46 @@ class AttemptRegister:
         changed, self._changed = self._changed, asyncio.Event()
         changed.set()
         return self._moment
+
+
+def note_request_opened(register: AttemptRegister, task_id: str, holder: RequestHolder) -> None:
+    """A live merge request for *task_id* seals its attempt, or creates a sealed one for a holder no workflow runs."""
+    live = register.current(task_id)
+    if live is not None:
+        register.seal(live)
+        return
+    origin = _ORIGIN_OF_HOLDER.get(holder)
+    if origin is not None:
+        register.create(task_id, origin)
+    elif holder is RequestHolder.WORKFLOW:
+        logger.warning('Task %s opened a merge request from a workflow with no live attempt', task_id)
+
+
+def note_request_closed(register: AttemptRegister, task_id: str, *, has_workflow: bool) -> None:
+    """An answered merge request for *task_id* makes its sealed attempt work again, or ends it with no workflow to work."""
+    live = register.current(task_id)
+    if live is None:
+        return
+    if not has_workflow:
+        register.end(live)
+    elif register.state(live) is AttemptState.SEALED:
+        register.work(live)
+
+
+class MergeRequestListener(Protocol):
+    def merge_request_opened(self, task_id: str) -> None: ...
+
+    def merge_request_closed(self, task_id: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class MergeRequestAttempts:
+    """An in-flight merge registry observer that tells the scheduler current at call time (PRD 5.2)."""
+
+    scheduler: Callable[[], MergeRequestListener]
+
+    def entry_opened(self, task_id: str) -> None:
+        self.scheduler().merge_request_opened(task_id)
+
+    def entry_closed(self, task_id: str) -> None:
+        self.scheduler().merge_request_closed(task_id)

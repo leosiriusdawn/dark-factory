@@ -98,7 +98,15 @@ from orchestrator.already_landed_tick_view import (
     PendingEscalationsByTask,
 )
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
-from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister, AttemptState
+from orchestrator.attempt_register import (
+    AttemptId,
+    AttemptOrigin,
+    AttemptRegister,
+    AttemptState,
+    RequestHolder,
+    note_request_closed,
+    note_request_opened,
+)
 from orchestrator.auto_eval_pair import AutoEvalPair
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
@@ -136,6 +144,7 @@ from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.hold_history import HoldHistory
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.lock_table import (
+    Edge,
     ModuleLockTable,
     UncontestedAcquisition,
     one_holder_per_key,
@@ -165,6 +174,7 @@ from orchestrator.queued_work_claim import (
     BuiltOnPlan,
     ClaimFacts,
     QueuedWorkRefusal,
+    RefusalStreakPause,
     RememberedRefusals,
     SealedHolder,
     StormEscapes,
@@ -1162,6 +1172,8 @@ class TaskAssignment:
     modules: list[str]
     restored_hold: RestoredHold | None = None
     """The restored hold this dispatch took over, as its claim left it (the keys from before the claim in ``under_claim``); None when it took over none. A put-back hands it to :meth:`Scheduler.put_back`."""
+    built_on: tuple[Edge, ...] = ()
+    """The edges the claim recorded for this start (plans/start-on-queued-work-prd.md 5.3); empty for an ordinary start."""
 
 
 @dataclass(frozen=True)
@@ -1735,6 +1747,11 @@ class Scheduler:
         self._storm_escapes = StormEscapes(
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+        )
+        self._queued_work_pause = RefusalStreakPause(
+            escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+            emit_paused=self._emit_queued_work_paused,
         )
         self._queued_work_refusals: dict[str, QueuedWorkRefusal] = {}
         self._tip_checks = TipChecks(
@@ -7222,10 +7239,12 @@ class Scheduler:
         ``ctx.sealed_tasks``, ``ctx.tip_checks``, and the refusal
         :meth:`queued_work_refusal` reports for each pending task whose
         unfinished dependencies are all sealed.  With ``early_start.enabled``
-        off it reads nothing.  A raise degrades to empty reads with a
-        WARNING, so no task starts on a sealed dependency this pass.  Always
-        continues.
+        off it reads nothing, and the pass ends the self-pause
+        (:meth:`RefusalStreakPause.observe_switch`).  A raise degrades to
+        empty reads with a WARNING, so no task starts on a sealed dependency
+        this pass.  Always continues.
         """
+        self._queued_work_pause.observe_switch(self.config.early_start.enabled)
         if not self.config.early_start.enabled:
             return _CONTINUE
         try:
@@ -8198,6 +8217,7 @@ class Scheduler:
         await self._write_snapshot_best_effort()
         return TickOutcome(TaskAssignment(
             task_id=task_id, task=winner.task, modules=modules, restored_hold=winner.restored_hold,
+            built_on=self.lock_table.built_on_of(task_id),
         ))
 
     def _note_anchor_coverage(self, task_ids: list[str], readings: list[AnchorReading]) -> bool:
@@ -8513,6 +8533,7 @@ class Scheduler:
             self._unfinished_dependency(dependency, task_id)
             for dependency in sorted(self._unfinished_deps.unfinished_deps.get(task_id, ()))
         )
+        self._queued_work_pause.observe_switch(self.config.early_start.enabled)
         facts = ClaimFacts(
             task_id,
             sealed_holders=holders,
@@ -8522,6 +8543,7 @@ class Scheduler:
             escaped=self._storm_escapes.escaped(task_id),
             requester_sealed=self.lock_table.counts_as_sealed(task_id),
             switch_on=self.config.early_start.enabled,
+            paused=self._queued_work_pause.paused,
         )
         return plan_built_on(
             facts,
@@ -8597,6 +8619,26 @@ class Scheduler:
             moment=self._attempts.moment,
             retry_at=None if retry_after_secs is None else self._time_source() + retry_after_secs,
         )
+
+    def note_queued_work_fault(self, task_id: str, reason: enum.StrEnum) -> None:
+        """*task_id*'s start on queued work was abandoned for a fault; enough in a row pause the feature (PRD 5.4).
+
+        The threshold is read live, so a reload applies on the next fault.
+        Caller: T5's abandon (orchestrator/src/orchestrator/queued_work_launch.py).
+        """
+        logger.warning('Task %s start on queued work abandoned for a fault: %s', task_id, reason.value)
+        self._queued_work_pause.fault(reason, self.config.early_start.refusal_streak_pause)
+
+    def note_queued_work_launched(self) -> None:
+        """A start on queued work was launched, which restarts the row of faults."""
+        self._queued_work_pause.launched()
+
+    def _emit_queued_work_paused(self, streak: int, threshold: int, reasons: tuple[str, ...]) -> None:
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.early_start_paused,
+                data={'streak': streak, 'threshold': threshold, 'reasons': list(reasons)},
+            )
 
     def _unclaim(self, task_id: str) -> list[str]:
         """Undo a :meth:`_claim` that never became a dispatch: free its keys and its started mark; returns the keys withdrawn.
@@ -9384,6 +9426,8 @@ class Scheduler:
         result = self.lock_table.acquire_uncontested(task_id, modules)
         if result.acquired:
             self._restored_holds[task_id] = restored_hold
+            if kind is RestoredHoldKind.RECOVERED_REQUEST and self._attempts.current(task_id) is None:
+                self._attempts.create(task_id, AttemptOrigin.RECOVERED_REQUEST)
             self._emit_lock_event(
                 EventType.lock_acquired,
                 task_id=task_id,
@@ -9391,6 +9435,28 @@ class Scheduler:
                 reason=reason,
             )
         return result
+
+    def merge_request_opened(self, task_id: str) -> None:
+        """*task_id*'s merge request went live: its attempt is sealed (plans/start-on-queued-work-prd.md section 5.2).
+
+        Caller: the harness's merge-request registry observer.  The register
+        runs whatever ``early_start.enabled`` says (PRD section 5.1).
+        """
+        note_request_opened(self._attempts, task_id, self._request_holder(task_id))
+
+    def merge_request_closed(self, task_id: str) -> None:
+        """*task_id*'s merge request was answered: a workflow works again, any other holder's attempt ends."""
+        note_request_closed(self._attempts, task_id, has_workflow=self.is_dispatched(task_id))
+
+    def _request_holder(self, task_id: str) -> RequestHolder:
+        """A dispatch outranks a restored hold under its unconfirmed claim."""
+        if self.is_dispatched(task_id):
+            return RequestHolder.WORKFLOW
+        if self._restored_holds.get(task_id) is not None:
+            return RequestHolder.RESTORED_HOLD
+        if self.lock_table.is_held(task_id):
+            return RequestHolder.HAND_CARRY
+        return RequestHolder.NONE
 
     def restored_hold(self, tid: str) -> RestoredHold | None:
         """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it; a put-back of that dispatch restores it."""
@@ -10510,15 +10576,18 @@ class Scheduler:
         ``seed_from_event_store`` is itself seed-once and fail-soft, which is
         what keeps this call safe under the idempotence promise above.
 
-        It also resolves each storm-escape escalation the previous process
-        left open, since a restart drops every storm escape
+        It also resolves each storm-escape escalation, and the pause of starts
+        on queued work, the previous process left open, since a restart drops
+        every storm escape and the pause
         (plans/start-on-queued-work-prd.md 5.8); one whose task this
         scheduler holds escaped is kept, so a second call changes nothing.
         """
         self._started = True
         if self.event_store:
             self._hold_history.seed_from_event_store(self.event_store)
-        self._storm_escapes.resolve_orphaned(open_sentinel_l1s(self.escalation_queue))
+        open_sentinels = open_sentinel_l1s(self.escalation_queue)
+        self._storm_escapes.resolve_orphaned(open_sentinels)
+        self._queued_work_pause.resolve_orphaned(open_sentinels)
 
     async def seed_first_eligible(self) -> None:
         """Start-up step: seed the first-eligible table once per project, before the first tick.

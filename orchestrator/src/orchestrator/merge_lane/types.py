@@ -21,7 +21,16 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, TypeGuard, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeGuard,
+    assert_never,
+)
 
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
@@ -451,6 +460,26 @@ class TerminalOutcomeRetention:
         return rec is not None
 
 
+class InFlightEntryObserver(Protocol):
+    """Hears when a branch's in-flight entry opens and when it is popped
+    (``plans/start-on-queued-work-prd.md`` section 5.2)."""
+
+    def entry_opened(self, task_id: str) -> None: ...
+
+    def entry_closed(self, task_id: str) -> None: ...
+
+
+class _NoObserver:
+    def entry_opened(self, task_id: str) -> None:
+        pass
+
+    def entry_closed(self, task_id: str) -> None:
+        pass
+
+
+_NO_OBSERVER = _NoObserver()
+
+
 class InFlightMergeRegistry:
     """Per-branch in-flight de-dup registry for the merge-request chokepoint.
 
@@ -465,8 +494,16 @@ class InFlightMergeRegistry:
     loop (no ``await`` between the presence check and the dict write).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, observer: InFlightEntryObserver = _NO_OBSERVER) -> None:
         self._slots: dict[str, _InFlightEntry] = {}
+        self._observer = observer
+
+    def _tell_observer(self, report: Callable[[InFlightEntryObserver], None]) -> None:
+        """An observer fault is logged, never raised: no merge path fails on it."""
+        try:
+            report(self._observer)
+        except Exception:
+            logger.exception('in-flight merge entry observer raised')
 
     def acquire(
         self,
@@ -527,6 +564,7 @@ class InFlightMergeRegistry:
         )]
         self._slots[branch] = entry
         future.add_done_callback(lambda _: self._release_if_current(branch, entry))
+        self._tell_observer(lambda observer: observer.entry_opened(task_id))
         return True
 
     def is_inflight(self, branch: str) -> bool:
@@ -718,11 +756,12 @@ class InFlightMergeRegistry:
         as already-done and skip delivery — regressing coalesced waiters
         from receiving the real outcome to being cancelled instead.
         """
+        entry = self._slots.pop(branch, None)
+        if entry is None:
+            return
         if detach_waiters:
-            entry = self._slots.get(branch)
-            if entry is not None:
-                entry.release_waiters()
-        self._slots.pop(branch, None)
+            entry.release_waiters()
+        self._tell_observer(lambda observer: observer.entry_closed(entry.task_id))
 
     def _release_if_current(self, branch: str, entry: _InFlightEntry) -> None:
         """Identity-aware acquire-time done-callback.
@@ -749,6 +788,7 @@ class InFlightMergeRegistry:
         """
         if self._slots.get(branch) is entry:
             self._slots.pop(branch, None)
+            self._tell_observer(lambda observer: observer.entry_closed(entry.task_id))
 
     # Keep the private alias so callers that hold a reference to ``_release``
     # continue to work, and for the legacy path.  The acquire-time done-callback

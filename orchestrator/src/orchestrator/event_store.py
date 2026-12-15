@@ -1374,6 +1374,22 @@ class EventType(StrEnum):
     # defect_keep_check — the keep-ratchet over proven defect tests (leaf η).
     defect_keep_check = 'defect_keep_check'
 
+    # Starts on queued work (plans/start-on-queued-work-prd.md 5.4, 5.5).
+    # early_start_paused — starts on queued work paused after faults in a row,
+    # across tasks.  Payload: {streak: int, threshold: int, reasons: [str]},
+    # each reason one abandoned start's refusal, oldest first.
+    early_start_paused = 'early_start_paused'
+    # early_start_dispatched — a task's branch was started on a base built
+    # from main and queued work.  Payload: {base: sha, main: sha,
+    # edges: [{task_id, kind, tip}]}, edges in merge order; written by
+    # orchestrator/src/orchestrator/queued_work_launch.py::QueuedWorkStart.event_data.
+    early_start_dispatched = 'early_start_dispatched'
+    # early_start_base_refused — a start on queued work was abandoned before
+    # its first agent ran.  Payload: {reason: str, tips: [{task_id, kind,
+    # tip}], detail: str}; reason is a
+    # orchestrator/src/orchestrator/queued_work_launch.py::LaunchRefusal value.
+    early_start_base_refused = 'early_start_base_refused'
+
 
 def cli_resume_failed_data(
     *,

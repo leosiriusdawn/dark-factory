@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -78,6 +79,19 @@ class Rig:
         )
 
 
+def rig_config(project_root: Path, **fields: Any) -> OrchestratorConfig:
+    """The rig's holder limits on the code defaults, the switch on; *fields* set or override any other field."""
+    return OrchestratorConfig(**{
+        'project_root': project_root,
+        'max_per_module': 1,
+        'lock_depth': 12,
+        'max_concurrent_tasks': 36,
+        'module_overrides': {'two.py': 2, 'wide.py': 36},
+        'early_start': EarlyStartConfig(enabled=True),
+        **fields,
+    })
+
+
 def build_rig(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -87,29 +101,27 @@ def build_rig(
     pinned: tuple[str, ...] = (),
     time_source: Callable[[], float] | None = None,
     escalations: Path | None = None,
+    config: OrchestratorConfig | None = None,
+    mcp_session: HermeticMcpSession | None = None,
 ) -> Rig:
     """A started Scheduler whose status writes are mocked.
 
     *project_root* defaults to *tmp_path*; each id in *pinned* is pinned in
     order; *time_source* is the monotonic clock (the real one when None).
     *escalations*, when given, is the escalation queue's directory, wired
-    before start-up as the harness wires it.
+    before start-up as the harness wires it.  *config*, when given, replaces
+    the one *switch* and *project_root* describe; *mcp_session* replaces a
+    fresh :class:`HermeticMcpSession`.
     """
-    config = OrchestratorConfig(
-        project_root=project_root or tmp_path,
-        max_per_module=1,
-        lock_depth=12,
-        max_concurrent_tasks=36,
-        module_overrides={'two.py': 2, 'wide.py': 36},
-        early_start=EarlyStartConfig(enabled=switch),
-    )
+    if config is None:
+        config = rig_config(project_root or tmp_path, early_start=EarlyStartConfig(enabled=switch))
     overrides = OverrideStore(tmp_path / 'overrides.db')
     for task_id in pinned:
         overrides.set_override(str(config.project_root), task_id, pinned=True)
     store = EventStore(tmp_path / 'runs.db', 'run-1')
     scheduler = Scheduler(
         config,
-        mcp_session=HermeticMcpSession(),
+        mcp_session=mcp_session if mcp_session is not None else HermeticMcpSession(),
         wall_time_source=lambda: FIXED_DT,
         time_source=time_source,
         event_store=store,

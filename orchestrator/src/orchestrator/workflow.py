@@ -207,6 +207,7 @@ from orchestrator.git_ops import (
     TrainMembership,
     WarmLaneRequeue,
     WorktreeConflictError,
+    WorktreeInfo,
     _run,
     is_wip_safety_commit,
 )
@@ -282,6 +283,7 @@ from orchestrator.plan_descope import (
     done_step_items,
     done_step_records,
 )
+from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
 from orchestrator.rejoin_wait import close_wait_alarms
@@ -1715,7 +1717,10 @@ class TaskWorkflow:
         verify_cache: CacheAccess | None = None,
         stack_target: StackTarget | None = None,
         shadow_coordinator: ShadowPhaseSink | None = None,
+        queued_work_launch: QueuedWorkLaunch | None = None,
     ):
+        if queued_work_launch is not None and stack_target is not None:
+            raise ValueError('a start on queued work makes its own stack target; pass one or the other')
         self.assignment = assignment
         self.config = config
         self.git_ops = git_ops
@@ -1752,6 +1757,9 @@ class TaskWorkflow:
         # Task 10473: the predecessor commit this task's branch is stacked on
         # (early start); None dispatches off main as before.
         self._stack_target = stack_target
+        # Task 12589: the launch of a start on queued work, which makes the
+        # worktree on a base it builds; None for an ordinary start.
+        self.queued_work_launch = queued_work_launch
         # Task 5388: hears every machine move (_enter_phase); None hears nothing.
         self.shadow_coordinator = shadow_coordinator
 
@@ -3286,18 +3294,26 @@ class TaskWorkflow:
             # reused worktree whose stored identity belongs to a different
             # (recycled-id) task — defense-in-depth behind Fix C's flag.
             train_meta = (self.task.get('metadata') or {}).get('train')
-            worktree_info = await self.git_ops.create_worktree(
-                branch_name,
-                expected_title=(
-                    self.task.get('title')
-                    if self.config.worktree_identity_guard_enabled
-                    else None
-                ),
-                train=cast(TrainMembership, train_meta) if isinstance(train_meta, dict) else None,
-                # Redundant second enforcement of the harness gate's ruling
-                # (orchestrator/recut_ruling.py), from the same dispatch snapshot.
-                recut_ruling=ruling_to_enforce(self.task),
-                stack_on=self._stack_target,
+
+            def create(stack_on: StackTarget | None) -> Awaitable[WorktreeInfo]:
+                return self.git_ops.create_worktree(
+                    branch_name,
+                    expected_title=(
+                        self.task.get('title')
+                        if self.config.worktree_identity_guard_enabled
+                        else None
+                    ),
+                    train=cast(TrainMembership, train_meta) if isinstance(train_meta, dict) else None,
+                    # Redundant second enforcement of the harness gate's ruling
+                    # (orchestrator/recut_ruling.py), from the same dispatch snapshot.
+                    recut_ruling=ruling_to_enforce(self.task),
+                    stack_on=stack_on,
+                )
+
+            worktree_info = (
+                await self.queued_work_launch.make_worktree(create)
+                if self.queued_work_launch is not None
+                else await create(self._stack_target)
             )
             self.worktree = worktree_info.path
             self._reify_debug_port = worktree_info.reify_debug_port
@@ -3795,8 +3811,9 @@ class TaskWorkflow:
                 escalate_to_human=True,
             )
 
-        except (WarmLaneRequeue, RestackConflict) as e:
-            # A RestackConflict (task 10473) is an uncounted requeue through
+        except (WarmLaneRequeue, RestackConflict, QueuedWorkStartAbandoned) as e:
+            # A RestackConflict (task 10473) and an abandoned start on queued
+            # work (task 12589) are uncounted requeues through
             # the same table row lookup and re-pend; RestackBlocked and
             # StackRecordUnconfirmed fall through to the broad except.
             #
@@ -15990,6 +16007,19 @@ class TaskWorkflow:
         self._last_invoke_resume_count = sidecar.record_start(session_id)
         self._last_invoke_session_id = session_id
 
+    def _with_queued_work_brief(self, build_prompt: PromptBuilder) -> PromptBuilder:
+        """*build_prompt*, followed by the start-on-queued-work brief once the launch has started this dispatch."""
+        started = self.queued_work_launch.started if self.queued_work_launch is not None else None
+        if started is None:
+            return build_prompt
+        brief = started.brief()
+
+        async def briefed() -> str | None:
+            prompt = await build_prompt()
+            return None if prompt is None else f'{prompt}\n\n{brief}'
+
+        return briefed
+
     async def _invoke(
         self,
         role: AgentRole,
@@ -16003,6 +16033,7 @@ class TaskWorkflow:
         every retry, so a retry is briefed from current state; it may return
         None only to cancel a retry.
         """
+        build_prompt = self._with_queued_work_brief(build_prompt)
         prompt = await build_prompt()
         if prompt is None:
             raise ValueError(
@@ -21480,6 +21511,7 @@ def build_workflow(
     verify_cache: CacheAccess | None = None,
     stack_target: StackTarget | None = None,
     shadow_coordinator: ShadowPhaseSink | None = None,
+    queued_work_launch: QueuedWorkLaunch | None = None,
 ) -> TaskWorkflow:
     """Single construction point for :class:`TaskWorkflow` (PRD C2 / Invariant P2).
 
@@ -21520,4 +21552,5 @@ def build_workflow(
         verify_cache=verify_cache,
         stack_target=stack_target,
         shadow_coordinator=shadow_coordinator,
+        queued_work_launch=queued_work_launch,
     )
