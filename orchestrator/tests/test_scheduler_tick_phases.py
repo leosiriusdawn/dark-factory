@@ -535,7 +535,8 @@ class TestPolicySelectionPrepPhases:
     async def test_phase_override_diff_seeds_without_emitting_on_first_tick(self, schedulers: Schedulers):
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         assert scheduler._overrides_initialized is False
 
@@ -562,7 +563,8 @@ class TestPolicySelectionPrepPhases:
     async def test_phase_override_diff_emits_on_subsequent_tick(self, schedulers: Schedulers):
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         # Simulate "already past the first tick": initialized, with an empty
         # prior snapshot so this tick's row reads as a fresh boost_tier set.
@@ -808,7 +810,8 @@ class TestSelectionPhases:
             max_per_module=1, psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0),
         )
         store = OverrideStore(tmp_path / 'o.db')
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store, override_store=store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 

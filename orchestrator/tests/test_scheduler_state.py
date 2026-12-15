@@ -94,7 +94,9 @@ class TestReserveNowArmedDiffEmit:
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -129,7 +131,9 @@ class TestReserveNowArmedDiffEmit:
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -170,7 +174,8 @@ class TestReserveNowConsumedShortCircuit:
         store.set_override('/proj', 'A', reserve_now=True)
 
         event_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 

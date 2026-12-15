@@ -140,7 +140,9 @@ class TestAutoResumeOnEscalationResolve:
         )
 
     @pytest.mark.asyncio
-    async def test_off_loop_resolve_still_resumes(self, tmp_path: Path) -> None:
+    async def test_off_loop_resolve_still_resumes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """REGRESSION (2026-05-29): callback fires off the loop → resume still fires.
 
         Reproduces the sync-MCP-tool path: resolve_issue runs on a FastMCP
@@ -166,7 +168,7 @@ class TestAutoResumeOnEscalationResolve:
                 if not finished.done():
                     finished.set_result(None)
 
-        harness.resume_scheduler = resume_then_signal  # type: ignore[method-assign]
+        monkeypatch.setattr(harness, 'resume_scheduler', resume_then_signal)
 
         # Run the callback on a worker thread — no event loop in that thread.
         await asyncio.to_thread(harness._on_escalation_resolved, _sentinel_esc())

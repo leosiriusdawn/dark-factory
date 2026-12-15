@@ -2047,7 +2047,6 @@ _EXPECTED_WALL_CLOCK_DEBT_PATHS = frozenset({
     'orchestrator/tests/test_done_phase_wedge.py',
     'orchestrator/tests/test_harness_force_release_wedged_slot.py',
     'orchestrator/tests/test_harness_offline_lane.py',
-    'orchestrator/tests/test_harness_resume_scheduler.py',
     'orchestrator/tests/test_lane_lock_leak_guard.py',
     'orchestrator/tests/test_merge_lane_parked_custody.py',
     'orchestrator/tests/test_merge_queue_lifecycle_registry.py',

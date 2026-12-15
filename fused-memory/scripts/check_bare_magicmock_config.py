@@ -715,7 +715,6 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_done_phase_wedge.py': 1,
     'orchestrator/tests/test_harness_force_release_wedged_slot.py': 1,
     'orchestrator/tests/test_harness_offline_lane.py': 1,
-    'orchestrator/tests/test_harness_resume_scheduler.py': 1,
     'orchestrator/tests/test_lane_lock_leak_guard.py': 1,
     'orchestrator/tests/test_merge_lane_parked_custody.py': 1,
     'orchestrator/tests/test_merge_queue_lifecycle_registry.py': 1,

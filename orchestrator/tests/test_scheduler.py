@@ -3303,7 +3303,8 @@ class TestFairness:
         """
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         # L parks m1 at low; H shadows L on m1 at high (H is active top).
@@ -3388,7 +3389,8 @@ class TestFairness:
         """
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         # L parks m1 at medium; H (which will be cancelled) shadows L at high.
@@ -3442,7 +3444,8 @@ class TestFairness:
         """A park owned by a terminal task is reaped on the next tick."""
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         scheduler.lock_table.install_parks('A', ['m1', 'm2'], priority='high')
@@ -3482,7 +3485,8 @@ class TestFairness:
         """A park whose owner is no longer in the task list is reaped."""
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         scheduler.lock_table.install_parks('X', ['m1'], priority='high')
@@ -3553,7 +3557,8 @@ class TestFairness:
         """
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         # Block m1 with a seed so A can't acquire its own park.
@@ -3615,7 +3620,8 @@ class TestFairness:
         """
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         # --- Phase 0: Install initial parks ---
@@ -6332,7 +6338,8 @@ class TestReserveNowShortCircuit:
         store.set_override('/proj', 'A', reserve_now=True)
 
         recording_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=recording_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=recording_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6400,7 +6407,8 @@ class TestReserveNowShortCircuit:
         store.set_override('/proj', 'A', reserve_now=True)
 
         recording_store = _RecordingEventStore()
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=recording_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=recording_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6528,7 +6536,9 @@ class TestSchedulerOverrideRestartSemantics:
         store.set_override('/proj', 'A', boost_tier='high')
         store.set_override('/proj', 'B', pinned=True)
 
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6808,7 +6818,9 @@ class TestOverrideEventEmission:
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6962,7 +6974,9 @@ class TestOverrideEventEmission:
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
         scheduler.lock_table._held['seed'] = {'a/src', 'b/src'}
@@ -7088,7 +7102,9 @@ class TestOverrideEventEmission:
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
-        scheduler = schedulers.own(Scheduler(config, override_store=store, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 

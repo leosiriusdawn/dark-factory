@@ -288,7 +288,8 @@ class TestDispatchAdmissionFloorDeadlockFreedom:
             max_per_module=1,
             psi_admission=cpu_arm_cfg(min_inflight_floor=2),
         )
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
         scheduler._dispatched = {'inflight1'}  # 1 < configured floor=2
@@ -417,7 +418,8 @@ class TestDispatchAdmissionDisabledGate:
             max_per_module=1,
             psi_admission=cpu_arm_cfg(enabled=False),
         )
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         reader = Mock(return_value=_psi(cpu_some10=99.0, read_ok=True))
         scheduler._read_psi_sample = reader
@@ -666,7 +668,9 @@ class TestDispatchAdmissionPinnedLoopParity:
         store = OverrideStore(tmp_path / 'o.db')
         store.set_override('/proj', 'Z', pinned=True)
 
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store, override_store=store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
@@ -695,7 +699,9 @@ class TestDispatchAdmissionPinnedLoopParity:
         store = OverrideStore(tmp_path / 'o.db')
         store.set_override('/proj', 'W', pinned=True)
 
-        scheduler = schedulers.own(Scheduler(config, event_store=event_store, override_store=store))  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
