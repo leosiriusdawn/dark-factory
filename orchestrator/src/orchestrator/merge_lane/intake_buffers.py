@@ -207,9 +207,21 @@ def _insert_by_age(buf: collections.deque[MergeRequest], req: MergeRequest) -> N
     buf.insert(idx, req)
 
 
-def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
-    """Append *req* to *buf*; one the docs lane returned keeps the age it first queued with."""
-    if req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None:
+def _keeps_its_place(req: MergeRequest, *, first_sighting: bool) -> bool:
+    """Whether *req* joins its lane at its first-enqueue age rather than at the back.
+
+    Two arrivals keep their place: a request the docs lane returned, and a
+    settle's first submission on its first sighting (plans/start-on-queued-work-prd.md
+    5.7). Every other arrival -- an ordinary submission, a resubmission, a
+    request the worker puts back -- joins at the back.
+    """
+    returned = req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None
+    return returned or (first_sighting and req.submitted_by_settle)
+
+
+def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest, *, first_sighting: bool) -> None:
+    """Place *req* in *buf*: at its aging position if it keeps its place, else at the back."""
+    if _keeps_its_place(req, first_sighting=first_sighting):
         _insert_by_age(buf, req)
     else:
         buf.append(req)
@@ -315,9 +327,10 @@ class MergeIntake:
         self._event_store = event_store
         self._escalation_queue: Any = escalation_queue
         self._assert_merger_owns = assert_merger_owns
-        # Per-lane FIFO buffers — items are drained from _queue into these so
-        # pick-order can prefer high over normal.  Each deque preserves FIFO
-        # within a lane.  Accessed only from the merger coroutine.
+        # Per-lane buffers — items are drained from _queue into these so
+        # pick-order can prefer high over normal.  Arrivals join at the back,
+        # except those _keeps_its_place admits at their aging position.
+        # Accessed only from the merger coroutine.
         self._lane_buffers: dict[str, collections.deque[MergeRequest]] = {
             ln: collections.deque() for ln in lanes
         }
@@ -352,7 +365,7 @@ class MergeIntake:
     # ── reads ──────────────────────────────────────────────────────────────
 
     def buffered(self, lane: str) -> tuple[MergeRequest, ...]:
-        """The requests waiting in *lane*, FIFO."""
+        """The requests waiting in *lane*, in buffer order."""
         return tuple(self._lane_buffers[lane])
 
     def pool_order(self) -> tuple[PoolEntry, ...]:
@@ -412,8 +425,11 @@ class MergeIntake:
     def buffer_owned_request(self, item: MergeRequest) -> None:
         """Append *item* to its lane buffer and re-admit it to the durable journal.
 
-        A request the docs lane returned to the normal lane is placed at its
-        aging position instead, so it keeps the age it first queued with.
+        A request the docs lane returned to the normal lane, and a settle's
+        first submission seen here for the first time, are placed at their
+        aging position instead (:func:`_keeps_its_place`), so each keeps the
+        age it first queued with. A request a requeue site put back is not a
+        first sighting and joins at the back.
 
         The re-admit goes through ``MergeQueueStore.admit``, which is
         idempotent: a request the harness's journaled queue admitted at its
@@ -475,7 +491,7 @@ class MergeIntake:
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )
-        _buffer_in_lane(self._lane_buffers[lane], item)
+        _buffer_in_lane(self._lane_buffers[lane], item, first_sighting=current is None)
 
         if self._merge_store is not None:
             self._merge_store.admit(item)

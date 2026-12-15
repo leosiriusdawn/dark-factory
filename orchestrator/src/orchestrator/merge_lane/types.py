@@ -1155,7 +1155,18 @@ class MergeRequest:
     (``orchestrator/src/orchestrator/queued_work_settle.py``): the task's own
     commits were replayed onto main and its stack-base record dropped
     (plans/start-on-queued-work-prd.md section 7). Every other submission,
-    a retry after that first one included, says False. Not journaled."""
+    a retry after that first one included, says False.
+
+    Read by the intake's placement on the request's first sighting
+    (``merge_lane/intake_buffers.py::_keeps_its_place``): a settled request
+    joins its lane at its first-enqueue age instead of at the back.
+
+    Restart disposition (INV-15): dropped. The journal
+    (``merge_lane/queue_store.py::PersistedMergeRequest``) carries neither this
+    flag nor ``merge_first_enqueued_at``, so a request recovered at start-up
+    says False and joins its lane at the back in recovery order, as every
+    recovered request does. Owner: task 11062, the merge lane's register of
+    restart state."""
 
     @property
     def first_enqueued_at(self) -> float:
