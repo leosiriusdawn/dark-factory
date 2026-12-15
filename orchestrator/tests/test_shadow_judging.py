@@ -38,6 +38,7 @@ from orchestrator.evals.shadow_judge_records import (
     JudgeName,
     PairJudgement,
     Side,
+    UnjudgedArm,
     candidate_first,
     judgements_path,
     load_judgement,
@@ -47,6 +48,7 @@ from orchestrator.evals.shadow_judging import (
     JudgingSkip,
     judging_population,
     judging_seats,
+    read_population_judgements,
     run_judging,
 )
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
@@ -367,6 +369,33 @@ async def test_a_record_naming_another_control_cell_is_replaced(tmp_path):
 
     assert len(judges.calls) == 2
     assert _record(candidate).control_cell_id == control.cell_id
+
+
+def test_reading_a_population_sorts_each_pair_into_a_record_an_unreadable_or_an_unjudged(tmp_path):
+    project = make_project(tmp_path)
+    judged_task, broken_task, bare_task, stale_task = task_ids(CANDIDATE, 4, sampled=False)
+    cells = {}
+    for task_id in (judged_task, broken_task, bare_task, stale_task):
+        control, arms = seed_judged_task(project, task_id, candidates=(CANDIDATE,))
+        cells[task_id] = (control, arms[CANDIDATE])
+    judged_control, judged = cells[judged_task]
+    record = write_judgement(judged, judged_control, *(seat(judged, judge, Side.TIE) for judge in JudgeName))
+    judgements_path(_result_of(cells[broken_task][1])).write_text('{not json')
+    stale_control, stale = cells[stale_task]
+    write_judgement(
+        stale, dataclasses.replace(stale_control, cell_id='cell-stale-control'),
+        *(seat(stale, judge, Side.TIE) for judge in JudgeName),
+    )
+
+    stored = read_population_judgements(_population(project))
+
+    assert stored.records == (record,)
+    [unreadable] = stored.unreadable
+    broken = cells[broken_task][1]
+    assert (unreadable.cell_id, unreadable.task_id) == (broken.cell_id, broken.task_id)
+    assert set(stored.unjudged) == {
+        UnjudgedArm(cell.cell_id, cell.task_id, CANDIDATE) for cell in (cells[bare_task][1], stale)
+    }
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ from orchestrator.evals.shadow_judge_records import (
     SeatJudgement,
     SeatVerdict,
     Side,
+    UnjudgedArm,
     UnreadableArm,
     swap_sampled,
 )
@@ -227,6 +228,23 @@ def test_incomplete_when_any_verdict_is_unmeasured_or_a_record_is_unreadable(tmp
     text = render_judging(report)
     assert 'cell-broken' in text and 'JSONDecodeError: bad' in text
     assert 'unmeasured verdicts: 1' in render_judging(build_judging_report(_first_candidate_records()))
+
+
+def test_an_unjudged_pair_makes_the_report_incomplete_and_is_named_in_both_forms():
+    gap = UnjudgedArm('cell-gap', '9998', CANDIDATE)
+
+    report = build_judging_report(_second_candidate_records(), unjudged=(gap,))
+
+    assert report.complete is False
+    named = [line for line in render_judging(report).splitlines() if line.startswith('unjudged:')]
+    assert len(named) == 1
+    assert 'cell-gap' in named[0] and '9998' in named[0] and CANDIDATE in named[0]
+    data = json.loads(json.dumps(report.to_dict()))
+    assert data['unjudged'] == [{'cell_id': 'cell-gap', 'task_id': '9998', 'candidate': CANDIDATE}]
+    assert data['complete'] is False
+    whole = build_judging_report(_second_candidate_records())
+    assert whole.to_dict()['unjudged'] == []
+    assert whole.complete
 
 
 def test_to_dict_is_json_serialisable_and_mirrors_the_lines(tmp_path):

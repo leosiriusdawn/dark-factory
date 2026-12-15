@@ -549,6 +549,31 @@ def test_judge_with_an_unmeasured_verdict_exits_1_in_both_forms(project, tmp_pat
     assert json.loads(as_json.stdout)['complete'] is False
 
 
+@pytest.mark.defect('review:11771:7a5f18a11264')
+def test_judge_report_only_names_an_unjudged_pair_and_exits_1_in_both_forms(project, tmp_path, seats):
+    seeded = [seed_judged_task(project, task_id, candidates=(CANDIDATE,)) for task_id in _JUDGED_TASKS]
+    (first_control, first_arms), (_second_control, second_arms) = seeded
+    judged, unjudged = first_arms[CANDIDATE], second_arms[CANDIDATE]
+    write_judgement(
+        judged, first_control,
+        _complete_seat(judged, JudgeName.OPUS, Side.CANDIDATE), _complete_seat(judged, JudgeName.SOL, Side.TIE),
+    )
+    config = str(write_config(tmp_path, project.project_root, 3))
+
+    text = _judge('--config', config, '--report-only', '--control', CONTROL)
+    as_json = _judge('--config', config, '--report-only', '--control', CONTROL, '--json')
+
+    assert text.exit_code == 1, text.output
+    assert as_json.exit_code == 1, as_json.output
+    assert seats.calls == []
+    named = [line for line in text.stdout.splitlines() if line.startswith('unjudged:')]
+    assert len(named) == 1
+    assert unjudged.cell_id in named[0] and unjudged.task_id in named[0] and CANDIDATE in named[0]
+    data = json.loads(as_json.stdout)
+    assert data['complete'] is False
+    assert data['unjudged'] == [{'cell_id': unjudged.cell_id, 'task_id': unjudged.task_id, 'candidate': CANDIDATE}]
+
+
 def test_judge_with_an_empty_population_runs_no_judge_and_reports_no_lines(project, tmp_path, seats):
     for task_id in _JUDGED_TASKS:
         seed_judged_task(project, task_id, candidates=())
