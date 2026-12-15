@@ -96,6 +96,8 @@ def store(root: Path) -> FakeStore:
             _row(4, {'cancel_reason': _VALID}),
             _row(5, {'cancel_reason': {'kind': 'nope'}}),
             _row(6, {'x_cancel_reason': 'live'}, status='pending'),
+            _row(7, {'cancel_reason': 'subsumed by #8949', 'x_subsumed_by': [8949]}),
+            _row(8, {'cancel_reason': 'free text', 'x_cancel_reason': 'other text'}),
         ],
     })
 
@@ -109,8 +111,10 @@ def test_a_dry_run_writes_nothing_and_reports_what_it_would_stamp(
     assert code == 0
     assert store.updates() == []
     assert str(root) in out
-    assert '1, 2, 3' in out
-    assert 'x_cancel_reason: 1' in out
+    assert '1, 2, 3, 7' in out
+    assert 'x_cancel_reason: 2' in out
+    assert 'free-text cancel_reason moved to x_cancel_reason: 7' in out
+    assert 'x_subsumed_by: 1' in out
     assert 'cancellation_reason: 1' in out
     assert 'superseded_by: 1' in out
 
@@ -120,11 +124,12 @@ def test_apply_stamps_a_legacy_record_naming_the_keys_present(root: Path, store:
 
     assert code == 0
     updates = {arguments['id']: arguments for arguments in store.updates()}
-    assert sorted(updates) == ['1', '2', '3']
+    assert sorted(updates) == ['1', '2', '3', '7']
+    for task_id in ('1', '2', '3'):
+        assert list(updates[task_id]['metadata']) == ['cancel_reason']
     for arguments in updates.values():
         assert arguments['metadata_mode'] == 'merge'
         assert arguments['agent_id'] == migrate_cancel_reasons.MIGRATION_AGENT_ID == 'migrate-cancel-reasons'
-        assert list(arguments['metadata']) == ['cancel_reason']
     records = {task_id: parse_reason_record(arguments['metadata']['cancel_reason']) for task_id, arguments in updates.items()}
     assert {record.kind for record in records.values()} == {CancelReasonKind.LEGACY}
     assert records['1'].legacy_keys == ('superseded_by', 'x_cancel_reason')
@@ -140,10 +145,47 @@ def test_a_valid_reason_is_skipped_and_an_invalid_one_reported_not_written(
     _run(store, '--project-root', str(root), '--apply')
 
     out = capsys.readouterr().out
-    assert {arguments['id'] for arguments in store.updates()}.isdisjoint({'4', '5'})
+    assert {arguments['id'] for arguments in store.updates()}.isdisjoint({'4', '5', '8'})
     assert store.projects[str(root)]['5']['metadata']['cancel_reason'] == {'kind': 'nope'}
-    assert 'invalid cancel_reason' in out
-    assert '5' in out
+    assert store.projects[str(root)]['8']['metadata'] == {'cancel_reason': 'free text', 'x_cancel_reason': 'other text'}
+    assert 'invalid cancel_reason, not written: 5:' in out
+    assert 'invalid cancel_reason, not written: 8:' in out
+
+
+def test_a_free_text_cancel_reason_moves_to_x_cancel_reason_under_a_legacy_record(
+    root: Path, store: FakeStore,
+) -> None:
+    _run(store, '--project-root', str(root), '--apply')
+
+    (update,) = [arguments for arguments in store.updates() if arguments['id'] == '7']
+    assert sorted(update['metadata']) == ['cancel_reason', 'x_cancel_reason']
+    metadata = store.projects[str(root)]['7']['metadata']
+    assert metadata['x_cancel_reason'] == 'subsumed by #8949'
+    record = parse_reason_record(metadata['cancel_reason'])
+    assert record.kind == CancelReasonKind.LEGACY
+    assert record.legacy_keys == ('x_cancel_reason', 'x_subsumed_by')
+
+
+def test_a_write_that_fails_mid_apply_stops_the_run_and_fails_it(
+    root: Path, store: FakeStore, capsys: pytest.CaptureFixture[str],
+) -> None:
+    landed: list[str] = []
+
+    def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
+        if tool == 'update_task' and landed:
+            return {'error': 'disk full', 'error_type': 'BoomError'}
+        reply = store(url, tool, arguments, timeout=timeout)
+        if tool == 'update_task':
+            landed.append(arguments['id'])
+        return reply
+
+    code = migrate_cancel_reasons.main(['--project-root', str(root), '--apply'], post=post)
+
+    out = capsys.readouterr().out
+    assert code == migrate_cancel_reasons.MigrationExit.FAILED
+    assert len(landed) == 1
+    assert 'FAILED after 1 write(s)' in out
+    assert 'BoomError' in out
 
 
 def test_a_second_apply_writes_nothing(root: Path, store: FakeStore) -> None:

@@ -408,6 +408,21 @@ async def test_a_reopen_clears_the_cancel_reason(stack: Stack) -> None:
     assert 'cancel_reason' not in (task.get('metadata') or {})
 
 
+
+@pytest.mark.asyncio
+async def test_a_reopen_keeps_a_pre_gate_free_text_cancel_reason(stack: Stack) -> None:
+    text = 'subsumed by #8949 (gui-backend nu)'
+    task_id = await stack.seed('cancelled', 'T', {'cancel_reason': text})
+
+    reopened = await stack.interceptor.set_task_status(
+        task_id, 'pending', stack.root, reopen_reason='still needed', agent_id=_CANCELLER,
+    )
+
+    assert reopened.get('error') is None, reopened
+    task = await stack.read(task_id)
+    assert task['status'] == 'pending'
+    assert (task.get('metadata') or {})['cancel_reason'] == text
+
 # --- the MCP surface ----------------------------------------------------------------------
 
 

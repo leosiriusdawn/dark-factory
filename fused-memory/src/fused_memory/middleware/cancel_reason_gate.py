@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
+from pydantic import ValidationError
 from shared.cancel_dispositions import (
     CANCEL_REASON_KEY,
     CancelDispositionEntryVariant,
@@ -21,6 +22,7 @@ from shared.cancel_dispositions import (
     CancelReasonRecord,
     cancel_reason_required_error,
     parse_cancel_reason,
+    parse_reason_record,
     reason_for_disposition,
     stamp_reason,
 )
@@ -126,8 +128,21 @@ def plan_stamp(
 
 
 def exit_clear_keys(*, old_status: str, new_status: str, stored_metadata: object) -> frozenset[str]:
-    """The reason a row leaving cancelled carries, cleared in the same status write."""
+    """The reason record a row leaving cancelled carries, cleared in the same status write.
+
+    Only a value that parses as a record is cleared: a pre-gate free-text cancel_reason is the
+    row's only copy of its old reason, and a status write never removes it.
+    """
     leaves_cancelled = old_status == TaskStatus.CANCELLED and new_status != TaskStatus.CANCELLED
-    if leaves_cancelled and REASON_KEY in (coerce_task_metadata(stored_metadata) or {}):
+    stored = coerce_task_metadata(stored_metadata) or {}
+    if leaves_cancelled and REASON_KEY in stored and _is_reason_record(stored[REASON_KEY]):
         return frozenset({REASON_KEY})
     return frozenset()
+
+
+def _is_reason_record(raw: object) -> bool:
+    try:
+        parse_reason_record(raw)
+    except ValidationError:
+        return False
+    return True
