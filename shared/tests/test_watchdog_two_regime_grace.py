@@ -81,6 +81,15 @@ class TestStartupCompleteForSession:
     def test_the_corpus_records_every_verdict(self) -> None:
         assert {row['expected_startup_complete'] for row in _CORPUS} >= {True, False, None}
 
+    def test_the_started_before_turn_1_rows_are_the_matrix_c5_delta(self) -> None:
+        # docs/startup-completion-artifact-matrix.md §5. An empty filter would
+        # quietly skip the parametrized boundary test instead of failing it.
+        assert {row['id'] for row in _STARTED_BEFORE_TURN_1} == {
+            'healthy_pre_first_token_5rec',
+            'healthy_pre_first_token_4rec',
+            'wedge_mcp_init_hang_pre_first_token',
+        }
+
     @pytest.mark.parametrize('row', _CORPUS, ids=lambda row: row['id'])
     def test_the_production_predicate_matches_the_recorded_verdict_and_the_reference(
         self, row: scf.StartupCompletionRow, tmp_path: Path,
