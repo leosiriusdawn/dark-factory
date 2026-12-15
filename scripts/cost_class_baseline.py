@@ -426,7 +426,7 @@ def _row(*cells: object) -> str:
     return '| ' + ' | '.join(str(cell).replace('|', '\\|') for cell in cells) + ' |'
 
 
-def _table(header: Sequence[str], rows: Iterable[Sequence[object]]) -> str:
+def markdown_table(header: Sequence[str], rows: Iterable[Sequence[object]]) -> str:
     return '\n'.join([_row(*header), _row(*('---' for _ in header)), *(_row(*row) for row in rows)])
 
 
@@ -455,7 +455,7 @@ def _module_table(baseline: Baseline) -> str:
         ]
         for module, classes in baseline.cells.items()
     )
-    return '## Per module\n\n' + _table(header, rows)
+    return '## Per module\n\n' + markdown_table(header, rows)
 
 
 def _share(part: float, whole: float) -> str:
@@ -469,7 +469,7 @@ def _class_table(baseline: Baseline) -> str:
          _seconds(cell.p50_s), _seconds(cell.p90_s)]
         for cost_class, cell in baseline.classes.items()
     )
-    return '## Per class, across modules\n\n' + _table(
+    return '## Per class, across modules\n\n' + markdown_table(
         ['class', 'tests', 'case s', 'share of case s', 'p50 s', 'p90 s'], rows,
     )
 
@@ -489,7 +489,7 @@ def _top_table(baseline: Baseline) -> str:
          _seconds(cost.total_s)]
         for rank, (cost, module, cost_class) in enumerate(ranked, start=1)
     )
-    return f'## Suite-wide top {TOP} by per-pass case-seconds\n\n' + _table(
+    return f'## Suite-wide top {TOP} by per-pass case-seconds\n\n' + markdown_table(
         ['rank', 'test', 'module', 'class', 'case s', 'runs', 'total s'], rows,
     )
 

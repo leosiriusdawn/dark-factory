@@ -2,10 +2,10 @@
 ("The weekly cadence") gives the thresholds' rationale."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass
 
-from cost_class_baseline import CellTotal, Snapshot
+from cost_class_baseline import CellTotal, Snapshot, markdown_table
 
 from df_pytest_cost_class import CostClass
 
@@ -62,14 +62,6 @@ def growth(previous: Snapshot, current: Snapshot) -> tuple[CellGrowth, ...]:
     )
 
 
-def _row(*cells: object) -> str:
-    return '| ' + ' | '.join(str(cell).replace('|', '\\|') for cell in cells) + ' |'
-
-
-def _table(header: Sequence[str], rows: Iterable[Sequence[object]]) -> str:
-    return '\n'.join([_row(*header), _row(*('---' for _ in header)), *(_row(*row) for row in rows)])
-
-
 def _tests(cell: CellGrowth) -> str:
     return f'{cell.before.tests} → {cell.after.tests} ({cell.delta_tests:+d})'
 
@@ -99,5 +91,5 @@ def render_growth(
     rows = (
         [cell.module, cell.cost_class.label, _tests(cell), _seconds(cell), _mark(cell)] for cell in growths
     )
-    table = _table(['module', 'class', 'tests', 'case s per pass', 'growth'], rows)
+    table = markdown_table(['module', 'class', 'tests', 'case s per pass', 'growth'], rows)
     return f'{title}\n\n{intro}\n\n{table}'
