@@ -133,9 +133,8 @@ verify-cache key covers only that member, its closure and root-level blobs
 such a guard inside a member suite could pass on a stale cached result. The
 module config declares `verify_cache: never` instead, so every merge gate runs
 it in full; `tests/scripts/test_repo_guards_module_placement.py` pins this
-placement from outside the module. At task role a leg runs only its own
-family, so a diff confined to one member does not run these gates
-(`docs/task-role-pytest-floor.md`).
+placement from outside the module. A task verify of any production diff also
+runs this module in full (`docs/task-role-pytest-floor.md`).
 
 Every gate there that walks the Python tree takes the session-scoped
 `first_party_tree` fixture (`tests/repo_guards/conftest.py`), which parses

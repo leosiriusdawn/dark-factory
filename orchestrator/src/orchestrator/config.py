@@ -4035,6 +4035,8 @@ class ModuleConfig:
     verify_env: dict[str, str] | None = None
     scope_cargo: bool | None = None
     # 'never' keeps every unit of this module out of the verify-result cache.
+    # At task role it also runs the module's full suite on every production
+    # diff (docs/task-role-pytest-floor.md).
     verify_cache: ModuleVerifyCache = 'default'
 
     def __post_init__(self) -> None:

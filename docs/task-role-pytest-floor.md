@@ -56,16 +56,28 @@ The merge screen checks the tests/scripts module owns (task 12420) still run in
 that module's own slot, so a scripts production diff runs those few modules in
 both legs.
 
-Known gap: task 5654 moved the whole-tree gates out of shared/tests, scripts/tests
-and tests/scripts into tests/repo_guards. While they lived in shared/tests they
-were shared family members, so a shared-only production diff ran them at task
-role. Now they belong to no member's family, and a task-role leg runs only the
-touched tests plus its own family, so no production diff runs them at task role.
-They still run at every merge gate: tests/repo_guards declares
-`verify_cache: never`, and `merge_verify_breadth: full` runs every module. No
-other module's test_command collects tests/repo_guards, so enumerating a family
-by collection does not reach it. The follow-up to plan the tests/repo_guards leg on task-role
-production diffs was filed by task 5654.
+The never-cached leg: on every task-role production diff, every module that
+declares `verify_cache: never` (today tests/repo_guards) joins the verify and
+runs its full suite. A production diff is one that touches a non-test `.py`
+file under a module in the verify's set. Task 5654 moved the whole-tree gates
+into tests/repo_guards, which no other module's test_command collects, so no
+family enumeration reaches them; this rule runs them instead (task 9592). Its
+homes are `orchestrator/src/orchestrator/verify_plan.py::with_demanded_modules`,
+which adds the module, and `::derive_verify_plan`, which plans its full suite.
+The flag rides `orchestrator/src/orchestrator/verify_spec_shared.py::VerifyCommand`,
+so a verify host plans the leg too, even under the merge screen's kill switch:
+it does not depend on the manifest `TaskVerifySpec.merge_screen_manifest`
+carries (task 13954). The price is one serial pytest process. Its in-session
+wall on verify-trial was median 44 s, p90 83 s and max 101 s (n=38 merge-role
+runs, 2026-12-01..14), and legs run concurrently, so it adds no wall time when
+the task's own longest leg is longer. It runs on every production diff, not
+only on a diff touching a tree some gate reads, because the first_party_tree
+gates read every first-party `.py` file. Two diffs still skip it: a test-only
+diff (task 12423) and a diff whose source no module owns, which takes
+verify.py's case-(b) fan-out. `merge_test_schedule.gate_only_modules` still
+lists tests/repo_guards, so every scheduled merge runs its files; changing that
+is Leo's ruling (plans/rotating-merge-test-schedule-prd.md, decision L6). Task
+8503's per-leg family enumeration is a separate mechanism.
 
 Merge role is unchanged. Under `merge_verify_breadth: full` the merge gate still
 runs the full suite.
