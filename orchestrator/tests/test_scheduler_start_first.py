@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from _task_store_session import AppliedWritesTaskStoreSession
 from shared.psi import PsiSample
 from shared.scheduler_state import SchedulerStateSnapshot
@@ -103,6 +105,7 @@ class _Rig(NamedTuple):
 
 
 def _rig(
+    schedulers: Schedulers,
     tmp_path: Path, rows: list[dict], *,
     psi: PsiAdmissionConfig | None = None, callbacks: SchedulerCallbacks | None = None,
 ) -> _Rig:
@@ -111,11 +114,11 @@ def _rig(
     overrides = OverrideStore(tmp_path / 'overrides.db')
     session = AppliedWritesTaskStoreSession(rows)
     store = EventStore(tmp_path / 'runs.db', 'run-start-first')
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config, event_store=store, override_store=overrides, mcp_session=session,
         state_snapshot_path=tmp_path / 'scheduler_state.json',
         callbacks=callbacks,
-    )
+    ))
     return _Rig(scheduler, session, store, overrides)
 
 
@@ -126,8 +129,8 @@ def _saturated() -> PsiSample:
 
 
 class TestAMemberStartsAheadOfEverything:
-    async def test_a_member_starts_before_pins_and_critical_tasks(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [
+    async def test_a_member_starts_before_pins_and_critical_tasks(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [
             _row('10', 'low'), _row('11', 'low'), _row('12', 'critical'), _row('90', 'low'),
         ])
         rig.overrides.set_override(rig.root, '10', pinned=True)
@@ -142,8 +145,8 @@ class TestAMemberStartsAheadOfEverything:
         pin_head = rig.scheduler.get_state_snapshot().pin_queue[0].task_id
         assert await rig.start() == pin_head
 
-    async def test_the_older_wait_starts_first_whatever_its_id(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('91'), _row('92')])
+    async def test_the_older_wait_starts_first_whatever_its_id(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('91'), _row('92')])
         rig.member('92', _T0)
         rig.member('91', _T0 + timedelta(minutes=5))
         rig.scheduler.finish_startup()
@@ -151,8 +154,8 @@ class TestAMemberStartsAheadOfEverything:
         assert await rig.start() == '92'
         assert await rig.start() == '91'
 
-    async def test_equal_waits_start_in_id_order(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('92'), _row('91')])
+    async def test_equal_waits_start_in_id_order(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('92'), _row('91')])
         rig.member('92', _T0)
         rig.member('91', _T0)
         rig.scheduler.finish_startup()
@@ -160,8 +163,8 @@ class TestAMemberStartsAheadOfEverything:
         assert await rig.start() == '91'
         assert await rig.start() == '92'
 
-    async def test_the_tick_names_the_start_first_phase(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('12', 'critical'), _row('90', 'low')])
+    async def test_the_tick_names_the_start_first_phase(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('12', 'critical'), _row('90', 'low')])
         rig.member('90', _T0)
         rig.scheduler.finish_startup()
 
@@ -171,8 +174,8 @@ class TestAMemberStartsAheadOfEverything:
         assert tick['task_id'] == '90'
         assert tick['data']['terminal_phase'] == 'select_start_first'
 
-    async def test_a_recovered_request_hold_is_not_a_member(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('10', 'low'), _row('90', 'low')])
+    async def test_a_recovered_request_hold_is_not_a_member(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('10', 'low'), _row('90', 'low')])
         rig.overrides.set_override(rig.root, '10', pinned=True)
         rig.scheduler.restore_hold(
             '90', sorted(rig.keys('90')), reason='recovered_merge',
@@ -185,9 +188,9 @@ class TestAMemberStartsAheadOfEverything:
 
 class TestTheMainHealthFixPinStartsFirst:
     async def test_the_fix_starts_before_a_waiting_member_and_the_member_next(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [_fix_row('30'), _row('90')])
+        rig = _rig(schedulers, tmp_path, [_fix_row('30'), _row('90')])
         rig.pin_fix('30')
         rig.member('90', _T0)
         rig.scheduler.finish_startup()
@@ -205,9 +208,9 @@ class TestTheMainHealthFixPinStartsFirst:
         assert second['data']['terminal_phase'] == 'select_start_first'
 
     async def test_a_fix_refused_its_locks_records_nothing_and_the_member_starts_in_the_same_pass(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [
+        rig = _rig(schedulers, tmp_path, [
             _fix_row('30', files=['30/src.py', _SHARED_FILE]), _row('90'),
             _row('50', status='in-progress', files=[_SHARED_FILE]),
         ])
@@ -228,9 +231,9 @@ class TestTheMainHealthFixPinStartsFirst:
         assert rig.scheduler.lock_table.held_modules('30') == frozenset()
 
     async def test_a_fix_refused_its_locks_with_nothing_waiting_is_reserved_by_the_pin_phase(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [
+        rig = _rig(schedulers, tmp_path, [
             _fix_row('30', files=['30/src.py', _SHARED_FILE]),
             _row('50', status='in-progress', files=[_SHARED_FILE]),
         ])
@@ -245,8 +248,8 @@ class TestTheMainHealthFixPinStartsFirst:
         assert blocked['task_id'] == '30'
         assert blocked['data']['head'] is True
 
-    async def test_two_fix_pins_start_in_pin_order_ahead_of_a_member(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_fix_row('30'), _fix_row('31'), _row('90')])
+    async def test_two_fix_pins_start_in_pin_order_ahead_of_a_member(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_fix_row('30'), _fix_row('31'), _row('90')])
         rig.pin_fix('30')
         rig.pin_fix('31')
         rig.member('90', _T0)
@@ -265,8 +268,8 @@ class TestTheMainHealthFixPinStartsFirst:
 
 
 class TestWhoIsNotAMember:
-    async def test_a_fix_that_is_not_pinned_is_not_a_member(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_fix_row('30'), _row('90')])
+    async def test_a_fix_that_is_not_pinned_is_not_a_member(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_fix_row('30'), _row('90')])
         rig.member('90', _T0)
         rig.scheduler.finish_startup()
 
@@ -275,8 +278,8 @@ class TestWhoIsNotAMember:
         [tick] = rig.store.fetch_events_by_type('scheduler_tick')
         assert tick['data']['terminal_phase'] == 'select_start_first'
 
-    async def test_an_operator_pin_of_a_fix_is_not_a_member(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_fix_row('30'), _row('90')])
+    async def test_an_operator_pin_of_a_fix_is_not_a_member(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_fix_row('30'), _row('90')])
         rig.overrides.set_override(rig.root, '30', pinned=True)
         rig.member('90', _T0)
         rig.scheduler.finish_startup()
@@ -287,9 +290,9 @@ class TestWhoIsNotAMember:
         assert tick['data']['terminal_phase'] == 'select_start_first'
 
     async def test_an_owner_pin_of_a_task_that_is_not_a_fix_is_not_a_member(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [_row('30'), _row('90')])
+        rig = _rig(schedulers, tmp_path, [_row('30'), _row('90')])
         rig.pin_fix('30', reserve_now=False)
         rig.member('90', _T0)
         rig.scheduler.finish_startup()
@@ -302,9 +305,9 @@ class TestWhoIsNotAMember:
 
 class TestARestrictedScopeSkipsThePhase:
     async def test_a_main_health_fix_scoped_tick_starts_the_fix_from_the_scored_phase(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [_fix_row('30')])
+        rig = _rig(schedulers, tmp_path, [_fix_row('30')])
         rig.pin_fix('30')
         rig.scheduler.finish_startup()
 
@@ -315,9 +318,9 @@ class TestARestrictedScopeSkipsThePhase:
 
 
 class TestAMemberThatCannotStartIsPassedOver:
-    async def test_a_head_refused_its_locks_is_passed_over(self, tmp_path: Path) -> None:
+    async def test_a_head_refused_its_locks_is_passed_over(self, schedulers: Schedulers, tmp_path: Path) -> None:
         head_files = ['90/src.py', _SHARED_FILE]
-        rig = _rig(tmp_path, [
+        rig = _rig(schedulers, tmp_path, [
             _row('12', 'critical'), _row('90', files=head_files), _row('91'),
             _row('50', status='in-progress', files=[_SHARED_FILE]),
         ])
@@ -330,8 +333,8 @@ class TestAMemberThatCannotStartIsPassedOver:
 
         rig.assert_passed_over('90', head_keys)
 
-    async def test_a_head_refused_at_the_store_re_read_is_passed_over(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [
+    async def test_a_head_refused_at_the_store_re_read_is_passed_over(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [
             _row('12', 'critical'), _row('90', dependencies=['5']), _row('91'),
             _row('5', status='done'),
         ])
@@ -355,9 +358,10 @@ class TestAMemberThatCannotStartIsPassedOver:
 
 class TestEveryGateStillApplies:
     async def test_the_host_load_hold_defers_members_but_not_a_main_health_fix(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
         rig = _rig(
+            schedulers,
             tmp_path,
             [_row('90'), _row('91'), _row('30', 'low', metadata={SIGNATURE_KEY: 'sig-1'})],
             psi=PsiAdmissionConfig(enabled=True, cpu_some_avg10=85.0, min_inflight_floor=1),
@@ -377,7 +381,7 @@ class TestEveryGateStillApplies:
 
     @pytest.mark.usefixtures('code_default_config')
     async def test_the_allowance_reserve_hold_refuses_a_member_it_does_not_admit(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
         accounts = tmp_path / 'accounts'
         accounts.mkdir()
@@ -387,6 +391,7 @@ class TestEveryGateStillApplies:
         )
         cap_all_but_reserve(gate)
         rig = _rig(
+            schedulers,
             tmp_path, [_row('90', 'medium'), _row('91', 'high')],
             callbacks=SchedulerCallbacks(allowance_reserve_refusal=gate.reserve_refusal),
         )
@@ -399,8 +404,8 @@ class TestEveryGateStillApplies:
 
         assert rig.scheduler.lock_table.held_modules('90') == held
 
-    async def test_a_paused_scheduler_starts_no_member(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [_row('90')])
+    async def test_a_paused_scheduler_starts_no_member(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [_row('90')])
         held = rig.member('90', _T0)
         rig.scheduler.finish_startup()
         rig.scheduler.pause('operator hold', PauseClass.OPERATOR)
@@ -409,8 +414,8 @@ class TestEveryGateStillApplies:
 
         assert rig.scheduler.lock_table.held_modules('90') == held
 
-    async def test_a_main_health_fix_scoped_pass_skips_the_members(self, tmp_path: Path) -> None:
-        rig = _rig(tmp_path, [
+    async def test_a_main_health_fix_scoped_pass_skips_the_members(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        rig = _rig(schedulers, tmp_path, [
             _row('90', 'low', metadata={SIGNATURE_KEY: 'sig-1'}),
             _row('30', 'critical', metadata={SIGNATURE_KEY: 'sig-2'}),
         ])
@@ -424,9 +429,9 @@ class TestEveryGateStillApplies:
 
 class TestTheSnapshotListsTheMembers:
     async def test_get_scheduler_state_lists_the_waiting_members_in_start_order(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        rig = _rig(tmp_path, [_row('90'), _row('91'), _row('92')])
+        rig = _rig(schedulers, tmp_path, [_row('90'), _row('91'), _row('92')])
         younger = _T0 + timedelta(minutes=5)
         rig.member('91', younger)
         rig.member('90', _T0)

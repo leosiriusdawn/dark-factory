@@ -17,6 +17,7 @@ from typing import Any, NamedTuple
 
 from _orch_helpers import HermeticMcpSession
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.overrides import OverrideStore
@@ -32,6 +33,7 @@ class ParkWorld(NamedTuple):
 
 
 def park_world(
+    schedulers: Schedulers,
     tmp_path: Path,
     *,
     pinned: tuple[str, ...] = (),
@@ -61,7 +63,7 @@ def park_world(
     for tid in pinned:
         overrides.set_override(root, tid, pinned=True)
     store = _RecordingEventStore()
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config,
         event_store=store,  # type: ignore[arg-type]
         override_store=overrides,
@@ -69,7 +71,7 @@ def park_world(
         park_eviction_store=park_eviction_store,
         state_snapshot_path=state_snapshot_path,
         mcp_session=HermeticMcpSession(),
-    )
+    ))
     scheduler.finish_startup()
     return ParkWorld(scheduler, store, overrides, root)
 

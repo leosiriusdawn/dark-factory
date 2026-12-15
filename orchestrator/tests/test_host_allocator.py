@@ -2471,12 +2471,15 @@ class TestAcquireLocalWhenFree:
         remote = alloc.acquire_remote()
         assert local is not None and remote is not None
         claimant = await _parked(alloc)
+        try:
+            await alloc.release(remote)
+            await asyncio.sleep(0)
 
-        await alloc.release(remote)
-        await asyncio.sleep(0)
-
-        assert not claimant.done()
-        assert alloc.free_host_count() == 1 and not alloc.is_busy('laptop')
+            assert not claimant.done()
+            assert alloc.free_host_count() == 1 and not alloc.is_busy('laptop')
+        finally:
+            claimant.cancel()
+            await asyncio.wait({claimant})
 
     async def test_a_released_local_slot_goes_to_the_waiter_and_never_reads_free(self):
         from orchestrator.merge_verify_facts import RunnerReason

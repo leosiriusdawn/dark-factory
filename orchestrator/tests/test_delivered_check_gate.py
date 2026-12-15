@@ -28,6 +28,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from df_pytest_isolation import PIPE_CLOSING_LEAKER_SRC, read_leaked_pid, wait_pid_gone
 from pydantic import ValidationError
 from shared.delivered_check_polarity import (
@@ -943,9 +945,9 @@ class TestDepsSatisfiedDeliveredGate:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config)
+        scheduler = schedulers.own(Scheduler(config))
         scheduler.finish_startup()
         return scheduler
 
@@ -1195,9 +1197,9 @@ class TestEligibilityForwardsDeliveredCache:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config)
+        scheduler = schedulers.own(Scheduler(config))
         scheduler.finish_startup()
         return scheduler
 
@@ -1403,9 +1405,9 @@ class TestPhaseBackfillTerminalDepRecords:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=1)
-        scheduler = Scheduler(config)
+        scheduler = schedulers.own(Scheduler(config))
         scheduler.finish_startup()
         return scheduler
 
@@ -2123,9 +2125,10 @@ class TestDeliveredCheckGateEnabledSwitch:
     every checked dep)."""
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=1)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -2271,9 +2274,10 @@ class TestNoteDeliveredHold:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = OrchestratorConfig(max_per_module=1)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -2493,9 +2497,10 @@ class TestComputeDeliveredCheckCache:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = OrchestratorConfig(max_per_module=1)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -3460,14 +3465,14 @@ class TestDeliveredCheckGraceEscalation:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=1)
         config.delivered_checks.grace_cycles = 3
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             config,
             event_store=_RecordingEventStore(),  # type: ignore[arg-type]
             callbacks=SchedulerCallbacks(on_delivered_check_block=AsyncMock()),
-        )
+        ))
         scheduler.finish_startup()
         return scheduler
 
@@ -3806,9 +3811,10 @@ class TestAcquireNextDeliveredGate:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=2)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 
@@ -3997,9 +4003,10 @@ class TestAcquireNextDeliveredGateRealFilteredFetch:
     """
 
     @pytest.fixture
-    def scheduler(self) -> Scheduler:
+    def scheduler(self, schedulers: Schedulers) -> Scheduler:
         config = _gate_on_config(max_per_module=2)
         scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         return scheduler
 

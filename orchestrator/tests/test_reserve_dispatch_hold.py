@@ -21,6 +21,8 @@ from unittest.mock import DEFAULT, AsyncMock, MagicMock
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _run_loop_board import Board, build_board_harness, fleet_dir_env, plain, run_driven, until
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.account_reserve import ReserveRefusal, ReserveState, WorkClass, WorkKind
@@ -119,7 +121,7 @@ class _Scene:
         }
 
 
-def _scene(tmp_path: Path, *, hold: bool) -> _Scene:
+def _scene(schedulers: Schedulers, tmp_path: Path, *, hold: bool) -> _Scene:
     """The scene in state B2; *hold* False hands the scheduler no reserve question (the control)."""
     now = datetime.now(UTC)
     accounts = tmp_path / 'accounts'
@@ -141,7 +143,7 @@ def _scene(tmp_path: Path, *, hold: bool) -> _Scene:
     overrides.set_override(root, 'P', pinned=True)
     events = EventStore(tmp_path / 'runs.db', 'run-1')
     tasks = [_task('L', 'low'), _task('S', 'low'), _task('W', 'low'), _task('P', 'low'), _task('H', 'high')]
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config, events,
         mcp_session=HermeticMcpSession(),
         wall_time_source=lambda: now,
@@ -149,7 +151,7 @@ def _scene(tmp_path: Path, *, hold: bool) -> _Scene:
         state_snapshot_path=tmp_path / 'scheduler_state.json',
         eligibility_clock_store=clock_store,
         callbacks=SchedulerCallbacks(allowance_reserve_refusal=gate.reserve_refusal if hold else None),
-    )
+    ))
     scheduler.finish_startup()
 
     async def get_tasks(**_: object) -> list[dict]:
@@ -164,12 +166,12 @@ def _scene(tmp_path: Path, *, hold: bool) -> _Scene:
 
 
 class TestC3AndC4AtTheScheduler:
-    async def test_c3_only_admitted_tasks_start_and_the_rest_are_counted(self, tmp_path: Path) -> None:
-        control = _scene(tmp_path / 'control', hold=False)
+    async def test_c3_only_admitted_tasks_start_and_the_rest_are_counted(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        control = _scene(schedulers, tmp_path / 'control', hold=False)
         await control.tick()
         assert 'S' in control.watchdog_pinned()
 
-        scene = _scene(tmp_path / 'held', hold=True)
+        scene = _scene(schedulers, tmp_path / 'held', hold=True)
         started, ticks = await scene.drain()
 
         assert set(started) == {'P', 'H'}
@@ -183,8 +185,8 @@ class TestC3AndC4AtTheScheduler:
         assert isinstance(last, ReserveHoldTick)
         assert [hold.task_id for hold in last.holds] == ['L', 'S', 'W']
 
-    async def test_c4_at_release_the_held_tasks_start_at_once(self, tmp_path: Path) -> None:
-        scene = _scene(tmp_path, hold=True)
+    async def test_c4_at_release_the_held_tasks_start_at_once(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scene = _scene(schedulers, tmp_path, hold=True)
         await scene.drain()
         holds_before = len(scene.holds())
 
@@ -195,8 +197,8 @@ class TestC3AndC4AtTheScheduler:
         assert len(scene.holds()) == holds_before
         assert scene.scheduler.last_tick_reserve_hold is None
 
-    async def test_a_held_task_whose_merge_landed_is_still_driven_to_done(self, tmp_path: Path) -> None:
-        scene = _scene(tmp_path, hold=True)
+    async def test_a_held_task_whose_merge_landed_is_still_driven_to_done(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scene = _scene(schedulers, tmp_path, hold=True)
         consulted: list[str] = []
 
         async def landed_outbox(tid: str) -> bool:

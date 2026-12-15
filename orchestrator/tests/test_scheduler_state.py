@@ -12,6 +12,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from pydantic import ValidationError
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
@@ -80,7 +82,7 @@ class TestReserveNowArmedDiffEmit:
     """_emit_override_diff_events fires reserve_now_armed on False→True transition."""
 
     @pytest.mark.asyncio
-    async def test_reserve_now_armed_emitted_on_false_to_true_transition(self, tmp_path):
+    async def test_reserve_now_armed_emitted_on_false_to_true_transition(self, schedulers: Schedulers, tmp_path):
         """reserve_now_armed fires when reserve_now transitions False→True between ticks.
 
         Tick 1: no override → no event (seeds _overrides_initialized).
@@ -93,6 +95,8 @@ class TestReserveNowArmedDiffEmit:
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -119,7 +123,7 @@ class TestReserveNowArmedDiffEmit:
         assert armed_after_tick2[0][1]['task_id'] == 'X'
 
     @pytest.mark.asyncio
-    async def test_boost_only_change_does_not_emit_reserve_now_armed(self, tmp_path):
+    async def test_boost_only_change_does_not_emit_reserve_now_armed(self, schedulers: Schedulers, tmp_path):
         """A boost_tier change with no reserve_now transition must not emit reserve_now_armed."""
         from orchestrator.overrides import OverrideStore
 
@@ -128,6 +132,8 @@ class TestReserveNowArmedDiffEmit:
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -153,7 +159,7 @@ class TestReserveNowConsumedShortCircuit:
     """reserve_now_consumed is emitted when parks are installed via the short-circuit."""
 
     @pytest.mark.asyncio
-    async def test_reserve_now_consumed_emitted_when_parks_install(self, tmp_path):
+    async def test_reserve_now_consumed_emitted_when_parks_install(self, schedulers: Schedulers, tmp_path):
         """reserve_now_consumed fires when parks are installed for reserve_now=True task.
 
         Mirrors TestReserveNowShortCircuit setup: A's modules are pre-held so
@@ -169,6 +175,7 @@ class TestReserveNowConsumedShortCircuit:
 
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -730,7 +737,7 @@ class TestGetStateSnapshotPopulated:
 
     @pytest.mark.asyncio
     async def test_snapshot_after_real_tick_with_skips_parks_overrides_holders(
-        self, tmp_path
+        self, schedulers: Schedulers, tmp_path
     ):
         """Full integration: snapshot reflects real data after two acquire_next ticks.
 
@@ -759,7 +766,7 @@ class TestGetStateSnapshotPopulated:
         store.set_override('/proj', 'T2', pinned=True)
 
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             config,
             override_store=store,
             event_store=event_store,  # type: ignore[arg-type]
@@ -769,7 +776,7 @@ class TestGetStateSnapshotPopulated:
             # required as the OverrideStore lookup key for set_override
             # ('/proj', ...) above.
             state_snapshot_path=tmp_path / 'scheduler_state.json',
-        )
+        ))
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 

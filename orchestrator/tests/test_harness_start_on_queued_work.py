@@ -15,6 +15,8 @@ import pytest
 from _dispatch_base_scene import is_ancestor
 from _git_fault_shim import answer_git, fail_git
 from _queued_work_launch_rig import AgentView, LaunchRig, SlotRun, build_launch_rig, pending
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from _stacked_repo import (
     add_worktree,
     commit_files,
@@ -57,9 +59,9 @@ def _seen(view: AgentView | None) -> AgentView:
 
 class TestRow1AStartBuiltOnASealedHolder:
     async def test_the_branch_starts_on_a_base_that_carries_the_holders_tip(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         main, s_tip = await rig.main(), await rig.tip('S')
 
@@ -81,10 +83,10 @@ class TestRow1AStartBuiltOnASealedHolder:
         assert {'early_start': early_start_mark()} in rig.mcp.metadata_written('N')
 
     async def test_open_question_5_the_fork_point_from_main_is_main_and_the_scope_covers_the_built_on_work(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A remote task verify scopes from the fork point (task_verify_dispatch.py::TaskVerifyDispatcher._scope_of)."""
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         main = await rig.main()
 
@@ -97,9 +99,9 @@ class TestRow1AStartBuiltOnASealedHolder:
 
 class TestRow3TwoSealedHolders:
     async def test_the_base_carries_both_tips_built_on_earlier_attempts(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S1', ('f.py',), {'f.py': 's1\n'})
         await rig.queue('S2', ('g.py',), {'g.py': 's2\n'})
         s1_tip, s2_tip = await rig.tip('S1'), await rig.tip('S2')
@@ -134,9 +136,9 @@ async def _merged_in_order(rig: LaunchRig, base: str) -> tuple[str, str]:
 
 class TestTheMergeOrderOfTips:
     async def test_unstamped_tips_are_enqueued_at_one_now_so_they_merge_in_id_order(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('10', ('f.py',), {'f.py': 'ten\n'})
         await rig.queue('9', ('g.py',), {'g.py': 'nine\n'})
 
@@ -146,9 +148,9 @@ class TestTheMergeOrderOfTips:
         assert await _merged_in_order(rig, base) == (await rig.tip('9'), await rig.tip('10'))
 
     async def test_a_legacy_stamp_merges_first_and_a_stamp_that_is_not_finite_reads_as_unstamped(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('9', ('f.py',), {'f.py': 'nine\n'})
         await rig.queue('10', ('g.py',), {'g.py': 'ten\n'})
         _stamp_metadata(rig, monkeypatch, {
@@ -163,8 +165,8 @@ class TestTheMergeOrderOfTips:
 
 
 class TestRow4ASealedHolderOfATwoHolderKey:
-    async def test_the_base_carries_its_tip(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+    async def test_the_base_carries_its_tip(self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('two.py',), {'two.py': 's\n'})
         s_tip = await rig.tip('S')
 
@@ -177,9 +179,9 @@ class TestRow4ASealedHolderOfATwoHolderKey:
 
 class TestRows6And7ASealedDependency:
     async def test_row_6_the_base_carries_the_dependencys_tip(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('P', ('p.py',), {'p.py': 'p\n'})
         p_tip = await rig.tip('P')
 
@@ -190,9 +192,9 @@ class TestRows6And7ASealedDependency:
         assert is_ancestor(rig.repo, p_tip, view.head)
 
     async def test_row_7_a_dependency_and_a_holder_give_one_edge_of_each_kind(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('P', ('p.py',), {'p.py': 'p\n'})
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         p_tip, s_tip = await rig.tip('P'), await rig.tip('S')
@@ -206,9 +208,9 @@ class TestRows6And7ASealedDependency:
 
 class TestRow16ARecoveredRequestsHold:
     async def test_a_start_is_built_on_it_and_the_answer_ends_its_attempt(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         request = await rig.queue('S', ('f.py',), {'f.py': 's\n'}, workflow=False)
         s_tip = await rig.tip('S')
 
@@ -225,9 +227,9 @@ class TestRow16ARecoveredRequestsHold:
 
 class TestTheBrief:
     async def test_the_first_prompt_names_the_work_under_the_branch(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         main, s_tip = await rig.main(), await rig.tip('S')
 
@@ -243,9 +245,9 @@ class TestTheBrief:
         assert 'do not repair' in view.prompt
 
     async def test_an_ordinary_start_has_no_such_section(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
 
         view = _seen((await rig.launch(pending('N', 'g.py'))).agent.view)
@@ -300,9 +302,9 @@ def _assert_abandoned(rig: LaunchRig, run: SlotRun, task_id: str, reason: str) -
 
 class TestRow13TipsThatDoNotMerge:
     async def test_the_start_is_abandoned_and_refused_until_a_tip_changes(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         s1_request = await rig.queue('S1', ('f.py',), {'f.py': 's1\n', 'c.txt': 'one\n'})
         await rig.queue('S2', ('g.py',), {'g.py': 's2\n', 'c.txt': 'two\n'})
         s1_tip, s2_tip = await rig.tip('S1'), await rig.tip('S2')
@@ -324,9 +326,9 @@ class TestRow13TipsThatDoNotMerge:
 
 class TestRow14AHolderThatIsNoLongerSealed:
     async def test_the_start_is_abandoned_with_nothing_remembered_and_no_fault(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch, refusal_streak_pause=1)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch, refusal_streak_pause=1)
         request = await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         n = pending('N', 'f.py')
         assignment = await rig.claim(n)
@@ -355,9 +357,9 @@ class TestRow41OwnCommitsThatDoNotReplay:
         return old_base, n_tip, n_worktree
 
     async def test_a_conflicting_replay_abandons_the_start_and_moves_nothing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         old_base, n_tip, n_worktree = await self._scene(rig, conflicting=True)
         worktrees = await git(rig.repo, 'worktree', 'list', '--porcelain')
 
@@ -373,9 +375,9 @@ class TestRow41OwnCommitsThatDoNotReplay:
         assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
 
     async def test_the_trial_cuts_at_the_recorded_base_so_own_commits_alone_replay(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await self._scene(rig, conflicting=False)
 
         view = _seen((await rig.launch(pending('N', 'f.py'))).agent.view)
@@ -387,9 +389,9 @@ class TestRow41OwnCommitsThatDoNotReplay:
 
 class TestRow41OwnCommitsWithNoRecord:
     async def test_an_unrecorded_branch_whose_commits_conflict_with_the_base_abandons_at_the_create(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         n_worktree = await add_worktree(rig.git_ops, 'N', 'main')
         n_tip = await commit_files(n_worktree, {'f.py': 'n\n'}, 'N: own work')
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
@@ -403,8 +405,8 @@ class TestRow41OwnCommitsWithNoRecord:
 
 
 class TestATipThatDoesNotResolve:
-    async def test_the_start_is_abandoned_as_a_fault(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch, refusal_streak_pause=1)
+    async def test_the_start_is_abandoned_as_a_fault(self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch, refusal_streak_pause=1)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         assignment = await rig.claim(pending('N', 'f.py'))
         assert assignment is not None and assignment.task_id == 'N'
@@ -436,9 +438,9 @@ class TestAnAbandonAfterTheWorktreeIsMade:
 
     @pytest.mark.defect(UNCONFIRMED_RECORD_KEEPS_THE_BASE)
     async def test_a_branch_record_that_does_not_confirm_puts_the_branch_back(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         s_tip = await rig.tip('S')
         with pytest.MonkeyPatch.context() as faults:
@@ -450,9 +452,9 @@ class TestAnAbandonAfterTheWorktreeIsMade:
         await self._assert_a_later_ordinary_start_runs_on_main(rig, s_tip)
 
     async def test_a_read_back_that_does_not_name_the_claims_edges_abandons(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         s_tip = await rig.tip('S')
         with pytest.MonkeyPatch.context() as faults:
@@ -466,9 +468,9 @@ class TestAnAbandonAfterTheWorktreeIsMade:
 
 class TestATransientRefusal:
     async def test_a_dirty_holder_worktree_refuses_until_the_settle_poll_passes(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch, settle_poll_secs=300.0)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch, settle_poll_secs=300.0)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         (rig.git_ops.worktree_base / 'S' / 'f.py').write_text('uncommitted\n')
         n = pending('N', 'f.py')
@@ -490,9 +492,9 @@ class TestRow44FaultsInARowPauseTheFeature:
         _assert_abandoned(rig, await rig.launch(pending(task_id, key)), task_id, 'ledger_failed')
 
     async def test_two_ledger_faults_pause_with_one_escalation_and_ordinary_starts_go_on(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch, refusal_streak_pause=2)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch, refusal_streak_pause=2)
         fail_git_calls_starting(monkeypatch, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base-edges/')
 
         await self._ledger_fault(rig, 'S1', 'f.py', 'N1')
@@ -504,9 +506,9 @@ class TestRow44FaultsInARowPauseTheFeature:
         assert ordinary is not None and ordinary.task_id == 'O'
 
     async def test_an_expected_refusal_between_two_faults_does_not_stop_the_pause(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch, refusal_streak_pause=2)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch, refusal_streak_pause=2)
         await rig.queue('C1', ('c1.py',), {'c1.py': 'c1\n', 'c.txt': 'one\n'})
         await rig.queue('C2', ('c2.py',), {'c2.py': 'c2\n', 'c.txt': 'two\n'})
         fail_git_calls_starting(monkeypatch, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base-edges/')
@@ -536,9 +538,9 @@ class TestAHolderWorktreeThatIsGone:
 
     @pytest.mark.defect(GONE_HOLDER_WORKTREE)
     async def test_a_holder_whose_merge_landed_and_was_cleaned_up_after_the_claim_abandons_as_not_sealed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         request = await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         assignment = await rig.claim(pending('N', 'f.py'))
         assert assignment is not None and assignment.task_id == 'N'
@@ -551,9 +553,9 @@ class TestAHolderWorktreeThatIsGone:
 
     @pytest.mark.defect(GONE_HOLDER_WORKTREE)
     async def test_a_sealed_holder_whose_worktree_was_removed_unpruned_is_built_on(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         s_tip = await rig.tip('S')
         self._remove_unpruned(rig, 'S')
@@ -566,9 +568,9 @@ class TestAHolderWorktreeThatIsGone:
 
     @pytest.mark.defect(GONE_HOLDER_WORKTREE)
     async def test_a_holder_worktree_that_vanishes_after_the_listing_abandons_as_git_failed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        rig = await build_launch_rig(tmp_path, monkeypatch)
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
         await rig.queue('S', ('f.py',), {'f.py': 's\n'})
         porcelain = await git(rig.repo, 'worktree', 'list', '--porcelain')
         self._remove_unpruned(rig, 'S')

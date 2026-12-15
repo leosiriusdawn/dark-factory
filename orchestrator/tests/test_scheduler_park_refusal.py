@@ -19,6 +19,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _park_test_helpers import ParkWorld, event_data_for, event_payloads, make_task, park_world
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.lock_table import ModuleLockTable
 from orchestrator.main_health_fix_owner import SIGNATURE_KEY
@@ -78,10 +80,11 @@ def _peer_tasks(b_tier: str = 'critical') -> list[dict]:
 
 
 def _peer_park_world(
+    schedulers: Schedulers,
     tmp_path, clock: _Clock, *, b_tier: str = 'critical',
 ) -> tuple[ParkWorld, _TaskList]:
     """The incident: B waits on A's same-tier park on x, and A waits on H's hold of z."""
-    w = park_world(tmp_path, time_source=clock)
+    w = park_world(schedulers, tmp_path, time_source=clock)
     assert w.scheduler.lock_table.try_acquire(H, ['z.py'])
     w.scheduler.lock_table.install_parks(A, ['x.py', 'z.py'], 'critical')
     tasks = _TaskList(w)
@@ -127,9 +130,9 @@ async def _idle_ticks(w: ParkWorld, clock: _Clock, *, count: int, step: float) -
 
 
 @pytest.mark.asyncio
-async def test_6040_replay_peer_park_is_named_and_the_pin_lever_dispatches_b(tmp_path):
+async def test_6040_replay_peer_park_is_named_and_the_pin_lever_dispatches_b(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w, _ = _peer_park_world(tmp_path, clock)
+    w, _ = _peer_park_world(schedulers, tmp_path, clock)
     lock_table = w.scheduler.lock_table
 
     def assert_h_and_a_keep_z() -> None:
@@ -174,9 +177,9 @@ async def test_6040_replay_peer_park_is_named_and_the_pin_lever_dispatches_b(tmp
 
 
 @pytest.mark.asyncio
-async def test_park_refused_repeats_once_per_interval(tmp_path):
+async def test_park_refused_repeats_once_per_interval(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w, _ = _peer_park_world(tmp_path, clock)
+    w, _ = _peer_park_world(schedulers, tmp_path, clock)
     interval = _interval(w)
     assert await w.scheduler.acquire_next() is None
     clock.now += interval
@@ -200,9 +203,9 @@ async def test_park_refused_repeats_once_per_interval(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_lower_tier_park_blocking_a_critical_candidate_is_named(tmp_path):
+async def test_a_lower_tier_park_blocking_a_critical_candidate_is_named(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w = park_world(tmp_path, time_source=clock)
+    w = park_world(schedulers, tmp_path, time_source=clock)
     lock_table = w.scheduler.lock_table
     assert lock_table.try_acquire(H, ['z.py'])
     assert lock_table.try_acquire(H2, ['q.py'])
@@ -233,9 +236,9 @@ async def test_a_lower_tier_park_blocking_a_critical_candidate_is_named(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_higher_tier_park_never_emits(tmp_path):
+async def test_a_higher_tier_park_never_emits(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w, _ = _peer_park_world(tmp_path, clock, b_tier='high')
+    w, _ = _peer_park_world(schedulers, tmp_path, clock, b_tier='high')
 
     await _idle_ticks(w, clock, count=4, step=_interval(w))
 
@@ -243,9 +246,9 @@ async def test_a_higher_tier_park_never_emits(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_held_blocker_suppresses_park_refused(tmp_path):
+async def test_a_held_blocker_suppresses_park_refused(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w, tasks = _peer_park_world(tmp_path, clock)
+    w, tasks = _peer_park_world(schedulers, tmp_path, clock)
     tasks.hold(H2, 'y.py')
 
     await _idle_ticks(w, clock, count=4, step=_interval(w))
@@ -254,9 +257,9 @@ async def test_a_held_blocker_suppresses_park_refused(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_pin_reservation_blocker_suppresses_park_refused(tmp_path):
+async def test_a_pin_reservation_blocker_suppresses_park_refused(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w = park_world(tmp_path, pinned=(P,), time_source=clock)
+    w = park_world(schedulers, tmp_path, pinned=(P,), time_source=clock)
     assert w.scheduler.lock_table.try_acquire(H, ['z.py'])
     assert w.scheduler.lock_table.try_acquire(H2, ['q.py'])
     _TaskList(w).set([
@@ -279,9 +282,9 @@ async def test_a_pin_reservation_blocker_suppresses_park_refused(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_held_refusal_ends_the_episode(tmp_path):
+async def test_a_held_refusal_ends_the_episode(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w, tasks = _peer_park_world(tmp_path, clock)
+    w, tasks = _peer_park_world(schedulers, tmp_path, clock)
     interval = _interval(w)
     t0 = clock.now
     assert await w.scheduler.acquire_next() is None
@@ -305,9 +308,9 @@ async def test_a_held_refusal_ends_the_episode(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_dispatch_ends_the_episode(tmp_path):
+async def test_dispatch_ends_the_episode(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w, tasks = _peer_park_world(tmp_path, clock)
+    w, tasks = _peer_park_world(schedulers, tmp_path, clock)
     interval = _interval(w)
     t0 = clock.now
     assert await w.scheduler.acquire_next() is None
@@ -335,9 +338,9 @@ async def test_dispatch_ends_the_episode(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_leaving_the_candidates_ends_the_episode(tmp_path):
+async def test_leaving_the_candidates_ends_the_episode(schedulers: Schedulers, tmp_path):
     clock = _Clock()
-    w, tasks = _peer_park_world(tmp_path, clock)
+    w, tasks = _peer_park_world(schedulers, tmp_path, clock)
     interval = _interval(w)
     t0 = clock.now
     assert await w.scheduler.acquire_next() is None
@@ -372,10 +375,10 @@ def _fix_task(tid: str, files: list[str]) -> dict:
 
 @pytest.mark.parametrize('admitted_fix', [False, True])
 @pytest.mark.asyncio
-async def test_a_scoped_tick_keeps_the_episode(tmp_path, admitted_fix):
+async def test_a_scoped_tick_keeps_the_episode(schedulers: Schedulers, tmp_path, admitted_fix):
     """A MAIN_HEALTH_FIX tick (task 8480) filters the candidates; it must not end other episodes."""
     clock = _Clock()
-    w, tasks = _peer_park_world(tmp_path, clock)
+    w, tasks = _peer_park_world(schedulers, tmp_path, clock)
     if admitted_fix:
         tasks.hold(H2, 'f.py')
         tasks.add(_fix_task(F, ['f.py']))

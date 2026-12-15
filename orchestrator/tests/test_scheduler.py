@@ -14,6 +14,8 @@ import pytest
 from _orch_helpers import HermeticMcpSession
 from _paging_statuses_session import PagingStatusesSession, numbered_statuses
 from _recording_event_store import _RecordingEventStore
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
 from shared.mcp_envelope import resolver_failed
@@ -1538,12 +1540,12 @@ class TestLockKeysFollowDeclaredFiles:
     _NEEDED_FILE = 'crates/b/src/mod.rs'
 
     @staticmethod
-    def _scheduler_on_clock(clock: list[float]) -> Scheduler:
-        scheduler = Scheduler(
+    def _scheduler_on_clock(schedulers: Schedulers, clock: list[float]) -> Scheduler:
+        scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1),
             event_store=_RecordingEventStore(),
             time_source=lambda: clock[0],
-        )
+        ))
         scheduler.finish_startup()
         return scheduler
 
@@ -1572,10 +1574,10 @@ class TestLockKeysFollowDeclaredFiles:
     @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
     @pytest.mark.asyncio
     async def test_requeued_task_with_persisted_files_follows_a_later_files_rewrite(
-        self,
+        self, schedulers: Schedulers,
     ):
         clock = [1000.0]
-        scheduler = self._scheduler_on_clock(clock)
+        scheduler = self._scheduler_on_clock(schedulers, clock)
         row = self._row('936', ['crates/a/src/lib.rs'])
 
         async def record_metadata(task_id: str, metadata: dict) -> bool:
@@ -1596,9 +1598,9 @@ class TestLockKeysFollowDeclaredFiles:
         assert scheduler.lock_table.is_held('other')
 
     @pytest.mark.asyncio
-    async def test_widened_keys_survive_a_failed_persist(self):
+    async def test_widened_keys_survive_a_failed_persist(self, schedulers: Schedulers):
         clock = [1000.0]
-        scheduler = self._scheduler_on_clock(clock)
+        scheduler = self._scheduler_on_clock(schedulers, clock)
         row = self._row('936', ['crates/a/src/lib.rs'])
         scheduler.update_task = AsyncMock(return_value=False)
         await self._requeue_onto_a_held_file(scheduler, row, clock)
@@ -3294,7 +3296,7 @@ class TestFairness:
     # ---- reservation_restored emission at all three pop sites (step-7) ----
 
     @pytest.mark.asyncio
-    async def test_restore_emitted_on_dispatch(self):
+    async def test_restore_emitted_on_dispatch(self, schedulers: Schedulers):
         """DISPATCH pop-site: when the active-top owner dispatches, clear_parks_for
         restores the buried owner and a reservation_restored event is emitted
         alongside reservation_used.
@@ -3302,6 +3304,7 @@ class TestFairness:
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         # L parks m1 at low; H shadows L on m1 at high (H is active top).
@@ -3378,7 +3381,7 @@ class TestFairness:
         assert 'm1' in r['data']['modules']
 
     @pytest.mark.asyncio
-    async def test_restore_emitted_on_gc(self):
+    async def test_restore_emitted_on_gc(self, schedulers: Schedulers):
         """OWNER-GC pop-site: when a shadowing top is terminal/missing, prune_owners
         removes it via _park_gc, restoring the buried owner; both reservation_expired
         (for the GC'd owner) and reservation_restored (for the restored owner) are
@@ -3387,6 +3390,7 @@ class TestFairness:
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         # L parks m1 at medium; H (which will be cancelled) shadows L at high.
@@ -3436,11 +3440,12 @@ class TestFairness:
     # ---- Owner-state park-GC (step-14) ----
 
     @pytest.mark.asyncio
-    async def test_park_gc_on_terminal_owner(self):
+    async def test_park_gc_on_terminal_owner(self, schedulers: Schedulers):
         """A park owned by a terminal task is reaped on the next tick."""
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         scheduler.lock_table.install_parks('A', ['m1', 'm2'], priority='high')
@@ -3476,11 +3481,12 @@ class TestFairness:
         assert 'terminal' in expired[0][1]['data']['reason']
 
     @pytest.mark.asyncio
-    async def test_park_gc_on_missing_owner(self):
+    async def test_park_gc_on_missing_owner(self, schedulers: Schedulers):
         """A park whose owner is no longer in the task list is reaped."""
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         scheduler.lock_table.install_parks('X', ['m1'], priority='high')
@@ -3542,7 +3548,7 @@ class TestFairness:
         assert 'deps' in expired[0][1]['data']['reason']
 
     @pytest.mark.asyncio
-    async def test_park_gc_skips_eligible_owner(self):
+    async def test_park_gc_skips_eligible_owner(self, schedulers: Schedulers):
         """Control: an owner whose deps ARE satisfied keeps its park.
 
         Seed a real holder on m1 so A cannot acquire its own park this tick;
@@ -3552,6 +3558,7 @@ class TestFairness:
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         # Block m1 with a seed so A can't acquire its own park.
@@ -3588,7 +3595,7 @@ class TestFairness:
     # ---- G2 anti-starvation integration test (step-9, reify 4652→3427) ----
 
     @pytest.mark.asyncio
-    async def test_anti_starvation_shadow_restore_blocks_medium(self):
+    async def test_anti_starvation_shadow_restore_blocks_medium(self, schedulers: Schedulers):
         """End-to-end regression for reify 4652→3427: shadow+restore blocks medium
         from stealing modules after a critical task completes.
 
@@ -3614,6 +3621,7 @@ class TestFairness:
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
 
         # --- Phase 0: Install initial parks ---
@@ -6311,7 +6319,7 @@ class TestReserveNowShortCircuit:
 
     @pytest.mark.asyncio
     async def test_install_parks_failure_restores_reserve_now_and_logs(
-        self, tmp_path, monkeypatch, caplog
+        self, schedulers: Schedulers, tmp_path, monkeypatch, caplog
     ):
         """install_parks failure restores reserve_now flag and logs a WARNING.
 
@@ -6331,6 +6339,7 @@ class TestReserveNowShortCircuit:
 
         recording_store = _RecordingEventStore()
         scheduler = Scheduler(config, override_store=store, event_store=recording_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6381,7 +6390,7 @@ class TestReserveNowShortCircuit:
 
     @pytest.mark.asyncio
     async def test_install_parks_failure_and_restore_failure_no_exception_no_event(
-        self, tmp_path, monkeypatch, caplog
+        self, schedulers: Schedulers, tmp_path, monkeypatch, caplog
     ):
         """When both install_parks and the restore set_override raise, acquire_next()
         still returns cleanly with a WARNING and no reservation_installed event.
@@ -6399,6 +6408,7 @@ class TestReserveNowShortCircuit:
 
         recording_store = _RecordingEventStore()
         scheduler = Scheduler(config, override_store=store, event_store=recording_store)  # type: ignore[arg-type]
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6505,7 +6515,7 @@ class TestSchedulerOverrideRestartSemantics:
 
     @pytest.mark.asyncio
     async def test_first_tick_does_not_emit_spurious_events_for_preexisting_overrides(
-        self, tmp_path
+        self, schedulers: Schedulers, tmp_path
     ):
         """On scheduler restart with pre-existing overrides, the first tick must not
         emit priority_override_set / task_pinned events for already-persisted rows.
@@ -6527,6 +6537,8 @@ class TestSchedulerOverrideRestartSemantics:
         store.set_override('/proj', 'B', pinned=True)
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6792,7 +6804,7 @@ class TestOverrideEventEmission:
     """Scheduler emits priority_override_* events via per-tick diff-detection."""
 
     @pytest.mark.asyncio
-    async def test_priority_override_set_and_cleared_diff_events(self, tmp_path):
+    async def test_priority_override_set_and_cleared_diff_events(self, schedulers: Schedulers, tmp_path):
         """Diff-detect fires priority_override_set when boost appears, cleared when it goes.
 
         Tick 1: no override → no event.
@@ -6807,6 +6819,8 @@ class TestOverrideEventEmission:
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6861,7 +6875,7 @@ class TestOverrideEventEmission:
         assert ev3[1]['task_id'] == 'A'
 
     @pytest.mark.asyncio
-    async def test_pin_unpin_and_reorder_events(self, tmp_path):
+    async def test_pin_unpin_and_reorder_events(self, schedulers: Schedulers, tmp_path):
         """Diff-detect fires task_pinned, task_unpinned, and pin_queue_reordered events.
 
         Tick 1: pin A → task_pinned for A (pin_order=1).
@@ -6876,10 +6890,10 @@ class TestOverrideEventEmission:
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             config, override_store=store, event_store=event_store,
             mcp_session=HermeticMcpSession(),
-        )
+        ))
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -6945,7 +6959,7 @@ class TestOverrideEventEmission:
         assert unpinned_events[0][1]['task_id'] == 'A'
 
     @pytest.mark.asyncio
-    async def test_adding_pin_does_not_emit_pin_queue_reordered(self, tmp_path):
+    async def test_adding_pin_does_not_emit_pin_queue_reordered(self, schedulers: Schedulers, tmp_path):
         """Adding a new pin fires task_pinned but NOT pin_queue_reordered.
 
         pin_queue_reordered is reserved for pure reorder operations (where
@@ -6961,6 +6975,8 @@ class TestOverrideEventEmission:
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
         scheduler.lock_table._held['seed'] = {'a/src', 'b/src'}
@@ -7054,7 +7070,7 @@ class TestOverrideEventEmission:
         assert unpinned_events[0][1]['task_id'] == 'A'
 
     @pytest.mark.asyncio
-    async def test_pin_order_recomposition_contract(self, tmp_path):
+    async def test_pin_order_recomposition_contract(self, schedulers: Schedulers, tmp_path):
         """Executable contract: event-only recomposition equals OverrideStore.get_pin_queue.
 
         Drives a mixed sequence through acquire_next():
@@ -7087,6 +7103,8 @@ class TestOverrideEventEmission:
         store = OverrideStore(tmp_path / 'o.db')
 
         scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+
+        schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -7505,7 +7523,7 @@ class TestDeferredWatchDispatchGate:
 
     @pytest.mark.asyncio
     async def test_acquire_next_skips_deferred_watch_task_and_dispatches_normal_task(
-        self, monkeypatch
+        self, schedulers: Schedulers, monkeypatch
     ):
         """acquire_next must never select a pending deferred_watch task with
         an unmet trigger, even with a normal pending task co-present that
@@ -7528,11 +7546,11 @@ class TestDeferredWatchDispatchGate:
         base_time = 1_000_000.0
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             config,
             event_store=event_store,  # type: ignore[arg-type]
             time_source=lambda: base_time,
-        )
+        ))
         scheduler.finish_startup()
 
         deferred_task = {
@@ -12256,18 +12274,18 @@ class TestDrainCalledFromAcquireNext:
     """
 
     @pytest.mark.asyncio
-    async def test_acquire_next_drains_eviction_store_before_park_gc(self, tmp_path):
+    async def test_acquire_next_drains_eviction_store_before_park_gc(self, schedulers: Schedulers, tmp_path):
         from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
 
-        scheduler = Scheduler(
+        scheduler = schedulers.own(Scheduler(
             config,
             event_store=event_store,  # type: ignore[arg-type]
             park_eviction_store=eviction_store,
-        )
+        ))
         scheduler.finish_startup()
 
         # Stack on m1: [L(buried/low), T(active-top/high)]
