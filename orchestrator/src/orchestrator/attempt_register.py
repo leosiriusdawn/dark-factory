@@ -2,13 +2,17 @@
 
 The one place that knows whether a holder is working, sealed or ended, as
 plans/start-on-queued-work-prd.md section 5.2 defines them; the lock table
-reads it through ``AttemptView``.
+reads it through ``AttemptView``.  Merge requests move attempts:
+:class:`MergeRequestAttempts` observes the in-flight merge registry for the
+scheduler, which applies :func:`note_request_opened` and
+:func:`note_request_closed`.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -157,3 +161,22 @@ def note_request_closed(register: AttemptRegister, task_id: str, *, has_workflow
         register.end(live)
     elif register.state(live) is AttemptState.SEALED:
         register.work(live)
+
+
+class MergeRequestListener(Protocol):
+    def merge_request_opened(self, task_id: str) -> None: ...
+
+    def merge_request_closed(self, task_id: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class MergeRequestAttempts:
+    """An in-flight merge registry observer that tells the scheduler current at call time (PRD 5.2)."""
+
+    scheduler: Callable[[], MergeRequestListener]
+
+    def entry_opened(self, task_id: str) -> None:
+        self.scheduler().merge_request_opened(task_id)
+
+    def entry_closed(self, task_id: str) -> None:
+        self.scheduler().merge_request_closed(task_id)

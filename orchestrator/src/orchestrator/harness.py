@@ -109,6 +109,7 @@ from orchestrator.already_landed_tick_view import (
     read_already_landed_tick_view,
 )
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.attempt_register import MergeRequestAttempts
 from orchestrator.auto_eval_pair import (
     AutoEvalPairGate,
     ResumeHold,
@@ -246,7 +247,7 @@ from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
-from orchestrator.queued_work_launch import MergeRequestAttempts, launch_for
+from orchestrator.queued_work_launch import launch_for
 from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (

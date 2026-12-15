@@ -57,7 +57,6 @@ _Worktree = TypeVar('_Worktree')
 
 __all__ = [
     'LaunchRefusal',
-    'MergeRequestAttempts',
     'QueuedWorkLaunch',
     'QueuedWorkStart',
     'QueuedWorkStartAbandoned',
@@ -105,25 +104,6 @@ class ClaimedStart(Protocol):
 
     @property
     def built_on(self) -> tuple[Edge, ...]: ...
-
-
-class MergeRequestListener(Protocol):
-    def merge_request_opened(self, task_id: str) -> None: ...
-
-    def merge_request_closed(self, task_id: str) -> None: ...
-
-
-@dataclass(frozen=True)
-class MergeRequestAttempts:
-    """An in-flight merge registry observer that tells the scheduler current at call time (PRD 5.2)."""
-
-    scheduler: Callable[[], MergeRequestListener]
-
-    def entry_opened(self, task_id: str) -> None:
-        self.scheduler().merge_request_opened(task_id)
-
-    def entry_closed(self, task_id: str) -> None:
-        self.scheduler().merge_request_closed(task_id)
 
 
 class LaunchRefusal(StrEnum):
