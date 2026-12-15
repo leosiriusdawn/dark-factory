@@ -236,13 +236,12 @@ class TestUndispositioned:
         assert payload['skill'] == CANCEL_CHILDREN_SKILL
         assert "resolve_issue(action='abandon', children=" in payload['hint']
 
-    def test_observe_mode_would_refuse_with_the_same_payload(self) -> None:
-        enforced = _refused(_verdict(family_view(P, child_row(C2))), CancelChildrenRefusalCode.UNDISPOSITIONED)
+    def test_an_undispositioned_child_is_refused_whatever_the_view_says_of_enforce(self) -> None:
+        old_server_view = family_view(P, child_row(C2)).model_copy(update={'enforce': False})
 
-        verdict = _verdict(family_view(P, child_row(C2), enforce=False))
+        payload = _refused(_verdict(old_server_view), CancelChildrenRefusalCode.UNDISPOSITIONED)
 
-        assert isinstance(verdict, WouldRefuse)
-        assert dict(verdict.payload) == enforced
+        assert payload['undispositioned'] == [str(C2)]
 
     def test_a_map_covering_every_live_child_is_clear(self) -> None:
         assert isinstance(_verdict(family_view(P, child_row(C2)), dispositions=_map(C2)), Clear)
