@@ -29,6 +29,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from escalation.models import Escalation
 from shared.early_start_mark import has_early_start_mark
 
 from orchestrator.attempt_register import AttemptId, AttemptState
@@ -62,6 +63,8 @@ from orchestrator.requeue_cause import RequeueCause
 from orchestrator.stack_base_builder import BaseRefusal, BaseRefusalReason, BaseTip, build_base
 
 if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
     from orchestrator.config import OrchestratorConfig
     from orchestrator.git_ops import GitOps
     from orchestrator.ref_ledger import GitRunner
@@ -71,7 +74,10 @@ logger = logging.getLogger(__name__)
 __all__ = [
     'EdgeAnswer',
     'EdgeState',
+    'SETTLE_AGENT_ROLE',
     'SETTLE_BLOCK_REASON_PREFIX',
+    'UNKNOWN_CATEGORY',
+    'WAIT_CATEGORY',
     'Blocked',
     'QueuedWorkSettle',
     'Requeued',
@@ -83,6 +89,7 @@ __all__ = [
     'SettleEntryState',
     'answer_edges',
     'built_on_start',
+    'close_settle_alarms',
     'read_settle_entry',
     'wait_for_change_or_timeout',
 ]
@@ -373,6 +380,45 @@ _SETTLED_OUTCOME = {
     EdgeState.DROPPED_OUT: 'cut',
 }
 
+#: Who files and closes the settle's two alarms (non-gating L1s, PRD 5.6 step 2).
+SETTLE_AGENT_ROLE = 'harness-queued-work-settle'
+#: The wait past ``early_start.merge_entry_alert_secs``.
+WAIT_CATEGORY = 'merge_request_stuck'
+#: ``early_start.unknown_streak_alert`` unknown rounds in a row.
+UNKNOWN_CATEGORY = 'landing_detector_git_error'
+
+
+def _resolve_alarm(escalations: EscalationQueue, esc_id: str, resolution: str) -> bool:
+    try:
+        escalations.resolve(esc_id, resolution, resolved_by=SETTLE_AGENT_ROLE)
+    except Exception:
+        logger.warning('Could not close settle alarm %s', esc_id, exc_info=True)
+        return False
+    return True
+
+
+def close_settle_alarms(escalations: EscalationQueue | None, task_id: str | None = None) -> list[str]:
+    """Resolve every pending alarm the settle filed (for *task_id* when given); the start-up row of PRD 5.8 for the wait.
+
+    A queue that fails is logged and never raises.
+    """
+    if escalations is None:
+        return []
+    try:
+        pending = (
+            escalations.get_by_task(task_id, status='pending', agent_role=SETTLE_AGENT_ROLE)
+            if task_id is not None
+            else [esc for esc in escalations.get_pending() if esc.agent_role == SETTLE_AGENT_ROLE]
+        )
+    except Exception:
+        logger.warning('Could not read the settle alarms', exc_info=True)
+        return []
+    return [
+        esc.id for esc in pending
+        if _resolve_alarm(escalations, esc.id, f'Task {esc.task_id} is no longer waiting at merge entry: the orchestrator restarted.')
+    ]
+
+
 #: The prefix of every block reason the settle gives.
 SETTLE_BLOCK_REASON_PREFIX = 'The settle at merge entry stopped'
 
@@ -474,7 +520,7 @@ class QueuedWorkSettle:
         run: GitRunner,
         scheduler: SettleScheduler,
         events: SettleEvents,
-        escalations: object | None,
+        escalations: EscalationQueue | None,
         config: OrchestratorConfig,
         verify: Callable[[], Awaitable[bool]],
         merger: MergerPort,
@@ -504,6 +550,10 @@ class QueuedWorkSettle:
         self._cut: list[EdgeAnswer] = []
         self._start: BuiltOnStart | None = None
         self._wall_clock = wall_clock
+        self._unknown_streak = 0
+        self._filed_unknown = False
+        self._filed_wait = False
+        self._alarm_ids: list[str] = []
 
     @property
     def _full_branch(self) -> str:
@@ -536,6 +586,13 @@ class QueuedWorkSettle:
         )
 
     async def run(self) -> SettleVerdict:
+        """Settle the task; its alarms are closed however the settle ends, a cancelled slot included."""
+        try:
+            return await self._settle()
+        finally:
+            self._close_alarms()
+
+    async def _settle(self) -> SettleVerdict:
         attempt = self._own_attempt()
         built_at = attempt.serial
         while True:
@@ -544,6 +601,7 @@ class QueuedWorkSettle:
             dropped_dependency = _dropped_dependency(answers)
             if dropped_dependency is not None:
                 return self._return(dropped_dependency)
+            self._note_round(answers)
             if not any(answer.state in _WAITING for answer in answers):
                 return await self._onto_main(attempt, answers)
             if _needs_restack(answers):
@@ -553,6 +611,7 @@ class QueuedWorkSettle:
                     continue
                 if restacked is not None:
                     return restacked
+                self._note_unknown('a git or ledger fault while the settle re-stacked')
                 moment = self._register.moment
             else:
                 quiet = self._register.moment == moment
@@ -561,6 +620,79 @@ class QueuedWorkSettle:
                     # Only the settle's own move changed the register since it asked: that is no news.
                     moment = self._register.moment
             await self._wait_once(moment)
+            self._check_wait_alarm(answers)
+
+    def _note_round(self, answers: tuple[EdgeAnswer, ...]) -> None:
+        unknown = next((answer for answer in answers if answer.state is EdgeState.UNKNOWN), None)
+        if unknown is None:
+            self._unknown_streak = 0
+        else:
+            self._note_unknown(f'task {unknown.edge.task}: {unknown.detail}')
+
+    def _note_unknown(self, detail: str) -> None:
+        """One more unknown round; at ``early_start.unknown_streak_alert`` in a row (read live), one escalation."""
+        self._unknown_streak += 1
+        if self._unknown_streak < self._config.early_start.unknown_streak_alert or self._filed_unknown:
+            return
+        self._filed_unknown = True
+        self._file_alarm(
+            UNKNOWN_CATEGORY,
+            f'Task {self._task_id} has had {self._unknown_streak} unknown answers in a row at merge entry',
+            f'The settle at merge entry could not tell where the work task {self._task_id} is built on '
+            f'is, {self._unknown_streak} rounds in a row. Last: {detail}. It keeps asking every '
+            f'early_start.settle_poll_secs and does not submit meanwhile.',
+        )
+
+    def _check_wait_alarm(self, answers: tuple[EdgeAnswer, ...]) -> None:
+        """Past ``early_start.merge_entry_alert_secs`` (read live), one escalation naming the live attempts waited on."""
+        if self._filed_wait or self._waited_secs < self._config.early_start.merge_entry_alert_secs:
+            return
+        self._filed_wait = True
+        owners = [
+            f'task {answer.edge.task} attempt {answer.attempt.serial} ({answer.state.value})'
+            for answer in answers if answer.state in _LIVE and answer.attempt is not None
+        ]
+        self._file_alarm(
+            WAIT_CATEGORY,
+            f'Task {self._task_id} has waited {self._waited_secs / 3600:.1f}h at merge entry',
+            f'Task {self._task_id} has waited {self._waited_secs:.0f}s at merge entry on the work it is '
+            f'built on: {"; ".join(owners) or "no live attempt"}. The wait holds its slot and files and '
+            'stays; it ends when that work lands, is submitted again or drops out.',
+        )
+
+    def _file_alarm(self, category: str, summary: str, detail: str) -> None:
+        if self._escalations is None:
+            logger.warning('%s (no escalation queue): %s', summary, detail)
+            return
+        try:
+            esc = Escalation(
+                id=self._escalations.make_id(self._task_id),
+                task_id=self._task_id,
+                agent_role=SETTLE_AGENT_ROLE,
+                severity='blocking',
+                category=category,
+                summary=summary[:200],
+                detail=detail,
+                suggested_action='investigate_and_retry',
+                level=1,
+            )
+            self._escalations.submit(esc)
+        except Exception:
+            logger.warning('Task %s: could not file the settle alarm %r', self._task_id, summary, exc_info=True)
+            return
+        self._alarm_ids.append(esc.id)
+        self._events.emit(EventType.escalation_created, task_id=self._task_id, data={
+            'escalation_id': esc.id, 'category': category, 'severity': esc.severity, 'level': esc.level,
+            'reason': f'queued-work-settle-{category}',
+        })
+        logger.warning('Filed L1 %s: %s', esc.id, summary)
+
+    def _close_alarms(self) -> None:
+        if self._escalations is None:
+            return
+        for esc_id in self._alarm_ids:
+            _resolve_alarm(self._escalations, esc_id, f'The settle of task {self._task_id} at merge entry ended.')
+        self._alarm_ids.clear()
 
     async def _restack(
         self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...],
