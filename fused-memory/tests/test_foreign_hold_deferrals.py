@@ -23,6 +23,7 @@ _LOGGER = 'fused_memory.services.foreign_hold_deferrals'
 _CLOCK_START = 1_800_000_000.0
 _SINCE = datetime.fromtimestamp(_CLOCK_START, tz=UTC).isoformat()
 _ALARM_S = 60.0
+_THREAD_HANDOFF_BOUND_S = 5.0
 
 
 def _records(
@@ -216,6 +217,32 @@ class TestReleased:
         deferrals.released('g')
 
         assert events.records == []
+
+    @pytest.mark.asyncio
+    async def test_a_release_during_the_starts_holder_read_logs_the_end_after_the_start(
+        self, events,
+    ):
+        reading, answer = threading.Event(), threading.Event()
+
+        def holder_of(_group_id: str) -> Holder | None:
+            reading.set()
+            answer.wait(_THREAD_HANDOFF_BOUND_S)
+            return Holder(pid=4242, state='S')
+
+        deferrals = _deferrals(holder_of)
+        starting = asyncio.create_task(deferrals.held('g'))
+        assert await asyncio.to_thread(reading.wait, _THREAD_HANDOFF_BOUND_S)
+        deferrals.released('g')
+        answer.set()
+        await starting
+
+        logged = [
+            record.getMessage().split(':', 1)[0]
+            for record in events.records
+            if record.getMessage().startswith('queue_foreign_hold_deferral_')
+        ]
+        assert logged == ['queue_foreign_hold_deferral_started', 'queue_foreign_hold_deferral_ended']
+        assert await deferrals.view('g') is None
 
     @pytest.mark.asyncio
     async def test_a_later_deferral_of_the_group_can_alarm_again(self, events):
