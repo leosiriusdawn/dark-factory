@@ -1,15 +1,19 @@
-"""conftest.py's ``_drain_leaked_tasks`` keeps a leaked one-cancel-proof task
-from hanging the session at loop teardown (task 5811).
+"""conftest.py's ``_drain_leaked_tasks`` fails the test that left a task on its
+event loop, naming the task, and keeps every such leak from hanging loop
+teardown (tasks 5811 and 5741).
 
-Both arms run the SAME probe test in a REAL nested pytest session under this
-subproject's inifile, serially, with pytest-timeout armed.  The control arm
-disables conftest.py: the leftover task swallows loop teardown's single
-cancel, the session hangs, and pytest-timeout kills it -- the banner is
-visible because the session is serial.  The treatment arm is the shipped
-configuration and must simply pass.
+The nested arms run ``_leaked_task_drain_probe.py`` in a REAL nested pytest
+session under this subproject's inifile, serially, with pytest-timeout armed:
+a test cannot observe its own teardown failing in-process.  The control arm
+disables conftest.py: the one-cancel-proof leak swallows loop teardown's single
+cancel, the session hangs, and pytest-timeout kills it -- the banner is visible
+because the session is serial.  The treatment arm is the shipped
+configuration: every leak shape, including one an inner fixture makes in its
+own teardown, is NAMED at the teardown of the test that leaked it, and the
+session still finishes.
 
-The in-process tests pin ``_leaked_task_drain.drain_leaked_tasks`` itself
-(task 5741): every leak shape it must finish, and the record it returns.
+The in-process tests pin ``_leaked_task_drain.drain_leaked_tasks`` itself:
+every leak shape it must finish, and the record it returns.
 """
 from __future__ import annotations
 
@@ -33,7 +37,7 @@ _PROBE = Path(__file__).with_name('_leaked_task_drain_probe.py')
 #: The control arm's whole run time: it hangs until pytest-timeout kills it.
 _CONTROL_KILL_SECS = 15
 #: The treatment arm can only fail by hanging, so its bound buys nothing tight;
-#: it spends ~5s in the drain's bounded wait before Runner.close frees the task.
+#: its slowest leak spends the drain's whole ~3.5 s bound.
 _TREATMENT_KILL_SECS = 60
 
 #: A tiny explicit schedule, so each in-process test stays fast.
@@ -41,6 +45,16 @@ _ROUNDS = (0.2, 0.2)
 #: Headroom for a loaded host on every elapsed-time bound.
 _SLACK_SECS = 2.0
 _CONNECT_PIPES = 'BaseSubprocessTransport._connect_pipes'
+
+#: Each leaking probe test, and the coroutine its teardown error must name.
+_LEAKS = {
+    'test_leaks_a_plain_task': '_leaked_waiter',
+    'test_an_inner_fixture_leaks_in_its_own_teardown': '_leaked_by_fixture_teardown',
+    'test_leaves_a_task_that_survives_one_cancel': '_survives_one_cancel',
+    'test_leaks_a_task_that_refuses_every_cancel': '_refuses_every_cancel',
+    'test_leaks_a_task_whose_cancel_spawns_a_child': '_spawns_a_child_when_cancelled',
+}
+_SPAWN_ARM = 'test_leaks_a_task_whose_cancel_spawns_a_child'
 
 
 def _nested_session(
@@ -52,9 +66,41 @@ def _nested_session(
     )
 
 
+@pytest.fixture(scope='module')
+def probe_run(tmp_path_factory: pytest.TempPathFactory) -> subprocess.CompletedProcess[str]:
+    return _nested_session(tmp_path_factory.mktemp('leaked-task-drain-probe'), _TREATMENT_KILL_SECS)
+
+
+def _tails(run: subprocess.CompletedProcess[str]) -> str:
+    return f'rc={run.returncode}\n{run.stdout[-3000:]}{run.stderr[-2000:]}'
+
+
+def _teardown_report(stdout: str, test_name: str) -> str:
+    """The body of pytest's ``ERROR at teardown of <test_name>`` section, or ''."""
+    lines = stdout.splitlines()
+    header = f'ERROR at teardown of {test_name} '
+    starts = [index for index, line in enumerate(lines) if header in line]
+    if not starts:
+        return ''
+    body: list[str] = []
+    for line in lines[starts[0] + 1:]:
+        if line.startswith(('____', '====')):
+            break
+        body.append(line)
+    return '\n'.join(body)
+
+
+def _skip_the_spawn_arm_without_sleep(test_name: str) -> None:
+    if test_name == _SPAWN_ARM and shutil.which('sleep') is None:
+        pytest.skip('the probe skips its spawn arm: no `sleep` on PATH')
+
+
 @pytest.mark.large
 def test_without_the_drain_the_leak_hangs_loop_teardown_until_killed(tmp_path: Path) -> None:
-    run = _nested_session(tmp_path / 'probe-basetemp', _CONTROL_KILL_SECS, '--noconftest')
+    run = _nested_session(
+        tmp_path / 'probe-basetemp', _CONTROL_KILL_SECS,
+        '--noconftest', '-k', 'survives_one_cancel',
+    )
     assert run.returncode != 0, run.stdout[-2000:]
     assert 'Timeout' in run.stdout and '_cancel_all_tasks' in run.stdout, (
         'the control arm must die of pytest-timeout INSIDE loop teardown, '
@@ -64,10 +110,46 @@ def test_without_the_drain_the_leak_hangs_loop_teardown_until_killed(tmp_path: P
 
 
 @pytest.mark.large
-def test_with_the_drain_the_same_leak_is_harmless(tmp_path: Path) -> None:
-    run = _nested_session(tmp_path / 'probe-basetemp', _TREATMENT_KILL_SECS)
-    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-2000:]
-    assert '1 passed' in run.stdout, run.stdout[-500:]
+def test_with_the_drain_every_leak_shape_fails_and_the_session_still_finishes(
+    probe_run: subprocess.CompletedProcess[str],
+) -> None:
+    tally = '1 passed, 1 skipped, 4 errors' if shutil.which('sleep') is None else '1 passed, 5 errors'
+    assert '+ Timeout +' not in probe_run.stdout, _tails(probe_run)
+    assert probe_run.returncode == 1, _tails(probe_run)
+    assert tally in probe_run.stdout, _tails(probe_run)
+
+
+@pytest.mark.large
+@pytest.mark.parametrize(('test_name', 'coroutine'), list(_LEAKS.items()))
+def test_each_leak_is_named_at_the_teardown_of_the_test_that_leaked_it(
+    probe_run: subprocess.CompletedProcess[str], test_name: str, coroutine: str,
+) -> None:
+    _skip_the_spawn_arm_without_sleep(test_name)
+
+    report = _teardown_report(probe_run.stdout, test_name)
+
+    assert coroutine in report, _tails(probe_run)
+
+
+@pytest.mark.large
+def test_a_leak_that_refuses_every_cancel_is_reported_stuck(
+    probe_run: subprocess.CompletedProcess[str],
+) -> None:
+    report = _teardown_report(probe_run.stdout, 'test_leaks_a_task_that_refuses_every_cancel')
+
+    assert f'({LeakOutcome.STUCK.value})' in report, _tails(probe_run)
+
+
+@pytest.mark.large
+def test_a_sibling_that_leaks_nothing_is_not_blamed(
+    probe_run: subprocess.CompletedProcess[str],
+) -> None:
+    blamed = [
+        line
+        for line in probe_run.stdout.splitlines()
+        if ('ERROR' in line or 'FAILED' in line) and 'test_leaks_nothing' in line
+    ]
+    assert blamed == [], _tails(probe_run)
 
 
 # --- the leaked coroutines: each awaits an Event, never a long sleep --------
