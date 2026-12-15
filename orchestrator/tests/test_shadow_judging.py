@@ -8,19 +8,49 @@ keeps them. The rules are pre-registered in plans/live-shadow-eval-prd.md
 
 from __future__ import annotations
 
+import dataclasses
+import re
+from collections.abc import Callable
 from datetime import timedelta
+from pathlib import Path
+from typing import Any
 
 import pytest
+from _eval_refusal import answered, refused_agent_result
 from _shadow_judge_seed import (
     CANDIDATE,
     CONTROL,
     OTHER_CANDIDATE,
+    candidate_line,
+    default_fixture,
+    seat,
     seed_judged_arm,
     seed_judged_task,
+    task_ids,
+    write_judgement,
 )
-from _shadow_report_seed import PROJECT_ID, SETTLED_AT, make_project
+from _shadow_report_seed import BLOCKED_REVIEW_METRICS, PROJECT_ID, SETTLED_AT, make_project
+from shared.cli_invoke import AgentResult, SubprocessResult
 
-from orchestrator.evals.shadow_judging import JudgingSkip, judging_population
+from orchestrator.agents.code_quality import guidance
+from orchestrator.evals.configs import registered_configs
+from orchestrator.evals.shadow_judge_records import (
+    JudgeName,
+    PairJudgement,
+    Side,
+    candidate_first,
+    judgements_path,
+    load_judgement,
+)
+from orchestrator.evals.shadow_judging import (
+    JudgingDeps,
+    JudgingSkip,
+    judging_population,
+    judging_seats,
+    run_judging,
+)
+from orchestrator.run_store import ShadowCellQuery
+from orchestrator.shadow_scoring import CellVerdict
 from orchestrator.shadow_types import ShadowCellState
 
 pytestmark = pytest.mark.medium
@@ -113,3 +143,258 @@ def test_population_refuses_a_pair_whose_cells_disagree_on_base(tmp_path):
 
     for named in (control.cell_id, candidate.cell_id, 'a' * 40, 'c' * 40):
         assert named in str(raised.value)
+
+
+# ---------------------------------------------------------------------------
+# The run: both seats, the hash-fixed order, the swap re-judge, resumable records.
+# ---------------------------------------------------------------------------
+
+_A_HEADING = "## Agent A's implementation"
+_B_HEADING = "## Agent B's implementation"
+_CREDENTIALS = ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN')
+
+
+def _a_wins(_call: dict[str, Any]) -> AgentResult:
+    return answered({'winner': 'A', 'confidence': 0.7, 'reasoning': 'A reads better'})
+
+
+class _Judges:
+    """judging_seats over a recording invoke and a recording CLI runner; *answer* answers each call."""
+
+    def __init__(self, answer: Callable[[dict[str, Any]], AgentResult] = _a_wins) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.runner_envs: list[dict[str, str]] = []
+        self._answer = answer
+
+    async def invoke(self, **kwargs: Any) -> AgentResult:
+        self.calls.append(kwargs)
+        return self._answer(kwargs)
+
+    async def runner(self, cmd: list[str], cwd: Path, env: dict[str, str], **kwargs: Any) -> SubprocessResult:
+        self.runner_envs.append(env)
+        return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
+
+    def deps(self) -> JudgingDeps:
+        return JudgingDeps(seats=judging_seats(invoke=self.invoke, cli_runner=self.runner))
+
+    def backend(self, name: str) -> list[dict[str, Any]]:
+        return [call for call in self.calls if call['backend'] == name]
+
+
+def _task_of(call: dict[str, Any]) -> str:
+    match = re.search(r'Title of task (\d+)', call['prompt'])
+    assert match is not None, call['prompt'][:300]
+    return match.group(1)
+
+
+def _section_a(prompt: str) -> str:
+    return prompt.split(_A_HEADING, 1)[1].split(_B_HEADING, 1)[0]
+
+
+async def _run(project, judges: _Judges, **kwargs: Any):
+    return await run_judging(_population(project), judges.deps(), **kwargs)
+
+
+def _record(cell) -> PairJudgement:
+    record = load_judgement(cell.result_path)
+    assert record is not None
+    return record
+
+
+@pytest.mark.asyncio
+async def test_the_judge_prompt_carries_no_model_or_candidate_name(tmp_path):
+    project = make_project(tmp_path)
+    arms = {CONTROL: ('claude-opus-4-9', 'claude-opus-4-9-20261201'), CANDIDATE: ('glm-5.3', 'glm-5.3-0815'),
+            OTHER_CANDIDATE: ('kimi-k2', 'kimi-k2-turbo-0901')}
+    every_name = [name for arm, models in arms.items() for name in (arm, *models)]
+    seeded = []
+    for task_id in ('801', '802', '803'):
+        for index, (arm, (configured, served)) in enumerate(arms.items()):
+            loud = ' '.join([arm, configured, served, 'gpt-6.2-sol', 'claude-opus-high'])
+            fixture = default_fixture(task_id)
+            fixture['task_definition']['details'] = f'Compare against {loud}.'
+            fixture['plan']['steps'].append({'id': 'step-2', 'type': 'impl', 'description': f'Mention {loud}'})
+            seeded.append(seed_judged_arm(
+                project, candidate=arm, task_id=task_id, fixture=fixture,
+                diff_text=f'+# written by {loud}\n+{candidate_line(task_id, index)}\n',
+                configured_model=configured, served_model=served, cost_usd=1.2345,
+            ))
+    judges = _Judges()
+
+    await _run(project, judges)
+
+    registry = {name for config in registered_configs() for name in (config.name, config.model) if name}
+    forbidden = {*every_name, 'gpt-6.2-sol', 'claude-opus-high', *registry}
+    renderings = {
+        token for cell in seeded for token in (
+            cell.cell_id, str(cell.cost_usd), cell.opened_at.isoformat(), str(cell.run_ended_at),
+        )
+    }
+    guidance_title = guidance().strip().splitlines()[0]
+    assert len(judges.calls) >= 12
+    for call in judges.calls:
+        text = call['prompt'] + call['system_prompt']
+        lowered = text.lower()
+        assert not [name for name in forbidden if name.lower() in lowered]
+        assert not [token for token in renderings if token in text]
+        task_id = _task_of(call)
+        assert f'Title of task {task_id}' in text
+        assert candidate_line(task_id, 0) in text  # the control's name-free line
+        assert any(candidate_line(task_id, index) in text for index in (1, 2))
+        assert f'Write the failing test for task {task_id}' in text
+        assert guidance_title in call['system_prompt']
+
+
+@pytest.mark.asyncio
+async def test_each_pair_is_judged_by_both_seats_in_the_hash_fixed_order(tmp_path):
+    project = make_project(tmp_path)
+    for task_id in task_ids(CANDIDATE, 3, sampled=False):
+        seed_judged_task(project, task_id, candidates=(CANDIDATE,))
+    judges = _Judges()
+
+    await _run(project, judges)
+
+    opus, sol = judges.backend('claude'), judges.backend('codex')
+    assert len(opus) == len(sol) == 3
+    assert {(c['model'], c['effort']) for c in opus} == {('opus', 'xhigh')}
+    assert {(c['model'], c['effort']) for c in sol} == {('gpt-6.2-sol', 'xhigh')}
+    assert all('runner' in call for call in sol)
+    for judge, calls in ((JudgeName.OPUS, opus), (JudgeName.SOL, sol)):
+        for call in calls:
+            task_id = _task_of(call)
+            first = candidate_first(task_id, CANDIDATE, judge)
+            assert (candidate_line(task_id, 0) in _section_a(call['prompt'])) is first
+            [cell] = project.store.find_shadow_cells(ShadowCellQuery(PROJECT_ID, task_id=task_id, candidate=CANDIDATE))
+            judged = _record(cell).seat(judge)
+            assert judged is not None
+            assert judged.verdict.winner is (Side.CANDIDATE if first else Side.CONTROL)
+
+
+@pytest.mark.asyncio
+async def test_a_swap_sampled_pair_is_rejudged_in_the_opposite_order_by_each_judge(tmp_path):
+    project = make_project(tmp_path)
+    [sampled] = task_ids(CANDIDATE, 1, sampled=True)
+    [unsampled] = task_ids(CANDIDATE, 1, sampled=False)
+    cells = {task_id: seed_judged_task(project, task_id, candidates=(CANDIDATE,))[1][CANDIDATE]
+             for task_id in (sampled, unsampled)}
+    judges = _Judges()
+
+    await _run(project, judges)
+
+    for judge, backend in ((JudgeName.OPUS, 'claude'), (JudgeName.SOL, 'codex')):
+        on_sampled = [call for call in judges.backend(backend) if _task_of(call) == sampled]
+        assert len(on_sampled) == 2
+        shown_first = {candidate_line(sampled, 0) in _section_a(call['prompt']) for call in on_sampled}
+        assert shown_first == {True, False}
+        assert len([call for call in judges.backend(backend) if _task_of(call) == unsampled]) == 1
+        sampled_seat = _record(cells[sampled]).seat(judge)
+        unsampled_seat = _record(cells[unsampled]).seat(judge)
+        assert sampled_seat is not None and sampled_seat.swap_check is not None
+        assert sampled_seat.swap_check.measured
+        assert unsampled_seat is not None and unsampled_seat.swap_check is None
+
+
+@pytest.mark.asyncio
+async def test_records_are_saved_beside_the_candidate_result_with_both_cells_verdicts(tmp_path):
+    project = make_project(tmp_path)
+    [task_id] = task_ids(CANDIDATE, 1, sampled=False)
+    control = seed_judged_arm(project, candidate=CONTROL, task_id=task_id, diff_text='+control\n')
+    candidate = seed_judged_arm(
+        project, candidate=CANDIDATE, task_id=task_id, diff_text='+candidate\n', metrics=BLOCKED_REVIEW_METRICS,
+    )
+
+    run = await _run(project, _Judges())
+
+    assert run.judged == (judgements_path(candidate.result_path),)
+    record = _record(candidate)
+    assert (record.candidate_verdict, record.control_verdict) == (CellVerdict.NOT_USABLE, CellVerdict.USABLE)
+    assert (record.candidate_cell_id, record.control_cell_id) == (candidate.cell_id, control.cell_id)
+    assert (record.candidate, record.control) == (CANDIDATE, CONTROL)
+    assert record.complete
+
+
+def _sol_refuses(call: dict[str, Any]) -> AgentResult:
+    return refused_agent_result() if call['backend'] == 'codex' else _a_wins(call)
+
+
+@pytest.mark.asyncio
+async def test_a_rerun_keeps_measured_verdicts_and_rejudges_only_the_unmeasured(tmp_path):
+    project = make_project(tmp_path)
+    tasks = [*task_ids(CANDIDATE, 1, sampled=True), *task_ids(CANDIDATE, 2, sampled=False)]
+    cells = [seed_judged_task(project, task_id, candidates=(CANDIDATE,))[1][CANDIDATE] for task_id in tasks]
+    expected_calls = len(tasks) + 1  # one verdict per pair, one swap check on the sampled pair
+
+    first = _Judges(_sol_refuses)
+    await _run(project, first)
+    opus_after_first = [_record(cell).seat(JudgeName.OPUS) for cell in cells]
+    assert not any(_record(cell).complete for cell in cells)
+
+    second = _Judges()
+    await _run(project, second)
+    assert len(second.calls) == expected_calls
+    assert {call['backend'] for call in second.calls} == {'codex'}
+    assert [_record(cell).seat(JudgeName.OPUS) for cell in cells] == opus_after_first
+    assert all(_record(cell).complete for cell in cells)
+
+    third = _Judges()
+    run = await _run(project, third)
+    assert third.calls == []
+    assert set(run.kept) == {judgements_path(cell.result_path) for cell in cells}
+
+    forced = _Judges()
+    await _run(project, forced, force=True)
+    assert len(forced.calls) == 2 * expected_calls
+
+
+@pytest.mark.asyncio
+async def test_a_record_naming_another_control_cell_is_replaced(tmp_path):
+    project = make_project(tmp_path)
+    [task_id] = task_ids(CANDIDATE, 1, sampled=False)
+    control, arms = seed_judged_task(project, task_id, candidates=(CANDIDATE,))
+    candidate = arms[CANDIDATE]
+    stale_control = dataclasses.replace(control, cell_id='cell-stale-control')
+    write_judgement(
+        candidate, stale_control, *(seat(candidate, judge, Side.TIE) for judge in JudgeName),
+    )
+    judges = _Judges()
+
+    await _run(project, judges)
+
+    assert len(judges.calls) == 2
+    assert _record(candidate).control_cell_id == control.cell_id
+
+
+@pytest.mark.asyncio
+async def test_the_sol_seats_runner_strips_the_codex_api_credentials(tmp_path):
+    project = make_project(tmp_path)
+    [task_id] = task_ids(CANDIDATE, 1, sampled=False)
+    seed_judged_task(project, task_id, candidates=(CANDIDATE,))
+    judges = _Judges()
+    await _run(project, judges)
+    [sol] = judges.backend('codex')
+
+    await sol['runner'](
+        ['codex'], Path('/x'), {**{name: 'secret' for name in _CREDENTIALS}, 'PATH': '/usr/bin'},
+        backend='codex', model='m',
+    )
+
+    assert judges.runner_envs == [{'PATH': '/usr/bin'}]
+
+
+@pytest.mark.asyncio
+async def test_a_pair_whose_result_cannot_be_read_is_reported_not_judged(tmp_path):
+    project = make_project(tmp_path)
+    good, bad = task_ids(CANDIDATE, 2, sampled=False)
+    seed_judged_task(project, good, candidates=(CANDIDATE,))
+    _control, arms = seed_judged_task(project, bad, candidates=(CANDIDATE,))
+    broken = arms[CANDIDATE]
+    broken.result_path.write_text('{not json')
+    judges = _Judges()
+
+    run = await _run(project, judges)
+
+    assert {_task_of(call) for call in judges.calls} == {good}
+    [unreadable] = run.unreadable
+    assert (unreadable.cell_id, unreadable.task_id) == (broken.cell_id, bad)
+    assert str(broken.result_path) in unreadable.detail
+    assert load_judgement(broken.result_path) is None

@@ -43,6 +43,8 @@ __all__ = [
     'CANDIDATE',
     'CONTROL',
     'OTHER_CANDIDATE',
+    'candidate_line',
+    'control_line',
     'default_fixture',
     'seat',
     'seed_judged_arm',
@@ -97,20 +99,35 @@ def seed_judged_arm(
     return cell
 
 
+def control_line(task_id: str) -> str:
+    """The line of the control's seeded diff on *task_id* that names no arm."""
+    return f'control_line_{task_id} = 1'
+
+
+def candidate_line(task_id: str, index: int) -> str:
+    """The line of the *index*-th candidate's seeded diff on *task_id* that names no arm."""
+    return f'candidate_{index}_line_{task_id} = 1'
+
+
 def seed_judged_task(
     project: SeededProject, task_id: str, *, candidates: tuple[str, ...] = (CANDIDATE, OTHER_CANDIDATE),
     **overrides: Any,
 ) -> tuple[ShadowCell, dict[str, ShadowCell]]:
-    """The control's cell on *task_id* and one cell per candidate, each with a diff naming its arm."""
+    """The control's cell on *task_id* and one cell per candidate.
+
+    Each diff has a line naming its arm and a line that names none
+    (``control_line``, ``candidate_line``).
+    """
     control = seed_judged_arm(
-        project, candidate=CONTROL, task_id=task_id, diff_text=f'+control change on {task_id}\n', **overrides,
+        project, candidate=CONTROL, task_id=task_id,
+        diff_text=f'+# by {CONTROL}\n+{control_line(task_id)}\n', **overrides,
     )
     arms = {
         candidate: seed_judged_arm(
-            project, candidate=candidate, task_id=task_id, diff_text=f'+{candidate} change on {task_id}\n',
-            **overrides,
+            project, candidate=candidate, task_id=task_id,
+            diff_text=f'+# by {candidate}\n+{candidate_line(task_id, index)}\n', **overrides,
         )
-        for candidate in candidates
+        for index, candidate in enumerate(candidates)
     }
     return control, arms
 
