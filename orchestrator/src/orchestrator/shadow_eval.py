@@ -6,8 +6,8 @@ production's own outcome, and pauses itself on a storm. Synchronous callers
 (the workflow, the merge lane) reach it through the ``notify_*`` methods, which
 return at once and leave the work to a trigger task the coordinator owns.
 
-The pure policy lives beside it: sampling and the open-gate walk in
-``shadow_open_policy.py``, the storm guards in ``shadow_storm_policy.py``, and
+The pure policy lives beside it: sampling and the block and arm gate walks
+in ``shadow_open_policy.py``, the storm guards in ``shadow_storm_policy.py``, and
 C4's settle reading and scoring in ``shadow_scoring.py``. What a runner is
 handed and reports is ``shadow_run_contract.py``. The coordinator only gathers
 those modules' snapshots and records their consequences.
@@ -246,13 +246,12 @@ class StewardShapeDeps:
 
 
 @dataclass(frozen=True)
-class _OpenSpec:
-    """One cell to open: what it shadows, what it runs, and what it is compared against."""
+class _BlockSpec:
+    """One block to open: what its arms shadow, and what each arm is compared against."""
 
     task: dict
     task_id: str
     shape: ShadowShape
-    candidate: EvalConfig
     base_sha: str | None
     incumbent: str
     escalation_id: str | None = None
@@ -385,7 +384,7 @@ class ShadowCoordinator:
         Spawns a trigger only for an L0 the steward shape is configured to pair.
         """
         try:
-            if self._config_refuses(ShadowShape.STEWARD, other_session_mode(l0.production_mode)):
+            if self._config_refuses(ShadowShape.STEWARD):
                 return
         except Exception:
             logger.exception('shadow coordinator: could not read the steward door for %r', l0.escalation_id)
@@ -480,7 +479,7 @@ class ShadowCoordinator:
         """
         shape, steward = ShadowShape.STEWARD, self._deps.steward
         arm = other_session_mode(l0.production_mode)
-        if self._config_refuses(shape, arm):
+        if self._config_refuses(shape):
             return
         if steward is None:
             await self._emit_skip(l0.task_id, shape, arm, ShadowSkipReason.SHAPE_DISABLED)
@@ -494,16 +493,15 @@ class ShadowCoordinator:
         if not shape_admits(shape, candidate.role):
             self._log_unadmitted(shape, candidate)
             return
-        await self._open_cell(_OpenSpec(
+        await self._open_block(_BlockSpec(
             task=dict(l0.task),
             task_id=l0.task_id,
             shape=shape,
-            candidate=candidate,
             base_sha=base_sha,
             incumbent=l0.production_mode,
             escalation_id=l0.escalation_id,
             steward=l0,
-        ))
+        ), (candidate,))
 
     @staticmethod
     async def _read_production_head(steward: StewardShapeDeps, l0: StewardL0) -> str | None:
@@ -596,36 +594,39 @@ class ShadowCoordinator:
 
     # -- open ---------------------------------------------------------------
 
-    async def should_open(
-        self, task: dict, shape: ShadowShape, candidate: EvalConfig,
-    ) -> OpenDecision:
-        """Whether a cell for this triple would open now; writes nothing."""
-        block, arm = await asyncio.to_thread(
-            self._snapshot, self._phase_spec(task, shape, candidate),
+    async def should_open(self, task: dict, shape: ShadowShape) -> OpenDecision:
+        """Whether a *shape* block would open for *task* now; writes nothing.
+
+        The block's arms are the shape's configured candidate names.
+        """
+        spec = self._phase_spec(task, shape)
+        return decide_block(
+            await asyncio.to_thread(self._block_inputs, spec, self._configured_names(shape)),
         )
-        decision = decide_block(block)
-        arm_reason = decide_arm(arm) if decision.open else None
-        if arm_reason is None:
-            return decision
-        return OpenDecision(open=False, reason=arm_reason, host=decision.host)
+
+    def _configured_names(self, shape: ShadowShape) -> tuple[str, ...]:
+        """The candidate names configured for a *shape* block, in config.candidates order."""
+        return tuple(name for name in self._config.candidates if self._listed_for(shape, name))
+
+    def _listed_for(self, shape: ShadowShape, name: str) -> bool:
+        """End-to-end cells open only for end_to_end_candidates; every other shape takes the whole list."""
+        return shape is not ShadowShape.END_TO_END or name in self._config.end_to_end_candidates
 
     def _phase_spec(
         self,
         task: dict,
         shape: ShadowShape,
-        candidate: EvalConfig,
         *,
         parent_cell_id: str | None = None,
         plan: dict | None = None,
-    ) -> _OpenSpec:
-        """A phase cell: based where production's branch was, against the shape's static incumbent."""
+    ) -> _BlockSpec:
+        """A phase block: based where production's branch was, against the shape's static incumbent."""
         if shape.subject is not ShadowSubject.PHASE:
             raise ValueError(f'shadow coordinator: {shape.value!r} cells do not shadow a phase')
-        return _OpenSpec(
+        return _BlockSpec(
             task=task,
             task_id=_task_id_of(task),
             shape=shape,
-            candidate=candidate,
             base_sha=_base_sha_of(task),
             incumbent=self._incumbents[shape],
             parent_cell_id=parent_cell_id,
@@ -660,44 +661,45 @@ class ShadowCoordinator:
         *,
         production_plan: dict | None,
     ) -> list[str]:
+        """Open one block per triggered shape; a failure in one shape's block never stops the next."""
         shapes = self._triggered_shapes(phase, entering)
         if not shapes:
             return []
         task_id = _task_id_of(task)
         opened: list[str] = []
         for shape in shapes:
-            for name in self._config.candidates:
-                cell_id = await self._try_open(
-                    task, task_id, shape, name, production_plan=production_plan,
+            try:
+                arms = await self._candidates_for(task_id, shape)
+                if not arms:
+                    continue
+                plan = production_plan if _runs_production_plan(shape) else None
+                opened.extend(await self._open_block(self._phase_spec(task, shape, plan=plan), arms))
+            except Exception:
+                logger.exception(
+                    'shadow coordinator: opening the %s block for task %s failed', shape.value, task_id,
                 )
-                if cell_id is not None:
-                    opened.append(cell_id)
         return opened
 
-    async def _try_open(
-        self,
-        task: dict,
-        task_id: str,
-        shape: ShadowShape,
-        name: str,
-        *,
-        production_plan: dict | None,
-    ) -> str | None:
-        """One (shape, candidate) attempt; a failure here never stops the others."""
-        plan = production_plan if _runs_production_plan(shape) else None
-        try:
+    async def _candidates_for(self, task_id: str, shape: ShadowShape) -> tuple[EvalConfig, ...]:
+        """The arms of a phase *shape* block, in config.candidates order.
+
+        An end-to-end name not in end_to_end_candidates is a ``shape_disabled``
+        skip, an unresolvable name an ``unknown_candidate`` skip, and a role
+        the shape does not admit is logged; none of them is an arm.
+        """
+        arms: list[EvalConfig] = []
+        for name in self._config.candidates:
+            if not self._listed_for(shape, name):
+                await self._emit_skip(task_id, shape, name, ShadowSkipReason.SHAPE_DISABLED)
+                continue
             candidate = await self._resolve(task_id, shape, name)
             if candidate is None:
-                return None
+                continue
             if not shape_admits(shape, candidate.role):
                 self._log_unadmitted(shape, candidate)
-                return None
-            return await self._open_cell(self._phase_spec(task, shape, candidate, plan=plan))
-        except Exception:
-            logger.exception(
-                'shadow coordinator: opening %s/%s for task %s failed', shape.value, name, task_id,
-            )
-            return None
+                continue
+            arms.append(candidate)
+        return tuple(arms)
 
     def _log_unadmitted(self, shape: ShadowShape, candidate: EvalConfig) -> None:
         """A role mismatch is expected of the shared list, but not of a name listed for the shape itself."""
@@ -738,86 +740,112 @@ class ShadowCoordinator:
             await self._emit_skip(task_id, shape, name, ShadowSkipReason.UNKNOWN_CANDIDATE)
         return candidate
 
-    async def _open_cell(self, spec: _OpenSpec) -> str | None:
-        """Decide, then insert, announce and drive the cell; the one open path.
+    async def _open_block(self, spec: _BlockSpec, arms: Sequence[EvalConfig]) -> list[str]:
+        """Decide the block once, insert its surviving arms, then announce and drive them; the one open path.
 
-        The snapshot and the insert share one lock, so a concurrent opener
-        sees this cell. The daily cap counts dollars already spent, so the
-        runs in flight can overshoot it by their own cost; the budget storm
-        guard then pauses. Once inserted,
-        the cell gets its drive even if the announcement is cancelled, unless
-        the coordinator is closing. A shape the config refuses is skipped
-        before the snapshot's store, host and isolation reads.
+        One lock acquisition covers the snapshot, the decision and every
+        insert, so a block's decision and its inserts are atomic: a concurrent
+        opener of the same block reads it as already open. A refused block
+        skips every arm with its reason; an arm gate drops only its own arm.
+        The daily cap still counts spend already incurred, so the runs in
+        flight can overshoot it by their own cost until the budget storm
+        guard pauses. Once inserted, every cell gets its drive even if an
+        announcement is cancelled, unless the coordinator is closing. A shape
+        the config refuses is skipped before the snapshot's store, host and
+        isolation reads. Returns the ids of the cells opened.
         """
-        shape, candidate = spec.shape, spec.candidate
-        if self._config_refuses(shape, candidate.name):
-            await self._emit_skip(
-                spec.task_id, shape, candidate.name, ShadowSkipReason.SHAPE_DISABLED,
-            )
-            return None
+        shape = spec.shape
+        if self._config_refuses(shape):
+            await self._skip_arms(spec, arms, ShadowSkipReason.SHAPE_DISABLED)
+            return []
+        inserted: list[tuple[ShadowCell, EvalConfig]] = []
         async with self._open_lock:
-            block, arm = await asyncio.to_thread(self._snapshot, spec)
+            block, arm_inputs = await asyncio.to_thread(self._block_snapshot, spec, arms)
             decision = decide_block(block)
-            reason = decision.reason if decision.reason is not None else decide_arm(arm)
-            if reason is not None:
-                await self._emit_skip(block.task_id, shape, candidate.name, reason)
-                return None
-            cell = self._sampled_cell(block, spec)
-            try:
-                await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
-            except sqlite3.IntegrityError:
-                await self._emit_skip(
-                    block.task_id, shape, candidate.name, ShadowSkipReason.ALREADY_OPEN,
-                )
-                return None
+            if decision.reason is not None:
+                await self._skip_arms(spec, arms, decision.reason)
+                return []
+            for candidate, facts in zip(arms, arm_inputs, strict=True):
+                reason = decide_arm(facts)
+                if reason is not None:
+                    await self._emit_skip(spec.task_id, shape, candidate.name, reason)
+                    continue
+                cell = self._sampled_cell(block, spec, candidate)
+                try:
+                    await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
+                except sqlite3.IntegrityError:
+                    await self._emit_skip(
+                        spec.task_id, shape, candidate.name, ShadowSkipReason.ALREADY_OPEN,
+                    )
+                    continue
+                inserted.append((cell, candidate))
         try:
-            await self._emit(EventType.shadow_cell_opened, cell, host=decision.host.value)
+            for cell, _candidate in inserted:
+                await self._emit(EventType.shadow_cell_opened, cell, host=decision.host.value)
         finally:
-            self._spawn(CellRequest(
-                cell=cell, task=spec.task, candidate=candidate, plan=spec.plan, steward=spec.steward,
-            ))
-        return cell.cell_id
+            for cell, candidate in inserted:
+                self._spawn(CellRequest(
+                    cell=cell, task=spec.task, candidate=candidate, plan=spec.plan,
+                    steward=spec.steward,
+                ))
+        return [cell.cell_id for cell, _candidate in inserted]
 
-    def _config_refuses(self, shape: ShadowShape, candidate: str) -> bool:
+    async def _skip_arms(
+        self, spec: _BlockSpec, arms: Sequence[EvalConfig], reason: ShadowSkipReason,
+    ) -> None:
+        """One skip per arm: a block-level reason is recorded for every candidate (INV-11)."""
+        for candidate in arms:
+            await self._emit_skip(spec.task_id, spec.shape, candidate.name, reason)
+
+    def _config_refuses(self, shape: ShadowShape) -> bool:
         config = self._config
         return shape_refused(
             shape, enabled=config.enabled, enabled_shapes=frozenset(config.shapes),
-        ) or (
-            shape is ShadowShape.END_TO_END and candidate not in config.end_to_end_candidates
         )
 
-    def _snapshot(self, spec: _OpenSpec) -> tuple[BlockInputs, ArmInputs]:
+    def _block_snapshot(
+        self, spec: _BlockSpec, arms: Sequence[EvalConfig],
+    ) -> tuple[BlockInputs, tuple[ArmInputs, ...]]:
+        """One snapshot of the block's facts, then each arm's candidate facts."""
+        block = self._block_inputs(spec, tuple(candidate.name for candidate in arms))
+        since = self._deps.clock() - CREDIT_WINDOW
+        return block, tuple(
+            ArmInputs(
+                candidate=candidate.name,
+                has_credentials=candidate_has_credentials(candidate),
+                credits_exhausted_recently=self._credits_exhausted_since(candidate.name, since),
+            )
+            for candidate in arms
+        )
+
+    def _block_inputs(self, spec: _BlockSpec, arm_names: Collection[str]) -> BlockInputs:
+        """The task and host facts of one block, read once.
+
+        The block is already open when any cell for its (task, shape,
+        escalation) runs a candidate among *arm_names*.
+        """
         config, store, now = self._config, self._deps.store, self._deps.clock()
-        task_id, shape, candidate = spec.task_id, spec.shape, spec.candidate
         storm = store.get_shadow_storm(self.project_id)
         since = storm_window_start(now, storm.resumed_at)
-        block = BlockInputs(
-            task_id=task_id,
-            shape=shape,
+        existing = store.find_shadow_cells(self._query(
+            task_id=spec.task_id, shape=spec.shape, escalation_id=spec.escalation_id,
+        ))
+        return BlockInputs(
+            task_id=spec.task_id,
+            shape=spec.shape,
             base_sha=spec.base_sha,
             seed=config.seed,
             sample_rate=config.sample_rate,
             enabled=config.enabled,
             enabled_shapes=frozenset(config.shapes),
             paused=storm.paused,
-            already_open=bool(store.find_shadow_cells(self._query(
-                task_id=task_id, shape=shape, candidate=candidate.name,
-                escalation_id=spec.escalation_id, limit=1,
-            ))),
+            already_open=any(cell.candidate in arm_names for cell in existing),
             isolation_available=self._deps.isolation(),
             spent_usd=metered_spend(store.find_shadow_cells(self._query(opened_since=since))),
             daily_budget_usd=config.daily_budget_usd,
             host=self._host(),
             parent_cell_id=spec.parent_cell_id,
         )
-        arm = ArmInputs(
-            candidate=candidate.name,
-            has_credentials=candidate_has_credentials(candidate),
-            credits_exhausted_recently=self._credits_exhausted_since(
-                candidate.name, now - CREDIT_WINDOW,
-            ),
-        )
-        return block, arm
 
     def _query(self, **filters: Any) -> ShadowCellQuery:
         return ShadowCellQuery(project_id=self.project_id, **filters)
@@ -837,8 +865,10 @@ class ShadowCoordinator:
             return HostVerdict.CLEAR
         return host_verdict(self._deps.read_host_sample(), cfg)
 
-    def _sampled_cell(self, block: BlockInputs, spec: _OpenSpec) -> ShadowCell:
-        now, candidate = self._deps.clock(), spec.candidate
+    def _sampled_cell(
+        self, block: BlockInputs, spec: _BlockSpec, candidate: EvalConfig,
+    ) -> ShadowCell:
+        now = self._deps.clock()
         assert block.base_sha is not None  # decide_block opened only with a base sha
         return ShadowCell(
             cell_id=uuid.uuid4().hex,
@@ -950,13 +980,12 @@ class ShadowCoordinator:
             )
             return
         try:
-            await self._open_cell(self._phase_spec(
+            await self._open_block(self._phase_spec(
                 leg_one.task,
                 ShadowShape.ARCHITECT_CONSEQUENCE,
-                leg_one.candidate,
                 parent_cell_id=leg_one.cell.cell_id,
                 plan=outcome.plan,
-            ))
+            ), (leg_one.candidate,))
         except Exception:
             logger.exception('shadow cell %s: opening consequence leg 2 failed', leg_one.cell.cell_id)
 
@@ -1166,7 +1195,8 @@ class ShadowCoordinator:
         """Fail every held cell whose run is not this one: its run died with its process.
 
         Uncapped, because every orphan must get its successor (INV-6); each
-        start reconciles the previous run, which held at most max_concurrent.
+        start reconciles the previous run, which held one cell per arm of each
+        block it opened while the host and daily-budget gates let blocks open.
         An awaiting cell is left alone: settle or expire owns it, not its run.
         """
         orphans = await asyncio.to_thread(self._fail_orphans)
