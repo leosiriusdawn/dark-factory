@@ -802,6 +802,114 @@ class TestTrackerBounceWithoutWorker:
         )
 
 
+@pytest.mark.asyncio
+class TestTheBounceReadsTheLaneAtUse:
+    """The bounce awaits a rebase per conflicting item; during one item's await
+    another item can be relaned into a different buffer or leave the buffers
+    altogether (task 7494).  The bounce must use the lane a request is in when
+    it acts on it, and leave alone a request no buffer holds any more.
+
+    The graph's ``conflicts_with_main`` is a frozenset, so the order the two
+    requests are visited in is not fixed: the fake rebase acts on whichever
+    request it was NOT handed on its first call.
+    """
+
+    @staticmethod
+    def _two_conflicting(git_ops, config, git_repo, tmp_path):
+        first = _make_req('591', '591', config, git_repo)
+        first.worktree = tmp_path / 'wt-591'
+        second = _make_req('592', '592', config, git_repo)
+        second.worktree = tmp_path / 'wt-592'
+        buffers = _lane_buffers([first, second])
+        retired: list[str] = []
+        tracker = _make_tracker(
+            git_ops,
+            lane_buffers=lambda: buffers,
+            frozen_prefix_tip=lambda s: 'FROZENTIP',
+            retire_item=retired.append,
+        )
+        rids = frozenset({first.request_id, second.request_id})
+        tracker.graph = SuffixConflictGraph(
+            nodes=(first.request_id, second.request_id),
+            textual_edges=frozenset(),
+            footprint_edges=frozenset(),
+            conflicts_with_main=rids,
+        )
+        tracker.signature = SuffixSignature(rids, 'deadbeef0000', 'arrival')
+        return first, second, buffers, retired, tracker
+
+    @staticmethod
+    def _rebase_that_first_moves_the_other(requests, on_other):
+        """A real-conflict rebase whose FIRST call applies *on_other* to the
+        request it was not handed."""
+        calls: list[Path] = []
+
+        async def _rebase(worktree, onto=None):
+            if not calls:
+                other = next(req for req in requests if req.worktree != worktree)
+                on_other(other)
+            calls.append(worktree)
+            return False
+
+        return calls, _rebase
+
+    async def test_a_request_relaned_during_an_earlier_rebase_is_bounced_from_its_new_lane(
+        self, git_ops, config, git_repo, tmp_path,
+    ):
+        first, second, buffers, retired, tracker = self._two_conflicting(
+            git_ops, config, git_repo, tmp_path,
+        )
+
+        def _relane(req):
+            # merge_relane's effect once the move between buffers is made.
+            buffers['normal'].remove(req)
+            req.lane = 'high'
+            buffers['high'].append(req)
+
+        _calls, rebase = self._rebase_that_first_moves_the_other((first, second), _relane)
+        git_ops.rebase_onto_main = rebase
+
+        await tracker.bounce_conflicting_suffix_items()
+
+        for req in (first, second):
+            assert req.result.done(), f'{req.task_id} was not resolved'
+            outcome: MergeOutcome = req.result.result()
+            assert outcome.status == 'blocked'
+            assert outcome.reason is not None
+            assert outcome.reason.startswith(NEEDS_REBASE_REASON_PREFIX)
+        assert all(not buffers[lane] for lane in MERGE_LANES), {
+            lane: [req.task_id for req in buffers[lane]] for lane in MERGE_LANES
+        }
+        assert sorted(retired) == sorted([first.request_id, second.request_id])
+
+    async def test_a_request_dropped_during_an_earlier_rebase_is_left_alone(
+        self, git_ops, config, git_repo, tmp_path,
+    ):
+        first, second, buffers, retired, tracker = self._two_conflicting(
+            git_ops, config, git_repo, tmp_path,
+        )
+
+        def _drop(req):
+            for lane in MERGE_LANES:
+                if req in buffers[lane]:
+                    buffers[lane].remove(req)
+
+        calls, rebase = self._rebase_that_first_moves_the_other((first, second), _drop)
+        git_ops.rebase_onto_main = rebase
+
+        await tracker.bounce_conflicting_suffix_items()
+
+        assert len(calls) == 1, f'expected one rebase, got {calls!r}'
+        bounced = next(req for req in (first, second) if req.worktree == calls[0])
+        dropped = next(req for req in (first, second) if req is not bounced)
+        assert not dropped.result.done(), 'the dropped request was resolved'
+        assert dropped.request_id not in retired
+        assert bounced.result.done()
+        assert bounced.result.result().status == 'blocked'
+        assert retired == [bounced.request_id]
+        assert all(not buffers[lane] for lane in MERGE_LANES)
+
+
 # ── step-7: the worker's PUBLIC suffix-conflict surface ───────────────────────
 
 
