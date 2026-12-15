@@ -1379,6 +1379,11 @@ class EventType(StrEnum):
     # across tasks.  Payload: {streak: int, threshold: int, reasons: [str]},
     # each reason one abandoned start's refusal, oldest first.
     early_start_paused = 'early_start_paused'
+    # early_start_dispatched — a task's branch was started on a base built
+    # from main and queued work.  Payload: {base: sha, main: sha,
+    # edges: [{task_id, kind, tip}]}, edges in merge order; written by
+    # orchestrator/src/orchestrator/queued_work_launch.py::QueuedWorkStart.event_data.
+    early_start_dispatched = 'early_start_dispatched'
 
 
 def cli_resume_failed_data(

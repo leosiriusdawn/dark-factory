@@ -246,6 +246,7 @@ from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
+from orchestrator.queued_work_launch import MergeRequestAttempts, launch_for
 from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (
@@ -2211,7 +2212,10 @@ class Harness:
         # Single shared registry injected into both the escalation server and
         # every TaskWorkflow so the MCP coalesce gate sees workflow-path merges.
         from orchestrator.merge_lane.worker import InFlightMergeRegistry
-        self._merge_inflight_registry: InFlightMergeRegistry = InFlightMergeRegistry()
+        # Its entries opening and closing seal and reopen attempts (start on queued work, PRD 5.2).
+        self._merge_inflight_registry: InFlightMergeRegistry = InFlightMergeRegistry(
+            observer=MergeRequestAttempts(lambda: self.scheduler),
+        )
         self._merge_worker: SpeculativeMergeWorker | None = None
         self._merge_worker_task: asyncio.Task | None = None
         # Built at startup step 1c0a; the rejoin-wait pass reads it.
@@ -11018,6 +11022,10 @@ class Harness:
                 # guarantee, and the factory's keyword-set tripwire enforces.
                 resume_outcome_sink=self,
                 shadow_coordinator=self._shadow_coordinator,
+                queued_work_launch=launch_for(
+                    assignment, scheduler=self.scheduler, git_ops=self.git_ops,
+                    event_store=self.event_store, config=self.config,
+                ),
             )
             self._slot_workflow_registry()[assignment.task_id] = workflow
 
