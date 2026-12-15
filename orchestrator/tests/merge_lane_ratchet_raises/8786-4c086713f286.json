@@ -1,0 +1,18 @@
+{
+  "task_id": "8786",
+  "reason": "stop() now resolves a request held by the merger's done persistent getter (net-additive defect fix)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1548,
+      "current": 1552
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6484,
+      "current": 6488
+    }
+  ]
+}

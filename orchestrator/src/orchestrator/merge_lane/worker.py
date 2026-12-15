@@ -8788,6 +8788,30 @@ class SpeculativeMergeWorker:
         else:
             self._intake.buffer_owned_request(item)
 
+    def _end_pending_get_for_shutdown(self, shutdown: MergeOutcome) -> None:
+        """End the merger's persistent getter for shutdown (task 8786).
+
+        A pending getter has taken nothing, so it is cancelled.  A done one
+        holds a request that no lane buffer or queue drain meets, as a raw
+        cancel of run() leaves it (:meth:`_detach_pending_getter`), so that
+        request is resolved with *shutdown* and retired.  It is resolved here
+        rather than buffered: stop() is not the merger, which alone writes the
+        lane buffers.  A getter that was cancelled, or whose ``get()`` raised,
+        holds nothing to resolve.
+        """
+        getter, self._pending_get = self._pending_get, None
+        if getter is not None and not getter.done():
+            getter.cancel()
+            return
+        if getter is None or getter.cancelled() or getter.exception() is not None:
+            return
+        item = getter.result()
+        if item is None:
+            return
+        if not item.result.done():
+            item.result.set_result(shutdown)
+        self._retire_item(item.request_id)
+
     # ── ι=1894 metric wiring helpers ─────────────────────────────────────────
 
     def _note_merge_started(self, request_id: str) -> None:
@@ -10746,11 +10770,7 @@ class SpeculativeMergeWorker:
             except asyncio.QueueEmpty:
                 break
 
-        # Cancel the persistent _pending_get future if live (it holds a
-        # queue.get() that will never fire because we're shutting down).
-        if self._pending_get is not None and not self._pending_get.done():
-            self._pending_get.cancel()
-            self._pending_get = None
+        self._end_pending_get_for_shutdown(shutdown)
 
         # γ: resolve/cancel the persistent verifier getter.  If it already
         # harvested an item it is invisible to the queue-drain below, so resolve
@@ -12648,7 +12668,7 @@ class SpeculativeMergeWorker:
         caller stores that None before it awaits the reap, so no other
         coroutine meets a getter that is being cancelled.  A DONE getter
         holds an item, so the worker keeps it for a restarted loop to harvest;
-        stop() resolves the item of the verifier's but not of the merger's.
+        stop() resolves the item either one holds.
         """
         if getter is None or getter.done():
             return getter, None
