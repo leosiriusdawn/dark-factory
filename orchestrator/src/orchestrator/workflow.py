@@ -962,6 +962,9 @@ class _BriefingLike(Protocol):
         rulings: Sequence[Ruling] = ...,
     ) -> str: ...
     async def build_merger_prompt(self, conflicts: str, task_intent: str) -> str: ...
+    async def build_paused_replay_prompt(
+        self, conflicted_paths: Sequence[str], onto: str, task_intent: str,
+    ) -> str: ...
     async def build_revalidation_prompt(
         self, task: dict, existing_plan: dict,
         changed_files: list[str], worktree: Path | None = ...,
@@ -5166,10 +5169,9 @@ class TaskWorkflow:
         return await self._await_cancellable(wait_for_change_or_timeout(change, timeout))
 
     async def _settle_merger(self, paused: OwnWorkReplay) -> MergerDisposition:
-        """The settle's merger port: the merge-conflict agent on a paused replay."""
-        return await self._merger_disposition(
-            f'The replay of {paused.branch} onto {paused.onto} paused at a conflict in: '
-            f'{", ".join(paused.conflicted_paths)}',
+        """The settle's merger port: the merge-conflict agent resolves a paused replay in place and stages it."""
+        return await self._merger_disposition_on(
+            partial(self.briefing.build_paused_replay_prompt, paused.conflicted_paths, paused.onto or 'main'),
         )
 
     async def _leave_pre_enqueue_window(self) -> None:
@@ -14769,7 +14771,9 @@ class TaskWorkflow:
         # Rebase onto current main so MERGER works on up-to-date state
         if await self.git_ops.rebase_onto_main(self.worktree):
             await self._restamp_branch_base_if_no_own_commits()
-        merger_result, verdict = await self._invoke_merger(conflict_details)
+        merger_result, verdict = await self._invoke_merger(
+            partial(self.briefing.build_merger_prompt, conflict_details),
+        )
 
         if not merger_result.success or verdict is None:
             # Fail-safe (I-FAIL-SAFE): an invocation failure, an absent
@@ -14794,8 +14798,10 @@ class TaskWorkflow:
             branch_name, pre_rebased=False, merge_phase=merge_phase,
         )
 
-    async def _invoke_merger(self, conflicts: str) -> tuple[AgentResult, dict | None]:
-        """Run MERGER on *conflicts*: its result, and its disposition when trustworthy.
+    async def _invoke_merger(
+        self, build_brief: Callable[[str], Awaitable[str]],
+    ) -> tuple[AgentResult, dict | None]:
+        """Run MERGER on the brief *build_brief* writes from the task's intent: its result, and its disposition when trustworthy.
 
         The verdict is ``None`` when the merger wrote none or a malformed one;
         callers treat that, like a failed invocation, as blocked.
@@ -14805,9 +14811,7 @@ class TaskWorkflow:
             f"Task: {self.task.get('title', '')}\n"
             f"{self.task.get('description', '')}"
         )
-        build_prompt = partial(
-            self.briefing.build_merger_prompt, conflicts, task_intent,
-        )
+        build_prompt = partial(build_brief, task_intent)
         # I-FRESH: never consume a stale verdict from a prior invocation on
         # this same worktree.
         self.artifacts.clear_verdict('merger')
@@ -14852,7 +14856,11 @@ class TaskWorkflow:
 
     async def _merger_disposition(self, brief: str) -> MergerDisposition:
         """The dispatch_base MergerCall: MERGER on *brief*, read fail-safe."""
-        merger_result, verdict = await self._invoke_merger(brief)
+        return await self._merger_disposition_on(partial(self.briefing.build_merger_prompt, brief))
+
+    async def _merger_disposition_on(self, build_brief: Callable[[str], Awaitable[str]]) -> MergerDisposition:
+        """MERGER on the brief *build_brief* writes, its disposition read fail-safe."""
+        merger_result, verdict = await self._invoke_merger(build_brief)
         if not merger_result.success or verdict is None:
             report = merger_failure_report(
                 merger_result, observed_at=datetime.now(UTC).isoformat(),
