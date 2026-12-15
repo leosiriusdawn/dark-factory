@@ -74,11 +74,12 @@ from fused_memory.backends.graph_access import (
     OpBoundReader,
     paged_ro_query,
 )
-from fused_memory.backends.identity_holds import default_namespace
+from fused_memory.backends.identity_holds import Holder, default_namespace
 from fused_memory.backends.identity_lock import (
     foreign_hold,
     held_here,
     hold_groups,
+    identity_holder,
     in_process_lock,
 )
 from fused_memory.backends.llm_clients import (
@@ -668,7 +669,9 @@ class IdentityCaller(StrEnum):
     """Who is taking identity locks, which selects the bound on the wait (contract C2).
 
     QUEUE_WORKER is the one unbounded holder and never goes through
-    :meth:`GraphitiBackend.bounded_identity_locks`.
+    :meth:`GraphitiBackend.bounded_identity_locks`: it holds
+    ``identity_lock(group_id, timeout=None, defer_foreign_after=...)`` at
+    ``MemoryService._execute_graphiti_write``.
     """
 
     QUEUE_WORKER = 'queue_worker'
@@ -1556,7 +1559,11 @@ class GraphitiBackend:
 
     @_canonicalize_group_args
     def identity_lock(
-        self, group_id: str, *, timeout: float | None,
+        self,
+        group_id: str,
+        *,
+        timeout: float | None,
+        defer_foreign_after: float | None = None,
     ) -> contextlib.AbstractAsyncContextManager[None]:
         """Hold the group's write-time-identity lock for the ``async with`` body.
 
@@ -1566,8 +1573,11 @@ class GraphitiBackend:
         *timeout* seconds.  MCP and reconciliation callers pass a bound and get
         ``identity_lock.IdentityLockBusy`` when it expires.  The durable-queue
         worker (``MemoryService._execute_graphiti_write``) is the ONE unbounded
-        holder (``timeout=None``), across graphiti_core's LLM extraction.  Never
-        hold it across a Mem0 write (task 2202 B3).
+        holder (``timeout=None``), across graphiti_core's LLM extraction.  It
+        also passes *defer_foreign_after*, so it never waits on another
+        process's hold beyond one window: ``identity_lock.ForeignHoldDeferred``
+        returns its row to the queue.  Never hold it across a Mem0 write (task
+        2202 B3).
 
         A task created under the hold inherits the holder's context (D8).  That
         is right for an awaited child: its lock-taking call raises
@@ -1575,7 +1585,8 @@ class GraphitiBackend:
         why a detached task that outlives the hold must never be spawned under it.
         """
         return hold_groups(
-            self._hold_namespace, (group_id,), lock_for=self._identity_lock_for, timeout=timeout,
+            self._hold_namespace, (group_id,), lock_for=self._identity_lock_for,
+            timeout=timeout, defer_foreign_after=defer_foreign_after,
         )
 
     @_canonicalize_group_args
@@ -1587,6 +1598,14 @@ class GraphitiBackend:
     def foreign_hold(self, group_id: str) -> bool:
         """Whether another process holds the group's host-wide identity hold, without waiting."""
         return foreign_hold(self._hold_namespace, group_id)
+
+    @_canonicalize_group_args
+    def identity_holder(self, group_id: str) -> Holder | None:
+        """The process holding the group's host-wide identity hold, or None when none is visible.
+
+        Sync /proc reads: async callers run it via asyncio.to_thread (INV-8).
+        """
+        return identity_holder(self._hold_namespace, group_id)
 
     def identity_locks(
         self, group_ids: Iterable[str], *, timeout: float | None,
@@ -1626,9 +1645,9 @@ class GraphitiBackend:
             case IdentityCaller.QUEUE_WORKER:
                 raise ValueError(
                     'bounded_identity_locks refuses caller queue_worker: the durable-queue '
-                    'worker holds identity_lock(group_id, timeout=None) at its one call site '
-                    '(MemoryService._execute_graphiti_write), and γ of '
-                    'plans/fm-cross-process-identity-exclusion-prd.md bounds its host-wide wait'
+                    'worker holds identity_lock(group_id, timeout=None, defer_foreign_after=...) '
+                    'at its one call site (MemoryService._execute_graphiti_write), where '
+                    'defer_foreign_after bounds its host-wide wait'
                 )
             case _:
                 raise ValueError(

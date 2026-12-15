@@ -219,9 +219,10 @@ def install_identity_mocks(
         ``GraphitiBackend._identity_lock_for`` returns it, so a test can probe
         ``mock_graphiti._identity_lock_for(gid).locked()``.
       - ``identity_lock``, ``identity_lock_held``, ``identity_locks``,
-        ``bounded_identity_locks`` and ``foreign_hold``: the REAL GraphitiBackend methods bound over
-        that registry and the current test's hold namespace, so the mock
-        serializes, refuses re-entry and times out exactly as production does.
+        ``bounded_identity_locks``, ``foreign_hold`` and ``identity_holder``: the
+        REAL GraphitiBackend methods bound over that registry and the current
+        test's hold namespace, so the mock serializes, refuses re-entry and
+        times out exactly as production does.
       - ``config``: *config* when given, so the double shares its service's
         config as production does (pass ``svc.config`` when a test tunes
         ``identity_lock.*``); otherwise the schema-default identity-lock bounds.
@@ -250,6 +251,7 @@ def install_identity_mocks(
     )
     mock_graphiti.identity_locks = functools.partial(GraphitiBackend.identity_locks, mock_graphiti)
     mock_graphiti.foreign_hold = functools.partial(GraphitiBackend.foreign_hold, mock_graphiti)
+    mock_graphiti.identity_holder = functools.partial(GraphitiBackend.identity_holder, mock_graphiti)
     mock_graphiti.bounded_identity_locks = functools.partial(
         GraphitiBackend.bounded_identity_locks, mock_graphiti,
     )

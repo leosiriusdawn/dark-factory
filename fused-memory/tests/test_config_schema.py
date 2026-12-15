@@ -2459,6 +2459,30 @@ class TestQueueConfigAttemptBudgetCap:
         assert cfg.queue.write_timeout_max_seconds == QueueConfig().write_timeout_max_seconds
 
 
+class TestQueueConfigForeignHoldBounds:
+    """Task 13036 (PRD γ, D5): how often the queue re-checks a group another
+    process holds, and when a deferral that long raises one alarm."""
+
+    _LEAVES = ('foreign_hold_poll_seconds', 'foreign_hold_alarm_seconds')
+
+    def test_defaults_are_one_second_and_half_an_hour(self):
+        cfg = QueueConfig()
+        assert cfg.foreign_hold_poll_seconds == 1.0
+        assert cfg.foreign_hold_alarm_seconds == 1800.0
+
+    @pytest.mark.parametrize('value', [0, -1])
+    @pytest.mark.parametrize('leaf', _LEAVES)
+    def test_a_non_positive_bound_is_rejected_naming_the_leaf(self, leaf, value):
+        with pytest.raises(ValidationError, match=leaf):
+            QueueConfig(**{leaf: value})
+
+    @pytest.mark.parametrize('leaf', _LEAVES)
+    def test_the_bounds_are_restart_only(self, leaf):
+        from fused_memory.config.reload import RELOADABLE_FIELDS
+
+        assert f'queue.{leaf}' not in RELOADABLE_FIELDS
+
+
 class TestSummaryRebuildConfigDefaults:
     """Task 1958: SummaryRebuildConfig is the scheduled staleness backstop
     (fix (b), follow-up to task 1949's best-effort post-ingestion refresh).

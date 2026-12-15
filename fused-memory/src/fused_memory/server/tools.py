@@ -8672,6 +8672,12 @@ def create_mcp_server(
           cannot keep up (``halted: False`` — remedy capacity, task 3049).
           2920's number alone could not separate them, and the ambiguity cost
           two days of mis-triage.
+        * ``foreign_hold`` (``project_id``-scoped calls) is
+          ``{pid, state, since}`` while the queue worker defers that group
+          because another process holds its identity lock, and None
+          otherwise; the unscoped call carries ``foreign_holds``, that record
+          keyed by group (``{}`` when none). ``state`` is the holder's /proc
+          state: ``T`` is a stopped holder, to be resumed or killed.
 
         Args:
             project_id: Scope counts to a specific project (optional). When

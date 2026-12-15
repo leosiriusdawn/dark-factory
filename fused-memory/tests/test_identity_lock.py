@@ -1,14 +1,16 @@
-"""GraphitiBackend.identity_lock / identity_lock_held / identity_locks (tasks 9194, 13035).
+"""GraphitiBackend.identity_lock / identity_lock_held / identity_locks (tasks 9194, 13035, 13036).
 
 The public hold over GraphitiBackend's in-process lock registry and the
 host-wide identity hold behind it: re-entry refusal, child-task inheritance,
 bounded waits and the busy holder, canonical keys, sorted multi-group
-acquisition, the hold's namespace and foreign_hold.
+acquisition, the hold's namespace, foreign_hold, identity_holder and the queue
+worker's foreign-hold deferral.
 
 Every lock case runs on the virtual clock and contends in-process only, so a
 bounded wait expires only while the loop is idle and never under host load.
-The one child process here holds a name for foreign_hold to see, and waits on
-nothing; cross-process contention is in test_identity_lock_cross_process.py.
+The child processes here hold a name for foreign_hold and identity_holder to
+see, and wait on nothing; cross-process contention is in
+test_identity_lock_cross_process.py.
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 from fused_memory.backends import identity_lock
 from fused_memory.backends.graphiti_client import GraphitiBackend, IdentityCaller
 from fused_memory.backends.identity_holds import (
+    Holder,
     default_namespace,
     find_holder,
     hold_name,
@@ -36,6 +39,7 @@ from fused_memory.backends.identity_holds import (
     try_hold,
 )
 from fused_memory.backends.identity_lock import (
+    ForeignHoldDeferred,
     IdentityLockBusy,
     IdentityLockOrder,
     IdentityLockReentry,
@@ -685,6 +689,116 @@ class TestForeignHold:
 
         with holding(hold_name(default_namespace(), 'know_live')):
             assert backend.foreign_hold(asked_as) is True
+
+    @pytest.mark.medium
+    def test_the_holder_of_another_processs_hold_is_named(self, mock_config, make_backend):
+        backend = make_backend(mock_config)
+
+        with holding(hold_name(default_namespace(), 'know_live')) as child:
+            holder = backend.identity_holder('know-live')
+
+        assert isinstance(holder, Holder)
+        assert holder.pid == child.pid
+        assert isinstance(holder.state, str) and holder.state
+
+    def test_a_free_group_has_no_holder(self, mock_config, make_backend):
+        backend = make_backend(mock_config)
+
+        assert backend.identity_holder('g1') is None
+
+
+class TestForeignHoldDeferral:
+    """identity_lock(..., defer_foreign_after=w): the durable-queue worker's bound on
+    the host-wide half only (task 13036, PRD γ D3).  Another process's hold that
+    outlasts w raises ForeignHoldDeferred; an in-process wait stays unbounded."""
+
+    @virtual_clock_test
+    async def test_a_foreign_hold_past_the_window_defers_and_holds_nothing(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        loop = asyncio.get_running_loop()
+        elsewhere = try_hold(hold_name(default_namespace(), 'g'))
+        assert elsewhere is not None
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            started = loop.time()
+            with pytest.raises(ForeignHoldDeferred) as exc_info:
+                async with backend.identity_lock('g', timeout=None, defer_foreign_after=1.0):
+                    pass
+            elapsed = loop.time() - started
+            assert backend.identity_lock_held('g') is False
+            elsewhere.release()
+            assert await _busy_for_another_task(backend, 'g') is False
+
+        deferred = exc_info.value
+        assert deferred.group_id == 'g'
+        assert deferred.window_s == 1.0
+        assert elapsed == pytest.approx(1.0)
+        assert "'g'" in str(deferred)
+
+    @virtual_clock_test
+    async def test_a_foreign_hold_released_inside_the_window_lets_the_body_run(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        loop = asyncio.get_running_loop()
+        elsewhere = try_hold(hold_name(default_namespace(), 'g'))
+        assert elsewhere is not None
+        loop.call_later(0.5, elsewhere.release)
+        ran = False
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g', timeout=None, defer_foreign_after=1.0):
+                ran = True
+
+        assert ran is True
+
+    @virtual_clock_test
+    async def test_an_in_process_wait_outlasting_the_window_is_not_deferred(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        loop = asyncio.get_running_loop()
+
+        async def take() -> float:
+            async with backend.identity_lock('g', timeout=None, defer_foreign_after=1.0):
+                return loop.time()
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            started = loop.time()
+            async with identity_lock_held_by_another_task(backend, 'g'):
+                waiter = asyncio.create_task(take())
+                await asyncio.sleep(3.0)
+            acquired_at = await waiter
+
+        assert acquired_at - started >= 3.0
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('bad_window', [0, -1, True, 'x'])
+    async def test_a_window_that_is_not_none_or_a_positive_number_is_refused(
+        self, mock_config, make_backend, bad_window,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with pytest.raises(ValueError, match='defer_foreign_after') as exc_info:
+                async with backend.identity_lock('g', timeout=None, defer_foreign_after=bad_window):
+                    pass
+            assert backend.identity_lock_held('g') is False
+            assert await _busy_for_another_task(backend, 'g') is False
+
+        assert repr(bad_window) in str(exc_info.value)
+        _assert_free_host_wide('g')
+
+    @virtual_clock_test
+    async def test_the_empty_group_has_no_host_wide_name_to_hold_or_name(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        assert backend.foreign_hold('') is False
+        assert backend.identity_holder('') is None
 
 
 _FOREIGN_WAIT_PREFIX = 'identity_hold_foreign_wait: '
