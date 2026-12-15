@@ -4882,66 +4882,21 @@ class SpeculativeMergeWorker:
     # attributes so tests can monkeypatch them (mirrors MAX_*/WARN_STREAK).
     CONTENDED_LEASE_STREAK_STALE_FACTOR: float = 4.0
     CONTENDED_LEASE_STREAK_STALE_FLOOR_SECS: float = 60.0
-    # MQ-invariants iota (task 1994): grace window (seconds, wall-clock mtime)
-    # before an unregistered on-disk `_merge-*` worktree is flagged by
-    # worktree_ledger_violations().  Tactical default sits strictly between
-    # the shipped cold merge-verify budget
-    # (merge_verify_cold_command_timeout_secs = 7200 s, defaults.yaml) — so a
-    # legitimately slow cold-shadow/drift-check worktree never trips a false
-    # alarm — and the reaper's INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS
-    # (10800 s) — so a genuine leak is always caught well before the reaper
-    # would otherwise silently absorb it.  Kept as a class attribute so tests
-    # can monkeypatch (e.g. worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = 100.0)
-    # for fast, deterministic coverage.  Mirrors the MAX_*/
-    # VERIFY_ABANDON_POLL_SECS monkeypatch convention above.
-    RESOURCE_AUDIT_WORKTREE_GRACE_SECS: float = 9000.0
-    # task 3018: minimum age before the PERIODIC (steady-state) reap sweep
-    # DESTROYS an unregistered `_merge-*` worktree — deliberately larger than
-    # the RESOURCE_AUDIT_WORKTREE_GRACE_SECS DETECTION threshold above.
-    #
-    # Detection and destruction answer different questions and want different
-    # answers: "old enough to be worth REPORTING" is deliberately eager, while
-    # "old enough that destroying it cannot interrupt live work" must be
-    # conservative.  Promoting the reap from a startup-only sweep to a
-    # steady-state one would otherwise have silently re-purposed the detection
-    # grace as a destruction deadline.  A tree between the two thresholds is
-    # still flagged by worktree_ledger_violations on every heartbeat — it is
-    # simply not destroyed yet (detect-early / destroy-late).
-    #
-    # The value is DERIVED, not picked: merge_verify_cold_command_timeout_secs
-    # (7200 s, defaults.yaml) is a PER-COMMAND budget, and a cold merge verify
-    # runs >= 2 command phases (scoped verify + unscoped typechecks) plus
-    # worktree creation and venv/dep seeding — so the total-lifetime ceiling of
-    # a legitimately slow cold verify is >= 2 x 7200 = 14400 s.  21600 s clears
-    # that with headroom while staying below the 8h fleet-redeploy window, so
-    # an in-run leak is still reclaimed rather than deferred to the next
-    # restart (which was the whole point of the periodic sweep).  Note this is
-    # why INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS (10800 s) was NOT reused here:
-    # 10800 < 14400, so it would not actually clear the cold-verify ceiling.
-    #
-    # This is DEFENSE-IN-DEPTH, not the primary protection.  A live throwaway
-    # verify worktree now holds `merge_verify_lease(lane_dir=wt)` for the
-    # duration of its verify (merge_lane/shadow.py::_run_cold_shadow_verify /
-    # merge_lane/liveness.py::drift_check_lane), so remove_merge_worktree_guarded returns
-    # 'skipped_lease_held' and skips it regardless of age.  This floor covers
-    # any live-but-unleased tree on a path not yet enumerated.  Kept as a class
-    # attribute so tests can monkeypatch it small, matching the
-    # RESOURCE_AUDIT_*/MAX_* convention above.
-    PERIODIC_REAP_MIN_AGE_SECS: float = 21600.0
     # task 3622: number of periodic reaper SWEEPS (a COUNT, not seconds) of
-    # slack added on top of PERIODIC_REAP_MIN_AGE_SECS to derive the
+    # slack added on top of LaneTimingBudgets.periodic_reap_min_age_secs to
+    # derive the
     # ESCALATION age floor — see _resource_audit_escalation_age_secs().
     #
     # A leaked worktree between the DETECTION floor
-    # (RESOURCE_AUDIT_WORKTREE_GRACE_SECS) and the DESTRUCTION floor
-    # (PERIODIC_REAP_MIN_AGE_SECS) is a condition the periodic sweep
+    # (LaneTimingBudgets.worktree_grace_secs) and the DESTRUCTION floor
+    # (LaneTimingBudgets.periodic_reap_min_age_secs) is a condition the periodic sweep
     # (_maybe_reap_orphaned_merge_worktrees) is already SCHEDULED to clear, so
     # paging a human about it reports work that is about to happen anyway.
     # Escalation therefore waits until that scheduled remediation has
     # demonstrably FAILED, which is what this sweep count buys.
     #
     # The count is DERIVED, not picked.  The periodic sweep destroys any
-    # unowned `_merge-*` past PERIODIC_REAP_MIN_AGE_SECS on its NEXT firing,
+    # unowned `_merge-*` past periodic_reap_min_age_secs on its NEXT firing,
     # and it fires at most once per self._reap_interval_s — so ONE interval is
     # the guaranteed-opportunity bound (the tree is certain to have been
     # offered to the reaper at least once).  The SECOND interval covers
@@ -4995,8 +4950,7 @@ class SpeculativeMergeWorker:
     # a genuine leak trips well within a handful of heartbeat intervals.
     # Kept as a class attribute so tests can monkeypatch (e.g.
     # worker.RESOURCE_AUDIT_ESCALATION_STREAK = 1) for fast, deterministic
-    # coverage. Mirrors the RESOURCE_AUDIT_WORKTREE_GRACE_SECS/MAX_*
-    # monkeypatch convention above.
+    # coverage. Mirrors the MAX_* monkeypatch convention above.
     RESOURCE_AUDIT_ESCALATION_STREAK: int = 3
     # task 3203: floor on the resource-audit log cadence, in heartbeat polls.
     # _check_resource_audit's report line is coalesced by an
@@ -8187,7 +8141,7 @@ class SpeculativeMergeWorker:
         :attr:`_owned_merge_worktrees` (this worker's liveness ledger; see
         its declaration for the full scope note) is a candidate leak, but is
         only flagged once its mtime age exceeds
-        :attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS`.  The grace window is the
+        :attr:`LaneTimingBudgets.worktree_grace_secs`.  The grace window is the
         exemption mechanism for short-lived UNREGISTERED ``_merge-<uuid>``
         worktrees created by cold-shadow verify and drift-check (cleaned up
         in their caller's ``finally``, never registered) and for ordinary
@@ -8195,7 +8149,7 @@ class SpeculativeMergeWorker:
         it outlives the window.
 
         Each violation string carries its RECLAIM DISPOSITION (task 3622):
-        below :attr:`PERIODIC_REAP_MIN_AGE_SECS` the tree is annotated as
+        below :attr:`LaneTimingBudgets.periodic_reap_min_age_secs` the tree is annotated as
         scheduled for automatic reclaim by
         :meth:`_maybe_reap_orphaned_merge_worktrees` (and names the age at
         which that comes due); at or above it, as overdue.  Since detection
@@ -8223,7 +8177,7 @@ class SpeculativeMergeWorker:
 
         The
         disposition is computed against
-        :attr:`PERIODIC_REAP_MIN_AGE_SECS`, NOT against the resolved
+        :attr:`LaneTimingBudgets.periodic_reap_min_age_secs`, NOT against the resolved
         *grace_secs* floor, so a raised-floor caller cannot misreport an
         in-window tree as overdue.  The leading text is unchanged.
 
@@ -8236,9 +8190,9 @@ class SpeculativeMergeWorker:
         ``time.time()``.
 
         *grace_secs* (task 3622) overrides the age floor for this call only;
-        ``None`` inherits :attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS`.  Mirrors
+        ``None`` inherits :attr:`LaneTimingBudgets.worktree_grace_secs`.  Mirrors
         :meth:`reap_orphaned_merge_worktrees`'s ``min_age_secs`` idiom — same
-        module, same "None means inherit the class default" semantics — so
+        module, same "None means inherit the lane timing" semantics — so
         detection and remediation expose the identical override shape.
         Raising the floor narrows WHICH leaks are reported and changes
         nothing else: every other exclusion (ownership, ``_merge-`` prefix,
@@ -8266,7 +8220,7 @@ class SpeculativeMergeWorker:
             grace = (
                 grace_secs
                 if grace_secs is not None
-                else self.RESOURCE_AUDIT_WORKTREE_GRACE_SECS
+                else self._timing.worktree_grace_secs
             )
             owned = {p.resolve() for p in self._owned_merge_worktrees}
             with os.scandir(base) as it:
@@ -8291,7 +8245,7 @@ class SpeculativeMergeWorker:
                     # above — `grace` may have been raised by a *grace_secs*
                     # caller, which would misreport an in-window tree as
                     # overdue.
-                    reap_age = self.PERIODIC_REAP_MIN_AGE_SECS
+                    reap_age = self._timing.periodic_reap_min_age_secs
                     disposition = (
                         f' — reclaim overdue: already past the periodic '
                         f'reaper\'s {reap_age:.0f}s destruction floor and '
@@ -8347,17 +8301,17 @@ class SpeculativeMergeWorker:
         in :attr:`_owned_merge_worktrees`.  A candidate is only removed (via
         :meth:`GitOps.cleanup_merge_worktree`) once its mtime age exceeds
         *min_age_secs*, which defaults to
-        :attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS` — the same grace window
+        :attr:`LaneTimingBudgets.worktree_grace_secs` — the same grace window
         :meth:`worktree_ledger_violations` uses — so a worktree from a
         just-started concurrent merge (register-after-create race) is never
         touched.
 
         DETECT-EARLY / DESTROY-LATE (task 3018).  *min_age_secs* exists so the
         periodic steady-state caller can destroy at a STRICTLY LARGER floor
-        (:attr:`PERIODIC_REAP_MIN_AGE_SECS`) than the audit detects at.
+        (:attr:`LaneTimingBudgets.periodic_reap_min_age_secs`) than the audit detects at.
         Detection is deliberately unchanged: :meth:`worktree_ledger_violations`
         and :meth:`_check_resource_audit` keep flagging at
-        :attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS` and stay observation-only
+        :attr:`LaneTimingBudgets.worktree_grace_secs` and stay observation-only
         (PRD design decision 4), so a tree between the two thresholds is still
         reported on every heartbeat — it is simply not destroyed yet.  Only
         this remediation pass destroys.  Leaving *min_age_secs* as ``None``
@@ -8384,7 +8338,7 @@ class SpeculativeMergeWorker:
 
         *now* is injectable for deterministic tests; defaults to
         ``time.time()``.  *min_age_secs* overrides the destruction floor;
-        defaults to :attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS`.
+        defaults to :attr:`LaneTimingBudgets.worktree_grace_secs`.
 
         Returns ``{'readopted': [...], 'reaped': [...]}`` — string paths of
         every worktree re-adopted / removed this sweep.  Returns
@@ -8418,7 +8372,7 @@ class SpeculativeMergeWorker:
         grace = (
             min_age_secs
             if min_age_secs is not None
-            else self.RESOURCE_AUDIT_WORKTREE_GRACE_SECS
+            else self._timing.worktree_grace_secs
         )
         # Computed AFTER re-adoption so the reap scan below skips paths just
         # re-adopted above (re-adoption is exempt from the grace gate).
@@ -8484,7 +8438,7 @@ class SpeculativeMergeWorker:
         owned/lease-held ones, but it was previously invoked only once at
         worker construction/recovery time (see
         ``Harness._reap_orphaned_merge_worktrees``). A leak that first
-        crosses :attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS` mid-run therefore
+        crosses :attr:`LaneTimingBudgets.worktree_grace_secs` mid-run therefore
         sat unreaped until the next orchestrator restart — up to the fleet's
         8h redeploy window — even though the observation-only resource audit
         (:meth:`_check_resource_audit` / :meth:`worktree_ledger_violations`)
@@ -8506,13 +8460,13 @@ class SpeculativeMergeWorker:
         change to the audit's mutation-free contract.
 
         DESTROYS AT A STRICTLY LARGER FLOOR THAN THE AUDIT DETECTS AT.  Passes
-        ``min_age_secs=`` :attr:`PERIODIC_REAP_MIN_AGE_SECS` rather than
-        inheriting :attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS`, so promoting
+        ``min_age_secs=`` :attr:`LaneTimingBudgets.periodic_reap_min_age_secs` rather than
+        inheriting :attr:`LaneTimingBudgets.worktree_grace_secs`, so promoting
         this sweep to steady state does not silently re-purpose a *detection*
         threshold as a *destruction* deadline.  The audit keeps flagging a
         tree in the band on every heartbeat; only this pass destroys, and only
-        past the larger floor (see :attr:`PERIODIC_REAP_MIN_AGE_SECS` for the
-        derivation).  That floor is defense-in-depth behind the primary
+        past the larger floor (derived in
+        ``orchestrator/verify_budget.py::derive_lane_timing``).  That floor is defense-in-depth behind the primary
         protection: a live throwaway verify worktree holds
         ``merge_verify_lease(lane_dir=wt)`` across its verify
         (``merge_lane/shadow.py::_run_cold_shadow_verify`` /
@@ -8532,14 +8486,14 @@ class SpeculativeMergeWorker:
         otherwise reap it out from under recovery. Each subsequent call is a
         no-op until at least ``_reap_interval_s`` seconds have elapsed since
         the last sweep. This bounds a leak's on-disk lifetime to roughly
-        ``PERIODIC_REAP_MIN_AGE_SECS + _reap_interval_s`` after startup
+        ``periodic_reap_min_age_secs + _reap_interval_s`` after startup
         settles, instead of up to the next restart.
         """
         if now - self._last_reap_at < self._reap_interval_s:
             return
         self._last_reap_at = now
         await self.reap_orphaned_merge_worktrees(
-            now=now, min_age_secs=self.PERIODIC_REAP_MIN_AGE_SECS,
+            now=now, min_age_secs=self._timing.periodic_reap_min_age_secs,
         )
 
     def _verify_base_divergence_at_dispatch(
@@ -9629,17 +9583,18 @@ class SpeculativeMergeWorker:
     def _resource_audit_escalation_age_secs(self) -> float:
         """Age past which a leaked worktree is genuinely escalation-worthy (task 3622).
 
-        The DETECTION floor (:attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS`,
-        9000 s) answers "old enough to be worth REPORTING"; the DESTRUCTION
-        floor (:attr:`PERIODIC_REAP_MIN_AGE_SECS`, 21600 s) answers "old
+        The DETECTION floor (:attr:`LaneTimingBudgets.worktree_grace_secs`,
+        9000 s by default) answers "old enough to be worth REPORTING"; the
+        DESTRUCTION floor (:attr:`LaneTimingBudgets.periodic_reap_min_age_secs`,
+        18000 s by default) answers "old
         enough that destroying it cannot interrupt live work".  Neither
         answers "old enough that nobody is going to clean this up" — which is
         the only question an L1 page to a human should turn on.  This method
         answers that third question.
 
-        Returns ``PERIODIC_REAP_MIN_AGE_SECS +
+        Returns ``periodic_reap_min_age_secs +
         RESOURCE_AUDIT_REAP_GRACE_SWEEPS * self._reap_interval_s`` (defaults:
-        21600 + 2 x 300 = 22200 s).  Below it, the periodic sweep
+        18000 + 2 x 300 = 18600 s).  Below it, the periodic sweep
         (:meth:`_maybe_reap_orphaned_merge_worktrees`) is still SCHEDULED to
         destroy the tree, so the condition is self-healing and not yet a
         human's problem.  At or above it the reaper has demonstrably had at
@@ -9651,9 +9606,8 @@ class SpeculativeMergeWorker:
 
         A METHOD, not a class constant, because ``_reap_interval_s`` is an
         INSTANCE attribute set in ``__init__``: a class-level constant could
-        neither see a per-instance reap interval nor stay coherent with the
-        many tests that monkeypatch :attr:`PERIODIC_REAP_MIN_AGE_SECS`
-        per-instance.  Recomputed on every call for the same reason — it
+        see neither a per-instance reap interval nor the instance's
+        :class:`LaneTimingBudgets`.  Recomputed on every call for the same reason — it
         never caches a stale interval.
 
         Consumed only by :meth:`_check_resource_audit`'s escalation
@@ -9662,7 +9616,7 @@ class SpeculativeMergeWorker:
         floor, so the leak census stays truthful throughout the band.
         """
         return (
-            self.PERIODIC_REAP_MIN_AGE_SECS
+            self._timing.periodic_reap_min_age_secs
             + self.RESOURCE_AUDIT_REAP_GRACE_SWEEPS * self._reap_interval_s
         )
 
@@ -9725,7 +9679,7 @@ class SpeculativeMergeWorker:
         DETECTION AND ESCALATION USE DIFFERENT AGE FLOORS (task 3622).
         Detection, the report log, the streak, and
         ``snapshot()['resource_audit']`` all fire at
-        :attr:`RESOURCE_AUDIT_WORKTREE_GRACE_SECS`, so the leak census stays
+        :attr:`LaneTimingBudgets.worktree_grace_secs`, so the leak census stays
         truthful and immediate.  The ESCALATION, however, re-asks the
         worktree question at the higher
         :meth:`_resource_audit_escalation_age_secs` floor: a leaked worktree
@@ -16423,7 +16377,7 @@ part of what is elided — the substitution puts it back verbatim, so the
 swallowed the grace figure too, silently contradicting
 :func:`_resource_audit_fingerprint`'s documented contract and coalescing away
 a mid-episode change to
-:attr:`SpeculativeMergeWorker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS` — the
+:attr:`LaneTimingBudgets.worktree_grace_secs` — the
 operator would never have seen that the detection floor moved
 (reviewer_comprehensive amendment; pinned by
 ``TestResourceAuditFingerprint``'s grace case).
@@ -16449,14 +16403,14 @@ def _resource_audit_fingerprint(violations: Sequence[str]) -> tuple[str, ...]:
     EVERYTHING ELSE IS DELIBERATELY KEPT:
 
       * the reclaim DISPOSITION suffix — a tree crossing
-        :attr:`SpeculativeMergeWorker.PERIODIC_REAP_MIN_AGE_SECS` flips from
+        :attr:`LaneTimingBudgets.periodic_reap_min_age_secs` flips from
         "scheduled for automatic reclaim" to "reclaim overdue".  That is a
         genuine state transition (the reaper was supposed to have destroyed
         it and did not) and must force an immediate full-detail re-log rather
         than being swallowed mid-backoff.
       * the ``grace`` FIGURE — stable for a given caller, so keeping it costs
-        nothing in steady state, while a deployment or hot reload that moves
-        :attr:`SpeculativeMergeWorker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS`
+        nothing in steady state, while a deployment that moves
+        :attr:`LaneTimingBudgets.worktree_grace_secs`
         SHOULD re-log at once: the detection floor moving mid-episode is
         precisely the kind of change an operator reading a coalesced line
         must not have hidden from them.  ``TestResourceAuditFingerprint``'s
@@ -16552,7 +16506,7 @@ def _alarm_resource_audit(
         + '\n'.join(f'- {v}' for v in violations)
         + '\n\n'
         'AUTOMATIC RECLAIM HAS ALREADY FAILED HERE (task 3622). Any worktree '
-        'named above has outlived PERIODIC_REAP_MIN_AGE_SECS plus at least '
+        'named above has outlived LaneTimingBudgets.periodic_reap_min_age_secs plus at least '
         'RESOURCE_AUDIT_REAP_GRACE_SWEEPS periodic reaper sweeps, so '
         '_maybe_reap_orphaned_merge_worktrees has already had multiple '
         'SCHEDULED opportunities to destroy it and the tree is still on disk '

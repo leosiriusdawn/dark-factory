@@ -1052,7 +1052,7 @@ def _assert_two_way_quiescent(
       (c) ``worktree_ledger_violations() == []`` — I6, the on-disk
           ``_merge-*`` worktree ledger.  Silent when not ``_running`` (guarded
           above), and additionally exempts trees younger than
-          ``RESOURCE_AUDIT_WORKTREE_GRACE_SECS`` by design.
+          ``LaneTimingBudgets.worktree_grace_secs`` by design.
       (d) the request-liveness ledger is empty AFTER sweeping resolved
           entries.  Resolution is detected PASSIVELY — RequestLedger has no
           on-resolve hook, so a resolved request stays armed until
