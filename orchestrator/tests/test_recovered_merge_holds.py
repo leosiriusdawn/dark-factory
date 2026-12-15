@@ -988,3 +988,89 @@ class TestRow35TwoRecoveredHoldersOfOneKey:
         assert incomplete['task_id'] == other
         assert incomplete['data']['cause'] == HoldShortfall.CONTESTED
         assert scheduler.attempts.current(other) is None
+
+
+def _working(scheduler: Scheduler, tid: str = _TID):
+    """*tid*'s live attempt, asserted WORKING."""
+    attempt = scheduler.attempts.current(tid)
+    assert attempt is not None
+    assert scheduler.attempts.state(attempt) is AttemptState.WORKING
+    return attempt
+
+
+@pytest.mark.asyncio
+class TestAStampOwnedHoldIsAWorkingAttempt:
+    """The 10216 seam (plans/start-on-queued-work-prd.md 5.8): a stamp-owned hold is a WORKING attempt.
+
+    The task is owed a start, not a merge: its rejoin stamp keeps its keys, so
+    the count reads it as a writer, whatever the switch says.
+    """
+
+    @pytest.mark.parametrize('closed_first', [True, False], ids=['closed-then-handed', 'handed-then-closed'])
+    async def test_hand_to_stamp_makes_the_hold_a_working_attempt(
+        self, schedulers: Schedulers, tmp_path: Path, closed_first: bool,
+    ) -> None:
+        scene = _scene(schedulers, tmp_path)
+        holds, request = await _restored(scene)
+        recovered = scene.scheduler.attempts.current(_TID)
+        assert recovered is not None
+        assert scene.scheduler.attempts.state(recovered) is AttemptState.SEALED
+
+        if closed_first:
+            scene.scheduler.merge_request_closed(_TID)
+        holds.hand_to_stamp(_TID, request.request_id, _stamp(request.request_id))
+        if not closed_first:
+            scene.scheduler.merge_request_closed(_TID)
+
+        stamp_attempt = _working(scene.scheduler)
+        assert stamp_attempt != recovered
+        assert scene.scheduler.attempts.state(recovered) is AttemptState.ENDED
+
+    async def test_a_stamp_restored_at_startup_is_a_working_attempt(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        scene = _scene(schedulers, tmp_path, status='pending')
+
+        await _holds(scene).restore_from_stamps([(_TID, _stamp())])
+
+        _working(scene.scheduler)
+
+    @pytest.mark.real_dispatch_row_refresh
+    async def test_a_refused_claim_leaves_the_stamp_hold_a_working_attempt(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        claim, stamp = await _stamp_owned_claim_scene(schedulers, tmp_path)
+        claim.session.failing = {'get_task'}
+
+        await _refused_claim(claim)
+
+        assert claim.holds.stamp_owned(_TID) == stamp
+        assert _restored_kind(claim.scene.scheduler) is RestoredHoldKind.WAITING_FOR_START
+        _working(claim.scene.scheduler)
+
+    @pytest.mark.real_dispatch_row_refresh
+    async def test_a_confirmed_start_ends_the_stamps_attempt_for_a_claim(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        claim, _stamp_ = await _stamp_owned_claim_scene(schedulers, tmp_path)
+        stamp_attempt = _working(claim.scene.scheduler)
+        claim.scene.scheduler.finish_startup()
+
+        assignment = await claim.scene.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == _TID
+        claimed = _working(claim.scene.scheduler)
+        assert claimed != stamp_attempt
+        assert claim.scene.scheduler.attempts.state(stamp_attempt) is AttemptState.ENDED
+
+    @pytest.mark.parametrize('switch', [True, False], ids=['switch-on', 'switch-off'])
+    async def test_the_stamp_holder_is_a_writer_to_another_requester(
+        self, schedulers: Schedulers, tmp_path: Path, switch: bool,
+    ) -> None:
+        scene = _scene(schedulers, tmp_path, status='pending')
+        scene.harness.config.early_start.enabled = switch
+        await _holds(scene).restore_from_stamps([(_TID, _stamp(files=list(_ROW35_FILES)))])
+        [key] = _keys(scene.harness, _ROW35_FILES)
+
+        keys = list(_keys(scene.harness, _ROW35_FILES, 'P'))
+        assert scene.scheduler.lock_table.blockers('P', keys) == [Blocker(key, _TID, BlockerKind.HELD)]
