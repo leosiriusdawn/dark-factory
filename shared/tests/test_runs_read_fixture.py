@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -39,7 +39,7 @@ def test_an_empty_call_creates_the_five_tables_and_missing_parents(tmp_path):
         row["name"]
         for row in _rows(db, "SELECT name FROM sqlite_master WHERE type = 'table'")
     }
-    assert _TABLES <= names
+    assert names >= _TABLES
 
 
 def test_rows_round_trip(tmp_path):
@@ -82,7 +82,7 @@ def test_event_timestamps_default_to_distinct_ascending_aware_utc(tmp_path):
     parsed = [datetime.fromisoformat(s) for s in stamps]
     assert len(set(stamps)) == 3
     assert parsed == sorted(parsed)
-    assert all(p.utcoffset() is not None and p.utcoffset().total_seconds() == 0 for p in parsed)
+    assert all(p.utcoffset() == timedelta(0) for p in parsed)
 
 
 def test_event_run_id_defaults(tmp_path):

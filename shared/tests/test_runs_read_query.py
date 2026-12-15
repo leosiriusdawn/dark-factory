@@ -400,7 +400,8 @@ def test_a_table_name_that_is_not_an_identifier_is_refused_naming_it(bad):
 def test_requires_columns_is_frozen_against_the_callers_dict():
     columns = {"c"}
     requirements = {"t": columns}
-    query = RunsQuery(sql="SELECT 1", params=(), decode=list, requires_columns=requirements)
+    # A set where a frozenset is declared: the constructor freezes what it is handed.
+    query = RunsQuery(sql="SELECT 1", params=(), decode=list, requires_columns=requirements)  # type: ignore[arg-type]
 
     requirements["u"] = {"d"}
     columns.add("e")
