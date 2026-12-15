@@ -364,7 +364,7 @@ class SpawnBudget(NamedTuple):
 # asyncio.  pytest-timeout then ended the worker AT THIS MARKER, which is why no
 # widening could close it.  The scene now runs with the probe switched off
 # (`escalate_preexisting_main_break=False` in `_make_config`), and conftest's
-# `_drain_leaked_tasks` delivers the first cancel before any loop closes.
+# `_drain_leaked_tasks` fails any test that leaks a task, draining it first.
 # Why the `+++ Timeout +++` banner's absence from a log proved nothing, and
 # what now reaches the log instead: test_whole_tree_scan_timeout_guard.py::
 # TestTimeoutConstants.

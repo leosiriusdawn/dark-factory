@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import _async_mock_orphans
+import _leaked_task_drain
 import pytest
 import pytest_asyncio
 from _agent_cli_guard import assert_no_agent_cli_spawns, install_agent_cli_guard
@@ -132,26 +133,29 @@ _async_mock_orphans.track_async_mock_coroutines()
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _drain_leaked_tasks(_no_unexpected_exit_contract_violation):
-    """Cancel every task a test left pending, then wait, before its loop closes.
+async def _drain_leaked_tasks(monkeypatch, _no_unexpected_exit_contract_violation):
+    """Fail this test if it leaves a task on its event loop, draining every such task first.
 
-    A task cancelled between spawning a subprocess and connecting its pipes
-    survives ONE cancel: asyncio then awaits a transport exit that an
-    unconnected pipe can never signal. pytest-asyncio's ``Runner.close``
-    delivers exactly one, and hung on it. This cancel is the first of the two
-    such a task needs, and the bounded wait lets it land before ``Runner.close``
-    throws the second. Pinned end to end by test_leaked_task_drain.py.
-    Requesting ``_no_unexpected_exit_contract_violation`` keeps that guard
-    tearing down AFTER this drain, so a leaked run() that exits while being
-    cancelled is judged against the test that leaked it.
+    Task 5741; mechanism and bound in ``_leaked_task_drain.py``
+    (``CANCEL_ROUND_SECS``). The drain re-cancels each round and, as a last
+    resort, closes the coroutine of a task that ignores every cancel, so
+    ``asyncio.runners._cancel_all_tasks`` never meets a leak and cannot hang.
+
+    Unlike the ``_reap_leaked_*`` fixtures, which silently clean up KNOWN leak
+    classes and never fail a test, this backstop names whatever they leave:
+    ``_drain_*`` fixtures fail the test, ``_reap_*`` fixtures never do.
+
+    It must tear down LAST of the async fixtures, so a task an inner fixture
+    leaks in its own teardown is still seen: both reapers request it, and it is
+    the first async fixture set up. Requesting ``monkeypatch`` keeps a test's
+    patches live while leaked tasks run their cancel handlers. Requesting
+    ``_no_unexpected_exit_contract_violation`` keeps that guard tearing down
+    AFTER this drain, so a leaked run() that exits while being cancelled is
+    judged against the test that leaked it. Pinned end to end, the
+    inner-fixture case included, by test_leaked_task_drain.py.
     """
     yield
-    own = asyncio.current_task()
-    pending = [t for t in asyncio.all_tasks() if t is not own and not t.done()]
-    for task in pending:
-        task.cancel()
-    if pending:
-        await asyncio.wait(pending, timeout=5.0)
+    await _leaked_task_drain.fail_on_leaked_tasks()
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -163,11 +167,12 @@ async def _reap_leaked_merge_workers(_drain_leaked_tasks):
     subprocess work. The graceful ``worker.stop()`` (sets ``_running=False`` +
     sends sentinels + bounded drain) lets each loop FINISH its in-flight
     subprocess and exit cleanly; the abrupt cancel that loop teardown would
-    apply instead can wedge. Requesting ``_drain_leaked_tasks`` keeps that net
-    tearing down AFTER this one even if fixture names change. There are 100+
-    ``create_task(worker.run())`` sites with inline-only cleanup, so per-test
-    ``try/finally`` is not tractable. Best-effort and bounded: it never fails a
-    test and is a cheap no-op for tests that leak nothing.
+    apply instead can wedge. Requesting ``_drain_leaked_tasks`` keeps that
+    failing backstop tearing down AFTER this one even if fixture names change.
+    There are 100+ ``create_task(worker.run())`` sites with inline-only
+    cleanup, so per-test ``try/finally`` is not tractable. Best-effort and
+    bounded: it never fails a test and is a cheap no-op for tests that leak
+    nothing. Whatever it leaves on the loop, ``_drain_leaked_tasks`` fails loudly.
 
     Works for sync and async tests alike: pytest-asyncio (strict mode) provides a
     loop for this async fixture even under a sync test, where ``all_tasks()`` is
@@ -197,7 +202,7 @@ async def _reap_leaked_merge_workers(_drain_leaked_tasks):
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _reap_leaked_aiosqlite_connections():
+async def _reap_leaked_aiosqlite_connections(_drain_leaked_tasks):
     """Close any leaked aiosqlite connection before the per-test event loop closes.
 
     Task 2413 — fix for the scheduler-test xdist flake. ``aiosqlite.Connection``
@@ -228,7 +233,8 @@ async def _reap_leaked_aiosqlite_connections():
     never touch a closed loop. Best-effort and bounded (see
     ``reap_leaked_aiosqlite_connections`` in ``_orch_helpers.py``): it never
     fails a test and is a cheap no-op for the (vast majority of) tests that
-    leak no connection.
+    leak no connection. Requesting ``_drain_leaked_tasks`` tears that failing
+    backstop down after this; whatever this leaves on the loop, it fails loudly.
 
     ASSUMPTION: every aiosqlite connection in this suite is function-scoped
     (verified at task-2413 authorship time — no test uses a

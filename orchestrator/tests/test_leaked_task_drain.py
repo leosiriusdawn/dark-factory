@@ -113,7 +113,8 @@ def test_without_the_drain_the_leak_hangs_loop_teardown_until_killed(tmp_path: P
 def test_with_the_drain_every_leak_shape_fails_and_the_session_still_finishes(
     probe_run: subprocess.CompletedProcess[str],
 ) -> None:
-    tally = '1 passed, 1 skipped, 4 errors' if shutil.which('sleep') is None else '1 passed, 5 errors'
+    # pytest counts a test whose call passed and whose teardown erred as both.
+    tally = '5 passed, 1 skipped, 4 errors' if shutil.which('sleep') is None else '6 passed, 5 errors'
     assert '+ Timeout +' not in probe_run.stdout, _tails(probe_run)
     assert probe_run.returncode == 1, _tails(probe_run)
     assert tally in probe_run.stdout, _tails(probe_run)
