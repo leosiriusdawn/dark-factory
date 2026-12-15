@@ -605,7 +605,7 @@ def shape_merge_queue(
     absolute project_root path, surfaced as ``active_spark`` per label.
 
     ``halt_status`` (optional) is keyed by project label and carries
-    ``{wired, halted, owner_esc_id, offline}`` per orchestrator. Missing
+    ``{wired, halted, owner_esc_id, admission_halt, offline}`` per orchestrator. Missing
     projects fall back to ``{offline: True}`` so the UI can render an Offline
     pill on every panel.
     """

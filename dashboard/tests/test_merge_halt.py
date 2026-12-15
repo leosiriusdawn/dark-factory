@@ -97,6 +97,29 @@ class TestGetMergeHaltStatus:
         assert result['proj8105']['halted'] is True
         assert result['proj8105']['owner_esc_id'] == 'esc-7'
 
+    async def test_an_admission_halt_is_carried_through(self):
+        """The restart drain's admission halt reaches the dashboard wire (task 6451);
+        an orchestrator on older code, which sends none, reads as None."""
+        from dashboard.data.merge_halt import get_merge_halt_status
+        admission = {
+            'reason': 'fleet restart drain requested_ts=1',
+            'holder': 'restart sweep pid 7',
+            'since_ts': 1.5,
+        }
+        handler = _PerPortHandler({
+            8100: {
+                'wired': True, 'halted': True, 'lane_halted': False,
+                'owner_esc_id': None, 'admission_halt': admission,
+            },
+            8105: {'wired': True, 'halted': False, 'owner_esc_id': None},
+        })
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await get_merge_halt_status(client, _urls(8100, 8105))
+        assert result['proj8100']['halted'] is True
+        assert result['proj8100']['admission_halt'] == admission
+        assert result['proj8105']['admission_halt'] is None
+
     async def test_connect_error_yields_offline_entry(self):
         from dashboard.data.merge_halt import get_merge_halt_status
         handler = _PerPortHandler(

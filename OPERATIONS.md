@@ -1862,7 +1862,7 @@ session:
 | `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included; its `count: 0` is attributable to the query, and it answers for this server's queue only |
 | `mcp__escalation__get_merge_queue` | Live merge-queue snapshot: in-flight/queued items, conflict graph, frozen verify prefix |
 | `mcp__escalation__merge_status` | One merge request's state, by `request_id` / `task_id` / `branch` |
-| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted, and by which escalation |
+| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`) |
 | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection (what a task is doing *right now*) |
 | `mcp__fused-memory__get_tasks` / `get_task` | Full task tree, or one task's full record |
 | `mcp__fused-memory__get_statuses` | Compact `{id: status}` map — cheap when you only need status, not full records |
@@ -5029,6 +5029,13 @@ its own wait.
   `verifies_in_flight` (task, host, kind, start and deadline per verify).
 - `get_merge_queue` shows the halt under `restart_drain`
   (`admission_halted`, `admission_halt_reason`, `verifies_in_flight`).
+- `get_merge_halt_status` reports a drain as `halted: true` with
+  `lane_halted: false` and `admission_halt` set to `{holder, since_ts,
+  reason}` (task 6451). `holder` names the sweep's pid, the unit and the
+  invocation it targets; `since_ts` (epoch seconds) is when admission stopped,
+  kept while the heartbeat re-asserts the halt. `unhalt_merge_queue` names the
+  admission halt in its answer and never lifts it: the next heartbeat pass
+  would re-assert it. It lifts only as described below.
 - One `fleet_drain` event is emitted per honoured request, with outcome
   `drained` (nothing was in flight at restart), `verifies_killed` (SIGTERM
   arrived with verifies still in flight) or `abandoned` (the request went away
@@ -5040,8 +5047,10 @@ the request file is alive and the request is younger than
 `orchestrator_restart_lease_max_age_secs` (4 h). Once the sweep dies, the next
 pass lifts the halt within about 15 s — unless the dead sweep's pid has been
 reused by another process, which reads as alive and keeps the halt until the
-age bound. If `restart_drain.admission_halted` stays true while no sweep is
-running (`--report`'s `FLEET-LEASE:` line shows none, and no
+age bound. If `restart_drain.admission_halted` stays true (equally,
+`get_merge_halt_status` keeps reporting a non-null `admission_halt`, whose
+`holder` names the sweep pid and whose `since_ts` says how long it has held)
+while no sweep is running (`--report`'s `FLEET-LEASE:` line shows none, and no
 `restart-all-orchestrators.sh` process exists), remove
 `data/fleet/<unit>.drain.json`: the next pass resumes admission. The
 `--report` MERGE-IDLE columns are unchanged: the watchdog classifies without a

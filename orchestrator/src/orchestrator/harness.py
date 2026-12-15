@@ -413,6 +413,7 @@ if TYPE_CHECKING:
     from escalation.models import Escalation
     from shared.uuid_prefix_guard import PrefixResolver
 
+    from orchestrator.merge_lane.halt import AdmissionHalt
     from orchestrator.merge_lane.worker import (
         BreakerTrip,
         SpeculativeMergeWorker,
@@ -1604,6 +1605,29 @@ def _repend_while_paused_note(task_id: str, pause_reason: str) -> str:
     return (
         f'{REPEND_WHILE_PAUSED_MARKER} task {task_id} is pending, but dispatch is '
         f'paused ({pause_reason}); it waits until a human resumes the scheduler.'
+    )
+
+
+def _admission_halt_wire(admission: AdmissionHalt | None) -> dict[str, str | float | None] | None:
+    """*admission* as ``{reason, holder, since_ts}``, or None (task 6451)."""
+    return None if admission is None else admission.to_wire()
+
+
+def _no_lane_halt_reason(admission: AdmissionHalt | None) -> str:
+    """Why ``force_unhalt_merge_queue`` lifts nothing when no lane halt holds (task 6451).
+
+    An admission halt is named, never lifted: the restart drain re-asserts it
+    on every heartbeat pass, so only its holder withdrawing it ends it.
+    """
+    if admission is None:
+        return 'queue not halted'
+    holder = admission.holder or 'an unattributed holder'
+    return (
+        f'no lane halt to lift, but merge admission is halted by {holder} '
+        f'(since_ts={admission.since_ts}, reason: {admission.reason}). unhalt_merge_queue '
+        'does not lift an admission halt: it lifts when its holder withdraws it. For the '
+        'restart drain that is when the drain request is removed, its sweep exits, or the '
+        'request ages out; see OPERATIONS.md §"Reading a drain".'
     )
 
 
@@ -19289,13 +19313,24 @@ class Harness:
             self._flag_repend_while_paused(task_id, escalation.id)
 
     def get_merge_halt_status(self) -> dict[str, Any]:
-        """Inspect the merge queue's halt state for operator tooling."""
-        if self._merge_worker is None:
+        """Inspect the merge queue's halt state for operator tooling.
+
+        Unwired: ``{'wired': False}``. Wired, five keys (task 6451):
+        ``halted`` is true while either halt holds new merges, the lane halt
+        or the restart drain's admission halt; ``lane_halted`` is the lane
+        halt alone, the one :meth:`force_unhalt_merge_queue` lifts;
+        ``owner_esc_id`` is the escalation owning the lane halt, or None;
+        ``admission_halt`` is ``{reason, holder, since_ts}``, or None.
+        """
+        worker = self._merge_worker
+        if worker is None:
             return {'wired': False}
         return {
             'wired': True,
-            'halted': self._merge_worker.is_wip_halted,
-            'owner_esc_id': self._merge_worker.halt_owner_esc_id,
+            'halted': worker.holds_new_merges,
+            'lane_halted': worker.is_wip_halted,
+            'owner_esc_id': worker.halt_owner_esc_id,
+            'admission_halt': _admission_halt_wire(worker.admission_halt),
         }
 
     def task_runtime_snapshot(self) -> list[TaskRuntimeState]:
@@ -19315,11 +19350,23 @@ class Harness:
         Refuses to act if the halt has an active owning escalation — operators
         must use ``resolve_issue(owner_esc_id)`` on those, since the legitimate
         unhalt path (``Harness._on_escalation_resolved``) is intact.
+
+        It lifts the lane halt only. The restart drain's admission halt is
+        named, never lifted (task 6451): every answer given while a merge
+        worker is wired carries ``admission_halt``, so a caller sees a drain
+        still holding after the lane halt is lifted, and with only an
+        admission halt in force ``reason`` names its holder, start and reason
+        instead of 'queue not halted'.
         """
         if self._merge_worker is None:
             return {'unhalted': False, 'error': 'merge worker not initialised'}
+        admission = self._merge_worker.admission_halt
+        admission_wire = _admission_halt_wire(admission)
         if not self._merge_worker.is_wip_halted:
-            return {'unhalted': False, 'reason': 'queue not halted'}
+            return {
+                'unhalted': False, 'reason': _no_lane_halt_reason(admission),
+                'admission_halt': admission_wire,
+            }
         owner = self._merge_worker.halt_owner_esc_id
         if owner is not None and self._escalation_queue is not None:
             try:
@@ -19334,13 +19381,17 @@ class Harness:
                         f'use resolve_issue({owner!r}, ...) instead'
                     ),
                     'owner_esc_id': owner,
+                    'admission_halt': admission_wire,
                 }
         self._merge_worker.unhalt_wip()
         logger.warning(
             'Force-unhalted merge queue (prior_owner=%s, reason=%r)',
             owner, reason,
         )
-        return {'unhalted': True, 'prior_owner': owner, 'reason': reason}
+        return {
+            'unhalted': True, 'prior_owner': owner, 'reason': reason,
+            'admission_halt': admission_wire,
+        }
 
     def halt_merge_queue(self, reason: str) -> dict[str, Any]:
         """Operator-initiated merge-queue halt (backs the halt_merge_queue tool).
