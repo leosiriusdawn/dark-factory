@@ -4,7 +4,10 @@ Covers:
 - GraphitiBackend._scan_duplicate_entity_names — dup-NODE alarm (B5)
 - GraphitiBackend._repair_duplicate_edge_uuids — dup-uuid-EDGE repair (B6)
 - GraphitiBackend._run_startup_identity_scan — per-graph orchestrator
-- GraphitiBackend.run_startup_maintenance() wiring, and initialize() running none of it
+
+run_startup_maintenance()'s order and failure tolerance, and initialize()
+running none of it, are observed at the graph seam in
+tests/test_server_only_startup_maintenance.py.
 
 An idempotent startup identity-integrity pass, run per registered graph
 by run_startup_maintenance(), which only the server calls (PRD ε). Two
@@ -32,7 +35,6 @@ from _fm_helpers import (
     extract_params,
 )
 from _graph_access_fake import FakeGraphAccess
-from _offline_graphiti import connect_offline
 from falkordb.asyncio import FalkorDB
 from redis.exceptions import ResponseError
 
@@ -324,106 +326,6 @@ class TestRunStartupIdentityScan:
         foreign.query.assert_not_awaited()
         assert registered.ro_query.await_count >= 1
         assert stats['graphs_scanned'] == 1
-
-
-# ---------------------------------------------------------------------------
-# PRD ε (plans/fm-cross-process-identity-exclusion-prd.md R3): initialize()
-# runs no maintenance; run_startup_maintenance(), the server's alone, runs both
-# ---------------------------------------------------------------------------
-
-
-def _offline_backend(
-    mock_config, monkeypatch,
-) -> tuple[GraphitiBackend, AsyncMock, AsyncMock]:
-    """A backend whose initialize() connects offline: no FalkorDB, no LLM, no Responses preflight.
-
-    The pattern of
-    test_openai_responses_preflight.py::TestGraphitiBackendInitializePreflightWiring:
-    connect_offline, a Graphiti double, and an empty openai api_key.  Both
-    maintenance blocks are AsyncMocks on the instance, returned as
-    (backend, sweep, scan) so the tests drive and assert on the mocks
-    through their own type.
-    """
-    import fused_memory.backends.graphiti_client as graphiti_client_module
-
-    mock_config.llm.providers.openai.api_key = ''
-    connect_offline(monkeypatch)
-    monkeypatch.setattr(
-        graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
-    )
-    backend = GraphitiBackend(mock_config)
-    sweep = AsyncMock()
-    scan = AsyncMock(return_value={})
-    backend.provision_registered_graphs = sweep
-    backend._run_startup_identity_scan = scan
-    return backend, sweep, scan
-
-
-class TestInitializeRunsNoMaintenance:
-    """initialize() wires the driver and clients and writes nothing to the graph."""
-
-    @pytest.mark.asyncio
-    async def test_initialize_awaits_neither_the_sweep_nor_the_scan(
-        self, mock_config, monkeypatch,
-    ):
-        backend, sweep, scan = _offline_backend(mock_config, monkeypatch)
-
-        await backend.initialize()
-
-        sweep.assert_not_awaited()
-        scan.assert_not_awaited()
-        assert backend.client is not None
-        assert backend._driver is not None
-
-
-class TestRunStartupMaintenance:
-    """run_startup_maintenance(): the provisioning sweep, then the identity scan, each failure-tolerant.
-
-    Neither is a startup gate: a failure in either is logged and never
-    raised, and a sweep failure does not skip the scan.
-    """
-
-    @pytest.mark.asyncio
-    async def test_awaits_the_sweep_then_the_scan(self, mock_config, monkeypatch):
-        backend, sweep, scan = _offline_backend(mock_config, monkeypatch)
-        order: list[str] = []
-        sweep.side_effect = lambda: order.append('sweep')
-        scan.side_effect = lambda: order.append('scan') or {}
-        await backend.initialize()
-
-        await backend.run_startup_maintenance()
-
-        assert order == ['sweep', 'scan']
-
-    @pytest.mark.asyncio
-    async def test_a_sweep_failure_still_runs_the_scan_and_does_not_raise(
-        self, mock_config, monkeypatch,
-    ):
-        backend, sweep, scan = _offline_backend(mock_config, monkeypatch)
-        sweep.side_effect = RuntimeError('boom')
-        await backend.initialize()
-
-        await backend.run_startup_maintenance()  # must not raise
-
-        sweep.assert_awaited_once_with()
-        scan.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_a_scan_failure_does_not_raise(self, mock_config, monkeypatch):
-        backend, _sweep, scan = _offline_backend(mock_config, monkeypatch)
-        scan.side_effect = RuntimeError('boom')
-        await backend.initialize()
-
-        await backend.run_startup_maintenance()  # must not raise
-
-        scan.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_refuses_before_initialize(self, mock_config):
-        backend = GraphitiBackend(mock_config)
-
-        with pytest.raises(RuntimeError, match='initialize'):
-            await backend.run_startup_maintenance()
 
 
 # ---------------------------------------------------------------------------
