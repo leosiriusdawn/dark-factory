@@ -36,6 +36,7 @@ from shared.project_layout import (
     CheckoutRootError,
     default_project_root,
     escalation_queue_dir,
+    offline_lane_dir,
     orchestrator_data_dir,
     park_eviction_requests_db,
     runs_db,
@@ -58,6 +59,7 @@ from orchestrator.evals.reviewer_trial.__main__ import cli as reviewer_trial_cli
 from orchestrator.flake_ledger import ledger_db_path
 from orchestrator.harness import Harness, _acquire_project_lock
 from orchestrator.mcp import markup_sink
+from orchestrator.offline_lane_records import records_root
 from orchestrator.verify_host_roster_file import ROSTER_FILE_ENV
 
 pytestmark = pytest.mark.medium
@@ -297,6 +299,11 @@ class TestHarnessDataFilesLiveInTheLayoutDir:
 @pytest.mark.usefixtures('relocated_layout')
 def test_the_flake_ledger_lives_in_the_layout_runs_db(tmp_path):
     assert ledger_db_path(tmp_path) == runs_db(tmp_path)
+
+
+@pytest.mark.usefixtures('relocated_layout')
+def test_the_offline_lane_records_live_in_the_layout_dir(tmp_path):
+    assert records_root(tmp_path) == offline_lane_dir(tmp_path)
 
 
 @pytest.mark.usefixtures('relocated_layout')

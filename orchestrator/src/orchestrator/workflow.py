@@ -60,7 +60,7 @@ from shared.dependency_ref import DependencyRef
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
-from shared.project_layout import verify_outcomes_db
+from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.python_env import without_python_env_selection
 from shared.quality_series.rows import CharterClass
@@ -12163,7 +12163,7 @@ class TaskWorkflow:
                         task_files=self._task_files,
                         attempt_id=verify_attempt + 1,
                         task_id=self.task_id,
-                        archive_root=self.config.project_root / 'data' / 'verify-logs',
+                        archive_root=verify_logs_dir(self.config.project_root),
                         force_workspace=self._train is not None,
                         role='task',
                         event_store=self.event_store,

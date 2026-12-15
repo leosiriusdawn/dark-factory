@@ -52,6 +52,8 @@ from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
 from _scene_git import gitops_task_branch
 from _verify_result_doubles import fake_verify_result, real_verify_result
+from shared import project_layout
+from shared.project_layout import verify_logs_dir
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
@@ -13840,14 +13842,15 @@ class TestRunPostMergeVerify:
         call_kwargs = git_ops.prune_stale_merge_worktrees.await_args.kwargs
         assert call_kwargs['keep'] == {merge_wt}
 
-    async def test_local_path_archive_root_wired(self, tmp_path: Path) -> None:
-        """(task 1768 step-7 RED) On the local path, the inline LocalRunner is built with
-        archive_root == req.config.project_root / 'data' / 'verify-logs'.
+    async def test_local_path_archive_root_wired(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """On the local path the scoped verify archives under the layout's verify_logs_dir.
 
-        Fails today because the inline LocalRunner construction at merge_queue.py:788
-        passes no archive_root (→ default None), so run_scoped_verification receives
-        archive_root=None.
+        The store is relocated first, so a path spelled anywhere but
+        shared.project_layout fails here.
         """
+        monkeypatch.setattr(project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
         from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         git_ops = self._make_git_ops()
@@ -13856,7 +13859,7 @@ class TestRunPostMergeVerify:
         req.config.project_root = tmp_path
         merge_wt = MagicMock()
 
-        expected_archive_root = tmp_path / 'data' / 'verify-logs'
+        expected_archive_root = verify_logs_dir(tmp_path)
 
         verifier = _AnswerListVerifier(answers=[passes(summary='ok')])
         result = await run_post_merge_verify(
