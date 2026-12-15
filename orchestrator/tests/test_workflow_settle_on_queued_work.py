@@ -15,13 +15,15 @@ from pathlib import Path
 import pytest
 from _dispatch_base_scene import is_ancestor
 from _queued_work_rig import pending
-from _queued_work_settle_rig import AgentCall, BoundaryScene, boundary_scene
+from _queued_work_settle_rig import PAUSED_REPLAY_BRIEF, AgentCall, BoundaryScene, boundary_scene
 from _stacked_repo import commit_files, git, ledger_of
 from _workflow_helpers import submit_blocking_l0
 from escalation.models import Escalation
 
+from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import StackRecordState
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.scheduler import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
@@ -431,3 +433,80 @@ class TestRow28TheWayBackToTheDebugLoop:
                 'Verification attempts exhausted' in esc.summary for esc in scene.escalations.get_by_task('N')
             ), scene.escalations.get_by_task('N')
             assert _requests_of(scene, 'N') == []
+
+
+def _merger_calls(scene: BoundaryScene, task_id: str) -> list[AgentCall]:
+    return [call for call in scene.agents.calls if call.task_id == task_id and call.role == 'merger']
+
+
+class TestRows26And27TheMergeConflictAgentAtTheSettle:
+    """Rows 26 and 27: N's own commit conflicts with what S landed; the merger resolves the paused replay in place, or declines."""
+
+    async def test_the_merger_resolves_the_paused_replay_and_n_verifies_submits_and_lands(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            scene.agents.resolutions['N'] = _text(l1='s', l9='x', l10='n')
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            verifies = scene.verify.count('N')
+
+            await scene.land_changed('S', {'f.py': _text(l1='s', l10='x')}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            [merger] = _merger_calls(scene, 'N')
+            assert merger.cwd == scene.git_ops.worktree_base / 'N'
+            assert merger.rebasing, 'the merger works inside the paused replay'
+            assert merger.prompt.startswith(PAUSED_REPLAY_BRIEF), merger.prompt
+            assert 'f.py' in merger.prompt
+            assert scene.verify.count('N') == verifies + 1
+            assert await _on_main(scene, 'f.py') == _text(l1='s', l9='x', l10='n')
+            [settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'N']
+            assert settled['conflict_resolved'] is True
+            [n_request] = _requests_of(scene, 'N')
+            assert n_request.submitted_by_settle is True
+
+    @pytest.mark.mocks_dry_run_unblock
+    async def test_a_declined_merger_blocks_n_naming_the_paths_with_its_branch_and_record_as_before(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            n_tip = await scene.tip('N')
+            record = await ledger_of(scene.git_ops).read('task/N')
+
+            await scene.land_changed('S', {'f.py': _text(l1='s', l10='x')}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
+            [merger] = _merger_calls(scene, 'N')
+            assert merger.rebasing and merger.prompt.startswith(PAUSED_REPLAY_BRIEF), merger
+            filed = [esc for esc in scene.escalations.get_by_task('N') if 'f.py' in f'{esc.summary} {esc.detail}']
+            assert filed, scene.escalations.get_by_task('N')
+            assert await scene.tip('N') == n_tip
+            assert await ledger_of(scene.git_ops).read('task/N') == record
+            assert _requests_of(scene, 'N') == []
+
+
+class TestThePausedReplayBrief:
+    """The brief the merger gets at the settle: resolve in place, stage, and nothing else."""
+
+    async def test_it_names_the_paths_and_onto_and_forbids_a_merge_a_whole_branch_rebase_and_an_abort(
+        self, tmp_path: Path,
+    ) -> None:
+        briefing = BriefingAssembler(OrchestratorConfig(project_root=tmp_path))
+
+        prompt = await briefing.build_paused_replay_prompt(('a.py', 'b/c.py'), 'abc123', 'Task: do it')
+
+        for text in ('a.py', 'b/c.py', 'abc123', 'Task: do it', 'submit_merge_disposition', 'git add'):
+            assert text in prompt, text
+        for forbidden in ('git merge', 'git rebase --abort', 'whole branch'):
+            assert forbidden in prompt, f'the brief names what it forbids: {forbidden}'

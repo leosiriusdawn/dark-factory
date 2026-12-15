@@ -54,7 +54,7 @@ from orchestrator.dispatch_base import MergerDisposition
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.lock_table import EdgeKind
-from orchestrator.mcp.verdict_tools import _submit_review_verdict
+from orchestrator.mcp.verdict_tools import _submit_merge_disposition, _submit_review_verdict
 from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import InFlightMergeRegistry
@@ -362,7 +362,7 @@ class ScriptedAgents:
         if role.startswith('reviewer'):
             return self._review(role, cwd, str(kwargs.get('session_id') or 'sid'))
         if role == 'merger':
-            return await self._merge(task_id, cwd)
+            return await self._merge(task_id, cwd, str(kwargs.get('session_id') or 'sid'))
         return AgentResult(success=True, output='OK')
 
     def _plan(self, task_id: str, cwd: Path) -> AgentResult:
@@ -390,15 +390,18 @@ class ScriptedAgents:
         _submit_review_verdict(agent_side_artifacts(cwd), role, session_id, role, 'PASS', [], review['summary'])
         return AgentResult(success=True, output=json.dumps(review), structured_output=review, cost_usd=0.1)
 
-    async def _merge(self, task_id: str, cwd: Path) -> AgentResult:
+    async def _merge(self, task_id: str, cwd: Path, session_id: str) -> AgentResult:
         resolution = self.resolutions.get(task_id)
+        artifacts = agent_side_artifacts(cwd)
         if resolution is None:
+            _submit_merge_disposition(artifacts, 'merger', session_id, True, 'the scripted merger declines')
             return AgentResult(success=True, output='Declined', cost_usd=0.1)
         conflicted = [line for line in (await git(cwd, 'diff', '--name-only', '--diff-filter=U')).splitlines() if line]
         for path in conflicted:
             (cwd / path).write_text(resolution)
         if conflicted:
             await git(cwd, 'add', '--', *conflicted)
+        _submit_merge_disposition(artifacts, 'merger', session_id, False, '')
         return AgentResult(success=True, output='Resolved', cost_usd=0.1)
 
 
@@ -558,6 +561,14 @@ class BoundaryScene:
             await asyncio.sleep(0.02)
 
 
+#: How the boundary scene's paused-replay brief starts, so a test can tell which builder briefed the merger.
+PAUSED_REPLAY_BRIEF = 'BRIEF FOR A PAUSED REPLAY'
+
+
+async def _paused_replay_brief(conflicted_paths: Iterable[str], onto: str, task_intent: str) -> str:
+    return f'{PAUSED_REPLAY_BRIEF}: {", ".join(conflicted_paths)} onto {onto}'
+
+
 #: Every prompt the workflow builds through the harness's briefing, whose assembler the launch rig patches out.
 _PROMPT_BUILDERS = (
     'build_amender_prompt', 'build_completion_judge_prompt', 'build_context_complete_reviewer_prompt',
@@ -588,6 +599,7 @@ async def boundary_scene(
     launch.escalations.set_resolve_callback(launch.harness._on_escalation_resolved)
     for build in _PROMPT_BUILDERS:
         setattr(launch.harness.briefing, build, AsyncMock(return_value='Do the task.'))
+    launch.harness.briefing.build_paused_replay_prompt = AsyncMock(side_effect=_paused_replay_brief)
     requests: list[MergeRequest] = []
     queue = launch.harness._merge_queue
     put = queue.put_nowait
@@ -616,6 +628,7 @@ __all__ = [
     'N',
     'N_BRANCH',
     'N_FILE',
+    'PAUSED_REPLAY_BRIEF',
     'ScriptedAgents',
     'ScriptedMerger',
     'ScriptedTaskVerify',
