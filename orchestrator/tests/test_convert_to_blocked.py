@@ -458,6 +458,18 @@ class TestConvertToBlockedEnforceFlag:
 
         assert OrchestratorConfig().convert_to_blocked_enforce is True
 
+    def test_a_project_yaml_false_selects_log_mode(
+        self, monkeypatch, tmp_path,
+    ) -> None:
+        """An operator's yaml ``false`` still overrides the True default."""
+        from orchestrator.config import OrchestratorConfig
+
+        project_yaml = tmp_path / 'project.yaml'
+        project_yaml.write_text('convert_to_blocked_enforce: false\n')
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(project_yaml))
+
+        assert OrchestratorConfig().convert_to_blocked_enforce is False
+
 
 @pytest.mark.asyncio
 class TestConvertToBlockedApplierLogMode:
