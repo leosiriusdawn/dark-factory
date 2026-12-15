@@ -899,3 +899,17 @@ def test_the_unreachable_l1_names_the_probe_of_the_held_remote_runner(scene: _Sc
     [l1] = scene.open_l1s()
     assert f'SSH target: {_SSH_TARGET}\n' in l1.detail
     assert f'Health probe: {shlex.join(runner.health_probe.argv)}\n' in l1.detail
+
+
+@pytest.mark.asyncio
+async def test_the_gate_reaper_l1_names_the_ssh_target_of_the_held_remote_runner(
+    scene: _Scene,
+) -> None:
+    _over_a_remote_runner(scene)
+
+    await scene.sweep()
+    for _ in range(2):
+        await scene.sweep(advance=HostQuarantine.GATE_REAP_INTERVAL_SECS)
+
+    [alarm] = scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending')
+    assert f'SSH target: {_SSH_TARGET}\n' in alarm.detail
