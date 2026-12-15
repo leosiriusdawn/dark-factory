@@ -14071,8 +14071,8 @@ class TestSeedWarmLaneTakesLaneLock:
 # exercised by TestSeedWarmLaneTakesLaneLock above: both of its tests
 # release the externally-held lock after ~0.3s, well inside the real 30s
 # bound, so they only ever prove the block-then-succeed path. This closes
-# that gap by monkeypatching the wait down to a small value and holding the
-# lock past it, forcing the timeout branch itself.
+# that gap by passing a small lock_wait_secs and holding the lock past it,
+# forcing the timeout branch itself.
 # ---------------------------------------------------------------------------
 
 
@@ -14081,7 +14081,7 @@ class TestSeedWarmLaneLockTimeout:
     """Pins the bounded-wait timeout path (task 2599 amendment).
 
     ``_seed_warm_lane``'s outer ``<lane_dir>.lock`` flock -x is acquired
-    with ``-w _SEED_WARM_LANE_LOCK_WAIT_SECS -E _SEED_WARM_LANE_LOCK_TIMEOUT_RC``
+    with ``-w <lock_wait_secs> -E _SEED_WARM_LANE_LOCK_TIMEOUT_RC``
     (see its "Bounded wait, not unbounded" docstring note), not a plain
     unbounded wait, so a live-but-wedged holder must fail closed with
     rc=124 once the bound elapses rather than stalling the
@@ -14092,16 +14092,8 @@ class TestSeedWarmLaneLockTimeout:
     """
 
     async def test_lock_held_past_bound_returns_124_and_skips_script(
-        self, git_ops: GitOps, git_repo: Path, monkeypatch, caplog,
+        self, git_ops: GitOps, git_repo: Path, caplog,
     ):
-        from orchestrator import git_ops as git_ops_mod
-
-        # Shrink the bound from the real 30s so the test doesn't have to
-        # wait that long — _SEED_WARM_LANE_LOCK_WAIT_SECS is a plain module
-        # constant with no env override (by design — see its docstring), so
-        # monkeypatching the module attribute is the only way to shorten it.
-        monkeypatch.setattr(git_ops_mod, '_SEED_WARM_LANE_LOCK_WAIT_SECS', 0.5)
-
         lane = git_repo / '_lane-0'
         scripts_dir = lane / 'scripts'
         scripts_dir.mkdir(parents=True)
@@ -14113,15 +14105,16 @@ class TestSeedWarmLaneLockTimeout:
         script.chmod(0o755)
 
         # Hold <lane_dir>.lock from the test process for LONGER than the
-        # monkeypatched 0.5s bound, so the outer flock -w must genuinely
-        # time out rather than eventually acquire it.
+        # 0.5s bound, so the outer flock -w must genuinely time out rather
+        # than eventually acquire it.
         lock_path = Path(f'{lane}.lock')
         lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
                 rc = await asyncio.wait_for(
-                    git_ops._seed_warm_lane(lane, '--fresh-checkout'), 10,
+                    git_ops._seed_warm_lane(lane, '--fresh-checkout', lock_wait_secs=0.5),
+                    10,
                 )
 
             assert rc == 124, (
@@ -14142,6 +14135,10 @@ class TestSeedWarmLaneLockTimeout:
             assert timeout_warnings, (
                 'a lock-wait timeout must log its own fail-closed WARNING, '
                 'distinct from the generic non-zero-rc warning branch'
+            )
+            assert all('0.5' in message for message in timeout_warnings), (
+                'the timeout WARNING must report the wait actually used '
+                f'(lock_wait_secs=0.5), not the module default; got {timeout_warnings!r}'
             )
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)

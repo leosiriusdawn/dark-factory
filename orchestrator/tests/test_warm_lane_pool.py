@@ -192,6 +192,62 @@ class TestTryAcquireExclude:
         assert await pool.try_acquire() == pool.lane_paths()[0]
 
 
+@pytest.mark.asyncio
+class TestHasFreeLane:
+    """has_free_lane(exclude) answers whether try_acquire(exclude) would draw a lane."""
+
+    async def test_a_fresh_pool_has_a_free_lane(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 2, name_prefix='_spec-')
+
+        assert pool.has_free_lane()
+
+    async def test_a_pool_with_every_lane_assigned_has_none(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 2, name_prefix='_spec-')
+        for _ in pool.lane_paths():
+            await pool.try_acquire()
+
+        assert not pool.has_free_lane()
+
+    async def test_free_lanes_that_are_all_excluded_do_not_count(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+        lane0, lane1, _ = pool.lane_paths()
+        await pool.try_acquire(exclude=[lane0, lane1])
+
+        assert not pool.has_free_lane(exclude=[lane0, lane1])
+
+    async def test_a_free_lane_outside_exclude_counts(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+        lane0, lane1, _ = pool.lane_paths()
+
+        assert pool.has_free_lane(exclude=[lane0, lane1])
+
+    async def test_it_changes_no_lane_state(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+        lanes = pool.lane_paths()
+        await pool.try_acquire()
+        before = [pool.state(lane) for lane in lanes]
+
+        pool.has_free_lane()
+        pool.has_free_lane(exclude=lanes[1:])
+
+        assert [pool.state(lane) for lane in lanes] == before
+
+    @pytest.mark.parametrize('excluded', [0, 1, 2, 3])
+    @pytest.mark.parametrize('last_lane_assigned', [False, True])
+    async def test_it_agrees_with_try_acquire(
+        self, tmp_path: Path, excluded: int, last_lane_assigned: bool,
+    ):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+        lanes = pool.lane_paths()
+        if last_lane_assigned:
+            await pool.try_acquire(exclude=lanes[:-1])
+        exclude = lanes[:excluded]
+
+        answer = pool.has_free_lane(exclude=exclude)
+
+        assert answer == (await pool.try_acquire(exclude=exclude) is not None)
+
+
 # ---------------------------------------------------------------------------
 # release
 # ---------------------------------------------------------------------------
