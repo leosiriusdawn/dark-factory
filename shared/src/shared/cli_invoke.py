@@ -53,6 +53,7 @@ from shared.watchdog_bounds import (
     WatchdogKill,
     render_kill_stderr,
     require_non_negative_bound,
+    require_startup_extension_covers_grace,
 )
 
 # VllmBridge depends on aiohttp, which is not installed in every consumer
@@ -687,6 +688,20 @@ def count_transcript_turns(
     if records is None:
         return None
     return _assistant_turn_count(records)
+
+
+def startup_complete_for_session(config_dir: Path, session_id: str) -> bool | None:
+    """Has the CLI finished starting up for *session_id*, whether or not turn 1 has landed?
+
+    SESSION-TRANSCRIPT-MATERIALIZED (``docs/startup-completion-artifact-matrix.md`` §4):
+    True once the transcript holds any record, False while it holds none, and
+    None when it cannot be located or read. A truncated file parses to ``[]``,
+    so it answers False, not None.
+    """
+    records = read_transcript_records(config_dir, session_id)
+    if records is None:
+        return None
+    return len(records) >= 1
 
 
 def _assistant_turn_count(records: list[dict]) -> int:
@@ -2461,6 +2476,10 @@ class TranscriptWatch:
     and a transcript re-read. ``None`` selects the flat kill of the process
     group that every other backend gets. So ``TranscriptWatch()``, with no
     session to read, is how a caller asks for the claude kill on its own.
+
+    ``server_error_startup_grace_secs`` is opt-in: set, it replaces
+    ``startup_grace_secs`` as the pre-turn-1 bound once the transcript proves
+    startup completed (C5); None keeps today's behaviour.
     """
 
     session_id: str | None = None
@@ -2468,11 +2487,26 @@ class TranscriptWatch:
     startup_grace_secs: float = 120.0
     working_idle_secs: float | None = None
     absolute_cap_secs: float | None = None
+    server_error_startup_grace_secs: float | None = None
 
     def __post_init__(self) -> None:
         require_non_negative_bound('TranscriptWatch.startup_grace_secs', self.startup_grace_secs)
         require_non_negative_bound('TranscriptWatch.working_idle_secs', self.working_idle_secs)
         require_non_negative_bound('TranscriptWatch.absolute_cap_secs', self.absolute_cap_secs)
+        require_non_negative_bound(
+            'TranscriptWatch.server_error_startup_grace_secs', self.server_error_startup_grace_secs
+        )
+        require_startup_extension_covers_grace(
+            'TranscriptWatch',
+            startup_grace_secs=self.startup_grace_secs,
+            server_error_startup_grace_secs=self.server_error_startup_grace_secs,
+        )
+
+    def startup_bound(self, *, startup_complete: bool | None) -> tuple[KillRegime, float]:
+        """The pre-turn-1 kill bound in force, given the startup-completion verdict."""
+        if startup_complete is True and self.server_error_startup_grace_secs is not None:
+            return KillRegime.SERVER_ERROR_STARTUP_GRACE, self.server_error_startup_grace_secs
+        return KillRegime.STARTUP_GRACE, self.startup_grace_secs
 
 
 class CliRunner(Protocol):
