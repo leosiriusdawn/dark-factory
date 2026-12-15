@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1439,19 +1440,43 @@ async def test_a_large_family_is_capped_in_the_refusal_but_never_in_the_map(
         assert _only_entry(await stack.read(child)).action == 'keep', child
 
 
+def _leave_the_retired_setting_in_the_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv('CANCEL_CHILDREN__ENFORCE', 'false')
+
+
+def _leave_the_retired_section_in_the_config_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    tracked = Path(os.environ['CONFIG_PATH']).read_text()
+    stale = tmp_path / 'stale-config.yaml'
+    stale.write_text(f'{tracked}\ncancel_children:\n  enforce: false\n')
+    monkeypatch.setenv('CONFIG_PATH', str(stale))
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'leave_the_retired_setting',
+    [_leave_the_retired_setting_in_the_environment, _leave_the_retired_section_in_the_config_file],
+    ids=['env', 'yaml'],
+)
 async def test_a_reload_carrying_a_retired_cancel_children_setting_leaves_the_gate_enforcing(
-    build_stack: StackBuilder, monkeypatch: pytest.MonkeyPatch,
+    build_stack: StackBuilder,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    leave_the_retired_setting: Callable[[pytest.MonkeyPatch, Path], None],
 ) -> None:
     stack = await build_stack()
     parent = await stack.seed('pending', 'P')
     dependent = await stack.seed('pending', 'C2', dependencies=[parent])
-    monkeypatch.setenv('CANCEL_CHILDREN__ENFORCE', 'false')
+    leave_the_retired_setting(monkeypatch, tmp_path)
 
     report = apply_reload(stack.config, FusedMemoryConfig())
     result = await _cancel(stack, parent)
 
-    assert [leaf for leaf in report['applied'] if leaf.startswith('cancel_children')] == []
+    assert (report['reloaded'], report['error']) == (True, None), report
+    assert (report['applied'], report['restart_required']) == ({}, {}), report
     _assert_refusal(result, 'cancel_children_undispositioned', parent)
     assert result['undispositioned'] == [dependent]
     assert (await stack.read(parent))['status'] == 'pending'
