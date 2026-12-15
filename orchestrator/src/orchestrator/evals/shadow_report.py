@@ -4,7 +4,10 @@ Contract: plans/live-shadow-eval-prd.md C5. A settled cell's verdict is C4's,
 from ``shadow_scoring.implementer_verdict``; an unreviewed cell is counted on
 its own and never paired. A line also carries the landed-test shares of its
 paired cells' records (``landed_test_report.line_shares``), and an all-settled
-line: usable over every readable settled cell, referenced or not.
+line: usable over every readable settled cell, referenced or not. The
+implementer shape closes with the stored side-by-side judgements
+(``shadow_judge_report``), pre-registered in plans/live-shadow-eval-prd.md
+§"Blind side-by-side judging (task 11771)".
 """
 
 from __future__ import annotations
@@ -29,6 +32,12 @@ from orchestrator.evals.landed_test_report import (
 from orchestrator.evals.metrics import EvalMetrics, terminal_kind_of
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.results import ResultLoadError, load_result
+from orchestrator.evals.shadow_judge_report import (
+    JudgingReport,
+    build_judging_report,
+    read_judgements,
+    render_judging,
+)
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_scoring import CellVerdict, ShadowReference, score_implementer_cell
@@ -337,6 +346,8 @@ class ShadowReport:
     shape: ShadowShape
     n_min: int
     lines: tuple[ReportLine, ...]
+    judging: JudgingReport | None = None
+    """The stored side-by-side judgements; None for another shape, or when none is stored."""
 
     @property
     def complete(self) -> bool:
@@ -350,6 +361,7 @@ class ShadowReport:
             'n_min': self.n_min,
             'complete': self.complete,
             'lines': [line.to_dict() for line in self.lines],
+            'judging': None if self.judging is None else self.judging.to_dict(),
         }
 
 
@@ -498,7 +510,17 @@ async def read_shadow_report(
         )
         for key in sorted(groups.keys() | splits.keys())
     )
-    return ShadowReport(project_id, db_path, shape, n_min, lines)
+    return ShadowReport(project_id, db_path, shape, n_min, lines, _judging(shape, cells))
+
+
+def _judging(shape: ShadowShape, cells: Iterable[ShadowCell]) -> JudgingReport | None:
+    """The judgements stored beside the cells' results: implementer cells only, where the control runs."""
+    if shape is not ShadowShape.IMPLEMENTER:
+        return None
+    stored = read_judgements(cells)
+    if not stored.records and not stored.unreadable:
+        return None
+    return build_judging_report(stored.records, unreadable=stored.unreadable)
 
 
 def _read_settled_cell(cell: ShadowCell, rule: _ShapeRule) -> _Reading:
@@ -656,6 +678,8 @@ def render_text(report: ShadowReport) -> str:
     trailer = [*_missing_trailer(report), *_unreadable_landed_trailer(report)]
     if trailer:
         sections.append('\n'.join(trailer))
+    if report.judging is not None:
+        sections.append(render_judging(report.judging).rstrip('\n'))
     return '\n\n'.join(sections) + '\n'
 
 
