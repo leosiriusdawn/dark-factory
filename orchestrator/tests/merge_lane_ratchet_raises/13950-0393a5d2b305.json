@@ -1,0 +1,24 @@
+{
+  "task_id": "13950",
+  "reason": "Amendment pass on review of task 13950. (1) The create-once gamma guard's choice between resuming a demoted lane's own branch and resuming only a leftover branch with commits beyond main moves out of a callable-swap local into the named helper GitOps._create_once_resumes_branch; its one if is the branch the swap had hidden from the metric (+1 git_ops.py). (2) _route_acquired_lane gains one 'if reused:' guard that restamps the GC record-gate clock (WarmLanePool.refresh_assignment) on every map hit, so the orphan-demote and records-another-task routes, which keep the task's assignment, no longer leave updated_at at first assignment (+1 on the function and on git_ops.py).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1593,
+      "current": 1595
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::_route_acquired_lane",
+      "baseline": 72,
+      "current": 73
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6488,
+      "current": 6490
+    }
+  ]
+}

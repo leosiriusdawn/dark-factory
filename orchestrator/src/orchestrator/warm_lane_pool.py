@@ -353,10 +353,14 @@ class WarmLanePool:
         self,
         branch_name: str,
         *,
+        exclude: Collection[Path] = (),
         title: str | None = None,
         branch: str | None = None,
     ) -> tuple[Path, bool] | None:
         """Acquire a lane for *branch_name*, reusing the existing one if mapped.
+
+        *exclude* vetoes only a fresh allocation: a mapped *branch_name* is
+        reused even when its lane is excluded.
 
         Returns:
             ``(lane_path, reused)`` where *reused* is True when the pool
@@ -370,8 +374,8 @@ class WarmLanePool:
         warm-lane-exhaustion-hardening W2b I1 / boundary row 1). The REUSE
         branch does NOT re-write: the record is already ``ASSIGNED:branch_name``
         (``note_assigned`` would no-op anyway). Its ``updated_at`` reuse stamp
-        lives in ``refresh_assignment``, called once GitOps has decided the
-        REUSE route. ``title``/``branch`` are
+        lives in ``refresh_assignment``, called once GitOps holds the lane's
+        lock. ``title``/``branch`` are
         carry-forward hints threaded from GitOps so the durable record keeps
         its task_id/title/branch (used by the GitOps acquire consolidation).
 
@@ -386,17 +390,12 @@ class WarmLanePool:
             # Reuse: if this branch is already mapped, return the same lane.
             if branch_name in self._assignments:
                 return self._assignments[branch_name], True
-            # Fresh: find the first FREE lane.
-            fresh_lane: Path | None = None
-            for lane, state in self._lanes.items():
-                if state == LaneState.FREE:
-                    self._lanes[lane] = LaneState.ASSIGNED
-                    self._assignments[branch_name] = lane
-                    fresh_lane = lane
-                    break
+            fresh_lane = self._first_free(frozenset(exclude))
             if fresh_lane is None:
                 # Exhausted
                 return None
+            self._lanes[fresh_lane] = LaneState.ASSIGNED
+            self._assignments[branch_name] = fresh_lane
         # Durable write-through for the FRESH allocation, outside the lock.
         self._note_assigned_durable(branch_name, fresh_lane, title=title, branch=branch)
         return fresh_lane, False
@@ -667,16 +666,6 @@ class WarmLanePool:
         self._assignments[task_id] = lane
         self._note_assigned_durable(task_id, lane, title=title, branch=branch)
 
-    def drop_assignment(self, branch_name: str) -> None:
-        """Remove the *branch_name* assignment without changing lane state.
-
-        Used when an identity guard rejects a reuse candidate: the lane stays
-        ASSIGNED (the caller resets it in-place), but the stale assignment is
-        cleared so the pool no longer considers this branch mapped to the lane.
-        Idempotent: silently ignored if *branch_name* has no assignment.
-        """
-        self._assignments.pop(branch_name, None)
-
     def restore_assignment(self, task_id: str, lane: Path) -> None:
         """Restore *task_id* → *lane* and mark the lane ASSIGNED.
 
@@ -688,7 +677,7 @@ class WarmLanePool:
         the lane before the original task is re-dispatched.
 
         Synchronous with no ``await``, so no lock is needed (mirrors
-        ``note_assignment``/``drop_assignment``); besides crash recovery it is
+        ``note_assignment``); besides crash recovery it is
         also called at runtime by the lane-checkout reconciler and by
         acquire-time branch settlement.
 
@@ -724,11 +713,13 @@ class WarmLanePool:
         self._note_assigned_durable(task_id, matched)
 
     def refresh_assignment(self, task_id: str, lane: Path) -> None:
-        """Restamp the durable record's ``updated_at`` for a REUSE dispatch.
+        """Restamp the durable record's ``updated_at`` for a same-task re-dispatch.
 
-        Called only by ``GitOps._acquire_warm_lane_impl``'s REUSE route. The
+        Called only by ``GitOps._route_acquired_lane``, once for every map hit
+        (``acquire_for`` reused the task's lane), whichever route then
+        provisions the lane: the task keeps its lane on all of them. The
         record's ``updated_at`` is warm-lane-gc.sh's record-gate age clock, so
-        stamping each reuse makes that clock measure activity, not first
+        stamping each re-dispatch makes that clock measure activity, not first
         assignment. ``restore_assignment`` deliberately never calls it.
 
         Leaves the in-memory cache untouched; no-op when unwired. A refusal

@@ -193,6 +193,47 @@ class TestTryAcquireExclude:
 
 
 @pytest.mark.asyncio
+class TestAcquireForExclude:
+    """acquire_for(exclude=...) never freshly allocates an excluded lane; a mapped branch is still reused."""
+
+    async def test_a_fresh_acquire_skips_an_excluded_lane_and_leaves_it_free(self, tmp_path: Path):
+        pool = _make_pool(tmp_path)
+        lane0, lane1, _ = pool.lane_paths()
+
+        assert await pool.acquire_for('Z', exclude=[lane0]) == (lane1, False)
+        assert pool.state(lane0) == LaneState.FREE
+        assert pool.assignment_for('Z') == lane1
+
+    async def test_excluding_every_free_lane_returns_none_and_changes_nothing(self, tmp_path: Path):
+        pool = _make_pool(tmp_path)
+        lanes = pool.lane_paths()
+
+        assert await pool.acquire_for('Z', exclude=lanes) is None
+        assert [pool.state(lane) for lane in lanes] == [LaneState.FREE] * 3
+        assert pool.assignments_snapshot() == {}
+
+    async def test_a_mapped_branch_is_reused_even_when_its_lane_is_excluded(self, tmp_path: Path):
+        pool = _make_pool(tmp_path)
+        lane0 = pool.lane_paths()[0]
+        await pool.acquire_for('Z')
+
+        assert await pool.acquire_for('Z', exclude=[lane0]) == (lane0, True)
+
+    async def test_an_excluded_lane_gets_no_durable_record(self, tmp_path: Path):
+        pool = _make_pool(tmp_path)
+        lifecycle = LaneLifecycle(tmp_path / 'worktrees')
+        pool.set_lane_lifecycle(lifecycle)
+        lane0, lane1, _ = pool.lane_paths()
+
+        await pool.acquire_for('Z', exclude=[lane0])
+
+        assert lifecycle.read(lane0) is None
+        record = lifecycle.read(lane1)
+        assert record is not None
+        assert (record.state, record.task_id) == (DurableLaneState.ASSIGNED, 'Z')
+
+
+@pytest.mark.asyncio
 class TestHasFreeLane:
     """has_free_lane(exclude) answers whether try_acquire(exclude) would draw a lane."""
 

@@ -101,7 +101,8 @@ class AcquireRoute(Enum):
     canonical durable edge each one takes.
     """
 
-    #: git_ops.py ~2894-2906 — in-memory map hit, identity OK.
+    #: ``GitOps._route_acquired_lane`` — in-memory map hit on a lane recording
+    #: no other task (``worktree_identity.py::worktree_records_another_task``).
     REUSE = 'reuse'
     #: git_ops.py ~2882-2892,2906 — reused lane whose worktree registration
     #: was restored in place by ``_repair_orphaned_reuse_lane`` (task 2097)
@@ -110,8 +111,9 @@ class AcquireRoute(Enum):
     #: git_ops.py ~3070-3122 — ``git worktree add -b`` + seed on a
     #: non-registered lane.
     CREATE_ONCE_FRESH = 'create_once_fresh'
-    #: git_ops.py ~3020-3068 — orphan ``task/<id>`` branch has commits beyond
-    #: main; ``git worktree add`` (no ``-b``) + seed, then the reuse tail.
+    #: ``GitOps._route_acquired_lane`` — a surviving ``task/<id>`` branch,
+    #: either with commits beyond main or this task's own after an orphan
+    #: demote; ``git worktree add`` (no ``-b``) + seed, then the reuse tail.
     CREATE_ONCE_REATTACH = 'create_once_reattach'
     #: git_ops.py ~3132-3161 — already-registered lane whose
     #: ``.task-meta/<lane>/metadata.json`` names this task (post-restart backstop).
@@ -119,9 +121,9 @@ class AcquireRoute(Enum):
     #: git_ops.py ~3163-3213 — already-registered lane whose orphan branch
     #: has commits beyond main; ``git checkout -f`` + the reuse tail.
     RESET_IN_PLACE_REATTACH = 'reset_in_place_reattach'
-    #: git_ops.py ~2909-2945 (in-memory reuse identity MISMATCH variant) and
-    #: ~3215-3240 (registered FREE lane) — fresh reset+reseed via
-    #: ``_reset_and_seed_recycled_lane`` or the inline mismatch reset.
+    #: ``GitOps._route_acquired_lane`` — registered lane with no reuse or
+    #: reattach claim — fresh reset+reseed via
+    #: ``_reset_and_seed_recycled_lane``.
     RECYCLE = 'recycle'
 
 
@@ -768,8 +770,8 @@ class LaneLifecycle:
         """Restamp ``updated_at`` on a record *task_id* already holds.
 
         ``updated_at`` is the activity clock warm-lane-gc.sh's record gate
-        reads (``--max-record-age-days``). This is the REUSE-dispatch stamp,
-        called only via ``WarmLanePool.refresh_assignment``. It is not a
+        reads (``--max-record-age-days``). This is the same-task re-dispatch
+        stamp, called only via ``WarmLanePool.refresh_assignment``. It is not a
         transition: every other field is carried unchanged. A record that is
         absent, unreadable, held by another task or in any other state raises
         ``IllegalLaneTransition`` and is left untouched.
