@@ -258,7 +258,6 @@ def shadow_config(**overrides: Any) -> ShadowEvalConfig:
         'sample_rate': 1.0,
         'shapes': [ShadowShape.IMPLEMENTER],
         'candidates': ['claude-sonnet-max'],
-        'max_concurrent': 10,
     }
     fields.update(overrides)
     return ShadowEvalConfig(**fields)

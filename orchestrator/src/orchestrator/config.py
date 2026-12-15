@@ -4417,11 +4417,11 @@ class ShadowEvalConfig(BaseModel):
 
     enabled: bool = Field(default=False, description='Master switch; off opens no cell.')
     sample_rate: _SampleRate = Field(
-        default=0.0, description='Probability a matching trigger opens a cell.',
-    )
-    candidate_sample_rates: dict[str, _SampleRate] = Field(
-        default_factory=dict,
-        description='Per-candidate sample_rate overrides; keys must be listed in candidates.',
+        default=0.0,
+        description=(
+            'The probability that a task is sampled; a sampled task runs every '
+            'candidate of each triggered shape.'
+        ),
     )
     shapes: list[ShadowShape] = Field(
         default_factory=list, description='The enabled cell shapes.',
@@ -4434,6 +4434,13 @@ class ShadowEvalConfig(BaseModel):
         default_factory=list,
         description='The candidates that also run end-to-end cells; each must be in candidates.',
     )
+    control: _CandidateName | None = Field(
+        default=None,
+        description=(
+            'The incumbent control arm, which must be listed in candidates. It runs as an '
+            'ordinary arm of every block, and the report compares every other arm with it.'
+        ),
+    )
     consequence_implementer: _CandidateName = Field(
         default='implementer-opus-xhigh-control',
         description=(
@@ -4441,7 +4448,6 @@ class ShadowEvalConfig(BaseModel):
             "architect's plan in consequence leg 2, resolved by name when the leg runs."
         ),
     )
-    max_concurrent: int = Field(default=1, ge=1, description='Cells running at once.')
     daily_budget_usd: float = Field(
         default=50.0,
         ge=0.0,
@@ -4480,7 +4486,7 @@ class ShadowEvalConfig(BaseModel):
         listed = set(self.candidates)
         unlisted = {
             'end_to_end_candidates': [c for c in self.end_to_end_candidates if c not in listed],
-            'candidate_sample_rates': sorted(set(self.candidate_sample_rates) - listed),
+            'control': [self.control] if self.control is not None and self.control not in listed else [],
         }
         for field_name, names in unlisted.items():
             if names:
@@ -4489,9 +4495,6 @@ class ShadowEvalConfig(BaseModel):
                     f'shadow_eval.candidates; such an entry would never fire'
                 )
         return self
-
-    def sample_rate_for(self, candidate: str) -> float:
-        return self.candidate_sample_rates.get(candidate, self.sample_rate)
 
 
 _MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')

@@ -184,7 +184,6 @@ def shadow_config(*candidates: str, **fields: Any) -> ShadowEvalConfig:
         'shapes': [ShadowShape.IMPLEMENTER],
         'candidates': names,
         'sample_rate': 1.0,
-        'max_concurrent': len(names),
         **fields,
     })
 
