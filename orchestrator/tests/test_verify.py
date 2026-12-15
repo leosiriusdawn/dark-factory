@@ -428,121 +428,6 @@ class TestVerifyWarmMarker:
         assert (task_dir / expected_name).exists()
 
 
-class TestResolveVerifyTimeout:
-    """Tests for the updated _resolve_verify_timeout(config, module_config, *, is_cold) helper."""
-
-    def _make_config(self, warm=1800.0, cold=None, merge_cold=None):
-        """Build a minimal OrchestratorConfig with the given timeout values."""
-        from orchestrator.config import OrchestratorConfig
-        return OrchestratorConfig(
-            verify_command_timeout_secs=warm,
-            verify_cold_command_timeout_secs=cold,
-            merge_verify_cold_command_timeout_secs=merge_cold,
-        )
-
-    def _make_mc(self, warm=None, cold=None):
-        """Build a minimal ModuleConfig with the given timeout values."""
-        from orchestrator.config import ModuleConfig
-        return ModuleConfig(
-            prefix='test',
-            verify_command_timeout_secs=warm,
-            verify_cold_command_timeout_secs=cold,
-        )
-
-    def test_warm_no_module_override_returns_config_warm(self):
-        """is_cold=False + no module override → config.verify_command_timeout_secs."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        assert _resolve_verify_timeout(config, None, is_cold=False) == 1800.0
-
-    def test_cold_config_cold_set_returns_cold(self):
-        """is_cold=True + config.verify_cold_command_timeout_secs=5400 → 5400."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True) == 5400.0
-
-    def test_cold_all_none_falls_back_to_warm(self):
-        """is_cold=True + cold values all None at every level → warm timeout."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=None)
-        mc = self._make_mc(warm=None, cold=None)
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 1800.0
-
-    def test_module_cold_wins_over_config_cold(self):
-        """module_config.verify_cold_command_timeout_secs wins over config-level when is_cold=True."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        mc = self._make_mc(cold=7200.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 7200.0
-
-    def test_module_warm_wins_when_cold_false(self):
-        """module_config.verify_command_timeout_secs wins for the warm track when is_cold=False."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0)
-        mc = self._make_mc(warm=2000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=False) == 2000.0
-
-    def test_module_warm_only_cold_fallthrough(self):
-        """module has warm override but no cold; is_cold=True falls through to config.cold, then module.warm.
-
-        Fallthrough order: module.cold (None) → top.cold (None) → module.warm.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=None)
-        mc = self._make_mc(warm=2000.0, cold=None)
-        # cold cascade: mc.cold=None → config.cold=None → mc.warm=2000
-        assert _resolve_verify_timeout(config, mc, is_cold=True) == 2000.0
-
-    # ── is_merge_verify branch tests (step-3 RED) ────────────────────────
-
-    def test_merge_cold_wins_when_is_merge_verify_and_cold(self):
-        """is_merge_verify=True + is_cold=True + merge_cold=7200 → 7200 (merge knob wins)."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=True) == 7200.0
-
-    def test_merge_cold_none_falls_back_to_config_cold(self):
-        """is_merge_verify=True + is_cold=True + merge_cold=None → falls back to config.cold (5400)."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=None)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=True) == 5400.0
-
-    def test_merge_cold_ignored_when_not_is_merge_verify(self):
-        """is_merge_verify=False + is_cold=True + merge_cold=7200 → config.cold (5400); merge knob ignored."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=False) == 5400.0
-
-    def test_merge_cold_ignored_when_is_cold_false(self):
-        """is_merge_verify=True + is_cold=False + merge_cold=7200 → warm (1800); knob never applies."""
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        assert _resolve_verify_timeout(config, None, is_cold=False, is_merge_verify=True) == 1800.0
-
-    def test_merge_cold_wins_over_module_cold_when_is_merge_verify(self):
-        """Global merge budget (7200) beats a per-module cold override (3000) when is_merge_verify=True.
-
-        This exercises the documented precedence: config.merge_verify_cold_command_timeout_secs
-        wins *before* the per-module cold knob, confirming the resolver itself honours the
-        global-beats-module invariant even when a module cold value is present.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=7200.0)
-        mc = self._make_mc(cold=3000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True, is_merge_verify=True) == 7200.0
-
-    def test_merge_cold_none_falls_back_to_module_cold(self):
-        """When merge_cold is None, the resolver falls back to mc.cold (3000) on the merge path.
-
-        Mirror of test_merge_cold_wins_over_module_cold_when_is_merge_verify: confirms that
-        clearing the global merge knob (None) still honours a per-module cold override.
-        """
-        from orchestrator.verify import _resolve_verify_timeout
-        config = self._make_config(warm=1800.0, cold=5400.0, merge_cold=None)
-        mc = self._make_mc(cold=3000.0)
-        assert _resolve_verify_timeout(config, mc, is_cold=True, is_merge_verify=True) == 3000.0
-
-
 class TestRunVerificationColdFirstUse:
     """Integration tests for cold-first-use timeout selection in run_verification.
 
@@ -801,7 +686,7 @@ class TestRunVerificationColdFirstUse:
         Worktree has NO .task/ dir — filesystem heuristic would say "warm" — but
         is_merge_verify=True forces is_cold=True, and the merge-verify cold budget
         (7200) wins over the general cold (5400).  Fails until step-6 threads
-        is_merge_verify into the _resolve_verify_timeout call.
+        is_merge_verify into the verify_budget.resolve_verify_timeout call.
         """
         from orchestrator.verify import run_verification
         # No .task/ — filesystem says warm, is_merge_verify overrides it.

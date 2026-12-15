@@ -337,7 +337,7 @@ class TestRunSegmentedSharedDeadline:
     """ONE wall-clock deadline across all segments, and the `not_run` encoding.
 
     ``run_verification`` resolves a SINGLE timeout for the test leg today
-    (``_resolve_verify_timeout``), and that total wall-clock contract is
+    (``verify_budget.resolve_verify_timeout``), and that total wall-clock contract is
     preserved exactly: each segment gets ``deadline - now()``, not a fresh full
     budget. A per-segment full timeout would silently multiply the worst case
     by the segment count and could wedge the merge queue.
@@ -1462,7 +1462,7 @@ class TestPerSegmentJunitIsDeliberatelyUnwired:
 class _SegmentedBudgetClock:
     """A monotonic clock that blows ``_run_segmented``'s budget after N segments.
 
-    The budget is whatever ``_resolve_verify_timeout`` resolves for this config
+    The budget is whatever ``verify_budget.resolve_verify_timeout`` resolves for this config
     — deliberately NOT hard-coded here. The clock reads it off
     ``_run_segmented``'s own ``budget_secs`` argument and sizes each tick as a
     fraction of it, so "every segment past the Nth never ran" holds whatever the configured

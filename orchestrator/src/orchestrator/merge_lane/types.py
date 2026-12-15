@@ -13,10 +13,11 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import functools
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -36,6 +37,7 @@ from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_n
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 
 from orchestrator.branch_stack import PreStackTip
+from orchestrator.config import package_defaults_config
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
@@ -53,6 +55,7 @@ from orchestrator.merge_lane.vouching_verdict import (
 from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
+from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_timing
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -2907,3 +2910,36 @@ class EscalationRecord:
     summary: str
     detail: str
     suggested_action: str
+
+
+@dataclass(frozen=True)
+class LaneTimingBudgets:
+    """The merge lane's timing budgets, all derived from the merge-verify authorised budget (INV-16).
+
+    Built by :meth:`derive`, which checks every ordering of
+    ``orchestrator/src/orchestrator/verify_budget.py::derive_lane_timing``.
+    Direct construction checks nothing, so a test can pin small values.
+    """
+
+    authorised_command_budget_secs: float
+    no_progress_budget_secs: float
+    no_progress_probe_secs: float
+    worktree_grace_secs: float
+    periodic_reap_min_age_secs: float
+
+    @classmethod
+    def derive(
+        cls, config: OrchestratorConfig, covered: Sequence[ModuleConfig | None],
+    ) -> LaneTimingBudgets:
+        return cls(**derive_lane_timing(config, covered))
+
+    @classmethod
+    def for_registry(cls, config: OrchestratorConfig) -> LaneTimingBudgets:
+        """The budgets of the lane verifying the root and every registered module, as load_config checks them."""
+        return cls(**derive_registry_lane_timing(config))
+
+
+@functools.cache
+def package_default_lane_timing() -> LaneTimingBudgets:
+    """:meth:`LaneTimingBudgets.derive` over the package defaults alone: a bare worker's timing."""
+    return LaneTimingBudgets.derive(package_defaults_config(), [None])

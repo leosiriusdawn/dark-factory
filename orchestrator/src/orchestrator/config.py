@@ -72,12 +72,14 @@ from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.merge_verify_progress_config import MergeVerifyProgressConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
+from orchestrator.verify_budget import derive_registry_lane_timing
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
 from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_battery_config import VerifyHostBatteryConfig
@@ -260,6 +262,14 @@ def _load_defaults() -> dict[str, Any]:
     defaults_path = importlib.resources.files('orchestrator').joinpath('defaults.yaml')
     with importlib.resources.as_file(defaults_path) as p:
         return load_yaml_file(p)
+
+
+def _without_env_placeholders(block: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: _without_env_placeholders(value) if isinstance(value, dict) else value
+        for key, value in block.items()
+        if not (isinstance(value, str) and '${' in value)
+    }
 
 
 class YamlSettingsSource(PydanticBaseSettingsSource):
@@ -5094,7 +5104,7 @@ class OrchestratorConfig(BaseSettings):
     # builds into one merge worktree.  Defaults False to preserve the existing
     # scoped/fan-out behaviour for multi-subproject projects.
     # Per-command timeout for cold merge-verify runs.  Applied by
-    # _resolve_verify_timeout when is_merge_verify=True and is_cold=True,
+    # verify_budget.resolve_verify_timeout when merge_cold=True and is_cold=True,
     # BEFORE the module.cold → config.cold → warm cascade.  When None, the
     # resolver falls back to verify_cold_command_timeout_secs then warm
     # (byte-identical to behaviour before task 1603).
@@ -6535,6 +6545,10 @@ class OrchestratorConfig(BaseSettings):
     # plans/merge-pool-batches-prd.md 6.7): scanning, batch caps, checkpoints, rates.
     merge_evidence: MergeEvidenceConfig = Field(default_factory=MergeEvidenceConfig)
 
+    # The margins the lane timing budgets add to the merge-verify budget (task 9140,
+    # INV-16). Red tier: the merge worker derives its budgets once, at start.
+    merge_verify_progress: MergeVerifyProgressConfig = Field(default_factory=MergeVerifyProgressConfig)
+
     # The docs-only and comments-only merge gate (task 5411, docs/narrow-merge-gate.md). Off by default.
     narrow_merge_gate: NarrowMergeGateConfig = Field(default_factory=NarrowMergeGateConfig)
 
@@ -7457,6 +7471,31 @@ class OrchestratorConfig(BaseSettings):
         return (init_settings, env_settings, yaml_settings, dotenv_settings)
 
 
+class _PackageDefaultsOnlyConfig(OrchestratorConfig):
+    """An OrchestratorConfig that reads its init arguments and nothing else."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
+
+
+def package_defaults_config() -> OrchestratorConfig:
+    """An OrchestratorConfig from the package defaults.yaml alone.
+
+    Hermetic: no project file, no ``ORCH_`` environment and no ``${VAR}``
+    expansion. A defaults.yaml value that names an environment variable takes
+    its field default instead.
+    """
+    return _PackageDefaultsOnlyConfig(**_without_env_placeholders(_load_defaults()))
+
+
 # ---------------------------------------------------------------------------
 # Unknown-config-key census (plans/warm-lane-exhaustion-hardening-prd.md leaf ζ)
 #
@@ -7743,6 +7782,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     # verify_env winning), and is a no-op when sccache is disabled.
     config.verify_env = config.effective_verify_env
     config._module_configs = _discover_module_configs(config.project_root)
+    derive_registry_lane_timing(config)
     # Warn when a discovered config prefix is deeper than lock_depth: its test/lint
     # commands will run in full verification, but scheduler and workflow consumers
     # truncate module paths to lock_depth components via normalize_lock, so the

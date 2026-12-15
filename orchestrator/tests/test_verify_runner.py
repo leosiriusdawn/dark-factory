@@ -2838,7 +2838,7 @@ class TestModuleConfigFromCommand:
         is set (the common 'unset' sentinel). The original local ModuleConfig in that
         case has verify_cold_command_timeout_secs=None (config.py default).
 
-        Storing the literal 0.0 breaks fidelity: _resolve_verify_timeout treats 0.0
+        Storing the literal 0.0 breaks fidelity: verify_budget.resolve_verify_timeout treats 0.0
         as 'not None', returns it, and asyncio.wait_for(..., timeout=0.0) raises
         TimeoutError immediately, spuriously blocking merges.
 

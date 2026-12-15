@@ -179,7 +179,7 @@ def newest_content_mtime(root: Path) -> float | None:
     below *root*), unavoidable for a "what is the true newest mtime"
     query without OS-level change notification (inotify) support.
     :class:`VerifyProgressWatch` invokes this at most once per
-    ``INFLIGHT_VERIFY_PROGRESS_PROBE_SECS`` of an in-flight verify, only
+    ``LaneTimingBudgets.no_progress_probe_secs`` of an in-flight verify, only
     while the cheaper CPU fingerprint is silent, and the verify walks once
     more, unconditionally, to seed that watch as it starts (the off-loop
     walk's wall-clock bound is stated at

@@ -43,7 +43,7 @@ from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
 
-from orchestrator import verify
+from orchestrator import verify_budget
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -554,7 +554,7 @@ def test_tests_scripts_module_carries_its_own_tight_verify_budget(
       here, at the level where it can actually hold: a hang in this suite
       surfaces in minutes instead of consuming the whole-fleet budget.
 
-    (d) exercises the REAL precedence mechanism (``verify._resolve_verify_timeout``)
+    (d) exercises the REAL precedence mechanism (``verify_budget.resolve_verify_timeout``)
     rather than restating it, so the assertion cannot drift from the code that
     implements it.
     """
@@ -614,13 +614,13 @@ def test_tests_scripts_module_carries_its_own_tight_verify_budget(
     cfg = OrchestratorConfig(
         project_root=REPO_ROOT, verify_command_timeout_secs=root_budget
     )
-    resolved = verify._resolve_verify_timeout(cfg, mc, is_cold=False)
+    resolved = verify_budget.resolve_verify_timeout(cfg, mc, is_cold=False, merge_cold=False)
     assert resolved == mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout returned {resolved} for a warm verify, not the '
+        f'verify_budget.resolve_verify_timeout returned {resolved} for a warm verify, not the '
         f'module budget {mc.verify_command_timeout_secs} (task 3350) — the '
         'per-module override is not reaching the code path that enforces it'
     )
     assert resolved != root_budget, (
-        f'_resolve_verify_timeout returned the repo-root global {root_budget} '
+        f'verify_budget.resolve_verify_timeout returned the repo-root global {root_budget} '
         f'rather than the module budget for {MODULE_PREFIX}'
     )

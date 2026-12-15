@@ -223,6 +223,7 @@ from orchestrator.merge_lane.queue_store import (
 from orchestrator.merge_lane.scan_lane import CulpritScanRunner
 from orchestrator.merge_lane.skew_tripwire import emit_pipeline_landing_tripwire
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
+from orchestrator.merge_lane.types import LaneTimingBudgets
 from orchestrator.merge_lane.worker import (
     reconcile_landed_outbox,
     reconcile_landed_row,
@@ -12724,6 +12725,12 @@ class Harness:
         # size (set at __init__) and speculation_depth here cannot drift apart.
         _k: int = self._speculation_k
 
+        # Fail-CLOSED, outside the non-fatal try below: the lane timing budgets
+        # derive from the merge-verify budget over every module the lane verifies
+        # (task 9140, INV-16), and a worker running on fallback timing is the
+        # silent misconfiguration the derivation exists to refuse.
+        timing = LaneTimingBudgets.for_registry(self.config)
+
         # Fail-CLOSED on an over-budget liveness verdict: refuse to start the merge
         # worker and propagate MergeLivenessConfigError to the caller.
         #
@@ -12809,6 +12816,7 @@ class Harness:
             scan_runner=CulpritScanRunner(self.git_ops, self.config),
             merge_pool=self.config.merge_pool,
             note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
+            timing=timing,
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a

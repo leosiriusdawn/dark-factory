@@ -895,7 +895,7 @@ def _make_liveness_config(
     """OrchestratorConfig with merge_verify_cold_command_timeout_secs set.
 
     Setting both cold-tier fields to the given value ensures
-    _resolve_verify_timeout returns exactly cold_timeout_secs regardless of
+    verify_budget.resolve_verify_timeout returns exactly cold_timeout_secs regardless of
     any bundled defaults.yaml override.
     """
     return OrchestratorConfig(

@@ -57,9 +57,9 @@ type_check_command: "uv run --directory orchestrator pyright src/ tests/ scripts
 #
 # THE COLD MERGE LANE IS NOT CLOSED, and saying otherwise was wrong. Measured
 # against the real configs with the real resolver (esc-3353-20):
-#   is_cold=True, is_merge_verify=False -> 10800   (the declaration below)
-#   is_cold=True, is_merge_verify=True  ->  7200   (defaults.yaml:105)
-# _resolve_verify_timeout's cold track tries merge_verify_cold_command_timeout_
+#   is_cold=True, merge_cold=False -> 10800   (the declaration below)
+#   is_cold=True, merge_cold=True  ->  7200   (defaults.yaml:105)
+# verify_budget.resolve_verify_timeout's cold track tries merge_verify_cold_command_timeout_
 # secs FIRST, ahead of the module knob, so a COLD MERGE verify of this module
 # runs on 7200 — exactly EQUAL to its warm budget, on the path that pays the
 # cold preprovision command and unwarmed caches on top of everything the warm
@@ -74,7 +74,7 @@ type_check_command: "uv run --directory orchestrator pyright src/ tests/ scripts
 # refused"). So this is recorded as a measured FINDING for an operator, and
 # the census's MERGE GATE section reports the figure on every run.
 #
-# WHY IT COULD NOT STAY OPEN. Per verify._resolve_verify_timeout's cascade an
+# WHY IT COULD NOT STAY OPEN. Per verify_budget.resolve_verify_timeout's cascade an
 # unset module cold knob does NOT inherit the warm budget: a COLD verify falls
 # through to the repo-root verify_cold_command_timeout_secs, and pays
 # verify_cold_preprovision_command (`uv sync --all-packages && npm ci ...`) and
@@ -143,7 +143,7 @@ verify_command_timeout_secs: 7200
 # RULED_COLD_BUDGET_DECLARATIONS branch, which additionally pins that a cold
 # budget may never sit BELOW the warm one (a cold verify pays strictly more)
 # and that the resolver returns this value ON THE TASK/BACKGROUND COLD LANE
-# (is_merge_verify=False) rather than the cascade shadowing it. On the COLD
+# (merge_cold=False) rather than the cascade shadowing it. On the COLD
 # MERGE lane the cascade DOES shadow it — see the finding at the top of this
 # block — and the guard pins that shadowing too, so the carve-out cannot be
 # closed or forgotten without a test going red.

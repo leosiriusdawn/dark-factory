@@ -56,6 +56,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from _git_fixtures import seed_repo
+from _merge_lane_fakes import lane_timing
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps
@@ -647,8 +648,8 @@ class TestWorktreeLedgerViolations:
 
     RED until step-4 GREEN adds the method to merge_queue.py.
 
-    ``_GRACE`` is a test-local override of ``RESOURCE_AUDIT_WORKTREE_GRACE_SECS``
-    (monkeypatched per-instance), decoupled from whatever tactical production
+    ``_GRACE`` is a test-local ``LaneTimingBudgets.worktree_grace_secs``
+    (passed at construction), decoupled from whatever tactical production
     default step-4 chooses.
     """
 
@@ -658,8 +659,10 @@ class TestWorktreeLedgerViolations:
     def test_no_on_disk_merge_dirs_yields_no_violations(self, git_ops: GitOps) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
         assert worker.worktree_ledger_violations(now=self._NOW) == []
@@ -667,8 +670,10 @@ class TestWorktreeLedgerViolations:
     def test_missing_worktree_base_yields_no_violations(self, git_ops: GitOps) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
 
         assert not git_ops.worktree_base.exists()
         assert worker.worktree_ledger_violations(now=self._NOW) == []
@@ -678,8 +683,10 @@ class TestWorktreeLedgerViolations:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         wt = _mkdir_worktree(
             git_ops, '_merge-deadbeef', mtime=self._NOW - self._GRACE - 10,
         )
@@ -692,8 +699,10 @@ class TestWorktreeLedgerViolations:
     def test_registered_dir_yields_no_violation(self, git_ops: GitOps) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         wt = _mkdir_worktree(
             git_ops, '_merge-registered', mtime=self._NOW - self._GRACE - 10,
         )
@@ -704,8 +713,10 @@ class TestWorktreeLedgerViolations:
     def test_persistent_verify_worktree_never_flagged(self, git_ops: GitOps) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         _mkdir_worktree(
             git_ops, PERSISTENT_MERGE_WORKTREE_NAME, mtime=self._NOW - self._GRACE - 10,
         )
@@ -715,8 +726,10 @@ class TestWorktreeLedgerViolations:
     def test_wrong_prefix_dir_never_flagged(self, git_ops: GitOps) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         _mkdir_worktree(git_ops, '_solo-xyz', mtime=self._NOW - self._GRACE - 10)
 
         assert worker.worktree_ledger_violations(now=self._NOW) == []
@@ -726,8 +739,10 @@ class TestWorktreeLedgerViolations:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         _mkdir_worktree(git_ops, '_merge-fresh', mtime=self._NOW - 1)
 
         assert worker.worktree_ledger_violations(now=self._NOW) == []
@@ -737,8 +752,10 @@ class TestWorktreeLedgerViolations:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         _mkdir_worktree(
             git_ops, '_merge-abandoned', mtime=self._NOW - self._GRACE - 10,
         )
@@ -757,16 +774,17 @@ class TestWorktreeLedgerViolations:
     # consumer with no snapshot key churn (those are pinned by exact dict
     # equality in three places).
 
-    _REAP_AGE = 200.0  # test-scale PERIODIC_REAP_MIN_AGE_SECS (destruction floor)
+    _REAP_AGE = 200.0  # test-scale periodic_reap_min_age_secs (destruction floor)
 
     def test_leak_inside_the_reclaim_window_is_marked_as_scheduled(
         self, git_ops: GitOps,
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._REAP_AGE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE, periodic_reap_min_age_secs=self._REAP_AGE),
+        )
         wt = _mkdir_worktree(git_ops, '_merge-inband', mtime=self._NOW - 150.0)
 
         violations = worker.worktree_ledger_violations(now=self._NOW)
@@ -785,9 +803,10 @@ class TestWorktreeLedgerViolations:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._REAP_AGE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE, periodic_reap_min_age_secs=self._REAP_AGE),
+        )
         _mkdir_worktree(git_ops, '_merge-stuck', mtime=self._NOW - 300.0)
 
         violations = worker.worktree_ledger_violations(now=self._NOW)
@@ -806,9 +825,10 @@ class TestWorktreeLedgerViolations:
         """
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._REAP_AGE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE, periodic_reap_min_age_secs=self._REAP_AGE),
+        )
 
         inband = _mkdir_worktree(git_ops, '_merge-a', mtime=self._NOW - 150.0)
         stuck = _mkdir_worktree(git_ops, '_merge-b', mtime=self._NOW - 300.0)
@@ -843,9 +863,10 @@ class TestWorktreeLedgerViolations:
 
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue(), speculation_depth=2)
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._REAP_AGE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(), speculation_depth=2,
+            timing=lane_timing(worktree_grace_secs=self._GRACE, periodic_reap_min_age_secs=self._REAP_AGE),
+        )
         # snapshot() calls the audit with no `now`, so back-date off the real
         # clock to land the tree inside the reclaim window.
         _mkdir_worktree(git_ops, '_merge-snap', mtime=time.time() - 150.0)
@@ -873,8 +894,10 @@ class TestWorktreeLedgerViolations:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         _mkdir_worktree(
             git_ops, '_merge-justpast', mtime=self._NOW - self._GRACE - 10,
         )
@@ -891,8 +914,10 @@ class TestWorktreeLedgerViolations:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         _mkdir_worktree(
             git_ops, '_merge-inherit', mtime=self._NOW - self._GRACE - 10,
         )
@@ -911,8 +936,10 @@ class TestWorktreeLedgerViolations:
         """The override RAISES the floor — it does not disable the check."""
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         raised = self._GRACE * 10
         wt = _mkdir_worktree(
             git_ops, '_merge-ancient', mtime=self._NOW - raised - 10,
@@ -934,8 +961,10 @@ class TestWorktreeLedgerViolations:
         """
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=self._GRACE),
+        )
         aged = self._NOW - self._GRACE - 10
 
         owned = _mkdir_worktree(git_ops, '_merge-owned', mtime=aged)
@@ -1444,7 +1473,7 @@ class TestResourceAuditEscalationFloor:
     The floor is DERIVED at runtime from the reaper it waits on rather than
     being a fourth hand-picked seconds constant: the periodic sweep
     (``_maybe_reap_orphaned_merge_worktrees``) destroys any unowned
-    ``_merge-*`` past ``PERIODIC_REAP_MIN_AGE_SECS`` on its next firing, so
+    ``_merge-*`` past ``LaneTimingBudgets.periodic_reap_min_age_secs`` on its next firing, so
     ONE ``_reap_interval_s`` is the guaranteed-opportunity bound and the
     SECOND covers a single fail-open ``cleanup_merge_worktree`` failure and
     retry.  It must be a METHOD, not a class constant, because
@@ -1461,7 +1490,7 @@ class TestResourceAuditEscalationFloor:
         worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
 
         assert worker._resource_audit_escalation_age_secs() == (
-            worker.PERIODIC_REAP_MIN_AGE_SECS
+            worker.timing_budgets.periodic_reap_min_age_secs
             + worker.RESOURCE_AUDIT_REAP_GRACE_SWEEPS * worker._reap_interval_s
         )
 
@@ -1480,20 +1509,22 @@ class TestResourceAuditEscalationFloor:
         worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
         floor = worker._resource_audit_escalation_age_secs()
 
-        assert floor > worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS
-        assert floor > worker.PERIODIC_REAP_MIN_AGE_SECS
+        assert floor > worker.timing_budgets.worktree_grace_secs
+        assert floor > worker.timing_budgets.periodic_reap_min_age_secs
         # The band the suppression lives in is bounded by the reaper's own
         # cadence, not by an arbitrary constant.
         assert worker.RESOURCE_AUDIT_REAP_GRACE_SWEEPS >= 1.0
         assert worker._reap_interval_s > 0.0
 
-    def test_floor_tracks_a_per_instance_monkeypatch_of_the_reap_age(
+    def test_floor_tracks_the_lane_timing_reap_age(
         self, git_ops: GitOps,
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.PERIODIC_REAP_MIN_AGE_SECS = 200.0
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(periodic_reap_min_age_secs=200.0),
+        )
         worker.RESOURCE_AUDIT_REAP_GRACE_SWEEPS = 2.0
         worker._reap_interval_s = 10.0
 
@@ -1505,8 +1536,10 @@ class TestResourceAuditEscalationFloor:
         """Recomputed on every call — the floor never caches a stale interval."""
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.PERIODIC_REAP_MIN_AGE_SECS = 200.0
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(periodic_reap_min_age_secs=200.0),
+        )
         worker.RESOURCE_AUDIT_REAP_GRACE_SWEEPS = 1.0
         worker._reap_interval_s = 10.0
         assert worker._resource_audit_escalation_age_secs() == 210.0
@@ -1528,8 +1561,10 @@ class TestResourceAuditEscalationFloor:
         # sweeps" — is a perfectly plausible future retune).
         original = SpeculativeMergeWorker.RESOURCE_AUDIT_REAP_GRACE_SWEEPS
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.PERIODIC_REAP_MIN_AGE_SECS = 100.0
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(periodic_reap_min_age_secs=100.0),
+        )
         worker._reap_interval_s = 5.0
         worker.RESOURCE_AUDIT_REAP_GRACE_SWEEPS = 3.0
 
@@ -1553,7 +1588,7 @@ class TestCheckResourceAuditReclaimBandSuppression:
     """The reclaim band: detected + logged, but not yet escalation-worthy.
 
     A leaked ``_merge-*`` worktree aged between the DETECTION floor
-    (``RESOURCE_AUDIT_WORKTREE_GRACE_SECS``) and the ESCALATION floor
+    (``LaneTimingBudgets.worktree_grace_secs``) and the ESCALATION floor
     (``_resource_audit_escalation_age_secs()``) is a condition
     ``_maybe_reap_orphaned_merge_worktrees`` is already SCHEDULED to clear.
     Paging a human about it reports work that is about to happen anyway —
@@ -1585,9 +1620,8 @@ class TestCheckResourceAuditReclaimBandSuppression:
 
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), escalation_queue=fake_eq, speculation_depth=2,
+            timing=lane_timing(worktree_grace_secs=self._DETECT, periodic_reap_min_age_secs=self._REAP_AGE),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._DETECT
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._REAP_AGE
         worker.RESOURCE_AUDIT_REAP_GRACE_SWEEPS = self._SWEEPS
         worker._reap_interval_s = self._REAP_INTERVAL
         assert worker._resource_audit_escalation_age_secs() == self._ESCALATION_FLOOR
@@ -1862,13 +1896,14 @@ class TestResourceAuditFingerprint:
     _FAR_REAP_AGE = 100_000.0
     _IN_BAND_AGE = 150.0
 
-    def _worker(self, git_ops: GitOps):
+    def _worker(self, git_ops: GitOps, **timing: float):
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue(), speculation_depth=2)
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._DETECT
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._FAR_REAP_AGE
-        return worker
+        floors = {'worktree_grace_secs': self._DETECT, 'periodic_reap_min_age_secs': self._FAR_REAP_AGE}
+        return SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(), speculation_depth=2,
+            timing=lane_timing(**{**floors, **timing}),
+        )
 
     def test_the_volatile_age_figure_is_stripped(self, git_ops: GitOps) -> None:
         """(a) The SAME leak audited an hour apart is the same fingerprint.
@@ -1894,13 +1929,12 @@ class TestResourceAuditFingerprint:
         assert _resource_audit_fingerprint(early) == _resource_audit_fingerprint(later)
 
     def test_the_reclaim_disposition_is_not_stripped(self, git_ops: GitOps) -> None:
-        """(b) Crossing PERIODIC_REAP_MIN_AGE_SECS is a real transition —
+        """(b) Crossing the periodic reap floor is a real transition —
         'scheduled for automatic reclaim' becoming 'reclaim overdue' must
         force an immediate re-log, not be coalesced away."""
         from orchestrator.merge_lane.worker import _resource_audit_fingerprint
 
-        worker = self._worker(git_ops)
-        worker.PERIODIC_REAP_MIN_AGE_SECS = 200.0
+        worker = self._worker(git_ops, periodic_reap_min_age_secs=200.0)
         _mkdir_worktree(git_ops, '_merge-crossing', mtime=self._NOW - self._IN_BAND_AGE)
 
         scheduled = worker.worktree_ledger_violations(now=self._NOW)
@@ -1917,8 +1951,8 @@ class TestResourceAuditFingerprint:
         The docstring on ``_resource_audit_fingerprint`` lists ``grace`` under
         'everything else is deliberately kept' and promises 'a deployment that
         changes the floor SHOULD re-log' — but the regex once elided the grace
-        figure alongside the age, so a hot reload of
-        ``RESOURCE_AUDIT_WORKTREE_GRACE_SECS`` mid-episode was coalesced away
+        figure alongside the age, so a change of the worktree grace
+        (``LaneTimingBudgets.worktree_grace_secs``) mid-episode was coalesced away
         and the operator never learned the floor had moved.  No case held the
         grace non-constant, which is why the contradiction survived; this is
         that case.
@@ -1927,10 +1961,8 @@ class TestResourceAuditFingerprint:
 
         _mkdir_worktree(git_ops, '_merge-floor', mtime=self._NOW - self._IN_BAND_AGE)
 
-        tight = self._worker(git_ops)
-        tight.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = 50.0
-        loose = self._worker(git_ops)
-        loose.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = 100.0
+        tight = self._worker(git_ops, worktree_grace_secs=50.0)
+        loose = self._worker(git_ops, worktree_grace_secs=100.0)
 
         # Same tree, same clock, same disposition — ONLY the floor differs.
         at_tight = tight.worktree_ledger_violations(now=self._NOW)
@@ -2106,9 +2138,8 @@ class TestResourceAuditLogCoalescence:
 
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), escalation_queue=fake_eq, speculation_depth=2,
+            timing=lane_timing(worktree_grace_secs=self._DETECT, periodic_reap_min_age_secs=self._FAR_REAP_AGE),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._DETECT
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._FAR_REAP_AGE
         return worker
 
     def _drive(self, worker, polls: int, *, start_poll: int = 0) -> None:
@@ -2362,9 +2393,8 @@ class TestResourceAuditClearLine:
             git_ops, asyncio.Queue(),
             escalation_queue=_FakeEscalationQueue(open_l1=True),  # never pages
             speculation_depth=2,
+            timing=lane_timing(worktree_grace_secs=self._DETECT, periodic_reap_min_age_secs=self._FAR_REAP_AGE),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._DETECT
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._FAR_REAP_AGE
         return worker
 
     def _drive(self, worker, polls: int, *, start_poll: int = 0) -> None:
@@ -2554,9 +2584,11 @@ class TestResourceAuditLogLevels:
             git_ops, asyncio.Queue(),
             escalation_queue=_FakeEscalationQueue(open_l1=True),  # never pages
             speculation_depth=2,
+            timing=lane_timing(
+                worktree_grace_secs=self._DETECT,
+                periodic_reap_min_age_secs=self._FAR_REAP_AGE if reap_age is None else reap_age,
+            ),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._DETECT
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._FAR_REAP_AGE if reap_age is None else reap_age
         worker.RESOURCE_AUDIT_LOG_COALESCE_CAP_POLLS = 10_000
         return worker
 
@@ -2721,9 +2753,8 @@ class TestHeartbeatPathCoalescence:
             git_ops, asyncio.Queue(),
             escalation_queue=_FakeEscalationQueue(open_l1=True),  # never pages
             speculation_depth=2,
+            timing=lane_timing(worktree_grace_secs=self._DETECT, periodic_reap_min_age_secs=self._FAR_REAP_AGE),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = self._DETECT
-        worker.PERIODIC_REAP_MIN_AGE_SECS = self._FAR_REAP_AGE
         worker.RESOURCE_AUDIT_LOG_COALESCE_CAP_POLLS = 10_000
         return worker
 

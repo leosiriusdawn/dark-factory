@@ -4075,6 +4075,11 @@ effect until a full restart):**
 - The merge-lane `git.*` structural fields
 - `usage_cap.*` (the whole multi-account failover config, including
   `scoped_cap_models` — see [§7](#7-model-routing))
+- `merge_verify_progress.*` — the merge worker derives its lane timing
+  budgets (no-progress budget, worktree grace, periodic reap floor) once at
+  start from the merge-verify budget; an edit that breaks an INV-16
+  `lane-budgets-exceed-verify-timeouts` ordering is refused at load and at
+  reload, naming both values
 
 **Always read the returned `applied` / `restart_required` dispositions**
 from the reload call — not just its top-level `reloaded` flag. A reload

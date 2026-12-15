@@ -102,11 +102,13 @@ from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     DiskGuardOutcome,
     InflightVerifyResult,
+    LaneTimingBudgets,
     MergeOutcome,
     MergeRequest,
     RemergeBase,
     RemergeReason,
     SpeculativeItem,
+    package_default_lane_timing,
 )
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
@@ -199,6 +201,14 @@ def pinned_batch_size(size: int, **leaves: Any) -> MergeEvidenceConfig:
         start_defect_rate=0, start_cleared_defect_rate=0, fit_rates=False,
         max_fresh=size, max_total=size, **leaves,
     )
+
+
+def lane_timing(**overrides: float) -> LaneTimingBudgets:
+    """A bare lane's timing budgets with *overrides*, e.g. a sub-second no-progress budget.
+
+    Direct construction checks no INV-16 ordering, so a scene can pin small or equal values.
+    """
+    return dataclasses.replace(package_default_lane_timing(), **overrides)
 
 
 def lane_scene_config(

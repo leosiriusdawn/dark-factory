@@ -2297,9 +2297,9 @@ class TestFinalizeInflightRunnerUnavailableWorktreeLedger:
 
         Deregistering alone would trade a heartbeat-pinned ledger leak for an
         on-disk orphan that only ``_maybe_reap_orphaned_merge_worktrees``
-        eventually claims (at the PERIODIC_REAP_MIN_AGE_SECS floor), and that
+        eventually claims (at the LaneTimingBudgets.periodic_reap_min_age_secs floor), and that
         would meanwhile become a recurring ``worktree_ledger_violations`` I6
-        finding once past RESOURCE_AUDIT_WORKTREE_GRACE_SECS.  Reclaim it at
+        finding once past LaneTimingBudgets.worktree_grace_secs.  Reclaim it at
         the moment the item is known dead — ``_record_dead_base`` four lines
         later in the same branch has just declared its merge commit dead.
         """

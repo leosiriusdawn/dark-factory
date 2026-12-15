@@ -64,6 +64,7 @@ from orchestrator.merge_lane.types import (
     InflightStatus,
     InflightVerifyResult,
     ItemLifecycleState,
+    LaneTimingBudgets,
     MergeOutcome,
     MergeRequest,
     NoHost,
@@ -203,33 +204,15 @@ def _predispatch(item: SpeculativeItem, status: InflightStatus) -> InflightEntry
 class VerifyDispatcher:
     """Runs the lane's verifies and owns their tuning and counts.
 
-    The tuning is class-level with per-instance overrides read live, so a
-    test sets a small value on the instance the worker exposes as
-    ``verify_dispatch``.
+    The no-progress budget and probe interval come from the lane's
+    :class:`LaneTimingBudgets`, fixed at construction. The rest of the tuning
+    is class-level with per-instance overrides read live, so a test sets a
+    small value on the instance the worker exposes as ``verify_dispatch``.
     """
 
     VERIFY_ABANDON_POLL_SECS: float = 10.0
     """How often an in-flight verify, and the verifier loop's waits, re-check
     for an abandoned waiter or an operator halt; negligible over a verify."""
-
-    INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS: float = 5400.0
-    """No-progress budget before an in-flight verify is aborted (task 2420).
-
-    Progress is a live remote dispatch, CPU in the verify's process tree, or a
-    newer content mtime under the worktree, on both lease kinds (tasks 2566,
-    5290). INVARIANT: this exceeds the longest per-command verify timeout a
-    target can authorise (3600s on dark-factory), since a command inside its
-    own sanctioned runtime is healthy by definition and the CPU signal can be
-    absent; raise it if any per-command budget passes 5400s (incident: task
-    4659, 2e58a8fc28). A genuinely hung verify holds its host
-    budget x MAX_INFLIGHT_DEAD_VERIFY_ABORTS = 4.5h before resolving blocked.
-    """
-
-    INFLIGHT_VERIFY_PROGRESS_PROBE_SECS: float = 60.0
-    """Throttle on the progress probes, independent of the abort-poll cadence.
-    A probe reads the tree's CPU fingerprint and walks the worktree for its
-    newest content mtime only while that is silent, so the default assumes
-    thousands, not millions, of entries outside ``.git``."""
 
     MAX_INFLIGHT_DEAD_VERIFY_ABORTS: int = 3
     """Consecutive no-progress aborts of one task before it resolves 'blocked'
@@ -280,6 +263,7 @@ class VerifyDispatcher:
         merger: MergerAnchor,
         worktrees: DispatchWorktrees,
         contention: LeaseContention,
+        timing: LaneTimingBudgets,
     ) -> None:
         self._git_ops = git_ops
         self._host_allocator = host_allocator
@@ -304,6 +288,7 @@ class VerifyDispatcher:
             clock=clock,
             halt=halt,
             tuning=self,
+            timing=timing,
             counters=self._counters,
             custody=custody,
             chain_planning=chain_planning,
