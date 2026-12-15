@@ -51,6 +51,7 @@ from shared.task_claimant import (
     claimant_liveness_violation,
 )
 from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
+from shared.watchdog_bounds import require_startup_extension_covers_grace
 from shared.yaml_memo import load_yaml_file
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -454,6 +455,28 @@ class TimeoutsConfig(BaseModel):
             "per-role-ceiling kill (B7 conservative degrade)."
         ),
     )
+    server_error_startup_grace_secs: float = Field(
+        default=900.0,
+        ge=0,
+        description=(
+            "The pre-turn-1 bound (seconds) a run gets instead of "
+            "startup_grace_secs once its session transcript proves startup "
+            "completed (shared.cli_invoke.startup_complete_for_session; C5 of "
+            "plans/server-side-api-error-handling-prd.md; "
+            "docs/startup-completion-artifact-matrix.md). Must be >= "
+            "startup_grace_secs; setting it equal to startup_grace_secs turns "
+            "the extension off. The per-role ceiling still caps it."
+        ),
+    )
+
+    @model_validator(mode='after')
+    def _startup_extension_covers_grace(self) -> 'TimeoutsConfig':
+        require_startup_extension_covers_grace(
+            'timeouts',
+            startup_grace_secs=self.startup_grace_secs,
+            server_error_startup_grace_secs=self.server_error_startup_grace_secs,
+        )
+        return self
 
 
 class BackendsConfig(BaseModel):
