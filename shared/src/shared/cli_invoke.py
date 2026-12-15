@@ -2477,9 +2477,10 @@ class TranscriptWatch:
     group that every other backend gets. So ``TranscriptWatch()``, with no
     session to read, is how a caller asks for the claude kill on its own.
 
-    ``server_error_startup_grace_secs`` is opt-in: set, it replaces
-    ``startup_grace_secs`` as the pre-turn-1 bound once the transcript proves
-    startup completed (C5); None keeps today's behaviour.
+    ``server_error_startup_grace_secs`` is opt-in: set above
+    ``startup_grace_secs``, it replaces that as the pre-turn-1 bound once the
+    transcript proves startup completed (C5); None, or a value equal to the
+    grace, keeps today's behaviour.
     """
 
     session_id: str | None = None
@@ -2502,10 +2503,22 @@ class TranscriptWatch:
             server_error_startup_grace_secs=self.server_error_startup_grace_secs,
         )
 
+    @property
+    def effective_startup_extension_secs(self) -> float | None:
+        """The extension a proven start gets, or None when it would not move the kill later.
+
+        An extension equal to the grace is off, as the orchestrator's
+        ``timeouts.server_error_startup_grace_secs`` documents: the kill keeps
+        its time and its ``startup_grace`` name, and no predicate read is paid.
+        """
+        extension = self.server_error_startup_grace_secs
+        return extension if extension is not None and extension > self.startup_grace_secs else None
+
     def startup_bound(self, *, startup_complete: bool | None) -> tuple[KillRegime, float]:
         """The pre-turn-1 kill bound in force, given the startup-completion verdict."""
-        if startup_complete is True and self.server_error_startup_grace_secs is not None:
-            return KillRegime.SERVER_ERROR_STARTUP_GRACE, self.server_error_startup_grace_secs
+        extension = self.effective_startup_extension_secs
+        if startup_complete is True and extension is not None:
+            return KillRegime.SERVER_ERROR_STARTUP_GRACE, extension
         return KillRegime.STARTUP_GRACE, self.startup_grace_secs
 
 
@@ -4969,7 +4982,7 @@ async def run_cli_subprocess(
                 if not seen_turn and live_turns == 0 and elapsed >= startup_bound_secs:
                     if (
                         startup_regime is KillRegime.STARTUP_GRACE
-                        and watch.server_error_startup_grace_secs is not None
+                        and watch.effective_startup_extension_secs is not None
                     ):
                         # live_turns == 0 came from a read, which needs both.
                         assert config_dir is not None and session_id is not None

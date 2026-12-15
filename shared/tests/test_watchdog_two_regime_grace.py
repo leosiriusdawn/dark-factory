@@ -76,6 +76,13 @@ class TestTranscriptWatchStartupBound:
 
         assert watch.startup_bound(startup_complete=True) == (KillRegime.STARTUP_GRACE, 120.0)
 
+    def test_an_extension_equal_to_the_grace_is_off(self) -> None:
+        # timeouts.server_error_startup_grace_secs documents equal as "off":
+        # a proven start must keep the plain regime, not rename it.
+        watch = TranscriptWatch(startup_grace_secs=0.5, server_error_startup_grace_secs=0.5)
+
+        assert watch.startup_bound(startup_complete=True) == (KillRegime.STARTUP_GRACE, 0.5)
+
 
 class TestStartupCompleteForSession:
     def test_the_corpus_records_every_verdict(self) -> None:
@@ -176,6 +183,20 @@ class TestBoundaryRow13:
         )
 
         assert parse_kill_stderr(result.stderr)[1:3] == ('startup_grace', '0.05s')
+
+    async def test_an_extension_equal_to_the_grace_kills_at_the_grace_without_reading(
+        self, tmp_path: Path,
+    ) -> None:
+        with patch(
+            'shared.cli_invoke.startup_complete_for_session', wraps=startup_complete_for_session,
+        ) as predicate:
+            result = await _watch_row(
+                _ROWS_BY_ID['healthy_pre_first_token_5rec'], tmp_path,
+                timeout_seconds=30.0, server_error_startup_grace_secs=_GRACE_SECS,
+            )
+
+        assert parse_kill_stderr(result.stderr)[1:3] == ('startup_grace', '0.05s')
+        predicate.assert_not_called()
 
     @pytest.mark.parametrize(
         'row_id',
