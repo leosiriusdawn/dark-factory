@@ -768,7 +768,7 @@ class QueuedWorkSettle:
         """The task returns to pending with its work and record, a requeue that does not count (noted toward the storm escape)."""
         self._scheduler.note_uncounted_requeue(self._task_id)
         logger.info('Task %s: the settle returns it to pending: %s', self._task_id, detail)
-        return Requeued(RequeueCause.RESTACK_CONFLICT, detail)
+        return Requeued(RequeueCause.QUEUED_WORK_RESTACK_CONFLICT, detail)
 
     def _hold(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> None:
         """Sealed only while every edge is live and in order (PRD 5.2); working otherwise."""

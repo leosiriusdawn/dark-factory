@@ -665,7 +665,7 @@ class TestTheRestack:
         verdict, settling = await _settle_to_the_end(scene)
 
         assert isinstance(verdict, Requeued)
-        assert verdict.cause is RequeueCause.RESTACK_CONFLICT
+        assert verdict.cause is RequeueCause.QUEUED_WORK_RESTACK_CONFLICT
         assert own_file('S') in verdict.detail
         assert await scene.tip(N) == n_tip
         assert (await scene.ledger.read(N_BRANCH)).base == scene.base
@@ -683,7 +683,7 @@ class TestTheRestack:
         verdict, _ = await _settle_to_the_end(scene)
 
         assert isinstance(verdict, Requeued)
-        assert verdict.cause is RequeueCause.RESTACK_CONFLICT
+        assert verdict.cause is RequeueCause.QUEUED_WORK_RESTACK_CONFLICT
         assert await scene.tip(N) == n_tip
         assert (await scene.ledger.read(N_BRANCH)).base == scene.base
         assert noted == [N]

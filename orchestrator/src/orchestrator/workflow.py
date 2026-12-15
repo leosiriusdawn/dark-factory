@@ -288,7 +288,10 @@ from orchestrator.plan_descope import (
 )
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.queued_work_settle import (
+    Blocked,
     QueuedWorkSettle,
+    Requeued,
+    Returned,
     Settled,
     SettleEntry,
     SettleEntryState,
@@ -5096,6 +5099,20 @@ class TaskWorkflow:
             self._base_commit = main
             self._settle_submission_owed = True
             return None
+        if isinstance(verdict, Returned):
+            return await self._exit_requeued(
+                f'queued_work_returned: task {verdict.edge.task}, a dependency this task is built on, dropped out',
+                detail=f'{verdict.edge.task} at {verdict.edge.tip}; the branch and its stack-base record are kept',
+                api_error_status=None, requeue_cause=RequeueCause.QUEUED_WORK_RETURNED,
+                counts_against_requeue_cap=False,
+            )
+        if isinstance(verdict, Requeued):
+            return await self._exit_requeued(
+                f'{verdict.cause.value}: {verdict.detail}', detail=verdict.detail,
+                api_error_status=None, requeue_cause=verdict.cause, counts_against_requeue_cap=False,
+            )
+        if isinstance(verdict, Blocked):
+            return await self._mark_blocked(verdict.reason, detail=verdict.reason, merge_phase=True)
         return await self._mark_blocked(f'The settle at merge entry ended {verdict!r}', merge_phase=True)
 
     async def _settle_wait(self, change: Awaitable[int], timeout: float) -> bool:

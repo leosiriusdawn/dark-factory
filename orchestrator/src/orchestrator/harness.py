@@ -11949,7 +11949,7 @@ class Harness:
         # guard (whose established role as a test no-op hook is preserved) and
         # BEFORE the outcome branch below: requeues accumulate, DONE/BLOCKED
         # reset.  A requeue whose cause was not a dispatch attempt skips the
-        # tracker (orchestrator/src/orchestrator/requeue_cause.py::NOT_A_DISPATCH_ATTEMPT).
+        # tracker (orchestrator/src/orchestrator/requeue_cause.py::UNCOUNTED_REQUEUE_CAUSES).
         #
         # Deliberately independent of report.counts_against_requeue_cap: if you
         # are editing the cap logic below, see
