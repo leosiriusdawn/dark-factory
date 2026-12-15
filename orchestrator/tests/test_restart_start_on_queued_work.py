@@ -12,7 +12,6 @@ revert leaves, carrying its metadata.  Edges compare as ``(task, kind, tip)``.
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -37,10 +36,6 @@ pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asynci
 
 LOCK, DEPENDENCY = 'lock', 'dependency'
 _STORED_PLACE = '1700000000.0'
-
-
-def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
-    return subprocess.run(['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=repo).returncode == 0
 
 
 def _seen(view: AgentView | None) -> AgentView:
@@ -121,9 +116,9 @@ class TestRow34RestartWhileWorking:
         new_base, new_edges = await _base_and_edges(second, 'N')
         assert new_base != old_base
         assert new_edges == {('S', LOCK, s_tip)}
-        assert _is_ancestor(second.repo, s_tip, new_base)
-        assert _is_ancestor(second.repo, await second.main(), new_base)
-        assert _is_ancestor(second.repo, new_base, view.head)
+        assert await second.git_ops.is_ancestor(s_tip, new_base)
+        assert await second.git_ops.is_ancestor(await second.main(), new_base)
+        assert await second.git_ops.is_ancestor(new_base, view.head)
         assert (view.cwd / 'n.py').read_text() == 'n\n'
         first_start, second_start = _dispatched(second, 'N')
         assert second_start['base'] == new_base != first_start['base']
@@ -149,7 +144,7 @@ class TestRow34RestartWhileWorking:
 
         _, edges = await _base_and_edges(second, 'D')
         assert edges == {('P', DEPENDENCY, p_tip)}
-        assert _is_ancestor(second.repo, p_tip, view.head)
+        assert await second.git_ops.is_ancestor(p_tip, view.head)
         assert (view.cwd / 'd.py').read_text() == 'd\n'
         assert _recut_writes(second, 'D') == []
 
@@ -199,10 +194,10 @@ class TestRow36ADependencyThatWillNeverLand:
         assert {EARLY_START_METADATA_KEY: dropped_early_start_mark()} in written
         parked = executed[RECUT_EXECUTED_KEY]['parked_branch']
         # Quarantining the worktree may snapshot what it left uncommitted on top.
-        assert parked and _is_ancestor(rig.repo, d_tip, await rev_parse(rig.repo, parked))
+        assert parked and await rig.git_ops.is_ancestor(d_tip, await rev_parse(rig.repo, parked))
         assert (await ledger_of(rig.git_ops).read('task/D')).state is StackRecordState.ABSENT
-        assert _is_ancestor(rig.repo, await rig.main(), view.head)
-        assert not _is_ancestor(rig.repo, p_tip, view.head)
+        assert await rig.git_ops.is_ancestor(await rig.main(), view.head)
+        assert not await rig.git_ops.is_ancestor(p_tip, view.head)
 
     async def test_an_unknown_landing_requeues_uncounted_and_moves_nothing(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
