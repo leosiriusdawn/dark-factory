@@ -166,7 +166,7 @@ class TestGraphitiBackendCloseReleasesSdkClients:
     ):
         await _start_census()
         backend = GraphitiBackend(mock_config)
-        await backend.initialize(skip_maintenance=True)
+        await backend.initialize()
         await _write_one_episode(backend, 'g1')
 
         built = _leaked_async_httpx_clients()
@@ -185,7 +185,7 @@ class TestGraphitiBackendCloseReleasesSdkClients:
         monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
         await _start_census()
         backend = GraphitiBackend(mock_config)
-        await backend.initialize(skip_maintenance=True)
+        await backend.initialize()
         await _write_one_episode(backend, 'g1')
 
         built = _leaked_async_httpx_clients()
@@ -205,7 +205,7 @@ class TestGraphitiBackendCloseReleasesSdkClients:
         assert isinstance(llm, OpenAIClient)
         assert emb is not None
         backend = GraphitiBackend(mock_config)
-        await backend.initialize(skip_maintenance=True, llm_client=llm, embedder=emb)
+        await backend.initialize(llm_client=llm, embedder=emb)
         await _write_one_episode(backend, 'g1')
 
         built = _leaked_async_httpx_clients()

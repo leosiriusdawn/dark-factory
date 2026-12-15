@@ -642,6 +642,8 @@ async def run_server():
         recon_ledger=recon_ledger,
     )
     await memory_service.initialize()
+    # Separate from start(): reconciliation starts between the two (D10 of plans/fm-cross-process-identity-exclusion-prd.md).
+    await memory_service.run_startup_maintenance()
     width_sweep = WidthSweep.over_stores(
         width_guard, width_registry, graphiti.graph_access,
         AsyncQdrantClient(url=config.mem0.qdrant_url, timeout=int(config.queue.backend_read_timeout_seconds)),

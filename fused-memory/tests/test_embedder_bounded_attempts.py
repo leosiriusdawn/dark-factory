@@ -116,7 +116,7 @@ async def mem0_backend(config: FusedMemoryConfig) -> AsyncIterator[Mem0Backend]:
 @asynccontextmanager
 async def graphiti_backend(config: FusedMemoryConfig) -> AsyncIterator[GraphitiBackend]:
     backend = GraphitiBackend(config)
-    await backend.initialize(skip_maintenance=True)
+    await backend.initialize()
     try:
         yield backend
     finally:

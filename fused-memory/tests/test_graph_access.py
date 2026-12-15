@@ -555,9 +555,7 @@ class TestTheConnectionHasASocketTimeout:
         mock_config.graphiti.falkordb.uri = 'redis://falkor-host:6390'
         mock_config.graphiti.falkordb.socket_timeout_seconds = 12.5
 
-        await GraphitiBackend(mock_config, registered_graph_ids=()).initialize(
-            skip_maintenance=True,
-        )
+        await GraphitiBackend(mock_config, registered_graph_ids=()).initialize()
 
         falkor_db.assert_called_once_with(
             host='falkor-host',
@@ -621,9 +619,7 @@ class TestOpenFalkorGraphAccess:
         mock_config.graphiti.falkordb.password = password
         mock_config.graphiti.falkordb.socket_timeout_seconds = 12.5
 
-        await GraphitiBackend(mock_config, registered_graph_ids=()).initialize(
-            skip_maintenance=True,
-        )
+        await GraphitiBackend(mock_config, registered_graph_ids=()).initialize()
         async with self._opened(mock_config.graphiti.falkordb):
             pass
 

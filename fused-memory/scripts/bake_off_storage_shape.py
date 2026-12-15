@@ -193,25 +193,20 @@ a standing exemption for whatever it becomes:
     ``fused_memory/config/schema.py::Mem0BackendConfig.persist_history``).  So
     the capability the preflight probes for is not one the seeding path needs.
 
-THE RESIDUAL, stated rather than papered over — and scoped to the LIVE path
-(i.e. absent ``--replay-fetches``): on that path ``run_bake_off`` builds a
-real ``MemoryService(config)`` and awaits ``memory.initialize()``, which runs
-Graphiti startup maintenance — index creation plus the W6-ε dup-uuid-edge
-scan-and-REPAIR — against the production FalkorDB, under no prefix bound at
-all.  That is NOT covered by anything above, and it is not specific to this
-script: no ``run()``-level guard in any of the scripts task 4293 guarded
-dominates ``initialize()`` either, because ``initialize()`` runs before
-``run()`` is called.  It is a systemic gap tracked by tasks 4318 and 4350, and
-is deliberately not claimed as handled here.
-
-The scoping is a narrowing of the CLAIM, not a weakening of the warning: on a
-live run the residual above applies in full.  It is stated because the
-unqualified form was false in the safe direction — ``run_bake_off`` takes its
-replay short-circuit and returns via
+NO RESIDUAL FROM ``initialize()``.  On the LIVE path (absent
+``--replay-fetches``) ``run_bake_off`` opens a real ``MemoryService`` through
+``maintenance_stores``, whose FULL opening awaits ``memory.initialize()``.
+That used to run Graphiti startup maintenance — index creation plus the W6-ε
+dup-uuid-edge scan-and-REPAIR — against the production FalkorDB, under no
+prefix bound, before any ``run()``-level guard could dominate it: a systemic
+gap tasks 4318 and 4350 tracked.  Since PRD ε
+(plans/fm-cross-process-identity-exclusion-prd.md R3) ``initialize()``
+performs no graph write: graph startup maintenance runs only in the server
+(``MemoryService.run_startup_maintenance``, called by
+``server/main.py::run_server``), so that gap is closed.  A replay never gets
+that far anyway: ``run_bake_off`` returns via
 ``bake_off_storage_shape.py::_replay_bake_off`` BEFORE ``MemoryService`` is
-ever constructed, so a replay reaches no ``initialize()`` and inherits none of
-this.  In a file whose whole point is honest disclosure of unprobed
-mutations, overstating one is still drift.
+ever constructed.
 """
 from __future__ import annotations
 
