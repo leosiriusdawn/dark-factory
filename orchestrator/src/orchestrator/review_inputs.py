@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from pathlib import Path
 
 import yaml
@@ -31,7 +31,7 @@ _GIT_TIMEOUT_SECS = 120.0
 async def collect_review_change(checkout: Path, base: str) -> ReviewChange:
     """The change ``<base>...HEAD`` in *checkout*: its diff and every path it touches."""
     span = f'{base}...HEAD'
-    diff, numstat = await asyncio.gather(
+    diff, numstat = await _all_or_cancel_siblings(
         _git_output(checkout, base, ['git', 'diff', '--no-renames', span]),
         _git_output(checkout, base, ['git', 'diff', '--no-renames', '--numstat', '-z', span]),
     )
@@ -93,6 +93,27 @@ def _conventions_or_none(path: Path) -> tuple[ReviewConvention, ...]:
     except ValueError as exc:
         logger.warning('Reviewing without project conventions: %s', exc)
         return ()
+
+
+async def _all_or_cancel_siblings(*coros: Coroutine[object, object, str]) -> list[str]:
+    """Await *coros* concurrently; on the first failure cancel and drain the rest.
+
+    A bare ``asyncio.gather`` raises the first error but leaves the sibling
+    running, so the caller would see the exception while a git child and its
+    task were still live. Here no task started by this call outlives it.
+    """
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for task in tasks:
+            if task.done() and not task.cancelled() and task.exception() is not None:
+                raise task.exception()  # type: ignore[misc]
+        return [task.result() for task in tasks]
+    finally:
+        pending = [t for t in tasks if not t.done()]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _git_output(checkout: Path, base: str, cmd: list[str]) -> str:

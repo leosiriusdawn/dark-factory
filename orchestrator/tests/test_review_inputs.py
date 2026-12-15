@@ -7,11 +7,13 @@ would only test the fake.
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from orchestrator import review_inputs
 from orchestrator.agents.review_briefing import ChangedFile, ReviewConvention
 from orchestrator.review_inputs import (
     collect_review_change,
@@ -20,6 +22,13 @@ from orchestrator.review_inputs import (
 )
 
 pytestmark = pytest.mark.medium
+
+
+class _Result:
+    def __init__(self, ok: bool, stdout: str, stderr: str):
+        self.ok = ok
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -122,6 +131,30 @@ class TestCollectReviewChange:
 
         assert base in str(raised.value)
         assert git_stderr in str(raised.value)
+
+    @pytest.mark.defect('followup:14084:review-inputs-gather-leak')
+    async def test_a_failing_diff_leaves_no_sibling_git_task_running(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        release = asyncio.Event()
+        sibling_started = asyncio.Event()
+
+        async def fake_run_git(cmd, **_kwargs):
+            if '--numstat' in cmd:
+                sibling_started.set()
+                await release.wait()
+                return _Result(True, '', '')
+            await sibling_started.wait()
+            return _Result(False, '', 'boom')
+
+        monkeypatch.setattr(review_inputs, 'run_git', fake_run_git)
+        before = asyncio.all_tasks()
+
+        with pytest.raises(RuntimeError, match='boom'):
+            await collect_review_change(repo, 'abc')
+
+        leaked = asyncio.all_tasks() - before
+        assert not leaked
 
 
 class TestLoadReviewConventions:
