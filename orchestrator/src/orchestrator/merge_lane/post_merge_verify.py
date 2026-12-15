@@ -23,6 +23,8 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from shared.project_layout import verify_logs_dir
+
 from orchestrator import chronic_flake
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_recorder import record_merge_flake_suppression
@@ -426,7 +428,7 @@ class _PostMergeVerify:
 
     @property
     def archive_root(self) -> Path:
-        return self.req.config.project_root / 'data' / 'verify-logs'
+        return verify_logs_dir(self.req.config.project_root)
 
     async def run(self) -> MergeOutcome | None:
         # Pre-verify disk guard: if free space is low, prune stale merge
