@@ -6,8 +6,9 @@ set out of orchestrator/src/orchestrator/merge_lane/types.py into
 shared/src/shared/merge_outcomes.py. The snapshots below were taken from the
 definitions before the move. Each recorded member must still exist with the same
 name and value; members added later are allowed, so a task that adds one only
-edits the source file. The non-terminal set changes only by a deliberate
-decision, so it is pinned exactly, together with the ``is_terminal`` split it
+edits the source file, while a task that removes or renames one edits the
+snapshot here too. The non-terminal set changes only by a deliberate
+decision, so it is pinned exactly, and so is the ``is_terminal`` split it
 drives. shared tests may not import orchestrator, so the check that the
 orchestrator binds these same objects lives in
 orchestrator/tests/test_shared_run_vocabulary.py.
@@ -258,10 +259,5 @@ def test_non_terminal_outcomes_unchanged_by_the_move() -> None:
     assert recorded == NON_TERMINAL_OUTCOMES
 
 
-def test_is_terminal_is_false_exactly_for_the_non_terminal_set() -> None:
-    disagreeing = sorted(
-        m.value for m in OutcomeKind if m.is_terminal is not (m not in NON_TERMINAL_OUTCOMES)
-    )
-    assert not disagreeing, (
-        f'OutcomeKind.is_terminal disagrees with NON_TERMINAL_OUTCOMES for: {disagreeing}'
-    )
+def test_is_terminal_is_false_exactly_for_the_outcomes_recorded_before_the_move() -> None:
+    assert {m.value for m in OutcomeKind if not m.is_terminal} == _NON_TERMINAL_BEFORE_THE_MOVE

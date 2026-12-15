@@ -17,11 +17,11 @@ class OutcomeKind(StrEnum):
     ``orchestrator/src/orchestrator/merge_lane/types.py::InflightStatus`` and
     ``shared/src/shared/run_events.py::EventType``) enumerating every
     ``data['outcome']`` value passed to
-    ``orchestrator/src/orchestrator/merge_lane/worker.py::_emit_merge_attempt``. Members
+    ``orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt``. Members
     are ``str`` instances, so every existing ``==``/``in``/JSON comparison
     against the raw outcome strings keeps working unchanged, and
-    ``EventStore.emit``'s ``json.dumps`` produces byte-identical payloads to
-    before this enum existed.
+    ``orchestrator/src/orchestrator/event_store.py::EventStore.emit``'s
+    ``json.dumps`` produces byte-identical payloads to before this enum existed.
 
     Member names are lowercase and match their values, following
     ``EventType``'s convention (the event-vocabulary sibling emitted
@@ -85,7 +85,8 @@ NON_TERMINAL_OUTCOMES: frozenset[OutcomeKind] = frozenset({
 
 ``cas_retry``/``gate_retry``: the attempt continues (a retry is queued).
 ``post_merge_generation_chained``: the gen-(n+1) request is enqueued by
-``_maybe_auto_chain_generation`` BEFORE this emit, so the merge is still live.
+``orchestrator/src/orchestrator/merge_lane/worker.py::_maybe_auto_chain_generation``
+BEFORE this emit, so the merge is still live.
 ``plan_files_narrowed``: a mid-submission waypoint — enqueue / ``merge_queued``
 follows in the same flow.
 """
