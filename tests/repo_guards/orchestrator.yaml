@@ -5,7 +5,9 @@
 # of shared/tests, scripts/tests and tests/scripts. A member module's verify
 # cache key covers only that member, its closure and root blobs, so a guard
 # reading a sibling tree there could pass on a stale cached result. This module
-# is never cached, so every merge gate runs it in full.
+# is never cached, so every merge gate runs it in full. A task verify also runs
+# it in full on a production diff in a registered module
+# (docs/task-role-pytest-floor.md).
 #
 # Placement is pinned from outside the module by
 # tests/scripts/test_repo_guards_module_placement.py.

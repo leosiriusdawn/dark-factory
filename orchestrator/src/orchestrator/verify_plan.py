@@ -2,8 +2,8 @@
 
 Unifies the twice-fixed scope decision between ``scope_module_config`` and
 ``_build_fallback_config`` (verify.py) behind a single pure
-``derive_verify_plan``: file classification happens EXACTLY ONCE via
-``FileKind``, so the class of bug independently fixed in both call sites
+``derive_verify_plan``: file classification has ONE decision tree,
+``classify_file``'s ``FileKind`` ladder, so the class of bug independently fixed in both call sites
 (task-1077 conftest, task-1852 data-module) closes by construction.
 """
 
@@ -1336,17 +1336,28 @@ def with_demanded_modules(
 ) -> list[ModuleConfig]:
     """*module_configs* widened by every registered module the verify plan demands: the one home of the task-role module set.
 
-    Two sources demand a module: the consumers of a touched behavioural
-    artifact (:func:`with_artifact_consumer_modules`), and the registered
-    modules holding runnable ids of *screen*, the attempt's one
-    :func:`task_screen` evaluation (``plans/merge-pre-verify-screen-prd.md``
-    decision 2, task 7920). The screen side asks the same
-    :func:`_task_screen_applies` that :func:`derive_verify_plan` consults, so
-    the executor and the planner agree by construction. Merge role and the
-    kill switch leave the artifact widening unchanged. Idempotent, so a
-    boundary may resolve it once and the executor's own call is then a no-op.
+    Three sources demand a module: the consumers of a touched behavioural
+    artifact (:func:`with_artifact_consumer_modules`); every registered
+    never-cached module when :func:`_never_cached_trigger` fires, whatever
+    the screen, asking the same predicate :func:`derive_verify_plan` plans
+    its full suite on (docs/task-role-pytest-floor.md);
+    and the registered modules holding runnable ids of *screen*, the
+    attempt's one :func:`task_screen` evaluation
+    (``plans/merge-pre-verify-screen-prd.md`` decision 2, task 7920). The
+    screen side asks the same :func:`_task_screen_applies` that
+    :func:`derive_verify_plan` consults, so the executor and the planner
+    agree by construction. Merge role adds no module; the kill switch adds
+    no screen module. Idempotent, so a boundary may resolve it once and the
+    executor's own call is then a no-op.
     """
     widened = with_artifact_consumer_modules(config, module_configs, existing_files, role)
+    present = {mc.prefix for mc in widened}
+    never_cached = [
+        mc for mc in config.module_configs_or_empty.values()
+        if _runs_on_every_production_diff(mc) and mc.prefix not in present
+    ]
+    if never_cached and _never_cached_trigger(existing_files, widened, role) is not None:
+        widened = [*widened, *never_cached]
     if not _task_screen_applies(existing_files, widened, config, role):
         return widened
     runnable = screen.node_ids_by_module
@@ -1759,6 +1770,53 @@ def _merge_into_pytest_slot(
     ]
 
 
+def _runs_on_every_production_diff(mc: ModuleConfig) -> bool:
+    """True for a leg every task-role production diff runs in full (docs/task-role-pytest-floor.md)."""
+    return mc.verify_cache == 'never'
+
+
+def _never_cached_trigger(
+    files: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+    role: Literal['merge', 'task'],
+) -> str | None:
+    """The file that makes a *role* verify of *files* over *module_configs* run every never-cached leg, else None.
+
+    The one home of that rule's trigger: :func:`with_demanded_modules` asks
+    it to add the module, :func:`derive_verify_plan` to plan its full suite,
+    so the two cannot drift apart (docs/task-role-pytest-floor.md). Today it
+    is the first of *files* that is production code under a passed module's
+    prefix, at role='task' only. Content-free, so arm 3's SOURCE ∪
+    STRUCTURAL trigger reads as SOURCE here.
+    """
+    if role != 'task':
+        return None
+    return next(
+        (
+            path for mc in module_configs for path in _touched_py_under(mc.prefix, files)
+            if classify_file(path, None) is FileKind.SOURCE
+        ),
+        None,
+    )
+
+
+_NEVER_CACHED_ONLY_SKIP_REASON = 'never-cached leg only — no touched .py file under prefix'
+
+
+def _with_never_cached_suite(runs: list[PlannedRun], mc: ModuleConfig, trigger: str) -> list[PlannedRun]:
+    """*mc*'s *runs* with its pytest slot widened to the full suite, because production file *trigger* was touched."""
+    if mc.test_command is None:
+        return runs
+    test_command = mc.test_command
+    return _merge_into_pytest_slot(
+        runs, mc, _NEVER_CACHED_ONLY_SKIP_REASON,
+        lambda _prior: PlannedRun(
+            mc.prefix, parse_config_command(test_command), ScopeKind.FULL_SUITE,
+            f'pytest: production file {trigger} touched — never-cached leg runs its full suite at task role',
+        ),
+    )
+
+
 def _slot_targets(prior: PlannedRun | None, extra: Sequence[str]) -> tuple[str, ...]:
     """*prior*'s targets plus *extra*, leaving out an id whose file *prior* already targets whole."""
     prior_targets = prior.scoped_targets if prior else ()
@@ -2144,11 +2202,14 @@ def derive_verify_plan(
     """Derive the declarative VerifyPlan for one verify attempt (PRD task γ).
 
     Unifies the twice-fixed scope decision (``scope_module_config`` +
-    ``_build_fallback_config``) behind one pure decision layer: file
-    classification happens EXACTLY ONCE per file via :func:`classify_file`,
-    so D1 (CONFTEST/TEST_DATA -> full-suite pytest) and D2 (STRUCTURAL ->
-    unscoped pyright) are each expressed a single time instead of being
-    reimplemented per call site.
+    ``_build_fallback_config``) behind one pure decision layer: every file
+    classification goes through ONE decision tree, :func:`classify_file`,
+    with no hand-mirrored classifier beside it, so D1 (CONFTEST/TEST_DATA ->
+    full-suite pytest) and D2 (STRUCTURAL -> unscoped pyright) are each
+    expressed a single time instead of being reimplemented per call site.
+    A touched file may be classified more than once: when a never-cached
+    module is passed, :func:`_never_cached_trigger` asks the same ladder
+    again, content-free.
 
     TRIVIAL short-circuit (:func:`is_trivial_diff`): when *existing_files* is
     prose-only — no ``.py``/``.rs`` file and, at role='task', no behavioural
@@ -2170,7 +2231,10 @@ def derive_verify_plan(
     the consumer tests of a touched behavioural artifact join its pytest slot
     (:func:`_with_consumer_tests`) — except when the diff's source is owned by
     no passed module (:func:`_source_owned_by_no_module`), which keeps every
-    module at its 'no files under prefix' run for the caller's full fan-out. *list_py_under*
+    module at its 'no files under prefix' run for the caller's full fan-out.
+    A passed never-cached module runs its full suite whenever
+    :func:`_never_cached_trigger` fires (docs/task-role-pytest-floor.md).
+    *list_py_under*
     (a worktree-root-relative path to the root-relative ``.py`` files at or
     under it, collectable or not) is how the task-role floor enumerates a
     module's whole-tree guard family; without it that floor stays the
@@ -2249,16 +2313,24 @@ def derive_verify_plan(
             {} if _source_owned_by_no_module(existing_files, module_configs)
             else _artifact_consumer_demand(existing_files, module_configs, role)
         )
+        never_cached_trigger = (
+            _never_cached_trigger(existing_files, module_configs, role)
+            if any(_runs_on_every_production_diff(mc) for mc in module_configs)
+            else None
+        )
         for mc in module_configs:
             if merge_full:
                 runs.extend(_derive_full_suite_runs(mc, role))
             else:
+                module_runs = _derive_module_runs(
+                    mc, existing_files, worktree_reader, role=role,
+                    list_py_under=list_py_under,
+                )
+                if never_cached_trigger and _runs_on_every_production_diff(mc):
+                    module_runs = _with_never_cached_suite(module_runs, mc, never_cached_trigger)
                 runs.extend(_with_screen_tests(
                     _with_consumer_tests(
-                        _derive_module_runs(
-                            mc, existing_files, worktree_reader, role=role,
-                            list_py_under=list_py_under,
-                        ),
+                        module_runs,
                         mc, demand.get(mc.prefix), worktree_reader,
                     ),
                     mc,

@@ -11298,10 +11298,11 @@ async def _run_scoped_verification_body(
         _content_cache: dict[str, str | None] = {}
         screen: verify_plan.TaskScreen | None = None
         if task_files:
-            # Tasks 5296 and 7920: the task-role module set is widened by the
-            # registered modules the plan demands, the consumers of a touched
-            # behavioural artifact and the modules holding runnable merge
-            # screen ids (verify_plan.py::with_demanded_modules). Idempotent:
+            # Tasks 5296, 7920 and 9592: the task-role module set is widened by
+            # the registered modules the plan demands, the consumers of a
+            # touched behavioural artifact, the never-cached legs on a
+            # production diff, and the modules holding runnable merge screen
+            # ids (verify_plan.py::with_demanded_modules). Idempotent:
             # the remote task leg already receives the widened set from
             # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
             # screen is evaluated once per attempt, on a worker thread, and
@@ -11317,7 +11318,7 @@ async def _run_scoped_verification_body(
             if added:
                 logger.info(
                     'Verification scope: adding %d module(s) the plan demands '
-                    '(behavioural-artifact consumers, merge screen): %s',
+                    '(behavioural-artifact consumers, never-cached legs, merge screen): %s',
                     len(added), ', '.join(added),
                 )
             module_configs = widened_modules
@@ -11366,9 +11367,11 @@ async def _run_scoped_verification_body(
             if task_files:
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan is the
-                # SOLE decision tree for module scope now — classify_file
-                # runs exactly once per touched file here, not a second time
-                # in a hand-mirrored scope_module_config tree.
+                # SOLE decision tree for module scope now — every touched
+                # file is classified by verify_plan.classify_file, never by a
+                # hand-mirrored scope_module_config tree. With a never-cached
+                # module in play, the never-cached trigger asks that same
+                # classify_file again (verify_plan.py::_never_cached_trigger).
                 # _executed_module_configs_from_plan renders each module's
                 # PlannedRuns into the ModuleConfig run_verification actually
                 # executes; a module whose only run is "no files under
