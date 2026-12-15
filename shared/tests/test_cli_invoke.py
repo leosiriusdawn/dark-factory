@@ -2465,6 +2465,34 @@ class TestInvokeClaudeAgentForwardsStartupGraceSecs:
         )
 
 
+class TestInvokeClaudeAgentForwardsServerErrorStartupGrace:
+    """invoke_claude_agent hands server_error_startup_grace_secs to the runner's TranscriptWatch (C5)."""
+
+    @staticmethod
+    async def _captured_watch(tmp_path, **kwargs) -> TranscriptWatch:
+        captured: dict = {}
+
+        async def capturing_run_subprocess(cmd, cwd, env, **runner_kwargs):
+            captured.update(runner_kwargs)
+            return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
+
+        await invoke_claude_agent(
+            prompt='x', system_prompt='s', cwd=tmp_path,
+            runner=capturing_run_subprocess, **kwargs,
+        )
+        return captured['transcript']
+
+    async def test_a_set_extension_reaches_the_transcript_watch(self, tmp_path):
+        watch = await self._captured_watch(tmp_path, server_error_startup_grace_secs=444.0)
+
+        assert watch.server_error_startup_grace_secs == 444.0
+
+    async def test_an_omitted_extension_leaves_it_unset(self, tmp_path):
+        watch = await self._captured_watch(tmp_path)
+
+        assert watch.server_error_startup_grace_secs is None
+
+
 class TestInvokeClaudeAgentForwardsProgressExtensionParams:
     """invoke_claude_agent must forward working_idle_secs/absolute_cap_secs to run_cli_subprocess.
 
