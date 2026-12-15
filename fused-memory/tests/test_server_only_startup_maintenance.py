@@ -14,18 +14,22 @@ methods ran. Row 16, the 6293 tripwire, lives with the other openings in
 from __future__ import annotations
 
 import ast
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _falkor_index_doubles import LIVE_HEADER, rows_for
-from _graph_access_fake import fake_falkordb
+from _graph_access_fake import FakeGraphAccess, fake_falkordb
+from _identity_hold_children import holding
+from _json_event_records import json_event_records
 from _offline_graphiti import connect_offline
 from _run_server_ast import run_server_ast
 
 from fused_memory.backends import graphiti_client
 from fused_memory.backends.falkor_indices import expected_index_set, plan_index_statements
 from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.identity_holds import default_namespace, hold_name
 from fused_memory.maintenance._utils import maintenance_service
 from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV
 
@@ -129,6 +133,45 @@ class TestOnlyTheServerMaintainsTheGraph:
         assert index_writes == _index_plan()
         assert len(recorder.repair_writes()) == 1
         assert any(_DUP_UUID_DETECTION in r for r in recorder.reads)
+
+    @pytest.mark.medium
+    @pytest.mark.asyncio
+    async def test_a_graph_held_by_another_process_is_skipped_and_its_holder_named(
+        self, mock_config, make_backend, build_memory_service, caplog,
+    ):
+        """Row 15c: the dup-uuid repair takes each graph's INTERACTIVE identity lock.
+
+        A real child process holds g, so g's repair is skipped and the
+        warning names that child; h is still repaired. Provisioning writes may
+        reach g, because index provisioning has its own lock.
+        """
+        mock_config.identity_lock.acquire_timeout_seconds = 0.2
+        rec_g, rec_h = RecordingGraph(), RecordingGraph()
+        backend = make_backend(
+            mock_config,
+            registered_graph_ids={'g', 'h'},
+            graph_access=FakeGraphAccess({'g': rec_g, 'h': rec_h}),
+        )
+        service = build_memory_service(mock_config, graphiti=backend)
+
+        with (
+            caplog.at_level(logging.INFO, logger=graphiti_client.__name__),
+            holding(hold_name(default_namespace(), 'g')) as holder,
+        ):
+            await service.run_startup_maintenance()
+
+        assert rec_g.repair_writes() == []
+        assert len(rec_h.repair_writes()) == 1
+        skipped = json_event_records(caplog, 'startup_identity_repair_skipped', level=logging.WARNING)
+        assert len(skipped) == 1, skipped
+        assert skipped[0]['group'] == 'g'
+        assert skipped[0]['holder_pid'] == holder.pid
+        complete = [
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith('startup identity scan complete')
+        ]
+        assert len(complete) == 1, complete
+        assert 'graphs_skipped=1' in complete[0]
 
 
 def _is_await_of_memory_service(stmt: ast.stmt, method: str) -> bool:
