@@ -1,8 +1,11 @@
-"""A reader sees a declared relation's live reading through the MCP tools (plans/fused-recall-relations-and-routes-prd.md C3, rows B9, B10, B11 and B13).
+"""A reader sees a declared relation's live reading through the MCP tools (plans/fused-recall-relations-and-routes-prd.md C3, rows B2, B9, B10, B11 and B13).
 
 A real task store, a real ``MemoryService`` over the Mem0 notes double or a
 routed graph, a real ``WriteJournal`` where the journal row is read, and the
-orchestrator's own parser and renderer over the reply.
+orchestrator's own parser and renderer over the reply. B2 writes through a
+graph backend over ``FakeGraphitiClient`` and runs the queued write
+(``tests/_declared_link_graph_writes.py``), then reads through a routed graph
+sharing the same declared link registry.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _declared_link_graph_writes import graph_write_service, run_enqueued_write
 from _routing_graph import backend_over, entity_edge, name_graph
 from _task_facts_store import TaskFactsStore
 from mcp.server.fastmcp import FastMCP
@@ -220,5 +224,47 @@ class TestB13AGraphHitsDeclaredLinks:
 
         assert _entry(reply, task_id)['links'] == [
             {'result_id': 'e1', 'binding': 'structural', 'relation': 'blocker', 'reading': 'blocker cleared'},
+        ]
+        assert 'declared_links_unavailable' not in reply['task_facts']
+
+
+class TestB2AGraphWritesLinkReachesItsFacts:
+    @pytest.mark.asyncio
+    async def test_the_minted_episode_is_the_key_the_search_resolves(
+        self, store: TaskFactsStore, mock_config, make_backend, build_memory_service,
+        make_backend_over_fake_graphiti, journal, tmp_path,
+    ):
+        task_id = await store.add('Hold the lane')
+        registry = DeclaredLinkRegistry(data_dir=tmp_path / 'declared')
+        await registry.initialize()
+        try:
+            writer, fake = graph_write_service(
+                build_memory_service, mock_config, journal, registry, make_backend_over_fake_graphiti,
+            )
+            written = await _call(
+                _server(store, writer, journal), 'add_memory',
+                content='Leo chose to keep the merge lane parked overnight.',
+                category='decisions_and_rationale', agent_id='claude-task-12467',
+                entities=[{'id': int(task_id), 'relation': 'blocker'}],
+            )
+            assert 'error' not in written, written
+            episode_uuid, _ = await run_enqueued_write(writer, fake)
+            assert await registry.links_for_episodes([episode_uuid]) == {
+                episode_uuid: (DeclaredLink(Referent(number=task_id, project_id=PROJECT), Relation.BLOCKER),),
+            }
+
+            backend = backend_over(
+                mock_config, make_backend, name_graph({'n-task': 'Leo', 'n-r': 'Redis'}), group=PROJECT,
+            )
+            backend.client.search = AsyncMock(return_value=[
+                entity_edge('e1', 'n-task', 'n-r', group=PROJECT, fact='Leo parked the lane', episodes=[episode_uuid]),
+            ])
+            reader = build_memory_service(mock_config, graphiti=backend, declared_link_registry=registry)
+            reply = await _call(_server(store, reader), 'search', query='the lane', stores=['graphiti'])
+        finally:
+            await registry.close()
+
+        assert _entry(reply, task_id)['links'] == [
+            {'result_id': 'e1', 'binding': 'structural', 'relation': 'blocker', 'reading': 'blocker open'},
         ]
         assert 'declared_links_unavailable' not in reply['task_facts']
