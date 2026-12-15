@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from _shadow_judge_seed import OTHER_CANDIDATE as _UNUSED_OTHER  # noqa: F401
 from _shadow_judge_seed import seat, seed_judged_task, write_judgement
 from _shadow_report_seed import (
     ALL_SETTLED_COLUMNS,
@@ -59,7 +58,7 @@ from orchestrator.evals.shadow_report import (
     read_shadow_report,
     render_text,
 )
-from orchestrator.run_store import ShadowCellQuery
+from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
@@ -938,11 +937,19 @@ def _paired_header_line(lines: list[str]) -> str:
 _JUDGED_TASKS = ('6101', '6102', '6103')
 
 
-def _judged_store(project: SeededProject) -> list[PairJudgement]:
-    """Two candidates and the control on three tasks, each candidate's pair judged."""
+def _seed_judgeable(project: SeededProject) -> list[tuple[ShadowCell, dict[str, ShadowCell]]]:
+    """Two candidates and the control, as settled implementer cells, on three tasks."""
+    return [seed_judged_task(project, task_id) for task_id in _JUDGED_TASKS]
+
+
+def _judge(seeded: list[tuple[ShadowCell, dict[str, ShadowCell]]]) -> list[PairJudgement]:
+    """Store a judgement beside each candidate's result.
+
+    Opus picks CANDIDATE's change and sol calls it a tie; both judges pick the
+    control over OTHER_CANDIDATE.
+    """
     records = []
-    for task_id in _JUDGED_TASKS:
-        control, arms = seed_judged_task(project, task_id)
+    for control, arms in seeded:
         records.append(write_judgement(
             arms[CANDIDATE], control, seat(arms[CANDIDATE], JudgeName.OPUS, Side.CANDIDATE),
             seat(arms[CANDIDATE], JudgeName.SOL, Side.TIE),
@@ -952,6 +959,10 @@ def _judged_store(project: SeededProject) -> list[PairJudgement]:
             seat(arms[OTHER_CANDIDATE], JudgeName.SOL, Side.CONTROL),
         ))
     return records
+
+
+def _judged_store(project: SeededProject) -> list[PairJudgement]:
+    return _judge(_seed_judgeable(project))
 
 
 def _judging_rows(text: str) -> dict[str, dict[str, str]]:
@@ -970,15 +981,11 @@ def _judging_rows(text: str) -> dict[str, dict[str, str]]:
 
 @pytest.mark.asyncio
 async def test_the_implementer_report_prints_each_candidates_judge_tallies_and_agreement(project):
-    for task_id in _JUDGED_TASKS:
-        seed_judged_task(project, task_id)
+    seeded = _seed_judgeable(project)
     before = render_text(await _report(project))
-    for path in project.results_dir.glob('*.judgements.json'):
-        path.unlink()
-    project_two = make_project(project.project_root.parent / 'second')
-    _judged_store(project_two)
+    _judge(seeded)
 
-    text = render_text(await _report(project_two))
+    text = render_text(await _report(project))
 
     assert JUDGING_TITLE in text
     rows = _judging_rows(text)
@@ -1003,8 +1010,7 @@ async def test_the_report_dict_carries_the_judging_report(project):
 
 @pytest.mark.asyncio
 async def test_a_store_without_judgements_renders_no_judging_section(project):
-    for task_id in _JUDGED_TASKS:
-        seed_judged_task(project, task_id)
+    _seed_judgeable(project)
 
     report = await _report(project)
 
