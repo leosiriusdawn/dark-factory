@@ -1135,19 +1135,14 @@ class TestGraceAndReapFloorsComeFromTheLaneTiming:
     ) -> None:
         worker = self._worker(git_ops)
         in_band = await _create_backdated_merge_worktree(git_ops, age=self._G + 10)
+        aged = await _create_backdated_merge_worktree(git_ops, age=self._R + 10)
 
         violations = worker.worktree_ledger_violations(now=_NOW)
         assert any(str(in_band) in v and 'scheduled for automatic reclaim' in v for v in violations), violations
 
         await worker._maybe_reap_orphaned_merge_worktrees(now=_NOW)
+        assert not aged.exists(), 'the sweep did not run: the past-reap control tree survived it'
         assert in_band.exists()
-
-    async def test_a_tree_past_reap_is_destroyed_by_the_sweep(self, git_ops: GitOps) -> None:
-        worker = self._worker(git_ops)
-        aged = await _create_backdated_merge_worktree(git_ops, age=self._R + 10)
-
-        await worker._maybe_reap_orphaned_merge_worktrees(now=_NOW)
-        assert not aged.exists()
 
     async def test_the_startup_sweep_destroys_at_grace(self, git_ops: GitOps) -> None:
         worker = self._worker(git_ops)

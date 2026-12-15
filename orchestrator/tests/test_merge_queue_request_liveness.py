@@ -1027,11 +1027,19 @@ class TestDeadInflightVerifyAborts:
     comfortably under the 60s pytest default timeout).
     """
 
+    @pytest.mark.parametrize('timing_overrides', [
+        pytest.param(None, id='bare-lane-default-timing'),
+        pytest.param(
+            {'no_progress_budget_secs': 0.2, 'no_progress_probe_secs': 0.02},
+            id='budget-from-the-lane-timing',
+        ),
+    ])
     async def test_dead_local_verify_is_aborted_and_requeued_within_budget(
         self,
         git_ops: GitOps,
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
+        timing_overrides: dict[str, float] | None,
     ) -> None:
         from orchestrator.merge_lane.worker import InflightStatus
         from orchestrator.verify_runner import HostLease
@@ -1040,6 +1048,7 @@ class TestDeadInflightVerifyAborts:
         # writes anything under merge_wt — zero content progress for the
         # no-progress budget to observe.
         never_release = asyncio.Event()
+        expected_timing = lane_timing(**(timing_overrides or {}))
 
         req, item = await _make_merged_item(
             git_ops, config, 'dead-verify-a', 'da.py', 'x=1\n',
@@ -1051,6 +1060,7 @@ class TestDeadInflightVerifyAborts:
             verifier=FakeVerifier(hangs_until(never_release)),
             clock=_dead_verify_clock(),
             event_store=store,
+            timing=None if timing_overrides is None else expected_timing,
         )
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -1085,7 +1095,7 @@ class TestDeadInflightVerifyAborts:
         ), f'expected a WARNING naming the task + no-progress budget, got: {caplog.text}'
 
         [abort] = _progress_aborts(store)
-        budget = worker.timing_budgets.no_progress_budget_secs
+        budget = expected_timing.no_progress_budget_secs
         assert abort.pop('no_progress_secs') >= budget
         assert abort == {
             'task_id': req.task_id,
@@ -1098,43 +1108,6 @@ class TestDeadInflightVerifyAborts:
             'capped': False,
             'dispatch_seen_in_flight': None,
         }
-
-    async def test_the_lane_aborts_at_the_no_progress_budget_its_timing_carries(
-        self,
-        git_ops: GitOps,
-        config: OrchestratorConfig,
-    ) -> None:
-        from orchestrator.merge_lane.worker import InflightStatus
-        from orchestrator.verify_runner import HostLease
-
-        never_release = asyncio.Event()
-        req, item = await _make_merged_item(
-            git_ops, config, 'dead-verify-timing', 'dt.py', 'x=1\n',
-        )
-        store = _RecordingEventStore()
-        worker = make_lane(
-            git_ops, asyncio.Queue(),
-            verifier=FakeVerifier(hangs_until(never_release)),
-            clock=FakeClock(),
-            event_store=store,
-            timing=lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02),
-        )
-        worker._register_owned_merge_worktree(item.merge_wt)
-        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        fake_local = MagicMock()
-        fake_local.name = 'local'
-        fake_local.is_local = True
-        lease = HostLease(name='local', runner=fake_local, is_local=True)
-        worker._request_ledger.on_dequeue(req, now=1_000_000.0)
-
-        result = await wait_responsive(
-            worker.verify_dispatch.run_inflight_verify(item, lease),
-            label='no-progress abort at the lane timing budget',
-        )
-
-        assert result.status == InflightStatus.REQUEUED
-        [abort] = _progress_aborts(store)
-        assert abort['budget_secs'] == 0.2
 
     async def test_healthy_writing_local_verify_is_not_aborted(
         self,
