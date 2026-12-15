@@ -2,8 +2,8 @@
 
 Unifies the twice-fixed scope decision between ``scope_module_config`` and
 ``_build_fallback_config`` (verify.py) behind a single pure
-``derive_verify_plan``: file classification happens EXACTLY ONCE via
-``FileKind``, so the class of bug independently fixed in both call sites
+``derive_verify_plan``: file classification has ONE decision tree,
+``classify_file``'s ``FileKind`` ladder, so the class of bug independently fixed in both call sites
 (task-1077 conftest, task-1852 data-module) closes by construction.
 """
 
@@ -1337,9 +1337,10 @@ def with_demanded_modules(
     """*module_configs* widened by every registered module the verify plan demands: the one home of the task-role module set.
 
     Three sources demand a module: the consumers of a touched behavioural
-    artifact (:func:`with_artifact_consumer_modules`); at role='task', every
-    registered never-cached module when the diff touches production code
-    under a passed module, whatever the screen (docs/task-role-pytest-floor.md);
+    artifact (:func:`with_artifact_consumer_modules`); every registered
+    never-cached module when :func:`_never_cached_trigger` fires, whatever
+    the screen, asking the same predicate :func:`derive_verify_plan` plans
+    its full suite on (docs/task-role-pytest-floor.md);
     and the registered modules holding runnable ids of *screen*, the
     attempt's one :func:`task_screen` evaluation
     (``plans/merge-pre-verify-screen-prd.md`` decision 2, task 7920). The
@@ -1355,7 +1356,7 @@ def with_demanded_modules(
         mc for mc in config.module_configs_or_empty.values()
         if _runs_on_every_production_diff(mc) and mc.prefix not in present
     ]
-    if role == 'task' and never_cached and _first_production_file(existing_files, widened) is not None:
+    if never_cached and _never_cached_trigger(existing_files, widened, role) is not None:
         widened = [*widened, *never_cached]
     if not _task_screen_applies(existing_files, widened, config, role):
         return widened
@@ -1774,11 +1775,22 @@ def _runs_on_every_production_diff(mc: ModuleConfig) -> bool:
     return mc.verify_cache == 'never'
 
 
-def _first_production_file(files: Sequence[str], module_configs: Sequence[ModuleConfig]) -> str | None:
-    """The first of *files* that is production code under a passed module's prefix, else None.
+def _never_cached_trigger(
+    files: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+    role: Literal['merge', 'task'],
+) -> str | None:
+    """The file that makes a *role* verify of *files* over *module_configs* run every never-cached leg, else None.
 
-    Content-free, so arm 3's SOURCE ∪ STRUCTURAL trigger reads as SOURCE here.
+    The one home of that rule's trigger: :func:`with_demanded_modules` asks
+    it to add the module, :func:`derive_verify_plan` to plan its full suite,
+    so the two cannot drift apart (docs/task-role-pytest-floor.md). Today it
+    is the first of *files* that is production code under a passed module's
+    prefix, at role='task' only. Content-free, so arm 3's SOURCE ∪
+    STRUCTURAL trigger reads as SOURCE here.
     """
+    if role != 'task':
+        return None
     return next(
         (
             path for mc in module_configs for path in _touched_py_under(mc.prefix, files)
@@ -2190,11 +2202,14 @@ def derive_verify_plan(
     """Derive the declarative VerifyPlan for one verify attempt (PRD task γ).
 
     Unifies the twice-fixed scope decision (``scope_module_config`` +
-    ``_build_fallback_config``) behind one pure decision layer: file
-    classification happens EXACTLY ONCE per file via :func:`classify_file`,
-    so D1 (CONFTEST/TEST_DATA -> full-suite pytest) and D2 (STRUCTURAL ->
-    unscoped pyright) are each expressed a single time instead of being
-    reimplemented per call site.
+    ``_build_fallback_config``) behind one pure decision layer: every file
+    classification goes through ONE decision tree, :func:`classify_file`,
+    with no hand-mirrored classifier beside it, so D1 (CONFTEST/TEST_DATA ->
+    full-suite pytest) and D2 (STRUCTURAL -> unscoped pyright) are each
+    expressed a single time instead of being reimplemented per call site.
+    A touched file may be classified more than once: when a never-cached
+    module is passed, :func:`_never_cached_trigger` asks the same ladder
+    again, content-free.
 
     TRIVIAL short-circuit (:func:`is_trivial_diff`): when *existing_files* is
     prose-only — no ``.py``/``.rs`` file and, at role='task', no behavioural
@@ -2217,9 +2232,9 @@ def derive_verify_plan(
     (:func:`_with_consumer_tests`) — except when the diff's source is owned by
     no passed module (:func:`_source_owned_by_no_module`), which keeps every
     module at its 'no files under prefix' run for the caller's full fan-out.
-    At role='task' a passed never-cached module runs its full suite whenever
-    the diff touches production code under a passed module
-    (docs/task-role-pytest-floor.md). *list_py_under*
+    A passed never-cached module runs its full suite whenever
+    :func:`_never_cached_trigger` fires (docs/task-role-pytest-floor.md).
+    *list_py_under*
     (a worktree-root-relative path to the root-relative ``.py`` files at or
     under it, collectable or not) is how the task-role floor enumerates a
     module's whole-tree guard family; without it that floor stays the
@@ -2299,8 +2314,8 @@ def derive_verify_plan(
             else _artifact_consumer_demand(existing_files, module_configs, role)
         )
         never_cached_trigger = (
-            _first_production_file(existing_files, module_configs)
-            if role == 'task' and any(_runs_on_every_production_diff(mc) for mc in module_configs)
+            _never_cached_trigger(existing_files, module_configs, role)
+            if any(_runs_on_every_production_diff(mc) for mc in module_configs)
             else None
         )
         for mc in module_configs:

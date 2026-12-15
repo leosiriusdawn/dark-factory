@@ -62,8 +62,9 @@ runs its full suite. A production diff is one that touches a non-test `.py`
 file under a module in the verify's set. Task 5654 moved the whole-tree gates
 into tests/repo_guards, which no other module's test_command collects, so no
 family enumeration reaches them; this rule runs them instead (task 9592). Its
-homes are `orchestrator/src/orchestrator/verify_plan.py::with_demanded_modules`,
-which adds the module, and `::derive_verify_plan`, which plans its full suite.
+trigger has one home, `orchestrator/src/orchestrator/verify_plan.py::_never_cached_trigger`,
+which both `::with_demanded_modules` (adds the module) and
+`::derive_verify_plan` (plans its full suite) ask.
 The flag rides `orchestrator/src/orchestrator/verify_spec_shared.py::VerifyCommand`,
 so a verify host plans the leg too, even under the merge screen's kill switch:
 it does not depend on the manifest `TaskVerifySpec.merge_screen_manifest`
