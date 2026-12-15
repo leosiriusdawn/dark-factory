@@ -96,7 +96,7 @@ WHAT THIS CHECK PROVABLY DOES NOT COVER
     entry. Being undetected and being exempt are different dispositions --
     conflating them would re-file it as a gap. The production module's
     GUARDED BY INHERITANCE column is the only place that records it;
-  * no write precedes ``run()``: since PRD epsilon
+  * no graph write precedes ``run()``: since PRD epsilon
     (plans/fm-cross-process-identity-exclusion-prd.md R3)
     ``MemoryService.initialize()`` performs no graph write, because Graphiti
     index creation and the W6-epsilon dup-uuid-edge scan-and-repair run only

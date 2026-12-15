@@ -138,7 +138,7 @@ being undetected and being exempt are different dispositions, and the
 GUARDED BY INHERITANCE column above, not ``PREFLIGHT_EXEMPT_SCRIPTS``, is
 still the only place that records it. "Guarded" also means only what the column
 says -- the script's OWN mutations, from its ``run()``-level probe onward. No
-write precedes ``run()`` any more: since PRD ε
+graph write precedes ``run()`` any more: since PRD ε
 (plans/fm-cross-process-identity-exclusion-prd.md R3) an operator opening
 performs no graph write, because graph startup maintenance (Graphiti index
 creation plus the W6-ε dup-uuid-edge scan-and-repair) runs only in the server

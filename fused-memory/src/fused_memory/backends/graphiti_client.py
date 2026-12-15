@@ -1776,7 +1776,7 @@ class GraphitiBackend:
             )
 
     async def run_startup_maintenance(self) -> None:
-        """The server's graph startup maintenance, its only caller being server/main.py::run_server."""
+        """The server's graph startup maintenance; reached only through MemoryService.run_startup_maintenance, which server/main.py::run_server calls."""
         self._require_driver()
 
         # Provision the registered project graphs that already exist (PRD D6).
