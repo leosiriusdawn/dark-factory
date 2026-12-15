@@ -39,7 +39,7 @@ Expected saving: about 1.7G tokens per 15-day window from cutting unused tools, 
 
 ### 4.1 One choke point for built-ins never called
 
-`invoke_agent` (`orchestrator/src/orchestrator/agents/invoke.py::invoke_agent`) appends `UNCALLED_BUILTIN_TOOLS` to every Claude spawn's `disallowed_tools`. `AgentRole.__post_init__` no longer does it, so the constant has one consumer, and no spawn path can miss it. The constant moves to `invoke.py`, or stays in `roles.py` and is imported. The leaf picks whichever gives the cleaner import graph.
+`invoke_agent` (`orchestrator/src/orchestrator/agents/invoke.py::invoke_agent`) appends `UNCALLED_BUILTIN_TOOLS` to every Claude spawn's `disallowed_tools`. `AgentRole.__post_init__` no longer does it, so no orchestrator spawn path can miss it. The constant moves to `shared/src/shared/uncalled_builtins.py` (new), the one home both packages can import. The recon stages' `cli_stage_runner.py::DISALLOW_BUILTIN` is then composed from it plus the stage-only extras (Bash, Edit, Write, the cron and worktree tools), instead of repeating the six names.
 
 ### 4.2 One per-role declaration for the rest of the surface
 
@@ -49,7 +49,7 @@ Expected saving: about 1.7G tokens per 15-day window from cutting unused tools, 
 - The **situational built-ins** are the built-ins some roles call and others never do. Today that is `Glob`.
 - The **MCP catalogue** is one checked-in, sorted list of every tool the fused-memory and escalation servers register (`shared/src/shared/mcp_tool_catalogue.py`, new).
 - A **completeness test** builds both servers in-process and compares their registered tool names with the catalogue in both directions. A new server tool fails the test until it is added to the catalogue.
-- A second test requires every catalogue entry to be visible to at least one role or listed in the catalogue's `OPERATOR_ONLY` set. That forces a decision about who sees each new tool.
+- A second test requires every catalogue entry to be visible to at least one role or listed in the catalogue's `OPERATOR_ONLY` mapping. That forces a decision about who sees each new tool. Each `OPERATOR_ONLY` entry maps the tool to a one-line reason, so the exception carries its own rationale (INV-12 `exceptions-owned-or-ratified`).
 - The watcher and the investigator are not `AgentRole`s. They use the same derivation, with their existing `allowed_tools` lists as their visible set.
 
 **List policy (D2).** A role's visible set is the union of:
@@ -192,10 +192,11 @@ This is untracked per-host configuration, so it is done by hand on each host: th
   - `enableArtifact` and `CLAUDE_CODE_DISABLE_ARTIFACT` exist.
   - The `'*'` → `--tools ''` judge shape exists in `invoke_agent`.
   - Both MCP servers use FastMCP `@mcp.tool()`, which accepts `description=`.
-- **Unverified, checked first by the leaf that needs it:**
-  - The frontmatter key spelling for an agent definition's denies (`disallowedTools` expected). δ's first step is one test seat whose transcript is read.
-  - Whether a server-wide rule (`mcp__t3-code`) matches in agent-definition denies (δ, same probe).
-  - Whether T3 Code's current build reads `~/.claude/settings.json` (hand step).
+- **Verified at decompose, 2026-12-15, CLI 2.1.347:**
+  - An agent definition with `disallowedTools: Agent, ListAgents, Skill, Workflow, ReportFindings, ScheduleWakeup, ...` in frontmatter, run with `--agent`, offered only Bash, Edit, Read, ToolSearch and Write eagerly. There was no Workflow inflation and no skill listing.
+  - Adding the server-wide rule `mcp__exa` to that frontmatter removed all three exa tools from the deferred list, so `mcp__t3-code` and `mcp__playwright` work the same way.
+  - `enableArtifact: false` in `~/.claude/settings.json` removed Artifact from a headless CLI session.
+- **Unverified:** whether T3 Code's current build reads `~/.claude/settings.json`. This is checked by the hand step, not a leaf.
 - **Out-of-batch dependencies:** none. Task 10451 has landed.
 
 ## 8. Decomposition plan
@@ -215,10 +216,10 @@ Labels are Greek letters; task ids are assigned at decompose. Sizes follow the o
 - Unlocks ε, ζ and θ.
 
 **β. Built-in choke point, watcher and investigator surface, adjudicator judge shape** (levers 2, 12, watcher Agent).
-- Files: `invoke.py`, `roles.py`, `harness.py`, `dry_run_unblock.py`, `resettled_adjudicator.py`, `skills/escalation-watcher-auto/SKILL.md` and tests (`_dispatch_argv.py` helpers move to assert at the `invoke_agent` level). About 500 LOC.
+- Files: `invoke.py`, `roles.py`, new `shared/src/shared/uncalled_builtins.py`, `harness.py`, `dry_run_unblock.py`, `resettled_adjudicator.py`, `skills/escalation-watcher-auto/SKILL.md` and tests (`_dispatch_argv.py` helpers move to assert at the `invoke_agent` level). About 500 LOC.
 - **Signal:** the argv tests in §5 rows "Watcher spawn" and "Investigator spawn" pass. After landing, `tool_surface_report.py` over 3 days shows:
   - unblock-auto and escalation-watcher-auto sessions with no Workflow, Agent, ListAgents, ReportFindings, ScheduleWakeup or Skill offered;
-  - eager tool chars per session down from about 20k to under 8k;
+  - median eager tool-schema chars per session under 14k, down from 50.0k (investigator) and 49.3k (watcher). Basis: those types' 12-07..12-15 sessions minus the six denied tools give medians of 12.2k and 11.5k;
   - resettled-adjudicator sessions with no tools besides StructuredOutput.
 - G7: one choke point removes duplicated deny logic (`no-lockstep-duplication`).
 
@@ -237,12 +238,12 @@ Labels are Greek letters; task ids are assigned at decompose. Sizes follow the o
 
 **δ. Seat and interactive surface** (lever 3 + Artifact for seats + lever 11).
 - Files: `skills/team/agents/team-*.md`, the Workflow-spawning skills' scripts (`team`, `hotspot-survey`, `review-all`, plus any other found by `git grep -l "agent(" -- skills`), and `.mcp.json`. About 150 LOC.
-- First step: one probe seat to confirm the frontmatter key and that a server-wide rule matches. If the key is not honoured, stop and escalate; do not fall back to per-call lists in every script (one home).
+- The frontmatter key and server-wide rules were verified at decompose (§7). Today `skills/team/SKILL.md` has Workflow seats set `{model, effort}` on each `agent()` call with no `agentType`, so those seats get no definition at all. δ makes each Workflow script name `agentType: 'team-<effort>'`, which carries the effort and the denies.
 - **Signal:** a `/team` probe seat and a Workflow probe seat, run after landing, show in their transcripts:
   - none of the denied tools in `api-request-shape`;
   - no `skill_listing` or agent-listing attachment;
   - Workflow's description not inflated (≤6k chars), or Workflow absent.
-- `tool_surface_report.py` over the next week shows team-seat and workflow-seat unused share under 3%, from about 10%.
+- `tool_surface_report.py` over the next week shows team-seat and workflow-seat unused share below the α baseline for those types, with none of the denied tools offered.
 
 **ε. Fused-memory: agent descriptions, instruction trim, error-time teaching, size ratchet** (Part 4 fused-memory half + lever 5 fused-memory). Depends on α.
 - Files: `fused-memory/src/fused_memory/server/tools.py`, plus the ratchet helper (`shared/src/shared/tool_description_budget.py`) and its budget table, and tests. About 1,500 LOC, mostly prose moved or cut.
@@ -256,23 +257,34 @@ Labels are Greek letters; task ids are assigned at decompose. Sizes follow the o
 - Files: `escalation/src/escalation/server.py`, its budget table, and tests. About 1,000 LOC.
 - **Signal:** the ratchet test passes. A live `tools/list` from a project escalation server shows resolve_issue ≤6k chars.
 
-**η. Recon stage denies and escalation server drop** (levers 8, 10).
+**η. Recon stage denies and escalation server drop** (levers 8, 10). Depends on β, which creates the shared built-in constant that `DISALLOW_BUILTIN` composes from.
 - Files: `cli_stage_runner.py`, `stages/base.py`, and `test_stages.py` (the escalation classification test learns that Stages 1 and 3 have no server). About 200 LOC.
 - Below the band, but a separate package with no sibling leaf to join.
 - **Signal:** after a fused-memory restart, `tool_surface_report.py` over 3 days shows the three recon stage types:
   - offering no Read or Grep;
   - consolidator and integrity sessions offering no Glob and no escalation server;
-  - recon unused share under 5%, from 11–12%.
+  - each stage type's unused share below its α baseline.
 
 **θ. Gate: dated before/after comparison.** A normal-kind agent task; no human. Depends on β, γ, δ, ε, ζ and η. `metadata.milestone`: 7 days after the last of them lands.
 - Run `tool_surface_report.py` over the 7 days after the last landing. Compare with the α baseline and with the per-leaf targets.
 - For any slimmed tool whose added failed calls per load exceed its D10 break-even, file a fix task restoring the guidance that was lost, citing the failing calls.
 - Write the result to `plans/tool-surface-slimming-2026-12-15/gate-result.md`.
-- **Signal:** the gate-result file states the measured unused share of input (target ≤2% fleet-wide, from 4.1%). It also gives the per-tool failed-call deltas against break-even, and lists filed fix tasks or "none".
+- For any lever whose measured saving is under half its projection in the report's §3 table, file an investigation task naming the lever and the session types that missed.
+- **Signal:** the gate-result file states the measured unused share of input against the α baseline, each lever's measured saving against its projection, and the per-tool failed-call deltas against break-even. It lists filed tasks or "none".
 
 **Hand step (done in the authoring session, §4.7):** Artifact off and ReportFindings denied in user settings. Verified when the next new interactive session's transcript has no Artifact tool.
 
-**DAG:** α → {ε → ζ}; β → γ; δ, η independent; all → θ. File locks: β and γ share `roles.py` and `invoke.py`, so they are serialized. ε and ζ share the ratchet helper, so they are serialized. No other shared files.
+**DAG:** α → {ε → ζ}; β → {γ, η}; δ independent; all → θ. File locks: β and γ share `roles.py` and `invoke.py`, so they are serialized. ε and ζ share the ratchet helper, so they are serialized. No other shared files.
+
+**G7 walk (decompose, 2026-12-15).**
+- INV-1 `contracts-machine-checked`: γ's catalogue equality and ε's ratchet both build the live servers.
+- INV-5 `no-lockstep-duplication`: β's choke point and the shared built-in constant; δ's one home in seat definitions.
+- INV-9 `one-fact-one-home`: the catalogue; D6's single home per rule.
+- INV-10 `guards-exercise-behaviour`: the ratchet measures registered descriptions, not source text.
+- INV-11 `no-silent-fail-soft`: a hidden tool fails silently for the agent. α's report counts ToolSearch misses per role, and θ reads them.
+- INV-12 `exceptions-owned-or-ratified`: `OPERATOR_ONLY` entries carry reasons.
+- INV-13 `readers-prove-their-producer`: α reads live transcripts.
+- No hits and no waivers.
 
 ## 9. Cross-PRD relationship
 
@@ -293,6 +305,5 @@ Labels are Greek letters; task ids are assigned at decompose. Sizes follow the o
 
 ## 11. Open questions (tactical)
 
-1. **Where `UNCALLED_BUILTIN_TOOLS` lives after β**, `invoke.py` or `roles.py`. Decide in β by the import graph.
-2. **Whether the catalogue completeness test can import both servers in the orchestrator test environment**, or needs to live in a root-level test. Decide in γ. Suggested: the test lives with `shared` and imports both packages, as the workspace already installs all members.
-3. **Per-tool budget headroom in the ratchet.** Suggested: the measured size rounded up to the next 250 chars. Decide in ε.
+1. **Whether the catalogue completeness test can import both servers in the orchestrator test environment**, or needs to live in a root-level test. Decide in γ. Suggested: the test lives with `shared` and imports both packages, as the workspace already installs all members.
+2. **Per-tool budget headroom in the ratchet.** Suggested: the measured size rounded up to the next 250 chars. Decide in ε.
