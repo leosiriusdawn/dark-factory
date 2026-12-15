@@ -924,8 +924,7 @@ class EscalationQueue:
                 'is filed resolved via submit_resolved and is never pending; '
                 'submit() refused it'
             )
-        with escalation_id_lock(self.queue_dir, escalation.id):
-            self._atomic_write(escalation.id, escalation.to_json(), durable=True)
+        self._write_created(escalation)
         logger.info(f'Escalation submitted: {escalation.id} [{escalation.severity}]')
         # OBSERVABILITY ONLY — never rejects, never raises.  `make_id`'s argument
         # is an id-NAMESPACE key, not a task_id, and five production sites
@@ -1564,21 +1563,19 @@ class EscalationQueue:
         return means the text took effect: the already-terminal branch below
         returns the STORED record unchanged.
 
-        Concurrency: the get → status-check → mutate → _atomic_write →
-        _archive_resolved critical section is serialized under
-        ``escalation_id_lock``.  Moving the idempotency status-check INSIDE
-        the lock ensures that two concurrent resolves for the same id
-        serialize and produce exactly one archive copy.
+        Concurrency: the close is a pending-tier mutation with
+        ``archive_after`` (:meth:`_mutate_pending`), so two concurrent resolves
+        for the same id serialize and produce exactly one archive copy.
 
         Already-terminal calls are a NON-LOSSY no-op (task 4495).  The record's
         ``status`` / ``resolution`` / ``resolved_at`` / ``resolved_by`` are never
         moved — downstream waiters have already consumed that terminal state —
         but when the stored close was an AUTOMATED sweep and the incoming call
         is a substantive human/agent resolution, the incoming text is appended to
-        ``late_resolutions`` and persisted IN PLACE at ``_locate_path``, inside
-        this same critical section so the capture is atomic with the
-        check-and-set it follows.  ``_is_late_resolution_worth_capturing`` is the
-        predicate, ``_capture_late_resolution`` the capture itself.
+        ``late_resolutions`` and persisted IN PLACE, root or archive, by a second,
+        terminal-tier mutation.  ``_is_late_resolution_worth_capturing`` is the
+        predicate, ``_capture_late_resolution`` the capture itself.  A record
+        that vanishes between the two answers ``None``.
 
         Callbacks and cascade run AFTER releasing the lock:
         - ``_resolve_callback`` fires after the lock is released, preventing
@@ -1647,42 +1644,11 @@ class EscalationQueue:
         if outcome is not None:
             outcome.update(blank_resolve_outcome())
 
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            esc = self.get(escalation_id)
-            if esc is None:
-                return None
-
-            if esc.status != 'pending':
-                if outcome is not None:
-                    outcome['prior_status'] = esc.status
-                    outcome['prior_resolved_by'] = esc.resolved_by
-                logger.info(
-                    f'Escalation {escalation_id} already {esc.status}; resolve() is a no-op'
-                )
-                # NON-LOSSY no-op (task 4495): the incoming text is refused, not
-                # DISCARDED.  See _is_late_resolution_worth_capturing for why the
-                # predicate is narrow, and _capture_late_resolution for what the
-                # capture does.  Both run inside escalation_id_lock, so the
-                # capture is atomic with the check-and-set it follows.
-                if _is_late_resolution_worth_capturing(esc, resolution, resolved_by):
-                    captured, corrected = self._capture_late_resolution(
-                        escalation_id, esc,
-                        resolution=resolution,
-                        resolved_by=resolved_by,
-                        dismiss=dismiss,
-                        resolution_class=resolution_class,
-                        ruled_by_human=ruled_by_human,
-                    )
-                    if captured and outcome is not None:
-                        outcome['late_resolution_captured'] = True
-                        outcome['resolution_class_corrected'] = corrected
-                return esc
-
+        def apply(esc: Escalation) -> bool:
             stamped_class = _stamped_resolution_class(esc, resolution_class, resolved_by)
             if outcome is not None:
                 outcome['applied'] = True
                 outcome['prior_status'] = esc.status
-
             esc.status = 'dismissed' if dismiss else 'resolved'
             esc.resolution = resolution
             esc.resolved_at = datetime.now(UTC).isoformat()
@@ -1702,9 +1668,24 @@ class EscalationQueue:
             if resolution_action is not None:
                 esc.resolution_action = resolution_action
             esc.recut = recut
+            return True
 
-            self._atomic_write(escalation_id, esc.to_json())
-            self._archive_resolved(escalation_id, esc.resolved_at)
+        result = self._mutate_pending(escalation_id, apply, archive_after=True)
+        if result.outcome == 'not_pending':
+            # NON-LOSSY no-op (task 4495): the incoming text is refused, not
+            # DISCARDED.  See _capture_late_resolution.
+            return self._capture_late_resolution(
+                escalation_id,
+                resolution=resolution,
+                resolved_by=resolved_by,
+                dismiss=dismiss,
+                resolution_class=resolution_class,
+                ruled_by_human=ruled_by_human,
+                outcome=outcome,
+            )
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None:
+            return None
 
         logger.info(f'Escalation {escalation_id} {esc.status}: {resolution[:100]}')
 
@@ -1749,97 +1730,125 @@ class EscalationQueue:
         return esc
 
     def _capture_late_resolution(
-        self, escalation_id: str, esc: Escalation, *,
+        self, escalation_id: str, *,
         resolution: str, resolved_by: str | None, dismiss: bool,
         resolution_class: str | None, ruled_by_human: bool | None,
-    ) -> tuple[bool, str | None]:
-        """Preserve one late resolution on an already-terminal *esc*.
+        outcome: ResolveOutcome | None,
+    ) -> Escalation | None:
+        """Preserve one late resolution on an already-terminal record; return the record.
 
-        THE one caller is :meth:`resolve`'s already-terminal branch, which has
-        already applied :func:`_is_late_resolution_worth_capturing` and holds
-        ``escalation_id_lock`` — so *esc* is the record as it is inside that
-        critical section and the capture is atomic with the check-and-set that
-        refused the incoming text.
+        THE one caller is :meth:`resolve`, after its pending mutation found the
+        record not pending.  Terminal is absorbing, so that stays true; the
+        capture is its own terminal-tier mutation (:meth:`_mutate_terminal`),
+        which re-reads the record under the lock, so the predicate
+        (:func:`_is_late_resolution_worth_capturing`), the outcome fields and
+        the write all concern the same record.
 
-        Extracted so ``resolve()`` reads as its own primary job (check-and-set,
-        then apply) rather than burying it between two halves of this
-        bookkeeping: the stamp-correction derivation, the entry build, the
-        append, the cap trim, the loud-loss WARNINGs, and the rollback.
+        Fails closed and loud, never crashing the ``resolve()`` it rode in on:
 
-        Returns ``(captured, corrected)`` — whether the entry reached DISK, and
-        the ``resolution_class`` this call re-derived (None when it re-derived
-        nothing).  ``corrected`` is meaningful only when *captured*: a write
-        that did not land is rolled back in full, stamp included, so there is no
-        correction left to report.
+        - a write that raises ``OSError`` → WARNING carrying the entry, and the
+          on-disk record (``get``) is returned, so nothing unpersisted is
+          handed back;
+        - the record gone before the capture (pruned between the two critical
+          sections) → WARNING carrying the text, and ``None``.
 
-        Mutates *esc* in place on the success path; the caller returns that same
-        object, so what it hands back matches what is on disk either way.
+        Fills *outcome*'s ``prior_*`` keys from the record it reads, and
+        ``late_resolution_captured`` / ``resolution_class_corrected`` only when
+        the entry reached disk.
         """
-        prior_class = esc.resolution_class
-        # Correct the stamp ONLY when it is the one the automated
-        # dismissal DERIVED.  `default_resolution_class_for_resolver`
-        # maps the reaper-sweep tier to 'benign' — i.e. the sweep
-        # asserted "nothing actionable here" about a record whose
-        # real resolution is the text we are capturing, which is the
-        # esc-3902-1 harm.  An 'actionable' stamp is already the
-        # truth this aims at, and 'moot-terminal-subject' (task 2724)
-        # says something specific about WHY the record was closed
-        # that flattening would destroy — neither is touched.
-        #
-        # A candidate EQUAL to the stored stamp is not a correction
-        # either, so it is reported as none: `corrected` means "the
-        # stamp this call re-derived", and re-deriving the value
-        # already there re-derived nothing.  Two live routes reach
-        # that: an explicit `resolution_class='benign'` argument,
-        # and the L2 member cascade (see `resolve`) forwarding a
-        # reaper-sweep L2's own 'benign' stamp onto a member that
-        # was itself already auto-dismissed 'benign'.
-        corrected: str | None = None
-        if esc.resolution_class == 'benign':
-            # `resolution_class` was validated against RESOLUTION_CLASSES at
-            # the top of `resolve` and paired through _stamped_resolution_class,
-            # so the incoming value is known-legal here.
-            candidate = _stamped_resolution_class(esc, resolution_class or 'actionable', resolved_by)
-            corrected = candidate if candidate != esc.resolution_class else None
+        captured: dict[str, Any] = {}
 
-        entry, chars_elided = _build_late_resolution(
-            resolution=resolution,
-            resolved_by=resolved_by,
-            dismiss=dismiss,
-            # Preserved so the correction destroys nothing and the
-            # original derivation stays auditable.
-            prior_resolution_class=prior_class if corrected else None,
-            ruled_by_human=ruled_by_human,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-        prior_list = list(esc.late_resolutions)
-        prior_truncated = esc.late_resolutions_truncated
-        prior_elided = esc.late_resolutions_chars_elided
+        def capture(esc: Escalation) -> bool:
+            if outcome is not None:
+                outcome['prior_status'] = esc.status
+                outcome['prior_resolved_by'] = esc.resolved_by
+            logger.info(f'Escalation {escalation_id} already {esc.status}; resolve() is a no-op')
+            if not _is_late_resolution_worth_capturing(esc, resolution, resolved_by):
+                return False
 
-        esc.late_resolutions.append(entry)
-        esc.late_resolutions_chars_elided += chars_elided
-        # Trim in the SAME critical section and the SAME single
-        # write as the append, so no over-cap list is ever durable.
-        # OLDEST-shed: these entries are strictly additional to the
-        # record's own immutable terminal state, and a reader
-        # triaging NOW wants the most recent finding.
-        dropped_entries = 0
-        if len(esc.late_resolutions) > _MAX_LATE_RESOLUTIONS:
-            dropped_entries = len(esc.late_resolutions) - _MAX_LATE_RESOLUTIONS
-            esc.late_resolutions = esc.late_resolutions[dropped_entries:]
-            esc.late_resolutions_truncated += dropped_entries
-        if corrected is not None:
-            esc.resolution_class = corrected
+            prior_class = esc.resolution_class
+            # Correct the stamp ONLY when it is the one the automated
+            # dismissal DERIVED.  `default_resolution_class_for_resolver`
+            # maps the reaper-sweep tier to 'benign' — i.e. the sweep
+            # asserted "nothing actionable here" about a record whose
+            # real resolution is the text we are capturing, which is the
+            # esc-3902-1 harm.  An 'actionable' stamp is already the
+            # truth this aims at, and 'moot-terminal-subject' (task 2724)
+            # says something specific about WHY the record was closed
+            # that flattening would destroy — neither is touched.
+            #
+            # A candidate EQUAL to the stored stamp is not a correction
+            # either, so it is reported as none: `corrected` means "the
+            # stamp this call re-derived", and re-deriving the value
+            # already there re-derived nothing.  Two live routes reach
+            # that: an explicit `resolution_class='benign'` argument,
+            # and the L2 member cascade (see `resolve`) forwarding a
+            # reaper-sweep L2's own 'benign' stamp onto a member that
+            # was itself already auto-dismissed 'benign'.
+            corrected: str | None = None
+            if esc.resolution_class == 'benign':
+                # `resolution_class` was validated against RESOLUTION_CLASSES at
+                # the top of `resolve` and paired through _stamped_resolution_class,
+                # so the incoming value is known-legal here.
+                candidate = _stamped_resolution_class(
+                    esc, resolution_class or 'actionable', resolved_by,
+                )
+                corrected = candidate if candidate != esc.resolution_class else None
 
-        if not self._write_late_resolution(escalation_id, esc):
-            # The write did not land, so nothing may be reported as
-            # captured — roll the in-memory record back to what is
-            # actually on disk, bookkeeping counters included.
-            esc.late_resolutions = prior_list
-            esc.late_resolutions_truncated = prior_truncated
-            esc.late_resolutions_chars_elided = prior_elided
-            esc.resolution_class = prior_class
-            return False, None
+            entry, chars_elided = _build_late_resolution(
+                resolution=resolution,
+                resolved_by=resolved_by,
+                dismiss=dismiss,
+                # Preserved so the correction destroys nothing and the
+                # original derivation stays auditable.
+                prior_resolution_class=prior_class if corrected else None,
+                ruled_by_human=ruled_by_human,
+                timestamp=datetime.now(UTC).isoformat(),
+            )
+            esc.late_resolutions.append(entry)
+            esc.late_resolutions_chars_elided += chars_elided
+            # Trimmed in the SAME write as the append, so no over-cap list is
+            # ever durable.  OLDEST-shed: these entries are strictly additional
+            # to the record's own immutable terminal state, and a reader
+            # triaging NOW wants the most recent finding.
+            dropped_entries = 0
+            if len(esc.late_resolutions) > _MAX_LATE_RESOLUTIONS:
+                dropped_entries = len(esc.late_resolutions) - _MAX_LATE_RESOLUTIONS
+                esc.late_resolutions = esc.late_resolutions[dropped_entries:]
+                esc.late_resolutions_truncated += dropped_entries
+            if corrected is not None:
+                esc.resolution_class = corrected
+            captured.update(
+                entry=entry, prior_class=prior_class, corrected=corrected,
+                dropped=dropped_entries, chars_elided=chars_elided,
+            )
+            return True
+
+        try:
+            result = self._mutate_terminal(escalation_id, capture)
+        except OSError as exc:
+            logger.warning(
+                'Failed to persist late resolution for %s: %s; it survives only in '
+                'this log line: %s',
+                escalation_id, exc, captured.get('entry', resolution),
+            )
+            return self.get(escalation_id)
+
+        if result.outcome == 'not_found':
+            logger.warning(
+                'Could not locate on-disk record for %s; late resolution NOT '
+                'persisted and survives only in this log line: %s',
+                escalation_id, resolution,
+            )
+            return None
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None:
+            return esc
+
+        corrected = captured['corrected']
+        if outcome is not None:
+            outcome['late_resolution_captured'] = True
+            outcome['resolution_class_corrected'] = corrected
 
         # An L2 member cascade is an ORDINARY close path, not a race: resolving
         # an L2 re-resolves every member under `l2-cascade:<id>`, and a member a
@@ -1865,30 +1874,30 @@ class EscalationQueue:
             ),
             resolved_by,
             (
-                f'; resolution_class corrected {prior_class!r} -> '
+                f"; resolution_class corrected {captured['prior_class']!r} -> "
                 f'{corrected!r}'
             ) if corrected is not None else '',
             resolution[:200],
         )
-        if dropped_entries:
+        if captured['dropped']:
             logger.warning(
                 'resolve: %s shed %d oldest late resolution(s) at '
                 'the _MAX_LATE_RESOLUTIONS=%d cap (running total '
                 "truncated=%d); the record's own terminal state is "
                 'unaffected',
-                escalation_id, dropped_entries, _MAX_LATE_RESOLUTIONS,
+                escalation_id, captured['dropped'], _MAX_LATE_RESOLUTIONS,
                 esc.late_resolutions_truncated,
             )
-        if chars_elided:
+        if captured['chars_elided']:
             logger.warning(
                 'resolve: %s elided %d char(s) from a captured late '
                 'resolution at the _MAX_LATE_RESOLUTION_CHARS=%d cap '
                 '(running total elided=%d); the kept text is the HEAD '
                 'of what was submitted and says so in-band',
-                escalation_id, chars_elided, _MAX_LATE_RESOLUTION_CHARS,
+                escalation_id, captured['chars_elided'], _MAX_LATE_RESOLUTION_CHARS,
                 esc.late_resolutions_chars_elided,
             )
-        return True, corrected
+        return esc
 
     def park(
         self,
@@ -1922,20 +1931,9 @@ class EscalationQueue:
         resolution_action was pre-set to 'park' but resolution is still None.
         The first guard matches the contract of resolve().
         """
-        with escalation_id_lock(self.queue_dir, escalation_id):
-            esc = self.get(escalation_id)
-            if esc is None:
-                return None
-
-            if esc.status != 'pending' or (
-                esc.resolution_action == 'park' and esc.resolution is not None
-            ):
-                logger.info(
-                    'Escalation %s already %s (resolution_action=%r); park() is a no-op',
-                    escalation_id, esc.status, esc.resolution_action,
-                )
-                return esc
-
+        def stamp_park(esc: Escalation) -> bool:
+            if esc.resolution_action == 'park' and esc.resolution is not None:
+                return False
             # Promote to L2, stamp park metadata, keep status='pending'.
             esc.level = 2
             esc.resolution_action = 'park'
@@ -1945,9 +1943,22 @@ class EscalationQueue:
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             # resolved_at stays None — parked escalation is still open/pending.
+            return True
 
-            # In-place rewrite (no archive — record stays live in queue_dir).
-            self._atomic_write(escalation_id, esc.to_json())
+        result = self._mutate_pending(escalation_id, stamp_park)
+        if result.outcome in ('not_found', 'unparseable'):
+            return None
+        esc = result.record
+        if result.outcome != 'mutated' or esc is None:
+            # A closed record outside the root is located but never read by the
+            # mutation; answer with it as stored.
+            found = esc if esc is not None else self.get(escalation_id)
+            if found is not None:
+                logger.info(
+                    'Escalation %s already %s (resolution_action=%r); park() is a no-op',
+                    escalation_id, found.status, found.resolution_action,
+                )
+            return found
 
         logger.info('Escalation %s parked (kept open at L2): %s', escalation_id, resolution[:100])
 
@@ -2032,8 +2043,8 @@ class EscalationQueue:
           **before** the disk write.  If the write raises (e.g. ENOSPC), the in-memory
           object is already in resolved state — callers must not reuse it after catching
           the exception.  Treat the input as consumed on call.
-        - Writes the resolved JSON atomically to ``queue_dir/{id}.json`` using
-          the same tmp+rename pattern as ``submit()``.
+        - Writes the resolved JSON durably to ``queue_dir/{id}.json`` through
+          the same creator write as ``submit()`` (``_write_created``).
         - Best-effort archives via ``os.replace`` into the dated archive subdir
           (same two-step design as ``resolve()``): if the archive move fails,
           the resolved file stays in ``queue_dir`` where ``get()`` can find it.
@@ -2056,13 +2067,9 @@ class EscalationQueue:
             escalation.resolved_by = resolved_by
         escalation.resolution_class = stamped_class
 
-        # Step 2: atomic write + best-effort archive under the per-id lock.
-        # The lock prevents a concurrent same-id RMW from clobbering this write.
-        # The resolve callback fires OUTSIDE the lock (see lock-scope design decision).
-        with escalation_id_lock(self.queue_dir, escalation.id):
-            self._atomic_write(escalation.id, escalation.to_json())
-            # Step 3: best-effort archive move
-            self._archive_resolved(escalation.id, escalation.resolved_at)
+        # Step 2: durable write + best-effort archive under the per-id lock.
+        # The resolve callback fires OUTSIDE the lock.
+        self._write_created(escalation)
 
         # Step 4: log
         logger.info(
@@ -3049,8 +3056,7 @@ class EscalationQueue:
         after) — the same durability guarantee ``_write_seq_counter`` already
         uses. Defaults to False so existing callers are byte-identical.
 
-        Callers: submit() (durable=True), resolve(), park() and
-        submit_resolved() (default durable=False).
+        Callers: _write_created() (durable=True).
         """
         self._atomic_write_path(self.queue_dir / f'{escalation_id}.json', json_text, durable=durable)
 
@@ -3093,49 +3099,19 @@ class EscalationQueue:
             finally:
                 os.close(dir_fd)
 
-    def _write_late_resolution(self, escalation_id: str, esc: Escalation) -> bool:
-        """Persist a late-resolution capture IN PLACE.  Returns True if it landed.
+    def _write_created(self, escalation: Escalation) -> None:
+        """Write a NEW record durably to the queue root; archive it when it is born closed.
 
-        Writes to ``_locate_path(escalation_id)`` — wherever the record actually
-        lives — via ``_atomic_write_path``.  Deliberately NOT ``_atomic_write``,
-        which is hard-wired to ``queue_dir/{id}.json``: by the time a late
-        resolution arrives the record has been moved into the dated archive by
-        ``_archive_resolved``, so a root-targeted write would leave a SECOND copy
-        beside the archived one — resurrecting a closed record onto the
-        pending-scan surface and creating exactly the orphan state
-        ``TestResolveIdempotent`` exists to prevent.  Also NOT
-        ``_archive_resolved``, which would try to move an already-archived file.
-        ``patch_resolution_metadata`` is the established precedent for patching
-        an already-archived record in place.
-
-        FAIL-CLOSED and LOUD: a missing path or a failed write returns False
-        (the caller then drops the in-memory entry rather than reporting a
-        capture that is not on disk) and logs a WARNING carrying the text that
-        could not be persisted, so the resolution is at worst degraded to
-        log-only — never silently lost, and never reported as captured when it
-        was not.  A capture failure must not crash the resolve() it rode in on:
-        the caller's real business (reporting the record's terminal state) is
-        already done.
+        The one write path of the creators, :meth:`submit` and
+        :meth:`submit_resolved`.  Takes ``escalation_id_lock`` so a concurrent
+        same-id mutation cannot interleave with the write.  A new record is a
+        durable fact whether it is born pending or resolved, so the write is
+        fsync'd either way.
         """
-        path = self._locate_path(escalation_id)
-        if path is None:
-            logger.warning(
-                'Could not locate on-disk record for %s; late resolution NOT '
-                'persisted and survives only in this log line: %s',
-                escalation_id, esc.late_resolutions[-1] if esc.late_resolutions else None,
-            )
-            return False
-        try:
-            self._atomic_write_path(path, esc.to_json())
-        except Exception as exc:
-            logger.warning(
-                'Failed to persist late resolution for %s to %s: %s; it survives '
-                'only in this log line: %s',
-                escalation_id, path, exc,
-                esc.late_resolutions[-1] if esc.late_resolutions else None,
-            )
-            return False
-        return True
+        with escalation_id_lock(self.queue_dir, escalation.id):
+            self._atomic_write(escalation.id, escalation.to_json(), durable=True)
+            if escalation.status != 'pending' and escalation.resolved_at is not None:
+                self._archive_resolved(escalation.id, escalation.resolved_at)
 
     def _archive_resolved(self, escalation_id: str, resolved_at: str) -> None:
         """Best-effort move ``queue_dir/{escalation_id}.json`` into the dated archive subdir.
@@ -3145,7 +3121,7 @@ class EscalationQueue:
         ``get()`` can still return it — no data is lost.  Failure logs a warning
         but does not abort the resolution.
 
-        Callers: resolve(), submit_resolved().
+        Callers: _mutate() (resolve's archive_after) and _write_created().
 
         This is also the checkpoint that clears ``_archive_negative_cache``
         (see ``_cache_archive_negative``): a self-archival is a natural
