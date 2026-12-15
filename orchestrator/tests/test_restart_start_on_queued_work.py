@@ -30,6 +30,7 @@ from orchestrator.branch_stack import StackRecordState
 from orchestrator.event_store import EventType
 from orchestrator.recut_ruling import RECUT_EXECUTED_KEY, RECUT_RULING_KEY
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.scheduler import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
@@ -199,13 +200,15 @@ class TestRow36ADependencyThatWillNeverLand:
         assert await rig.git_ops.is_ancestor(await rig.main(), view.head)
         assert not await rig.git_ops.is_ancestor(p_tip, view.head)
 
+    @pytest.mark.defect('review:12591:f5cd15a5f5c5')
     async def test_an_unknown_landing_requeues_uncounted_and_moves_nothing(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         rig, d_tip, _p_tip = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
         record = await ledger_of(rig.git_ops).read('task/D')
         rig.queued['P'] = _cancelled('P', 'p.py')
-        assignment = await rig.claim(_interrupted('D', 'd.py', on=('P',)))
+        task = _interrupted('D', 'd.py', on=('P',))
+        assignment = await rig.claim(task)
         assert assignment is not None and assignment.task_id == 'D'
 
         with pytest.MonkeyPatch.context() as faults:
@@ -222,6 +225,17 @@ class TestRow36ADependencyThatWillNeverLand:
         assert await rig.tip('D') == d_tip
         assert await ledger_of(rig.git_ops).read('task/D') == record
         assert _recut_writes(rig, 'D') == []
+
+        # The requeue is recorded, uncounted, with its cause.
+        [requeue] = rig.scheduler.requeue_history('D')
+        assert requeue.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN
+        assert requeue.lane is RequeueLane.NON_COUNTING
+
+        # The requeue cooldown is armed: D is not offered again until it passes.
+        assert await rig.claim(task) is None
+        rig.clock.now += rig.scheduler.config.requeue_cooldown_secs + 1.0
+        again = await rig.claim(task)
+        assert again is not None and again.task_id == 'D'
 
 
 class TestALockEdgeIsNeverAsked:
