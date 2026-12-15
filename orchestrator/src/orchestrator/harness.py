@@ -2015,9 +2015,11 @@ class Harness:
         # Mirrors the active-set + add_done_callback(discard) idiom at line ~856.
         self._background_tasks: set[asyncio.Task] = set()
         # The orchestrator's event loop, captured in run() once we're inside
-        # asyncio.run().  Lets callbacks that may fire OFF the loop (the sync
-        # escalation MCP tool resolve_issue runs on a FastMCP threadpool worker)
-        # schedule coroutines back onto it via run_coroutine_threadsafe — see
+        # asyncio.run().  The escalation queue callbacks are registered with
+        # deliver_on this loop, so they arrive ON it; work entered from another
+        # thread (pre_increment_routing_tier, called by the sync MCP tool
+        # resolve_issue on a FastMCP threadpool worker) schedules coroutines
+        # back onto it via run_coroutine_threadsafe — see
         # _schedule_coro_threadsafe.  None until run() starts.
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -3081,11 +3083,13 @@ class Harness:
         self._until_idle = until_idle
         self.report.started_at = datetime.now(UTC).isoformat()
 
-        # Capture the live event loop so off-loop callbacks (e.g. the sync
-        # escalation MCP tool resolve_issue, which FastMCP runs on a threadpool
-        # worker) can schedule coroutines back onto it.  Must be inside
-        # asyncio.run(); Harness is constructed in the sync body of cli.run()
-        # where no loop exists yet.
+        # Capture the live event loop: the escalation callbacks are delivered
+        # on it (deliver_on, registered in _start_escalation_server), and work
+        # entered off the loop (pre_increment_routing_tier, called by the sync
+        # escalation MCP tool resolve_issue on a FastMCP threadpool worker)
+        # schedules coroutines back onto it.  Must be inside asyncio.run();
+        # Harness is constructed in the sync body of cli.run() where no loop
+        # exists yet.
         self._loop = asyncio.get_running_loop()
 
         # Install the usage-gate SIGHUP handler now that we're inside
@@ -13689,8 +13693,11 @@ class Harness:
 
         queue_dir = escalation_queue_dir(self.config.project_root)
         self._escalation_queue = EscalationQueue(queue_dir)  # type: ignore[possibly-unbound]
-        self._escalation_queue.set_notify_callback(self._on_escalation)
-        self._escalation_queue.set_resolve_callback(self._on_escalation_resolved)
+        # Both callbacks set asyncio.Events, so they run on this loop even when
+        # the escalation server's threadpool tools fire them.
+        loop = asyncio.get_running_loop()
+        self._escalation_queue.set_notify_callback(self._on_escalation, deliver_on=loop)
+        self._escalation_queue.set_resolve_callback(self._on_escalation_resolved, deliver_on=loop)
 
         # Late-bind the shared provenance-conflict sink (task 2677) now that
         # the real queue exists — self._provenance_conflict_sink was
@@ -17389,15 +17396,12 @@ class Harness:
     def _schedule_coro_threadsafe(self, coro, *, label: str) -> None:
         """Schedule *coro* on the orchestrator event loop from any thread.
 
-        ``_on_escalation_resolved`` can fire on EITHER thread:
-          - in-loop, for callers like the watcher supervisor or unit tests
-            that drive ``queue.resolve()`` from within the running loop; or
-          - off-loop, when the sync escalation MCP tool ``resolve_issue`` runs
-            on a FastMCP threadpool worker — there is no running loop in that
-            thread, so a bare ``asyncio.create_task`` raises ``RuntimeError:
-            no running event loop`` (the 2026-05-29 reify failure: the
-            cascade-unblock flip was dropped AND, had it been wired, the
-            scheduler auto-resume would have been too).
+        The escalation callbacks already arrive on the loop: the harness
+        registers them with the queue's ``deliver_on``
+        (``escalation/src/escalation/callback_delivery.py``).  The off-loop
+        branch below serves this method's other callers, and registrants
+        without a loop (tests); there a bare ``asyncio.create_task`` would
+        raise ``RuntimeError: no running event loop``.
 
         On-loop: ``create_task`` + register in ``_background_tasks`` so callers
         awaiting that set still observe the work (preserves the cascade unit
@@ -17511,9 +17515,11 @@ class Harness:
         # parked and kept logging "Scheduler paused — idling" (2026-05-29 reify
         # incident).  Gated on is_paused so a resolution arriving after a manual
         # resume_scheduler() (or for a stale already-resolved sentinel) is a
-        # no-op.  Scheduled threadsafe because this callback may run off-loop
-        # (sync MCP resolve_issue on a FastMCP worker).  Resume only on
-        # 'resolved' — 'dismissed' means the operator abandoned the pause.
+        # no-op.  The queue delivers this callback on the orchestrator loop
+        # (deliver_on), so _schedule_coro_threadsafe takes its on-loop branch
+        # here; its off-loop branch serves a registrant that passed no loop.
+        # Resume only on 'resolved' — 'dismissed' means the operator abandoned
+        # the pause.
         if (
             escalation.task_id == self._SCHEDULER_PAUSE_SENTINEL
             and escalation.status == 'resolved'
@@ -17650,10 +17656,12 @@ class Harness:
             # which also acquires the module locks the grant needs, so a
             # harness write there could only race it.
             if cascade_parent_id(escalation.resolved_by) is not None:
-                # Scheduled via _schedule_coro_threadsafe so it works whether
-                # this callback fires on the orchestrator loop or off it (sync
-                # MCP resolve_issue on a FastMCP worker — where a bare
-                # asyncio.create_task raised "no running event loop").
+                # Scheduled via _schedule_coro_threadsafe.  The queue delivers
+                # this callback on the orchestrator loop (deliver_on), even for
+                # the sync MCP resolve_issue on a FastMCP worker; the helper's
+                # off-loop branch remains for a registrant that passed no loop,
+                # where a bare asyncio.create_task raises "no running event
+                # loop".
                 self._schedule_coro_threadsafe(
                     self._deliver_resume_resolution(escalation, repend=True),
                     label=(
