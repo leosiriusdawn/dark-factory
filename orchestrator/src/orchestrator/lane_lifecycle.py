@@ -101,7 +101,8 @@ class AcquireRoute(Enum):
     canonical durable edge each one takes.
     """
 
-    #: git_ops.py ~2894-2906 — in-memory map hit, identity OK.
+    #: ``GitOps._route_acquired_lane`` — in-memory map hit on a lane holding
+    #: this task (``worktree_identity.py::worktree_holds_task``).
     REUSE = 'reuse'
     #: git_ops.py ~2882-2892,2906 — reused lane whose worktree registration
     #: was restored in place by ``_repair_orphaned_reuse_lane`` (task 2097)
@@ -119,9 +120,9 @@ class AcquireRoute(Enum):
     #: git_ops.py ~3163-3213 — already-registered lane whose orphan branch
     #: has commits beyond main; ``git checkout -f`` + the reuse tail.
     RESET_IN_PLACE_REATTACH = 'reset_in_place_reattach'
-    #: git_ops.py ~2909-2945 (in-memory reuse identity MISMATCH variant) and
-    #: ~3215-3240 (registered FREE lane) — fresh reset+reseed via
-    #: ``_reset_and_seed_recycled_lane`` or the inline mismatch reset.
+    #: ``GitOps._route_acquired_lane`` — registered lane with no reuse or
+    #: reattach claim — fresh reset+reseed via
+    #: ``_reset_and_seed_recycled_lane``.
     RECYCLE = 'recycle'
 
 
