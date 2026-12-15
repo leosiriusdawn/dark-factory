@@ -117,14 +117,15 @@ def test_a_touched_guard_test_does_not_narrow_the_never_cached_suite() -> None:
     assert run.scoped_targets == ()
 
 
-def test_a_never_cached_module_without_a_test_command_plans_no_pytest_command() -> None:
+def test_a_never_cached_module_without_a_test_command_stays_unplanned() -> None:
     untested = ModuleConfig('guards', lint_command='ruff check guards', verify_cache='never')
 
     plan = derive_verify_plan([ALPHA_SOURCE], [ALPHA, BETA, untested], None, _reader, 'task')
 
-    assert all(
-        run.cmd is None for run in _runs_of(plan, 'guards') if planned_run_leg(run) in (Leg.TEST, None)
-    )
+    assert [(run.scope_kind, run.cmd, run.reason) for run in _runs_of(plan, 'guards')] == [
+        (ScopeKind.SKIPPED, None, 'no files under prefix'),
+    ]
+    assert 'guards' not in executed_module_prefixes(plan)
 
 
 def test_a_production_file_under_the_never_cached_prefix_runs_its_full_suite() -> None:

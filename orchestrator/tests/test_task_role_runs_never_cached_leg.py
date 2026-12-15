@@ -1,59 +1,27 @@
-"""On the shipped config, a task-role verify of any production diff runs tests/repo_guards in full, on the workstation and on a verify host.
+"""On the shipped config, a task-role verify of a production diff in a registered module runs tests/repo_guards in full: on the workstation, on a verify host, and through the executor.
 
 Rule and rationale: docs/task-role-pytest-floor.md.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
 import pytest
 from _shipped_config import REPO_ROOT, shipped_config
+from _task_role_pipeline import task_role_plan, task_role_scope, verify_host_plan
+from _verify_artifact_fixtures import registry_config
 
-from orchestrator.config import MergeScreenConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.task_verify_spec import (
-    apply_task_verify_spec,
-    build_task_verify_spec,
-    task_spec_from_json,
-    task_spec_to_json,
-)
-from orchestrator.verify import worktree_py_lister
+from orchestrator import verify
+from orchestrator.config import MergeScreenConfig, ModuleConfig
 from orchestrator.verify_evidence import Leg
-from orchestrator.verify_plan import (
-    ScopeKind,
-    TaskScreen,
-    VerifyPlan,
-    derive_verify_plan,
-    module_of,
-    planned_run_leg,
-    task_screen,
-    with_demanded_modules,
-)
+from orchestrator.verify_plan import ScopeKind, VerifyPlan, module_of, planned_run_leg
 
 pytestmark = pytest.mark.medium
 
 NEVER_CACHED = 'tests/repo_guards'
-
-
-def _read(path: str) -> str | None:
-    try:
-        return (REPO_ROOT / path).read_text()
-    except (OSError, UnicodeDecodeError):
-        return None
-
-
-def _task_role_scope(
-    config: OrchestratorConfig, module_configs: list[ModuleConfig], files: list[str],
-) -> tuple[TaskScreen, list[ModuleConfig]]:
-    screen = task_screen(config, module_configs, files, 'task', _read)
-    return screen, with_demanded_modules(config, module_configs, files, 'task', screen)
-
-
-def _plan(
-    config: OrchestratorConfig, module_configs: list[ModuleConfig], files: list[str], screen: TaskScreen,
-) -> VerifyPlan:
-    return derive_verify_plan(
-        files, module_configs, config, _read, 'task',
-        list_py_under=worktree_py_lister(REPO_ROOT), screen=screen,
-    )
 
 
 def _never_cached_pytest_kinds(plan: VerifyPlan) -> list[ScopeKind]:
@@ -78,9 +46,9 @@ def test_a_workstation_task_verify_runs_the_never_cached_leg_in_full(
     assert (REPO_ROOT / touched).is_file()
     config = shipped_config(monkeypatch)
     files = [touched]
-    screen, widened = _task_role_scope(config, [config.module_configs_or_empty[owner]], files)
+    screen, widened = task_role_scope(config, [config.module_configs_or_empty[owner]], files)
 
-    plan = _plan(config, widened, files, screen)
+    plan = task_role_plan(config, widened, files, screen)
 
     assert _never_cached_pytest_kinds(plan) == [ScopeKind.FULL_SUITE], [
         (run.module_prefix, run.reason) for run in plan.runs
@@ -89,24 +57,43 @@ def test_a_workstation_task_verify_runs_the_never_cached_leg_in_full(
 
 @pytest.mark.parametrize('kill_switch', [False, True], ids=['shipped-screen', 'screen-kill-switch'])
 def test_a_verify_host_runs_the_never_cached_leg_in_full(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, kill_switch: bool,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kill_switch: bool,
 ) -> None:
     dispatcher_config = shipped_config(monkeypatch)
     if kill_switch:
         dispatcher_config.merge_screen = MergeScreenConfig()
     files = ['shared/src/shared/safe_io.py']
-    _, widened = _task_role_scope(dispatcher_config, [dispatcher_config.module_configs_or_empty['shared']], files)
-    spec = build_task_verify_spec(
-        dispatcher_config, widened, files,
-        force_workspace=False, attempt_id=1, task_id='9592', tip_sha='a' * 40,
-    )
-    received = task_spec_from_json(task_spec_to_json(spec))
-    host = OrchestratorConfig(project_root=tmp_path, merge_screen=MergeScreenConfig())
+    _, widened = task_role_scope(dispatcher_config, [dispatcher_config.module_configs_or_empty['shared']], files)
 
-    applied, modules = apply_task_verify_spec(host, received)
-    host_screen, host_modules = _task_role_scope(applied, modules, files)
-    plan = _plan(applied, host_modules, files, host_screen)
+    plan = verify_host_plan(dispatcher_config, widened, files, tmp_path, task_id='9592')
 
     assert _never_cached_pytest_kinds(plan) == [ScopeKind.FULL_SUITE], [
         (run.module_prefix, run.reason) for run in plan.runs
     ]
+
+
+@pytest.mark.asyncio
+async def test_the_executor_runs_the_shipped_never_cached_test_command_unscoped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    guards = shipped_config(monkeypatch).module_configs_or_empty[NEVER_CACHED]
+    alpha = ModuleConfig(
+        'alpha', test_command='pytest alpha/tests', lint_command='ruff check alpha', type_check_command=None,
+    )
+    source = 'alpha/src/alpha/core.py'
+    (tmp_path / source).parent.mkdir(parents=True)
+    (tmp_path / source).write_text('def core():\n    return 1\n')
+    config = registry_config([alpha, guards], project_root=tmp_path, merge_screen=MergeScreenConfig())
+    run_verification = AsyncMock(return_value=verify.VerifyResult(
+        passed=True, test_output='', lint_output='', type_output='', summary='ok',
+    ))
+
+    with patch.object(verify, 'run_verification', new=run_verification):
+        await verify.run_scoped_verification(tmp_path, config, [alpha], task_files=[source])
+
+    executed = [
+        call.args[2] for call in run_verification.await_args_list
+        if len(call.args) > 2 and call.args[2] is not None and call.args[2].prefix == NEVER_CACHED
+    ]
+    assert guards.test_command is not None
+    assert executed == [replace(guards, lint_command=None, type_check_command=None)]
