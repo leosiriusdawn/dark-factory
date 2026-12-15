@@ -306,6 +306,12 @@ def delegates_to(delegate: ScopedVerify) -> VerifyScript:
     return VerifyScript(result=passes().result, delegate=delegate)
 
 
+def raises_after(
+    release: asyncio.Event, error: BaseException, *, entered: asyncio.Event | None = None,
+) -> VerifyScript:
+    return VerifyScript(result=passes().result, error=error, release=release, entered=entered)
+
+
 def hangs_until(
     release: asyncio.Event, *, entered: asyncio.Event | None = None,
 ) -> VerifyScript:
