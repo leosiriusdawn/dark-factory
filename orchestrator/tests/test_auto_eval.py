@@ -12,6 +12,7 @@ import copy
 import json as _json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -178,9 +179,9 @@ def _make(
     # The pending flip (and the cancel of a redo whose flip failed) goes
     # through Scheduler.set_task_status; the supersede cancels of prior redos
     # still go through dispatch_tool. Both land in ``submit_calls`` as
-    # ('set_task_status', {'id', 'status'}) so tests read one ordered list.
-    async def _set_task_status(task_id: str, status: str) -> None:
-        submit_calls.append(('set_task_status', {'id': task_id, 'status': status}))
+    # ('set_task_status', {'id', 'status', **kwargs}) so tests read one ordered list.
+    async def _set_task_status(task_id: str, status: str, **kwargs: Any) -> None:
+        submit_calls.append(('set_task_status', {'id': task_id, 'status': status, **kwargs}))
 
     scheduler.submit_task = _submit_task
     scheduler.dispatch_tool = _dispatch_recording
@@ -536,8 +537,8 @@ async def test_back_link_lands_before_the_original_is_renamed(tmp_path: Path):
 
 def _rejecting_flip(f: _Fixture, *, cancel_raises: Exception | None = None) -> None:
     """Make the redo's pending flip raise; optionally make its cancel raise too."""
-    async def _set_task_status(task_id: str, status: str) -> None:
-        f.submit_calls.append(('set_task_status', {'id': task_id, 'status': status}))
+    async def _set_task_status(task_id: str, status: str, **kwargs: Any) -> None:
+        f.submit_calls.append(('set_task_status', {'id': task_id, 'status': status, **kwargs}))
         if status == 'pending':
             raise SetTaskStatusRejected(task_id, 'TimeoutError', 'taskmaster restarting')
         if cancel_raises is not None:
@@ -572,6 +573,9 @@ async def test_pending_flip_failure_leaves_the_original_untouched(
         ('set_task_status', 'redo-1', 'pending'),
         ('set_task_status', 'redo-1', 'cancelled'),
     ]
+    cancel_reason = f.submit_calls[-1][1]['cancel_reason']
+    assert cancel_reason['kind'] == 'moot'
+    assert cancel_reason['note']
     f.git_ops_rename.assert_not_awaited()
     f.update_task.assert_not_awaited()
     assert f.harness._auto_eval_redo_task_ids == set()
@@ -959,6 +963,26 @@ async def test_supersedes_prior_redo_siblings(tmp_path: Path):
     assert len(emit_calls) == 1
     data = emit_calls[0].kwargs['data']
     assert set(data['superseded_redo_ids']) == {'redo-old-1', 'redo-old-2'}
+
+
+@pytest.mark.asyncio
+async def test_supersede_cancels_name_the_new_redo_as_their_superseder(tmp_path: Path):
+    """Each prior redo's cancel says why (task 8264): the new redo supersedes it."""
+    f = _make(
+        project_root=tmp_path / 'proj',
+        submit_payload={'task_id': '77', 'status': 'deferred', 'planning_mode': True},
+    )
+    _seed_prior_redo(f)
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    [cancel] = [
+        args for name, args in f.submit_calls
+        if name == 'set_task_status' and args.get('status') == 'cancelled'
+    ]
+    assert cancel['id'] == 'redo-old-1'
+    assert cancel['cancel_reason'] == {'kind': 'superseded_by'}
+    assert cancel['superseded_by'] == [77]
 
 
 @pytest.mark.asyncio

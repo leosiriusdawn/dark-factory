@@ -2433,6 +2433,35 @@ class TestParseMetadataFailurePolicy:
 
         assert 'subsumed_by' in {w.field for w in warnings if w.code == 'unknown_key'}
 
+    @pytest.mark.parametrize(
+        'record',
+        [
+            pytest.param(
+                {'kind': 'duplicate_of', 'target': 7, 'stamped_at': '2026-12-15T05:00:00+00:00',
+                 'stamped_by': 'claude-x'},
+                id='stamped',
+            ),
+            pytest.param(
+                {'kind': 'legacy', 'legacy_keys': ['x_cancel_reason'],
+                 'stamped_at': '2026-12-15T05:00:00+00:00', 'stamped_by': 'migrate-cancel-reasons'},
+                id='legacy',
+            ),
+        ],
+    )
+    def test_a_stored_cancel_reason_record_is_known(self, record):
+        """`cancel_reason` is the registered record of a cancel's own reason (task 8264)."""
+        _, warnings = parse_metadata({'cancel_reason': record}, direction='read')
+
+        assert warnings == []
+
+    def test_a_cancel_reason_with_an_unknown_kind_warns_on_its_key(self):
+        record = {'kind': 'nope', 'stamped_at': '2026-12-15T05:00:00+00:00'}
+
+        _, warnings = parse_metadata({'cancel_reason': record}, direction='read')
+
+        assert [w.field for w in warnings] == ['cancel_reason']
+        assert all(w.code != 'unknown_key' for w in warnings)
+
     def test_execution_class_metadata_key_is_blessed(self):
         """The recon-stage execution-class discriminator must not census-warn (task 3780).
 

@@ -894,7 +894,8 @@ it, and the gate slug where one corresponds:
   1. Stamp an `x_ruling` naming the decision with its file:line, using `metadata_mode='merge'`.
   2. Invoke `/cancel-with-children <id>` through the Skill tool, naming the superseding task(s). It
      runs `get_cancel_children`, decides each child by its table, and issues ONE
-     `set_task_status(<id>, 'cancelled', children=…, superseded_by=[<superseding id>])`, or, when an
+     `set_task_status(<id>, 'cancelled', children=…, superseded_by=[<superseding id>],
+     cancel_reason={'kind': 'superseded_by'})` (docs/task-authoring.md §9), or, when an
      L2 holds the task, `resolve_issue(action='abandon', children=…, superseded_by=…)`. The cancel
      writes `superseded_by` itself, so stamp no `x_superseded_by`. A child the table cannot decide
      (its last row), or one whose disposition is the content loss of the irreversible-deletion
@@ -2470,7 +2471,8 @@ Leo at its own escape row. A second spawn is ruled out under "Spawned already?".
 
 Filed on a chain's completion gate when its predicate re-armed to its cap (the PRD's C1). Three
 resolutions: `resume` keeps waiting (streak restarted); `abandon` on this record fires the human
-gate now; or end the chain: cancel the human gate first (`set_task_status("cancelled")`: it is
+gate now; or end the chain: cancel the human gate first (`set_task_status("cancelled",
+cancel_reason={'kind': 'moot', 'note': ...})`, docs/task-authoring.md §9: it is
 pending and has no escalation), then `abandon` this record. The order is load-bearing: a cancelled
 completion gate satisfies the human gate's dependency and fires it. Which one is Leo's to pick: it
 is a milestone gate, so it is asked.

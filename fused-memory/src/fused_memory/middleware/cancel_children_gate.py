@@ -59,6 +59,7 @@ from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.backends.task_backend_types import MetadataLookupRow
+from fused_memory.middleware.cancel_reason_gate import required_refusal
 from fused_memory.middleware.followup_hold import held_by, is_holder
 from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
@@ -513,6 +514,7 @@ class CancelRequest:
     agent_id: str | None
     batch_ids: frozenset[int] = frozenset()
     source: DispositionSource = DispositionSource.CANCELLER
+    needs_reason: bool = False
 
     @property
     def names_children(self) -> bool:
@@ -550,11 +552,13 @@ def parse_cancel_request(
     agent_id: str | None,
     batch_ids: frozenset[int] = frozenset(),
     source: DispositionSource = DispositionSource.CANCELLER,
+    needs_reason: bool = False,
 ) -> CancelRequest | dict[str, Any]:
     """The request, or the cancel_children_invalid refusal for a malformed one.
 
     batch_ids are the decimal ids of the comma-separated call this one belongs to; source
-    is what every entry the request stamps records.
+    is what every entry the request stamps records; needs_reason says the cancel names no
+    reason while one is required (middleware/cancel_reason_gate.py).
     """
     try:
         carried = (children, superseded_by, co_cancelled)
@@ -585,6 +589,7 @@ def parse_cancel_request(
             agent_id=agent_id,
             batch_ids=batch_ids,
             source=source,
+            needs_reason=needs_reason,
         )
     except CancelChildrenInvalid as invalid:
         return invalid.to_error_dict(task_id=task_id)
@@ -1215,6 +1220,18 @@ class CancelChildrenGate:
         )
         return view.model_dump(mode='json')
 
+    async def _refuse_missing_reason(self, request: CancelRequest) -> dict[str, Any]:
+        refusal = required_refusal(request.task_id)
+        await self._journal(
+            'set_task_status',
+            request.project_root,
+            {'task_id': request.task_id, 'status': TaskStatus.CANCELLED.value, 'tag': request.tag},
+            agent_id=request.agent_id,
+            success=False,
+            error=refusal.journal_text(),
+        )
+        return refusal.to_error_dict()
+
     async def cancel(
         self,
         request: CancelRequest,
@@ -1239,6 +1256,8 @@ class CancelChildrenGate:
             )
         if status == TaskStatus.CANCELLED or (status == TaskStatus.DONE and not request.reopens):
             return await transition(None)
+        if request.needs_reason:
+            return await self._refuse_missing_reason(request)
         family, stamped = await self._family_and_stamped(request, reader, parent)
         request = _with_batch(request, family, stamped)
         verdict = coverage(request, family, stamped=stamped.keys())

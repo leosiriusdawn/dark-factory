@@ -25,6 +25,7 @@ from shared.task_statuses import TaskStatus
 from shared.testing_cancel_children import EVAL_WORKTREE, PROJECT, child_row, family_view
 
 from escalation.abandon_children import (
+    ABANDON_REASON_NOTE,
     AbandonDispositions,
     Clear,
     Refused,
@@ -405,15 +406,18 @@ class TestCascadeTaskArgs:
             'children': args.children,
             'superseded_by': [SUPERSEDER],
             'co_cancelled': [C1],
+            'cancel_reason': SUPERSEDED_REASON,
         }
 
-    def test_a_bare_abandon_sends_nothing_new(self) -> None:
+    def test_a_bare_abandon_sends_only_a_moot_reason(self) -> None:
+        """Contract change (task 8264): every abandon cancel now says why, so a bare one
+        sends the moot reason where it used to send nothing."""
         args = cascade_task_args(
             P, family_view(P, child_row(C2)), children_json=None, superseded_by=None,
             cascade=frozenset({P}),
         )
 
-        assert args.kwargs() == {}
+        assert args.kwargs() == {'cancel_reason': MOOT_REASON}
 
     def test_an_unreadable_view_carries_the_whole_map_for_the_gate(self) -> None:
         children_json = {str(D1): KEEP, str(C2): KEEP}
@@ -444,7 +448,41 @@ class TestCascadeTaskArgs:
             category='design_concern', summary='held',
         )
 
-        assert TaskCancelArgs.from_record(record).kwargs() == {}
+        assert TaskCancelArgs.from_record(record).kwargs() == {'cancel_reason': MOOT_REASON}
+
+
+SUPERSEDED_REASON = {'kind': 'superseded_by'}
+MOOT_REASON = {'kind': 'moot', 'note': ABANDON_REASON_NOTE}
+
+
+class TestTaskCancelArgsReason:
+    """Every abandon cancel carries a cancel_reason, so the reason gate never refuses it."""
+
+    def test_superseders_make_it_a_superseded_by_reason(self) -> None:
+        assert TaskCancelArgs(superseded_by=[5]).kwargs() == {
+            'superseded_by': [5], 'cancel_reason': SUPERSEDED_REASON,
+        }
+
+    def test_no_superseders_make_it_a_moot_reason(self) -> None:
+        assert TaskCancelArgs().kwargs() == {'cancel_reason': MOOT_REASON}
+
+    def test_children_alone_still_make_it_moot(self) -> None:
+        args = TaskCancelArgs(children={str(C2): KEEP})
+
+        assert args.kwargs() == {'children': {str(C2): KEEP}, 'cancel_reason': MOOT_REASON}
+
+    def test_cascade_args_carry_the_matching_reason(self) -> None:
+        superseded = cascade_task_args(
+            P, ViewUnavailable(P, 'timed out'), children_json=None,
+            superseded_by=[SUPERSEDER], cascade=frozenset({P}),
+        )
+        mooted = cascade_task_args(
+            P, ViewUnavailable(P, 'timed out'), children_json=None, superseded_by=None,
+            cascade=frozenset({P}),
+        )
+
+        assert superseded.kwargs()['cancel_reason'] == SUPERSEDED_REASON
+        assert mooted.kwargs()['cancel_reason'] == MOOT_REASON
 
 
 def _record(

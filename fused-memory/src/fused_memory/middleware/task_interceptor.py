@@ -18,6 +18,7 @@ from shared.cancel_dispositions import (
     CancelChildrenInvalid,
     CancelChildrenInvalidReason,
     CancelDispositionEntryVariant,
+    CancelReason,
     DispositionSource,
     sibling_lookup_values,
 )
@@ -76,6 +77,7 @@ from fused_memory.backends.task_backend_types import (
 from fused_memory.config.schema import CuratorConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import (
+    cancel_reason_gate,
     deferral_gate,
     gate_stamp_lifecycle,
     recon_write_policy,
@@ -921,6 +923,7 @@ class TaskInterceptor:
             known_roots=known_roots_reader(self._backlog_policy),
             journal=self._log_write_op_row,
         )
+        self._cancel_reason_enforce = cancel_reason_gate.enforce_reader(self._config)
 
         # Task 2624: code-enforced before/after live-task-write self-check.
         # When wired by the bootstrap (post ReconReportState construction —
@@ -1559,6 +1562,7 @@ class TaskInterceptor:
         children: dict | None = None,
         superseded_by: list[int] | None = None,
         co_cancelled: list[int] | None = None,
+        cancel_reason: dict | None = None,
         _cancel_cause: CancelDispositionEntryVariant | None = None,
         _disposition_source: DispositionSource = DispositionSource.CANCELLER,
     ) -> dict:
@@ -1605,6 +1609,9 @@ class TaskInterceptor:
         on the child it cancels; ``_disposition_source`` is the source those entries record,
         BACKSTOP from the reconciler's backstop. A comma-separated call carries none of them:
         each id is gated with the batch's other members as its co_cancelled.
+
+        ``cancel_reason`` is the cancel's own reason, applied to every id of a batch;
+        middleware/cancel_reason_gate.py checks it and decides the record the write stamps.
         """
         task_id = task_id.strip()
         if (hit := await self._idempotency_replay(client_op_id)) is not None:
@@ -1630,6 +1637,19 @@ class TaskInterceptor:
                 {'task_id': task_id, 'status': status, 'tag': tag},
                 agent_id,
             )
+        enforce_reason = self._cancel_reason_enforce()
+        reason = await cancel_reason_gate.corroborate(
+            cancel_reason,
+            task_id=task_id,
+            status=status,
+            superseded_by=superseded_by,
+            read_task=lambda target_id: tm.get_task(target_id, project_root, tag),
+            cause=_cancel_cause,
+        )
+        if isinstance(reason, cancel_reason_gate.ReasonRefusal):
+            return await self._journal_cancel_reason_refusal(
+                reason, project_root, {'task_id': task_id, 'status': status, 'tag': tag}, agent_id,
+            )
 
         def transition_for(tid: str, pending_since_now: str | None) -> Transition:
             async def transition(plan: CancelPlan | None) -> dict:
@@ -1648,6 +1668,8 @@ class TaskInterceptor:
                     release_holder=release_holder,
                     cancel_plan=plan,
                     cancel_cause=None if plan is None else plan.cause,
+                    cancel_reason=reason,
+                    enforce_reason=enforce_reason,
                 )
 
             return transition
@@ -1685,6 +1707,7 @@ class TaskInterceptor:
                     agent_id=agent_id,
                     transition=transition_for(tid, batch_pending_since),
                     batch_ids=batch_ids,
+                    reason_required=reason is None and enforce_reason,
                 )
                 results.append({'task_id': tid, 'result': per_result})
             all_ok = all(
@@ -1710,6 +1733,7 @@ class TaskInterceptor:
             cause=_cancel_cause,
             source=_disposition_source,
             client_op_id=client_op_id,
+            reason_required=reason is None and enforce_reason,
         )
 
     async def _route_status_change(
@@ -1730,17 +1754,30 @@ class TaskInterceptor:
         source: DispositionSource = DispositionSource.CANCELLER,
         batch_ids: frozenset[int] = frozenset(),
         client_op_id: str | None = None,
+        reason_required: bool = False,
     ) -> dict:
         """One id's status change, single or batch member: a top-level cancel (or any call
         carrying dispositions) runs the cancel-children gate, anything else goes straight on.
-        The outcome is recorded under client_op_id, which a batch member never carries."""
+        The outcome is recorded under client_op_id, which a batch member never carries.
+        reason_required says the call names no reason while the call's one reading of
+        cancel_reason.enforce is on. A cancel of an id the gate never sees (a subtask id) is
+        then refused here: the store refuses the id before the transition could."""
         carried = (children, superseded_by, co_cancelled)
-        gated = status == TaskStatus.CANCELLED and task_id.isdecimal()
+        cancelling = status == TaskStatus.CANCELLED
+        gated = cancelling and task_id.isdecimal()
+        if cancelling and not gated and reason_required:
+            return await self._journal_cancel_reason_refusal(
+                cancel_reason_gate.required_refusal(task_id),
+                project_root,
+                {'task_id': task_id, 'status': status, 'tag': tag},
+                agent_id,
+            )
         if not gated and all(arg is None for arg in carried):
             result = await transition(None)
             await self._idempotency_record(client_op_id, 'set_task_status', result)
             return result
         request = parse_cancel_request(
+            needs_reason=cancelling and reason_required,
             task_id=task_id,
             status=status,
             project_root=project_root,
@@ -1797,6 +1834,24 @@ class TaskInterceptor:
         )
         return refusal.to_error_dict()
 
+    async def _journal_cancel_reason_refusal(
+        self,
+        refusal: cancel_reason_gate.ReasonRefusal,
+        project_root: str,
+        params: dict[str, Any],
+        agent_id: str | None,
+    ) -> dict:
+        """Journal a cancel-reason refusal as a ``success=False`` row and return its wire dict."""
+        await self._log_write_op_row(
+            'set_task_status',
+            project_root,
+            params,
+            agent_id=agent_id,
+            success=False,
+            error=refusal.journal_text(),
+        )
+        return refusal.to_error_dict()
+
     async def _apply_status_transition(
         self,
         *,
@@ -1814,6 +1869,8 @@ class TaskInterceptor:
         release_holder: bool = False,
         cancel_plan: CancelPlan | None = None,
         cancel_cause: CancelDispositionEntryVariant | None = None,
+        cancel_reason: CancelReason | None = None,
+        enforce_reason: bool = False,
     ) -> dict:
         """Single-id status transition with all gates + event emission.
 
@@ -1831,6 +1888,8 @@ class TaskInterceptor:
         parent: its verifier runs under the write lock and its superseded_by
         lands with the status. ``cancel_cause`` is the entry a fold/moot stamps
         on this child, merged into its cancel_dispositions in the same write.
+        ``cancel_reason`` is the corroborated reason a transition into cancelled stamps;
+        ``enforce_reason`` is the calling set_task_status's one reading of cancel_reason.enforce.
         """
         tm = await self._ensure_taskmaster()
         project_id = resolve_project_id(project_root)
@@ -2311,6 +2370,23 @@ class TaskInterceptor:
                 if isinstance(stamps, CancelChildrenInvalid):
                     return stamps.to_error_dict(task_id=task_id)
                 audit_fields['cancel_dispositions'] = stamps
+            reason_record: dict[str, Any] | None = None
+            if status == TaskStatus.CANCELLED:
+                stamp = cancel_reason_gate.plan_stamp(
+                    cancel_reason,
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    now=datetime.now(UTC),
+                    enforce=enforce_reason,
+                    stored_metadata=stored_metadata,
+                )
+                if isinstance(stamp, cancel_reason_gate.ReasonRefusal):
+                    return await self._journal_cancel_reason_refusal(
+                        stamp, project_root, _journal_params, agent_id,
+                    )
+                if stamp is not None:
+                    reason_record = dict(stamp.record)
+                    audit_fields.update(stamp.audit_fields())
 
             # 2f. The deferral gate runs last, so a refusal's self-correction
             # hint never sends the caller into a gate above that refuses the
@@ -2358,6 +2434,11 @@ class TaskInterceptor:
                         audit_fields=audit_fields,
                         clear_keys=deferral_write.clear_keys
                         | gate_stamp_lifecycle.terminal_crossing_clear_keys(
+                            old_status=old_status,
+                            new_status=status,
+                            stored_metadata=stored_metadata,
+                        )
+                        | cancel_reason_gate.exit_clear_keys(
                             old_status=old_status,
                             new_status=status,
                             stored_metadata=stored_metadata,
@@ -2442,6 +2523,8 @@ class TaskInterceptor:
             payload['reopen_from'] = old_status
         payload.update(deferral_write.event_fields)
         result.update(deferral_write.echo)
+        if reason_record is not None and interceptor_write_succeeded(result):
+            result[cancel_reason_gate.REASON_KEY] = reason_record
         event = self._make_event(
             EventType.task_status_changed,
             project_root,
