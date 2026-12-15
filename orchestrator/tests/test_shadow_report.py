@@ -7,11 +7,14 @@ and real production invocations, all seeded through ``_shadow_report_seed``.
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _shadow_judge_seed import OTHER_CANDIDATE as _UNUSED_OTHER  # noqa: F401
+from _shadow_judge_seed import seat, seed_judged_task, write_judgement
 from _shadow_report_seed import (
     ALL_SETTLED_COLUMNS,
     ALL_SETTLED_TITLE,
@@ -45,6 +48,8 @@ from shared.project_layout import runs_db
 from orchestrator.evals.landed_test_records import ArmRecord, landed_tests_path
 from orchestrator.evals.landed_test_report import line_shares
 from orchestrator.evals.results import ResultStore
+from orchestrator.evals.shadow_judge_records import JudgeName, PairJudgement, Side, judgements_path
+from orchestrator.evals.shadow_judge_report import JUDGING_TITLE, build_judging_report
 from orchestrator.evals.shadow_report import (
     LineTag,
     ReportLine,
@@ -54,6 +59,7 @@ from orchestrator.evals.shadow_report import (
     read_shadow_report,
     render_text,
 )
+from orchestrator.run_store import ShadowCellQuery
 from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
@@ -922,3 +928,103 @@ class TestAllSettled:
 def _paired_header_line(lines: list[str]) -> str:
     [header] = [line for line in lines if line.startswith('shape ')]
     return header
+
+
+# ---------------------------------------------------------------------------
+# The side-by-side judging section (task 11771): stored judgements beside the
+# candidates' results, appended after the all-settled section.
+# ---------------------------------------------------------------------------
+
+_JUDGED_TASKS = ('6101', '6102', '6103')
+
+
+def _judged_store(project: SeededProject) -> list[PairJudgement]:
+    """Two candidates and the control on three tasks, each candidate's pair judged."""
+    records = []
+    for task_id in _JUDGED_TASKS:
+        control, arms = seed_judged_task(project, task_id)
+        records.append(write_judgement(
+            arms[CANDIDATE], control, seat(arms[CANDIDATE], JudgeName.OPUS, Side.CANDIDATE),
+            seat(arms[CANDIDATE], JudgeName.SOL, Side.TIE),
+        ))
+        records.append(write_judgement(
+            arms[OTHER_CANDIDATE], control, seat(arms[OTHER_CANDIDATE], JudgeName.OPUS, Side.CONTROL),
+            seat(arms[OTHER_CANDIDATE], JudgeName.SOL, Side.CONTROL),
+        ))
+    return records
+
+
+def _judging_rows(text: str) -> dict[str, dict[str, str]]:
+    lines = text.splitlines()
+    title = lines.index(JUDGING_TITLE)
+    start = next(index for index in range(title, len(lines)) if lines[index].startswith('candidate'))
+    header = re.split(r'\s{2,}', lines[start].strip())
+    rows = {}
+    for line in lines[start + 2:]:
+        if not line.strip():
+            break
+        cells = re.split(r'\s{2,}', line.strip())
+        rows[cells[0]] = dict(zip(header, cells, strict=True))
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_the_implementer_report_prints_each_candidates_judge_tallies_and_agreement(project):
+    for task_id in _JUDGED_TASKS:
+        seed_judged_task(project, task_id)
+    before = render_text(await _report(project))
+    for path in project.results_dir.glob('*.judgements.json'):
+        path.unlink()
+    project_two = make_project(project.project_root.parent / 'second')
+    _judged_store(project_two)
+
+    text = render_text(await _report(project_two))
+
+    assert JUDGING_TITLE in text
+    rows = _judging_rows(text)
+    assert (rows[CANDIDATE]['opus W/L/T/U'], rows[CANDIDATE]['sol W/L/T/U']) == ('3/0/0/0', '0/0/3/0')
+    assert rows[CANDIDATE]['agree'] == '0/3 (0%)'
+    assert (rows[OTHER_CANDIDATE]['opus W/L/T/U'], rows[OTHER_CANDIDATE]['sol W/L/T/U']) == ('0/3/0/0', '0/3/0/0')
+    assert rows[OTHER_CANDIDATE]['agree'] == '3/3 (100%)'
+    assert table_rows(text) == table_rows(before)
+    assert all_settled_rows(text) == all_settled_rows(before)
+
+
+@pytest.mark.asyncio
+async def test_the_report_dict_carries_the_judging_report(project):
+    records = _judged_store(project)
+
+    report = await _report(project)
+
+    assert json.loads(json.dumps(report.to_dict()))['judging'] == json.loads(
+        json.dumps(build_judging_report(records).to_dict()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_store_without_judgements_renders_no_judging_section(project):
+    for task_id in _JUDGED_TASKS:
+        seed_judged_task(project, task_id)
+
+    report = await _report(project)
+
+    assert report.judging is None
+    assert report.to_dict()['judging'] is None
+    assert JUDGING_TITLE not in render_text(report)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_judgement_is_listed_and_leaves_the_c5_lines_alone(project):
+    records = _judged_store(project)
+    complete_before = (await _report(project)).complete
+    [broken] = [cell for cell in project.store.find_shadow_cells(ShadowCellQuery(PROJECT_ID))
+                if cell.cell_id == records[0].candidate_cell_id]
+    judgements_path(broken.result_path).write_text('{not json')
+
+    report = await _report(project)
+    text = render_text(report)
+
+    judging = text[text.index(JUDGING_TITLE):]
+    assert broken.cell_id in judging and str(judgements_path(broken.result_path)) in judging
+    assert report.judging is not None and not report.judging.complete
+    assert report.complete is complete_before is True
