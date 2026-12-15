@@ -115,6 +115,53 @@ class TestRow3TwoSealedHolders:
         assert all(edge.built_on.serial < edge.attempt.serial for edge in assignment.built_on)
 
 
+def _stamp_metadata(rig: LaunchRig, monkeypatch: pytest.MonkeyPatch, metadata: dict[str, dict]) -> None:
+    """The task store answers *metadata* for each task it names."""
+    read = rig.scheduler.get_task
+
+    async def get_task(task_id: str) -> dict | None:
+        if task_id not in metadata:
+            return await read(task_id)
+        return {**(await read(task_id) or {'id': task_id}), 'metadata': metadata[task_id]}
+
+    monkeypatch.setattr(rig.scheduler, 'get_task', get_task)
+
+
+async def _merged_in_order(rig: LaunchRig, base: str) -> tuple[str, str]:
+    """The tips of a two-tip base, in the order they were merged onto main."""
+    return await rev_parse(rig.repo, f'{base}^1^2'), await rev_parse(rig.repo, f'{base}^2')
+
+
+class TestTheMergeOrderOfTips:
+    async def test_unstamped_tips_are_enqueued_at_one_now_so_they_merge_in_id_order(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await rig.queue('10', ('f.py',), {'f.py': 'ten\n'})
+        await rig.queue('9', ('g.py',), {'g.py': 'nine\n'})
+
+        _seen((await rig.launch(pending('N', 'f.py', 'g.py'))).agent.view)
+
+        base, _ = await _base_and_edges(rig, 'N')
+        assert await _merged_in_order(rig, base) == (await rig.tip('9'), await rig.tip('10'))
+
+    async def test_a_legacy_stamp_merges_first_and_a_stamp_that_is_not_finite_reads_as_unstamped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await rig.queue('9', ('f.py',), {'f.py': 'nine\n'})
+        await rig.queue('10', ('g.py',), {'g.py': 'ten\n'})
+        _stamp_metadata(rig, monkeypatch, {
+            '9': {'retry_ledger': {'merge_first_enqueued_at': 'nan'}},
+            '10': {'merge_first_enqueued_at': 1000.0},
+        })
+
+        _seen((await rig.launch(pending('N', 'f.py', 'g.py'))).agent.view)
+
+        base, _ = await _base_and_edges(rig, 'N')
+        assert await _merged_in_order(rig, base) == (await rig.tip('10'), await rig.tip('9'))
+
+
 class TestRow4ASealedHolderOfATwoHolderKey:
     async def test_the_base_carries_its_tip(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = await build_launch_rig(tmp_path, monkeypatch)

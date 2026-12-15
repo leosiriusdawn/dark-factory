@@ -15,6 +15,7 @@ workflow or the scheduler.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -24,7 +25,6 @@ from typing import Any, NoReturn, Protocol, TypeVar
 
 from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark
 from shared.git_async import run_git
-from shared.task_metadata import RetryLedger
 
 from orchestrator.attempt_register import AttemptId, AttemptState, AttemptView
 from orchestrator.branch_stack import (
@@ -225,17 +225,35 @@ def _base_edge(edge: Edge, tip: str) -> BaseEdge:
     return BaseEdge(edge.built_on.task_id, tip, BaseEdgeKind(edge.kind.value))
 
 
-def _first_enqueued_at(task: Mapping[str, Any] | None) -> float:
-    """When the task first entered the merge queue, from its retry ledger; now when unknown."""
-    raw = ((task or {}).get('metadata') or {}).get('retry_ledger')
-    if isinstance(raw, Mapping):
-        try:
-            stamp = RetryLedger(**raw).merge_first_enqueued_at
-            if stamp is not None:
-                return float(stamp)
-        except (TypeError, ValueError):
-            pass
-    return time.time()
+def _finite_epoch(stamp: object) -> float | None:
+    if isinstance(stamp, bool) or not isinstance(stamp, (str, int, float)):
+        return None
+    try:
+        epoch = float(stamp)
+    except ValueError:
+        return None
+    return epoch if math.isfinite(epoch) else None
+
+
+def _first_enqueued_at(task_id: str, task: Mapping[str, Any] | None, now: float) -> float:
+    """When *task_id* first entered the merge queue, as TaskWorkflow._stamp_first_merge_enqueue stamps it; *now* when unknown.
+
+    The ledger's ``merge_first_enqueued_at`` is read first, then the legacy
+    top-level key.  Every unstamped tip of one launch gets the same *now*, so
+    they sort last among the tips and then by id.
+    """
+    metadata = (task or {}).get('metadata')
+    if isinstance(metadata, Mapping):
+        ledger = metadata.get('retry_ledger')
+        stamps = (
+            ledger.get('merge_first_enqueued_at') if isinstance(ledger, Mapping) else None,
+            metadata.get('merge_first_enqueued_at'),
+        )
+        for stamp in stamps:
+            if (epoch := _finite_epoch(stamp)) is not None:
+                return epoch
+    logger.debug('Task %s: no first-enqueue time is stamped; its tip sorts as enqueued now', task_id)
+    return now
 
 
 def _worktrees_by_branch(porcelain: str) -> dict[str, Path]:
@@ -267,6 +285,7 @@ class QueuedWorkLaunch:
         event_store: LaunchEvents | None,
         config: OrchestratorConfig,
         run: GitRunner,
+        wall_clock: Callable[[], float],
     ) -> None:
         self._task_id = assignment_task_id
         self._built_on = built_on
@@ -275,6 +294,7 @@ class QueuedWorkLaunch:
         self._events = event_store
         self._config = config
         self._run = run
+        self._wall_clock = wall_clock
         self.started: QueuedWorkStart | None = None
 
     @property
@@ -323,6 +343,7 @@ class QueuedWorkLaunch:
         if rc != 0:
             self._abandon(LaunchRefusal.GIT_FAILED, (), f'git worktree list: {err.strip() or rc}')
         worktrees = _worktrees_by_branch(porcelain)
+        now = self._wall_clock()
         tips: list[BaseTip] = []
         for edge in self._built_on:
             task = edge.built_on.task_id
@@ -332,7 +353,7 @@ class QueuedWorkLaunch:
             base_edge = _base_edge(edge, tip)
             await self._require_settled(base_edge, worktrees.get(f'refs/heads/{self._prefix}{task}'))
             self._require_sealed(edge, (base_edge,))
-            tips.append(BaseTip(base_edge, _first_enqueued_at(await self._scheduler.get_task(task))))
+            tips.append(BaseTip(base_edge, _first_enqueued_at(task, await self._scheduler.get_task(task), now)))
         return tuple(tips)
 
     def _require_sealed(self, edge: Edge, tips: tuple[BaseEdge, ...]) -> None:
@@ -430,11 +451,16 @@ def launch_for(
     event_store: LaunchEvents | None,
     config: OrchestratorConfig,
     run: GitRunner = _run_git,
+    wall_clock: Callable[[], float] = time.time,
 ) -> QueuedWorkLaunch | None:
-    """The launch of *assignment*'s start on queued work; None for an ordinary start."""
+    """The launch of *assignment*'s start on queued work; None for an ordinary start.
+
+    *wall_clock* is epoch seconds, the clock the merge queue's first-enqueue stamps are on.
+    """
     if not assignment.built_on:
         return None
     return QueuedWorkLaunch(
         assignment.task_id, assignment.built_on,
         scheduler=scheduler, git_ops=git_ops, event_store=event_store, config=config, run=run,
+        wall_clock=wall_clock,
     )
