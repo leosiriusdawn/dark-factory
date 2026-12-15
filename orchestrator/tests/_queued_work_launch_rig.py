@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _queued_work_rig import build_rig, offer, pending, rig_config, running
+from _scheduler_owner import Schedulers
 from _stacked_repo import commit_files, git, make_repo, rev_parse
 from escalation.queue import EscalationQueue
 
@@ -215,6 +216,7 @@ class LaunchRig:
 
 
 async def build_launch_rig(
+    schedulers: Schedulers,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -244,6 +246,7 @@ async def build_launch_rig(
     mcp = RecordingMcpSession()
     escalations = tmp_path / 'escalations'
     rig = build_rig(
+        schedulers,
         tmp_path, monkeypatch, config=config, mcp_session=mcp, time_source=clock, escalations=escalations,
     )
     queue = rig.scheduler.escalation_queue

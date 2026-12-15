@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import make_task
+from _scheduler_owner import Schedulers
 from escalation.queue import EscalationQueue
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
@@ -93,6 +94,7 @@ def rig_config(project_root: Path, **fields: Any) -> OrchestratorConfig:
 
 
 def build_rig(
+    schedulers: Schedulers,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -119,14 +121,14 @@ def build_rig(
     for task_id in pinned:
         overrides.set_override(str(config.project_root), task_id, pinned=True)
     store = EventStore(tmp_path / 'runs.db', 'run-1')
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config,
         mcp_session=mcp_session if mcp_session is not None else HermeticMcpSession(),
         wall_time_source=lambda: FIXED_DT,
         time_source=time_source,
         event_store=store,
         override_store=overrides,
-    )
+    ))
     if escalations is not None:
         scheduler.escalation_queue = EscalationQueue(escalations)
     scheduler.finish_startup()

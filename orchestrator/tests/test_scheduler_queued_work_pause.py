@@ -13,6 +13,8 @@ from enum import StrEnum
 
 import pytest
 from _queued_work_rig import Rig, build_rig, offer, pending, running
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.queue import EscalationQueue
 
 from orchestrator.event_store import EventType
@@ -27,8 +29,8 @@ class Fault(StrEnum):
     LEDGER_FAILED = 'ledger_failed'
 
 
-def _rig(tmp_path, monkeypatch) -> Rig:
-    rig = build_rig(tmp_path, monkeypatch, escalations=tmp_path / 'escalations')
+def _rig(schedulers: Schedulers, tmp_path, monkeypatch) -> Rig:
+    rig = build_rig(schedulers, tmp_path, monkeypatch, escalations=tmp_path / 'escalations')
     rig.scheduler.config.early_start.refusal_streak_pause = 3
     rig.sealed('S', 'f.py')
     return rig
@@ -49,8 +51,8 @@ def _faults(rig: Rig, *tasks: str, reason: StrEnum = Fault.LEDGER_FAILED) -> Non
         rig.scheduler.note_queued_work_fault(task_id, reason)
 
 
-async def test_faults_in_a_row_across_tasks_pause_starts_on_queued_work_only(tmp_path, monkeypatch):
-    rig = _rig(tmp_path, monkeypatch)
+async def test_faults_in_a_row_across_tasks_pause_starts_on_queued_work_only(schedulers: Schedulers, tmp_path, monkeypatch):
+    rig = _rig(schedulers, tmp_path, monkeypatch)
 
     _faults(rig, 'A', 'B')
     rig.scheduler.note_queued_work_fault('C', Fault.GIT_FAILED)
@@ -73,8 +75,8 @@ async def test_faults_in_a_row_across_tasks_pause_starts_on_queued_work_only(tmp
     assert len(_paused_events(rig)) == 1
 
 
-async def test_a_launched_start_restarts_the_row(tmp_path, monkeypatch):
-    rig = _rig(tmp_path, monkeypatch)
+async def test_a_launched_start_restarts_the_row(schedulers: Schedulers, tmp_path, monkeypatch):
+    rig = _rig(schedulers, tmp_path, monkeypatch)
 
     _faults(rig, 'A', 'B')
     rig.scheduler.note_queued_work_launched()
@@ -84,8 +86,8 @@ async def test_a_launched_start_restarts_the_row(tmp_path, monkeypatch):
     assert _pause_escalations(rig) == []
 
 
-async def test_without_a_fault_nothing_is_counted(tmp_path, monkeypatch):
-    rig = _rig(tmp_path, monkeypatch)
+async def test_without_a_fault_nothing_is_counted(schedulers: Schedulers, tmp_path, monkeypatch):
+    rig = _rig(schedulers, tmp_path, monkeypatch)
 
     offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
     assignment = await rig.scheduler.acquire_next()
@@ -94,8 +96,8 @@ async def test_without_a_fault_nothing_is_counted(tmp_path, monkeypatch):
     assert _paused_events(rig) == []
 
 
-async def test_switching_off_for_a_pass_and_on_again_resumes(tmp_path, monkeypatch):
-    rig = _rig(tmp_path, monkeypatch)
+async def test_switching_off_for_a_pass_and_on_again_resumes(schedulers: Schedulers, tmp_path, monkeypatch):
+    rig = _rig(schedulers, tmp_path, monkeypatch)
     _faults(rig, 'A', 'B', 'C')
     assert len(_pause_escalations(rig)) == 1
 
@@ -113,8 +115,8 @@ async def test_switching_off_for_a_pass_and_on_again_resumes(tmp_path, monkeypat
     assert _pause_escalations(rig) == []
 
 
-async def test_a_pass_with_nothing_to_claim_and_the_switch_off_ends_the_pause(tmp_path, monkeypatch):
-    rig = _rig(tmp_path, monkeypatch)
+async def test_a_pass_with_nothing_to_claim_and_the_switch_off_ends_the_pause(schedulers: Schedulers, tmp_path, monkeypatch):
+    rig = _rig(schedulers, tmp_path, monkeypatch)
     _faults(rig, 'A', 'B', 'C')
     assert len(_pause_escalations(rig)) == 1
 
@@ -125,21 +127,21 @@ async def test_a_pass_with_nothing_to_claim_and_the_switch_off_ends_the_pause(tm
     assert _pause_escalations(rig) == []
 
 
-async def test_a_fresh_scheduler_resolves_the_pause_escalation_a_restart_orphaned(tmp_path, monkeypatch):
-    rig = _rig(tmp_path, monkeypatch)
+async def test_a_fresh_scheduler_resolves_the_pause_escalation_a_restart_orphaned(schedulers: Schedulers, tmp_path, monkeypatch):
+    rig = _rig(schedulers, tmp_path, monkeypatch)
     _faults(rig, 'A', 'B', 'C')
     assert len(_pause_escalations(rig)) == 1
 
     (tmp_path / 'fresh').mkdir()
-    fresh = build_rig(tmp_path / 'fresh', monkeypatch, escalations=tmp_path / 'escalations')
+    fresh = build_rig(schedulers, tmp_path / 'fresh', monkeypatch, escalations=tmp_path / 'escalations')
 
     queue = EscalationQueue(tmp_path / 'escalations')
     assert [esc for esc in queue.get_pending() if esc.task_id == pause_sentinel()] == []
     assert _pause_escalations(fresh) == []
 
 
-async def test_a_reload_of_the_threshold_applies_on_the_next_fault(tmp_path, monkeypatch):
-    rig = _rig(tmp_path, monkeypatch)
+async def test_a_reload_of_the_threshold_applies_on_the_next_fault(schedulers: Schedulers, tmp_path, monkeypatch):
+    rig = _rig(schedulers, tmp_path, monkeypatch)
     _faults(rig, 'A')
 
     rig.scheduler.config.early_start.refusal_streak_pause = 2
