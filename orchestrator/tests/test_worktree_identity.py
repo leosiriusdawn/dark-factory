@@ -1,5 +1,6 @@
-"""Tests for worktree_identity.read_worktree_title's new-then-old
-`.task-meta` resolution (W11 epsilon1 regression).
+"""Tests for worktree_identity: worktree_holds_task's id-keyed identity, and
+read_worktree_title's new-then-old `.task-meta` resolution (W11 epsilon1
+regression).
 
 Before this relocation, `read_worktree_title` read only
 `<worktree>/.task/{metadata,plan}.json`.  Once `TaskArtifacts` writes to the
