@@ -337,6 +337,7 @@ from orchestrator.review_lineage import (
     retired_reviews_since,
 )
 from orchestrator.review_outcome import ReviewRoundCounts, review_completed_payload
+from orchestrator.review_own_delta import own_delta_review_key
 from orchestrator.review_payload import ReviewPayloadError, normalize_review
 from orchestrator.review_suggestions.amendment_scope import (
     partition_suggestions_by_delta,
@@ -10299,27 +10300,39 @@ class TaskWorkflow:
             # (a redundant review, never a masked blocking issue).
             # ``review_tree_hash`` / ``review_fingerprint`` stay in scope for
             # verdict recording on the DONE path below.
+            #
+            # A stacked branch is also looked up under its own-delta key
+            # (review_own_delta.py::own_delta_review_key, task 12591): a
+            # passing review of its own work stands across a clean replay
+            # onto another base.  A branch with no stack-base record has no
+            # such key, so its cache reads exactly as before.
             review_tree_hash: str | None = None
             review_fingerprint: str | None = None
+            review_own_delta: str | None = None
             if self.worktree and self.artifacts:
                 try:
                     review_tree_hash = await self.git_ops.get_head_tree_hash(
                         self.worktree
                     )
                     review_fingerprint = self._reviewer_config_fingerprint()
-                    if review_tree_hash:
-                        cached = self.artifacts.get_cached_verdict(
-                            review_tree_hash
-                        )
+                    review_own_delta = await own_delta_review_key(
+                        _run, self.worktree,
+                        ledger=StackBaseLedger(self.git_ops.project_root, _run),
+                        branch=f'{self.git_ops.config.branch_prefix}{self.task_id}',
+                    )
+                    for review_key in (review_tree_hash, review_own_delta):
+                        if not review_key:
+                            continue
+                        cached = self.artifacts.get_cached_verdict(review_key)
                         if (
                             verdict_minted_under(cached, review_fingerprint)
                             and not await self._defect_records_await_a_ruling()
                         ):
                             logger.info(
                                 'Task %s: REVIEW skipped — cached %s verdict '
-                                'for tree %s (reviewer config unchanged)',
+                                'for %s (reviewer config unchanged)',
                                 self.task_id, cached.get('verdict'),
-                                review_tree_hash,
+                                review_key,
                             )
                             return WorkflowOutcome.DONE
                 except Exception as exc:
@@ -10333,6 +10346,7 @@ class TaskWorkflow:
                     )
                     review_tree_hash = None
                     review_fingerprint = None
+                    review_own_delta = None
             # Consume-once (task 2750): this review is scoped to the amendment
             # delta iff it immediately follows an amendment.  Read+clear the
             # armed context now — before _review — so it applies to exactly one
@@ -10472,13 +10486,15 @@ class TaskWorkflow:
                 # fingerprint is stamped alongside so a later dispatch under a
                 # changed roster / model re-pin re-reviews instead of reusing
                 # this verdict (task 2749 amendment).
-                if review_tree_hash and self.artifacts:
-                    self.artifacts.record_review_verdict(
-                        review_tree_hash,
-                        'suggestions_only' if reviews.suggestions else 'PASS',
-                        suggestions_routed=bool(reviews.suggestions),
-                        reviewer_fingerprint=review_fingerprint,
-                    )
+                # A stacked branch records under its own-delta key too.
+                for review_key in (review_tree_hash, review_own_delta):
+                    if review_key and self.artifacts:
+                        self.artifacts.record_review_verdict(
+                            review_key,
+                            'suggestions_only' if reviews.suggestions else 'PASS',
+                            suggestions_routed=bool(reviews.suggestions),
+                            reviewer_fingerprint=review_fingerprint,
+                        )
                 return WorkflowOutcome.DONE
 
             review_cycle += 1
