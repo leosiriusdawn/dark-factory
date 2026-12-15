@@ -8,7 +8,9 @@ case observes only what that surface reports back: the buffers, the park, the
 registry the port recorded into, request futures and stored events.
 
 Boundary row 4b then drives the worker's coalesce-train pass, which now reads
-the lane buffers only through ``MergeIntake``, on a real repository.
+the lane buffers only through ``MergeIntake``, on a real repository; rows 19
+and 46 of ``plans/start-on-queued-work-prd.md`` drive the real worker to show
+which arrivals keep their place in line.
 """
 from __future__ import annotations
 
@@ -21,15 +23,23 @@ from typing import Any
 import pytest
 from _git_fixtures import README_SEED, seed_repo
 from _merge_intake_fixtures import RecordingLifecycle
-from _merge_lane_fakes import lane_scene_config, make_lane, running_lane
+from _merge_lane_fakes import (
+    FakeVerifier,
+    hangs_until,
+    lane_scene_config,
+    make_lane,
+    pinned_batch_size,
+    running_lane,
+)
 from _merge_pool_fixtures import PriorityTable, drain_picks
+from _orch_helpers import wait_responsive
 from test_merge_lane_coalesce_admission import _TrainHooks
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
-from orchestrator.merge_lane.intake import MERGE_LANES
+from orchestrator.merge_lane.intake import MERGE_LANES, enqueue_merge_request
 from orchestrator.merge_lane.intake_buffers import (
     MergeIntake,
     RelaneRefused,
@@ -542,21 +552,46 @@ async def test_a_docs_request_moved_to_high_and_back_rejoins_the_docs_lane_by_ag
     assert task_ids(scene.intake.buffered('docs')) == ['101', '102', '103']
 
 
-async def test_a_request_returned_from_docs_is_buffered_at_its_aging_position(scene: Scene) -> None:
+@pytest.mark.parametrize(
+    'keeper',
+    [
+        {'lane_assignment': LaneAssignment(
+            submitted='normal', docs_only=True, returned_from_docs=MissReason.CODE_CHANGED,
+        )},
+        {'submitted_by_settle': True},
+    ],
+    ids=['returned-from-docs', 'submitted-by-settle'],
+)
+async def test_an_arrival_that_keeps_its_place_is_buffered_at_its_aging_position(
+    scene: Scene, keeper: dict[str, Any],
+) -> None:
+    """A request the docs lane returned, and a settle's first submission, each
+    join the lane ahead of the first younger request; the ordinary arrival
+    after them joins at the back however old it is."""
     older_normal = request(scene, '101', merge_first_enqueued_at=100.0)
     younger_normal = request(scene, '102', merge_first_enqueued_at=300.0)
     for req in (older_normal, younger_normal):
         scene.intake.buffer_owned_request(req)
-    returned = request(
-        scene, '103', merge_first_enqueued_at=200.0,
-        lane_assignment=LaneAssignment(submitted='normal', docs_only=True, returned_from_docs=MissReason.CODE_CHANGED),
-    )
+    kept = request(scene, '103', merge_first_enqueued_at=200.0, **keeper)
     arrival = request(scene, '104', merge_first_enqueued_at=50.0)
 
-    scene.intake.buffer_owned_request(returned)
+    scene.intake.buffer_owned_request(kept)
     scene.intake.buffer_owned_request(arrival)
 
     assert task_ids(scene.intake.buffered('normal')) == ['101', '103', '102', '104']
+
+
+async def test_a_settled_request_the_worker_put_back_joins_at_the_back(scene: Scene) -> None:
+    """A settled request back on the queue after a requeue site left it at
+    QUEUED is not a first sighting, so it joins behind a younger request."""
+    younger = request(scene, '101', merge_first_enqueued_at=300.0)
+    settled = request(scene, '102', merge_first_enqueued_at=100.0, submitted_by_settle=True)
+    scene.lifecycle.register(settled, State.QUEUED)
+
+    scene.intake.buffer_owned_request(younger)
+    scene.intake.buffer_owned_request(settled)
+
+    assert task_ids(scene.intake.buffered('normal')) == ['101', '102']
 
 
 async def test_a_halted_docs_lane_is_skipped_until_unhalted(scene: Scene) -> None:
@@ -754,3 +789,116 @@ async def test_note_pick_hears_each_picked_requests_priority(tmp_path: Path) -> 
     drain_picks(scene.intake)
 
     assert heard == [LOW, HIGH_TIER]
+
+
+# ---------------------------------------------------------------------------
+# The place in line (PRD plans/start-on-queued-work-prd.md 5.7, rows 19 and 46)
+# ---------------------------------------------------------------------------
+
+
+class PlaceInLine:
+    """A real merge worker over a real repository, under ``merge_pool.order``
+    'arrival' with deep chains and coalescing off: each request commits its own
+    root-level file, so no two share a footprint and buffer position alone
+    decides which is served first."""
+
+    def __init__(self, root: Path, verifier: FakeVerifier | None = None) -> None:
+        repo = seed_repo(root / 'repo', README_SEED)
+        self.git_ops = GitOps(_GIT, repo)
+        self.config = lane_scene_config(
+            repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=0), merge_train_coalesce_enabled=False,
+        )
+        self.events = EventStore(db_path=root / 'lane-events.db', run_id='place-in-line')
+        self.queue: asyncio.Queue[Any] = asyncio.Queue()
+        self.lane = make_lane(
+            self.git_ops, self.queue, verifier=verifier, event_store=self.events,
+            merge_pool=MergePoolConfig(order='arrival'), merge_evidence=pinned_batch_size(1),
+        )
+
+    async def request(self, task_id: str, **identity: Any) -> MergeRequest:
+        worktree = (await self.git_ops.create_worktree(task_id)).path
+        (worktree / f'{task_id}.txt').write_text(f'{task_id}\n')
+        await self.git_ops.commit(worktree, f'{task_id}: own work')
+        return MergeRequest(
+            task_id=task_id, branch=QueuedBranch.parse(task_id, _GIT.branch_prefix),
+            worktree=worktree, pre_rebased=False, task_files=None, module_configs=[],
+            config=self.config, result=asyncio.get_running_loop().create_future(),
+            **identity,
+        )
+
+    async def submit(self, req: MergeRequest) -> None:
+        await enqueue_merge_request(self.queue, req, self.events)
+
+    def served(self) -> list[str]:
+        """The task id of every ``merge_dequeued`` row, in the order the merger picked."""
+        return [event['task_id'] for event in self.events.fetch_events_by_type(EventType.merge_dequeued)]
+
+
+@pytest.mark.parametrize(
+    ('submitted_by_settle', 'served'),
+    [(True, ['n', 'r']), (False, ['r', 'n'])],
+    ids=['settled-keeps-its-place', 'resubmission-joins-the-back'],
+)
+async def test_a_settled_request_is_served_ahead_of_a_younger_one_queued_before_it(
+    tmp_path: Path, submitted_by_settle: bool, served: list[str],
+) -> None:
+    """Row 19: once S has landed, N (first enqueued at 2000, submitted after R)
+    is served before R (first enqueued at 3000) when the settle submitted it.
+    Row 46: the same N as an ordinary resubmission joins behind R."""
+    place = PlaceInLine(tmp_path)
+    s = await place.request('s')
+    lane = place.lane
+
+    async with running_lane(lane) as run:
+        await place.submit(s)
+        assert (await run.outcome(s)).status == 'done'
+        # Cut on the main S landed on, so neither branch's footprint names s.txt.
+        r = await place.request('r', merge_first_enqueued_at=3000.0)
+        n = await place.request('n', merge_first_enqueued_at=2000.0, submitted_by_settle=submitted_by_settle)
+        lane.halt_admission('task 12592: hold the pool until R and N both wait')
+        await place.submit(r)
+        await place.submit(n)
+        await run.until(lambda: len(lane.unfrozen_suffix()) == 2, label='R and N buffered', unresolved=(r, n))
+        buffered = lane.unfrozen_suffix()
+        lane.resume_admission()
+        outcomes = [await run.outcome(req) for req in (r, n)]
+
+    by_id = {r.request_id: 'r', n.request_id: 'n'}
+    assert [by_id[rid] for rid in buffered] == served
+    assert [o.status for o in outcomes] == ['done', 'done'], outcomes
+    assert place.served() == ['s', *served]
+
+
+async def test_a_settled_request_the_worker_puts_back_joins_at_the_back(tmp_path: Path) -> None:
+    """Row 46: P, submitted by a settle with an old first-enqueue time, is put
+    back by an operator halt mid-verify and joins behind R, which arrived
+    while P was verifying."""
+    first_verify = asyncio.Event()
+    verifier = FakeVerifier(sequence=[hangs_until(first_verify)])
+    place = PlaceInLine(tmp_path, verifier)
+    p = await place.request('p', merge_first_enqueued_at=1000.0, submitted_by_settle=True)
+    r = await place.request('r', merge_first_enqueued_at=3000.0)
+    lane = place.lane
+
+    async with running_lane(lane) as run:
+        try:
+            await place.submit(p)
+            await wait_responsive(verifier.await_entry(1), label='P verify entered')
+            lane.halt_admission('task 12592: hold the pool while P is put back')
+            await place.submit(r)
+            await run.until(lambda: lane.unfrozen_suffix() == (r.request_id,), label='R buffered')
+            lane.operator_halt('task 12592: put P back mid-verify')
+            await run.until(
+                lambda: set(lane.unfrozen_suffix()) == {r.request_id, p.request_id},
+                label='P put back', unresolved=(p, r),
+            )
+            buffered = lane.unfrozen_suffix()
+            lane.unhalt_wip()
+            lane.resume_admission()
+        finally:
+            first_verify.set()
+        outcomes = [await run.outcome(req) for req in (p, r)]
+
+    assert buffered == (r.request_id, p.request_id)
+    assert [o.status for o in outcomes] == ['done', 'done'], outcomes
+    assert place.served() == ['p', 'r', 'p']
