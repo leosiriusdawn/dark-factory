@@ -5374,13 +5374,19 @@ def create_server(
 
     @mcp.tool()
     async def unhalt_merge_queue(reason: str) -> dict[str, Any]:
-        """Force-unhalt the orchestrator merge queue when a halt was orphaned.
+        """Force-unhalt the orchestrator merge queue when a lane halt was orphaned.
 
         REFUSES to act if the halt has an active owning escalation — for those,
         use resolve_issue(escalation_id, resolution).  Use this tool only when
-        get_merge_halt_status reports halted=True with owner_esc_id=None or a
-        stale owner_esc_id whose escalation no longer exists / is already
+        get_merge_halt_status reports lane_halted=True with owner_esc_id=None or
+        a stale owner_esc_id whose escalation no longer exists / is already
         resolved.
+
+        It lifts the lane halt only.  A non-null admission_halt is the restart
+        drain's admission halt: this tool names it (holder, since_ts, reason)
+        in its answer and never lifts it.  It lifts when its holder withdraws
+        it — for the drain, when the request is removed, its sweep exits, or
+        it ages out (OPERATIONS.md §"Reading a drain").
         """
         if harness is None:
             return {
@@ -5415,7 +5421,15 @@ def create_server(
 
     @mcp.tool()
     def get_merge_halt_status() -> dict[str, Any]:
-        """Inspect the orchestrator merge queue's halt state."""
+        """Inspect the orchestrator merge queue's halt state.
+
+        Wired, the answer carries: ``halted`` — true while any halt holds new
+        merges, the lane halt or the restart drain's admission halt;
+        ``lane_halted`` — the lane halt alone, the one unhalt_merge_queue
+        lifts; ``owner_esc_id`` — the escalation owning the lane halt, or
+        null; ``admission_halt`` — the restart drain's admission halt as
+        {holder, since_ts, reason} (since_ts in epoch seconds), or null.
+        """
         if harness is None:
             return {'wired': False, 'error': 'escalation server running standalone'}
         return harness.get_merge_halt_status()
