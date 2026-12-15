@@ -25,6 +25,7 @@ from typing import Any, NoReturn, Protocol, TypeVar
 
 from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark
 from shared.git_async import run_git
+from shared.git_worktree_list import parse_worktree_list
 
 from orchestrator.attempt_register import AttemptId, AttemptState, AttemptView
 from orchestrator.branch_stack import (
@@ -261,15 +262,11 @@ def _worktrees_by_branch(porcelain: str) -> dict[str, Path]:
 
     A ``prunable`` worktree's directory is gone, so it holds no branch.
     """
-    held: dict[str, Path] = {}
-    for block in porcelain.strip().split('\n\n'):
-        lines = block.splitlines()
-        if any(line.split(' ', 1)[0] == 'prunable' for line in lines):
-            continue
-        fields = dict(line.split(' ', 1) for line in lines if ' ' in line)
-        if 'branch' in fields and 'worktree' in fields:
-            held[fields['branch']] = Path(fields['worktree'])
-    return held
+    return {
+        entry.branch: entry.path
+        for entry in parse_worktree_list(porcelain)
+        if entry.branch is not None and not entry.prunable
+    }
 
 
 class QueuedWorkLaunch:
