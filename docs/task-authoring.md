@@ -3350,6 +3350,14 @@ before the timer was armed, run this from the main checkout, adding
 uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --range BASE..HEAD
 ```
 
+### Where a run event or merge outcome is declared
+
+An orchestrator event type is declared in `shared/src/shared/run_events.py`, and
+a merge outcome in `shared/src/shared/merge_outcomes.py` (task 9766). A task
+that adds a member declares that file, not
+`orchestrator/src/orchestrator/event_store.py` or
+`orchestrator/src/orchestrator/merge_lane/types.py`.
+
 ### Superseding another task's plan
 
 A frozen `plan.json` is not inert:
