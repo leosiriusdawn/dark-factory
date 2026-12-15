@@ -178,6 +178,34 @@ class TestStuckLimitCoversProduction:
         assert 'pkg/orchestrator.yaml:verify_command_timeout_secs=100000' in shortfall
 
 
+class TestRetiredKeys:
+    """The keys the one-draw, no-slot redesign retired are refused by name, not ignored (task 11756)."""
+
+    @pytest.mark.parametrize(
+        'key,value', [('max_concurrent', 2), ('candidate_sample_rates', {})],
+    )
+    def test_a_retired_key_is_refused_naming_it_and_the_prd(self, key, value):
+        with pytest.raises(ValidationError) as excinfo:
+            ShadowEvalConfig.model_validate({key: value})
+
+        message = str(excinfo.value)
+        assert f'shadow_eval.{key}' in message
+        assert 'retired' in message
+        assert 'plans/live-shadow-eval-prd.md' in message
+
+    def test_load_config_refuses_a_project_yaml_still_setting_one(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tmp_path))
+        path = tmp_path / 'dark-factory-orchestrator.yaml'
+        path.write_text(yaml.safe_dump({
+            'project_root': str(tmp_path), 'shadow_eval': {'max_concurrent': 2},
+        }))
+
+        with pytest.raises(ValidationError, match='max_concurrent'):
+            load_config(path)
+
+
 def _write_yaml(tmp_path: Path, block: dict) -> Path:
     path = tmp_path / 'orchestrator.yaml'
     path.write_text(yaml.safe_dump({'shadow_eval': block}))
