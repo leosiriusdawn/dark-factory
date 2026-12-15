@@ -381,6 +381,11 @@ from orchestrator.scope_drift import (
     pending_scope_paths,
 )
 from orchestrator.server_error_failure import is_server_error_failure
+from orchestrator.session_mcp_registration import (
+    PLAN_TOOLS_MCP_SERVER,
+    VERDICT_TOOLS_MCP_SERVER,
+    unregistered_session_servers,
+)
 from orchestrator.session_records import build_session_slug
 from orchestrator.simple_task_gate import is_declared_simple_task
 from orchestrator.stale_pick_markers import clear_stale_pick_markers
@@ -473,12 +478,6 @@ def _meta_root_for_worktree(worktree: Path) -> Path:
     or ``.task-meta`` themselves.
     """
     return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
-
-
-PLAN_TOOLS_MCP_SERVER = 'plan-tools'
-VERDICT_TOOLS_MCP_SERVER = 'verdict-tools'
-#: The servers spawned for one invocation and bound to its worktree; neither reaches a shared service.
-PER_INVOCATION_MCP_SERVERS = frozenset({PLAN_TOOLS_MCP_SERVER, VERDICT_TOOLS_MCP_SERVER})
 
 
 def _inject_plan_tools_mcp(
@@ -6506,7 +6505,15 @@ class TaskWorkflow:
                     # session's completion pass finish it.
                     salvaged_plan = self.artifacts.read_plan_model()
                     salvaged = salvaged_plan.to_json() if salvaged_plan is not None else {}
-                    if is_confirmed(salvaged_plan):
+                    if is_confirmed(salvaged_plan) and (
+                        # A session that never had plan-tools cannot have
+                        # finalized a plan, so a confirmation older than this
+                        # phase is a prior session's, and salvaging it would
+                        # run the plan under revalidation.  One made during
+                        # this phase refutes the flag instead.
+                        cls.kind is not AgentFailureKind.MCP_SERVER_UNREGISTERED
+                        or newly_confirmed(salvaged_plan, plan_before_phase)
+                    ):
                         logger.warning(
                             'Task %s: architect run failed (%s) but a finalized '
                             'plan (%d steps) is on disk — salvaging instead of '
@@ -16032,6 +16039,10 @@ class TaskWorkflow:
         *build_prompt* is awaited for the first dispatch and again before
         every retry, so a retry is briefed from current state; it may return
         None only to cancel a retry.
+
+        A session whose transcript shows a required per-invocation MCP server
+        never registered is re-dispatched once; if the last session still
+        lacks it, the result comes back failed, naming the servers.
         """
         build_prompt = self._with_queued_work_brief(build_prompt)
         prompt = await build_prompt()
@@ -16041,6 +16052,67 @@ class TaskWorkflow:
                 f'the first dispatch; a prompt builder may decline only a retry '
                 f'— check for work before invoking'
             )
+        result = await self._invoke_session(role, prompt, build_prompt, cwd, output_schema)
+        missing = await self._check_session_mcp_registration(role, result, attempt=1)
+        if not missing:
+            return result
+        retry_prompt = await build_prompt()
+        if retry_prompt is not None:
+            result = await self._invoke_session(role, retry_prompt, build_prompt, cwd, output_schema)
+            missing = await self._check_session_mcp_registration(role, result, attempt=2)
+        if not missing:
+            return result
+        return replace(result, success=False, unregistered_mcp_servers=missing)
+
+    async def _check_session_mcp_registration(
+        self, role: AgentRole, result: AgentResult, *, attempt: int,
+    ) -> frozenset[str]:
+        """The required servers the session never registered, reported loudly when any."""
+        session_id = getattr(result, 'session_id', '') or self._last_invoke_session_id or ''
+        missing = await unregistered_session_servers(
+            role, self._config_dir.path if self._config_dir else None, session_id,
+        )
+        if not missing:
+            return missing
+        servers = sorted(missing)
+        logger.error(
+            'Task %s [%s]: required MCP server(s) %s never registered in session %s '
+            '(attempt %d of 2)',
+            self.task_id, role.name, servers, session_id, attempt,
+            extra={
+                'event': 'mcp_server_unregistered',
+                'task_id': str(self.task_id),
+                'role': role.name,
+                'servers': servers,
+                'session_id': session_id,
+                'attempt': attempt,
+            },
+        )
+        if self.event_store:
+            self.event_store.emit(
+                EventType.mcp_server_unregistered,
+                task_id=self.task_id,
+                phase=self.state.value,
+                role=role.name,
+                data={
+                    'role': role.name,
+                    'servers': servers,
+                    'session_id': session_id,
+                    'attempt': attempt,
+                },
+            )
+        return missing
+
+    async def _invoke_session(
+        self,
+        role: AgentRole,
+        prompt: str,
+        build_prompt: PromptBuilder,
+        cwd: Path,
+        output_schema: dict | None = None,
+    ) -> AgentResult:
+        """Run one agent session from an already-built *prompt*; *build_prompt*
+        briefs any retry ``invoke_with_cap_retry`` makes within it."""
         timeouts_cfg = self.config.timeouts
 
         # Full-name lookup is deliberate (routing alpha, task 2531) — do NOT
