@@ -780,3 +780,69 @@ class TestRow30AChain:
                 first_queued = min(_row_ids(scene, EventType.merge_queued, task_id))
                 for predecessor in built_on:
                     assert min(_row_ids(scene, EventType.merge_finalized, predecessor)) < first_queued, (task_id, predecessor)
+
+
+def _point_record_at_a_blob(scene: BoundaryScene, task_id: str) -> None:
+    """*task_id*'s stack-base ref names a blob, synchronously (from an agent-call hook): an unreadable record."""
+    root = scene.git_ops.project_root
+    blob = subprocess.run(
+        ['git', 'hash-object', '-w', '--stdin'], input='not a commit\n', cwd=root,
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    subprocess.run(
+        ['git', 'update-ref', f'{STACK_BASE_REF_NAMESPACE}task/{task_id}', blob], cwd=root, capture_output=True, check=True,
+    )
+
+
+def _settle_alarms(scene: BoundaryScene, task_id: str, category: str) -> list[Escalation]:
+    return [
+        esc for esc in scene.escalations.get_by_task(task_id, agent_role=SETTLE_AGENT_ROLE)
+        if esc.category == category
+    ]
+
+
+class TestAnUnreadableEntryAtMergeEntry:
+    """PRD 5.6 step 3, invariant 5: a marked task whose record cannot be read asks again; it never replays onto main."""
+
+    @pytest.mark.defect('review:12590:6d8658acdc6d')
+    async def test_n_files_the_unknown_streak_alarm_without_moving_then_waits_and_lands_once_readable(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            s_request = await scene.queue_in_lane('S', {'f.py': 's\n'}, files=('f.py',))
+            scene.agents.work['N'] = {'f.py': 's\nn\n'}
+            recorded: list[str] = []
+            heads: list[str] = []
+
+            def corrupt_at_review(call: AgentCall) -> None:
+                if call.task_id == 'N' and call.role.startswith('reviewer'):
+                    if not recorded:
+                        recorded.append(_record_now(scene, 'N'))
+                    heads.append(call.head)
+                    _point_record_at_a_blob(scene, 'N')
+
+            scene.agents.on_call = corrupt_at_review
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(
+                lambda: bool(_settle_alarms(scene, 'N', UNKNOWN_CATEGORY)),
+                label='N files the unknown-streak alarm', slot=n_slot,
+            )
+
+            assert recorded and recorded[0], 'N was built on queued work'
+            assert _requests_of(scene, 'N') == []
+            assert await scene.tip('N') == heads[-1]
+            assert _row_ids(scene, EventType.early_start_waiting, 'N') == []
+            assert _row_ids(scene, EventType.early_start_settled, 'N') == []
+
+            await git(scene.git_ops.project_root, 'update-ref', f'{STACK_BASE_REF_NAMESPACE}task/N', recorded[0])
+            await scene.until(
+                lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot,
+            )
+            assert _requests_of(scene, 'N') == []
+            await scene.land(s_request)
+            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert await _on_main(scene, 'f.py') == 's\nn\n'
+            [n_request] = _requests_of(scene, 'N')
+            assert n_request.submitted_by_settle is True

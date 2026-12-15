@@ -9,6 +9,7 @@ injected runner.
 from __future__ import annotations
 
 import asyncio
+import functools
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -34,7 +35,12 @@ from escalation.models import Escalation
 
 from orchestrator import queued_work_settle
 from orchestrator.attempt_register import AttemptState
-from orchestrator.branch_stack import BaseEdge, StackBaseLedger, StackRecordState
+from orchestrator.branch_stack import (
+    STACK_BASE_REF_NAMESPACE,
+    BaseEdge,
+    StackBaseLedger,
+    StackRecordState,
+)
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
@@ -305,16 +311,24 @@ class Settling:
     merger: ScriptedMerger = field(default_factory=ScriptedMerger)
     windows_left: list[float] = field(default_factory=list)
     run: Callable[..., Awaitable[tuple[int, str, str]]] = _run
+    #: The entry the settle starts on; today's merge-entry read of the scene when None.
+    entry: SettleEntry | None = None
+    #: The settle's entry reader; the scene's ledger, read for a marked N, when None.
+    read_entry: Callable[[], Awaitable[SettleEntry]] | None = None
     task: asyncio.Task | None = None
 
     async def _leave_window(self) -> None:
         self.windows_left.append(self.scene.clock.now)
 
     async def start(self) -> None:
-        entry = await _entry(self.scene)
+        entry = self.entry if self.entry is not None else await _entry(self.scene)
+        read_entry = self.read_entry or functools.partial(
+            read_settle_entry, self.scene.ledger, N_BRANCH, task_metadata=_MARK,
+        )
         settle = QueuedWorkSettle(
             N,
             entry,
+            read_entry=read_entry,
             worktree=self.scene.n_worktree,
             git_ops=self.scene.git_ops,
             run=self.run,
@@ -1018,3 +1032,115 @@ class TestCloseSettleAlarms:
         assert len(closed) == 2
         assert [esc.id for esc in queue.get_pending()] == [other.id]
         assert close_settle_alarms(None) == []
+
+
+_UNREADABLE_DEFECT = 'review:12590:6d8658acdc6d'
+
+
+@dataclass
+class _ToggledLedgerRun:
+    """A git runner that fails every command naming the stack-base namespace while ``down`` is set."""
+
+    down: bool = True
+
+    async def __call__(self, cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        if self.down and any(STACK_BASE_REF_NAMESPACE in part for part in cmd):
+            return 128, '', 'fatal: injected'
+        return await _run(cmd, cwd=cwd)
+
+
+def _unreadable_settling(scene: SettleScene, ledger_run: _ToggledLedgerRun) -> Settling:
+    """N's settle starting on an UNREADABLE entry; only its entry reader reads through *ledger_run*."""
+    return Settling(
+        scene,
+        VirtualWait(scene.clock),
+        entry=SettleEntry(SettleEntryState.UNREADABLE, detail='injected'),
+        read_entry=functools.partial(
+            read_settle_entry, StackBaseLedger(scene.root, ledger_run), N_BRANCH, task_metadata=_MARK,
+        ),
+    )
+
+
+class TestAnUnreadableEntry:
+    """PRD 5.6 step 3, invariant 5: an entry that cannot be read is an unknown round, never a replay onto main."""
+
+    @pytest.mark.defect(_UNREADABLE_DEFECT)
+    async def test_unknown_rounds_move_nothing_alarm_once_then_the_settle_waits_and_lands(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        n_tip = await scene.tip(N)
+        built_on = scene.rig.scheduler.built_on_of(N)
+        streak = scene.config.early_start.unknown_streak_alert
+        ledger_run = _ToggledLedgerRun()
+        settling = _unreadable_settling(scene, ledger_run)
+        await settling.start()
+
+        for asked in range(1, streak + 1):
+            if asked > 1:
+                await settling.wait.elapse()
+            await settling.waits(asked)
+            assert settling.task is not None and not settling.task.done()
+            assert await scene.tip(N) == n_tip
+            assert (await scene.ledger.read(N_BRANCH)).base == scene.base
+            assert settling.verify.calls == 0
+            assert _settled_rows(scene) == []
+            assert scene.rig.scheduler.built_on_of(N) == built_on
+            assert _n_state(scene) is AttemptState.WORKING
+            unknown = _alarms(scene, category=queued_work_settle.UNKNOWN_CATEGORY)
+            assert len(unknown) == (1 if asked == streak else 0), (asked, unknown)
+        assert _waiting_rows(scene) == []
+
+        ledger_run.down = False
+        await settling.wait.elapse()
+        await settling.waits(streak + 1)
+
+        assert _n_state(scene) is AttemptState.SEALED
+        assert len(_waiting_rows(scene)) == 1
+        assert settling.verify.calls == 0
+
+        await scene.land_as_built_on('S')
+        await settling.wait.elapse()
+        assert settling.task is not None
+        verdict = await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT)
+
+        assert isinstance(verdict, Settled)
+        assert [(answer.edge.task, answer.state) for answer in verdict.edges] == [('S', EdgeState.LANDED_AS_BUILT_ON)]
+        assert await _own_paths_above_main(scene) == [N_FILE]
+        assert _alarms(scene) == []
+
+    @pytest.mark.defect(_UNREADABLE_DEFECT)
+    async def test_a_record_forgotten_while_unreadable_is_not_stacked_and_moves_nothing(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        n_tip = await scene.tip(N)
+        built_on = scene.rig.scheduler.built_on_of(N)
+        ledger_run = _ToggledLedgerRun()
+        settling = _unreadable_settling(scene, ledger_run)
+        await settling.start()
+        await settling.waits(1)
+
+        await scene.ledger.forget(N_BRANCH)
+        ledger_run.down = False
+        await settling.wait.elapse()
+        assert settling.task is not None
+        verdict = await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT)
+
+        assert isinstance(verdict, queued_work_settle.NotStacked), verdict
+        assert await scene.tip(N) == n_tip
+        assert settling.verify.calls == 0
+        assert _settled_rows(scene) == []
+        assert scene.rig.scheduler.built_on_of(N) == built_on
+
+    @pytest.mark.parametrize('state', [SettleEntryState.UNREADABLE, SettleEntryState.NOT_STACKED])
+    async def test_answer_edges_refuses_an_entry_that_is_not_stacked(self, schedulers, tmp_path, monkeypatch, state):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        entry = SettleEntry(state, detail='injected')
+
+        with pytest.raises(ValueError, match=state.value):
+            await answer_edges(
+                entry,
+                git_ops=scene.git_ops,
+                start=built_on_start(scene.store, N, scene.base),
+                landings=scene.store,
+                register=scene.register,
+                built_on=scene.rig.scheduler.built_on_of(N),
+                built_at=scene.attempt(N).serial,
+            )
