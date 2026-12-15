@@ -1759,6 +1759,42 @@ def _merge_into_pytest_slot(
     ]
 
 
+def _runs_on_every_production_diff(mc: ModuleConfig) -> bool:
+    """True for a leg every task-role production diff runs in full (docs/task-role-pytest-floor.md)."""
+    return mc.verify_cache == 'never'
+
+
+def _first_production_file(files: Sequence[str], module_configs: Sequence[ModuleConfig]) -> str | None:
+    """The first of *files* that is production code under a passed module's prefix, else None.
+
+    Content-free, so arm 3's SOURCE ∪ STRUCTURAL trigger reads as SOURCE here.
+    """
+    return next(
+        (
+            path for mc in module_configs for path in _touched_py_under(mc.prefix, files)
+            if classify_file(path, None) is FileKind.SOURCE
+        ),
+        None,
+    )
+
+
+_NEVER_CACHED_ONLY_SKIP_REASON = 'never-cached leg only — no touched .py file under prefix'
+
+
+def _with_never_cached_suite(runs: list[PlannedRun], mc: ModuleConfig, trigger: str) -> list[PlannedRun]:
+    """*mc*'s *runs* with its pytest slot widened to the full suite, because production file *trigger* was touched."""
+    if mc.test_command is None:
+        return runs
+    test_command = mc.test_command
+    return _merge_into_pytest_slot(
+        runs, mc, _NEVER_CACHED_ONLY_SKIP_REASON,
+        lambda _prior: PlannedRun(
+            mc.prefix, parse_config_command(test_command), ScopeKind.FULL_SUITE,
+            f'pytest: production file {trigger} touched — never-cached leg runs its full suite at task role',
+        ),
+    )
+
+
 def _slot_targets(prior: PlannedRun | None, extra: Sequence[str]) -> tuple[str, ...]:
     """*prior*'s targets plus *extra*, leaving out an id whose file *prior* already targets whole."""
     prior_targets = prior.scoped_targets if prior else ()
@@ -2170,7 +2206,10 @@ def derive_verify_plan(
     the consumer tests of a touched behavioural artifact join its pytest slot
     (:func:`_with_consumer_tests`) — except when the diff's source is owned by
     no passed module (:func:`_source_owned_by_no_module`), which keeps every
-    module at its 'no files under prefix' run for the caller's full fan-out. *list_py_under*
+    module at its 'no files under prefix' run for the caller's full fan-out.
+    At role='task' a passed never-cached module runs its full suite whenever
+    the diff touches production code under a passed module
+    (docs/task-role-pytest-floor.md). *list_py_under*
     (a worktree-root-relative path to the root-relative ``.py`` files at or
     under it, collectable or not) is how the task-role floor enumerates a
     module's whole-tree guard family; without it that floor stays the
@@ -2249,16 +2288,20 @@ def derive_verify_plan(
             {} if _source_owned_by_no_module(existing_files, module_configs)
             else _artifact_consumer_demand(existing_files, module_configs, role)
         )
+        never_cached_trigger = _first_production_file(existing_files, module_configs) if role == 'task' else None
         for mc in module_configs:
             if merge_full:
                 runs.extend(_derive_full_suite_runs(mc, role))
             else:
+                module_runs = _derive_module_runs(
+                    mc, existing_files, worktree_reader, role=role,
+                    list_py_under=list_py_under,
+                )
+                if never_cached_trigger and _runs_on_every_production_diff(mc):
+                    module_runs = _with_never_cached_suite(module_runs, mc, never_cached_trigger)
                 runs.extend(_with_screen_tests(
                     _with_consumer_tests(
-                        _derive_module_runs(
-                            mc, existing_files, worktree_reader, role=role,
-                            list_py_under=list_py_under,
-                        ),
+                        module_runs,
                         mc, demand.get(mc.prefix), worktree_reader,
                     ),
                     mc,
