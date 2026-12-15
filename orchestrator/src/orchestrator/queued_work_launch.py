@@ -239,10 +239,16 @@ def _first_enqueued_at(task: Mapping[str, Any] | None) -> float:
 
 
 def _worktrees_by_branch(porcelain: str) -> dict[str, Path]:
-    """``git worktree list --porcelain``'s attached worktrees, by the full ref each has checked out (its HEAD is that ref's tip)."""
+    """``git worktree list --porcelain``'s attached worktrees, by the full ref each has checked out (its HEAD is that ref's tip).
+
+    A ``prunable`` worktree's directory is gone, so it holds no branch.
+    """
     held: dict[str, Path] = {}
     for block in porcelain.strip().split('\n\n'):
-        fields = dict(line.split(' ', 1) for line in block.splitlines() if ' ' in line)
+        lines = block.splitlines()
+        if any(line.split(' ', 1)[0] == 'prunable' for line in lines):
+            continue
+        fields = dict(line.split(' ', 1) for line in lines if ' ' in line)
         if 'branch' in fields and 'worktree' in fields:
             held[fields['branch']] = Path(fields['worktree'])
     return held
@@ -284,25 +290,35 @@ class QueuedWorkLaunch:
         return self._git_ops.project_root
 
     async def make_worktree(self, create: Callable[[StackTarget], Awaitable[_Worktree]]) -> _Worktree:
-        tips = await self._read_tips()
-        built = await self._build(tips)
-        target = StackTarget(f'{self._full_branch}+queued-work', built.commit)
-        edges = tuple(tip.edge for tip in built.tips)
-        await self._try_own_commits(target, edges)
+        target, main, edges = await self._prepare_base()
         try:
             info = await create(target)
         except StackRecordUnconfirmed as exc:
             self._abandon(LaunchRefusal.LEDGER_FAILED, edges, str(exc))
         except RestackConflict as exc:
             self._abandon(LaunchRefusal.REPLAY_CONFLICTS, edges, str(exc))
-        started = QueuedWorkStart(self._task_id, built.commit, built.main, edges)
+        started = QueuedWorkStart(self._task_id, target.commit, main, edges)
         await self._confirm_recorded(started)
         await self._announce(started)
         self.started = started
         return info
 
+    async def _prepare_base(self) -> tuple[StackTarget, str, tuple[BaseEdge, ...]]:
+        """Steps 1-4: the target to stack on, the main it was built from, and its edges; git that cannot run abandons."""
+        try:
+            tips = await self._read_tips()
+            built = await self._build(tips)
+            target = StackTarget(f'{self._full_branch}+queued-work', built.commit)
+            edges = tuple(tip.edge for tip in built.tips)
+            await self._try_own_commits(target, edges)
+            return target, built.main, edges
+        except OSError as exc:
+            self._abandon(LaunchRefusal.GIT_FAILED, (), f'git could not run: {exc}')
+
     async def _read_tips(self) -> tuple[BaseTip, ...]:
         """Step 1: each built-on tip, settled in any worktree that holds it, of a sealed attempt."""
+        for edge in self._built_on:
+            self._require_sealed(edge, ())
         rc, porcelain, err = await self._run(['git', 'worktree', 'list', '--porcelain'], cwd=self._repo)
         if rc != 0:
             self._abandon(LaunchRefusal.GIT_FAILED, (), f'git worktree list: {err.strip() or rc}')
@@ -315,10 +331,13 @@ class QueuedWorkLaunch:
                 self._abandon(LaunchRefusal.TIP_UNREADABLE, (), f'{self._prefix}{task} does not resolve')
             base_edge = _base_edge(edge, tip)
             await self._require_settled(base_edge, worktrees.get(f'refs/heads/{self._prefix}{task}'))
-            if self._scheduler.attempts.state(edge.built_on) is not AttemptState.SEALED:
-                self._abandon(LaunchRefusal.NOT_SEALED, (base_edge,), f'task {task} is no longer sealed')
+            self._require_sealed(edge, (base_edge,))
             tips.append(BaseTip(base_edge, _first_enqueued_at(await self._scheduler.get_task(task))))
         return tuple(tips)
+
+    def _require_sealed(self, edge: Edge, tips: tuple[BaseEdge, ...]) -> None:
+        if self._scheduler.attempts.state(edge.built_on) is not AttemptState.SEALED:
+            self._abandon(LaunchRefusal.NOT_SEALED, tips, f'task {edge.built_on.task_id} is no longer sealed')
 
     async def _require_settled(self, edge: BaseEdge, worktree: Path | None) -> None:
         """A worktree that has the tip's branch checked out holds no uncommitted change to tracked files."""
