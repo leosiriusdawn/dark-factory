@@ -31,6 +31,7 @@ from _merge_lane_fakes import (
     TreeReportingVerifier,
     fails,
     hangs_until,
+    lane_timing,
     passes,
     raises,
 )
@@ -443,6 +444,7 @@ class _Scene:
             merger=ports.merger(),
             worktrees=ports.worktrees(),
             contention=ports.contention(),
+            timing=lane_timing(),
         )
         dispatcher.VERIFY_ABANDON_POLL_SECS = 0.02
         return dispatcher

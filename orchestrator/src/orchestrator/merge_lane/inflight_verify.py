@@ -60,6 +60,7 @@ from orchestrator.merge_lane.types import (
     InflightEntrySlot,
     InflightStatus,
     InflightVerifyResult,
+    LaneTimingBudgets,
     MergeOutcome,
     RealMergeItem,
     VerifyBaseFacts,
@@ -134,8 +135,6 @@ class InflightVerifyTuning(Protocol):
     """The verify tuning an in-flight verify reads, live, from its dispatcher."""
 
     VERIFY_ABANDON_POLL_SECS: float
-    INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS: float
-    INFLIGHT_VERIFY_PROGRESS_PROBE_SECS: float
     MAX_INFLIGHT_DEAD_VERIFY_ABORTS: int
     CONTENDED_LEASE_REQUEUE_WARN_STREAK: int
     CONTENDED_LEASE_DEFER_MIN_PERIOD_SECS: float
@@ -185,6 +184,7 @@ class InflightVerifyLane:
     clock: ClockPort
     halt: HaltState
     tuning: InflightVerifyTuning
+    timing: LaneTimingBudgets
     counters: InflightVerifyCounters
     custody: DispatchCustody
     chain_planning: ChainPlanning
@@ -499,19 +499,18 @@ class InflightVerifyRun:
         before a single probe ran, false-aborting every verify on either lease
         kind; the clamp is local and never mutates the tuning.
         """
-        tuning = self._lane.tuning
-        probe_secs = tuning.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS
-        if probe_secs >= tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS:
+        timing = self._lane.timing
+        probe_secs = timing.no_progress_probe_secs
+        if probe_secs >= timing.no_progress_budget_secs:
             logger.warning(
-                'Task %s: INFLIGHT_VERIFY_PROGRESS_PROBE_SECS (%.3fs) >= '
-                'INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS (%.3fs) -- would '
+                'Task %s: LaneTimingBudgets.no_progress_probe_secs (%.3fs) >= '
+                'LaneTimingBudgets.no_progress_budget_secs (%.3fs) -- would '
                 'false-abort every verify before a single progress '
                 'probe could run; clamping the effective probe interval '
                 'to budget/2 for this verify',
-                self._req.task_id, probe_secs,
-                tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
+                self._req.task_id, probe_secs, timing.no_progress_budget_secs,
             )
-            probe_secs = tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS / 2
+            probe_secs = timing.no_progress_budget_secs / 2
         return probe_secs
 
     async def _await_verdict(
@@ -557,7 +556,7 @@ class InflightVerifyRun:
                 content_mtime=lambda: clock.newest_content_mtime(self._merge_wt),
             )
             no_progress_secs = watch.no_progress_secs(now)
-            if no_progress_secs >= lane.tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS:
+            if no_progress_secs >= lane.timing.no_progress_budget_secs:
                 return await self._abort_no_progress(no_progress_secs, watch)
 
     def _take_verdict(self, verify_task: asyncio.Task[MergeOutcome | None]) -> _Verdict:
@@ -692,7 +691,7 @@ class InflightVerifyRun:
             runner=self._lease.name,
             is_local=self._lease.is_local,
             no_progress_secs=no_progress_secs,
-            budget_secs=lane.tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
+            budget_secs=lane.timing.no_progress_budget_secs,
             strike=lane.counters.strike_dead_verify(req.task_id),
             max_strikes=lane.tuning.MAX_INFLIGHT_DEAD_VERIFY_ABORTS,
             dispatch_seen_in_flight=watch.dispatch_seen_in_flight,

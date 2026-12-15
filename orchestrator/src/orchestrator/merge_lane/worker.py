@@ -267,6 +267,7 @@ from orchestrator.merge_lane.types import (
     InflightVerifyResult,
     ItemLifecycleState,
     LandingCandidate,
+    LaneTimingBudgets,
     LeaseActivity,
     LeaseRow,
     MainHealthAutoHealRegistry,
@@ -302,6 +303,7 @@ from orchestrator.merge_lane.types import (
     landing_typecheck_coverage,
     lease_activity,
     own_verify_passed,
+    package_default_lane_timing,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -5050,8 +5052,13 @@ class SpeculativeMergeWorker:
         scan_runner: ScanRunner | None = None,
         merge_pool: MergePoolConfig | None = None,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
+        timing: LaneTimingBudgets | None = None,
     ):
         self._git_ops = git_ops
+        # The lane timing budgets (task 9140, INV-16): production derives them
+        # from the merge-verify budget at worker start; a bare worker takes the
+        # package defaults' derivation.
+        self._timing = package_default_lane_timing() if timing is None else timing
         self._queue = queue
         # The merge pre-verify screen (task 7919); None screens nothing at any site.
         self._screen = screen
@@ -6467,6 +6474,11 @@ class SpeculativeMergeWorker:
         return self._host_quarantine.allocator_over([])
 
     @property
+    def timing_budgets(self) -> LaneTimingBudgets:
+        """The lane timing budgets this worker was started with (INV-16)."""
+        return self._timing
+
+    @property
     def verify_dispatch(self) -> VerifyDispatcher:
         """The lane's verify dispatcher: its verifies, their tuning and counts."""
         return self._verify_dispatch
@@ -6474,6 +6486,7 @@ class SpeculativeMergeWorker:
     def _compose_verify_dispatch(self) -> VerifyDispatcher:
         """Build the dispatcher over ports that re-read this worker on every call."""
         return VerifyDispatcher(
+            timing=self._timing,
             git_ops=lambda: self._git_ops,
             host_allocator=lambda config: self._ensure_host_allocator(config),
             clock=self._clock,
@@ -9453,6 +9466,8 @@ class SpeculativeMergeWorker:
             },
             # task 11053 additive key: the batch rule's fitted rates and their counts.
             'rates': self._rate_window.rates.to_wire(),
+            # task 9140 additive key: the lane timing budgets the worker started with.
+            'timing_budgets': dataclasses.asdict(self._timing),
             # task 5371 additive key: the restart drain's view — admission
             # halt state and every merge verify a restart would kill.
             'restart_drain': {
@@ -9862,7 +9877,7 @@ class SpeculativeMergeWorker:
                 evidence = assess_finalize_head(
                     entry,
                     now=now,
-                    budget_secs=self._verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
+                    budget_secs=self._timing.no_progress_budget_secs,
                     git_dir=git_dir,
                     phase=self._entry_phase(entry),
                     finalize_running=request_id in self._finalize_running,

@@ -27,6 +27,7 @@ from _merge_lane_fakes import (
     hangs_until,
     lane_scene_config,
     lane_state,
+    lane_timing,
     main_health_probe_spawned,
     make_lane,
     merge_through_lane,
@@ -88,6 +89,7 @@ from orchestrator.merge_lane.types import (
     RemergeReason,
     TerminalOutcomeRecord,
 )
+from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import (
     TRANSIENT_INFRA_REASON_PREFIX,
     verify_hit_enospc,
@@ -6032,8 +6034,10 @@ class TestLaneSceneVerifyIsNotCalledDead:
         gate = asyncio.Event()
         verifier = FakeVerifier(default=dataclasses.replace(passes(), release=gate))
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = make_lane(git_ops, queue, verifier=verifier)
-        lane.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 10 * lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS
+        lane = make_lane(
+            git_ops, queue, verifier=verifier,
+            timing=lane_timing(no_progress_budget_secs=10 * VerifyDispatcher.VERIFY_ABANDON_POLL_SECS),
+        )
 
         async with running_lane(lane) as run:
             req = _make_request('slow-verify', 'slow-verify', wt, config)

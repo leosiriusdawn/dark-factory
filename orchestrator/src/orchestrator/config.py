@@ -264,6 +264,24 @@ def _load_defaults() -> dict[str, Any]:
         return load_yaml_file(p)
 
 
+def package_defaults_config() -> 'OrchestratorConfig':
+    """An OrchestratorConfig from the package defaults.yaml alone.
+
+    Hermetic: no project file, no ``ORCH_`` environment and no ``${VAR}``
+    expansion. A defaults.yaml value that names an environment variable takes
+    its field default instead.
+    """
+    return OrchestratorConfig.model_validate(_without_env_placeholders(_load_defaults()))
+
+
+def _without_env_placeholders(block: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: _without_env_placeholders(value) if isinstance(value, dict) else value
+        for key, value in block.items()
+        if not (isinstance(value, str) and '${' in value)
+    }
+
+
 class YamlSettingsSource(PydanticBaseSettingsSource):
     """Custom settings source for loading from YAML files."""
 

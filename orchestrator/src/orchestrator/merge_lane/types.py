@@ -13,6 +13,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import functools
 import logging
 import time
 import uuid
@@ -36,6 +37,7 @@ from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_n
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 
 from orchestrator.branch_stack import PreStackTip
+from orchestrator.config import package_defaults_config
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
@@ -2930,3 +2932,9 @@ class LaneTimingBudgets:
         cls, config: OrchestratorConfig, covered: Sequence[ModuleConfig | None],
     ) -> LaneTimingBudgets:
         return cls(**derive_lane_timing(config, covered))
+
+
+@functools.cache
+def package_default_lane_timing() -> LaneTimingBudgets:
+    """:meth:`LaneTimingBudgets.derive` over the package defaults alone: a bare worker's timing."""
+    return LaneTimingBudgets.derive(package_defaults_config(), [None])

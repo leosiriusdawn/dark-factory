@@ -693,8 +693,8 @@ async def _make_merged_item(
 # The poll takes BOTH its no-progress measurement and its cadence from the
 # injected clock, so there is one time source to drive rather than two. `tick`
 # is what drives it here: the clock jumps an hour per duration reading, which
-# crosses production's real 90-minute INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS in
-# two polls with no rescaled budget to keep in step with production. The
+# crosses a bare lane's no-progress budget (LaneTimingBudgets) in
+# a few polls with no rescaled budget to keep in step with production. The
 # poll's own per-wait charge is VERIFY_ABANDON_POLL_SECS, which every test
 # below keeps small so those polls also happen promptly in real time. Nothing
 # below depends on how long the host takes to run them.
@@ -881,7 +881,7 @@ async def _poll_for_lane_budgets(
     plain regression into a crashed worker nobody can read. The cap is two
     orders of magnitude above the ~10 polls a live driver needs.
     """
-    deadline = clock.mono + budgets * worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+    deadline = clock.mono + budgets * worker.timing_budgets.no_progress_budget_secs
     polls = 0
     while clock.mono < deadline and not verify_future.done():
         polls += 1
@@ -1013,8 +1013,8 @@ class TestDeadInflightVerifyAborts:
 
     task 2921 (load-robustness): the sub-1s budget tunables set by every
     test below (VERIFY_ABANDON_POLL_SECS=0.02,
-    INFLIGHT_VERIFY_PROGRESS_PROBE_SECS=0.02,
-    INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS=0.2) stay load-safe for the
+    no_progress_probe_secs=0.02,
+    no_progress_budget_secs=0.2) stay load-safe for the
     must-ABORT (positive) tests: host load only DELAYS a bounded, expected
     abort, it never turns a genuinely dead/coasting verify into a false
     non-abort. The must-NOT-abort test instead removes the real-time
@@ -1085,7 +1085,7 @@ class TestDeadInflightVerifyAborts:
         ), f'expected a WARNING naming the task + no-progress budget, got: {caplog.text}'
 
         [abort] = _progress_aborts(store)
-        budget = worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = worker.timing_budgets.no_progress_budget_secs
         assert abort.pop('no_progress_secs') >= budget
         assert abort == {
             'task_id': req.task_id,
@@ -1524,12 +1524,13 @@ class TestDeadInflightVerifyAborts:
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         # Production's own clock adapter: real monotonic time and the real content-mtime walk of
         # merge_wt are this pair's subject; its CPU probe reports no process under merge_wt.
-        worker = make_lane(git_ops, q, clock=_real_content_clock())
+        worker = make_lane(
+            git_ops, q, clock=_real_content_clock(),
+            timing=lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02),
+        )
         worker._register_owned_merge_worktree(item.merge_wt)
 
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 0.2
 
         lease = HostLease(name='remote-host', runner=runner, is_local=False)
         progress_file = item.merge_wt / 'crosscheck-progress.txt'
@@ -1597,12 +1598,13 @@ class TestDeadInflightVerifyAborts:
         # The positive twin's clock: production's adapter, real time and the real content walk of
         # the static merge_wt, so the pair differ ONLY in whether anything writes to it.
         store = _RecordingEventStore()
-        worker = make_lane(git_ops, q, clock=_real_content_clock(), event_store=store)
+        worker = make_lane(
+            git_ops, q, clock=_real_content_clock(), event_store=store,
+            timing=lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02),
+        )
         worker._register_owned_merge_worktree(item.merge_wt)
 
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 0.2
 
         lease = HostLease(name='remote-host', runner=runner, is_local=False)
 
@@ -1959,7 +1961,7 @@ class TestRepeatedDeadVerifyBusyLoopCap:
         _assert_reason_restates(
             result2.outcome.reason,
             _progress_aborts(store)[-1],
-            f'{worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS:g}s',
+            f'{worker.timing_budgets.no_progress_budget_secs:g}s',
             f'{worker.verify_dispatch.MAX_INFLIGHT_DEAD_VERIFY_ABORTS} consecutive',
             'local',
         )
@@ -2264,7 +2266,7 @@ class TestRepeatedDeadVerifyBusyLoopCap:
         _assert_reason_restates(
             result2.outcome.reason,
             _progress_aborts(store)[-1],
-            f'{worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS:g}s',
+            f'{worker.timing_budgets.no_progress_budget_secs:g}s',
             f'{worker.verify_dispatch.MAX_INFLIGHT_DEAD_VERIFY_ABORTS} consecutive',
             'remote',
             'no dispatch seen in flight',
@@ -2445,9 +2447,7 @@ class TestStrikeDeadVerifies:
     async def test_a_strike_lands_on_a_verify_however_slow_it_is_to_start(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
-
-        budget = VerifyDispatcher.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        budget = lane_timing().no_progress_budget_secs
         polls = math.ceil(budget / _LANE_SECS_PER_READING) + 1
         clock = _PollCountingClock()
         verifier = _SlowToStartVerifier(clock, polls)
@@ -4369,27 +4369,26 @@ class TestDeadVerifyAbortSelfHealsEndToEnd:
         # the real `worker.run()` loop, whose heartbeat and reprobe loops sleep
         # on the clock port — a fake clock would spin them.  So the no-progress
         # budget below is crossed in real time, as in production.
+        # PROBE/BUDGET 0.2/2.0 (task 3927 amend, reviewer finding, robustness):
+        # raised from 0.02/0.2 (same 1:10 ratio) to address the
+        # gate.entered_count load-sensitivity at its root, not just its symptom.
+        # Under host CPU oversubscription the whole process can be descheduled
+        # for a stretch; too small a budget mistakes that scheduling stall for
+        # genuine verify no-progress and fires an extra abort before the
+        # just-redispatched call ever gets to run. 2.0s makes that far less
+        # likely while staying well inside the wait_responsive bound below — the
+        # first verify hangs forever, so the abort still fires promptly at the
+        # budget boundary.
         worker = make_lane(
             git_ops, q, escalation_queue=fake_eq,
             verifier=gate, clock=PRODUCTION_CLOCK,
+            timing=lane_timing(no_progress_budget_secs=2.0, no_progress_probe_secs=0.2),
         )
 
         # Same small instance-level constants step-5 uses — REAL wall clock,
         # no monkeypatched time.* — sized to stay well inside this class's
         # widened 180s per-test timeout (see the class decorator above).
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        # task 3927 amend (reviewer finding, robustness): PROBE/BUDGET raised
-        # 0.02/0.2 -> 0.2/2.0 (same 1:10 ratio) to address the gate.entered_count
-        # load-sensitivity at its root, not just its symptom. Under host CPU
-        # oversubscription the whole process can be descheduled for a
-        # stretch; too small a budget mistakes that scheduling stall for
-        # genuine verify no-progress and fires an extra abort before the
-        # just-redispatched call ever gets to run. 2.0s makes that far less
-        # likely while staying well inside the wait_responsive bound below — the
-        # first verify hangs forever, so the abort still fires promptly at
-        # the budget boundary.
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.2
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 2.0
 
         req = _make_request(branch, branch, wt, config)
 

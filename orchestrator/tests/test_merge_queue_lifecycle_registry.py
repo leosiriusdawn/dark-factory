@@ -47,6 +47,7 @@ from _merge_lane_fakes import (
     lane_finalizing,
     lane_scene_config,
     lane_state,
+    lane_timing,
     make_lane,
     raises,
     running_lane,
@@ -781,10 +782,9 @@ class TestOnRequeuedIsAlwaysPairedWithNoteRequeue:
         worker = make_lane(
             git_ops, queue, verifier=verifier, escalation_queue=fake_eq,
             clock=clock,
+            timing=lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02),
         )
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.02
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 0.2
 
         ledger_rids: list[str] = []
         registry_rids: list[str] = []
@@ -3100,13 +3100,16 @@ async def _verify_exit_scene(
     verifier = FakeVerifier(scripts={req.task_id: script})
     fake_eq = RecordingEscalations()
     queue: asyncio.Queue = asyncio.Queue()
+    timing = (
+        lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02)
+        if trigger == 'no_progress'
+        else lane_timing(no_progress_probe_secs=0.02)
+    )
     worker = make_lane(
         git_ops, queue, verifier=verifier, escalation_queue=fake_eq, clock=FakeClock(),
+        timing=timing,
     )
     worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
-    worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS = 0.02
-    if trigger == 'no_progress':
-        worker.verify_dispatch.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 0.2
     allocator = MagicMock()
     allocator.cancel_and_release = (
         AsyncMock(return_value=True) if cancel_and_release is None else cancel_and_release
