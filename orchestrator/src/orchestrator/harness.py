@@ -48,6 +48,7 @@ from shared.cli_invoke import (
 )
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
+from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
@@ -68,6 +69,7 @@ from shared.systemd_listeners import take_systemd_listeners
 from shared.task_claimant import compose_claimant_run_id, has_live_claimant
 from shared.task_fields import is_deterministic
 from shared.task_metadata import RoutingState
+from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
 from shared.task_submit import SubmittedTask
 from shared.timestamps import parse_timestamp_or_warn
@@ -83,6 +85,7 @@ from orchestrator import (
     cross_repo_gate,
     delivered_check_owner,
     pure_gate_resolution,
+    queued_work_later_start,
     recovery_pins,
     recut_ruling,
     spawn_t3_lane,
@@ -185,7 +188,7 @@ from orchestrator.fleet_heartbeat import (
     write_heartbeat,
 )
 from orchestrator.fm_retry import is_fm_null_sentinel
-from orchestrator.git_ops import GitOps, classify_worktree_entry
+from orchestrator.git_ops import GitOps, _run, classify_worktree_entry
 from orchestrator.grant_edits import scope_grants
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
@@ -9802,6 +9805,53 @@ class Harness:
             root_cause=text.root_cause,
         )
 
+    async def _ask_later_start(self, assignment) -> TaskReport | None:
+        """Ask PRD 5.8's later-start question of the dispatched task; a REQUEUED report, or None to go on.
+
+        A re-cut verdict issues the automatic ruling and hands it to the re-cut
+        gate below through *assignment*'s task, so it executes in this
+        dispatch. The questions live in orchestrator/queued_work_later_start.py.
+        """
+        task_id = assignment.task_id
+        metadata = coerce_task_metadata(assignment.task.get('metadata'))
+        verdict = await queued_work_later_start.ask_later_start(
+            task_id, marked=has_early_start_mark(metadata), git_ops=self.git_ops, run=_run,
+            scheduler=self.scheduler, rows=self.event_store,
+        )
+        if isinstance(verdict, queued_work_later_start.Recut):
+            ruling = recut_ruling.built_on_dependency_ruling(task_id, verdict.edge.task, now=datetime.now(UTC))
+            failure = await recut_ruling.issue_ruling(
+                ruling, persist=functools.partial(self.scheduler.update_task, task_id),
+            )
+            if failure is None:
+                assignment.task = recut_ruling.with_ruling(assignment.task, ruling)
+                logger.warning(
+                    'Task %s: dependency %s it was built on will never land; re-cutting it fresh '
+                    'off main under ruling %s', task_id, verdict.edge.task, ruling.ruling_id,
+                )
+                return None
+            verdict = queued_work_later_start.Requeue(
+                queued_work_later_start.LaterStartRequeue.UNKNOWN,
+                f'issuing the re-cut for dependency {verdict.edge.task} failed: {failure}',
+            )
+        if not isinstance(verdict, queued_work_later_start.Requeue):
+            return None
+        logger.info('Task %s not started: later start %s (%s)', task_id, verdict.reason.value, verdict.detail)
+        try:
+            await self.scheduler.set_task_status(task_id, TaskStatus.PENDING)
+        except Exception:
+            logger.warning('Task %s: writing pending after a later-start requeue raised', task_id, exc_info=True)
+        self.scheduler.note_uncounted_requeue(task_id)
+        return TaskReport(
+            task_id=task_id,
+            title=assignment.task.get('title', ''),
+            outcome=WorkflowOutcome.REQUEUED,
+            block_reason=f'later_start_{verdict.reason.value}',
+            block_detail=verdict.detail,
+            counts_against_requeue_cap=False,
+            requeue_cause=queued_work_later_start.requeue_cause_of(verdict.reason),
+        )
+
     async def _run_recut_ruling_gate(self, assignment) -> recut_ruling.RecutGateResult:
         """Execute or refuse a task's re-cut ruling before dispatch (task 3154).
 
@@ -10618,6 +10668,13 @@ class Harness:
             )
             # Drop any preserved-worktree marker once the slot picks the task up.
             self._preserved_worktrees.discard(assignment.task_id)
+
+            # ── A later start of a task with a ledger record (task 12591) ────
+            # Asked before the re-cut gate, so an automatic re-cut executes
+            # there in this dispatch. See orchestrator/queued_work_later_start.py.
+            later_start = await self._ask_later_start(assignment)
+            if later_start is not None:
+                return later_start
 
             # ── Re-cut ruling gate (task 3154) ───────────────────────────────
             # Runs before the session-resume guard so a pre-ruling plan or

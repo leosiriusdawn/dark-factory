@@ -196,19 +196,22 @@ async def ask_later_start(
 ) -> LaterStartVerdict:
     """Ask PRD 5.8's later-start question of *task_id*'s branch. Never raises.
 
-    A failure to read the ledger answers as the settle's entry does
-    (``queued_work_settle.py::classify_settle_entry``): unknown for a task
-    carrying the early-start mark (*marked*), proceed for one without.  With
-    no *rows* every dependency edge answers unknown.
+    Only a task carrying the early-start mark (*marked*) is asked: the mark
+    is what a launch writes once it has recorded a stack base (PRD 5.3), so
+    every other dispatch reads no git here and starts exactly as before
+    (invariant 12).  A marked task whose ledger cannot be read answers
+    unknown, as the settle's entry does
+    (``queued_work_settle.py::classify_settle_entry``).  With no *rows* every
+    dependency edge answers unknown.
     """
-    full_branch = f'{git_ops.config.branch_prefix}{task_id}'
+    if not marked:
+        return Proceed()
     try:
+        full_branch = f'{git_ops.config.branch_prefix}{task_id}'
         entry = await read_settle_entry(StackBaseLedger(git_ops.project_root, run), full_branch, marked=marked)
     except Exception as exc:
         logger.warning('Task %s: reading its stack-base record at a later start raised', task_id, exc_info=True)
-        if marked:
-            return Requeue(LaterStartRequeue.UNKNOWN, f'the stack-base record of {full_branch} is unreadable: {exc!r}')
-        return Proceed()
+        return Requeue(LaterStartRequeue.UNKNOWN, f'the stack-base record of task {task_id} is unreadable: {exc!r}')
     edges = dependency_edges_to_ask(entry)
     if isinstance(edges, Requeue) or not edges:
         return edges if isinstance(edges, Requeue) else Proceed()

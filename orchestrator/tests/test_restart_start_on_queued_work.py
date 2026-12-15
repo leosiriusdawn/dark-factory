@@ -198,7 +198,8 @@ class TestRow36ADependencyThatWillNeverLand:
         assert executed['retry_ledger']['merge_first_enqueued_at'] is None
         assert {EARLY_START_METADATA_KEY: dropped_early_start_mark()} in written
         parked = executed[RECUT_EXECUTED_KEY]['parked_branch']
-        assert parked and await rev_parse(rig.repo, parked) == d_tip
+        # Quarantining the worktree may snapshot what it left uncommitted on top.
+        assert parked and _is_ancestor(rig.repo, d_tip, await rev_parse(rig.repo, parked))
         assert (await ledger_of(rig.git_ops).read('task/D')).state is StackRecordState.ABSENT
         assert _is_ancestor(rig.repo, await rig.main(), view.head)
         assert not _is_ancestor(rig.repo, p_tip, view.head)
