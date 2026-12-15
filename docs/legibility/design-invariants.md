@@ -656,17 +656,22 @@ is the one definition of the authorised budget, and
 `orchestrator/src/orchestrator/verify_budget.py::derive_lane_timing` the one
 derivation, checking every ordering through one table and raising
 `LaneTimingConfigError` with the slug and both values (INV-2).
-`orchestrator/src/orchestrator/merge_lane/types.py::LaneTimingBudgets.derive`
+`orchestrator/src/orchestrator/verify_budget.py::derive_registry_lane_timing`
+is the one statement of what the lane covers (the root and every registered
+module), and
+`orchestrator/src/orchestrator/merge_lane/types.py::LaneTimingBudgets.for_registry`
 wraps it as the frozen record the merge worker holds. Both
 `orchestrator/src/orchestrator/config.py::load_config` and
 `orchestrator/src/orchestrator/harness.py::Harness._start_merge_worker`
 call it, the latter outside any non-fatal try.
 The fixture `orchestrator/tests/fixtures/lane_budget_below_timeout.yaml`
 fails `load_config` while the same pin under a lower governing timeout
-loads, and an AST guard in
-`orchestrator/tests/test_lane_timing_constant_guard.py` fails on a literal
-assignment to any retired budget name under `merge_lane/`, with a seeded
-negative proving it fires (INV-10).
+loads. Two AST guards in
+`orchestrator/tests/test_lane_timing_constant_guard.py`, each with a seeded
+negative proving it fires (INV-10), fail on a literal assignment to any
+retired budget name under `merge_lane/`, and on a `SpeculativeMergeWorker`
+built under `orchestrator/src` without `timing=`, which would run on the
+package defaults' derivation.
 
 **Family boundary**: INV-2 `structured-facts-at-failure` governs what a
 violation message carries; this invariant governs orderings between

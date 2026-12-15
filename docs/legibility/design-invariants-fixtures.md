@@ -1099,11 +1099,13 @@ as it read on 2026-12-15, not a live pin.
 on the first walk, so INV-16's checkable question was not reworded and
 there is no reconciliation to record. No wording change to G7's walk
 instruction or to Step 5.5 was needed either. The gate-text edits this
-change did require (G7's trigger-shape entry, the family-inventory row and
-the Calibration pointer) are not rehearsal misses: none of those
-enumerations auto-extends, which is why
+change did require (G7's trigger-shape entry and the Calibration pointer)
+are not rehearsal misses: neither enumeration auto-extends, which is why
 `tests/repo_guards/test_design_invariants_consistency.py` fails the moment a
-heading lands without the first two.
+heading lands without the trigger-shape entry. G7's family-inventory row
+needed no edit: it is a pointer to the normative doc, not a list, and
+`test_gates_family_row_does_not_restate_the_invariant_family` pins it as an
+absence, so adding the new invariant there would fail that guard.
 
 Isolation re-checked while walking. The fixtures name a constant, not a
 message, so INV-2 `structured-facts-at-failure` does not fire: what an
