@@ -39,6 +39,7 @@ from orchestrator.evals.shadow_judge_records import (
     PairJudgement,
     SeatJudgement,
     SeatVerdict,
+    UnjudgedArm,
     UnreadableArm,
     candidate_first,
     judgements_path,
@@ -62,10 +63,12 @@ __all__ = [
     'JudgingPopulation',
     'JudgingRun',
     'JudgingSkip',
+    'PopulationJudgements',
     'SkippedArm',
     'blinded_case',
     'judging_population',
     'judging_seats',
+    'read_population_judgements',
     'redacted_names',
     'run_judging',
     'shadow_brief',
@@ -312,15 +315,51 @@ async def run_judging(population: JudgingPopulation, deps: JudgingDeps, *, force
     return JudgingRun(tuple(judged), tuple(kept), tuple(unreadable), population.skipped)
 
 
-def _stored_for(pair: JudgingPair) -> PairJudgement | None:
-    """The pair's stored record, None when absent, unreadable or naming another control cell."""
-    try:
-        stored = load_judgement(_result_path(pair.candidate_cell))
-    except JudgementLoadError:
-        return None
+def _pair_record(pair: JudgingPair) -> PairJudgement | None:
+    """The pair's stored record, None when absent or naming another control cell.
+
+    One that cannot be read raises :class:`JudgementLoadError`.
+    """
+    stored = load_judgement(_result_path(pair.candidate_cell))
     if stored is None or stored.control_cell_id != pair.control_cell.cell_id:
         return None
     return stored
+
+
+def _stored_for(pair: JudgingPair) -> PairJudgement | None:
+    """The pair's stored record, None when absent, unreadable or naming another control cell."""
+    try:
+        return _pair_record(pair)
+    except JudgementLoadError:
+        return None
+
+
+@dataclass(frozen=True)
+class PopulationJudgements:
+    """A population's stored judgements: each pair is a record, an unreadable or an unjudged."""
+
+    records: tuple[PairJudgement, ...]
+    unreadable: tuple[UnreadableArm, ...]
+    unjudged: tuple[UnjudgedArm, ...]
+
+
+def read_population_judgements(population: JudgingPopulation) -> PopulationJudgements:
+    """Each pair's stored judgement, each that cannot be read, and each pair with none: every pair in exactly one."""
+    records: list[PairJudgement] = []
+    unreadable: list[UnreadableArm] = []
+    unjudged: list[UnjudgedArm] = []
+    for pair in population.pairs:
+        cell = pair.candidate_cell
+        try:
+            record = _pair_record(pair)
+        except JudgementLoadError as e:
+            unreadable.append(UnreadableArm(cell.cell_id, cell.task_id, e.path, e.detail))
+            continue
+        if record is None:
+            unjudged.append(UnjudgedArm(cell.cell_id, cell.task_id, cell.candidate))
+        else:
+            records.append(record)
+    return PopulationJudgements(tuple(records), tuple(unreadable), tuple(unjudged))
 
 
 def _cell_verdict(cell: ShadowCell) -> CellVerdict:

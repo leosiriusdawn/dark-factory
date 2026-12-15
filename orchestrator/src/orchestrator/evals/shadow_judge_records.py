@@ -32,6 +32,7 @@ __all__ = [
     'SeatVerdict',
     'Side',
     'SwapOutcome',
+    'UnjudgedArm',
     'UnreadableArm',
     'candidate_first',
     'judgements_path',
@@ -299,6 +300,15 @@ class UnreadableArm:
     task_id: str
     path: Path
     detail: str
+
+
+@dataclass(frozen=True)
+class UnjudgedArm:
+    """A judgeable candidate cell with no stored judgement against its pair's control cell."""
+
+    cell_id: str
+    task_id: str
+    candidate: str
 
 
 def judgements_path(result_path: Path) -> Path:

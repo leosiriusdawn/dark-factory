@@ -4736,8 +4736,10 @@ through one campaign usage gate. Each pair's record sits beside the
 candidate's result as `<result stem>.judgements.json`. A re-run keeps measured
 verdicts and asks again only for an unmeasured verdict or a missing swap
 check; `--force` re-judges everything. `--report-only` reads the records
-without judging. The command exits 1 when any verdict is unmeasured or a record
-cannot be read. Like `report`, it also exits 1 when the project has no
+without judging. The command exits 1 when any verdict is unmeasured, a record
+cannot be read, or a judgeable pair has no record, listed as `unjudged`, so
+`--report-only` over a half-judged campaign exits 1. Like `report`, it also
+exits 1 when the project has no
 `runs.db`. `eval-shadow report` for the implementer shape shows the stored
 judgements as a trailing section. That section leaves the C5 table and its
 exit rule unchanged.

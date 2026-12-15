@@ -856,15 +856,12 @@ def eval_shadow_judge_cmd(config, limit_tasks, control, force, report_only, as_j
     The procedure is pre-registered in plans/live-shadow-eval-prd.md
     §"Blind side-by-side judging (task 11771)". Refuses to run when neither
     --control nor shadow_eval.control names the control. Exits 1 when a
-    verdict is unmeasured or a record unreadable, in either form, so a short
-    table never reads as a complete measurement.
+    verdict is unmeasured, a record unreadable, or a judgeable pair has no
+    record, in either form, so a short table never reads as a complete
+    measurement.
     """
-    from orchestrator.evals.shadow_judge_report import (
-        build_judging_report,
-        read_judgements,
-        render_judging,
-    )
-    from orchestrator.evals.shadow_judging import judging_population
+    from orchestrator.evals.shadow_judge_report import build_judging_report, render_judging
+    from orchestrator.evals.shadow_judging import judging_population, read_population_judgements
     from orchestrator.evals.shadow_report import RunsDbMissingError
     from orchestrator.run_store import RunStore
 
@@ -887,10 +884,11 @@ def eval_shadow_judge_cmd(config, limit_tasks, control, force, report_only, as_j
             f'unreadable {len(run.unreadable)}, skipped {len(run.skipped)}',
             err=True,
         )
-    stored = read_judgements(pair.candidate_cell for pair in population.pairs)
+    stored = read_population_judgements(population)
     report = build_judging_report(
         stored.records,
         unreadable=(*stored.unreadable, *(() if run is None else run.unreadable)),
+        unjudged=stored.unjudged,
         skipped=population.skipped,
     )
     if as_json:

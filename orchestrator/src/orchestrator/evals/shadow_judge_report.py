@@ -21,6 +21,7 @@ from orchestrator.evals.shadow_judge_records import (
     PairJudgement,
     Side,
     SwapOutcome,
+    UnjudgedArm,
     UnreadableArm,
     load_judgement,
 )
@@ -173,12 +174,14 @@ class JudgingReport:
     unmeasured: int
     incomplete: int
     unreadable: tuple[UnreadableArm, ...]
+    unjudged: tuple[UnjudgedArm, ...]
     skipped: tuple[SkippedPair, ...]
 
     @property
     def complete(self) -> bool:
-        """Every record complete (no unmeasured verdict, no missing swap check) and every record read."""
-        return not self.incomplete and not self.unreadable
+        """Every record complete (no unmeasured verdict, no missing swap check), every record read,
+        and every judgeable pair given has a record."""
+        return not self.incomplete and not self.unreadable and not self.unjudged
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -192,6 +195,9 @@ class JudgingReport:
                 {'cell_id': arm.cell_id, 'task_id': arm.task_id, 'path': str(arm.path), 'detail': arm.detail}
                 for arm in self.unreadable
             ],
+            'unjudged': [
+                {'cell_id': arm.cell_id, 'task_id': arm.task_id, 'candidate': arm.candidate} for arm in self.unjudged
+            ],
             'skipped': [
                 {'cell_id': arm.cell_id, 'task_id': arm.task_id, 'candidate': arm.candidate, 'reason': str(arm.reason)}
                 for arm in self.skipped
@@ -202,7 +208,7 @@ class JudgingReport:
 
 def build_judging_report(
     records: Iterable[PairJudgement], *, unreadable: Sequence[UnreadableArm] = (),
-    skipped: Sequence[SkippedPair] = (), flip_ceiling: float = FLIP_CEILING,
+    unjudged: Sequence[UnjudgedArm] = (), skipped: Sequence[SkippedPair] = (), flip_ceiling: float = FLIP_CEILING,
 ) -> JudgingReport:
     """The report over *records*, one line per (candidate, control), and the same over both-usable pairs."""
     groups = _grouped(records)
@@ -218,6 +224,7 @@ def build_judging_report(
         unmeasured=sum(1 for record in every for judge in JudgeName if not _measured(record, judge)),
         incomplete=sum(1 for record in every if not record.complete),
         unreadable=tuple(unreadable),
+        unjudged=tuple(unjudged),
         skipped=tuple(skipped),
     )
 
@@ -336,6 +343,10 @@ def _preamble(report: JudgingReport) -> list[str]:
         )
     lines.append(f'unmeasured verdicts: {report.unmeasured}; incomplete records: {report.incomplete}')
     lines.extend(f'unreadable: {arm.cell_id} (task {arm.task_id}) {arm.path}: {arm.detail}' for arm in report.unreadable)
+    lines.extend(
+        f'unjudged: {arm.cell_id} (task {arm.task_id}, {arm.candidate}): no judgement against its control cell'
+        for arm in report.unjudged
+    )
     lines.extend(
         f'skipped: {arm.cell_id} (task {arm.task_id}, {arm.candidate}): {arm.reason}' for arm in report.skipped
     )
