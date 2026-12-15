@@ -149,6 +149,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_warm_lane_integration_gate.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_warm_lane_pool.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_warm_lane_resume_foreign_head.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_warm_lane_same_task_reuse.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_e2e.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_helpers.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_review_suggestion_deferral.py': _SEEDS_ITS_OWN_REPO,
