@@ -888,7 +888,14 @@ class VerifyTasks:
         self._made: list[VerifyTask | GateTask] = []
 
     def pending(self) -> VerifyTask:
-        task = pending_verify_task()
+        """A verify that never completes."""
+        task = asyncio.create_task(_never_verifies())
+        self._made.append(task)
+        return task
+
+    def held(self, release: asyncio.Event, result: InflightVerifyResult) -> VerifyTask:
+        """A verify still running until *release* is set, then returning *result*."""
+        task = asyncio.create_task(_verdict_after(release, result))
         self._made.append(task)
         return task
 
@@ -923,15 +930,14 @@ class VerifyTasks:
             await asyncio.wait(self._made)
 
 
-def pending_verify_task() -> VerifyTask:
-    """A verify that never completes.  Outside :class:`VerifyTasks`, the
-    leaked-task drain (conftest.py::_drain_leaked_tasks) cancels it."""
-    return asyncio.create_task(_never_verifies())
-
-
 async def _never_verifies() -> InflightVerifyResult:
     await asyncio.Event().wait()
     raise AssertionError('a pending verify never completes')
+
+
+async def _verdict_after(release: asyncio.Event, result: InflightVerifyResult) -> InflightVerifyResult:
+    await release.wait()
+    return result
 
 
 async def _never_clears() -> MergeOutcome | GateClearance:

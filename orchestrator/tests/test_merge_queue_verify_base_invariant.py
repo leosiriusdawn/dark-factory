@@ -45,7 +45,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import VerifyTasks, lane_scene_config, pending_verify_task
+from _merge_lane_fakes import VerifyTask, VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
 from test_merge_queue_two_layer_integration import _make_merged_item
 
@@ -191,13 +191,13 @@ def _mark_recovery(item: SpeculativeItem) -> SpeculativeItem:
 def _make_inflight_entry(
     item: SpeculativeItem,
     *,
-    verifying: bool = True,
+    verify_task: VerifyTask | None,
 ) -> InflightEntry:
-    """Build an InflightEntry for unit tests (verifying=True → frozen)."""
+    """Build an InflightEntry for unit tests (``verifies.pending()`` → frozen)."""
     return InflightEntry(
         item=item,
         lease=None,
-        verify_task=pending_verify_task() if verifying else None,
+        verify_task=verify_task,
         merge_wt=None,
         was_speculative=False,
     )
@@ -205,7 +205,7 @@ def _make_inflight_entry(
 
 def _install_frozen_head(
     worker: SpeculativeMergeWorker, config: OrchestratorConfig, git_repo: Path,
-    *, task_id: str, base_sha: str, merge_commit: str,
+    verifies: VerifyTasks, *, task_id: str, base_sha: str, merge_commit: str,
 ) -> SpeculativeItem:
     """Register a frozen head entry on *worker* and return its item.
 
@@ -219,7 +219,7 @@ def _install_frozen_head(
         config=config, git_repo=git_repo,
     )
     worker._register_item(
-        _make_inflight_entry(head_item, verifying=True),
+        _make_inflight_entry(head_item, verify_task=verifies.pending()),
         initial=ItemLifecycleState.FINALIZING,
     )
     return head_item
@@ -227,7 +227,7 @@ def _install_frozen_head(
 
 def _stranded_finalize_head(
     worker: SpeculativeMergeWorker, config: OrchestratorConfig, git_repo: Path,
-    *, dead_commit: str,
+    verifies: VerifyTasks, *, dead_commit: str,
 ) -> SpeculativeItem:
     """Install a stranded (phantom) finalize head whose merge_commit is dead.
 
@@ -239,7 +239,7 @@ def _stranded_finalize_head(
     task 5302's liveness rule cannot see, so the pins below stay meaningful.
     """
     head_item = _install_frozen_head(
-        worker, config, git_repo,
+        worker, config, git_repo, verifies,
         task_id='t-phantom', base_sha='some-older-main', merge_commit=dead_commit,
     )
     assert worker.frozen_prefix_tip('LIVEMAIN') == dead_commit, (
@@ -271,7 +271,7 @@ class TestVerifyBaseIsNotAnInvariant:
     """
 
     async def test_head_off_current_main_is_no_violation(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """The old head-mismatch and genuine-drift rows, flipped (task 5302)."""
         worker = _make_worker(git_ops)
@@ -280,14 +280,14 @@ class TestVerifyBaseIsNotAnInvariant:
             't-drift', base_sha='deadbeef', merge_commit='c1',
             config=config, git_repo=git_repo,
         )
-        worker._inflight.append(_make_inflight_entry(item, verifying=True))
+        worker._inflight.append(_make_inflight_entry(item, verify_task=verifies.pending()))
         worker._intake.note_main_sha(main_sha)
 
         assert worker.two_layer_invariants(main_sha) == []
         assert worker.snapshot()['two_layer_invariants'] == []
 
     async def test_healthy_chained_prefix_has_no_violation(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """A HEALTHY 2-entry chained frozen prefix has no violation at all.
 
@@ -306,8 +306,8 @@ class TestVerifyBaseIsNotAnInvariant:
             config=config, git_repo=git_repo,
         )
         worker._inflight.extend([
-            _make_inflight_entry(item_0, verifying=True),
-            _make_inflight_entry(item_1, verifying=True),
+            _make_inflight_entry(item_0, verify_task=verifies.pending()),
+            _make_inflight_entry(item_1, verify_task=verifies.pending()),
         ])
 
         violations = worker.two_layer_invariants(main_sha)
@@ -332,7 +332,7 @@ class TestRemergeCarveOutAfterTheSplit:
 
     def _three_entry_prefix(
         self, worker: SpeculativeMergeWorker, config: OrchestratorConfig, git_repo: Path,
-        *, marked: bool,
+        verifies: VerifyTasks, *, marked: bool,
     ) -> tuple[SpeculativeItem, SpeculativeItem]:
         """Seed head on 'M0' → middle on real main (recovery iff *marked*) → tail on it."""
         _, head = _make_fake_item(
@@ -347,14 +347,16 @@ class TestRemergeCarveOutAfterTheSplit:
         _, tail = _make_fake_item(
             't-tail', base_sha='C1', merge_commit='C2', config=config, git_repo=git_repo,
         )
-        worker._inflight.extend(_make_inflight_entry(i) for i in (head, middle, tail))
+        worker._inflight.extend(
+            _make_inflight_entry(i, verify_task=verifies.pending()) for i in (head, middle, tail)
+        )
         return middle, tail
 
     async def test_recovery_link_break_is_annotated_and_advances_the_chain(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         worker = _make_worker(git_ops)
-        middle, tail = self._three_entry_prefix(worker, config, git_repo, marked=True)
+        middle, tail = self._three_entry_prefix(worker, config, git_repo, verifies, marked=True)
 
         violations = worker.two_layer_invariants('M0')
 
@@ -371,11 +373,11 @@ class TestRemergeCarveOutAfterTheSplit:
         assert worker.check_frozen_prefix_invariant('M0') == violations
 
     async def test_unmarked_link_break_is_not_annotated(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """CONTROL: the annotation is narrow — genuine damage reads as damage."""
         worker = _make_worker(git_ops)
-        middle, _ = self._three_entry_prefix(worker, config, git_repo, marked=False)
+        middle, _ = self._three_entry_prefix(worker, config, git_repo, verifies, marked=False)
 
         flagged = [
             v for v in worker.check_frozen_prefix_invariant('M0')
@@ -474,7 +476,7 @@ class TestDispatchRefreshesLastKnownMainSha:
         assert _cached_main_sha(worker) == new_main
 
     async def test_stale_cache_raises_no_snapshot_false_positive(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """Task 2357's stale-cache false positive is structurally gone (task 5302).
 
@@ -492,7 +494,7 @@ class TestDispatchRefreshesLastKnownMainSha:
             't-head', base_sha=new_main, merge_commit='c-head',
             config=config, git_repo=git_repo,
         )
-        worker._inflight.append(_make_inflight_entry(head_item, verifying=True))
+        worker._inflight.append(_make_inflight_entry(head_item, verify_task=verifies.pending()))
 
         assert worker.snapshot()['two_layer_invariants'] == [], (
             'a stale last_known_main_sha must not make a non-dead head a violation'
@@ -561,7 +563,7 @@ class TestNoOverCorrectionRegressionLock:
     """
 
     async def test_healthy_chained_stack_with_fresh_cache_is_clean(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """A healthy multi-entry chained frozen stack (head base==real main;
         each successor base==predecessor merge_commit) with
@@ -584,7 +586,7 @@ class TestNoOverCorrectionRegressionLock:
             config=config, git_repo=git_repo,
         )
         worker._inflight.extend(
-            _make_inflight_entry(i, verifying=True) for i in (item_0, item_1, item_2)
+            _make_inflight_entry(i, verify_task=verifies.pending()) for i in (item_0, item_1, item_2)
         )
         worker._intake.note_main_sha(real_main)
 
@@ -626,7 +628,7 @@ class TestAdvisoryContractRegressionPins:
     """
 
     async def test_phantom_frozen_tip_does_not_block_dispatch(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """(a) THE 3082 COUPLING PIN — the headline regression (task item 4).
 
@@ -649,7 +651,7 @@ class TestAdvisoryContractRegressionPins:
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
         worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
-            worker, config, git_repo, dead_commit='DEADPHANTOM',
+            worker, config, git_repo, verifies, dead_commit='DEADPHANTOM',
         )
 
         # The unrelated dispatch: its base IS the live main tip — correct by
@@ -683,7 +685,7 @@ class TestAdvisoryContractRegressionPins:
 
     async def test_advisory_warns_and_still_dispatches(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """(b) ADVISORY PROCEEDS (task item 1) — WARNING *and* dispatch, together.
 
@@ -696,7 +698,7 @@ class TestAdvisoryContractRegressionPins:
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
         worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
-            worker, config, git_repo, dead_commit='DEADPHANTOM',
+            worker, config, git_repo, verifies, dead_commit='DEADPHANTOM',
         )
 
         _, item = _make_fake_item(
@@ -726,7 +728,7 @@ class TestAdvisoryContractRegressionPins:
         )
 
     async def test_mismatch_path_does_not_leak_the_host_lease(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """(c) NO LEASE LEAK — the trap any future enforcement must solve.
 
@@ -740,7 +742,7 @@ class TestAdvisoryContractRegressionPins:
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
         worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
-            worker, config, git_repo, dead_commit='DEADPHANTOM',
+            worker, config, git_repo, verifies, dead_commit='DEADPHANTOM',
         )
 
         _, item = _make_fake_item(
@@ -874,14 +876,17 @@ class TestReanchorDivergenceAtTheWorker:
         assert entry.verify_base_divergence is None
 
     async def test_a_reanchor_whose_tip_owner_vacated_before_dispatch_is_its_own_class(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         worker = _make_worker(git_ops)
         _, owner = _make_fake_item(
             't-owner', base_sha='M0', merge_commit='C-tip', config=config, git_repo=git_repo,
         )
         worker._inflight.append(
-            dataclasses.replace(_make_inflight_entry(owner), status=InflightStatus.REQUEUED),
+            dataclasses.replace(
+                _make_inflight_entry(owner, verify_task=verifies.pending()),
+                status=InflightStatus.REQUEUED,
+            ),
         )
         _, item = _make_fake_item(
             't-reanchored', base_sha='C-tip', merge_commit='C-r', config=config, git_repo=git_repo,
