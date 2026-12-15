@@ -768,7 +768,7 @@ def test_mirrored_orchestrator_facts_match_their_homes(tmp_path):
     lane = base / "_merge-abcdef12"
 
     assert hygiene.TASK_STORE_REL_PATH == TASKS_DB_REL_PATH
-    assert hygiene.WORKTREE_BASE_NAME == GitConfig().worktree_dir
+    assert GitConfig().worktree_dir == hygiene.WORKTREE_BASE_NAME
     assert verify_cancel.pgid_dir(base) == base / hygiene.PGID_DIR_NAME
     assert hygiene.worktree_record_path(pgid_file) == verify_cancel.worktree_path_file(pgid_file)
     assert hygiene.lane_lock_path(lane) == verify_cancel.lane_lock_path(lane)
