@@ -8,10 +8,12 @@ which records what that agent would see.  Edges are compared as
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 from _dispatch_base_scene import is_ancestor
+from _git_fault_shim import answer_git
 from _queued_work_launch_rig import AgentView, LaunchRig, SlotRun, build_launch_rig, pending
 from _stacked_repo import (
     add_worktree,
@@ -390,3 +392,60 @@ class TestRow44FaultsInARowPauseTheFeature:
 
         assert len(_paused_events(rig)) == 1
         assert len(_pause_escalations(rig)) == 1
+
+
+GONE_HOLDER_WORKTREE = 'review:12589:85156793da9f'
+
+
+class TestAHolderWorktreeThatIsGone:
+    """A built-on holder whose worktree directory is gone never blocks the dependent task.
+
+    The directory is removed without ``git worktree prune``, so git still
+    lists it, marked ``prunable``.
+    """
+
+    @staticmethod
+    def _remove_unpruned(rig: LaunchRig, task_id: str) -> None:
+        shutil.rmtree(rig.git_ops.worktree_base / task_id)
+
+    @pytest.mark.defect(GONE_HOLDER_WORKTREE)
+    async def test_a_holder_whose_merge_landed_and_was_cleaned_up_after_the_claim_abandons_as_not_sealed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        request = await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        assignment = await rig.claim(pending('N', 'f.py'))
+        assert assignment is not None and assignment.task_id == 'N'
+        self._remove_unpruned(rig, 'S')
+        await rig.answer(request, ok=True)
+
+        _assert_abandoned(rig, await rig.run_slot(assignment), 'N', 'not_sealed')
+
+        assert _paused_events(rig) == []
+
+    @pytest.mark.defect(GONE_HOLDER_WORKTREE)
+    async def test_a_sealed_holder_whose_worktree_was_removed_unpruned_is_built_on(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        s_tip = await rig.tip('S')
+        self._remove_unpruned(rig, 'S')
+
+        view = _seen((await rig.launch(pending('N', 'f.py'))).agent.view)
+
+        _, edges = await _base_and_edges(rig, 'N')
+        assert edges == {('S', LOCK, s_tip)}
+        assert is_ancestor(rig.repo, s_tip, view.head)
+
+    @pytest.mark.defect(GONE_HOLDER_WORKTREE)
+    async def test_a_holder_worktree_that_vanishes_after_the_listing_abandons_as_git_failed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        porcelain = await git(rig.repo, 'worktree', 'list', '--porcelain')
+        self._remove_unpruned(rig, 'S')
+        answer_git(monkeypatch, tmp_path / 'shim' / 'bin', 'worktree list --porcelain*', porcelain)
+
+        _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'git_failed')
