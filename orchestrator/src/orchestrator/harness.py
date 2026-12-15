@@ -12729,9 +12729,7 @@ class Harness:
         # derive from the merge-verify budget over every module the lane verifies
         # (task 9140, INV-16), and a worker running on fallback timing is the
         # silent misconfiguration the derivation exists to refuse.
-        timing = LaneTimingBudgets.derive(
-            self.config, [None, *self.config.module_configs_or_empty.values()],
-        )
+        timing = LaneTimingBudgets.for_registry(self.config)
 
         # Fail-CLOSED on an over-budget liveness verdict: refuse to start the merge
         # worker and propagate MergeLivenessConfigError to the caller.

@@ -55,7 +55,7 @@ from orchestrator.merge_lane.vouching_verdict import (
 from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
-from orchestrator.verify_budget import derive_lane_timing
+from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_timing
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -2932,6 +2932,11 @@ class LaneTimingBudgets:
         cls, config: OrchestratorConfig, covered: Sequence[ModuleConfig | None],
     ) -> LaneTimingBudgets:
         return cls(**derive_lane_timing(config, covered))
+
+    @classmethod
+    def for_registry(cls, config: OrchestratorConfig) -> LaneTimingBudgets:
+        """The budgets of the lane verifying the root and every registered module, as load_config checks them."""
+        return cls(**derive_registry_lane_timing(config))
 
 
 @functools.cache

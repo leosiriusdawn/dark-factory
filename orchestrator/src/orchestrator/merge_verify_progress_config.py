@@ -1,7 +1,7 @@
 """The ``merge_verify_progress`` config block: the margins the lane timing budgets add to the merge-verify budget."""
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class MergeVerifyProgressConfig(BaseModel):
@@ -9,6 +9,8 @@ class MergeVerifyProgressConfig(BaseModel):
 
     Restart-only: the merge worker derives its lane timing budgets once, at start.
     """
+
+    model_config = ConfigDict(frozen=True)
 
     no_progress_budget_secs: float | None = Field(
         default=None, gt=0,

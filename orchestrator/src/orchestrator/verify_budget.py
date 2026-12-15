@@ -155,6 +155,11 @@ def derive_lane_timing(
     return fields
 
 
+def derive_registry_lane_timing(config: OrchestratorConfig) -> LaneTimingFields:
+    """:func:`derive_lane_timing` over what the merge lane verifies: the root and every registered module."""
+    return derive_lane_timing(config, [None, *config.module_configs_or_empty.values()])
+
+
 def _orderings(
     fields: LaneTimingFields, *, pinned: bool, config: OrchestratorConfig,
 ) -> list[_Ordering]:
