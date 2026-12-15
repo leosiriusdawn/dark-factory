@@ -445,7 +445,9 @@ no reader to hand a ticket to:
   again. Departure: `cost-class-cadence` forgets a dropped key, this one or
   a dropped `failed` below, one filing interval after the drop. Its
   re-measured growth is a new finding, and the curator's refusal applied to
-  the old measurement.
+  the old measurement. So a row of the key that a later attempt offers
+  while the drop stands is "not yet filed", not dropped, and is carried
+  until the drop lapses.
 - `failed`: `server_restart` or `unknown_ticket` is resubmitted once, so a
   key is submitted at most twice. Any other reason is dropped. Departure:
   `unknown_ticket` is resubmitted at any resolve, not only when a second
