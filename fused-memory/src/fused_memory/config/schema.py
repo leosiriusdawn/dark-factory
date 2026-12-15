@@ -729,6 +729,25 @@ class QueueConfig(BaseModel):
     backend_read_timeout_seconds: float = Field(default=30.0)
     backend_write_timeout_seconds: float = Field(default=120.0)
     search_timeout_seconds: float = Field(default=15.0)
+    foreign_hold_poll_seconds: float = Field(
+        default=1.0,
+        gt=0,
+        description=(
+            'How long the durable-queue worker waits before re-checking a group '
+            "another process holds. Also the queue worker's host-wide wait at the "
+            'identity lock before it raises ForeignHoldDeferred and returns the '
+            'row to the queue. Restart-only.'
+        ),
+    )
+    foreign_hold_alarm_seconds: float = Field(
+        default=1800.0,
+        gt=0,
+        description=(
+            'A deferral older than this logs one queue_foreign_hold_alarm WARNING '
+            "naming the holder's pid and /proc state; state T means a stopped "
+            'holder. Restart-only.'
+        ),
+    )
     # A relative value is anchored at the checkout root at load
     # (config/checkout_anchor.py::anchor_at_checkout), never the process CWD (task 10210).
     data_dir: str = Field(default='./data/queue', validate_default=True)
