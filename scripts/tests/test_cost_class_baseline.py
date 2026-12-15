@@ -485,6 +485,15 @@ class TestRenderSummary:
         assert str(ccb.BASELINE_RELPATH) not in text
 
 
+class TestMarkdownTable:
+    def test_markdown_table_escapes_pipes_and_writes_a_separator_row(self):
+        assert ccb.markdown_table(['a', 'b|c'], [[1, 'x|y']]) == '\n'.join([
+            '| a | b\\|c |',
+            '| --- | --- |',
+            '| 1 | x\\|y |',
+        ])
+
+
 class TestRefusal:
     def test_an_archive_free_window_is_refused_naming_the_pattern(self, root, tmp_path):
         empty = tmp_path / 'empty'
