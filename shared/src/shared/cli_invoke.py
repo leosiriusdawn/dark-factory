@@ -4793,9 +4793,9 @@ async def run_cli_subprocess(
             # is the executor QUEUE DEPTH, not the read itself.  Two things bound
             # that.  (1) The direction is fail-SAFE: saturation DELAYS a kill and
             # can never manufacture a spurious one — the completion re-check
-            # after the two reads below closes the one window where a slow read
-            # could have turned a finished run into a reported timeout.  (2) It
-            # is observable rather than silent: every poll read is timed and
+            # after each in-loop read below closes the one window where a slow
+            # read could have turned a finished run into a reported timeout.  (2) It
+            # is observable rather than silent: every in-loop read is timed and
             # logged at warning past _WATCHDOG_SLOW_READ_WARN_SECS.  A dedicated
             # ThreadPoolExecutor for transcript reads was considered and NOT
             # adopted: a small private pool trades contention with unrelated
@@ -5202,10 +5202,10 @@ async def run_cli_subprocess(
     # All fail safe when the transcript can't be located (records None →
     # transcript_turns None, ended_awaiting_background False, model_id None,
     # agentic_turns None).
-    # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.  This is
-    # the largest of the four reads: it parses the FULL record list, and every
-    # successful run pays it.
-    # Site-specific cancellation note: unlike the other three this read sits
+    # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop, which is
+    # the one place that counts the reads.  This is the largest of them: it
+    # parses the FULL record list, and every successful run pays it.
+    # Site-specific cancellation note: unlike the others this read sits
     # OUTSIDE both try blocks, so a CancelledError here is NOT caught by the
     # `except asyncio.CancelledError:` handler above and propagates directly.
     # That is safe and needs no asyncio.shield: comm_task has already completed
