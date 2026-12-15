@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
 from orchestrator import verify, verify_plan
@@ -87,9 +89,9 @@ class TestResolveVerifyTimeout:
         assert resolve_verify_timeout(config, mc, is_cold=True, merge_cold=True) == 3000.0
 
     def test_merge_cold_has_no_default(self):
-        config = _make_config()
-        with pytest.raises(TypeError):
-            resolve_verify_timeout(config, None, is_cold=True)  # type: ignore[call-arg]
+        merge_cold = inspect.signature(resolve_verify_timeout).parameters['merge_cold']
+        assert merge_cold.kind is inspect.Parameter.KEYWORD_ONLY
+        assert merge_cold.default is inspect.Parameter.empty
 
 
 class TestMergeVerifyCommandBudgetSecs:

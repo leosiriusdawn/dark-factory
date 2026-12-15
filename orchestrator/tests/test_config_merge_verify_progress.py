@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ast
 import dataclasses
-import textwrap
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -25,13 +23,6 @@ from orchestrator.merge_lane.types import LaneTimingBudgets
 from orchestrator.verify_budget import LANE_BUDGETS_INVARIANT, LaneTimingConfigError
 
 _FIXTURE = Path(__file__).parent / 'fixtures' / 'lane_budget_below_timeout.yaml'
-_MERGE_LANE_SRC = Path(__file__).resolve().parents[1] / 'src' / 'orchestrator' / 'merge_lane'
-_RETIRED_TIMING_CONSTANTS = frozenset({
-    'INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS',
-    'INFLIGHT_VERIFY_PROGRESS_PROBE_SECS',
-    'RESOURCE_AUDIT_WORKTREE_GRACE_SECS',
-    'PERIODIC_REAP_MIN_AGE_SECS',
-})
 
 
 def _load(tmp_path: Path, block: dict[str, Any]) -> OrchestratorConfig:
@@ -208,55 +199,3 @@ class TestHarnessDerivesTimingAtWorkerStart:
         await harness._start_merge_worker()
         assert harness._merge_worker is not None
         assert harness._merge_worker.snapshot()['timing_budgets']['no_progress_budget_secs'] == 9600.0
-
-
-def _is_literal(node: ast.expr | None) -> bool:
-    if isinstance(node, ast.UnaryOp):
-        node = node.operand
-    return isinstance(node, ast.Constant)
-
-
-def _target_name(target: ast.expr) -> str | None:
-    if isinstance(target, ast.Name):
-        return target.id
-    if isinstance(target, ast.Attribute):
-        return target.attr
-    return None
-
-
-def literal_timing_constant_lines(source: str) -> list[int]:
-    """Lines assigning a literal to one of the retired lane timing constant names."""
-    hits: list[int] = []
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            targets = [node.target]
-        else:
-            continue
-        if _is_literal(node.value) and any(
-            _target_name(t) in _RETIRED_TIMING_CONSTANTS for t in targets
-        ):
-            hits.append(node.lineno)
-    return hits
-
-
-class TestNoLaneTimingConstantInTheMergeLane:
-    def test_the_guard_reports_a_seeded_module_and_class_constant(self) -> None:
-        seeded = textwrap.dedent("""\
-            INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS = 5400.0
-            class W:
-                PERIODIC_REAP_MIN_AGE_SECS: float = 21600.0
-            """)
-        assert literal_timing_constant_lines(seeded) == [1, 3]
-
-    @pytest.mark.medium
-    def test_no_merge_lane_module_sets_a_lane_timing_budget_as_a_constant(self) -> None:
-        sources = sorted(_MERGE_LANE_SRC.rglob('*.py'))
-        assert sources
-        hits = [
-            f'{path.relative_to(_MERGE_LANE_SRC)}:{line}'
-            for path in sources
-            for line in literal_timing_constant_lines(path.read_text())
-        ]
-        assert hits == [], f'{LANE_BUDGETS_INVARIANT}: lane timing budgets set as constants at {hits}'

@@ -1127,8 +1127,9 @@ class TestDeadInflightVerifyAborts:
         lease = HostLease(name='local', runner=fake_local, is_local=True)
         worker._request_ledger.on_dequeue(req, now=1_000_000.0)
 
-        result = await asyncio.wait_for(
-            worker.verify_dispatch.run_inflight_verify(item, lease), timeout=15.0,
+        result = await wait_responsive(
+            worker.verify_dispatch.run_inflight_verify(item, lease),
+            label='no-progress abort at the lane timing budget',
         )
 
         assert result.status == InflightStatus.REQUEUED

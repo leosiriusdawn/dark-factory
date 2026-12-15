@@ -664,7 +664,7 @@ call it, the latter outside any non-fatal try.
 The fixture `orchestrator/tests/fixtures/lane_budget_below_timeout.yaml`
 fails `load_config` while the same pin under a lower governing timeout
 loads, and an AST guard in
-`orchestrator/tests/test_config_merge_verify_progress.py` fails on a literal
+`orchestrator/tests/test_lane_timing_constant_guard.py` fails on a literal
 assignment to any retired budget name under `merge_lane/`, with a seeded
 negative proving it fires (INV-10).
 
