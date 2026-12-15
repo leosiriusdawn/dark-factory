@@ -1516,7 +1516,10 @@ usage_cap:
 # Leo 2026-12-15: MCP_TIMEOUT is the Claude CLI's MCP connect limit (ms) for the
 # roles that start a per-session plan-tools or verdict-tools server. The built-in
 # 30 s was missed under CPU load. Keep it well below timeouts.startup_grace_secs.
-# Restart tier.
+# Restart tier. `judge` and `merger` are left on the built-in 30 s for now: six
+# tests in orchestrator/tests/test_workflow_e2e.py (TestBuildAgentEnv*) read this
+# file and assert those two roles get no env at all. Task 14082's code default
+# covers them.
 role_env_overrides:
   reviewer_comprehensive:
     CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
@@ -1531,10 +1534,6 @@ role_env_overrides:
     CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
     MCP_TIMEOUT: "90000"
   implementer:
-    MCP_TIMEOUT: "90000"
-  judge:
-    MCP_TIMEOUT: "90000"
-  merger:
     MCP_TIMEOUT: "90000"
 
 # Project root (absolute path)
