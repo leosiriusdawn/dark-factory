@@ -77,5 +77,5 @@ class RequeueCause(StrEnum):
         return self not in NOT_A_DISPATCH_ATTEMPT
 
 
-#: Requeues that were not an attempt at the task: they count toward neither the cap nor the no-progress alert.
+#: Requeues that were not an attempt at the task: they do not feed the no-progress alert; Scheduler.note_uncounted_requeue is their backstop.
 NOT_A_DISPATCH_ATTEMPT: frozenset[RequeueCause] = frozenset({RequeueCause.QUEUED_WORK_START_ABANDONED})

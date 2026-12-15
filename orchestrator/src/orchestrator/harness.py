@@ -11900,8 +11900,9 @@ class Harness:
 
         # Task 3068 — zero-progress backstop.  Placed here, after the _run_id
         # guard (whose established role as a test no-op hook is preserved) and
-        # BEFORE the outcome branch below, so EVERY outcome flows through the
-        # tracker: requeues accumulate, DONE/BLOCKED reset.
+        # BEFORE the outcome branch below: requeues accumulate, DONE/BLOCKED
+        # reset.  A requeue whose cause was not a dispatch attempt skips the
+        # tracker (orchestrator/src/orchestrator/requeue_cause.py::NOT_A_DISPATCH_ATTEMPT).
         #
         # Deliberately independent of report.counts_against_requeue_cap: if you
         # are editing the cap logic below, see
