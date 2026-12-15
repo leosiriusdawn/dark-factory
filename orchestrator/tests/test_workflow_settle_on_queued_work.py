@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from _dispatch_base_scene import is_ancestor
+from _orch_helpers import wait_responsive
 from _queued_work_rig import pending
 from _queued_work_settle_rig import (
     PAUSED_REPLAY_BRIEF,
@@ -56,9 +57,6 @@ from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
-#: The real-time bound on a whole boundary-scene slot; generous so a loaded host does not expire it.
-_SLOT_TIMEOUT = 60.0
-
 
 def _requests_of(scene: BoundaryScene, task_id: str) -> list:
     return [request for request in scene.requests if request.task_id == task_id]
@@ -72,7 +70,7 @@ class TestAnOrdinaryTask:
             scene.agents.work['O'] = {'o.py': 'o\n'}
             main_before = await scene.main()
 
-            report = await asyncio.wait_for(scene.start(pending('O', 'o.py')), _SLOT_TIMEOUT)
+            report = await wait_responsive(scene.start(pending('O', 'o.py')), label="O's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert 'o.py' in await scene.git_ops.get_changed_files(main_before, await scene.main())
@@ -130,7 +128,7 @@ class TestRows17And39AWaitThenAReplayOntoMain:
             verifies_before_landing = scene.verify.count('N')
 
             s_outcome = await scene.land(s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert s_outcome.status == 'done', s_outcome
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
@@ -192,7 +190,7 @@ class TestRow29AGatingEscalationAtMergeEntry:
                 lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot,
             )
             await scene.land(s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
 
@@ -229,7 +227,7 @@ class TestRow18TheWorkLandedChanged:
             verifies = scene.verify.count('N')
 
             await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert scene.verify.count('N') == verifies + 1
@@ -252,7 +250,7 @@ class TestRow22TheWorkBuiltOnWasCancelled:
             verifies = scene.verify.count('N')
 
             scene.end('S')
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert scene.verify.count('N') == verifies + 1
@@ -282,7 +280,7 @@ class TestRow42OneCancelledOneQueued:
             )
             assert _requests_of(scene, 'N') == []
             await scene.land(s2_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert await _on_main(scene, 'f.py') == _text(l10='n')
@@ -306,7 +304,7 @@ class TestRow23ADependencyDropsOut:
             record = await ledger_of(scene.git_ops).read('task/N')
 
             scene.end('P')
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.REQUEUED, report
             assert report.counts_against_requeue_cap is False
@@ -337,7 +335,7 @@ class TestABlockedSettle:
             record = await ledger_of(scene.git_ops).read('task/N')
 
             await scene.land_changed('S', {'f.py': _text(l1='s', l10='x')}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
             filed = [esc for esc in scene.escalations.get_by_task('N') if 'f.py' in f'{esc.summary} {esc.detail}']
@@ -361,7 +359,7 @@ class TestABlockedSettle:
             record = await ledger_of(scene.git_ops).read('task/N')
 
             await scene.land_changed('S', {'f.py': _text(l1='s', l10='x')}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.REQUEUED, report
             n_writes = [write.status for write in scene.launch.status_writes if write.task_id == 'N']
@@ -441,7 +439,7 @@ class TestRow28TheWayBackToTheDebugLoop:
             )
             assert _requests_of(scene, 'N') == []
             await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's again\n'}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert at_debugger.states == [AttemptState.WORKING]
@@ -467,7 +465,7 @@ class TestRow28TheWayBackToTheDebugLoop:
             stamped = _first_enqueue_times(scene, 'N')
 
             await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert at_debugger.states == [AttemptState.WORKING]
@@ -491,7 +489,7 @@ class TestRow28TheWayBackToTheDebugLoop:
             await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
 
             await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
             assert 'debugger' in scene.agents.roles('N')
@@ -521,7 +519,7 @@ class TestRows26And27TheMergeConflictAgentAtTheSettle:
             verifies = scene.verify.count('N')
 
             await scene.land_changed('S', {'f.py': _text(l1='s', l10='x')}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             [merger] = _merger_calls(scene, 'N')
@@ -550,7 +548,7 @@ class TestRows26And27TheMergeConflictAgentAtTheSettle:
             record = await ledger_of(scene.git_ops).read('task/N')
 
             await scene.land_changed('S', {'f.py': _text(l1='s', l10='x')}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
             [merger] = _merger_calls(scene, 'N')
@@ -658,7 +656,7 @@ class TestRow32TheBackstop:
             assert scene.escalations.get_by_task('N') == []
 
             await scene.land_changed('S', {'f.py': 's\n'}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert scene.escalations.get_by_task('N') == []
@@ -677,7 +675,7 @@ class TestRow32TheBackstop:
             scene.agents.work['N'] = {'f.py': 's\nn\n'}
             _write_record_late(scene, monkeypatch, 'N', drop_edges=True)
 
-            report = await asyncio.wait_for(scene.start(pending('N', 'f.py')), _SLOT_TIMEOUT)
+            report = await wait_responsive(scene.start(pending('N', 'f.py')), label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
             filed = scene.escalations.get_by_task('N')
@@ -718,7 +716,7 @@ class TestNoWholeBranchRebaseWhileARecordIsPresent:
             assert at_architect[0][1], 'N was built on queued work'
             await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
             await scene.land_changed('S', {'f.py': 's\n'}, s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert await _on_main(scene, 'f.py') == 's\nn\n'
 
@@ -732,7 +730,7 @@ class TestNoWholeBranchRebaseWhileARecordIsPresent:
             late = _write_record_late(scene, monkeypatch, 'N')
             scene.answers['N'] = [conflict_answer('f.py conflicts with main')]
 
-            report = await asyncio.wait_for(scene.start(pending('N', 'f.py')), _SLOT_TIMEOUT)
+            report = await wait_responsive(scene.start(pending('N', 'f.py')), label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
             [merger] = _merger_calls(scene, 'N')
@@ -795,8 +793,8 @@ class TestRow30AChain:
             )
             assert _requests_of(scene, 'M') == []
             scene.lane_verifier.held['N'].set()
-            n_report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
-            m_report = await asyncio.wait_for(m_slot, _SLOT_TIMEOUT)
+            n_report = await wait_responsive(n_slot, label="N's slot ends")
+            m_report = await wait_responsive(m_slot, label="M's slot ends")
 
             assert n_report is not None and n_report.outcome == WorkflowOutcome.DONE, n_report
             assert m_report is not None and m_report.outcome == WorkflowOutcome.DONE, m_report
@@ -867,7 +865,7 @@ class TestAnUnreadableEntryAtMergeEntry:
             )
             assert _requests_of(scene, 'N') == []
             await scene.land(s_request)
-            report = await asyncio.wait_for(n_slot, _SLOT_TIMEOUT)
+            report = await wait_responsive(n_slot, label="N's slot ends")
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
             assert await _on_main(scene, 'f.py') == 's\nn\n'

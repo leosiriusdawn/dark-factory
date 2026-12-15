@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 from _poll_responsive import poll_responsive
 from _queued_work_settle_rig import (
     N_BRANCH,
@@ -297,8 +298,6 @@ class TestUnknown:
 
 
 _POLL = 300.0
-#: The real-time bound on a settle that runs real git subprocesses; generous so a loaded host does not expire it.
-_SETTLE_TIMEOUT = 120.0
 
 
 @dataclass
@@ -356,7 +355,7 @@ class Settling:
             await self.task
 
 
-async def _until(condition: Callable[[], bool], *, within_secs: float = _SETTLE_TIMEOUT) -> None:
+async def _until(condition: Callable[[], bool], *, within_secs: float = MERGE_RESULT_TIMEOUT) -> None:
     """Real time, not loop turns: each round of the settle runs real git subprocesses."""
     await poll_responsive(condition, timeout=within_secs, label='the settle reaches the expected point')
 
@@ -436,7 +435,7 @@ class TestTheWait:
         await scene.land_as_built_on('S')
         scene.end('S')
         assert settling.task is not None
-        await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT)
+        await wait_responsive(settling.task, label='the settle returns its verdict')
 
         assert scene.clock.now == 1000.0
         assert settling.wait.timeouts == [_POLL]
@@ -477,7 +476,7 @@ async def _settle_to_the_end(scene: SettleScene, *, verify: list[bool] | None = 
     settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify(list(verify or [])))
     await settling.start()
     assert settling.task is not None
-    return await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT), settling
+    return await wait_responsive(settling.task, label='the settle returns its verdict'), settling
 
 
 def _settled_rows(scene: SettleScene) -> list[dict]:
@@ -636,7 +635,7 @@ class TestTheRestack:
         await scene.land_as_built_on('S')
         scene.end('S')
         assert settling.task is not None
-        verdict = await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT)
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
 
         assert isinstance(verdict, Settled)
         assert verdict.restacks == 1
@@ -764,7 +763,7 @@ class TestADependencyThatDropsOut:
 
         scene.end('P')
         assert settling.task is not None
-        verdict = await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT)
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
 
         assert verdict == Returned(BaseEdge('P', p_tip, BaseEdgeKind.DEPENDENCY))
         assert _returned_rows(scene) == [{'dependency': 'P', 'tip': p_tip}]
@@ -804,7 +803,7 @@ async def _settle_with(scene: SettleScene, merger: ScriptedMerger, *, verify: li
     settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify(list(verify or [])), merger=merger)
     await settling.start()
     assert settling.task is not None
-    return await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT), settling
+    return await wait_responsive(settling.task, label='the settle returns its verdict'), settling
 
 
 class TestThePausedReplay:
@@ -936,7 +935,7 @@ class TestTheWaitAlarm:
             await scene.land_as_built_on(task_id)
             scene.end(task_id)
         assert settling.task is not None
-        verdict = await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT)
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
 
         assert isinstance(verdict, Settled)
         assert _alarms(scene) == []
@@ -1100,7 +1099,7 @@ class TestAnUnreadableEntry:
         await scene.land_as_built_on('S')
         await settling.wait.elapse()
         assert settling.task is not None
-        verdict = await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT)
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
 
         assert isinstance(verdict, Settled)
         assert [(answer.edge.task, answer.state) for answer in verdict.edges] == [('S', EdgeState.LANDED_AS_BUILT_ON)]
@@ -1121,7 +1120,7 @@ class TestAnUnreadableEntry:
         ledger_run.down = False
         await settling.wait.elapse()
         assert settling.task is not None
-        verdict = await asyncio.wait_for(settling.task, timeout=_SETTLE_TIMEOUT)
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
 
         assert isinstance(verdict, queued_work_settle.NotStacked), verdict
         assert await scene.tip(N) == n_tip
