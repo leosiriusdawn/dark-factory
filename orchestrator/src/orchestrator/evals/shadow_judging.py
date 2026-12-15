@@ -6,21 +6,75 @@ Every parameter is pre-registered in plans/live-shadow-eval-prd.md
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING
 
+from shared.cli_invoke import CliRunner, run_cli_subprocess
+
+from orchestrator.agents.code_quality import guidance
+from orchestrator.evals import configs
+from orchestrator.evals.judge import (
+    ClaudeJudge,
+    CodexJudge,
+    Invoke,
+    JudgeBrief,
+    PairwiseCase,
+    PairwiseJudge,
+    pairwise_prompt,
+    strip_metadata,
+)
+from orchestrator.evals.measurement import Unmeasured
+from orchestrator.evals.metrics import EvalMetrics
+from orchestrator.evals.results import ResultLoadError, load_result
 from orchestrator.evals.shadow_cell import cell_diff_path, cell_kept_fixture_path
+from orchestrator.evals.shadow_judge_records import (
+    JudgementLoadError,
+    JudgeName,
+    PairJudgement,
+    SeatJudgement,
+    SeatVerdict,
+    UnreadableArm,
+    candidate_first,
+    judgements_path,
+    load_judgement,
+    save_judgement,
+    swap_sampled,
+)
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
+from orchestrator.shadow_scoring import CellVerdict, implementer_verdict
 from orchestrator.shadow_types import ShadowCellState, ShadowShape
 
+if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
 __all__ = [
+    'JUDGE_BUDGET_USD',
+    'JUDGE_EFFORT',
+    'OPUS_JUDGE_MODEL',
+    'JudgingDeps',
     'JudgingPair',
     'JudgingPopulation',
+    'JudgingRun',
     'JudgingSkip',
     'SkippedArm',
+    'blinded_case',
     'judging_population',
+    'judging_seats',
+    'redacted_names',
+    'run_judging',
+    'shadow_brief',
 ]
+
+# The two seats, pre-registered in the PRD section named in the module docstring.
+OPUS_JUDGE_MODEL = 'opus'
+JUDGE_EFFORT = 'xhigh'
+JUDGE_BUDGET_USD = 5.0
 
 _FINISHED = frozenset({ShadowCellState.AWAITING_REFERENCE, ShadowCellState.SETTLED, ShadowCellState.EXPIRED})
 """Runs that finished; a cap-excluded or failed run did not, and its pass or fail is undecided."""
@@ -130,3 +184,193 @@ def _require_same_base(candidate: ShadowCell, control: ShadowCell) -> None:
             f'{control.cell_id!r} disagree on base_sha ({candidate.base_sha!r} vs {control.base_sha!r}), '
             f'so their diffs are not from the same tree'
         )
+
+
+def judging_seats(
+    *, usage_gate: UsageGate | None = None, invoke: Invoke | None = None,
+    cli_runner: CliRunner = run_cli_subprocess,
+) -> Mapping[JudgeName, PairwiseJudge]:
+    """The two judges: opus at xhigh on claude, and gpt-6.2-sol at xhigh on codex under the ChatGPT login."""
+    return MappingProxyType({
+        JudgeName.OPUS: ClaudeJudge(
+            model=OPUS_JUDGE_MODEL, effort=JUDGE_EFFORT, max_budget_usd=JUDGE_BUDGET_USD,
+            invoke=invoke, usage_gate=usage_gate,
+        ),
+        JudgeName.SOL: CodexJudge(
+            model=configs.CODEX_SOL_MODEL, effort=JUDGE_EFFORT, max_budget_usd=JUDGE_BUDGET_USD,
+            invoke=invoke, usage_gate=usage_gate, cli_runner=cli_runner,
+        ),
+    })
+
+
+_SHADOW_SYSTEM_PROMPT = """\
+You compare two changes made for the same software task, from the same plan,
+on the same starting tree. You are not told who or what made either change.
+Judge which change better does the task, against the definition of code
+quality below, and cite by name the heuristics you rely on. Judge only what
+you are shown. Reply with only the JSON object you are asked for.
+"""
+
+_SHADOW_CRITERIA = (
+    'Which change better does the task, judged against the code-quality definition in your instructions? '
+    'Name the winner (A, B, or tie when neither is better), your confidence from 0 to 1, and your reasons, '
+    'citing the heuristics by name.'
+)
+
+
+def shadow_brief() -> JudgeBrief:
+    """The side-by-side brief, its system prompt carrying the normative code-quality doc as rendered now."""
+    return JudgeBrief(system_prompt=f'{_SHADOW_SYSTEM_PROMPT}\n{guidance()}', criteria=_SHADOW_CRITERIA)
+
+
+def redacted_names(pair: JudgingPair) -> tuple[str, ...]:
+    """Every name that could identify an arm: both cells' own, and every registered config's name and model."""
+    names = [
+        name
+        for cell in (pair.candidate_cell, pair.control_cell)
+        for name in (cell.candidate, cell.configured_model, cell.served_model)
+        if name
+    ]
+    for config in configs.registered_configs():
+        names.extend((config.name, config.model))
+    return tuple(dict.fromkeys(name for name in names if name and name.strip()))
+
+
+def blinded_case(pair: JudgingPair) -> PairwiseCase:
+    """The pair as the judge sees it: the control's kept task text and plan, the candidate's diff as A."""
+    fixture = json.loads(cell_kept_fixture_path(_result_path(pair.control_cell)).read_text(encoding='utf-8'))
+    definition = fixture['task_definition']
+    plan = fixture.get('plan')
+    names = redacted_names(pair)
+
+    def blind(text: str) -> str:
+        return strip_metadata(text, names=names)
+
+    description = str(definition['description'])
+    details = str(definition.get('details') or '')
+    return PairwiseCase(
+        task_name=blind(str(definition['title'])),
+        task_description=blind(f'{description}\n\nDetails:\n{details}' if details.strip() else description),
+        diff_a=blind(cell_diff_path(_result_path(pair.candidate_cell)).read_text(encoding='utf-8')),
+        diff_b=blind(cell_diff_path(_result_path(pair.control_cell)).read_text(encoding='utf-8')),
+        plan=None if not plan else blind(json.dumps({k: v for k, v in plan.items() if k != 'task_id'}, indent=2)),
+    )
+
+
+def _result_path(cell: ShadowCell) -> Path:
+    if cell.result_path is None:
+        raise ValueError(f'cell {cell.cell_id!r} has no result_path, so it has no kept artifacts')
+    return cell.result_path
+
+
+@dataclass(frozen=True)
+class JudgingDeps:
+    seats: Mapping[JudgeName, PairwiseJudge]
+
+
+@dataclass(frozen=True)
+class JudgingRun:
+    """What a run did: records written, complete records left alone, pairs it could not judge, cells skipped."""
+
+    judged: tuple[Path, ...]
+    kept: tuple[Path, ...]
+    unreadable: tuple[UnreadableArm, ...]
+    skipped: tuple[SkippedArm, ...]
+
+
+async def run_judging(population: JudgingPopulation, deps: JudgingDeps, *, force: bool = False) -> JudgingRun:
+    """Judge every pair of *population* by both seats, saving each record beside the candidate's result.
+
+    A complete record naming the same control cell is kept unless *force*.
+    Otherwise its measured verdicts and swap checks are kept (unless
+    *force*) and only the rest are asked for. A pair whose result or kept
+    inputs cannot be read is reported and never judged.
+    """
+    brief = shadow_brief()
+    judged: list[Path] = []
+    kept: list[Path] = []
+    unreadable: list[UnreadableArm] = []
+    for pair in population.pairs:
+        path = judgements_path(_result_path(pair.candidate_cell))
+        stored = None if force else _stored_for(pair)
+        if stored is not None and stored.complete:
+            kept.append(path)
+            continue
+        try:
+            verdicts = (_cell_verdict(pair.candidate_cell), _cell_verdict(pair.control_cell))
+            case = blinded_case(pair)
+        except (ResultLoadError, OSError, ValueError, KeyError, TypeError) as e:
+            cell = pair.candidate_cell
+            unreadable.append(UnreadableArm(cell.cell_id, cell.task_id, path, f'{type(e).__name__}: {e}'))
+            continue
+        seats = [
+            await _judge_seat(judge, deps.seats[judge], pair, case, brief, None if stored is None else stored.seat(judge))
+            for judge in JudgeName
+        ]
+        save_judgement(_record(pair, verdicts, tuple(seats)), _result_path(pair.candidate_cell))
+        judged.append(path)
+    return JudgingRun(tuple(judged), tuple(kept), tuple(unreadable), population.skipped)
+
+
+def _stored_for(pair: JudgingPair) -> PairJudgement | None:
+    """The pair's stored record, None when absent, unreadable or naming another control cell."""
+    try:
+        stored = load_judgement(_result_path(pair.candidate_cell))
+    except JudgementLoadError:
+        return None
+    if stored is None or stored.control_cell_id != pair.control_cell.cell_id:
+        return None
+    return stored
+
+
+def _cell_verdict(cell: ShadowCell) -> CellVerdict:
+    return implementer_verdict(EvalMetrics.from_dict(load_result(_result_path(cell)).metrics))
+
+
+async def _judge_seat(
+    judge: JudgeName, seat: PairwiseJudge, pair: JudgingPair, case: PairwiseCase, brief: JudgeBrief,
+    previous: SeatJudgement | None,
+) -> SeatJudgement:
+    """*judge*'s verdict, and its swap check on a sampled pair, keeping whatever *previous* measured."""
+    cell = pair.candidate_cell
+    first = candidate_first(cell.task_id, cell.candidate, judge)
+    label = f'Side-by-side judge {judge.value}, task {cell.task_id}, cell {cell.cell_id}'
+    verdict = previous.verdict if previous is not None and previous.verdict.measured else None
+    if verdict is None:
+        verdict = await _ask(seat, case, brief, candidate_first=first, label=label)
+    swap_check = None
+    if swap_sampled(cell.task_id, cell.candidate):
+        earlier = None if previous is None else previous.swap_check
+        swap_check = earlier if earlier is not None and earlier.measured else await _ask(
+            seat, case, brief, candidate_first=not first, label=f'{label}, swapped',
+        )
+    return SeatJudgement(judge, verdict, swap_check=swap_check)
+
+
+async def _ask(
+    seat: PairwiseJudge, case: PairwiseCase, brief: JudgeBrief, *, candidate_first: bool, label: str,
+) -> SeatVerdict:
+    shown = case if candidate_first else case.swapped()
+    outcome = await seat.answer(pairwise_prompt(shown, brief), brief.system_prompt, label=label)
+    if isinstance(outcome, Unmeasured):
+        return SeatVerdict.from_unmeasured(outcome, candidate_first=candidate_first)
+    return SeatVerdict.from_answer(outcome.value, candidate_first=candidate_first, cost_usd=outcome.cost_usd)
+
+
+def _record(
+    pair: JudgingPair, verdicts: tuple[CellVerdict, CellVerdict], seats: tuple[SeatJudgement, ...],
+) -> PairJudgement:
+    candidate, control = pair.candidate_cell, pair.control_cell
+    return PairJudgement(
+        project_id=candidate.project_id, task_id=candidate.task_id,
+        candidate_cell_id=candidate.cell_id, control_cell_id=control.cell_id,
+        candidate=candidate.candidate, control=control.candidate,
+        candidate_tip=_tip(candidate), control_tip=_tip(control),
+        candidate_verdict=verdicts[0], control_verdict=verdicts[1], seats=seats,
+    )
+
+
+def _tip(cell: ShadowCell) -> str:
+    if cell.tip_sha is None:
+        raise ValueError(f'cell {cell.cell_id!r} has no kept tip, so it cannot be judged')
+    return cell.tip_sha

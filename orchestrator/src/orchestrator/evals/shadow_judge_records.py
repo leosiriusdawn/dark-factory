@@ -32,6 +32,7 @@ __all__ = [
     'SeatVerdict',
     'Side',
     'SwapOutcome',
+    'UnreadableArm',
     'candidate_first',
     'judgements_path',
     'load_judgement',
@@ -288,6 +289,16 @@ class PairJudgement:
             control_verdict=CellVerdict(data['control_verdict']),
             seats=tuple(SeatJudgement.from_dict(seat) for seat in data['seats']),
         )
+
+
+@dataclass(frozen=True)
+class UnreadableArm:
+    """A candidate cell whose pair could not be judged or whose record could not be read, and why."""
+
+    cell_id: str
+    task_id: str
+    path: Path
+    detail: str
 
 
 def judgements_path(result_path: Path) -> Path:
