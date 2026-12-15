@@ -106,8 +106,10 @@ async def _all_or_cancel_siblings(*coros: Coroutine[object, object, str]) -> lis
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
         for task in tasks:
-            if task.done() and not task.cancelled() and task.exception() is not None:
-                raise task.exception()  # type: ignore[misc]
+            if task.done() and not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
         return [task.result() for task in tasks]
     finally:
         pending = [t for t in tasks if not t.done()]
