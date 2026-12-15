@@ -40,6 +40,7 @@ from orchestrator.branch_stack import (
     StackRecordState,
     restack_own_delta,
 )
+from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
 from orchestrator.landed_question import (
     BuiltOnStart,
@@ -67,6 +68,7 @@ __all__ = [
     'Blocked',
     'QueuedWorkSettle',
     'Requeued',
+    'Returned',
     'SettleVerdict',
     'Settled',
     'VerifyRed',
@@ -410,13 +412,31 @@ class Requeued:
     detail: str
 
 
-SettleVerdict = Settled | VerifyRed | Blocked | Requeued
+@dataclass(frozen=True)
+class Returned:
+    """A dependency *edge* dropped out: the task returns to pending, a requeue that does not count, its work and record kept."""
+
+    edge: BaseEdge
+
+
+SettleVerdict = Settled | VerifyRed | Blocked | Requeued | Returned
 
 
 #: The answers that let the task wait sealed: every edge live and in order.
 _IN_ORDER = frozenset({EdgeState.LIVE_IN_ORDER})
 #: The answers of an attempt that has not ended.
 _LIVE = frozenset({EdgeState.LIVE_WORKING, EdgeState.LIVE_IN_ORDER, EdgeState.LIVE_RESUBMITTED})
+
+
+def _dropped_dependency(answers: tuple[EdgeAnswer, ...]) -> EdgeAnswer | None:
+    """A dependency edge that dropped out outranks every other answer."""
+    return next(
+        (
+            answer for answer in answers
+            if answer.state is EdgeState.DROPPED_OUT and answer.edge.kind is BaseEdgeKind.DEPENDENCY
+        ),
+        None,
+    )
 
 
 def _needs_restack(answers: tuple[EdgeAnswer, ...]) -> bool:
@@ -511,6 +531,9 @@ class QueuedWorkSettle:
         while True:
             moment = self._register.moment
             answers = await self._ask(built_at)
+            dropped_dependency = _dropped_dependency(answers)
+            if dropped_dependency is not None:
+                return self._return(dropped_dependency)
             if not any(answer.state in _WAITING for answer in answers):
                 return await self._onto_main(attempt, answers)
             if _needs_restack(answers):
@@ -574,6 +597,16 @@ class QueuedWorkSettle:
         if not await self._verify():
             return VerifyRed(after_restack=True)
         return built_at
+
+    def _return(self, answer: EdgeAnswer) -> Returned:
+        """A dependency dropped out: back to pending with the branch and record untouched (PRD 5.6 step 2, row 23)."""
+        edge = answer.edge
+        self._events.emit(
+            EventType.early_start_returned, task_id=self._task_id, data={'dependency': edge.task, 'tip': edge.tip},
+        )
+        self._scheduler.note_uncounted_requeue(self._task_id)
+        logger.info('Task %s: its dependency %s dropped out; it returns to pending', self._task_id, edge.task)
+        return Returned(edge)
 
     def _requeue(self, detail: str) -> Requeued:
         """The task returns to pending with its work and record, a requeue that does not count (noted toward the storm escape)."""
