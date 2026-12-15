@@ -68,7 +68,7 @@ class Instrument(StrEnum):
     @property
     def drops_lapse(self) -> bool:
         """Whether a dropped key is forgotten once a filing interval has passed since the drop, so a later
-        measurement may file it."""
+        measurement may file it; until then a row an earlier attempt dropped is not yet filed, not settled."""
         return _INSTRUMENT_FACTS[self].drops_lapse
 
     @property
@@ -620,23 +620,22 @@ async def file_rows(
     keyed = _checked(rows, cap, since_last_filing_hours, run)
     with _sole_attempt(run):
         record = read_run_record(run.project_root, run.instrument)
-        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
-        if run.instrument.drops_lapse:
-            record = _without_lapsed_drops(record, window)
+        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap, run.instrument.drops_lapse)
+        record = _without_lapsed_drops(record, window)
         async with open_mcp_client() as client:
             server = _TaskServer.for_run(client, base_url, run)
             lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
             if lookup.failure is None:
                 filed, record = await _file(server, keyed, record, lookup.found, window, run)
             else:
-                filed = _unanswered(keyed, record, lookup.failure)
+                filed = _unanswered(keyed, record, lookup.failure, window)
         _write_record(run, replace(record, last_attempt=_attempt_record(run, filed, lookup.calls, window)))
     return filed
 
 
 def _without_lapsed_drops(record: RunRecord, window: _Window) -> RunRecord:
-    """*record* without the keys dropped a whole filing interval ago, which a later measurement may file again."""
-    kept = {key: entry for key, entry in record.dropped.items() if not window.a_full_interval_has_passed_since(entry.at)}
+    """*record* without the keys whose drop has lapsed, which a later measurement may file again."""
+    kept = {key: entry for key, entry in record.dropped.items() if not window.drop_has_lapsed(entry)}
     return replace(record, dropped=kept)
 
 
@@ -682,7 +681,8 @@ async def _file(
     if refiles_done:
         ledger.forget_filed_as_done(found)
     standing = {
-        key: _standing(key, row, _keeper(found.get(key, ()), refiles_done), ledger) for key, row in keyed.items()
+        key: _standing(key, row, _keeper(found.get(key, ()), refiles_done), ledger, window)
+        for key, row in keyed.items()
     }
     selected = window.select([key for key, outcome in standing.items() if outcome is None], keyed)
     submissions = {key: _submission(keyed[key], key, run, _superseded(found.get(key, ()))) for key in selected}
@@ -917,11 +917,11 @@ def _superseded(carriers: Sequence[_Carrier]) -> str | None:
     return done[-1] if done else None
 
 
-def _unanswered(keyed: Mapping[str, DefectRow], record: RunRecord, failure: str) -> Filed:
+def _unanswered(keyed: Mapping[str, DefectRow], record: RunRecord, failure: str, window: _Window) -> Filed:
     """What the record alone says of each row, when the task server did not answer the lookup."""
     ledger = _Ledger(dict(record.tickets), dict(record.dropped))
     outcomes = tuple(
-        _standing(key, row, None, ledger) or RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
+        _standing(key, row, None, ledger, window) or RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
         for key, row in keyed.items()
     )
     return Filed(outcomes, server_answered=False, lookup_failure=failure, submitted=0)
@@ -978,7 +978,9 @@ class _Ledger:
         return RunRecord(last_filing_at, last_attempt, dict(self.tickets), dict(self.dropped))
 
 
-def _standing(key: str, row: DefectRow, keeper: str | None, ledger: _Ledger) -> RowOutcome | None:
+def _standing(
+    key: str, row: DefectRow, keeper: str | None, ledger: _Ledger, window: _Window,
+) -> RowOutcome | None:
     """The row's outcome before any submission, or None when it may be filed; *keeper* is the task keying it."""
     if keeper is not None:
         return RowOutcome(row, key, FilingState.ALREADY_KEYED, task_id=keeper)
@@ -987,7 +989,7 @@ def _standing(key: str, row: DefectRow, keeper: str | None, ledger: _Ledger) -> 
         return settled.outcome(row, key)
     dropped = ledger.dropped.get(key)
     if dropped is not None:
-        return RowOutcome(row, key, FilingState.DROPPED, ticket=dropped.ticket, reason=dropped.reason)
+        return _under_drop(row, key, dropped, settled, window)
     entry = ledger.tickets.get(key)
     if entry is not None and entry.ticket is not None:
         reason = settled.reason if settled is not None else None
@@ -997,12 +999,30 @@ def _standing(key: str, row: DefectRow, keeper: str | None, ledger: _Ledger) -> 
     return None
 
 
+def _under_drop(
+    row: DefectRow, key: str, drop: DroppedEntry, settled: _Settlement | None, window: _Window,
+) -> RowOutcome:
+    """DROPPED when the drop is final or this attempt recorded it. A lapsing drop an earlier attempt recorded
+    leaves the row not yet filed, since the curator dropped an earlier measurement: it waits for the lapse."""
+    lapses_at = window.drop_lapses_at(drop)
+    if lapses_at is None or (settled is not None and settled.state is FilingState.DROPPED):
+        return RowOutcome(row, key, FilingState.DROPPED, ticket=drop.ticket, reason=drop.reason)
+    return RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=(
+        f'ticket {drop.ticket} was {drop.status} ({drop.reason}) at {_iso(drop.at)}; '
+        f'the key may be filed again from {_iso(lapses_at)}'
+    ))
+
+
 @dataclass(frozen=True)
 class _Window:
+    """One attempt's filing limits: at most *cap* submissions per filing interval, and, when *drops_lapse*, a
+    dropped key held back for one interval after its drop."""
+
     last_filing_at: datetime | None
     at: datetime
     since_last_filing_hours: float
     cap: int
+    drops_lapse: bool
 
     def _interval_after(self, moment: datetime) -> datetime:
         return moment + timedelta(hours=self.since_last_filing_hours)
@@ -1017,6 +1037,13 @@ class _Window:
 
     def a_full_interval_has_passed_since(self, moment: datetime) -> bool:
         return self._interval_after(moment) <= self.at
+
+    def drop_lapses_at(self, drop: DroppedEntry) -> datetime | None:
+        """When the dropped key may be filed again; None when drops never lapse."""
+        return self._interval_after(drop.at) if self.drops_lapse else None
+
+    def drop_has_lapsed(self, drop: DroppedEntry) -> bool:
+        return self.drops_lapse and self.a_full_interval_has_passed_since(drop.at)
 
     def select(self, fileable: Sequence[str], keyed: Mapping[str, DefectRow]) -> tuple[str, ...]:
         """Up to the cap of *fileable*, largest summed test time first, while the window is open."""
