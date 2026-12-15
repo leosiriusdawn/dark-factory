@@ -42,7 +42,7 @@ async def _verify(verifier: FakeVerifier, task_id: str) -> VerifyResult:
 
 class TestFakeVerifierRecordsEachScopedVerify:
     @pytest.mark.asyncio
-    async def test_each_call_records_task_id_worktree_and_module_configs_in_order(self):
+    async def test_each_call_records_task_id_worktree_module_configs_and_task_files_in_order(self):
         verifier = FakeVerifier()
         m1, m2 = object(), object()
 
