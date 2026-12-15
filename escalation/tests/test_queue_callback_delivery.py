@@ -196,7 +196,10 @@ class TestNoLoop:
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _seed(queue)
         seen: dict[str, object] = {}
-        queue.set_resolve_callback(lambda _record: seen.setdefault('ident', threading.get_ident()))
+        def record_ident(_record: Escalation) -> None:
+            seen.setdefault('ident', threading.get_ident())
+
+        queue.set_resolve_callback(record_ident)
 
         def resolve_off_thread() -> None:
             seen['worker'] = threading.get_ident()

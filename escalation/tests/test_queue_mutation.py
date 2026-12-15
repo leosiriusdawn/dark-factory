@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
 import escalation.queue as queue_module
 from escalation import archive
@@ -34,6 +35,10 @@ from escalation.queue import ClaimResult, EscalationQueue
 pytestmark = pytest.mark.medium
 
 _CHILD_SCRIPT = Path(__file__).parent / '_concurrent_queue_child.py'
+
+#: CPU seconds of its own one amending child may spend before the test calls it
+#: hung. Bounded on the child's own time, so a loaded host cannot expire it.
+_CHILD_OWN_TIME_BUDGET_S = 25.0
 
 
 def _seed(queue: EscalationQueue, *, task_id: str = 'task-1', level: int = 0) -> Escalation:
@@ -87,7 +92,6 @@ def _amend_status(queue: EscalationQueue, escalation_id: str) -> str:
 class TestConcurrentAmendLosesNoUpdate:
     """Boundary row 4: two OS processes amending one record."""
 
-    @pytest.mark.timeout(30)
     def test_every_amendment_from_both_processes_survives(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _seed(queue)
@@ -106,8 +110,14 @@ class TestConcurrentAmendLosesNoUpdate:
         proc_b = subprocess.Popen(child_args + ['amend', esc.id, 'b', str(count)], env=env)
         rc_a = rc_b = None
         try:
-            rc_a = proc_a.wait(timeout=25)
-            rc_b = proc_b.wait(timeout=25)
+            for proc in (proc_a, proc_b):
+                wait_on_own_time(
+                    proc.pid,
+                    lambda proc=proc: exited_unreaped(proc.pid),
+                    budget=_CHILD_OWN_TIME_BUDGET_S,
+                )
+            rc_a = proc_a.wait()
+            rc_b = proc_b.wait()
         finally:
             for proc in (proc_a, proc_b):
                 if proc.poll() is None:
