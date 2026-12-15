@@ -98,7 +98,15 @@ from orchestrator.already_landed_tick_view import (
     PendingEscalationsByTask,
 )
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
-from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister, AttemptState
+from orchestrator.attempt_register import (
+    AttemptId,
+    AttemptOrigin,
+    AttemptRegister,
+    AttemptState,
+    RequestHolder,
+    note_request_closed,
+    note_request_opened,
+)
 from orchestrator.auto_eval_pair import AutoEvalPair
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
@@ -9384,6 +9392,8 @@ class Scheduler:
         result = self.lock_table.acquire_uncontested(task_id, modules)
         if result.acquired:
             self._restored_holds[task_id] = restored_hold
+            if kind is RestoredHoldKind.RECOVERED_REQUEST and self._attempts.current(task_id) is None:
+                self._attempts.create(task_id, AttemptOrigin.RECOVERED_REQUEST)
             self._emit_lock_event(
                 EventType.lock_acquired,
                 task_id=task_id,
@@ -9391,6 +9401,28 @@ class Scheduler:
                 reason=reason,
             )
         return result
+
+    def merge_request_opened(self, task_id: str) -> None:
+        """*task_id*'s merge request went live: its attempt is sealed (plans/start-on-queued-work-prd.md section 5.2).
+
+        Caller: the harness's merge-request registry observer.  The register
+        runs whatever ``early_start.enabled`` says (PRD section 5.1).
+        """
+        note_request_opened(self._attempts, task_id, self._request_holder(task_id))
+
+    def merge_request_closed(self, task_id: str) -> None:
+        """*task_id*'s merge request was answered: a workflow works again, any other holder's attempt ends."""
+        note_request_closed(self._attempts, task_id, has_workflow=self.is_dispatched(task_id))
+
+    def _request_holder(self, task_id: str) -> RequestHolder:
+        """A dispatch outranks a restored hold under its unconfirmed claim."""
+        if self.is_dispatched(task_id):
+            return RequestHolder.WORKFLOW
+        if self._restored_holds.get(task_id) is not None:
+            return RequestHolder.RESTORED_HOLD
+        if self.lock_table.is_held(task_id):
+            return RequestHolder.HAND_CARRY
+        return RequestHolder.NONE
 
     def restored_hold(self, tid: str) -> RestoredHold | None:
         """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it; a put-back of that dispatch restores it."""
