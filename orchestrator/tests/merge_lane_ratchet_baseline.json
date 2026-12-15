@@ -109,7 +109,7 @@
     "complete": true
   },
   "files": {
-    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1608, "function_local_imports": 4, "lines": 17962, "prose_lines": 9966, "reexport_names": 1},
+    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1608, "function_local_imports": 4, "lines": 17981, "prose_lines": 9971, "reexport_names": 1},
     "orchestrator/src/orchestrator/lane_lifecycle.py": {"cognitive": 58, "function_local_imports": 1, "lines": 868, "prose_lines": 359, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/__init__.py": {"cognitive": 1, "function_local_imports": 0, "lines": 228, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/batch_rule.py": {"cognitive": 36, "function_local_imports": 0, "lines": 416, "prose_lines": 52, "reexport_names": 0},
@@ -182,7 +182,7 @@
     "orchestrator/src/orchestrator/merge_lane/worker.py": {"cognitive": 1554, "function_local_imports": 0, "lines": 16595, "prose_lines": 8121, "reexport_names": 0},
     "orchestrator/src/orchestrator/offline_lane.py": {"cognitive": 34, "function_local_imports": 0, "lines": 419, "prose_lines": 183, "reexport_names": 0},
     "orchestrator/src/orchestrator/recover_main.py": {"cognitive": 3, "function_local_imports": 0, "lines": 79, "prose_lines": 25, "reexport_names": 0},
-    "orchestrator/src/orchestrator/warm_lane_pool.py": {"cognitive": 77, "function_local_imports": 0, "lines": 935, "prose_lines": 493, "reexport_names": 0},
+    "orchestrator/src/orchestrator/warm_lane_pool.py": {"cognitive": 77, "function_local_imports": 0, "lines": 949, "prose_lines": 499, "reexport_names": 0},
     "orchestrator/tests/_merge_queue_harness.py": {"cognitive": 12, "function_local_imports": 0, "lines": 149, "prose_lines": 55, "reexport_names": 0},
     "orchestrator/tests/conftest.py": {"cognitive": 63, "function_local_imports": 10, "lines": 1419, "prose_lines": 778, "reexport_names": 2}
   },
@@ -2324,6 +2324,7 @@
     "orchestrator/src/orchestrator/warm_lane_pool.py::OverCapLane::may_hold_assignment": 1,
     "orchestrator/src/orchestrator/warm_lane_pool.py::OverCapLane::render": 2,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::__init__": 1,
+    "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::_first_free": 3,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::_match_lane": 4,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::_note_assigned_durable": 1,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::_note_released_durable": 4,
@@ -2337,6 +2338,7 @@
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::capacity": 0,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::census": 9,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::drop_assignment": 0,
+    "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::has_free_lane": 0,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::is_assigned": 0,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::is_lane": 0,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::lane_paths": 0,
@@ -2350,7 +2352,7 @@
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::set_on_lane_record_drift": 0,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::size": 0,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::state": 1,
-    "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::try_acquire": 4,
+    "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePool::try_acquire": 1,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePoolCensus::render": 0,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePoolShrink::drained": 0,
     "orchestrator/src/orchestrator/warm_lane_pool.py::WarmLanePoolShrink::render": 1,
