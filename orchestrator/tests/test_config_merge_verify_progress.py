@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
+from _merge_lane_fakes import make_lane
 
 from orchestrator.config import (
     MergeVerifyProgressConfig,
@@ -14,6 +17,7 @@ from orchestrator.config import (
     diff_config,
     load_config,
 )
+from orchestrator.harness import Harness
 from orchestrator.merge_lane import liveness
 from orchestrator.merge_lane.types import LaneTimingBudgets
 from orchestrator.verify_budget import LANE_BUDGETS_INVARIANT, LaneTimingConfigError
@@ -151,3 +155,47 @@ def test_a_merge_verify_progress_edit_is_restart_only() -> None:
     diff = diff_config(live, fresh)
     assert 'merge_verify_progress.no_progress_margin_secs' in diff.restart_required
     assert diff.applied_candidates == {}
+
+
+@pytest.mark.asyncio
+class TestWorkerHoldsItsTiming:
+    async def test_the_snapshot_reports_the_timing_the_lane_was_built_with(self) -> None:
+        reify = OrchestratorConfig(verify_command_timeout_secs=7200, merge_verify_cold_command_timeout_secs=10800)
+        timing = LaneTimingBudgets.derive(reify, [None])
+        lane = make_lane(MagicMock(), timing=timing)
+        assert lane.timing_budgets == timing
+        assert lane.snapshot()['timing_budgets'] == dataclasses.asdict(timing)
+
+    async def test_a_bare_lane_takes_the_package_defaults_derivation_hermetically(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        other = tmp_path / 'other.yaml'
+        other.write_text(yaml.safe_dump({'verify_command_timeout_secs': 20000}))
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(other))
+        lane = make_lane(MagicMock())
+        assert _timing_tuple(lane.timing_budgets)[1:] == (7800.0, 60.0, 9000.0, 18000.0)
+
+
+@pytest.mark.asyncio
+class TestHarnessDerivesTimingAtWorkerStart:
+    async def test_a_breaking_config_refuses_worker_start(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(
+            project_root=tmp_path,
+            merge_verify_cold_command_timeout_secs=10800,
+            merge_verify_progress=MergeVerifyProgressConfig(no_progress_budget_secs=9000),
+        ))
+        with pytest.raises(LaneTimingConfigError) as err:
+            await harness._start_merge_worker()
+        _assert_names(err, '9000', '10800')
+        assert harness._merge_worker is None
+
+    async def test_the_worker_derives_over_the_module_registry(self, tmp_path: Path) -> None:
+        module = tmp_path / 'pkg'
+        module.mkdir()
+        (module / 'orchestrator.yaml').write_text(
+            'test_command: test-pkg\nverify_command_timeout_secs: 9000\n',
+        )
+        harness = Harness(_load(tmp_path, {}))
+        await harness._start_merge_worker()
+        assert harness._merge_worker is not None
+        assert harness._merge_worker.snapshot()['timing_budgets']['no_progress_budget_secs'] == 9600.0

@@ -58,6 +58,7 @@ from _merge_lane_fakes import (
     lane_finalizing,
     lane_scene_config,
     lane_state,
+    lane_timing,
     main_health_probe_spawned,
     make_lane,
     passes,
@@ -1097,6 +1098,42 @@ class TestDeadInflightVerifyAborts:
             'capped': False,
             'dispatch_seen_in_flight': None,
         }
+
+    async def test_the_lane_aborts_at_the_no_progress_budget_its_timing_carries(
+        self,
+        git_ops: GitOps,
+        config: OrchestratorConfig,
+    ) -> None:
+        from orchestrator.merge_lane.worker import InflightStatus
+        from orchestrator.verify_runner import HostLease
+
+        never_release = asyncio.Event()
+        req, item = await _make_merged_item(
+            git_ops, config, 'dead-verify-timing', 'dt.py', 'x=1\n',
+        )
+        store = _RecordingEventStore()
+        worker = make_lane(
+            git_ops, asyncio.Queue(),
+            verifier=FakeVerifier(hangs_until(never_release)),
+            clock=FakeClock(),
+            event_store=store,
+            timing=lane_timing(no_progress_budget_secs=0.2, no_progress_probe_secs=0.02),
+        )
+        worker._register_owned_merge_worktree(item.merge_wt)
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
+        fake_local = MagicMock()
+        fake_local.name = 'local'
+        fake_local.is_local = True
+        lease = HostLease(name='local', runner=fake_local, is_local=True)
+        worker._request_ledger.on_dequeue(req, now=1_000_000.0)
+
+        result = await asyncio.wait_for(
+            worker.verify_dispatch.run_inflight_verify(item, lease), timeout=15.0,
+        )
+
+        assert result.status == InflightStatus.REQUEUED
+        [abort] = _progress_aborts(store)
+        assert abort['budget_secs'] == 0.2
 
     async def test_healthy_writing_local_verify_is_not_aborted(
         self,
