@@ -200,7 +200,7 @@ async def test_get_cancel_children_pages_past_one_lookup_page(build_stack: Stack
 async def test_get_cancel_children_with_no_known_roots_is_unchecked_and_journalled(
     build_stack: StackBuilder,
 ) -> None:
-    stack = await build_stack(enforce=False)
+    stack = await build_stack()
     parent = await stack.seed('pending', 'P')
 
     first = await stack.call('get_cancel_children', id=parent)
@@ -208,7 +208,6 @@ async def test_get_cancel_children_with_no_known_roots_is_unchecked_and_journall
 
     assert first['external_dependents_checked'] is False
     assert second['external_dependents_checked'] is False
-    assert first['enforce'] is False
     rows = await _unchecked_rows(stack)
     assert len(rows) == 2, rows
     assert json.loads(rows[0]['params'])['task_id'] == parent
@@ -1392,85 +1391,25 @@ async def test_commit_planning_cancels_a_planned_parent_with_its_planned_child(
     }
 
 
-# Observe mode, large maps and the hot-reload consumer (PRD §4.4, §4.14, rows 30-31).
-
-
-async def _would_refuse_rows(stack: Stack) -> list[dict[str, Any]]:
-    return await stack.journal_rows('cancel_children_would_refuse')
+# Large maps and the reload consumer (PRD §4.4, §4.14, rows 30-31).
 
 
 @pytest.mark.asyncio
-async def test_observe_mode_allows_an_undispositioned_cancel_and_journals_it_once(
+async def test_a_child_covered_only_by_an_older_stamp_is_undispositioned(
     build_stack: StackBuilder,
 ) -> None:
-    stack = await build_stack(enforce=False)
-    parent = await stack.seed('pending', 'P')
-    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
-
-    result = await _cancel(stack, parent, agent_id=_CANCELLER)
-
-    assert 'error' not in result, result
-    assert (await stack.read(parent))['status'] == 'cancelled'
-    [row] = await _would_refuse_rows(stack)
-    assert row['success'] in (1, True)
-    assert not row['error']
-    assert row['agent_id'] == _CANCELLER
-    payload = json.loads(row['params'])
-    assert payload['error'] == 'cancel_children_undispositioned'
-    assert payload['task_id'] == parent
-    assert payload['undispositioned'] == [dependent]
-    assert [child['id'] for child in payload['children']] == [int(dependent)]
-    assert 'unchanged' not in payload['hint']
-    assert 'executed' not in payload
-
-
-@pytest.mark.asyncio
-async def test_observe_mode_still_validates_and_executes_a_supplied_map(
-    build_stack: StackBuilder,
-) -> None:
-    stack = await build_stack(enforce=False)
-    family = await _family(stack)
-
-    unknown = await _cancel(stack, family.parent, children={family.unrelated: {'action': 'keep'}})
-    kept = await _cancel(
-        stack, family.parent, children={family.spawned: {'action': 'keep'}}, agent_id=_CANCELLER,
-    )
-    view = await stack.call('get_cancel_children', id=family.parent)
-
-    _assert_refusal(unknown, 'cancel_children_unknown', family.parent)
-    assert 'error' not in kept, kept
-    assert _only_entry(await stack.read(family.spawned)).action == 'keep'
-    assert (await stack.read(family.parent))['status'] == 'cancelled'
-    assert [json.loads(row['params'])['undispositioned'] for row in await _would_refuse_rows(stack)] == [
-        [family.dependent],
-    ]
-    assert view['enforce'] is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('enforce', [True, False])
-async def test_a_child_covered_only_by_an_older_stamp_is_undispositioned_in_both_modes(
-    build_stack: StackBuilder, enforce: bool,
-) -> None:
-    """The pre-check counts only what the call names; observe mode must journal what
-    enforce mode refuses, though the verifier alone would count the stamp as cover."""
-    stack = await build_stack(enforce=enforce)
+    """The pre-check counts only what the call names, though the verifier alone would
+    count the stamp as cover."""
+    stack = await build_stack()
     parent = await stack.seed('pending', 'P')
     dependent = await stack.seed('pending', 'C2', dependencies=[parent])
     await stamp_entries(stack, dependent, canceller_entry({'action': 'keep'}, stack.ref(parent)))
 
     result = await _cancel(stack, parent, agent_id=_CANCELLER)
 
-    rows = [json.loads(row['params']) for row in await _would_refuse_rows(stack)]
-    if enforce:
-        _assert_refusal(result, 'cancel_children_undispositioned', parent)
-        assert result['undispositioned'] == [dependent]
-        assert rows == []
-        assert (await stack.read(parent))['status'] == 'pending'
-    else:
-        assert 'error' not in result, result
-        assert [row['undispositioned'] for row in rows] == [[dependent]]
-        assert (await stack.read(parent))['status'] == 'cancelled'
+    _assert_refusal(result, 'cancel_children_undispositioned', parent)
+    assert result['undispositioned'] == [dependent]
+    assert (await stack.read(parent))['status'] == 'pending'
 
 
 @pytest.mark.asyncio
@@ -1527,23 +1466,23 @@ async def test_a_childless_cancel_answers_as_it_always_did(build_stack: StackBui
 
     assert 'error' not in result, result
     assert not {'executed', 'defaulted_keep', 'already_terminal'} & result.keys(), result
-    assert await _would_refuse_rows(stack) == []
     assert (await stack.read(task))['status'] == 'cancelled'
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_known_root_does_not_break_a_bare_observe_cancel(
+async def test_an_unreadable_known_root_does_not_break_a_bare_cancel(
     build_stack: StackBuilder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    stack = await build_stack(enforce=False)
+    stack = await build_stack()
     monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f'{stack.root},/nonexistent/stale_proj')
     parent = await stack.seed('pending', 'P')
-    await stack.seed('pending', 'C2', dependencies=[parent])
+    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
 
     result = await _cancel(stack, parent, agent_id=_CANCELLER)
 
-    assert 'error' not in result, result
-    assert (await stack.read(parent))['status'] == 'cancelled'
+    _assert_refusal(result, 'cancel_children_undispositioned', parent)
+    assert result['undispositioned'] == [dependent]
+    assert (await stack.read(parent))['status'] == 'pending'
 
 
 @pytest.mark.asyncio
@@ -1577,11 +1516,10 @@ async def test_a_padded_id_is_gated_like_the_bare_id(build_stack: StackBuilder, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('enforce', [True, False])
 async def test_mooting_a_repointed_child_with_live_children_is_nested(
-    build_stack: StackBuilder, enforce: bool,
+    build_stack: StackBuilder,
 ) -> None:
-    stack = await build_stack(enforce=enforce)
+    stack = await build_stack()
     parent = await stack.seed('pending', 'P')
     child = await stack.seed('pending', 'C', dependencies=[parent])
     grandchild = await stack.seed('pending', 'G', dependencies=[child])

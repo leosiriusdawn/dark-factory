@@ -92,7 +92,6 @@ from fused_memory.middleware.cancel_children_gate import (
     CancelPlan,
     CancelRequest,
     Transition,
-    enforce_reader,
     find_all,
     known_roots_reader,
     parse_cancel_request,
@@ -920,7 +919,6 @@ class TaskInterceptor:
         self._write_journal: WriteJournal | None = None
         self._cancel_gate = CancelChildrenGate(
             known_roots=known_roots_reader(self._backlog_policy),
-            enforce=enforce_reader(self._config),
             journal=self._log_write_op_row,
         )
 
