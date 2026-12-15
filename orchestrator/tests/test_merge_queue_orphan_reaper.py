@@ -34,7 +34,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import FakeClock
+from _merge_lane_fakes import FakeClock, lane_timing
 from _packaged_defaults import load_packaged_defaults
 from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 
@@ -1102,3 +1102,50 @@ class TestPeriodicReapDestructiveFloor:
         assert report['reaped'] == [str(orphan)], (
             f"the startup sweep's report must be unchanged, got {report!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# task 9140 (INV-16 lane-budgets-exceed-verify-timeouts): the grace and reap
+# floors are the worker's LaneTimingBudgets, handed in at construction.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestGraceAndReapFloorsComeFromTheLaneTiming:
+    _G = 100.0
+    _R = 300.0
+
+    def _worker(self, git_ops: GitOps):
+        from orchestrator.merge_lane.worker import SpeculativeMergeWorker
+
+        return SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(), clock=FakeClock(time=0.0),
+            timing=lane_timing(worktree_grace_secs=self._G, periodic_reap_min_age_secs=self._R),
+        )
+
+    async def test_a_tree_between_grace_and_reap_is_reported_and_survives_the_sweep(
+        self, git_ops: GitOps,
+    ) -> None:
+        worker = self._worker(git_ops)
+        in_band = await _create_backdated_merge_worktree(git_ops, age=self._G + 10)
+
+        violations = worker.worktree_ledger_violations(now=_NOW)
+        assert any(str(in_band) in v and 'scheduled for automatic reclaim' in v for v in violations), violations
+
+        await worker._maybe_reap_orphaned_merge_worktrees(now=_NOW)
+        assert in_band.exists()
+
+    async def test_a_tree_past_reap_is_destroyed_by_the_sweep(self, git_ops: GitOps) -> None:
+        worker = self._worker(git_ops)
+        aged = await _create_backdated_merge_worktree(git_ops, age=self._R + 10)
+
+        await worker._maybe_reap_orphaned_merge_worktrees(now=_NOW)
+        assert not aged.exists()
+
+    async def test_the_startup_sweep_destroys_at_grace(self, git_ops: GitOps) -> None:
+        worker = self._worker(git_ops)
+        orphan = await _create_backdated_merge_worktree(git_ops, age=self._G + 10)
+
+        report = await worker.reap_orphaned_merge_worktrees(now=_NOW)
+        assert report['reaped'] == [str(orphan)]
+        assert not orphan.exists()
