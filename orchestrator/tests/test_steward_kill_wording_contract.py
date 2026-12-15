@@ -19,6 +19,7 @@ _KILLS = [
     WatchdogKill(KillRegime.ABSOLUTE_CAP, bound_secs=7200.0, elapsed_secs=7200.1),
     WatchdogKill(KillRegime.ROLE_CEILING, bound_secs=1200.0, elapsed_secs=1200.2),
     WatchdogKill(KillRegime.ROLE_CEILING, bound_secs=None, elapsed_secs=0.1),
+    WatchdogKill(KillRegime.SERVER_ERROR_STARTUP_GRACE, bound_secs=900.0, elapsed_secs=900.4),
 ]
 
 

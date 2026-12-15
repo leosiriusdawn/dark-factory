@@ -234,6 +234,9 @@ timeouts:
   # watchdog kills only after no NEW assistant turn for
   # max(working_idle_secs, the per-role ceiling above).
   working_idle_secs: 1800
+  # Pre-turn-1 bound once the transcript proves startup completed (C5);
+  # >= startup_grace_secs; capped by the per-role ceiling.
+  server_error_startup_grace_secs: 900
 
 # Model routing policy (task epsilon, plans/adaptive-model-routing-prd.md).
 # allowed_models is deliberately NOT set here -- it stays sourced from

@@ -132,6 +132,7 @@ async def invoke_agent(
     *,
     setting_sources: list[str] | None = None,
     claude_md_in_system_prompt: bool = False,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner = run_cli_subprocess,
     canon_root: str = '',
 ) -> AgentResult:
@@ -169,6 +170,9 @@ async def invoke_agent(
     *working_idle_secs* / *absolute_cap_secs*, when BOTH set (claude backend
     only), extend the working-regime watchdog past *timeout_seconds* while
     the transcript keeps advancing. Default ``None`` for both → no extension.
+    *server_error_startup_grace_secs* (claude backend only) extends the
+    pre-turn-1 bound for a proven-started session; see
+    ``shared.cli_invoke.TranscriptWatch``.
     *prices*, when set (codex/gemini/zcode/mimo backends only — claude reports native
     cost), is forwarded to the parser's cost estimator in place of the
     packaged default price table; see ``_estimate_cost``.
@@ -202,6 +206,7 @@ async def invoke_agent(
             resume_prior_total_cost_usd=resume_prior_total_cost_usd,
             setting_sources=setting_sources,
             claude_md_in_system_prompt=claude_md_in_system_prompt,
+            server_error_startup_grace_secs=server_error_startup_grace_secs,
             runner=runner,
             canon_root=canon_root,
         )
@@ -355,6 +360,7 @@ async def _invoke_claude_with_sandbox(
     *,
     setting_sources: list[str] | None = None,
     claude_md_in_system_prompt: bool = False,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner,
     canon_root: str = '',
 ) -> AgentResult:
@@ -446,6 +452,7 @@ async def _invoke_claude_with_sandbox(
                         startup_grace_secs=startup_grace_secs,
                         working_idle_secs=working_idle_secs,
                         absolute_cap_secs=absolute_cap_secs,
+                        server_error_startup_grace_secs=server_error_startup_grace_secs,
                     ),
                 )
                 return parse_claude_output(
@@ -479,6 +486,7 @@ async def _invoke_claude_with_sandbox(
         strict_mcp_config=strict_mcp_config,
         resume_prior_total_cost_usd=resume_prior_total_cost_usd,
         setting_sources=setting_sources,
+        server_error_startup_grace_secs=server_error_startup_grace_secs,
         runner=runner,
     )
 

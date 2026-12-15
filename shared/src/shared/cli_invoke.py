@@ -53,6 +53,7 @@ from shared.watchdog_bounds import (
     WatchdogKill,
     render_kill_stderr,
     require_non_negative_bound,
+    require_startup_extension_covers_grace,
 )
 
 # VllmBridge depends on aiohttp, which is not installed in every consumer
@@ -687,6 +688,20 @@ def count_transcript_turns(
     if records is None:
         return None
     return _assistant_turn_count(records)
+
+
+def startup_complete_for_session(config_dir: Path, session_id: str) -> bool | None:
+    """Has the CLI finished starting up for *session_id*, whether or not turn 1 has landed?
+
+    SESSION-TRANSCRIPT-MATERIALIZED (``docs/startup-completion-artifact-matrix.md`` §4):
+    True once the transcript holds any record, False while it holds none, and
+    None when it cannot be located or read. A truncated file parses to ``[]``,
+    so it answers False, not None.
+    """
+    records = read_transcript_records(config_dir, session_id)
+    if records is None:
+        return None
+    return len(records) >= 1
 
 
 def _assistant_turn_count(records: list[dict]) -> int:
@@ -2461,6 +2476,11 @@ class TranscriptWatch:
     and a transcript re-read. ``None`` selects the flat kill of the process
     group that every other backend gets. So ``TranscriptWatch()``, with no
     session to read, is how a caller asks for the claude kill on its own.
+
+    ``server_error_startup_grace_secs`` is opt-in: set above
+    ``startup_grace_secs``, it replaces that as the pre-turn-1 bound once the
+    transcript proves startup completed (C5); None, or a value equal to the
+    grace, keeps today's behaviour.
     """
 
     session_id: str | None = None
@@ -2468,11 +2488,38 @@ class TranscriptWatch:
     startup_grace_secs: float = 120.0
     working_idle_secs: float | None = None
     absolute_cap_secs: float | None = None
+    server_error_startup_grace_secs: float | None = None
 
     def __post_init__(self) -> None:
         require_non_negative_bound('TranscriptWatch.startup_grace_secs', self.startup_grace_secs)
         require_non_negative_bound('TranscriptWatch.working_idle_secs', self.working_idle_secs)
         require_non_negative_bound('TranscriptWatch.absolute_cap_secs', self.absolute_cap_secs)
+        require_non_negative_bound(
+            'TranscriptWatch.server_error_startup_grace_secs', self.server_error_startup_grace_secs
+        )
+        require_startup_extension_covers_grace(
+            'TranscriptWatch',
+            startup_grace_secs=self.startup_grace_secs,
+            server_error_startup_grace_secs=self.server_error_startup_grace_secs,
+        )
+
+    @property
+    def effective_startup_extension_secs(self) -> float | None:
+        """The extension a proven start gets, or None when it would not move the kill later.
+
+        An extension equal to the grace is off, as the orchestrator's
+        ``timeouts.server_error_startup_grace_secs`` documents: the kill keeps
+        its time and its ``startup_grace`` name, and no predicate read is paid.
+        """
+        extension = self.server_error_startup_grace_secs
+        return extension if extension is not None and extension > self.startup_grace_secs else None
+
+    def startup_bound(self, *, startup_complete: bool | None) -> tuple[KillRegime, float]:
+        """The pre-turn-1 kill bound in force, given the startup-completion verdict."""
+        extension = self.effective_startup_extension_secs
+        if startup_complete is True and extension is not None:
+            return KillRegime.SERVER_ERROR_STARTUP_GRACE, extension
+        return KillRegime.STARTUP_GRACE, self.startup_grace_secs
 
 
 class CliRunner(Protocol):
@@ -3984,6 +4031,7 @@ async def _invoke_claude(
     resume_prior_total_cost_usd: float | None = None,
     *,
     endpoint: ClaudeEndpoint | None = None,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner,
 ) -> AgentResult:
     """Invoke Claude Code CLI."""
@@ -4081,6 +4129,7 @@ async def _invoke_claude(
                 startup_grace_secs=startup_grace_secs,
                 working_idle_secs=working_idle_secs,
                 absolute_cap_secs=absolute_cap_secs,
+                server_error_startup_grace_secs=server_error_startup_grace_secs,
             ),
         )
         agent_result = parse_claude_output(
@@ -4541,6 +4590,16 @@ async def _terminate_cancelled_group(
     )
 
 
+async def _read_startup_complete(config_dir: Path, session_id: str, model: str) -> bool | None:
+    """``startup_complete_for_session``, read OFF-LOOP per ``run_cli_subprocess``'s task-3925 INVARIANT block."""
+    read_started = time.monotonic()
+    verdict = await asyncio.to_thread(startup_complete_for_session, config_dir, session_id)
+    _warn_if_transcript_read_slow(
+        time.monotonic() - read_started, 'startup-completion predicate', model
+    )
+    return verdict
+
+
 async def run_cli_subprocess(
     cmd: list[str],
     cwd: Path,
@@ -4575,7 +4634,9 @@ async def run_cli_subprocess(
     ``TranscriptWatch`` turns on the two-regime liveness watchdog.  Its
     *working_idle_secs* / *absolute_cap_secs*, when BOTH set, extend the
     WORKING regime past *timeout_seconds* while the transcript keeps
-    advancing.
+    advancing.  Its *server_error_startup_grace_secs*, when set, extends the
+    STARTUP regime past *startup_grace_secs* for a session whose transcript
+    proves startup completed.
     """
     require_non_negative_bound('timeout_seconds', timeout_seconds)
     argv = wrap_argv(cmd) if wrap_argv is not None else cmd
@@ -4648,6 +4709,10 @@ async def run_cli_subprocess(
             # can never fire: such a wedge runs to the per-role ceiling, and
             # note_unreadable_transcript logs it once past the grace.  Ruling:
             # docs/startup-completion-artifact-matrix.md §1 F2 (task 5287).
+            # C5 extension: when the grace passes on a 0-turn read and the
+            # transcript holds any record, the bound moves to
+            # server_error_startup_grace_secs (plans/server-side-api-error-handling-prd.md
+            # §C5; docs/startup-completion-artifact-matrix.md §7).
             # WORKING regime (≥1 turn seen): liveness proven; only the absolute
             # ceiling (timeout_seconds) triggers a kill.
             #
@@ -4678,6 +4743,8 @@ async def run_cli_subprocess(
             # Local, not a module global: two concurrent invocations in one process
             # must not silence each other.
             unreadable_escape_fired = False
+            # The pre-turn-1 bound in force; the C5 extension may replace it once.
+            startup_regime, startup_bound_secs = watch.startup_bound(startup_complete=None)
 
             # No `input=`: stdin was pre-materialized as a real fd before spawn
             # (task 3147), so communicate() performs reads only.  That also keeps
@@ -4686,14 +4753,15 @@ async def run_cli_subprocess(
             comm_task = asyncio.ensure_future(proc.communicate())
 
             # ── INVARIANT (task 3925): every transcript read below is OFF-LOOP ─
-            # THE authoritative statement of this invariant.  The four call
+            # THE authoritative statement of this invariant.  The five call
             # sites below point back here with one-liners instead of restating
             # it; keep it that way — duplicated prose drifts independently.
             #
-            # WHAT.  All four transcript reads in run_cli_subprocess (the two
-            # watchdog polls in this loop, the one-shot re-read in the
-            # except-TimeoutError handler, and the normal-exit read after it) go
-            # through `await asyncio.to_thread(...)`.
+            # WHAT.  All five transcript reads in run_cli_subprocess (the two
+            # watchdog polls in this loop, the startup-completion read at its
+            # startup-kill site, the one-shot re-read in the except-TimeoutError
+            # handler, and the normal-exit read after it) go through
+            # `await asyncio.to_thread(...)`.
             #
             # WHY.  Each is a blocking whole-file read — glob + open +
             # json.loads per line, 1.0-1.3 MB for a mature session — and the
@@ -4705,7 +4773,7 @@ async def run_cli_subprocess(
             # The deliberate COUNTER-example is the `archive_task_transcripts`
             # hook in workflow.py's `_invoke` finally, kept synchronous on
             # purpose: it is a WRITE whose in-flight transcripts a cancellation
-            # point would lose.  These four are side-effect-free READS, so that
+            # point would lose.  These five are side-effect-free READS, so that
             # argument does not transfer.
             #
             # HOW TO SPELL IT.  Bare positional reference —
@@ -4725,13 +4793,13 @@ async def run_cli_subprocess(
             # is the executor QUEUE DEPTH, not the read itself.  Two things bound
             # that.  (1) The direction is fail-SAFE: saturation DELAYS a kill and
             # can never manufacture a spurious one — the completion re-check
-            # after the two reads below closes the one window where a slow read
-            # could have turned a finished run into a reported timeout.  (2) It
-            # is observable rather than silent: every poll read is timed and
+            # after each in-loop read below closes the one window where a slow
+            # read could have turned a finished run into a reported timeout.  (2) It
+            # is observable rather than silent: every in-loop read is timed and
             # logged at warning past _WATCHDOG_SLOW_READ_WARN_SECS.  A dedicated
             # ThreadPoolExecutor for transcript reads was considered and NOT
             # adopted: a small private pool trades contention with unrelated
-            # offloads for contention among these four reads (the normal-exit one
+            # offloads for contention among these five reads (the normal-exit one
             # is paid by every completing agent) and adds a process-global pool
             # with no shutdown path.  Revisit if that warning ever fires.
             while True:
@@ -4748,17 +4816,17 @@ async def run_cli_subprocess(
                 # no longer fire — avoids a 0.0-poll tight-spin after grace expires.
                 # The kill is permanently non-actionable when:
                 #   • seen_turn: ≥1 assistant turn seen → working regime, never kills
-                #   • elapsed >= startup_grace_secs: grace already passed; the kill
-                #     check at the bottom of the loop fires on the first read that
-                #     returns live_turns==0, no early wake-up needed
+                #   • elapsed >= startup_bound_secs: the bound in force already
+                #     passed; the kill check at the bottom of the loop fires on the
+                #     first read that returns live_turns==0, no early wake-up needed
                 #   • not (config_dir and session_id): transcript cannot be read →
                 #     live_turns stays None → startup-kill requires live_turns==0 →
                 #     can never trigger
                 _grace_spent = (
-                    seen_turn or elapsed >= startup_grace_secs or not (config_dir and session_id)
+                    seen_turn or elapsed >= startup_bound_secs or not (config_dir and session_id)
                 )
                 time_to_grace = (
-                    float('inf') if _grace_spent else max(0.0, startup_grace_secs - elapsed)
+                    float('inf') if _grace_spent else max(0.0, startup_bound_secs - elapsed)
                 )
                 if extension_engaged:
                     # extension_engaged's own definition requires both params to
@@ -4901,7 +4969,7 @@ async def run_cli_subprocess(
                 # turn.  A no-transcript (build/uv) wedge never reaches it.
                 # NEVER kill on None (unreadable transcript) — conservative degrade.
                 # That degrade is now LOGGED (note_unreadable_transcript, above)
-                # once the SAME startup_grace_secs bound this kill uses has
+                # once the SAME startup_grace_secs bound this kill starts from has
                 # passed: a role configured WITH config_dir and session_id is
                 # supposed to HAVE a transcript, so one still unreadable at the
                 # point we would have killed on an explicit 0 is a defect, not
@@ -4911,16 +4979,33 @@ async def run_cli_subprocess(
                 # 4003), during which this branch degraded to inert on every poll
                 # of every stage and said nothing.  The kill decision is unchanged;
                 # only its silence is.
-                if not seen_turn and live_turns == 0 and elapsed >= startup_grace_secs:
-                    logger.warning(
-                        f'Startup wedge detected after {elapsed:.1f}s '
-                        f'(grace={startup_grace_secs}s, turns=0): '
-                        f'model={model} — cancelling comm_task and killing'
-                    )
-                    await _cancel_and_reap(comm_task)
-                    raise _WatchdogKilled(
-                        WatchdogKill(KillRegime.STARTUP_GRACE, startup_grace_secs, elapsed)
-                    )
+                if not seen_turn and live_turns == 0 and elapsed >= startup_bound_secs:
+                    if (
+                        startup_regime is KillRegime.STARTUP_GRACE
+                        and watch.effective_startup_extension_secs is not None
+                    ):
+                        # live_turns == 0 came from a read, which needs both.
+                        assert config_dir is not None and session_id is not None
+                        verdict = await _read_startup_complete(config_dir, session_id, model)
+                        # Completion re-check (task 3925), as after the poll reads.
+                        if comm_task.done():
+                            stdout, stderr = comm_task.result()
+                            break
+                        # The read took time; decide and attribute on the real elapsed.
+                        elapsed = time.monotonic() - watchdog_start
+                        startup_regime, startup_bound_secs = watch.startup_bound(
+                            startup_complete=verdict
+                        )
+                    if elapsed >= startup_bound_secs:
+                        logger.warning(
+                            f'Startup wedge detected after {elapsed:.1f}s '
+                            f'({startup_regime.value} bound={startup_bound_secs}s, turns=0): '
+                            f'model={model} — cancelling comm_task and killing'
+                        )
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(startup_regime, startup_bound_secs, elapsed)
+                        )
 
                 if extension_engaged:
                     # extension_engaged ⟹ seen_turn ⟹ last_progress_turns/
@@ -5117,10 +5202,10 @@ async def run_cli_subprocess(
     # All fail safe when the transcript can't be located (records None →
     # transcript_turns None, ended_awaiting_background False, model_id None,
     # agentic_turns None).
-    # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.  This is
-    # the largest of the four reads: it parses the FULL record list, and every
-    # successful run pays it.
-    # Site-specific cancellation note: unlike the other three this read sits
+    # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop, which is
+    # the one place that counts the reads.  This is the largest of them: it
+    # parses the FULL record list, and every successful run pays it.
+    # Site-specific cancellation note: unlike the others this read sits
     # OUTSIDE both try blocks, so a CancelledError here is NOT caught by the
     # `except asyncio.CancelledError:` handler above and propagates directly.
     # That is safe and needs no asyncio.shield: comm_task has already completed
@@ -5188,6 +5273,7 @@ async def invoke_claude_agent(
     resume_prior_total_cost_usd: float | None = None,
     *,
     endpoint: ClaudeEndpoint | None = None,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner = run_cli_subprocess,
 ) -> AgentResult:
     """Invoke Claude Code CLI and return structured result.
@@ -5273,6 +5359,10 @@ async def invoke_claude_agent(
     whichever comes first.  Default ``None`` for both → no extension,
     *timeout_seconds* stays the hard wall (today's exact behavior).
 
+    *server_error_startup_grace_secs*, when set, lets a session whose
+    transcript proves startup completed outlive *startup_grace_secs* up to
+    this bound (C5); ``None`` leaves today's behaviour.
+
     *runner* spawns the CLI; tests inject one in place of
     ``run_cli_subprocess``.
     """
@@ -5305,5 +5395,6 @@ async def invoke_claude_agent(
         setting_sources=setting_sources,
         resume_prior_total_cost_usd=resume_prior_total_cost_usd,
         endpoint=endpoint,
+        server_error_startup_grace_secs=server_error_startup_grace_secs,
         runner=runner,
     )

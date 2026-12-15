@@ -838,9 +838,11 @@ verify_cold_command_timeout_secs: 10800
 # terminal BLOCKED task plus an L2 escalation plus a human unblock session,
 # because the planning path has no retry for this shape.
 #
-# NOT the whole fix. This widens a fixed budget; it does not make the budget
-# load-aware, and it does not fix the stderr naming the wrong bound. Task 3326
-# ("Watchdog two-regime startup grace") owns both halves and remains pending.
+# NOT load-aware: this widens a fixed budget. A kill's stderr names the bound
+# that fired (task 5287, shared/src/shared/watchdog_bounds.py::render_kill_stderr).
+# A run whose transcript proves startup completed gets
+# timeouts.server_error_startup_grace_secs (default 900, task 3326) instead of
+# this value; 450 stays the bound for an unproven run.
 #
 # Green-tier: timeouts.startup_grace_secs is in RELOADABLE_FIELDS via
 # _submodel_leaf_paths('timeouts', TimeoutsConfig). Applies via the escalation
