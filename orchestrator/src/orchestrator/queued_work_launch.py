@@ -26,9 +26,10 @@ from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark
 from shared.git_async import run_git
 from shared.task_metadata import RetryLedger
 
-from orchestrator.attempt_register import AttemptState, AttemptView
+from orchestrator.attempt_register import AttemptId, AttemptState, AttemptView
 from orchestrator.branch_stack import (
     BaseEdge,
+    RestackConflict,
     RestackTrial,
     RestackTrialOutcome,
     StackBaseLedger,
@@ -39,9 +40,16 @@ from orchestrator.branch_stack import (
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.git_ops import StackRecordUnconfirmed
 from orchestrator.lock_table import Edge
 from orchestrator.ref_ledger import GitRunner
-from orchestrator.stack_base_builder import BaseRefusal, BaseTip, BuiltBase, build_base
+from orchestrator.stack_base_builder import (
+    BaseRefusal,
+    BaseRefusalReason,
+    BaseTip,
+    BuiltBase,
+    build_base,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +74,14 @@ class LaunchScheduler(Protocol):
     async def update_task(self, task_id: str, metadata: str | dict) -> bool: ...
 
     def note_queued_work_launched(self) -> None: ...
+
+    def remember_start_refusal(
+        self, task_id: str, attempts: frozenset[AttemptId], reason: StrEnum, *, retry_after_secs: float | None,
+    ) -> None: ...
+
+    def note_queued_work_fault(self, task_id: str, reason: StrEnum) -> None: ...
+
+    def note_uncounted_requeue(self, task_id: str) -> None: ...
 
 
 class LaunchGit(Protocol):
@@ -118,6 +134,46 @@ class LaunchRefusal(StrEnum):
     REPLAY_CONFLICTS = 'replay_conflicts'
     GIT_FAILED = 'git_failed'
     LEDGER_FAILED = 'ledger_failed'
+
+
+class RefusalMemory(StrEnum):
+    """How long a refusal keeps the same start from being tried again (PRD 5.5)."""
+
+    #: Until an attempt it was built on changes state.
+    CONTENT = 'content'
+    #: Until then, or until ``early_start.settle_poll_secs`` has passed.
+    TRANSIENT = 'transient'
+    #: Not at all: the claim no longer offers the same start.
+    NONE = 'none'
+
+
+@dataclass(frozen=True)
+class RefusalPolicy:
+    memory: RefusalMemory
+    #: A start that should not have failed; enough in a row pause the feature (PRD 5.4).
+    fault: bool
+
+
+_POLICY: Mapping[LaunchRefusal, RefusalPolicy] = {
+    LaunchRefusal.NOT_SEALED: RefusalPolicy(RefusalMemory.NONE, fault=False),
+    LaunchRefusal.TIP_UNREADABLE: RefusalPolicy(RefusalMemory.TRANSIENT, fault=True),
+    LaunchRefusal.WORKTREE_DIRTY: RefusalPolicy(RefusalMemory.TRANSIENT, fault=False),
+    LaunchRefusal.TIPS_DO_NOT_MERGE: RefusalPolicy(RefusalMemory.CONTENT, fault=False),
+    LaunchRefusal.REPLAY_CONFLICTS: RefusalPolicy(RefusalMemory.CONTENT, fault=False),
+    LaunchRefusal.GIT_FAILED: RefusalPolicy(RefusalMemory.TRANSIENT, fault=True),
+    LaunchRefusal.LEDGER_FAILED: RefusalPolicy(RefusalMemory.TRANSIENT, fault=True),
+}
+
+_REFUSAL_OF_BASE: Mapping[BaseRefusalReason, LaunchRefusal] = {
+    BaseRefusalReason.TIPS_DO_NOT_MERGE: LaunchRefusal.TIPS_DO_NOT_MERGE,
+    BaseRefusalReason.GIT_FAILED: LaunchRefusal.GIT_FAILED,
+    BaseRefusalReason.EDGES_UNRECORDED: LaunchRefusal.LEDGER_FAILED,
+}
+
+_REFUSAL_OF_TRIAL: Mapping[RestackTrialOutcome, LaunchRefusal] = {
+    RestackTrialOutcome.CONFLICT: LaunchRefusal.REPLAY_CONFLICTS,
+    RestackTrialOutcome.UNKNOWN: LaunchRefusal.GIT_FAILED,
+}
 
 
 class QueuedWorkStartAbandoned(Exception):
@@ -182,19 +238,13 @@ def _first_enqueued_at(task: Mapping[str, Any] | None) -> float:
     return time.time()
 
 
-@dataclass(frozen=True)
-class _HeldWorktree:
-    path: Path
-    head: str
-
-
-def _worktrees_by_branch(porcelain: str) -> dict[str, _HeldWorktree]:
-    """``git worktree list --porcelain``'s attached worktrees, by full ref."""
-    held: dict[str, _HeldWorktree] = {}
+def _worktrees_by_branch(porcelain: str) -> dict[str, Path]:
+    """``git worktree list --porcelain``'s attached worktrees, by the full ref each has checked out (its HEAD is that ref's tip)."""
+    held: dict[str, Path] = {}
     for block in porcelain.strip().split('\n\n'):
         fields = dict(line.split(' ', 1) for line in block.splitlines() if ' ' in line)
-        if 'branch' in fields and 'worktree' in fields and 'HEAD' in fields:
-            held[fields['branch']] = _HeldWorktree(Path(fields['worktree']), fields['HEAD'])
+        if 'branch' in fields and 'worktree' in fields:
+            held[fields['branch']] = Path(fields['worktree'])
     return held
 
 
@@ -237,11 +287,15 @@ class QueuedWorkLaunch:
         tips = await self._read_tips()
         built = await self._build(tips)
         target = StackTarget(f'{self._full_branch}+queued-work', built.commit)
-        await self._try_own_commits(target, built)
-        info = await create(target)
-        started = QueuedWorkStart(
-            self._task_id, built.commit, built.main, tuple(tip.edge for tip in built.tips),
-        )
+        edges = tuple(tip.edge for tip in built.tips)
+        await self._try_own_commits(target, edges)
+        try:
+            info = await create(target)
+        except StackRecordUnconfirmed as exc:
+            self._abandon(LaunchRefusal.LEDGER_FAILED, edges, str(exc))
+        except RestackConflict as exc:
+            self._abandon(LaunchRefusal.REPLAY_CONFLICTS, edges, str(exc))
+        started = QueuedWorkStart(self._task_id, built.commit, built.main, edges)
         await self._confirm_recorded(started)
         await self._announce(started)
         self.started = started
@@ -266,29 +320,24 @@ class QueuedWorkLaunch:
             tips.append(BaseTip(base_edge, _first_enqueued_at(await self._scheduler.get_task(task))))
         return tuple(tips)
 
-    async def _require_settled(self, edge: BaseEdge, held: _HeldWorktree | None) -> None:
-        if held is None:
+    async def _require_settled(self, edge: BaseEdge, worktree: Path | None) -> None:
+        """A worktree that has the tip's branch checked out holds no uncommitted change to tracked files."""
+        if worktree is None:
             return
-        if held.head != edge.tip:
-            self._abandon(
-                LaunchRefusal.WORKTREE_DIRTY, (edge,), f'{held.path} is at {held.head[:12]}, not the tip',
-            )
-        rc, out, err = await self._run(
-            ['git', 'status', '--porcelain', '--untracked-files=no'], cwd=held.path,
-        )
+        rc, out, err = await self._run(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=worktree)
         if rc != 0:
-            self._abandon(LaunchRefusal.GIT_FAILED, (edge,), f'git status in {held.path}: {err.strip() or rc}')
+            self._abandon(LaunchRefusal.GIT_FAILED, (edge,), f'git status in {worktree}: {err.strip() or rc}')
         if out.strip():
-            self._abandon(LaunchRefusal.WORKTREE_DIRTY, (edge,), f'{held.path} has uncommitted changes')
+            self._abandon(LaunchRefusal.WORKTREE_DIRTY, (edge,), f'{worktree} has uncommitted changes')
 
     async def _build(self, tips: tuple[BaseTip, ...]) -> BuiltBase:
         """Steps 2 and 3: the base, whose edges build_base has read back."""
         built = await build_base(self._run, self._repo, main=self._git_ops.config.main_branch, tips=tips)
         if isinstance(built, BaseRefusal):
-            self._abandon(LaunchRefusal.GIT_FAILED, tuple(tip.edge for tip in built.tips), built.detail)
+            self._abandon(_REFUSAL_OF_BASE[built.reason], tuple(tip.edge for tip in built.tips), built.detail)
         return built
 
-    async def _try_own_commits(self, target: StackTarget, built: BuiltBase) -> None:
+    async def _try_own_commits(self, target: StackTarget, edges: tuple[BaseEdge, ...]) -> None:
         """Step 4: a task that already has a stacked branch must replay onto the base cleanly."""
         if await self._git_ops.resolve_branch_sha(self._full_branch) is None:
             return
@@ -297,8 +346,10 @@ class QueuedWorkLaunch:
             return
         trial = await self._git_ops.restack_trial(self._full_branch, target)
         if trial.outcome is not RestackTrialOutcome.CLEAN:
+            conflicts = ', '.join(trial.conflicted_paths)
             self._abandon(
-                LaunchRefusal.REPLAY_CONFLICTS, tuple(tip.edge for tip in built.tips), trial.detail,
+                _REFUSAL_OF_TRIAL[trial.outcome], edges,
+                trial.detail or f'{self._full_branch} conflicts with the base in {conflicts}',
             )
 
     async def _confirm_recorded(self, started: QueuedWorkStart) -> None:
@@ -327,6 +378,28 @@ class QueuedWorkLaunch:
             self._events.emit(EventType.early_start_dispatched, task_id=self._task_id, data=started.event_data())
 
     def _abandon(self, refusal: LaunchRefusal, tips: tuple[BaseEdge, ...], detail: str) -> NoReturn:
+        """Tell the scheduler as the refusal's policy says, report it, and stop the start (PRD 5.5)."""
+        policy = _POLICY[refusal]
+        if policy.memory is not RefusalMemory.NONE:
+            self._scheduler.remember_start_refusal(
+                self._task_id,
+                frozenset(edge.built_on for edge in self._built_on),
+                refusal,
+                retry_after_secs=(
+                    None if policy.memory is RefusalMemory.CONTENT
+                    else self._config.early_start.settle_poll_secs
+                ),
+            )
+        if policy.fault:
+            self._scheduler.note_queued_work_fault(self._task_id, refusal)
+        self._scheduler.note_uncounted_requeue(self._task_id)
+        logger.warning('Task %s: start on queued work abandoned, %s: %s', self._task_id, refusal.value, detail)
+        if self._events is not None:
+            self._events.emit(
+                EventType.early_start_base_refused,
+                task_id=self._task_id,
+                data={'reason': refusal.value, 'tips': _edge_rows(tips), 'detail': detail},
+            )
         raise QueuedWorkStartAbandoned(refusal, tips, detail)
 
 

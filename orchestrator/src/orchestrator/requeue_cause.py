@@ -65,5 +65,17 @@ class RequeueCause(StrEnum):
     REJOIN_STAMP_UNCONSUMED = 'rejoin_stamp_unconsumed'
     """The task store did not land the consume of a ``merge_rejoin`` stamp."""
 
+    QUEUED_WORK_START_ABANDONED = 'queued_work_start_abandoned'
+    """A start on queued work was abandoned before its first agent ran (plans/start-on-queued-work-prd.md 5.5)."""
+
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""
+
+    @property
+    def counts_toward_no_progress(self) -> bool:
+        """Whether this requeue feeds the zero-progress alert; one that was not a dispatch attempt does not."""
+        return self not in NOT_A_DISPATCH_ATTEMPT
+
+
+#: Requeues that were not an attempt at the task: they count toward neither the cap nor the no-progress alert.
+NOT_A_DISPATCH_ATTEMPT: frozenset[RequeueCause] = frozenset({RequeueCause.QUEUED_WORK_START_ABANDONED})

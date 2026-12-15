@@ -252,6 +252,7 @@ async def build_launch_rig(
     harness.git_ops = git_ops
     harness.event_store = rig.store
     harness._escalation_queue = queue
+    harness._run_id = 'run-1'
     monkeypatch.setattr('orchestrator.harness.HAS_STEWARD', False)
     for build in ('build_architect_prompt', 'build_implementer_prompt', 'build_debugger_prompt'):
         setattr(harness.briefing, build, AsyncMock(return_value='Do the task.'))

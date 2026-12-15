@@ -11908,7 +11908,8 @@ class Harness:
         # orchestrator/src/orchestrator/zero_progress_requeue.py (module
         # docstring) for why neither ceiling in this method can see the class of
         # failure that detector catches.
-        self._maybe_zero_progress_requeue_alert(task_id, report)
+        if report.requeue_cause.counts_toward_no_progress:
+            self._maybe_zero_progress_requeue_alert(task_id, report)
 
         if report.outcome == WorkflowOutcome.REQUEUED:
             attempt_cost = report.cost_usd + report.steward_cost_usd

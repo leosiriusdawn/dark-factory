@@ -283,7 +283,7 @@ from orchestrator.plan_descope import (
     done_step_items,
     done_step_records,
 )
-from orchestrator.queued_work_launch import QueuedWorkLaunch
+from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
 from orchestrator.rejoin_wait import close_wait_alarms
@@ -3811,8 +3811,9 @@ class TaskWorkflow:
                 escalate_to_human=True,
             )
 
-        except (WarmLaneRequeue, RestackConflict) as e:
-            # A RestackConflict (task 10473) is an uncounted requeue through
+        except (WarmLaneRequeue, RestackConflict, QueuedWorkStartAbandoned) as e:
+            # A RestackConflict (task 10473) and an abandoned start on queued
+            # work (task 12589) are uncounted requeues through
             # the same table row lookup and re-pend; RestackBlocked and
             # StackRecordUnconfirmed fall through to the broad except.
             #
