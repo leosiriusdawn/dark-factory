@@ -292,7 +292,8 @@ settled, since <date>" section.
 A run that offered growth and could not file it exits 3: the filing did not
 start or raised, or the task server did not answer the key lookup. So a
 lasting failure reaches the lane's red path. Exit 2 still means the cadence
-could not run.
+could not run. Exit 4 means the filing was answered but the growth not yet
+settled could not be rewritten to `unsettled-growth.json`.
 
 Since task 8398 moved `large` and `host` off the gate, the gate's junit no
 longer times them. Their weekly cells therefore read zero until the offline

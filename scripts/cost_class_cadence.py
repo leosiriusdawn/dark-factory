@@ -17,7 +17,8 @@ is measured from the record it first grew from; unsettled-growth.json in the his
 that record's date.
 
 Every line it prints is a comment with no node separator, because the lane parses a generic command's output as
-pytest output. It exits non-zero when it could not run (2) or could not file growth it offered (3):
+pytest output. It exits non-zero when it could not run (2), could not file growth it offered (3), or filed but
+could not record which growth is still unsettled (4):
 
     PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/cost_class_cadence.py --every-days 7 --config dark-factory-orchestrator.yaml
 """
@@ -75,6 +76,7 @@ FILING_CAP = 3
 FILING_INTERVAL_HOURS = 144
 COULD_NOT_RUN = 2
 COULD_NOT_FILE = 3
+COULD_NOT_RECORD = 4
 
 
 @dataclass(frozen=True)
@@ -187,7 +189,7 @@ def _carried(main_checkout: Path, unsettled: Mapping[str, date]) -> dict[str, _R
 def _measured(inputs: CadenceInputs, measure_with: Callable[[Path, Path], Baseline]) -> Baseline | None:
     try:
         baseline = measure_with(inputs.main_checkout, inputs.tree)
-    except (MetricsError, ValueError) as exc:
+    except (MetricsError, OSError, ValueError) as exc:
         say(f'the cadence could not run: {exc}')
         return None
     refused = refusal(baseline, inputs.main_checkout, inputs.tree)
@@ -261,7 +263,8 @@ class _Offer:
 
 async def _file(inputs: CadenceInputs, filer: Filer, offer: _Offer, rows: Sequence[DefectRow]) -> int:
     """File *rows*, then keep as unsettled the offered modules whose rows did not settle; the attempt runs with
-    no rows too, so the tickets of earlier weeks resolve. COULD_NOT_FILE when offered rows could not be filed."""
+    no rows too, so the tickets of earlier weeks resolve. COULD_NOT_FILE when offered rows could not be filed;
+    COULD_NOT_RECORD when the filing was answered but the unsettled growth could not be rewritten."""
     filed = await _attempt(inputs, filer, offer.current, rows)
     if filed is not None:
         settled = {outcome.row.site.anchor for outcome in filed.outcomes if outcome.state.settled}
@@ -271,7 +274,7 @@ async def _file(inputs: CadenceInputs, filer: Filer, offer: _Offer, rows: Sequen
             })
         except OSError as exc:
             say(f'the cadence could not record the growth not yet settled: {exc}')
-            return COULD_NOT_RUN
+            return COULD_NOT_RECORD
     could_not_file = filed is None or filed.lookup_failure is not None
     return COULD_NOT_FILE if rows and could_not_file else 0
 
@@ -303,7 +306,7 @@ async def _attempt(inputs: CadenceInputs, filer: Filer, current: Snapshot, rows:
 async def run_cadence(inputs: CadenceInputs, seams: CadenceSeams, every_days: int) -> int:
     """Measure when the newest baseline is *every_days* old or there is none, write the week's baseline and
     what grew since the previous one, and file notable growth; between due runs, offer again the growth not yet
-    settled. COULD_NOT_RUN or COULD_NOT_FILE when it could not, else 0."""
+    settled. COULD_NOT_RUN, COULD_NOT_FILE or COULD_NOT_RECORD when it could not, else 0."""
     try:
         newest = _newest_record(inputs.main_checkout)
         unsettled = read_unsettled(inputs.main_checkout)
