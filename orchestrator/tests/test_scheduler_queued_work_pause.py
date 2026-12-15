@@ -113,6 +113,18 @@ async def test_switching_off_for_a_pass_and_on_again_resumes(tmp_path, monkeypat
     assert _pause_escalations(rig) == []
 
 
+async def test_a_pass_with_nothing_to_claim_and_the_switch_off_ends_the_pause(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch)
+    _faults(rig, 'A', 'B', 'C')
+    assert len(_pause_escalations(rig)) == 1
+
+    rig.scheduler.config.early_start.enabled = False
+    offer(rig.scheduler, running('S', 'f.py'))
+    assert await rig.scheduler.acquire_next() is None
+
+    assert _pause_escalations(rig) == []
+
+
 async def test_a_fresh_scheduler_resolves_the_pause_escalation_a_restart_orphaned(tmp_path, monkeypatch):
     rig = _rig(tmp_path, monkeypatch)
     _faults(rig, 'A', 'B', 'C')

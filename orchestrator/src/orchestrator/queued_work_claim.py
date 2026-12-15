@@ -473,13 +473,18 @@ class RefusalStreakPause:
     def launched(self) -> None:
         self._reasons.clear()
 
-    def paused_given(self, enabled: bool) -> bool:
-        """Whether starts on queued work are paused, once *enabled* is seen; seeing it off resumes."""
-        if not enabled:
-            self._reasons.clear()
-            if self._paused:
-                self._paused = False
-                self._resolve(pause_sentinel(), self._RESUMED)
+    def observe_switch(self, enabled: bool) -> None:
+        """See ``early_start.enabled``: seeing it off restarts the row and ends the pause, resolving its escalation."""
+        if enabled:
+            return
+        self._reasons.clear()
+        if self._paused:
+            self._paused = False
+            self._resolve(pause_sentinel(), self._RESUMED)
+
+    @property
+    def paused(self) -> bool:
+        """Whether starts on queued work are paused."""
         return self._paused
 
     def resolve_orphaned(self, open_sentinels: Iterable[str]) -> None:
