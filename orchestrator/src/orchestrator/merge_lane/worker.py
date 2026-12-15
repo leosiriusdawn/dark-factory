@@ -6362,8 +6362,9 @@ class SpeculativeMergeWorker:
         """End each request in *held* still at registry MERGING: resolve it
         with *outcome* unless it is already decided, and retire it either way.
 
-        The merger loop's outer ``finally`` only, once that loop has exited
-        (task 7494). The merger loop is what moves a request out of its
+        The merger loop's own exits only (task 7494): its two failure arms,
+        for the iteration's request, and its outer ``finally``, once the loop
+        has exited. The merger loop is what moves a request out of its
         MERGING, so nothing will move these again; left registered, each
         stays listed 'merging' with a live waiter for the life of the
         process, counted in depth and the restart drain and refused by
@@ -11769,6 +11770,7 @@ class SpeculativeMergeWorker:
                     # the registry forever (no Future is ever resolved on
                     # this path; the waiter already cancelled it).
                     self._retire_item(req.request_id)
+                    merging = None
                     continue
                 if self._event_store is not None:
                     self._event_store.emit(
@@ -11816,6 +11818,11 @@ class SpeculativeMergeWorker:
                             # _redrive_coalesce_members is-ancestor checks.
                             actual_main = await self._git_ops.get_main_sha()
                         if await self._hold_back_unstarted_train(req, actual_main):
+                            # Stopping leaves the train MERGING in `merging`,
+                            # for the outer finally to end.  A stand-down has
+                            # requeued or retired it, and it never reached the
+                            # verifier, so the finally's MERGING gate passes
+                            # over it.
                             continue
                         outcome = await _do_train_merge(self, req)
                         # 1867: coalesce-train derail recovery.
@@ -11877,12 +11884,15 @@ class SpeculativeMergeWorker:
                             req.request_id, ItemLifecycleState.MERGING,
                             ItemLifecycleState.AWAITING_VERIFY, live_obj=_train_decided_item,
                         )
+                        merging = None
                         continue
 
                     # ── Docs lane: lands alone on the main tip (task 10996), so no
                     # look-ahead ever stacks on its merge commit.
                     if req.lane == 'docs':
                         await self._land_docs_lane_request(req, actual_main, t0)
+                        # Returned: handed to the verifier, requeued or retired.
+                        merging = None
                         continue
 
                     # ── Step 0: loop-breaker short-circuit ────────────────────
@@ -11929,6 +11939,7 @@ class SpeculativeMergeWorker:
                             req.request_id, ItemLifecycleState.MERGING,
                             ItemLifecycleState.AWAITING_VERIFY, live_obj=_decided_item,
                         )
+                        merging = None
                         continue
 
                     # ── Guard + merge + drop-guard pipeline (MQ-refactor kappa) ──
@@ -11985,6 +11996,7 @@ class SpeculativeMergeWorker:
                             req.request_id, ItemLifecycleState.MERGING,
                             ItemLifecycleState.AWAITING_VERIFY, live_obj=_decided_item,
                         )
+                        merging = None
                         continue
 
                     # ── Merge succeeded ────────────────────────────────────────
@@ -12118,8 +12130,11 @@ class SpeculativeMergeWorker:
                     # Item is now owned by the verifier: the except clauses
                     # below and the outer finally must leave it alone, even if
                     # a dispatch-time re-merge puts it back at MERGING while
-                    # this iteration awaits (task 7494).  Every other hand-off
-                    # above is followed by `continue`, which resets `merging`.
+                    # this iteration awaits (task 7494).  Every hand-off above
+                    # clears `merging` the same way, since a `continue` once
+                    # `_running` is False leaves the loop without passing its
+                    # top; only a train held back for stopping keeps it, still
+                    # MERGING, for the outer finally to end.
                     merging = None
 
                     decided_base = await self._await_dispatch_decision(req) if held else None
@@ -12145,20 +12160,14 @@ class SpeculativeMergeWorker:
                                 merge_result_local.merge_worktree
                             )
                     merge_result_local = None
-                    # End the request only while this iteration still holds
-                    # it at MERGING: the post-handoff look-ahead shares this
-                    # try, and once handed off the request is the verifier's.
-                    # Resolve unless the waiter abandoned it, and retire it
-                    # either way, or the registry lists it 'merging' for the
+                    # End the request this iteration still holds, if any: the
+                    # post-handoff look-ahead shares this try, and once handed
+                    # off the request is the verifier's (`merging` is None).
+                    # Left registered, it would be listed 'merging' for the
                     # life of the process (task 7494; specimen mr-58422f18).
-                    if (
-                        merging is not None
-                        and self._lifecycle.current(merging.request_id) == ItemLifecycleState.MERGING
-                    ):
-                        self._resolve_or_drop_abandoned(merging, MergeOutcome(
-                            'blocked',
-                            reason=f'{WORKTREE_MISSING_REASON_PREFIX}: {exc.path}',
-                        ))
+                    self._end_merging_requests(MergeOutcome(
+                        'blocked', reason=f'{WORKTREE_MISSING_REASON_PREFIX}: {exc.path}',
+                    ), (merging,))
                     # Release any speculation permit held for a prefetched item
                     # that failed before being put on the verifier queue.
                     self._speculation_controller.on_abort()
@@ -12183,14 +12192,10 @@ class SpeculativeMergeWorker:
                                 merge_result_local.merge_worktree
                             )
                     merge_result_local = None
-                    # Same gate and exit as the WorktreeMissing clause above.
-                    if (
-                        merging is not None
-                        and self._lifecycle.current(merging.request_id) == ItemLifecycleState.MERGING
-                    ):
-                        self._resolve_or_drop_abandoned(
-                            merging, MergeOutcome('blocked', reason=f'Merger error: {exc}'),
-                        )
+                    # Same exit as the WorktreeMissing clause above.
+                    self._end_merging_requests(
+                        MergeOutcome('blocked', reason=f'Merger error: {exc}'), (merging,),
+                    )
                     # Release any speculation permit held for a prefetched item
                     # that failed before being put on the verifier queue.
                     self._speculation_controller.on_abort()
