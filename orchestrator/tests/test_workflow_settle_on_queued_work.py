@@ -25,8 +25,10 @@ from _queued_work_settle_rig import (
     conflict_answer,
 )
 from _stacked_repo import commit_files, git, ledger_of
+from _startup_harness import merge_lane_harness_factory
 from _workflow_helpers import submit_blocking_l0
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
 from orchestrator import workflow as workflow_module
 from orchestrator.agents.briefing import BriefingAssembler
@@ -40,7 +42,12 @@ from orchestrator.branch_stack import (
 )
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.queued_work_settle import SettleEntry
+from orchestrator.queued_work_settle import (
+    SETTLE_AGENT_ROLE,
+    UNKNOWN_CATEGORY,
+    WAIT_CATEGORY,
+    SettleEntry,
+)
 from orchestrator.scheduler import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
 
@@ -689,3 +696,71 @@ class TestNoWholeBranchRebaseWhileARecordIsPresent:
             assert merger.head == late.tip_at_read, 'the conflict path rebased the whole branch'
             assert await scene.tip('N') == late.tip_at_read
             assert (await ledger_of(scene.git_ops).read('task/N')).base == late.base
+
+
+def _alarm(queue: EscalationQueue, task_id: str, category: str, *, agent_role: str = SETTLE_AGENT_ROLE) -> str:
+    return queue.submit(Escalation(
+        id=queue.make_id(task_id), task_id=task_id, agent_role=agent_role, severity='blocking',
+        category=category, summary=f'{category} of task {task_id}', detail='filed by a prior run', level=1,
+    ))
+
+
+class TestTheRestartDisposition:
+    """PRD 5.8's restart table: a wait does not survive a restart, so neither do its alarms."""
+
+    async def test_start_up_resolves_the_settles_pending_alarms_and_leaves_other_l1s(self, tmp_path: Path) -> None:
+        make = merge_lane_harness_factory(tmp_path, real_steps=frozenset({'1c-settle-alarms'}))
+        prior = EscalationQueue(tmp_path / 'escalations')
+        waited = _alarm(prior, 'N', WAIT_CATEGORY)
+        unknown = _alarm(prior, 'M', UNKNOWN_CATEGORY)
+        other = _alarm(prior, 'N', WAIT_CATEGORY, agent_role='orchestrator')
+
+        await make().run(prd_path=None, dry_run=True)
+
+        after = EscalationQueue(tmp_path / 'escalations')
+        for alarm in (waited, unknown):
+            record = after.get(alarm)
+            assert record is not None and record.status != 'pending', record
+        kept = after.get(other)
+        assert kept is not None and kept.status == 'pending', kept
+
+
+class TestRow30AChain:
+    """Row 30: M built on N built on S; each lands after what it was built on, M re-stacking once onto N's new tip."""
+
+    async def test_s_then_n_then_m_land_in_order_and_m_restacks_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            s_request = await scene.queue_in_lane('S', {'f.py': 's\n'}, files=('f.py',))
+            scene.agents.work['N'] = {'f.py': 's\nn\n'}
+            scene.agents.work['M'] = {'f.py': 's\nn\nm\n'}
+            # N's request waits in the lane until M has re-stacked onto it.
+            scene.lane_verifier.held['N'] = asyncio.Event()
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            assert _attempt_state(scene, 'N') is AttemptState.SEALED
+            m_slot = scene.start(pending('M', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'M')), label='M waits', slot=m_slot)
+            m_verifies = scene.verify.count('M')
+
+            await scene.land(s_request)
+            await scene.until(lambda: bool(_requests_of(scene, 'N')), label='N settles and submits', slot=n_slot)
+            await scene.until(
+                lambda: scene.verify.count('M') > m_verifies and _attempt_state(scene, 'M') is AttemptState.SEALED,
+                label='M re-stacks onto N and waits again', slot=m_slot,
+            )
+            assert _requests_of(scene, 'M') == []
+            scene.lane_verifier.held['N'].set()
+            n_report = await asyncio.wait_for(n_slot, 60)
+            m_report = await asyncio.wait_for(m_slot, 60)
+
+            assert n_report is not None and n_report.outcome == WorkflowOutcome.DONE, n_report
+            assert m_report is not None and m_report.outcome == WorkflowOutcome.DONE, m_report
+            assert await _on_main(scene, 'f.py') == 's\nn\nm\n'
+            [m_settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'M']
+            assert m_settled['restacks'] == 1, m_settled
+            for task_id, built_on in (('N', ('S',)), ('M', ('S', 'N'))):
+                first_queued = min(_row_ids(scene, EventType.merge_queued, task_id))
+                for predecessor in built_on:
+                    assert min(_row_ids(scene, EventType.merge_finalized, predecessor)) < first_queued, (task_id, predecessor)
