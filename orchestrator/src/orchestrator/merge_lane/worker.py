@@ -12572,11 +12572,12 @@ class SpeculativeMergeWorker:
         return gate.candidate.merge_wt
 
     async def _release_drained_worktrees(self, entry: InflightEntry) -> None:
-        """Return the worktrees of an entry stop() drains from ``_inflight``.
+        """Return the worktrees of an entry ended for shutdown.
 
-        A next head the loop finalized during stop()'s awaits can be parked on
-        its own gate re-verify by then (task 6155): that gate's worktree goes
-        first.  Then the worktree the entry's verify still holds, as every
+        The entry is one stop() drains from ``_inflight``, where a head the loop
+        finalized during stop()'s awaits can be parked on its own gate re-verify
+        (task 6155), or a dispatch ended after stop() is requested (task 7664).
+        A parked gate's worktree goes first.  Then the worktree the entry's verify still holds, as every
         teardown gives it back (task 11485): a gated head's handle names its
         gate's worktree, which is taken but not released twice.  The entry's
         own merge worktree is cold-removed last, only when it is neither path,
@@ -12617,7 +12618,8 @@ class SpeculativeMergeWorker:
         Each outer iteration:
           (a) DISPATCH-FILL: drain the redispatch park then _verifier_queue.get_nowait()
               while a host slot is free (or item is a passthrough).  Each item is
-              dispatched via VerifyDispatcher.dispatch → InflightEntry appended to self._inflight.
+              dispatched via VerifyDispatcher.dispatch; _admit_to_inflight appends its
+              InflightEntry to self._inflight, or ends it once stop() is requested.
           (b) FINALIZE-HEAD: wait on the head's verify in VERIFY_ABANDON_POLL_SECS
               slices with the head still on the deque, going back to (a) whenever
               a host is free for ready work; once the verify is done, popleft()
@@ -12642,8 +12644,10 @@ class SpeculativeMergeWorker:
         _remerge failure) are caught, logged, the request resolved with 'blocked',
         and the loop continues so a single bad item does not crash the queue.
 
-        CancelledError is never absorbed: this loop always terminates when its
-        own task is cancelled.  The loop's sole `except asyncio.CancelledError`
+        A cancel aimed at this loop is absorbed only by the post-stop shutdown end
+        of a dispatched entry (_admit_to_inflight -> _end_entry_for_shutdown), and
+        the loop then returns at its stop check; otherwise it always terminates
+        when its own task is cancelled.  The loop's sole `except asyncio.CancelledError`
         — the FINALIZE-HEAD getter-reuse recovery clause, which re-fetches via a
         fresh get() so no queue item is lost when only `_pending_verifier_get`
         was cancelled — re-raises when `asyncio.current_task().cancelling() > 0`,
