@@ -4,7 +4,7 @@ schema_version: 1
 signal_leaves: ["θ"]
 tasks:
   - label: "α"
-    task_id: null
+    task_id: 14134
     title: "Tool-surface report script and failed-call baseline"
     capabilities:
       - name: "transcript-archive-layout-readable"
@@ -28,7 +28,7 @@ tasks:
           expect: present
           paths: ["plans/tool-surface-slimming-2026-12-15/baseline.json"]
   - label: "β"
-    task_id: null
+    task_id: 14135
     title: "Uncalled built-ins denied at the invoke_agent choke point; watcher, investigator, adjudicator"
     capabilities:
       - name: "invoke-agent-appends-uncalled-builtins"
@@ -63,7 +63,7 @@ tasks:
           paths: ["orchestrator/src/orchestrator/agents/resettled_adjudicator.py"]
           expect: present
   - label: "γ"
-    task_id: null
+    task_id: 14137
     title: "Per-role fused-memory/escalation tool lists from a checked catalogue"
     capabilities:
       - name: "server-factories-buildable-in-process"
@@ -88,7 +88,7 @@ tasks:
           paths: ["shared/src/shared/"]
           expect: present
   - label: "δ"
-    task_id: null
+    task_id: 14136
     title: "Seat definitions deny unused tools; Workflow seats spawn through them; playwright out of .mcp.json"
     capabilities:
       - name: "agent-definition-frontmatter-deny"
@@ -116,7 +116,7 @@ tasks:
           paths: [".mcp.json"]
           expect: absent
   - label: "ε"
-    task_id: null
+    task_id: 14139
     title: "Fused-memory agent-facing tool descriptions, instruction trim, description size ratchet"
     capabilities:
       - name: "fastmcp-description-kwarg"
@@ -141,7 +141,7 @@ tasks:
           expect: present
           paths: ["shared/src/shared/tool_description_budget.py"]
   - label: "ζ"
-    task_id: null
+    task_id: 14140
     title: "Escalation agent-facing tool descriptions and instruction trim"
     capabilities:
       - name: "fastmcp-description-kwarg-escalation"
@@ -159,7 +159,7 @@ tasks:
           kind: manual
           reason: "ζ's ratchet test passing is its own evidence"
   - label: "η"
-    task_id: null
+    task_id: 14138
     title: "Recon stages deny Read/Grep/Glob and drop the escalation server in Stages 1 and 3"
     capabilities:
       - name: "stage-deny-lists"
@@ -177,7 +177,7 @@ tasks:
           kind: manual
           reason: "per-stage server presence is asserted by η's test_stages.py change"
   - label: "θ"
-    task_id: null
+    task_id: 14141
     title: "Gate: one-week before/after tool-surface comparison"
     capabilities:
       - name: "all-levers-landed"
