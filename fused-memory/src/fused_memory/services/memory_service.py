@@ -88,6 +88,7 @@ from fused_memory.services.episode_identity import (
     EpisodeIdentityReconciler,
     EpisodeWriteResult,
 )
+from fused_memory.services.foreign_hold_deferrals import ForeignHoldGate
 from fused_memory.services.graph_mutations import GraphMutations, RemoveEdgesResult
 from fused_memory.services.journaled_ops import EventSink, journaled_backend_call, journaled_op
 from fused_memory.services.mem0_add_outcome import (
@@ -263,6 +264,14 @@ class MemoryService:
                 BillingSource.API_KEY_CREDITS: ApiKeyCreditsParkGuard(self._billing_alarm),
                 BillingSource.PLAN_CAP: PlanRouteParkGuard(self.plan_route),
             }),
+            # Late-bound, so a backend double finished after construction is
+            # the one asked.
+            foreign_hold_gate=ForeignHoldGate(
+                claim_gate=lambda group_id: self._graphiti.foreign_hold(group_id),
+                holder_of=lambda group_id: self._graphiti.identity_holder(group_id),
+                poll_seconds=qcfg.foreign_hold_poll_seconds,
+                alarm_after_seconds=qcfg.foreign_hold_alarm_seconds,
+            ),
             clock=self._queue_clock,
         )
         self.durable_queue.register_callback(
@@ -744,14 +753,20 @@ class MemoryService:
         # Verified inside the identity-lock section below, so no wrongly
         # attached state is visible between the write and its verification.
         referents = value.referents
-        # INV-4: every attempt is counted before add_episode, failures included.
-        self.identity.record_referent_source(referents.source)
 
         # add_episode and the post-write reconcile are one critical section under
         # the per-group identity lock, so entity identity is a write-time
         # guarantee. Every Graphiti write for a group serializes here; Mem0
-        # writes never take this lock. The one unbounded holder.
-        async with self._graphiti.identity_lock(group_id, timeout=None):
+        # writes never take this lock. The one unbounded in-process holder, which
+        # never waits on another process's hold beyond one poll window:
+        # ForeignHoldDeferred returns the row to the queue, its attempt unspent.
+        async with self._graphiti.identity_lock(
+            group_id, timeout=None,
+            defer_foreign_after=self.config.queue.foreign_hold_poll_seconds,
+        ):
+            # INV-4: every attempt is counted before add_episode, failures
+            # included; a deferral is not an attempt.
+            self.identity.record_referent_source(referents.source)
             result = await journaled_backend_call(
                 self._write_journal,
                 write_op_id=envelope.write_op_id,
