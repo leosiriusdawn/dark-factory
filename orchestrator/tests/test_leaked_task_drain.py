@@ -185,7 +185,15 @@ async def _spawns_a_child_when_cancelled() -> None:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        await proc.communicate()
+        try:
+            await proc.communicate()
+        finally:
+            # The next round's cancel lands in communicate(), which leaves the
+            # child running; kill and reap it, as the lane's own git calls do,
+            # so it does not outlive this test's loop.
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
         raise
 
 
