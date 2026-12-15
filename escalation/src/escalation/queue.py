@@ -10,11 +10,12 @@ import logging
 import os
 import re
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Generic, Literal, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypedDict, TypeVar
 
 from shared.timestamps import parse_timestamp_or_warn
 
@@ -27,6 +28,7 @@ from escalation.amendments import (
     elide,
     has_framing,
 )
+from escalation.callback_delivery import Subscription, deliver
 
 # escalation.canonical is a LEAF (zero intra-package imports), which is what
 # makes this import legal at all: dedupe.py imports THIS module at module level,
@@ -62,6 +64,9 @@ from escalation.models import (
     recut_action_conflict,
     resolution_class_missing,
 )
+
+if TYPE_CHECKING:
+    import asyncio
 
 logger = logging.getLogger(__name__)
 
@@ -829,8 +834,11 @@ class EscalationQueue:
     def __init__(self, queue_dir: Path):
         self.queue_dir = Path(queue_dir)
         self.queue_dir.mkdir(parents=True, exist_ok=True)
-        self._notify_callback: Callable[[Escalation], None] | None = None
-        self._resolve_callback: Callable[[Escalation], None] | None = None
+        self._notify_subscription: Subscription | None = None
+        self._resolve_subscription: Subscription | None = None
+        # Deliveries a closed loop refused; see dropped_callback_deliveries.
+        self._dropped_callback_deliveries = 0
+        self._dropped_lock = threading.Lock()
         # Archive listing cache (serves get()/_locate_path).
         # None = not yet built; dict = {dated-subdir-name: set-of-esc-id-stems}.
         # Lazy-built on first archive lookup; incrementally updated in _archive_resolved.
@@ -843,11 +851,46 @@ class EscalationQueue:
         # _locate_path / _cache_archive_negative for the full rationale.
         self._archive_negative_cache: set[str] = set()
 
-    def set_notify_callback(self, callback: Callable[[Escalation], None]) -> None:
-        self._notify_callback = callback
+    def set_notify_callback(
+        self, callback: Callable[[Escalation], None], *,
+        deliver_on: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Register the callback fired for a newly submitted or refreshed pending record.
 
-    def set_resolve_callback(self, callback: Callable[[Escalation], None]) -> None:
-        self._resolve_callback = callback
+        Delivery follows ``escalation/src/escalation/callback_delivery.py``:
+        without *deliver_on* the callback runs inline on the firing thread;
+        with it, the callback runs on that loop, so a ``submit()`` called off
+        the loop returns before the callback runs.
+        """
+        self._notify_subscription = Subscription(callback, deliver_on)
+
+    def set_resolve_callback(
+        self, callback: Callable[[Escalation], None], *,
+        deliver_on: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        """Register the callback fired when a record is resolved, dismissed or parked.
+
+        Delivery follows ``escalation/src/escalation/callback_delivery.py``:
+        without *deliver_on* the callback runs inline on the firing thread;
+        with it, the callback runs on that loop, so ``resolve()``, ``park()``
+        and ``submit_resolved()`` called off the loop return before the
+        callback runs.  An L2 and its cascade members still arrive in firing
+        order.
+        """
+        self._resolve_subscription = Subscription(callback, deliver_on)
+
+    @property
+    def dropped_callback_deliveries(self) -> int:
+        """How many callback deliveries a closed ``deliver_on`` loop refused."""
+        return self._dropped_callback_deliveries
+
+    def _deliver(self, subscription: Subscription | None, escalation: Escalation) -> None:
+        """Deliver *escalation* to *subscription*, if registered; count a dropped delivery."""
+        if subscription is None:
+            return
+        if not deliver(subscription, escalation):
+            with self._dropped_lock:
+                self._dropped_callback_deliveries += 1
 
     def _scan_archive_listing(self) -> dict[str, set[str]]:
         """Build the archive listing from a single rglob scan.
@@ -952,16 +995,8 @@ class EscalationQueue:
                 escalation.id, escalation.task_id,
             )
 
-        self._fire_notify(escalation)
+        self._deliver(self._notify_subscription, escalation)
         return escalation.id
-
-    def _fire_notify(self, escalation: Escalation) -> None:
-        """Fire the notify callback, if set; a failing callback is logged, never raised."""
-        if self._notify_callback:
-            try:
-                self._notify_callback(escalation)
-            except Exception as e:
-                logger.warning(f'Notify callback failed for {escalation.id}: {e}')
 
     def _locate_path(self, escalation_id: str) -> Path | None:
         """Return the on-disk path for *escalation_id*, or None if not found.
@@ -1513,7 +1548,7 @@ class EscalationQueue:
         ``resolution_action`` (task 6617): stamped onto the record when not
         ``None``, inside the locked critical section, so it lands atomically
         with the status flip — in the archived JSON and on the
-        ``_resolve_callback`` argument.  Never written on the already-terminal
+        resolve callback's argument.  Never written on the already-terminal
         path, and not propagated through the member cascade.  Legality is the
         caller's job: ``escalation/action_effects.py::effect_for`` is the
         authority ``escalation/server.py::resolve_issue`` consults first.
@@ -1578,7 +1613,7 @@ class EscalationQueue:
         that vanishes between the two answers ``None``.
 
         Callbacks and cascade run AFTER releasing the lock:
-        - ``_resolve_callback`` fires after the lock is released, preventing
+        - The resolve callback fires after the lock is released, preventing
           re-entrant callback → resolve deadlocks.
         - The member cascade calls ``self.resolve(member_id, …)`` for each L1
           member; each cascaded call takes its OWN distinct sidecar lock
@@ -1599,8 +1634,8 @@ class EscalationQueue:
         - ``resolve()`` is idempotent, so cascading to an already-resolved member
           is a safe no-op.
 
-        Ordering note (for ``_resolve_callback`` consumers):
-        ``_resolve_callback`` fires for the L2 **before** the cascade to member
+        Ordering note (for resolve-callback consumers):
+        The resolve callback fires for the L2 **before** the cascade to member
         L1s begins.  Consumers of the callback that inspect member state will see
         members still pending at callback time; they should re-query member state
         rather than assuming terminality.  This ordering is stable — do not rely
@@ -1701,11 +1736,7 @@ class EscalationQueue:
                 escalation_id, esc.status, ', '.join(esc.pin_declared_by), esc.pin_declared_reason,
             )
 
-        if self._resolve_callback:
-            try:
-                self._resolve_callback(esc)
-            except Exception as e:
-                logger.warning(f'Resolve callback failed for {escalation_id}: {e}')
+        self._deliver(self._resolve_subscription, esc)
 
         # Cascade to member L1s (L2 clusters only — L0/L1 have empty members).
         # Recursion is bounded: L1 members carry empty members[], so no deeper nesting.
@@ -1916,10 +1947,10 @@ class EscalationQueue:
         - _archive_resolved is NOT called (record stays live in queue_dir)
         - resolved_at is NOT set (preserving the resolved_at=None ↔ status='pending' invariant)
 
-        After releasing the per-id lock, fires _resolve_callback(esc) to trigger the harness
+        After releasing the per-id lock, fires the resolve callback to trigger the harness
         teardown (kill workflow + set task 'blocked') — same callback, different escalation state.
 
-        For cluster L2s: fires _resolve_callback per member L1 with an in-memory
+        For cluster L2s: fires the resolve callback per member L1 with an in-memory
         resolved_by='l2-cascade:<L2-id>' stamp (does NOT persist/archive member records —
         members stay pending L1s covering their tasks).
 
@@ -1963,11 +1994,7 @@ class EscalationQueue:
         logger.info('Escalation %s parked (kept open at L2): %s', escalation_id, resolution[:100])
 
         # Fire resolve callback for the L2 itself to trigger harness teardown.
-        if self._resolve_callback:
-            try:
-                self._resolve_callback(esc)
-            except Exception as e:
-                logger.warning('Park callback failed for %s: %s', escalation_id, e)
+        self._deliver(self._resolve_subscription, esc)
 
         # Cluster L2: fire per-member callback with in-memory l2-cascade stamp.
         # Do NOT persist or resolve member records — members stay pending L1s.
@@ -1992,14 +2019,7 @@ class EscalationQueue:
                         continue
                     # In-memory cascade signal only; no disk write.
                     member.resolved_by = cascade_resolved_by(escalation_id)
-                    if self._resolve_callback:
-                        try:
-                            self._resolve_callback(member)
-                        except Exception as e:
-                            logger.warning(
-                                'Park cascade callback failed for member %s of L2 %s: %s',
-                                member_id, escalation_id, e,
-                            )
+                    self._deliver(self._resolve_subscription, member)
                 except Exception as e:
                     logger.warning(
                         'park cascade: error processing member %s of L2 %s: %s',
@@ -2020,7 +2040,7 @@ class EscalationQueue:
 
         Unlike the two-call ``submit()`` + ``resolve()`` pattern, this helper
         performs a single file write (no transient pending intermediate) and
-        fires only ``_resolve_callback`` — never ``_notify_callback``.  This
+        fires only the resolve callback — never the notify callback.  This
         eliminates the spurious "pending escalation" wake that the two-call
         path emits before the resolve callback fires.
 
@@ -2048,7 +2068,7 @@ class EscalationQueue:
         - Best-effort archives via ``os.replace`` into the dated archive subdir
           (same two-step design as ``resolve()``): if the archive move fails,
           the resolved file stays in ``queue_dir`` where ``get()`` can find it.
-        - Fires ``_resolve_callback`` once (if set); never fires ``_notify_callback``.
+        - Fires the resolve callback once (if set); never the notify callback.
         - Returns *escalation* (non-Optional — disk failures raise, no None case).
         """
         require_registered_category(escalation.category)
@@ -2078,11 +2098,7 @@ class EscalationQueue:
         )
 
         # Step 5: fire resolve callback only — never notify callback
-        if self._resolve_callback:
-            try:
-                self._resolve_callback(escalation)
-            except Exception as e:
-                logger.warning(f'Resolve callback failed for {escalation.id}: {e}')
+        self._deliver(self._resolve_subscription, escalation)
 
         return escalation
 
@@ -2507,7 +2523,7 @@ class EscalationQueue:
         logger.info(
             'refresh_pending: refreshed %s (dedupe_count=%d)', escalation_id, esc.dedupe_count,
         )
-        self._fire_notify(esc)
+        self._deliver(self._notify_subscription, esc)
         return esc
 
     def claim_policy_class(
