@@ -332,13 +332,17 @@ class TestRunStartupIdentityScan:
 # ---------------------------------------------------------------------------
 
 
-def _offline_backend(mock_config, monkeypatch) -> GraphitiBackend:
+def _offline_backend(
+    mock_config, monkeypatch,
+) -> tuple[GraphitiBackend, AsyncMock, AsyncMock]:
     """A backend whose initialize() connects offline: no FalkorDB, no LLM, no Responses preflight.
 
     The pattern of
     test_openai_responses_preflight.py::TestGraphitiBackendInitializePreflightWiring:
     connect_offline, a Graphiti double, and an empty openai api_key.  Both
-    maintenance blocks are AsyncMocks on the instance.
+    maintenance blocks are AsyncMocks on the instance, returned as
+    (backend, sweep, scan) so the tests drive and assert on the mocks
+    through their own type.
     """
     import fused_memory.backends.graphiti_client as graphiti_client_module
 
@@ -348,9 +352,11 @@ def _offline_backend(mock_config, monkeypatch) -> GraphitiBackend:
         graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
     )
     backend = GraphitiBackend(mock_config)
-    backend.provision_registered_graphs = AsyncMock()
-    backend._run_startup_identity_scan = AsyncMock(return_value={})
-    return backend
+    sweep = AsyncMock()
+    scan = AsyncMock(return_value={})
+    backend.provision_registered_graphs = sweep
+    backend._run_startup_identity_scan = scan
+    return backend, sweep, scan
 
 
 class TestInitializeRunsNoMaintenance:
@@ -360,12 +366,12 @@ class TestInitializeRunsNoMaintenance:
     async def test_initialize_awaits_neither_the_sweep_nor_the_scan(
         self, mock_config, monkeypatch,
     ):
-        backend = _offline_backend(mock_config, monkeypatch)
+        backend, sweep, scan = _offline_backend(mock_config, monkeypatch)
 
         await backend.initialize()
 
-        backend.provision_registered_graphs.assert_not_awaited()
-        backend._run_startup_identity_scan.assert_not_awaited()
+        sweep.assert_not_awaited()
+        scan.assert_not_awaited()
         assert backend.client is not None
         assert backend._driver is not None
 
@@ -379,10 +385,10 @@ class TestRunStartupMaintenance:
 
     @pytest.mark.asyncio
     async def test_awaits_the_sweep_then_the_scan(self, mock_config, monkeypatch):
-        backend = _offline_backend(mock_config, monkeypatch)
+        backend, sweep, scan = _offline_backend(mock_config, monkeypatch)
         order: list[str] = []
-        backend.provision_registered_graphs.side_effect = lambda: order.append('sweep')
-        backend._run_startup_identity_scan.side_effect = lambda: order.append('scan') or {}
+        sweep.side_effect = lambda: order.append('sweep')
+        scan.side_effect = lambda: order.append('scan') or {}
         await backend.initialize()
 
         await backend.run_startup_maintenance()
@@ -393,24 +399,24 @@ class TestRunStartupMaintenance:
     async def test_a_sweep_failure_still_runs_the_scan_and_does_not_raise(
         self, mock_config, monkeypatch,
     ):
-        backend = _offline_backend(mock_config, monkeypatch)
-        backend.provision_registered_graphs.side_effect = RuntimeError('boom')
+        backend, sweep, scan = _offline_backend(mock_config, monkeypatch)
+        sweep.side_effect = RuntimeError('boom')
         await backend.initialize()
 
         await backend.run_startup_maintenance()  # must not raise
 
-        backend.provision_registered_graphs.assert_awaited_once_with()
-        backend._run_startup_identity_scan.assert_awaited_once()
+        sweep.assert_awaited_once_with()
+        scan.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_a_scan_failure_does_not_raise(self, mock_config, monkeypatch):
-        backend = _offline_backend(mock_config, monkeypatch)
-        backend._run_startup_identity_scan.side_effect = RuntimeError('boom')
+        backend, _sweep, scan = _offline_backend(mock_config, monkeypatch)
+        scan.side_effect = RuntimeError('boom')
         await backend.initialize()
 
         await backend.run_startup_maintenance()  # must not raise
 
-        backend._run_startup_identity_scan.assert_awaited_once()
+        scan.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_refuses_before_initialize(self, mock_config):
