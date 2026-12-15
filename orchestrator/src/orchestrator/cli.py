@@ -17,13 +17,29 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
+from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
-from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, load_program_dotenv, pass_config
-from orchestrator.config import OrchestratorConfig
+from orchestrator.cli_config import (
+    CONFIG_OPTION_HELP_PREFIX,
+    load_program_dotenv,
+    pass_config,
+    pass_config_loader,
+)
+from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
+from orchestrator.open_file_limit import raise_open_file_soft_limit
+from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
+from orchestrator.verify_cache.stage1_report_limits import (
+    FILE_EVERY_HOURS_DEFAULT,
+    FILING_CAP,
+    KEY_FILES_PER_MODULE_DEFAULT,
+    KEY_UNITS_PER_RUN_DEFAULT,
+    LANDINGS_PER_RUN_DEFAULT,
+)
 from orchestrator.verify_cancel import (
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
     WATCHDOG_KILL_GRACE_SECS,
     WatchdogTrigger,
@@ -43,6 +59,13 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
     write_pgid_file,
     write_worktree_path,
+)
+from orchestrator.verify_scope_registry import (
+    ScopeRun,
+    StopCause,
+    reap_dead_runs,
+    registry_dir,
+    scope_run,
 )
 
 if TYPE_CHECKING:
@@ -70,6 +93,11 @@ TEARDOWN_WATCHDOG_TIMEOUT_SECS = 10
 # distinguished contention VerifyResult instead of ever falling back to an
 # ephemeral worktree. Monkeypatchable so tests run the bounded wait fast.
 MERGE_VERIFY_FLOCK_WAIT_SECS = 10.0
+
+# How long cancel-verify waits, across its whole dead-run sweep, for the run it
+# just SIGKILLed to release its scope record's flock (its fds close a moment
+# after the signal). A record still locked at the deadline is a live run's.
+CANCEL_SCOPE_SETTLE_SECS = 5.0
 
 
 def _env_float(name: str, default: float) -> float:
@@ -287,6 +315,26 @@ def main(verbose: bool):
     )
 
 
+def _prepare_process_before_dispatch(logger: logging.Logger) -> None:
+    """Process-wide setup that precedes every agent and verify spawn; each step is non-fatal."""
+    try:
+        raise_open_file_soft_limit()
+    except Exception:
+        logger.warning(
+            'Raising the open-file soft limit (RLIMIT_NOFILE) failed (non-fatal, startup continues)',
+            exc_info=True,
+        )
+    # The sweep is host-wide, so it also reclaims fused-memory's and scripts' orphans.
+    # See shared/src/shared/spawn_temp_files.py::sweep_orphaned_spawn_temp_files.
+    try:
+        sweep_orphaned_spawn_temp_files()
+    except Exception:
+        logger.warning(
+            'Startup sweep of orphaned agent-spawn temp files failed (non-fatal, startup continues)',
+            exc_info=True,
+        )
+
+
 @main.command()
 @click.option('--prd', type=click.Path(exists=True, path_type=Path), default=None,
               help='Path to PRD markdown file (omit to run existing tasks)')
@@ -298,20 +346,22 @@ def main(verbose: bool):
 @click.option('--force-dirty-start', is_flag=True,
               help='project_root with uncommitted changes always starts; this '
                    'silently skips filing the born-at-L2 cleanup escalation')
-@click.option('--retag-modules', is_flag=True,
-              help='Force re-tag all non-done/cancelled tasks with code modules')
 @click.option('--until-idle', is_flag=True,
               help='Exit when the task queue drains (default: run forever, '
                    'idling for newly-scheduled tasks)')
 def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str | None,
-        force_dirty_start: bool, retag_modules: bool, until_idle: bool):
+        force_dirty_start: bool, until_idle: bool):
     """Run the orchestrator against a PRD, or execute existing tasks if no PRD given."""
-    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+    from orchestrator.deployed_sha import (
+        RUN_STARTUP_MODULE,
+        capture_deployed_sha,
+        resolve_code_checkout,
+    )
 
     # Task 6565 (D1): importing the harness loads the whole verify wire path, so
     # bracketing this one import records which commit the process runs.
     deployed_sha = capture_deployed_sha(
-        resolve_code_checkout(), lambda: importlib.import_module('orchestrator.harness'),
+        resolve_code_checkout(), lambda: importlib.import_module(RUN_STARTUP_MODULE),
     )
     from orchestrator.harness import Harness
 
@@ -325,16 +375,7 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
         )
         sys.exit(1)
     logger = logging.getLogger(__name__)
-    # Process start, before this process spawns any agent; the sweep is host-wide, so it
-    # also reclaims fused-memory's and scripts' orphans. See
-    # shared/src/shared/spawn_temp_files.py::sweep_orphaned_spawn_temp_files.
-    try:
-        sweep_orphaned_spawn_temp_files()
-    except Exception:
-        logger.warning(
-            'Startup sweep of orphaned agent-spawn temp files failed (non-fatal, startup continues)',
-            exc_info=True,
-        )
+    _prepare_process_before_dispatch(logger)
     harness = Harness(config, deployed_sha=deployed_sha)
 
     async def _main():
@@ -359,7 +400,6 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
         return await harness.run(
             prd, dry_run=dry_run, delay_secs=delay_secs,
             force_dirty_start=force_dirty_start,
-            retag_modules=retag_modules,
             until_idle=until_idle,
             apply_project_slice_weight=True,
         )
@@ -442,7 +482,11 @@ def flake_ledger_cmd(config: OrchestratorConfig):
     """
     # Named flake_ledger_cmd so the function does not shadow the flake_ledger module.
     from orchestrator.flake_ledger import ledger_db_path
-    from orchestrator.flake_report import build_report, corroborate_owners, render_report
+    from orchestrator.flake_report import (
+        build_configured_report,
+        corroborate_owners,
+        render_report,
+    )
 
     # Built only when there are owners to read, so an absent ledger never builds one.
     async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
@@ -452,9 +496,45 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
         return await client.get_statuses(ids)
 
-    report = build_report(ledger_db_path(Path(config.project_root)))
+    report = build_configured_report(ledger_db_path(Path(config.project_root)), config.flake_ledger)
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))
+
+
+@main.command('flake-ledger-accept')
+@pass_config()
+@click.argument('test_id')
+@click.option(
+    '--ruling', required=True,
+    help='The human won\'t-fix ruling this cites: who ruled, when, and the item, '
+         'for example "Leo 2026-11-28, item 731".',
+)
+def flake_ledger_accept_cmd(config: OrchestratorConfig, test_id: str, ruling: str):
+    """Record a won't-fix acceptance for TEST_ID's open debt row.
+
+    Refused unless the row's owner reads cancelled or gone, read live from
+    fused-memory. While the acceptance holds, the age backstop skips the row and
+    `orchestrator flake-ledger` shows it ACCEPTED. This writes the ledger only,
+    never task status.
+    """
+    from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+    from orchestrator.flake_debt_acceptance import AcceptRefused, accept_debt
+    from orchestrator.flake_ledger import ledger_db_path
+    from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
+    from orchestrator.scheduler import Scheduler
+
+    client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
+    outcome = asyncio.run(accept_debt(
+        ledger_db_path(Path(config.project_root)), test_id, ruling=ruling, task_client=client,
+        owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
+    ))
+    if isinstance(outcome, AcceptRefused):
+        click.echo(f'flake-ledger-accept: {outcome.refusal}: {outcome.detail}', err=True)
+        sys.exit(1)
+    click.echo(
+        f'accepted {outcome.test_id} cycle {outcome.open_count} owner {outcome.owner_task_id} '
+        f'as won\'t-fix: {outcome.ruling}'
+    )
 
 
 @main.group('verify-cache')
@@ -490,19 +570,191 @@ def verify_cache_status_cmd(config: OrchestratorConfig):
 
 @verify_cache_group.command('audit-run')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree audited.')
-@click.option('--log-dir', type=click.Path(path_type=Path), default=None,
-              help='Where each module\'s raw output is written '
-                   '(default: <project_root>/.df-verify-cache-audit).')
-def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None):
-    """Run every module's test leg uncached, printing failures as <module>::<node id>.
+@click.argument('nodes', nargs=-1)
+def verify_cache_audit_run_cmd(config: OrchestratorConfig, nodes: tuple[str, ...]):
+    """Run every module's test, lint and type legs uncached, printing failures as <module>::<node id>.
 
+    A red lint or type leg names no test and prints as <module>::__leg__.py::<leg>.
     The offline lane's verify-cache-audit command (plans/verify-result-cache-prd.md § Audit).
+    Given NODES, as it prints them, it runs only those tests, each in its module's serial
+    confirm form, and each named lint or type leg whole, as the lane's narrowed confirm does.
+    Each run's logs, and a detect's pass record, go to a new directory of the observation store
+    under the tree's main checkout's data/ (verify_cache/observation_store.py).
     """
-    from orchestrator.verify_cache.audit_run import DEFAULT_LOG_DIR, drop_runner_only_env, run_audit
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env, run_audit
+    from orchestrator.verify_cache.observation_store import store_of
 
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
-    sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR)))
+    sys.exit(asyncio.run(run_audit(tree, config, store_of(tree), nodes)))
+
+
+def _checked_plain_every_option(_ctx: click.Context, _param: click.Parameter, value: int) -> int:
+    try:
+        return checked_plain_every(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
+@verify_cache_group.command('observe-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree observed.')
+@click.option('--every-hours', type=click.FloatRange(min=0, min_open=True), required=True,
+              help='How long a usable pass of either kind, observed or plain, stays current before the next is due.')
+@click.option('--plain-every', type=int, default=PLAIN_EVERY_DEFAULT, show_default=True,
+              callback=_checked_plain_every_option,
+              help='One due pass in this many runs plain, without the observer, as the baseline for what '
+                   'observing costs; 0 means never.')
+def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float, plain_every: int):
+    """Run every module's test leg under the verify cache's observer, when a pass is due.
+
+    The offline lane's verify-cache-observe command (plans/verify-result-cache-prd-a7-per-test.md O6b).
+    Each test that failed under observation is re-run unobserved and flagged; the pass record goes
+    to the observation store under the tree's main checkout's data/. One due pass in --plain-every
+    runs plain instead: each module once, unobserved, timed as the baseline (A7.22). Exits 0 when no
+    pass is due or the pass left a usable record, 1 when it could not run or left none; it never names a test.
+    """
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import ObservedPassInputs, observe_run, real_seams
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    inputs = ObservedPassInputs(tree, config, store_of(tree), every_hours, plain_every=plain_every)
+    sys.exit(asyncio.run(observe_run(inputs, real_seams(tree, config))))
+
+
+@verify_cache_group.command('observed-pass-check')
+def verify_cache_observed_pass_check_cmd():
+    """Check that the newest observed pass in the store of the current directory's main checkout is usable.
+
+    Exits 0 when it is, 75 when there is no observed pass yet, and 1 when it is unusable or the
+    store cannot be read. The last line is a compact JSON note of the verdict.
+    """
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import run_check
+
+    sys.exit(run_check(store_of(Path.cwd())))
+
+
+@verify_cache_group.command('report')
+@pass_config_loader(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree. '
+                         'Not needed with --check or --capstone-check.')
+@click.option('--file-every-hours', type=click.FloatRange(min=0, min_open=True), default=FILE_EVERY_HOURS_DEFAULT,
+              help=f'At most {FILING_CAP} defect tasks are filed per this many hours; '
+                   f'the report\'s own window ({FILE_EVERY_HOURS_DEFAULT:g}) when omitted.')
+@click.option('--key-units-per-run', type=click.IntRange(min=1), default=KEY_UNITS_PER_RUN_DEFAULT,
+              help='At most this many units are keyed per run; a unit keys one (observed pass, commit) pair '
+                   'or compares two observations of one pass\'s sampled tests.')
+@click.option('--landings-per-run', type=click.IntRange(min=1), default=LANDINGS_PER_RUN_DEFAULT,
+              help='At most this many landings on main have their fall-back places computed per run.')
+@click.option('--key-files-per-module', type=click.IntRange(min=1), default=KEY_FILES_PER_MODULE_DEFAULT,
+              help='Every test of this many test files per module is sampled for the key figures.')
+@click.option('--check', is_flag=True,
+              help='Run no report: answer whether the newest report run measured every section and its filing is '
+                   'done (predicate πR), reading the records of the current directory\'s main checkout.')
+@click.option('--capstone-check', is_flag=True,
+              help='Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes '
+                   'since its anchor (predicate πC), reading the current directory\'s main checkout.')
+def verify_cache_report_cmd(
+    config_loader: Callable[[], OrchestratorConfig], file_every_hours: float, key_units_per_run: int,
+    landings_per_run: int, key_files_per_module: int, check: bool, capstone_check: bool,
+):
+    """Print the stage-1 report's four defect tables from the observation store, filing the first and the third,
+    its key figures, the cost of observing and the capstone's anchor.
+
+    plans/verify-result-cache-prd-a7-per-test.md A7.4 and leaves R2 and R3. Every line is a '# ' comment naming no
+    test. The key figures say how often a narrow key would have held at a merge verify, what differed between runs
+    under the same key, and which fall-back places tests reach; they file nothing.
+    The work per run is bounded: each run keys at most the given units and landings and keeps the rest for later.
+    Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
+    an unreachable task server or a filing already in progress is printed and exits 0.
+
+    --check and --capstone-check (A7.20's πR and πC) run no report and need no config: each reads the records of
+    the current directory's main checkout, writes nothing, ends with a compact JSON note, and exits 0 on pass,
+    75 on not yet and 1 when a record cannot be read or the directory is in no checkout.
+    """
+    from datetime import UTC, datetime
+
+    from shared.project_layout import CheckoutRootError, main_checkout_of, runs_db
+
+    from orchestrator.verify_cache.defect_filing import file_rows
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.stage1.keying_run import KeyingLimits
+    from orchestrator.verify_cache.stage1_report import (
+        EXIT_COULD_NOT_READ,
+        ReportInputs,
+        run_report,
+    )
+    from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
+
+    if check and capstone_check:
+        raise click.UsageError('give at most one of --check and --capstone-check')
+    if check or capstone_check:
+        from orchestrator.verify_cache.stage1_report_checks import (
+            run_capstone_check,
+            run_report_check,
+            run_unreadable,
+        )
+
+        try:
+            checkout = main_checkout_of(Path.cwd())
+        except CheckoutRootError as exc:
+            sys.exit(run_unreadable(f'no main checkout for {Path.cwd()}: {exc}'))
+        if check:
+            sys.exit(run_report_check(checkout))
+        main_ref = GitConfig.model_fields['main_branch'].default
+        sys.exit(asyncio.run(run_capstone_check(checkout, main_ref, datetime.now(UTC))))
+
+    config = config_loader()
+    tree = Path(config.project_root)
+    try:
+        main_checkout = main_checkout_of(tree)
+    except CheckoutRootError as exc:
+        say(f'{STATE_TEXT[SectionState.COULD_NOT_READ]}: no main checkout for {tree}: {exc}')
+        sys.exit(EXIT_COULD_NOT_READ)
+    inputs = ReportInputs(
+        tree=tree,
+        store=store_of(tree),
+        main_checkout=main_checkout,
+        filer=functools.partial(file_rows, config.fused_memory.url),
+        file_every_hours=file_every_hours,
+        now=datetime.now(UTC),
+        home=Path.home(),
+        runs_db=runs_db(main_checkout),
+        main_ref=config.git.main_branch,
+        keying=KeyingLimits(key_units_per_run, landings_per_run, key_files_per_module),
+    )
+    sys.exit(asyncio.run(run_report(inputs)))
+
+
+@verify_cache_group.command('record-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree recorded.')
+@click.option('--log-dir', type=click.Path(path_type=Path), default=None,
+              help='Where each module\'s raw output and shards are written '
+                   '(default: <project_root>/.df-verify-cache-record).')
+@click.option('--registry', 'registry_path', type=click.Path(path_type=Path), default=None,
+              help='The registry the recordings are written to '
+                   '(default: the registry of the tree\'s main checkout).')
+def verify_cache_record_run_cmd(config: OrchestratorConfig, log_dir: Path | None, registry_path: Path | None):
+    """Run every module's test leg with per-test recording on, and record each green module's tests.
+
+    The offline lane's verify-cache-record command (plans/verify-result-cache-prd.md A3).
+    """
+    from shared.project_layout import CheckoutRootError, main_checkout_of
+
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.record_run import DEFAULT_LOG_DIR, run_record
+    from orchestrator.verify_cache.registry import Registry, registry_db_path
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    if registry_path is None:
+        try:
+            registry_path = registry_db_path(main_checkout_of(tree))
+        except CheckoutRootError as exc:
+            raise click.ClickException(f'cannot find the main checkout of {tree}: {exc}') from exc
+    sys.exit(asyncio.run(run_record(tree, config, log_dir or tree / DEFAULT_LOG_DIR, Registry(registry_path))))
 
 
 @verify_cache_group.command('enable')
@@ -554,6 +806,27 @@ def verify_cache_enable_cmd(reason: str, config: OrchestratorConfig):
         sys.exit(1)
     for escalation_id in resolved:
         click.echo(f'resolved kill-switch blocker {escalation_id}')
+
+
+@main.group('merge-test-schedule')
+def merge_test_schedule_group():
+    """The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md)."""
+
+
+@merge_test_schedule_group.command('plan')
+@pass_config()
+@click.option('--tip', required=True, help='The commit to plan, as one request on its merge-base with main.')
+def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
+    """Print what the schedule would run on --tip, and why, as a record-only dispatch would plan it.
+
+    READ ONLY: it will NOT create the schedule store.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.merge_test_schedule.plan_command import plan_report
+
+    for line in plan_report(config, tip, datetime.now(UTC)):
+        click.echo(line)
 
 
 @main.command('probe-models')
@@ -794,6 +1067,22 @@ def check_config(config_path: Path | None):
     sys.exit(1)
 
 
+@main.command('describe-config-key')
+@click.argument('path')
+def describe_config_key_cmd(path: str):
+    """Say whether PATH is an orchestrator config key, and what kind.
+
+    PATH is a dotted YAML path such as git.spare_warm_lanes. The command reads
+    the OrchestratorConfig schema and no config file, so it answers the same for
+    any project. The reload tier comes from config.py::RELOADABLE_FIELDS. Exits 0
+    for a key or section and 1 when no such key exists. To lint a whole config
+    file, use check-config.
+    """
+    result = describe_config_key(path, OrchestratorConfig, RELOADABLE_FIELDS)
+    click.echo(render_config_key_lookup(result))
+    sys.exit(0 if isinstance(result, ConfigKey) else 1)
+
+
 def _hand_exit_to_fired_watchdog(
     fired: threading.Event | None, thread: threading.Thread | None,
 ) -> None:
@@ -813,14 +1102,50 @@ def _hand_exit_to_fired_watchdog(
 
     The watchdog's SIGTERM routinely makes the body RAISE rather than return
     (e.g. it kills ``git worktree add``, rc=-15), so the shared prologue
-    (:func:`_run_remote_verify`) calls this from its ``finally``: every exit
-    path must hand off, not just a return.
+    (:func:`_run_remote_verify`) calls this from its ``finally``, through
+    :func:`_release_then_hand_exit_to_fired_watchdog`: every exit path must
+    hand off, not just a return.
     """
     if fired is None or not fired.is_set():
         return
     if thread is not None:
         thread.join()
     sys.exit(1)
+
+
+def _release_then_hand_exit_to_fired_watchdog(
+    hold: contextlib.ExitStack,
+    fired: threading.Event | None,
+    thread: threading.Thread | None,
+) -> None:
+    """Release everything a remote verify run entered, then hand its exit to a fired watchdog.
+
+    The hand-off runs even when a release raises. A release that raises is an
+    infrastructure error: it exits 1 with an ``Error:`` line, not a traceback.
+    """
+    try:
+        hold.close()
+    except Exception as e:
+        click.echo(f'Error: verify cleanup failed: {e}', err=True)
+        sys.exit(1)
+    finally:
+        _hand_exit_to_fired_watchdog(fired, thread)
+
+
+async def _cancel_on_termination_signals(
+    coro: Coroutine[Any, Any, 'VerifyResult'],
+) -> 'VerifyResult':
+    """Await *coro*, letting SIGTERM/SIGHUP cancel it so every ``finally`` runs.
+
+    Installed only on the main thread: in-process callers run verify-task on
+    worker threads, where a signal handler cannot be installed.
+    """
+    if threading.current_thread() is threading.main_thread():
+        loop = asyncio.get_running_loop()
+        cancel = _make_cancel_handler(asyncio.current_task(), logging.getLogger(__name__))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            loop.add_signal_handler(sig, cancel, sig.name)
+    return await coro
 
 
 class _RemoteVerifyContext(NamedTuple):
@@ -832,6 +1157,46 @@ class _RemoteVerifyContext(NamedTuple):
 
 
 _SpecT = TypeVar('_SpecT')
+
+
+def _start_dispatch_watchdog(
+    pgid: int, scopes: ScopeRun,
+) -> tuple[threading.Event, threading.Thread]:
+    """Start the connection-death watchdog (task 2308 γ); return its fired flag and thread.
+
+    The watchdog ties this process's lifetime to the ssh dispatch channel on
+    fd 0. It fires on stdin EOF (channel closed) or heartbeat starvation (hard
+    partition), killing the build subtree and self-exiting instead of
+    surviving as a setsid orphan. It kills *pgid*, the pgid file's group, so a
+    concurrent cancel-verify still tree-kills coherently.
+
+    The fire callback sets the flag as its FIRST action, strictly before any
+    signal is sent, so the flag always happens-before the kill that unblocks
+    _run_cmd's awaited subprocess. Without it, a killed build command returns
+    a normal (if failed) VerifyResult up through the body, and the main
+    thread can print it and exit 0 in a race against fire_watchdog_kill's own
+    grace-period sleep + os._exit(1), observed as flaky exit codes on the same
+    watchdog-fired outcome (task 2309 boundary gate).
+    :func:`_hand_exit_to_fired_watchdog` reads the flag.
+
+    The kill reaches only /proc descendants and ends in os._exit, which skips
+    the scope-run close, so the callback stops the run's scopes first.
+    """
+    heartbeat_timeout = _env_float(WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS)
+    grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
+    fired = threading.Event()
+
+    def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
+        fired.set()
+        try:
+            scopes.stop_all(StopCause.WATCHDOG)
+        finally:
+            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
+
+    thread = start_stdin_watchdog(
+        pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
+    )
+    return fired, thread
 
 
 def _run_remote_verify(
@@ -847,13 +1212,18 @@ def _run_remote_verify(
 ) -> None:
     """The prologue and exit contract every remote verify subcommand shares.
 
-    Parses ``--spec``, joins its own process group and writes
-    the pgid file (with ``--request-id``), enters *preflight*, starts the
-    stdin watchdog, then runs *body*.  Prints one VerifyResult JSON to stdout
-    and exits 0 whenever it has one (even ``passed=False``); exits 1 on bad
-    input or an infrastructure error.  *preflight* yields a VerifyResult to
-    emit instead of running *body*, or None to proceed; whatever it holds is
-    released first on the way out.
+    Parses ``--spec``, joins its own process group and writes the pgid file
+    (with ``--request-id``), enters *preflight*, enters the run's scope
+    record, starts the stdin watchdog, then runs *body*.  Prints one
+    VerifyResult JSON to stdout and exits 0 whenever it has one (even
+    ``passed=False``); exits 1 on bad input, an infrastructure error or a
+    SIGTERM/SIGHUP (which cancels *body* so every cleanup still runs).  A
+    failure while entering the preflight, the scope record or the watchdog is
+    an infrastructure error like one in *body*.  *preflight* yields a
+    VerifyResult to emit instead of running *body*, or None to proceed.
+    Everything entered after the pgid file is released on every path out,
+    and the pgid file is removed last; a release that raises is an
+    infrastructure error too, and a fired watchdog still owns the exit.
     """
     from orchestrator.git_ops import GitOps
     from orchestrator.verify_runner import result_to_json
@@ -872,70 +1242,44 @@ def _run_remote_verify(
     # Cancellation support: write pgid file before starting work so that a
     # concurrent `cancel-verify --request-id X` can locate and kill this process.
     pgf: Path | None = None
+    pgid: int | None = None
     if request_id is not None:
         pgf = pgid_file(git_ops.worktree_base, request_id)
         pgid = start_own_process_group()
         write_pgid_file(pgf, pgid)
     ctx = _RemoteVerifyContext(config, git_ops, pgf)
 
-    preflight_hold = contextlib.ExitStack()
-    preflight_result = (
-        preflight_hold.enter_context(preflight(ctx)) if preflight is not None else None
-    )
-    if preflight_result is not None:
-        preflight_hold.close()
+    hold = contextlib.ExitStack()
+    if pgf is not None:
         # Always remove the pgid file so cancel-verify knows this run is done.
-        if pgf is not None:
-            remove_pgid_file(pgf)
-        # Any preflight result exits 0: stdout is the only channel to
-        # RemoteRunner, which reads a non-zero exit as RunnerUnavailable and
-        # discards the result.
-        click.echo(result_to_json(preflight_result))
-        return
-
-    # Connection-death watchdog (task 2308 γ): ties this process's lifetime to
-    # the ssh dispatch channel on fd 0. Fires on stdin EOF (channel closed) or
-    # heartbeat starvation (hard partition), killing the build subtree and
-    # self-exiting instead of surviving as a setsid orphan. Same pgid as the
-    # pgid file, so a concurrent cancel-verify still tree-kills coherently.
-    #
-    # watchdog_fired is set as the FIRST action of the fire callback --
-    # strictly before any signal is sent -- so it always happens-before the
-    # kill that unblocks _run_cmd's awaited subprocess. Without this flag,
-    # a killed build command returns a normal (if failed) VerifyResult up
-    # through the body, and the main thread can reach the click.echo/return
-    # below and exit 0 in a race against fire_watchdog_kill's own grace-period
-    # sleep + os._exit(1) -- observed as flaky exit codes on the same
-    # watchdog-fired outcome (task 2309 boundary gate).
+        # Registered first, so it runs last, even if a later exit raises.
+        hold.callback(remove_pgid_file, pgf)
     watchdog_fired: threading.Event | None = None
     watchdog_thread: threading.Thread | None = None
-    if request_id is not None:
-        heartbeat_timeout = _env_float(
-            'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS', WATCHDOG_HEARTBEAT_TIMEOUT_SECS
-        )
-        grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
-        watchdog_fired = threading.Event()
-
-        def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
-            watchdog_fired.set()
-            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
-
-        watchdog_thread = start_stdin_watchdog(
-            pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
-        )
-
     try:
-        result = asyncio.run(body(ctx, spec))
+        result = hold.enter_context(preflight(ctx)) if preflight is not None else None
+        if result is None:
+            # Every scope a leg starts is recorded in this run and stopped when it
+            # ends; entering also stops the scopes of this project's dead runs. A
+            # remote host runs no orchestrator, so nothing else would (task 7805).
+            scopes = hold.enter_context(
+                scope_run(registry_dir(git_ops.worktree_base), project=str(config.project_root))
+            )
+            if pgid is not None:
+                watchdog_fired, watchdog_thread = _start_dispatch_watchdog(pgid, scopes)
+            result = asyncio.run(_cancel_on_termination_signals(body(ctx, spec)))
+    except asyncio.CancelledError:
+        click.echo('Error: verify cancelled by a termination signal', err=True)
+        sys.exit(1)
     except Exception as e:
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
     finally:
-        preflight_hold.close()
-        # Always remove the pgid file so cancel-verify knows this run is done.
-        if pgf is not None:
-            remove_pgid_file(pgf)
-        _hand_exit_to_fired_watchdog(watchdog_fired, watchdog_thread)
+        _release_then_hand_exit_to_fired_watchdog(hold, watchdog_fired, watchdog_thread)
 
+    # Any result exits 0, a preflight verdict included: stdout is the only
+    # channel to RemoteRunner, which reads a non-zero exit as RunnerUnavailable
+    # and discards the result.
     click.echo(result_to_json(result))
 
 
@@ -1074,23 +1418,37 @@ def _merge_lane_gate(ctx: _RemoteVerifyContext) -> Iterator['VerifyResult | None
             release_merge_verify_flock(compat_fd)
 
 
-@contextlib.asynccontextmanager
-async def _verify_worktree_lifetime(
-    ctx: _RemoteVerifyContext, wt: Path,
-) -> AsyncIterator[Path]:
-    """Own *wt* for one remote verify: record it beside the pgid file, always remove it.
-
-    The record lets a cancel-verify, whose SIGKILL skips this ``finally``, reap
-    *wt* instead.
-    """
+@contextlib.contextmanager
+def _worktree_recorded(ctx: _RemoteVerifyContext, wt: Path) -> Iterator[Path]:
+    """Record *wt* beside the pgid file while the run uses it, so cancel-verify can find it."""
     try:
         if ctx.pgid_path is not None:
             write_worktree_path(ctx.pgid_path, wt)
         yield wt
     finally:
-        await ctx.git_ops.cleanup_merge_worktree(wt)
         if ctx.pgid_path is not None:
             remove_worktree_path(ctx.pgid_path)
+
+
+@contextlib.asynccontextmanager
+async def _verify_worktree_lifetime(
+    ctx: _RemoteVerifyContext, wt: Path,
+) -> AsyncIterator[Path]:
+    """Own throwaway *wt* for one remote verify: record it, always remove it, then drop the record.
+
+    The record lets a cancel-verify, whose SIGKILL skips this ``finally``, reap
+    *wt* instead.
+    """
+    from orchestrator.task_verify_lane import is_lane_name
+
+    if is_lane_name(wt.name):
+        raise ValueError(f'a task-verify lane is never removed: {wt} reached a throwaway lifetime')
+    with contextlib.ExitStack() as recorded:
+        try:
+            recorded.enter_context(_worktree_recorded(ctx, wt))
+            yield wt
+        finally:
+            await ctx.git_ops.cleanup_merge_worktree(wt)
 
 
 async def _verify_merge_body(
@@ -1211,12 +1569,19 @@ def _task_spec_for_sha(sha: str, spec_json: str) -> 'TaskVerifySpec':
 async def _verify_task_body(
     sha: str, ctx: _RemoteVerifyContext, spec: 'TaskVerifySpec',
 ) -> 'VerifyResult':
-    """verify-task's body: a fresh ephemeral worktree at *sha*, then the task-role verify."""
+    """verify-task's body: the task-role verify at *sha* in a claimed lane, else a throwaway worktree."""
+    from orchestrator.task_verify_lane import claim_task_verify_lane
     from orchestrator.task_verify_run import run_task_verify_on_worktree
 
+    async with claim_task_verify_lane(ctx.config, ctx.git_ops, sha) as lane:
+        if lane.path is not None:
+            with _worktree_recorded(ctx, lane.path):
+                result = await run_task_verify_on_worktree(lane.path, ctx.config, spec)
+            return lane.facts.applied_to(result)
     wt = await ctx.git_ops.create_ephemeral_verify_worktree(sha)
     async with _verify_worktree_lifetime(ctx, wt):
-        return await run_task_verify_on_worktree(wt, ctx.config, spec)
+        result = await run_task_verify_on_worktree(wt, ctx.config, spec)
+    return lane.facts.applied_to(result)
 
 
 @main.command('verify-task')
@@ -1229,11 +1594,15 @@ async def _verify_task_body(
                    'pgid and worktree under <worktree_base>/.merge_verify_pgids/ for '
                    '``orchestrator cancel-verify --request-id X``.')
 def verify_task(sha: str, spec_json: str, config: OrchestratorConfig, request_id: str | None):
-    """Run a task-role verify of --sha on a fresh ephemeral worktree; print one VerifyResult JSON.
+    """Run a task-role verify of --sha; print one VerifyResult JSON.
 
-    Exit 0 on any verdict; exit 1 on a config, spec or infrastructure error, or
-    when the stdin watchdog fires.  The worktree is recorded beside the pgid
-    file so ``cancel-verify`` reaps it.  Always ephemeral: no lane flock, no
+    With ``git.task_verify_lanes`` > 0 it runs in a persistent task-verify lane,
+    which is never removed; with lanes off, or when no lane can be used, in a
+    throwaway ``_merge-`` worktree, and the result's lane fields say why
+    (plans/task-verify-lanes-prd.md §5 C5–C7).  Exit 0 on any verdict; exit 1
+    on a config, spec or infrastructure error, or when the stdin watchdog
+    fires.  The worktree is recorded beside the pgid file so ``cancel-verify``
+    finds it, and reaps it when it is a throwaway.  No merge-lane flock, no
     unscoped typecheck, no flake suppression.  PRD:
     plans/remote-task-leg-verify-prd.md §5.3.
     """
@@ -1320,6 +1689,46 @@ def _recorded_merge_worktree_remover(git_ops: 'GitOps') -> Callable[[Path], None
     return remove
 
 
+@main.group('verify-lanes')
+def verify_lanes_group():
+    """This host's persistent task-verify lanes (plans/task-verify-lanes-prd.md §5 C10)."""
+
+
+@verify_lanes_group.command('status')
+@pass_config()
+def verify_lanes_status_cmd(config: OrchestratorConfig):
+    """Print one JSON object: the lane root, whether its marker is valid, and each lane's state.
+
+    READ ONLY: it takes no lane lock and creates no file.
+    """
+    from orchestrator.git_ops import GitOps
+    from orchestrator.task_verify_lane import lane_status
+
+    status = lane_status(config, GitOps(config.git, config.project_root))
+    click.echo(json.dumps(status.to_dict()))
+
+
+@verify_lanes_group.command('reset')
+@pass_config()
+def verify_lanes_reset_cmd(config: OrchestratorConfig):
+    """Drop each free lane's kept build directories and print one JSON report.
+
+    A locked lane, or one a live process still uses, is skipped; no process is
+    stopped.  Exit 0 when every lane was reset, 3 when any was skipped, and 1,
+    touching nothing, when the lane root may not hold lanes.
+    """
+    from orchestrator.git_ops import GitOps
+    from orchestrator.task_verify_lane import LaneNote, reset_lanes
+
+    report = asyncio.run(reset_lanes(config, GitOps(config.git, config.project_root)))
+    if not report.root.usable:
+        click.echo(f'Error: {LaneNote.LANE_ROOT_UNAVAILABLE}: {report.root.problem}', err=True)
+        sys.exit(1)
+    click.echo(json.dumps(report.to_dict()))
+    if not report.all_reset:
+        sys.exit(3)
+
+
 @main.command('gate-identity')
 def gate_identity():
     """Print this checkout's gate identity as one JSON line (task 6565, D3).
@@ -1365,7 +1774,9 @@ def cancel_verify(request_id: str, config: OrchestratorConfig):
     (which leave ``verify-merge``'s process group but remain its descendants in
     the ``/proc`` parent chain).  The SIGKILL skips that run's own ``finally``,
     so the ``_merge-`` worktree it recorded beside the pgid file is reaped here
-    (:func:`_recorded_merge_worktree_remover`).
+    (:func:`_recorded_merge_worktree_remover`).  It also skips the run's own
+    scope stop, so cancel-verify then stops the scopes recorded by any run of
+    this project whose owner is dead (``verify_scope_registry.py::reap_dead_runs``).
 
     **Idempotent**: exits 0 when the file is absent (already cancelled or never
     started), when the content is corrupt, or when all processes are already
@@ -1439,6 +1850,13 @@ def cancel_verify(request_id: str, config: OrchestratorConfig):
     # route and is deliberately NOT addressed here.
     if killed_pgid and read_lock_holder_pgid(git_ops.worktree_base) == killed_pgid[0]:
         remove_lock_holder_pgid(git_ops.worktree_base)
+    try:
+        reap_dead_runs(
+            registry_dir(git_ops.worktree_base),
+            settle_secs=CANCEL_SCOPE_SETTLE_SECS if killed_pgid else 0.0,
+        )
+    except Exception as e:  # the sweep never changes cancel-verify's verdict
+        click.echo(f'cancel-verify: dead-run scope sweep failed: {e!r}', err=True)
     for pid in failed_pids:
         click.echo(
             f'cancel-verify: PermissionError: could not SIGKILL pid {pid} '

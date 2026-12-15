@@ -37,7 +37,6 @@ from types import ModuleType
 
 import pytest
 from nested_pytest_session import arming_conftest, run_nested_pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 import df_pytest_isolation
 from df_pytest_isolation import (
@@ -59,7 +58,7 @@ from df_pytest_isolation import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # NOT `from df_pytest_isolation import _df_deploy_clocks_unwritten`. Importing a
 # fixture into a TEST module binds it as a module-scoped fixture that SHADOWS
@@ -312,7 +311,7 @@ class TestClockStampProvenance:
         tests assert against THESE objects rather than against strings — which
         is what makes those tests drift pins rather than tautologies.
         """
-        assert PYTEST_SESSION_TOKEN_ENV == 'DF_PYTEST_SESSION_TOKEN'
+        assert PYTEST_SESSION_TOKEN_ENV == 'DF_PYTEST_SESSION_ID'
         assert CLOCK_PROVENANCE_SOURCE_KEY == 'source'
         assert CLOCK_PROVENANCE_SESSION_KEY == 'pytest_session'
 
@@ -1240,7 +1239,7 @@ class TestGuardIsLiveInThisRun:
         """The attribution mechanism is ARMED in this very process (task 4823).
 
         The guard is autouse and session-scoped, so by the time any test runs it
-        has already stamped ``$DF_PYTEST_SESSION_TOKEN``. That ambient value is
+        has already stamped ``$DF_PYTEST_SESSION_ID``. That ambient value is
         the whole mechanism: every spawner here builds its child env from
         ``dict(os.environ)``, so descendants — including the ones nobody has
         written yet — are tagged for free, exactly as
@@ -1420,7 +1419,7 @@ def _nested_run(tmp_path: Path, *, scenario: str) -> subprocess.CompletedProcess
 
     No ``env=``: the child inherits this session's environment, which is the
     point.  The nested session's own guard fixture overwrites
-    ``$DF_PYTEST_SESSION_TOKEN`` with a fresh uuid and restores the prior value
+    ``$DF_PYTEST_SESSION_ID`` with a fresh uuid and restores the prior value
     on teardown, so the ``own_token`` scenario genuinely reads the NESTED token
     rather than this one's — which is what makes it a test of attribution rather
     than of inheritance.
@@ -1435,6 +1434,7 @@ def _nested_run(tmp_path: Path, *, scenario: str) -> subprocess.CompletedProcess
 class TestTheGuardFailsTheRunEndToEnd:
     """A violation must cost the RUN, not merely log something."""
 
+    @pytest.mark.large
     def test_a_stamped_clock_fails_a_session_whose_tests_all_passed(
         self, tmp_path: Path,
     ) -> None:
@@ -1455,6 +1455,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         # terminal-width wrapping rather than to the guard's behaviour.
         assert Path(_FLEET_RELPATH).name in combined, combined
 
+    @pytest.mark.large
     def test_the_same_harness_without_the_write_exits_zero(self, tmp_path: Path) -> None:
         """Non-vacuity control: the identical nested tree, minus the clock write.
 
@@ -1480,6 +1481,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
     the real fixture rather than through the helper.
     """
 
+    @pytest.mark.large
     def test_an_external_redeploy_warns_and_leaves_the_run_green(
         self, tmp_path: Path,
     ) -> None:
@@ -1520,12 +1522,13 @@ class TestTheGuardAttributesTheStampEndToEnd:
         )
         assert 'falsified a REAL deploy clock' not in combined, combined
 
+    @pytest.mark.large
     def test_a_write_carrying_the_sessions_own_token_still_fails_the_run(
         self, tmp_path: Path,
     ) -> None:
         """Task 3797, preserved and STRENGTHENED: now proven, not inferred.
 
-        The nested test reads ``$DF_PYTEST_SESSION_TOKEN`` at run time, so the
+        The nested test reads ``$DF_PYTEST_SESSION_ID`` at run time, so the
         stamp carries the NESTED session's own token — the exact signature of a
         test spawning a writer that forgot to redirect its clock. The run must
         still end non-zero even though its only test passed.
@@ -1540,6 +1543,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         assert '1 passed' in combined, combined
         assert 'falsified a REAL deploy clock' in combined, combined
 
+    @pytest.mark.large
     def test_a_real_redeploy_in_flight_does_not_buy_a_falsification_a_pass(
         self, tmp_path: Path,
     ) -> None:
@@ -1568,6 +1572,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         # above: the failure must name the clock that was actually falsified.
         assert Path(_FM_RELPATH).name in combined, combined
 
+    @pytest.mark.large
     def test_a_foreign_token_still_fails_the_run_and_names_a_concurrent_session(
         self, tmp_path: Path,
     ) -> None:
@@ -1585,6 +1590,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         assert 'falsified a REAL deploy clock' in combined, combined
         assert _CONCURRENT_MARK in combined, combined
 
+    @pytest.mark.large
     def test_every_xdist_worker_attributes_a_sibling_workers_stamp_to_this_run(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

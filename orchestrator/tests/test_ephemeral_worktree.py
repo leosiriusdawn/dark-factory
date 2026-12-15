@@ -70,6 +70,8 @@ from orchestrator.git_ops import (
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import lane_lock_path
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-1: WorktreeKind enum + E2 registration
 # ---------------------------------------------------------------------------
@@ -732,6 +734,7 @@ class TestBothProbesRouteThroughEphemeralWorktree:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, git_ops,
+                    role='task',
                 )
             )
 
@@ -832,6 +835,7 @@ class TestBothProbesFailSafeOnEphemeralWorktreeError:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, git_ops,
+                    role='task',
                 )
             )
 

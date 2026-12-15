@@ -36,6 +36,8 @@ from fused_memory.mcp_tools.scheduler_state import (
 )
 from fused_memory.server.tools import create_mcp_server
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (mirror test_scheduler_overrides_tools.py pattern)
 # ---------------------------------------------------------------------------
@@ -86,11 +88,14 @@ _COLD_START = {
     'pin_reservations': {},
     'effective_priorities': {},
     'pin_queue': [],
+    'start_first_queue': [],
     'overrides': {},
     'current_holders': {},
     'held_by_task': {},
     'holder_limits': {},
     'successor_of': {},
+    'holder_roles': {},
+    'built_on': {},
     'lock_depth': None,
     'is_paused': False,
     'pause_reason': None,

@@ -47,6 +47,10 @@ const {
   planRoute,
   planRouteText,
   planRouteHealth,
+  referentSourceCounts,
+  referentSourceNames,
+  referentWritesText,
+  referentSourceRows,
 } = readings;
 const { isDatum, datumView, EM_DASH } = datum;
 
@@ -60,7 +64,17 @@ const RECEIVED_AT = 1_800_000_000_000;
 const RECEIPT = Object.freeze({ servedAt: SERVED_AT, receivedAt: RECEIVED_AT });
 
 function counts(overrides) {
-  return { pending: 0, retry: 0, dead: 0, oldest_pending_age_seconds: null, ...overrides };
+  return {
+    pending: 0, retry: 0, parked: 0, dead: 0, awaiting_operator: 0,
+    oldest_pending_age_seconds: null, ...overrides,
+  };
+}
+
+// The value a dashboard process predating parked rows still serves until it
+// restarts: it has neither a parked nor an awaiting_operator count.
+function countsPredatingParkedRows(overrides) {
+  const { parked, awaiting_operator, ...value } = counts(overrides);
+  return value;
 }
 
 // A served queue.stats Datum, honouring datum.py's unknown triad.
@@ -164,10 +178,17 @@ test('writeQueue: a delivered payload with no queue.stats is a hole naming the /
   assert.match(q.reason, /\/memory payload/);
 });
 
-test('queueCountsText: pending, retry and dead in one line', () => {
+test('queueCountsText: pending, retry, parked and dead in one line', () => {
   assert.equal(
-    queueCountsText(counts({ pending: 4, retry: 1, dead: 0, oldest_pending_age_seconds: 9 })),
-    '4 pending · 1 retry · 0 dead',
+    queueCountsText(counts({ pending: 4, retry: 1, parked: 2, oldest_pending_age_seconds: 9 })),
+    '4 pending · 1 retry · 2 parked · 0 dead',
+  );
+});
+
+test('queueCountsText: an unmeasured parked count is a hole, never a fabricated 0', () => {
+  assert.equal(
+    queueCountsText(countsPredatingParkedRows({ pending: 4, retry: 1 })),
+    '4 pending · 1 retry · ' + EM_DASH + ' parked · 0 dead',
   );
 });
 
@@ -177,16 +198,38 @@ test('queueHint: the oldest pending age when measured, idle when nothing waits, 
   assert.equal(queueHint(writeQueue(memoryData(queueStats('unknown')))), null);
 });
 
+test('queueHint: a parked backlog explains the climbing oldest age', () => {
+  const served = counts({ parked: 111, oldest_pending_age_seconds: 86400 });
+  assert.equal(queueHint(writeQueue(memoryData(queueStats('fresh', served)))), '111 parked · 86400s oldest');
+});
+
 test('queueHealth: an unmeasured queue is amber, never green-ok and never red', () => {
   assert.deepEqual(queueHealth(writeQueue(memoryData(queueStats('unknown')))), { ok: true, warn: true });
 });
 
 test('queueHealth: a fresh queue follows the Overview rule', () => {
   const health = c => queueHealth(writeQueue(memoryData(queueStats('fresh', counts(c)))));
-  assert.equal(health({ dead: 1 }).ok, false);
+  assert.equal(health({ dead: 1, awaiting_operator: 1 }).ok, false);
+  assert.equal(health({ parked: 111, awaiting_operator: 111 }).ok, false);
   assert.equal(health({ pending: 6 }).warn, true);
   assert.equal(health({ retry: 1 }).warn, true);
   assert.deepEqual(health({}), { ok: true, warn: false });
+});
+
+test('queueHealth: red follows the served awaiting_operator count, not a client-side partition', () => {
+  const health = c => queueHealth(writeQueue(memoryData(queueStats('fresh', counts(c)))));
+  assert.equal(health({ awaiting_operator: 2 }).ok, false);
+  assert.equal(health({ parked: 3, awaiting_operator: 0 }).ok, true);
+});
+
+test('queueHealth: a fresh queue with no measured parked count is amber, not green', () => {
+  const health = queueHealth(writeQueue(memoryData(queueStats('fresh', countsPredatingParkedRows()))));
+  assert.deepEqual(health, { ok: true, warn: true });
+});
+
+test('queueHealth: a value predating parked rows still paints its dead letters red', () => {
+  const served = countsPredatingParkedRows({ dead: 1 });
+  assert.deepEqual(queueHealth(writeQueue(memoryData(queueStats('fresh', served)))), { ok: false, warn: true });
 });
 
 test('queueHealth: a stale queue always warns', () => {
@@ -379,4 +422,131 @@ test('before the /memory-graphs receipt both ops readings are not yet fetched', 
     assert.equal(reading.state, 'unknown');
     assert.equal(reading.reason, 'not yet fetched');
   }
+});
+
+// ── Referent declarations ───────────────────────────────────────────────────
+// Served by /referent-sources as one Datum (server half
+// dashboard/src/dashboard/data/memory.py::referent_source_datum); every count
+// and fraction is derived server-side by fused-memory's referent_telemetry.
+
+const REFERENT_SOURCES_ENDPOINT = '/api/v2/dashboard/referent-sources';
+
+function referentProject(projectId, writes, overrides) {
+  return {
+    project_id: projectId,
+    writes: { declared: 0, metadata: 0, derived: 0, none: 0, ...writes },
+    unrecorded: 0, recorded: 0, undeclared_fraction: null, none_fraction: null,
+    ...overrides,
+  };
+}
+
+const REFERENT_WINDOW = Object.freeze({
+  since: '2026-09-26T12:00:00+00:00',
+  until: '2026-10-03T12:00:00+00:00',
+  unit: 'writes',
+  sources: ['declared', 'metadata', 'derived', 'none'],
+  projects: [
+    referentProject('reify', { none: 4 }, { recorded: 4, undeclared_fraction: 1, none_fraction: 1 }),
+    referentProject('dark_factory', { declared: 3, derived: 1 }, {
+      unrecorded: 2, recorded: 4, undeclared_fraction: 0.25, none_fraction: 0,
+    }),
+    referentProject('quiet', {}),
+  ],
+});
+
+function referentReading(state, value) {
+  if (state === 'unknown') {
+    return {
+      value: null, as_of: null, state,
+      reason: 'referent telemetry has no write journal to read on this server',
+      freshness_bound_seconds: 60,
+    };
+  }
+  return { value, as_of: MEASURED_AT, state, reason: null, freshness_bound_seconds: 60 };
+}
+
+function referentData(served, receipts = { [REFERENT_SOURCES_ENDPOINT]: RECEIPT }) {
+  return { REFERENT_SOURCE_COUNTS: served, __receipt: receipts };
+}
+
+test('referentSourceCounts: a fresh window is the served Datum, stamped with its receipt', () => {
+  const served = referentReading('fresh', REFERENT_WINDOW);
+  const counts = referentSourceCounts(referentData(served));
+  assert.ok(isDatum(counts));
+  assert.equal(counts.state, 'fresh');
+  assert.deepEqual(counts.value, REFERENT_WINDOW);
+  assert.equal(counts._served_at, SERVED_AT);
+});
+
+test('referentSourceCounts: a served unknown keeps the SERVER\'s reason verbatim', () => {
+  const counts = referentSourceCounts(referentData(referentReading('unknown')));
+  assert.equal(counts.state, 'unknown');
+  assert.match(counts.reason, /no write journal/);
+});
+
+test('referentSourceCounts: a delivered payload with no Datum is a hole naming the /referent-sources payload', () => {
+  const counts = referentSourceCounts({ __receipt: { [REFERENT_SOURCES_ENDPOINT]: RECEIPT } });
+  assert.equal(counts.state, 'unknown');
+  assert.match(counts.reason, /\/referent-sources payload/);
+});
+
+test('referentSourceCounts: before the first receipt the window is not yet fetched', () => {
+  const counts = referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW), {}));
+  assert.equal(counts.reason, 'not yet fetched');
+});
+
+test('referentSourceRows: a hole has no rows, never a table of zeros', () => {
+  assert.deepEqual(referentSourceRows(referentSourceCounts(referentData(referentReading('unknown'))), []), []);
+});
+
+test('referentSourceRows: one row per project, sorted, carrying the served counts and fractions as percents', () => {
+  const rows = referentSourceRows(referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW))), []);
+  assert.deepEqual(rows.map(r => r.project_id), ['dark_factory', 'quiet', 'reify']);
+  assert.deepEqual(rows[0], {
+    project_id: 'dark_factory',
+    buckets: [['declared', 3], ['metadata', 0], ['derived', 1], ['none', 0]],
+    unrecorded: 2, recorded: 4, undeclared_text: '25%', none_text: '0%',
+  });
+  assert.equal(rows[2].undeclared_text, '100%');
+  assert.equal(rows[2].none_text, '100%');
+});
+
+test('referentSourceRows: a project with nothing recorded shows a dash, not a derived 0%', () => {
+  const rows = referentSourceRows(referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW))), []);
+  const quiet = rows.find(r => r.project_id === 'quiet');
+  assert.equal(quiet.undeclared_text, EM_DASH);
+  assert.equal(quiet.none_text, EM_DASH);
+});
+
+test('referentSourceRows: a non-empty project filter keeps only the named projects', () => {
+  const counts = referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW)));
+  assert.deepEqual(referentSourceRows(counts, ['reify']).map(r => r.project_id), ['reify']);
+});
+
+test('referentSourceRows: the buckets follow the SERVED sources, so a new source gets a cell', () => {
+  const window5 = {
+    ...REFERENT_WINDOW,
+    sources: [...REFERENT_WINDOW.sources, 'inferred'],
+    projects: [referentProject('reify', { none: 4, inferred: 2 }, { recorded: 6 })],
+  };
+  const [row] = referentSourceRows(referentSourceCounts(referentData(referentReading('fresh', window5))), []);
+  assert.deepEqual(row.buckets.map(([source]) => source), window5.sources);
+  assert.deepEqual(row.buckets.at(-1), ['inferred', 2]);
+});
+
+test('referentSourceNames: the served vocabulary in its order; a hole has none', () => {
+  assert.deepEqual(
+    referentSourceNames(referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW)))),
+    ['declared', 'metadata', 'derived', 'none'],
+  );
+  assert.deepEqual(referentSourceNames(referentSourceCounts(referentData(referentReading('unknown')))), []);
+});
+
+test('referentWritesText: with no filter the panel reading is every project\'s recorded writes', () => {
+  assert.equal(referentWritesText(REFERENT_WINDOW), '8 writes');
+  assert.equal(referentWritesText(REFERENT_WINDOW, []), '8 writes');
+});
+
+test('referentWritesText: a project filter sums only the projects the table shows', () => {
+  assert.equal(referentWritesText(REFERENT_WINDOW, ['reify']), '4 writes');
 });

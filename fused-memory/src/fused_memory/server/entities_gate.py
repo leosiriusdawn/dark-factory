@@ -16,17 +16,20 @@ precedent of ``server/near_duplicate_guard.py``, ``server/markup_guard.py`` and
 test.
 
 THE POLICY, in one line: reject on CONFLICT, never on ABSENCE (PRD resolved
-decision 3).  Rejecting on absence would lose memories from every agent that
+decision 3).  Every declaration is recorded (fused-recall plan 2, PRD C2), so
+every declared write is conflict-checked, whichever store keeps it.  The one
+destination-dependent refusal is a FILE entry on a write that keeps no note:
+file links are kept only on notes, so that link could only be lost.  Rejecting on absence would lose memories from every agent that
 does not retry — ``/reflect`` at session end is the named case — so the
 undeclared majority flows through untouched and pays for no scan at all.
 
-This module counts nothing.  PRD leaf iota owns the declaration-rate telemetry
-surface end to end (``write_ops.params`` plus ``_referent_source_counts``), and
-standing up a second counter here would fork that surface before iota has
-chosen its shape — the same INV-5 pressure that produced beta and gamma.  The
-structured block returned to the caller already satisfies INV-2
-(structured-facts-at-failure); the ``logger.warning`` beside it is the interim
-operator-greppable record until iota lands.  No kill-switch either: unlike the
+This module counts nothing.  PRD leaf iota's declaration-rate read path is
+``services/referent_telemetry.py``, over the referent source each Graphiti
+write stamps into ``backend_ops.payload``.  A rejected write never reaches the
+queue, so it is in none of iota's source buckets; durable rejection counting is
+task 9654.  The structured block returned to the caller already satisfies INV-2
+(structured-facts-at-failure); until task 9654 lands, the ``logger.warning``
+beside it is the only operator-greppable record of a rejection.  No kill-switch either: unlike the
 near-duplicate guard (whose switch exists because it costs an embedding
 round-trip on every write) this gate is a pure in-memory scan, and rejecting on
 conflict IS the leaf's entire user-observable signal — a switch could only turn
@@ -36,11 +39,17 @@ the feature off.
 from __future__ import annotations
 
 import logging
+from enum import Enum
 from typing import Any
 
+from fused_memory.models.enums import MemoryCategory, routes_to_mem0
 from fused_memory.server.guard_excerpt import excerpt_fields
 from fused_memory.utils.canonical_labels import scan_content
-from fused_memory.utils.referent_resolution import ReferentSet, resolve_referents
+from fused_memory.utils.referent_resolution import (
+    ReferentSet,
+    parse_declaration,
+    resolve_referents,
+)
 from fused_memory.utils.validation import InputValidationError
 
 logger = logging.getLogger(__name__)
@@ -58,20 +67,46 @@ _ENTITIES_CONFLICT_HINT = (
 )
 
 
+class NoteDestination(Enum):
+    """Whether a write keeps a note (a notes-store record), which is where file links live."""
+
+    STORES_NOTE = 'stores_note'
+    STORES_NONE = 'stores_none'
+    #: ``category=None``: the classifier below the tool boundary picks the store.
+    UNDECIDED = 'undecided'
+
+    @classmethod
+    def of(cls, category: MemoryCategory | None, *, dual_write: bool) -> NoteDestination:
+        """The destination of an ``add_memory`` write of *category*."""
+        if category is None:
+            return cls.UNDECIDED
+        if routes_to_mem0(category, dual_write=dual_write):
+            return cls.STORES_NOTE
+        return cls.STORES_NONE
+
+
+#: The categories whose writes keep a note without ``dual_write``.
+_NOTES_CATEGORIES = ', '.join(
+    category.value for category in MemoryCategory if routes_to_mem0(category, dual_write=False)
+)
+
+
 def entities_gate(
     entities: Any,
     *,
     content: str,
     group_id: str,
+    note_destination: NoteDestination,
     agent_id: str | None = None,
-    declaration_recorded: bool = True,
 ) -> dict[str, Any] | None:
     """Verdict on a caller's declared referents: a block dict, or ``None``.
 
     Returns ``None`` when the write may proceed.  Returns a structured
-    write-blocking dict in exactly two cases — a MALFORMED declaration
-    (``error_type='ValidationError'``) and a declaration the content
-    CONTRADICTS (``error_type='DeclaredReferentConflictRejected'``).
+    write-blocking dict in exactly three cases — a MALFORMED declaration
+    (``error_type='ValidationError'``), a FILE entry on a write that keeps no
+    note (``error_type='ValidationError'``, naming ``dual_write``), and a
+    declaration the content CONTRADICTS
+    (``error_type='DeclaredReferentConflictRejected'``).
 
     Args:
         entities: The caller's ``entities`` argument, VERBATIM and unparsed.
@@ -95,12 +130,13 @@ def entities_gate(
             tool's prologue has already run ``_canonicalize_project_id_arg``,
             and ``Scope.graphiti_group_id`` IS ``project_id``, so the gate and
             ``MemoryService`` classify local-vs-foreign referents identically.
+        note_destination: Whether the write keeps a note.  Required, with no
+            default, so a new write path must decide.  It matters only to a
+            file entry: on :attr:`NoteDestination.STORES_NONE` one is refused,
+            since file links are kept only on notes.  ``UNDECIDED`` passes it:
+            the service, the one layer that knows the classifier's answer,
+            reports a file link it could not keep.
         agent_id: Echoed into the block, matching every sibling guard.
-        declaration_recorded: Whether the write will record the declaration.
-            When False the declaration is shape-checked only and never
-            conflict-rejected: a discarded declaration can only cost a false
-            rejection and can buy no attribution. Defaults to True, the strict
-            direction, because ``add_episode`` always records its declaration.
 
     ``metadata`` is deliberately NOT a parameter and ``metadata=None`` is
     passed to the resolver.  ``ReferentResolution.conflicts`` is populated on
@@ -110,7 +146,7 @@ def entities_gate(
     does not exist and invite a future reader to "fix" a divergence between the
     tool's raw metadata and the service's ``cleaned_meta`` (post
     ``_extract_causation`` / ``strip_markup_override`` /
-    ``_normalize_task_id_metadata``) that has no observable effect.  The
+    ``memory_metadata_policy.py::normalize_task_id_metadata``) that has no observable effect.  The
     metadata bridge stays exactly where leaf epsilon put it: inside
     ``MemoryService``, on the write that actually enqueues.
 
@@ -123,7 +159,7 @@ def entities_gate(
       downgrade the write to ``'derived'``/``'none'`` and corrupt the very
       counter leaf iota reads.
     * A falsy NON-list (``''``, ``{}``, ``0``) is a wiring bug, not an
-      absence, and must reach ``_declared_referents`` to be REJECTED.
+      absence, and must reach ``parse_declaration`` to be REJECTED.
 
     Placing the ``None`` arm first is what makes "never on absence" STRUCTURAL
     rather than merely tested: with no declaration there is nothing that COULD
@@ -135,22 +171,33 @@ def entities_gate(
         return None
 
     try:
-        resolution = resolve_referents(
-            declared=entities,
-            metadata=None,
-            content=content,
-            group_id=group_id,
-        )
+        declaration = parse_declaration(entities, group_id=group_id)
     except InputValidationError as exc:
-        # Gamma documents its InputValidationError contract as TOTAL — every
-        # malformed shape (wrong container, non-dict element, unknown key, bad
-        # id/kind/project_id type, unregistered kind, path-shaped or
-        # task-vocabulary project_id) leaves `_declared_referents` as exactly
-        # this type — written so THIS handler catches all of them.
+        # parse_declaration documents its InputValidationError contract as
+        # TOTAL — every malformed shape (wrong container, non-dict element,
+        # unknown key, bad id/kind/project_id type, unregistered kind,
+        # path-shaped or task-vocabulary project_id, bad relation word, bad
+        # path) leaves it as exactly this type — so THIS handler catches all
+        # of them.
         return build_entities_malformed_block(agent_id, content, exc)
 
-    if not declaration_recorded:
-        return None
+    if declaration.file_paths and note_destination is NoteDestination.STORES_NONE:
+        return build_entities_malformed_block(
+            agent_id,
+            content,
+            InputValidationError(
+                f'file entries {list(declaration.file_paths)!r} cannot be kept: file '
+                'links are kept only on a note, and this write keeps none. Pass '
+                f'dual_write=True, or write it under a notes category ({_NOTES_CATEGORIES}).'
+            ),
+        )
+
+    resolution = resolve_referents(
+        declared=declaration,
+        metadata=None,
+        content=content,
+        group_id=group_id,
+    )
 
     if resolution.conflicts:
         # A SECOND CALL of the one scanner, on the REJECTION PATH ONLY.
@@ -180,9 +227,10 @@ def entities_gate(
             # a decision.
             content_referents=scan.refs + scan.ambiguous,
         )
-        # The interim operator-greppable record until leaf iota's telemetry
-        # surface lands (INV-4: a rejection nobody can count is a rejection
-        # nobody can see). Carries the same fields as the block, so grepping
+        # The only operator-greppable record of a rejection until durable
+        # rejection counting (task 9654) lands; a rejected write is in none of
+        # leaf iota's source buckets (INV-4: a rejection nobody can count is a
+        # rejection nobody can see). Carries the same fields as the block, so grepping
         # the log and reading the agent's error tell the same story.
         logger.warning(
             'entities_gate: rejecting write — declared referents contradict the '
@@ -241,8 +289,9 @@ def build_entities_conflict_block(
     ``ProceduralKnowledgeKnownTopicClusterWriteRejected``.  The two failures
     need opposite remedies — one is "your list is the wrong shape", the other
     is "your list disagrees with your own prose" — and merging them behind one
-    type would leave leaf iota unable to separate structural rejections from
-    the semantic misattribution signal this PRD exists to produce.
+    type would leave the rejection counter (task 9654) unable to separate
+    structural rejections from the semantic misattribution signal this PRD
+    exists to produce.
 
     Args:
         declared: The FULL declared set, so the agent sees what it sent beside

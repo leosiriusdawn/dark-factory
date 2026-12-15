@@ -18,6 +18,7 @@ import anyio
 import httpx
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.mcp_post import MCP_POST_HEADERS, decode_mcp_response_body, mcp_endpoint_url
+from shared.write_queue_statuses import AWAITING_OPERATOR, CLAIMABLE, WriteQueueStatus
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
@@ -445,16 +446,23 @@ so the routine slow path does not serve its own probe stale — the same
 reasoning as ``merge_queue.py::LIVE_QUEUE_FRESHNESS_BOUND_SECONDS``.
 """
 
+#: The rows the queue still owes plus the ones it abandoned; in_flight and
+#: completed are not shown.
+_SHOWN_QUEUE_STATUSES = (*CLAIMABLE, WriteQueueStatus.DEAD)
+
 
 def write_queue_datum(
     stats: Mapping[str, Any], *, measured_at: datetime,
 ) -> Datum[dict[str, Any]]:
     """The write queue as one Datum: the one normaliser of a get_queue_stats answer.
 
-    A reachable answer is a fresh ``{pending, retry, dead,
-    oldest_pending_age_seconds}``, a missing count reading 0. An offline one
-    is ``unknown`` carrying the probe's own error verbatim: an unmeasured
-    queue is a hole, never a row of zeros.
+    A reachable answer is a fresh ``{pending, retry, parked, dead,
+    awaiting_operator, oldest_pending_age_seconds}``, its counts following
+    ``shared.write_queue_statuses`` and a missing count reading 0.
+    ``awaiting_operator`` sums the ``AWAITING_OPERATOR`` rows, so the client
+    never decides which rows wait on a human. An offline one is ``unknown``
+    carrying the probe's own error verbatim: an unmeasured queue is a hole,
+    never a row of zeros.
     """
     if stats.get('offline'):
         return unknown_datum(
@@ -464,9 +472,8 @@ def write_queue_datum(
     counts = stats.get('counts') or {}
     return Datum(
         {
-            'pending': counts.get('pending', 0),
-            'retry': counts.get('retry', 0),
-            'dead': counts.get('dead', 0),
+            **{status.value: counts.get(status, 0) for status in _SHOWN_QUEUE_STATUSES},
+            'awaiting_operator': sum(counts.get(status, 0) for status in AWAITING_OPERATOR),
             'oldest_pending_age_seconds': stats.get('oldest_pending_age_seconds'),
         },
         measured_at,
@@ -608,4 +615,82 @@ async def get_curator_state(
     return await _first_success(
         client, config, 'get_curator_state', {}, 'get_curator_state',
         timeout=timeout,
+    )
+
+
+async def get_referent_source_counts(
+    client: httpx.AsyncClient, config: DashboardConfig, timeout: float = 10, hours: int = 168,
+) -> dict:
+    """Fetch the per-project referent-source counts over the last *hours*.
+
+    First-success semantics are correct: every URL reads the one write
+    journal. On all-fail returns ``{'offline': True, 'error': ...}``.
+
+    *timeout* is a per-HTTP-request budget (see :func:`mcp_tool_call`), NOT a
+    bound on this call: the failover walks up to N URLs, each of which may
+    perform a three-post cold-session handshake. ``api_referent_sources``
+    wraps it in ``asyncio.wait_for`` at ``enclosing_deadline(timeout)``.
+    """
+    return await _first_success(
+        client, config, 'get_referent_source_counts', {'hours': hours},
+        'get_referent_source_counts', timeout=timeout,
+    )
+
+
+REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS = 60
+_NO_SHAPELESS_ENTRY = object()
+_REFERENT_ENTRY_TOTALS = ('unrecorded', 'recorded')
+
+
+def _is_whole_referent_entry(entry: Any, sources: list[str]) -> bool:
+    """Whether *entry* carries an int per served source in ``writes``, and both totals."""
+    if not (isinstance(entry, Mapping) and isinstance(entry.get('writes'), Mapping)):
+        return False
+    writes = entry['writes']
+    return all(isinstance(writes.get(source), int) for source in sources) and all(
+        isinstance(entry.get(total), int) for total in _REFERENT_ENTRY_TOTALS
+    )
+
+
+def referent_source_datum(
+    raw: Mapping[str, Any], *, measured_at: datetime,
+) -> Datum[dict[str, Any]]:
+    """The referent-source window as one Datum: the one normaliser of that answer.
+
+    An offline fan-out, a tool error, an older server without the tool (whose
+    'Unknown tool' text ``_extract_tool_result`` reads as ``{}``) or any answer
+    whose projects do not each carry an int ``writes`` count per served source
+    plus ``unrecorded`` and ``recorded`` is ``unknown``: the client readers
+    (``static/redux/memory_readings.js::referentSourceRows``) render every one
+    of those counts, so a skewed deploy must not blank the tab.
+    """
+    if raw.get('offline') or 'error' in raw:
+        return unknown_datum(
+            raw.get('error') or 'get_referent_source_counts reported offline without an error',
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+    projects = raw.get('projects')
+    if not isinstance(projects, list):
+        return unknown_datum(
+            'get_referent_source_counts returned no projects list: fused-memory predates task 3674',
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+    sources = raw.get('sources')
+    if not (isinstance(sources, list) and all(isinstance(source, str) for source in sources)):
+        return unknown_datum(
+            f'get_referent_source_counts returned no sources list of names: {sources!r}',
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+    shapeless = next(
+        (entry for entry in projects if not _is_whole_referent_entry(entry, sources)),
+        _NO_SHAPELESS_ENTRY,
+    )
+    if shapeless is not _NO_SHAPELESS_ENTRY:
+        return unknown_datum(
+            'get_referent_source_counts project entry lacks an int writes count per source, '
+            f'unrecorded or recorded: {shapeless!r}',
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+    return Datum(
+        dict(raw), measured_at, DatumState.FRESH, None, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
     )

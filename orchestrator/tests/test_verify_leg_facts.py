@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _verify_cache_fixtures import put_pytest_on_path
-from _verify_cache_units import verify_result
+from _verify_cache_units import attesting_command, verify_result
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig
 from orchestrator.verify import (
@@ -18,11 +18,14 @@ from orchestrator.verify import (
     run_scoped_verification,
     run_verification,
 )
+from orchestrator.verify_cache.attested_counts import TEST_COUNTS_ENV
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.policy import LegResult
 from orchestrator.verify_cache.recorder import CacheRecord, LegRun
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_runner import result_from_dict, result_to_dict
+
+pytestmark = pytest.mark.medium
 
 _PROGRESS_COLUMN = 73
 
@@ -39,7 +42,7 @@ def pytest_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _leg(leg: Leg = Leg.TEST, *, rc: int = 0) -> LegResult:
     return LegResult(
         leg=leg, rc=rc, timed_out=False, trivial=False, flake_suppressed=False,
-        junit_tests=None, collected=None, never_cache=False,
+        reported_tests=None, selected_tests=None, never_cache=False,
     )
 
 
@@ -139,11 +142,11 @@ class TestLegFacts:
         assert record.legs == (
             LegRun('module:alpha:test', LegResult(
                 leg=Leg.TEST, rc=0, timed_out=False, trivial=False, flake_suppressed=False,
-                junit_tests=None, collected=None, never_cache=True,
+                reported_tests=None, selected_tests=None, never_cache=True,
             )),
             LegRun('module:alpha:lint', LegResult(
                 leg=Leg.LINT, rc=1, timed_out=False, trivial=False, flake_suppressed=False,
-                junit_tests=None, collected=None, never_cache=True,
+                reported_tests=None, selected_tests=None, never_cache=True,
             )),
         )
 
@@ -173,7 +176,7 @@ class TestLegFacts:
         assert result.passed, result.test_output
         assert result.cache_record is not None
         (test_leg,) = result.cache_record.legs
-        assert (test_leg.leg.junit_tests, test_leg.leg.collected) == (2, 2)
+        assert (test_leg.leg.reported_tests, test_leg.leg.selected_tests) == (2, 2)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('beta_recorded', [True, False])
@@ -215,6 +218,68 @@ class TestLegFacts:
         assert 'cache_record' not in wire
         assert rebuilt.cache_record is None
         assert rebuilt == result
+
+
+async def _full_merge_test_counts(worktree: Path, test_command: str) -> tuple[int | None, int | None]:
+    module = ModuleConfig(prefix='alpha', test_command=test_command, lint_command=None, type_check_command=None)
+    config = OrchestratorConfig(merge_verify_breadth='full')
+
+    result = await run_verification(worktree, config, module, role='merge', in_verify_cache=True)
+
+    assert result.passed, result.test_output
+    assert result.cache_record is not None
+    (test_leg,) = result.cache_record.legs
+    return test_leg.leg.reported_tests, test_leg.leg.selected_tests
+
+
+class TestAttestedCounts:
+    @pytest.mark.asyncio
+    async def test_a_non_pytest_test_leg_s_attestation_is_its_counts(self, tmp_path):
+        assert await _full_merge_test_counts(tmp_path, attesting_command(selected=3, reported=3)) == (3, 3)
+
+    @pytest.mark.asyncio
+    async def test_an_earlier_run_s_attestation_is_never_read_as_a_later_run_s(self, tmp_path):
+        await _full_merge_test_counts(tmp_path, attesting_command(selected=3, reported=3))
+
+        assert await _full_merge_test_counts(tmp_path, 'true') == (None, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures('pytest_on_path')
+    async def test_a_pytest_leg_is_not_offered_the_attestation(self, tmp_path):
+        suite = tmp_path / 'suite'
+        suite.mkdir()
+        (suite / 'test_two.py').write_text(
+            'import os\n\n\n'
+            f'def test_a():\n    assert {TEST_COUNTS_ENV!r} not in os.environ\n\n\n'
+            'def test_b():\n    pass\n'
+        )
+
+        assert await _full_merge_test_counts(tmp_path, f'pytest {suite} -q -p no:cacheprovider') == (2, 2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:11446:4d473cd069a2')
+    async def test_an_outer_verify_s_attestation_path_never_reaches_a_leg(self, tmp_path, monkeypatch):
+        outer = tmp_path / 'outer.counts.json'
+        monkeypatch.setenv(TEST_COUNTS_ENV, str(outer))
+        module = ModuleConfig(
+            prefix='alpha', test_command=None,
+            lint_command=f'test -z "${{{TEST_COUNTS_ENV}+set}}"', type_check_command=None,
+        )
+
+        result = await run_verification(
+            tmp_path, OrchestratorConfig(merge_verify_breadth='full'), module, role='merge', in_verify_cache=True,
+        )
+
+        assert result.passed, result.lint_output
+        assert not outer.exists()
+
+    @pytest.mark.asyncio
+    async def test_an_offered_leg_attests_to_its_own_path_not_an_outer_verify_s(self, tmp_path, monkeypatch):
+        outer = tmp_path / 'outer.counts.json'
+        monkeypatch.setenv(TEST_COUNTS_ENV, str(outer))
+
+        assert await _full_merge_test_counts(tmp_path, attesting_command(selected=3, reported=3)) == (3, 3)
+        assert not outer.exists()
 
 
 def _module(prefix: str) -> ModuleConfig:

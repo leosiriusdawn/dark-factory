@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -27,9 +28,8 @@ from shared.secret_env import is_secret_env_name
 from shared.secret_redaction import FileChangedDuringRedaction
 from shared.testing_mcp_stub import StubMcpServer
 from shared.transcript_archive import STAGING_SUFFIX
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 POOL_A = 'sk-ant-oat01-' + 'Lv' * 17 + 'A'
 OPENAI = 'sk-proj-' + 'Ok' * 20
@@ -351,9 +351,12 @@ def test_a_verify_hosts_transcript_archive_is_not_required(tree, tmp_path):
     assert [t.root for t in trees].count(verify_logs_dir(tree.project_a)) == 1
 
 
-def test_the_pytest_base_temp_is_the_one_this_pytest_run_uses(request, tmp_path_factory):
+def test_the_pytest_base_temp_is_the_one_this_pytest_run_uses(request, tmp_path_factory, monkeypatch):
     if request.config.getoption('basetemp') or os.environ.get('PYTEST_DEBUG_TEMPROOT'):
         pytest.skip('an explicit --basetemp or PYTEST_DEBUG_TEMPROOT moves this run off the per-user default')
+
+    # Undo scripts/tests/conftest.py::private_tempdir: pytest chose its basetemp from the real TMPDIR-or-/tmp root.
+    monkeypatch.setattr(tempfile, 'tempdir', None)
 
     assert sweep.pytest_base_temp().resolve() in tmp_path_factory.getbasetemp().parents
 

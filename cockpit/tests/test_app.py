@@ -28,6 +28,8 @@ from textual.coordinate import Coordinate
 
 from cockpit.app import CockpitApp
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from textual.pilot import Pilot
 
@@ -58,6 +60,17 @@ def _count_ui_config_writes(monkeypatch) -> list[str | None]:
         _real(cfg, root)
 
     monkeypatch.setattr(app_module, 'save_ui_config', _counting)
+    return recorded
+
+
+def _record_notifications(app: CockpitApp, monkeypatch) -> list[tuple[str, str]]:
+    """Replace *app*'s public App.notify with a recorder of (message, severity), newest last."""
+    recorded: list[tuple[str, str]] = []
+
+    def _recording(message, *, severity='information', **_kwargs):
+        recorded.append((str(message), severity))
+
+    monkeypatch.setattr(app, 'notify', _recording)
     return recorded
 
 
@@ -1663,6 +1676,78 @@ class TestEnterFocus:
                 DisplayTarget(kind='wm', wm_title='escalation-watcher df')
             ]
 
+    @staticmethod
+    def _write_awaiting_wm_session(root):
+        session = make_record(
+            session_slug='awaiting-focus',
+            status=session_records.Status.AWAITING_INPUT,
+            display=session_records.Display(kind='wm', wm_title='awaiting-focus title'),
+            question=session_records.Question(text='Ready?', asked_at='2026-07-07T00:00:00+00:00'),
+        )
+        session_records.write_record(session, root=root)
+
+    @pytest.mark.timeout(10)
+    async def test_a_failed_focus_is_reported_to_the_operator(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend, FocusResult
+
+        self._write_awaiting_wm_session(tmp_path)
+        backend = FakeBackend(focus_result=FocusResult(ok=False, note='window not found'))
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert len(notifications) == 1
+            message, severity = notifications[0]
+            assert severity == 'warning'
+            assert 'window not found' in message
+
+    @pytest.mark.timeout(10)
+    async def test_a_successful_focus_posts_no_toast(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend
+
+        self._write_awaiting_wm_session(tmp_path)
+        backend = FakeBackend()
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert notifications == []
+
+    @pytest.mark.timeout(10)
+    async def test_enter_on_an_unrouted_kind_reports_no_backend_through_the_real_router(
+        self, tmp_path, monkeypatch
+    ):
+        """No injected backend: the app's own routing answers an unknown kind, never a wm fallback."""
+        session = make_record(
+            session_slug='awaiting-weird',
+            status=session_records.Status.AWAITING_INPUT,
+            display=session_records.Display(kind='weird', wm_title='awaiting-weird title'),
+            question=session_records.Question(text='Ready?', asked_at='2026-07-07T00:00:00+00:00'),
+        )
+        session_records.write_record(session, root=tmp_path)
+        app = CockpitApp(fleet_root=tmp_path, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            [(message, severity)] = notifications
+            assert severity == 'warning'
+            assert 'no focus backend' in message
+            assert 'weird' in message
+
 
 class TestBoostReordersAndPersists:
     @pytest.mark.timeout(10)
@@ -2635,6 +2720,36 @@ class TestSessionTableEnterFocus:
             await pilot.pause()
 
             assert backend.focus_calls == []
+
+    @pytest.mark.timeout(10)
+    async def test_a_failed_focus_is_reported_to_the_operator(self, tmp_path, monkeypatch):
+        from cockpit.backends import FakeBackend, FocusResult
+        from cockpit.panes.session_table import SessionTable
+
+        session = make_record(
+            session_slug='session-gone',
+            status=session_records.Status.RUNNING,
+            display=session_records.Display(kind='wm', wm_title='session-gone title'),
+        )
+        session_records.write_record(session, root=tmp_path)
+
+        backend = FakeBackend(focus_result=FocusResult(ok=False, note='window not found'))
+        app = CockpitApp(fleet_root=tmp_path, backend=backend, poll_interval=0.05)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            table = app.query_one(SessionTable)
+            table.focus()
+            await pilot.pause()
+            notifications = _record_notifications(app, monkeypatch)
+
+            await pilot.press('enter')
+            await pilot.pause()
+
+            assert len(backend.focus_calls) == 1
+            assert len(notifications) == 1
+            message, severity = notifications[0]
+            assert severity == 'warning'
+            assert 'window not found' in message
 
 
 class TestRefreshWriteDiscipline:

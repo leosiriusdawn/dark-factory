@@ -21,10 +21,10 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _injected_backends import injected_backends
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 
 _PROJECT_ID = 'dark_factory'
 _KNOWN_PROJECTS = {'dark_factory': '/home/leo/src/dark-factory'}
@@ -284,16 +284,15 @@ class TestScanMemoryContentTimeoutSurfaces:
     """
 
     @pytest.mark.asyncio
-    async def test_timeout_surfaces_as_an_error_not_an_empty_match_list(self, mock_config):
-        service = MemoryService(mock_config)
-        service.mem0 = Mem0Backend(mock_config)
+    async def test_timeout_surfaces_as_an_error_not_an_empty_match_list(self, mock_config, build_memory_service):
+        service = build_memory_service(mock_config, mem0=Mem0Backend(mock_config))
         server = create_mcp_server(service)
 
         mock_client = AsyncMock()
         mock_client.scroll = AsyncMock(side_effect=TimeoutError('too slow'))
 
         with patch.object(
-            service.mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)
+            injected_backends(service).mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)
         ):
             result = await server._tool_manager.call_tool(
                 'scan_memory_content', {'project_id': _PROJECT_ID}
@@ -314,9 +313,8 @@ class TestScanMemoryContentReportsCustomNeedles:
     """
 
     @pytest.mark.asyncio
-    async def test_a_record_containing_the_needle_is_reported(self, mock_config):
-        service = MemoryService(mock_config)
-        service.mem0 = Mem0Backend(mock_config)
+    async def test_a_record_containing_the_needle_is_reported(self, mock_config, build_memory_service):
+        service = build_memory_service(mock_config, mem0=Mem0Backend(mock_config))
         server = create_mcp_server(service)
 
         point = MagicMock()
@@ -326,7 +324,7 @@ class TestScanMemoryContentReportsCustomNeedles:
         mock_client.scroll = AsyncMock(return_value=([point], None))
 
         with patch.object(
-            service.mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)
+            injected_backends(service).mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)
         ):
             result = await server._tool_manager.call_tool(
                 'scan_memory_content',
@@ -340,16 +338,15 @@ class TestScanMemoryContentReportsCustomNeedles:
         assert [m['id'] for m in result['matches']] == ['prose-1']
 
     @pytest.mark.asyncio
-    async def test_an_empty_string_needle_is_a_structured_error(self, mock_config):
+    async def test_an_empty_string_needle_is_a_structured_error(self, mock_config, build_memory_service):
         """'' is in every record, so it would echo the whole walked population."""
-        service = MemoryService(mock_config)
-        service.mem0 = Mem0Backend(mock_config)
+        service = build_memory_service(mock_config, mem0=Mem0Backend(mock_config))
         server = create_mcp_server(service)
         mock_client = AsyncMock()
         mock_client.scroll = AsyncMock(return_value=([], None))
 
         with patch.object(
-            service.mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)
+            injected_backends(service).mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)
         ):
             result = await server._tool_manager.call_tool(
                 'scan_memory_content', {'project_id': _PROJECT_ID, 'needles': ['']}

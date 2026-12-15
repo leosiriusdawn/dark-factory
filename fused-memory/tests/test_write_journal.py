@@ -171,6 +171,38 @@ async def test_log_backend_op_journals_measured_tokens_even_without_a_result(jou
 
 
 @pytest.mark.asyncio
+async def test_log_backend_op_splits_measured_tokens_by_model(journal):
+    write_op_id = str(uuid.uuid4())
+    await journal.log_backend_op(
+        write_op_id=write_op_id,
+        backend='graphiti',
+        operation='add_episode',
+        llm_tokens=LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1),
+        llm_tokens_by_model={'gpt-6.1-sol': LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1)},
+    )
+    [row] = await journal.get_backend_ops_for_write_op(write_op_id)
+    assert json.loads(row['result_summary'])['tokens']['by_model'] == {
+        'gpt-6.1-sol': {'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, 'llm_calls': 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_log_backend_op_with_an_empty_model_split_journals_no_by_model(journal):
+    write_op_id = str(uuid.uuid4())
+    await journal.log_backend_op(
+        write_op_id=write_op_id,
+        backend='graphiti',
+        operation='add_episode',
+        llm_tokens=LlmTokenUsage(input_tokens=12, output_tokens=3, llm_calls=1),
+        llm_tokens_by_model={},
+    )
+    [row] = await journal.get_backend_ops_for_write_op(write_op_id)
+    assert json.loads(row['result_summary'])['tokens'] == {
+        'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, 'llm_calls': 1,
+    }
+
+
+@pytest.mark.asyncio
 async def test_log_backend_op_without_llm_tokens_keeps_the_plain_result_summary(journal):
     write_op_id = str(uuid.uuid4())
     await journal.log_backend_op(
@@ -1200,6 +1232,81 @@ async def test_record_idempotent_result_first_write_wins(journal):
     await journal.record_idempotent_result('op-dup', 'update_task', {'v': 'second'})
     got = await journal.get_idempotent_result('op-dup')
     assert got == {'v': 'first'}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_inside_the_window_is_returned(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    got = await journal.get_idempotent_result(
+        'op-w', recorded_since=datetime.now(UTC) - timedelta(hours=1)
+    )
+    assert got == {'ok': True}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_before_the_window_is_not_returned(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    got = await journal.get_idempotent_result(
+        'op-w', recorded_since=datetime.now(UTC) + timedelta(hours=1)
+    )
+    assert got is None
+
+
+@pytest.mark.asyncio
+async def test_no_window_returns_the_row_whenever_recorded(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    assert await journal.get_idempotent_result('op-w', recorded_since=None) == {
+        'ok': True
+    }
+
+
+@pytest.mark.asyncio
+async def test_recorded_at_stamps_the_row(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result(
+        'op-s', 'add_memory', {'ok': True}, recorded_at=now - timedelta(hours=2)
+    )
+    assert (
+        await journal.get_idempotent_result(
+            'op-s', recorded_since=now - timedelta(hours=1)
+        )
+        is None
+    )
+    assert await journal.get_idempotent_result(
+        'op-s', recorded_since=now - timedelta(hours=3)
+    ) == {'ok': True}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_before_the_replace_bound_is_replaced(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result(
+        'op-r', 'add_memory', {'v': 'stale'}, recorded_at=now - timedelta(hours=2)
+    )
+    await journal.record_idempotent_result(
+        'op-r',
+        'add_memory',
+        {'v': 'fresh'},
+        recorded_at=now,
+        replace_recorded_before=now - timedelta(hours=1),
+    )
+    assert await journal.get_idempotent_result(
+        'op-r', recorded_since=now - timedelta(hours=1)
+    ) == {'v': 'fresh'}
+
+
+@pytest.mark.asyncio
+async def test_a_row_inside_the_replace_bound_is_left_alone(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result('op-k', 'add_memory', {'v': 'first'})
+    await journal.record_idempotent_result(
+        'op-k',
+        'add_memory',
+        {'v': 'second'},
+        recorded_at=now,
+        replace_recorded_before=now - timedelta(hours=1),
+    )
+    assert await journal.get_idempotent_result('op-k') == {'v': 'first'}
 
 
 @pytest.mark.asyncio

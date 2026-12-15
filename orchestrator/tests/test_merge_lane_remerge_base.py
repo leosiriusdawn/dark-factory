@@ -1,15 +1,17 @@
-"""Where a recovery re-merge goes: the live frontier tip, or main (task 8524).
+"""Where a merge is based: the live frontier tip, or main (tasks 8524, 11002).
 
-``choose_remerge_base`` is the pure decision behind every recovery re-merge
-(plans/merge-lane-policy-prd.md D1): a replacement re-anchors on the frozen
-tip only while that tip can still land, and otherwise falls to main with the
-reason recorded.
+``choose_remerge_base`` is the one base policy (plans/merge-lane-policy-prd.md
+D1): the anchor is the newest frontier entry that can still land, and with
+none the item falls to main with the reason recorded.  ``dispatch_anchor``
+applies it at dispatch, through ``tree_contains``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import random
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
@@ -19,22 +21,27 @@ from test_merge_queue_frozen_prefix import _make_worker, _seed_frozen
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
+from orchestrator.merge_lane import remerge_base
 from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
     DeadBaseSite,
 )
 from orchestrator.merge_lane.remerge_base import (
+    DispatchAnchor,
     RemergeClaim,
     choose_remerge_base,
     claim_remerge_base,
+    dispatch_anchor,
     entry_bases,
     entry_commit,
     entry_successor_base,
     frontier_tip,
+    tree_contains,
 )
 from orchestrator.merge_lane.speculation_controller import PermitLedger
 from orchestrator.merge_lane.types import (
+    ChainPlan,
     ChainResult,
     DecidedItem,
     InflightEntry,
@@ -133,15 +140,12 @@ def _gate(item: RealMergeItem, task: GateTask) -> PendingGate:
 
 
 def _choose(
-    frozen_tip: str,
     frontier: list[InflightEntry],
     *,
     dead: frozenset[str] | DeadBaseLedger = frozenset(),
     permit_available: bool = True,
 ) -> RemergeBase:
-    return choose_remerge_base(
-        _MAIN, frozen_tip, dead, frontier, permit_available=permit_available,
-    )
+    return choose_remerge_base(_MAIN, dead, frontier, permit_available=permit_available)
 
 
 class TestRemergeBaseInvariant:
@@ -199,15 +203,18 @@ class TestFrontierTip:
 class TestChooseRemergeBase:
     """The reason table, checked in the order the decision applies it."""
 
-    async def test_tip_equal_to_main_is_no_tip(self) -> None:
-        assert _choose(_MAIN, []) == RemergeBase(None, RemergeReason.NO_TIP)
+    async def test_a_newest_base_equal_to_main_is_no_tip(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [_entry(config, 'a', base=_MAIN, commit=_MAIN, verify=verifies.pending())]
+        assert _choose(frontier) == RemergeBase(None, RemergeReason.NO_TIP)
 
-    async def test_blank_tip_is_no_tip(self) -> None:
-        assert _choose('', []) == RemergeBase(None, RemergeReason.NO_TIP)
+    async def test_an_empty_frontier_is_no_tip(self) -> None:
+        assert _choose([]) == RemergeBase(None, RemergeReason.NO_TIP)
 
     async def test_dead_tip(self, config: OrchestratorConfig, verifies: VerifyTasks) -> None:
         frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
-        chosen = _choose('sha-a', frontier, dead=frozenset({'sha-a'}))
+        chosen = _choose(frontier, dead=frozenset({'sha-a'}))
         assert chosen == RemergeBase(None, RemergeReason.TIP_DEAD)
 
     async def test_dead_earlier_commit_breaks_the_tip_chain(
@@ -218,7 +225,7 @@ class TestChooseRemergeBase:
             _entry(config, 'x', base=_MAIN, commit='sha-x', verify=verifies.pending()),
             _entry(config, 'y', base='sha-x', commit='sha-y', verify=verifies.pending()),
         ]
-        chosen = _choose('sha-y', frontier, dead=frozenset({'sha-x'}))
+        chosen = _choose(frontier, dead=frozenset({'sha-x'}))
         assert chosen == RemergeBase(None, RemergeReason.TIP_DEAD)
 
     async def test_dead_earlier_base_breaks_the_tip_chain(
@@ -228,14 +235,14 @@ class TestChooseRemergeBase:
             _entry(config, 'x', base='sha-gone', commit='sha-x', verify=verifies.pending()),
             _entry(config, 'y', base='sha-x', commit='sha-y', verify=verifies.pending()),
         ]
-        chosen = _choose('sha-y', frontier, dead=frozenset({'sha-gone'}))
+        chosen = _choose(frontier, dead=frozenset({'sha-gone'}))
         assert chosen == RemergeBase(None, RemergeReason.TIP_DEAD)
 
     async def test_a_base_on_main_is_never_dead(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
     ) -> None:
         frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
-        chosen = _choose('sha-a', frontier, dead=frozenset({_MAIN}))
+        chosen = _choose(frontier, dead=frozenset({_MAIN}))
         assert chosen == RemergeBase('sha-a', RemergeReason.LIVE_TIP)
 
     @pytest.mark.parametrize('status', [InflightStatus.REQUEUED, InflightStatus.DROPPED])
@@ -245,7 +252,7 @@ class TestChooseRemergeBase:
         frontier = [
             _entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending(), status=status),
         ]
-        assert _choose('sha-a', frontier) == RemergeBase(None, RemergeReason.TIP_VACATED)
+        assert _choose(frontier) == RemergeBase(None, RemergeReason.TIP_VACATED)
 
     async def test_a_vacated_link_below_the_tip_vacates_it(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
@@ -257,23 +264,23 @@ class TestChooseRemergeBase:
             ),
             _entry(config, 'w', base='sha-v', commit='sha-w', verify=verifies.pending()),
         ]
-        assert _choose('sha-w', frontier) == RemergeBase(None, RemergeReason.TIP_VACATED)
+        assert _choose(frontier) == RemergeBase(None, RemergeReason.TIP_VACATED)
 
     async def test_owner_without_a_verify(self, config: OrchestratorConfig) -> None:
         frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=None)]
-        assert _choose('sha-a', frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
+        assert _choose(frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
 
     async def test_owner_verify_cancelled(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
     ) -> None:
         frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=await verifies.cancelled())]
-        assert _choose('sha-a', frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
+        assert _choose(frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
 
     async def test_owner_verify_raised(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
     ) -> None:
         frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=await verifies.raised())]
-        assert _choose('sha-a', frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
+        assert _choose(frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
 
     @pytest.mark.parametrize('result', [
         InflightVerifyResult(outcome=MergeOutcome(status='blocked'), merge_wt=None),
@@ -284,7 +291,7 @@ class TestChooseRemergeBase:
         self, config: OrchestratorConfig, verifies: VerifyTasks, result: InflightVerifyResult,
     ) -> None:
         frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=await verifies.finished(result))]
-        assert _choose('sha-a', frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
+        assert _choose(frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
 
     async def test_owner_parked_on_a_gate(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
@@ -293,19 +300,22 @@ class TestChooseRemergeBase:
             config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending(),
             gate_task=verifies.pending_gate(),
         )
-        assert _choose('sha-a', [owner]) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
+        assert _choose([owner]) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
 
-    async def test_tip_with_no_owner(
+    async def test_a_frontier_with_no_successor_base_is_no_tip(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
     ) -> None:
-        frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
-        assert _choose('sha-elsewhere', frontier) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
+        frontier = [
+            _passthrough(config, 'p'),
+            _entry(config, 'n', base=_MAIN, commit=None, verify=verifies.pending()),
+        ]
+        assert _choose(frontier) == RemergeBase(None, RemergeReason.NO_TIP)
 
     async def test_live_tip_without_a_permit(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
     ) -> None:
         frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
-        chosen = _choose('sha-a', frontier, permit_available=False)
+        chosen = _choose(frontier, permit_available=False)
         assert chosen == RemergeBase(None, RemergeReason.NO_PERMIT)
 
     async def test_live_tip_with_a_pending_verify(
@@ -315,14 +325,14 @@ class TestChooseRemergeBase:
             _entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending()),
             _entry(config, 'b', base='sha-a', commit='sha-b', verify=verifies.pending()),
         ]
-        assert _choose('sha-b', frontier) == RemergeBase('sha-b', RemergeReason.LIVE_TIP)
+        assert _choose(frontier) == RemergeBase('sha-b', RemergeReason.LIVE_TIP)
 
     async def test_live_tip_with_a_passed_verify(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
     ) -> None:
         passed = await verifies.finished(InflightVerifyResult(outcome=None, merge_wt=None))
         frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=passed)]
-        assert _choose('sha-a', frontier) == RemergeBase('sha-a', RemergeReason.LIVE_TIP)
+        assert _choose(frontier) == RemergeBase('sha-a', RemergeReason.LIVE_TIP)
 
     async def test_dead_bases_may_be_the_ledger(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
@@ -332,9 +342,277 @@ class TestChooseRemergeBase:
             _entry(config, 'x', base=_MAIN, commit='sha-x', verify=verifies.pending()),
             _entry(config, 'y', base='sha-x', commit='sha-y', verify=verifies.pending()),
         ]
-        assert _choose('sha-y', frontier, dead=ledger) == RemergeBase('sha-y', RemergeReason.LIVE_TIP)
+        assert _choose(frontier, dead=ledger) == RemergeBase('sha-y', RemergeReason.LIVE_TIP)
         ledger.record('sha-x', DeadBaseKiller(DeadBaseSite.ADOPTION_VOID, 'x'))
-        assert _choose('sha-y', frontier, dead=ledger) == RemergeBase(None, RemergeReason.TIP_DEAD)
+        assert _choose(frontier, dead=ledger) == RemergeBase(None, RemergeReason.TIP_DEAD)
+
+
+_RED = InflightVerifyResult(outcome=MergeOutcome(status='blocked'), merge_wt=None)
+
+_REFUSALS = ('dead', 'requeued', 'dropped', 'cancelled', 'raised', 'red', 'gate_parked')
+
+
+async def _refused(
+    config: OrchestratorConfig, verifies: VerifyTasks, kind: str, task_id: str, *, base: str,
+) -> tuple[InflightEntry, frozenset[str]]:
+    """A frontier entry the walk refuses for *kind*, and the dead set that makes it so."""
+    commit = f'sha-{task_id}'
+    verify = {
+        'cancelled': verifies.cancelled,
+        'raised': verifies.raised,
+        'red': lambda: verifies.finished(_RED),
+    }.get(kind)
+    status = {'requeued': InflightStatus.REQUEUED, 'dropped': InflightStatus.DROPPED}.get(kind)
+    entry = _entry(
+        config, task_id, base=base, commit=commit,
+        verify=verifies.pending() if verify is None else await verify(),
+        status=status,
+        gate_task=verifies.pending_gate() if kind == 'gate_parked' else None,
+    )
+    return entry, frozenset({commit}) if kind == 'dead' else frozenset()
+
+
+@pytest.mark.asyncio
+class TestChooseRemergeBaseWalksBack:
+    """Task 11002: the anchor is the newest LIVE frontier entry, not only the newest one."""
+
+    @pytest.mark.parametrize('kind', _REFUSALS)
+    async def test_a_refused_newest_entry_anchors_on_the_older_live_one(
+        self, config: OrchestratorConfig, verifies: VerifyTasks, kind: str,
+    ) -> None:
+        live = _entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())
+        newest, dead = await _refused(config, verifies, kind, 'b', base='sha-a')
+        chosen = _choose([live, newest], dead=dead)
+        assert chosen == RemergeBase('sha-a', RemergeReason.LIVE_TIP)
+
+    @pytest.mark.parametrize('kind', ['dead', 'requeued', 'dropped'])
+    async def test_a_dead_or_vacated_link_refuses_every_entry_above_it(
+        self, config: OrchestratorConfig, verifies: VerifyTasks, kind: str,
+    ) -> None:
+        below = _entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())
+        link, dead = await _refused(config, verifies, kind, 'l', base='sha-a')
+        above = _entry(config, 'c', base='sha-l', commit='sha-c', verify=verifies.pending())
+        chosen = _choose([below, link, above], dead=dead)
+        assert chosen == RemergeBase('sha-a', RemergeReason.LIVE_TIP)
+
+    @pytest.mark.parametrize(('older', 'newest', 'reason'), [
+        ('cancelled', 'dead', RemergeReason.TIP_DEAD),
+        ('raised', 'requeued', RemergeReason.TIP_VACATED),
+        ('red', 'gate_parked', RemergeReason.TIP_VERIFY_DEAD),
+    ])
+    async def test_with_no_live_entry_the_newest_refusal_is_the_reason(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+        older: str, newest: str, reason: RemergeReason,
+    ) -> None:
+        first, first_dead = await _refused(config, verifies, older, 'a', base=_MAIN)
+        second, second_dead = await _refused(config, verifies, newest, 'b', base=_MAIN)
+        chosen = _choose([first, second], dead=first_dead | second_dead)
+        assert chosen == RemergeBase(None, reason)
+
+    async def test_the_walk_returns_a_chained_entrys_chain_tip(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        chained = _entry(
+            config, 's', base=_MAIN, commit='sha-s', verify=verifies.pending(), chain=_CHAIN,
+        )
+        newest, dead = await _refused(config, verifies, 'cancelled', 'x', base='TIP')
+        assert _choose([chained, newest], dead=dead) == RemergeBase('TIP', RemergeReason.LIVE_TIP)
+
+    async def test_an_older_live_entry_without_a_permit_is_no_permit(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        live = _entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())
+        newest, dead = await _refused(config, verifies, 'dead', 'b', base='sha-a')
+        chosen = _choose([live, newest], dead=dead, permit_available=False)
+        assert chosen == RemergeBase(None, RemergeReason.NO_PERMIT)
+
+
+@pytest.mark.asyncio
+class TestTreeContains:
+    """Whether a tree built on *base_sha* already holds *commit*, read through
+    the frontier's recorded base chain."""
+
+    async def test_a_base_equal_to_the_commit_contains_it(self) -> None:
+        assert tree_contains('sha-a', 'sha-a', []) is True
+
+    async def test_a_base_stacked_on_the_owner_contains_it(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [
+            _entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending()),
+            _entry(config, 'b', base='sha-a', commit='sha-b', verify=verifies.pending()),
+            _entry(config, 'c', base='sha-b', commit='sha-c', verify=verifies.pending()),
+        ]
+        assert tree_contains('sha-c', 'sha-a', frontier) is True
+        assert tree_contains('sha-b', 'sha-a', frontier) is True
+        assert tree_contains('sha-a', 'sha-b', frontier) is False
+
+    async def test_a_chain_tip_holds_its_entrys_own_commit_but_not_the_reverse(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [
+            _entry(config, 's', base=_MAIN, commit='sha-s', verify=verifies.pending(), chain=_CHAIN),
+        ]
+        assert tree_contains('TIP', 'sha-s', frontier) is True
+        assert tree_contains('sha-s', 'TIP', frontier) is False
+
+    async def test_main_and_an_unknown_base_contain_nothing(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+        assert tree_contains(_MAIN, 'sha-a', frontier) is False
+        assert tree_contains('sha-elsewhere', 'sha-a', frontier) is False
+
+    async def test_a_blank_commit_is_never_contained(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+        assert tree_contains('', '', frontier) is False
+        assert tree_contains('sha-a', ' ', frontier) is False
+
+
+def _dispatch_item(
+    config: OrchestratorConfig, *, base: str, permit: SpecPermit | None = None,
+) -> RealMergeItem:
+    item = _real_item(config, 'd', base=base, commit='sha-d')
+    return dataclasses.replace(item, permit=permit)
+
+
+def _anchor(
+    item: RealMergeItem, frontier: list[InflightEntry], ledger: PermitLedger[SpecPermit],
+    *, dead: frozenset[str] = frozenset(),
+) -> DispatchAnchor:
+    return dispatch_anchor(item, main_sha=_MAIN, dead_bases=dead, frontier=frontier, ledger=ledger)
+
+
+@pytest.mark.asyncio
+class TestDispatchAnchor:
+    """Rule (a) of task 11002: a dispatch re-merges only an item whose tree
+    lacks the live tip, and only when it can hold a permit."""
+
+    async def test_an_item_on_the_live_tip_does_not_restack(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+        chosen = _anchor(_dispatch_item(config, base='sha-a'), frontier, _ledger(2))
+        assert chosen == DispatchAnchor(RemergeBase('sha-a', RemergeReason.LIVE_TIP), restack=False)
+
+    async def test_an_item_above_the_live_tip_does_not_restack(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        """Stacked on a red-but-unfinalized newer entry, it still holds the live tip."""
+        frontier = [
+            _entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending()),
+            _entry(config, 'b', base='sha-a', commit='sha-b', verify=await verifies.finished(_RED)),
+        ]
+        chosen = _anchor(_dispatch_item(config, base='sha-b'), frontier, _ledger(2))
+        assert chosen == DispatchAnchor(RemergeBase('sha-a', RemergeReason.LIVE_TIP), restack=False)
+
+    async def test_a_main_based_item_restacks_on_the_live_tip(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        ledger = _ledger(2)
+        frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+        chosen = _anchor(_dispatch_item(config, base=_MAIN), frontier, ledger)
+        assert chosen == DispatchAnchor(RemergeBase('sha-a', RemergeReason.LIVE_TIP), restack=True)
+        assert ledger.slot_available == 2
+        assert ledger.live == frozenset()
+
+    async def test_an_item_on_a_chained_entrys_own_commit_restacks_on_its_chain_tip(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        """Task 12567: once an entry has chained, a successor stacks on its chain tip."""
+        frontier = [
+            _entry(config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), chain=_CHAIN),
+        ]
+        chosen = _anchor(_dispatch_item(config, base='sha-h'), frontier, _ledger(2))
+        assert chosen == DispatchAnchor(RemergeBase('TIP', RemergeReason.LIVE_TIP), restack=True)
+
+    async def test_an_exhausted_ledger_is_no_permit(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        ledger = _ledger(1)
+        ledger.try_acquire()
+        frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+        chosen = _anchor(_dispatch_item(config, base=_MAIN), frontier, ledger)
+        assert chosen == DispatchAnchor(RemergeBase(None, RemergeReason.NO_PERMIT), restack=False)
+
+    async def test_an_unreleased_held_permit_counts_when_the_ledger_is_exhausted(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        ledger = _ledger(1)
+        held = ledger.try_acquire()
+        frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+        chosen = _anchor(_dispatch_item(config, base=_MAIN, permit=held), frontier, ledger)
+        assert chosen == DispatchAnchor(RemergeBase('sha-a', RemergeReason.LIVE_TIP), restack=True)
+        assert ledger.live == frozenset({held})
+
+    async def test_a_released_held_permit_does_not_count(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        ledger = _ledger(1)
+        stale = ledger.try_acquire()
+        assert stale is not None
+        ledger.release(stale)
+        ledger.try_acquire()
+        frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+        chosen = _anchor(_dispatch_item(config, base=_MAIN, permit=stale), frontier, ledger)
+        assert chosen == DispatchAnchor(RemergeBase(None, RemergeReason.NO_PERMIT), restack=False)
+
+    async def test_an_empty_frontier_is_no_tip(self, config: OrchestratorConfig) -> None:
+        """Task test 7 at the policy level: nothing in flight, nothing to stack on."""
+        chosen = _anchor(_dispatch_item(config, base=_MAIN), [], _ledger(2))
+        assert chosen == DispatchAnchor(RemergeBase(None, RemergeReason.NO_TIP), restack=False)
+
+    async def test_restacking_needs_a_speculative_anchor(self) -> None:
+        with pytest.raises(ValueError, match=r'no_permit'):
+            DispatchAnchor(RemergeBase(None, RemergeReason.NO_PERMIT), restack=True)
+
+
+_Scenario = Callable[[OrchestratorConfig, VerifyTasks], Awaitable[RemergeReason]]
+
+
+async def _scenario_live_tip(config: OrchestratorConfig, verifies: VerifyTasks) -> RemergeReason:
+    frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+    return _choose(frontier).reason
+
+
+async def _scenario_no_tip(config: OrchestratorConfig, verifies: VerifyTasks) -> RemergeReason:
+    return _anchor(_dispatch_item(config, base=_MAIN), [], _ledger(2)).anchor.reason
+
+
+def _scenario_refused(kind: str) -> _Scenario:
+    async def scenario(config: OrchestratorConfig, verifies: VerifyTasks) -> RemergeReason:
+        entry, dead = await _refused(config, verifies, kind, 'a', base=_MAIN)
+        return _choose([entry], dead=dead).reason
+    return scenario
+
+
+async def _scenario_no_permit(config: OrchestratorConfig, verifies: VerifyTasks) -> RemergeReason:
+    ledger = _ledger(1)
+    ledger.try_acquire()
+    frontier = [_entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending())]
+    return _anchor(_dispatch_item(config, base=_MAIN), frontier, ledger).anchor.reason
+
+
+_REASON_SCENARIOS: dict[RemergeReason, _Scenario] = {
+    RemergeReason.LIVE_TIP: _scenario_live_tip,
+    RemergeReason.NO_TIP: _scenario_no_tip,
+    RemergeReason.TIP_DEAD: _scenario_refused('dead'),
+    RemergeReason.TIP_VACATED: _scenario_refused('dropped'),
+    RemergeReason.TIP_VERIFY_DEAD: _scenario_refused('cancelled'),
+    RemergeReason.NO_PERMIT: _scenario_no_permit,
+}
+
+
+@pytest.mark.asyncio
+async def test_every_reason_has_a_scenario(
+    config: OrchestratorConfig, verifies: VerifyTasks,
+) -> None:
+    """Task test 8: a new RemergeReason fails here until a scenario produces it."""
+    assert set(_REASON_SCENARIOS) == set(RemergeReason)
+    for reason, scenario in _REASON_SCENARIOS.items():
+        assert await scenario(config, verifies) == reason, reason
 
 
 @pytest.mark.asyncio
@@ -379,7 +657,7 @@ class TestAChainedEntrysSuccessorBaseIsItsChainTip:
                 chain=_CHAIN,
             ),
         ]
-        chosen = _choose('TIP', frontier, dead=frozenset({'sha-s'}))
+        chosen = _choose(frontier, dead=frozenset({'sha-s'}))
         assert chosen == RemergeBase(None, RemergeReason.TIP_DEAD)
 
     async def test_the_frontier_tip_is_the_chain_tip(
@@ -404,7 +682,7 @@ class TestAChainedEntrysSuccessorBaseIsItsChainTip:
                 chain=_CHAIN,
             ),
         ]
-        assert _choose('TIP', frontier) == RemergeBase('TIP', RemergeReason.LIVE_TIP)
+        assert _choose(frontier) == RemergeBase('TIP', RemergeReason.LIVE_TIP)
 
     async def test_a_dead_chain_tip_is_tip_dead(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
@@ -415,7 +693,7 @@ class TestAChainedEntrysSuccessorBaseIsItsChainTip:
                 chain=_CHAIN,
             ),
         ]
-        chosen = _choose('TIP', frontier, dead=frozenset({'TIP'}))
+        chosen = _choose(frontier, dead=frozenset({'TIP'}))
         assert chosen == RemergeBase(None, RemergeReason.TIP_DEAD)
 
     async def test_a_successor_on_the_chained_entrys_own_commit_breaks_the_chain(
@@ -452,7 +730,7 @@ def _claim(
     dead: frozenset[str] = frozenset(),
 ) -> RemergeClaim:
     return claim_remerge_base(
-        main_sha=_MAIN, frozen_tip=frontier_tip(frontier) or _MAIN, dead_bases=dead,
+        main_sha=_MAIN, dead_bases=dead,
         frontier=frontier, held_permit=held, ledger=ledger,
     )
 
@@ -540,6 +818,183 @@ class TestClaimRemergeBase:
         assert claim == RemergeClaim(RemergeBase(None, RemergeReason.NO_PERMIT), None)
         assert ledger.live == frozenset({merger_permit})
         assert ledger.slot_available == 0
+
+
+def _planned_entry(
+    config: OrchestratorConfig,
+    task_id: str,
+    *,
+    base: str,
+    commit: str,
+    verify: VerifyTask | None,
+    decided: bool,
+    chain: ChainResult | None = None,
+) -> InflightEntry:
+    """An entry whose dispatch reserved a chain (task 7824), with its build
+    decided or still running (task 12569)."""
+    item = _real_item(config, task_id, base=base, commit=commit)
+    decision: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    if decided:
+        decision.set_result(None)
+    plan = ChainPlan(
+        links=(_request(config, f'{task_id}-link'),), base=commit, verify_is_local=True,
+    )
+    return InflightEntry(
+        item=item, lease=None, verify_task=verify, merge_wt=item.merge_wt,
+        was_speculative=item.speculative, chain=chain,
+        chain_plan=plan, successor_base_decided=decision,
+    )
+
+
+@pytest.mark.asyncio
+class TestAnUndecidedChainBuildIsAPendingAnchor:
+    """Task 12569: while the live tip's owner is still building its planned
+    chain, its successor base is provisional, so a dispatch anchored on it
+    is told to wait rather than build on the owner's own commit."""
+
+    async def test_the_pending_answer_is_the_undone_decision(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        undecided = _planned_entry(
+            config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), decided=False,
+        )
+        decided = _planned_entry(
+            config, 'g', base=_MAIN, commit='sha-g', verify=verifies.pending(), decided=True,
+        )
+        unplanned = _entry(config, 'p', base=_MAIN, commit='sha-p', verify=verifies.pending())
+
+        assert remerge_base.undecided_build(undecided) is undecided.successor_base_decided
+        assert remerge_base.undecided_build(decided) is None
+        assert remerge_base.undecided_build(unplanned) is None
+
+    async def test_a_main_based_item_beside_an_undecided_tip_restacks_once_it_decides(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [
+            _planned_entry(
+                config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), decided=False,
+            ),
+        ]
+        chosen = _anchor(_dispatch_item(config, base=_MAIN), frontier, _ledger(2))
+        assert chosen == DispatchAnchor(
+            RemergeBase('sha-h', RemergeReason.LIVE_TIP), restack=True, tip_pending=True,
+        )
+
+    async def test_an_item_built_on_the_provisional_tip_does_not_launch_as_built(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        """Task 12568's residual: holding a provisional tip is not holding the tip."""
+        frontier = [
+            _planned_entry(
+                config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), decided=False,
+            ),
+        ]
+        chosen = _anchor(_dispatch_item(config, base='sha-h'), frontier, _ledger(2))
+        assert chosen == DispatchAnchor(
+            RemergeBase('sha-h', RemergeReason.LIVE_TIP), restack=False, tip_pending=True,
+        )
+
+    async def test_a_decided_build_anchors_on_what_it_built(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        item = _dispatch_item(config, base='sha-h')
+        chained = [
+            _planned_entry(
+                config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), decided=True,
+                chain=_CHAIN,
+            ),
+        ]
+        degraded = [
+            _planned_entry(
+                config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), decided=True,
+            ),
+        ]
+
+        on_chain = _anchor(item, chained, _ledger(2))
+        on_own_commit = _anchor(item, degraded, _ledger(2))
+
+        assert on_chain == DispatchAnchor(RemergeBase('TIP', RemergeReason.LIVE_TIP), restack=True)
+        assert on_chain.tip_pending is False
+        assert on_own_commit == DispatchAnchor(
+            RemergeBase('sha-h', RemergeReason.LIVE_TIP), restack=False,
+        )
+        assert on_own_commit.tip_pending is False
+
+    async def test_an_item_that_cannot_stack_never_waits(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        ledger = _ledger(1)
+        ledger.try_acquire()
+        frontier = [
+            _planned_entry(
+                config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), decided=False,
+            ),
+        ]
+        chosen = _anchor(_dispatch_item(config, base=_MAIN), frontier, ledger)
+        assert chosen == DispatchAnchor(RemergeBase(None, RemergeReason.NO_PERMIT), restack=False)
+        assert chosen.tip_pending is False
+
+    async def test_a_refused_undecided_owner_is_walked_past_before_pending_is_asked(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [
+            _entry(config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending()),
+            _planned_entry(
+                config, 'h', base='sha-a', commit='sha-h', verify=await verifies.cancelled(),
+                decided=False,
+            ),
+        ]
+        chosen = _anchor(_dispatch_item(config, base='sha-a'), frontier, _ledger(2))
+        assert chosen == DispatchAnchor(RemergeBase('sha-a', RemergeReason.LIVE_TIP), restack=False)
+        assert chosen.tip_pending is False
+
+    async def test_only_the_anchors_owner_makes_it_pending(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        frontier = [
+            _planned_entry(
+                config, 'a', base=_MAIN, commit='sha-a', verify=verifies.pending(), decided=False,
+            ),
+            _planned_entry(
+                config, 'b', base='sha-a', commit='sha-b', verify=verifies.pending(), decided=True,
+            ),
+        ]
+        chosen = _anchor(_dispatch_item(config, base='sha-b'), frontier, _ledger(2))
+        assert chosen == DispatchAnchor(RemergeBase('sha-b', RemergeReason.LIVE_TIP), restack=False)
+        assert chosen.tip_pending is False
+
+    async def test_a_recovery_claim_never_waits(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        """The replacement waits at its own dispatch instead."""
+        ledger = _ledger(2)
+        held = await ledger.acquire()
+        frontier = [
+            _planned_entry(
+                config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), decided=False,
+            ),
+        ]
+
+        claim = _claim(ledger, frontier, held=held)
+
+        assert claim == RemergeClaim(RemergeBase('sha-h', RemergeReason.LIVE_TIP), held)
+        assert ledger.live == frozenset({held})
+
+    async def test_a_pending_anchor_must_be_speculative(self) -> None:
+        with pytest.raises(ValueError, match=r'no_tip.*None'):
+            DispatchAnchor(RemergeBase(None, RemergeReason.NO_TIP), restack=False, tip_pending=True)
+
+    async def test_a_planned_chain_and_its_decision_exist_together(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        planned = _planned_entry(
+            config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), decided=False,
+        )
+        both_or_neither = r"(?s)task='h'.*chain_plan=.*successor_base_decided="
+        with pytest.raises(ValueError, match=both_or_neither):
+            dataclasses.replace(planned, successor_base_decided=None)
+        with pytest.raises(ValueError, match=both_or_neither):
+            dataclasses.replace(planned, chain_plan=None)
 
 
 _OWNER_KINDS = ('live', 'vacated', 'verify_dead', 'gate_parked', 'dead_chained')

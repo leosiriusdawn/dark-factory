@@ -312,7 +312,7 @@ _CORE_UNION_PAIRS = [
         'Table B park harness.py::Harness._action_teardown_and_set_status / escalation/src/escalation/server.py::release_workflow',
     ),
     (TaskStatus.MERGE_DEFERRED, TaskStatus.BLOCKED, 'block: train failer workflow.py::TaskWorkflow._attribute_train_failure'),
-    (TaskStatus.DEFERRED, TaskStatus.BLOCKED, 'block: recon targeted.py::TargetedReconciler._sweep_block_orphan'),
+    (TaskStatus.DEFERRED, TaskStatus.BLOCKED, 'block: recon block cancel_backstop.py::CancelBackstop._block'),
     (
         TaskStatus.PENDING,
         TaskStatus.BLOCKED,
@@ -323,12 +323,12 @@ _CORE_UNION_PAIRS = [
     # cancel
     (TaskStatus.IN_PROGRESS, TaskStatus.CANCELLED, 'cancel: abandon harness.py::Harness._action_teardown_and_set_status'),
     (TaskStatus.BLOCKED, TaskStatus.CANCELLED, 'cancel: abandon harness.py::Harness._action_teardown_and_set_status'),
-    (TaskStatus.DEFERRED, TaskStatus.CANCELLED, 'cancel: recon targeted.py::TargetedReconciler._sweep_cancel_orphan'),
+    (TaskStatus.DEFERRED, TaskStatus.CANCELLED, 'cancel: recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor'),
     (
         TaskStatus.MERGE_DEFERRED,
         TaskStatus.CANCELLED,
         'cancel: W9-θ cancel-of-parked-train-member workflow.py::TaskWorkflow._finalise_cancellation; '
-        'recon targeted.py::TargetedReconciler._sweep_cancel_orphan',
+        'recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor',
     ),
 ]
 

@@ -42,11 +42,10 @@ import yaml
 from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-from orchestrator import verify
+from orchestrator import verify_budget
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -472,8 +471,9 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
 
     (iii) The derivation is NON-DEGENERATE for this suite. ``min_budget``
         floors to the nearest 100s, so a cheap suite derives a floor of ZERO:
-        ``test_module_verify_budgets.py`` documents exactly that case for
-        sampler (``min_budget(22.49) == 0``), where the corresponding budget
+        ``test_module_verify_budgets.py`` documents that case, which held for
+        sampler (``min_budget(22.49) == 0``) until task 5280 re-measured it,
+        and where the corresponding budget
         assertion becomes VACUOUSLY true. At this suite's measured cost it does
         not degenerate, and this pins that — so assertion (b) of
         ``test_tests_scripts_module_carries_its_own_tight_verify_budget`` below
@@ -513,7 +513,7 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
         f'MEASURED_SUITE_WORST_SECS={MEASURED_SUITE_WORST_SECS} (task 3703). '
         'min_budget floors to the nearest 100s, so a worst run under 50s '
         'derives a ZERO floor — the degenerate case test_module_verify_budgets.py '
-        'records for sampler (min_budget(22.49) == 0), where the >= floor '
+        'documents (sampler was in it, min_budget(22.49) == 0, until task 5280), where the >= floor '
         'assertion passes for ANY declared budget. This suite measures far above '
         'that, so a zero here means the measurement was lost, not that the suite '
         'got cheap'
@@ -554,7 +554,7 @@ def test_tests_scripts_module_carries_its_own_tight_verify_budget(
       here, at the level where it can actually hold: a hang in this suite
       surfaces in minutes instead of consuming the whole-fleet budget.
 
-    (d) exercises the REAL precedence mechanism (``verify._resolve_verify_timeout``)
+    (d) exercises the REAL precedence mechanism (``verify_budget.resolve_verify_timeout``)
     rather than restating it, so the assertion cannot drift from the code that
     implements it.
     """
@@ -614,13 +614,13 @@ def test_tests_scripts_module_carries_its_own_tight_verify_budget(
     cfg = OrchestratorConfig(
         project_root=REPO_ROOT, verify_command_timeout_secs=root_budget
     )
-    resolved = verify._resolve_verify_timeout(cfg, mc, is_cold=False)
+    resolved = verify_budget.resolve_verify_timeout(cfg, mc, is_cold=False, merge_cold=False)
     assert resolved == mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout returned {resolved} for a warm verify, not the '
+        f'verify_budget.resolve_verify_timeout returned {resolved} for a warm verify, not the '
         f'module budget {mc.verify_command_timeout_secs} (task 3350) — the '
         'per-module override is not reaching the code path that enforces it'
     )
     assert resolved != root_budget, (
-        f'_resolve_verify_timeout returned the repo-root global {root_budget} '
+        f'verify_budget.resolve_verify_timeout returned the repo-root global {root_budget} '
         f'rather than the module budget for {MODULE_PREFIX}'
     )

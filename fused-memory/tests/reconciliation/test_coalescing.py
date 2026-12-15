@@ -1,6 +1,6 @@
 """Tests for the push-time coalescing rule (task 4278, recon lever 3).
 
-Covers `fused_memory.reconciliation.coalescing`: the one task-id normaliser,
+Covers `fused_memory.recon_state.coalescing`: the one task-id normaliser,
 which buffered task events share a fold key, and how two folded payloads merge.
 These are pure functions; buffer behaviour lives in
 test_event_buffer_coalescing.py.
@@ -20,7 +20,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation.coalescing import (
+from fused_memory.recon_state.coalescing import (
     COALESCED_COUNT_KEY,
     COALESCED_LAST_ID_KEY,
     COALESCED_LAST_TIMESTAMP_KEY,

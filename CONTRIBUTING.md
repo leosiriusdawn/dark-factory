@@ -255,6 +255,8 @@ Reversing this decision means updating this section, `CLAUDE.md` and
   repo-root `pytest` instead collects everything into one process against
   only the root `pyproject.toml`, which is slower and less isolated. Mirror
   the fan-out when running the full suite yourself.
+  What a test's working directory, home directory and git configuration are,
+  and will be, is in `docs/test-environment.md`.
 <!-- pytest-timeout-mirror:begin
      Mirrors [tool.pytest.ini_options].timeout, which every pyproject.toml in
      the repo declares at the same value. Pinned by
@@ -286,7 +288,7 @@ Reversing this decision means updating this section, `CLAUDE.md` and
      dark-factory-orchestrator.yaml. Pinned by
      tests/scripts/test_contributing_lint_command_drift.py — widen the yaml
      head and this line goes red until it is updated to match. -->
-- **Lint**: `uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py skills`
+- **Lint**: `uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py skills`
 <!-- lint-command-mirror:end -->
   That bullet mirrors the `ruff check` leg only; `lint_command` chains one
   more leg the merge gate also runs —
@@ -429,6 +431,9 @@ branch, before any merge submission:
 3. `uv run pyright` in each touched, pyright-configured package — any of the
    eight workspace members the §3 **Type-check** command walks.
 
+Every test has a cost class (small, medium, large or host), enforced at run
+time and by where it runs: see `docs/test-cost-classes.md`.
+
 **Defect fixes** start from a test that fails without the fix, for a human
 committing directly as much as for an agent. The rule's one home is
 `orchestrator/src/orchestrator/agents/roles.py::DEFECT_TEST_RULE`, the text the
@@ -448,6 +453,15 @@ In a pytest project, when the defect is declared, mark that test
 Never weaken a failing test (loosen or delete an assertion, skip it, mark it
 xfail, or delete the test) without stating in the commit message why the test,
 not the code, was wrong.
+
+When you plan a declared defect's fix, the test step that reproduces it lists
+the defect's ref in `reproduces` and comes before the first impl step. Close a
+declared defect on the plan instead when it cannot be proven by a test
+(`declare_not_reproducible`) or is not a defect to prove (`declare_withdrawn`).
+A change that removes a proven defect's test records `retire_defect_test`.
+Off the planning path, declare a defect you find, or such a closure or
+retirement, with `declare_defect`. The reviewer rules on every
+closure and retirement.
 ```
 <!-- defect-test-rule-mirror:end -->
 
@@ -501,10 +515,13 @@ module can own, runs the hook's own `root:type` unit, pyright over those files
 `conftest.py` also runs every module's type check, like `shared`/`escalation`. A
 staged file under `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md`
 outside a workspace package, runs the `scripts/merge_screen.yaml` screen. A
-commit that maps to none of these prints `pre-commit: merge-gate checks
-skipped (no staged file maps to a module or the screen) in Ns` and finishes
-in seconds. A commit that runs a module type check can take minutes. Give it
-a timeout of at least `300000`ms, or run it detached via `setsid` and poll,
+staged file that `scripts/hook_file_readers.yaml` maps runs a `reader:<id>`
+unit: the tests that read that file, scoped from the entry module's
+`test_command` (task 12714). A commit that maps to none of these prints
+`pre-commit: merge-gate checks skipped (no staged file maps to a module, a
+reader or the screen) in Ns` and finishes in seconds. A commit that runs a
+module type check or a reader unit can take minutes. Give it a timeout of at
+least `300000`ms, or run it detached via `setsid` and poll,
 rather than letting a default 2-minute timeout kill it mid-hook; the skip
 case needs no bumped timeout.
 Never `--no-verify` this hook to skip pyright/ruff on a code change; the

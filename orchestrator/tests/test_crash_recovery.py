@@ -36,6 +36,8 @@ from orchestrator.verify_cancel import (
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 from orchestrator.worktree_identity import read_worktree_title
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def harness(tmp_path: Path, mock_orch_config):
@@ -347,6 +349,7 @@ async def _drive_session_slot(
 
     with patch('orchestrator.harness.build_workflow') as MockWorkflow:
         mock_wf = AsyncMock()
+        mock_wf.artifacts = None
         mock_wf.run.return_value = MagicMock(value='done')
         mock_wf.metrics = MagicMock(
             total_cost_usd=0.0, total_duration_ms=0, agent_invocations=0,
@@ -535,6 +538,7 @@ class TestRecoverCrashedTasks:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0,
@@ -563,6 +567,7 @@ class TestRecoverCrashedTasks:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0,
@@ -591,6 +596,7 @@ class TestRecoverCrashedTasks:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0,
@@ -687,6 +693,7 @@ class TestRecoverCrashedTasks:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0,
@@ -885,6 +892,7 @@ class TestAdoptNonDictSidecar:
 
         with patch('orchestrator.harness.build_workflow') as MockWorkflow:
             mock_wf = AsyncMock()
+            mock_wf.artifacts = None
             mock_wf.run.return_value = MagicMock(value='done')
             mock_wf.metrics = MagicMock(
                 total_cost_usd=0.0, total_duration_ms=0, agent_invocations=0,

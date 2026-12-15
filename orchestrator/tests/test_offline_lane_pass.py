@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from _canon_stub import canon_calls, write_canon_stub
 from _lane_episode_fakes import (
     COMMAND,
     HEAD1,
@@ -24,6 +25,7 @@ from _lane_episode_fakes import (
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
+from orchestrator.build_canon import PRIMITIVE, LegLauncher
 from orchestrator.config import LaneCommand, OrchestratorConfig
 from orchestrator.offline_lane_confirm import (
     Confirmed,
@@ -59,10 +61,11 @@ from orchestrator.offline_lane_records import (
     RunRecord,
     RunRecordStore,
 )
-from orchestrator.offline_lane_runs import ConfirmRunner, ProbeSeam, run_probe
+from orchestrator.offline_lane_runs import ConfirmRunner, OutputFormat, ProbeSeam, run_probe
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.audit_hook import AUDIT_ESCALATION_SENTINEL, VerifyCacheAuditHook
-from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, AuditNode
+from orchestrator.verify_cache.audit_nodes import PytestNode
+from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_evidence import UnitTier
 
 GENERIC = LaneLeg.generic(LANE_COMMAND)
@@ -203,6 +206,7 @@ class Pass:
             hooks=hooks,
             probe_runner=probe_runner,
             stopping=stopping,
+            run_bound=lambda: 3600.0,
         )
 
     def observed(self) -> PassObservation:
@@ -451,9 +455,9 @@ def test_production_registers_the_verify_cache_audit_hook(tmp_path):
 AUDIT_LEG = LaneLeg.generic(LaneCommand(
     name=AUDIT_COMMAND, command='orchestrator verify-cache audit-run --config cfg.yaml', fix_task_priority='high',
 ))
-ALPHA_NODE = str(AuditNode('alpha', 'tests/test_a.py::t1'))
+ALPHA_NODE = str(PytestNode('alpha', 'tests/test_a.py::t1'))
 ALPHA_KEY = keys.UnitKey.of('module:alpha:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:alpha', 'a' * 40)))
-BETA_NODE = str(AuditNode('beta', 'tests/test_b.py::t1'))
+BETA_NODE = str(PytestNode('beta', 'tests/test_b.py::t1'))
 BETA_KEY = keys.UnitKey.of('module:beta:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:beta', 'b' * 40)))
 
 
@@ -592,3 +596,38 @@ async def test_scenario_23_a_hook_note_reaches_the_filed_task_digest(tmp_path):
     _, effect = lane.pass_blocks()
     assert isinstance(effect, dict)
     assert len(effect['tasks_filed']) == 1
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+async def test_a_red_pass_hands_its_confirm_a_runner_through_the_resolved_launcher(tmp_path):
+    """Task 10785 (PRD C8): the confirm sub-run starts through the launcher run_pass resolved for its worktree."""
+    lane = Pass(tmp_path)
+    write_canon_stub(tmp_path)
+    resolved: list[Path] = []
+
+    async def launcher_for(worktree: Path) -> LegLauncher:
+        resolved.append(worktree)
+        return LegLauncher.through(worktree / PRIMITIVE)
+
+    async def confirm_through_runner(
+        target: ConfirmTarget, detect: RunRecord | None, runner: ConfirmRunner,
+    ) -> Confirmed | Unconfirmable:
+        await runner(['sh', '-c', 'exit 0'], cwd=tmp_path, output_format=OutputFormat.OPAQUE, junit_path=None, nice=())
+        return REPRODUCED
+
+    await run_pass(
+        GENERIC,
+        worktree=tmp_path,
+        head=HEAD1,
+        detect=_detect(lane.store, failing=(A,)),
+        confirm=confirm_through_runner,
+        store=lane.store,
+        engine=lane.engine,
+        hooks=(),
+        run_bound=lambda: 3600.0,
+        launcher_for=launcher_for,
+    )
+
+    assert resolved == [tmp_path]
+    assert canon_calls(tmp_path) == [['exec', '--', 'sh', '-c', 'exit 0']]

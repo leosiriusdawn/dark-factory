@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
 import time
 from dataclasses import InitVar, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
@@ -649,7 +651,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``CLAUDE_CONFIG_DIR`` is absolute whatever the caller passes.
 
     THIS DOCSTRING IS THE CANONICAL STATEMENT of that deployment story. The other
-    sites that depend on it — ``journal.py::ReconciliationJournal.__init__``,
+    sites that depend on it — ``recon_state/journal.py::ReconciliationJournal.__init__``,
     ``config/schema.py``'s ``sandbox_recon_writable_extras`` comment,
     ``sandbox_guard.py``'s module docstring, and the two test modules — state
     only their LOCAL invariant and cite back here, so a change to the deployment
@@ -677,7 +679,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``data_dir`` is used AS GIVEN rather than re-wrapped in ``Path(...)``, which
     honours the annotation instead of widening it to "anything os.PathLike".
     Both production construction sites already pass a real ``Path``
-    (``fused-memory/src/fused_memory/server/main.py::resolve_data_dir`` returns
+    (``fused-memory/src/fused_memory/config/checkout_anchor.py::resolve_data_dir`` returns
     one, and ``fused-memory/scripts/repair_recon_citation.py`` builds
     ``Path(config.reconciliation.data_dir)`` before handing it to
     ``ReconciliationJournal``), so the wrap would buy nothing there — while
@@ -725,6 +727,33 @@ def run_config_dir_path(data_dir: Path, run_id: str) -> Path:
     created — would resurrect the very directory it is acting on.
     """
     return recon_config_base_dir(data_dir) / f'{CONFIG_DIR_PREFIX}{run_id}'
+
+
+def newest_transcript_write(data_dir: Path, run_id: str) -> datetime | None:
+    """Newest session-transcript write under *run_id*'s per-run config dir.
+
+    The max mtime of ``projects/**/*.jsonl`` under ``run_config_dir_path``,
+    as a UTC datetime, or ``None`` when there is none. Derives the path
+    without constructing a ``TaskConfigDir`` (which would mkdir), and never
+    raises: an ``OSError`` mid-walk, such as a transcript archived away
+    between the glob and its stat, is logged at DEBUG and skipped.
+
+    Blocking filesystem I/O: coroutine callers run it under
+    ``asyncio.to_thread``.
+    """
+    newest: float | None = None
+    try:
+        for path in run_config_dir_path(data_dir, run_id).glob('projects/**/*.jsonl'):
+            try:
+                mtime = path.stat().st_mtime
+            except OSError as exc:
+                logger.debug('transcript stat skipped for %s: %s', path, exc)
+                continue
+            newest = mtime if newest is None else max(newest, mtime)
+    except OSError as exc:
+        logger.debug('transcript walk failed for run %s: %s', run_id, exc)
+        return None
+    return None if newest is None else datetime.fromtimestamp(newest, UTC)
 
 
 def recon_transcript_archive_key(run_id: str) -> str:
@@ -822,9 +851,12 @@ def gc_run_config_dir(
     DISABLED branch (``recon_archive_root`` returned None) and keeps the plain
     rmtree. The keyword is required so every caller states which it means.
 
-    SYNCHRONOUS by contract and never raises: callers must not wrap it in
-    ``asyncio.to_thread``, since an ``await`` is a cancellation point and a
-    SIGTERM-driven teardown is exactly what would then skip it.
+    Synchronous and never raises. A coroutine reaches it only through
+    ``fused_memory.utils.async_utils.run_to_completion_in_thread``, which
+    holds a cancellation until it finishes; a bare ``asyncio.to_thread``
+    would abandon or drop it, and a SIGTERM-driven teardown is exactly what
+    cancels it. It touches only this run's config dir, so its duration grows
+    with that run's transcripts.
     """
     config_dir = run_config_dir_path(data_dir, run_id)
     if archive_root is None:
@@ -944,7 +976,8 @@ async def run_stage_via_cli(
                 'or set reconciliation.sandbox_recon_agents=false.',
             )
         try:
-            sandbox_wrap = resolve_recon_sandbox_wrap(
+            sandbox_wrap = await asyncio.to_thread(
+                resolve_recon_sandbox_wrap,
                 effective_cwd,
                 writable_extras,
                 # Hand the dir back to the guard so the grant above is VERIFIED,

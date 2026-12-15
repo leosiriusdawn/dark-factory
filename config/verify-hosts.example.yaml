@@ -17,10 +17,21 @@ hosts:
     # Optional; defaults to the dark-factory-gate sibling of df_checkout_path.
     gate_checkouts_path: /home/<user>/src/dark-factory-gate
     enabled: true
+    # Optional per-dispatch override of the host's watchdog window: seconds, at
+    # least twice the heartbeat cadence. This workstation's dispatchers send it
+    # with every verify on this host, and it wins over the wrapper_env default
+    # below without re-provisioning the host. Unset sends nothing.
+    # watchdog_heartbeat_timeout_secs: 90
     # Optional: overridable defaults rendered into this host's orchestrator
-    # wrapper. The place for a per-host held override.
+    # wrapper. A host default applies to every dispatch that sends no value of
+    # its own, from any workstation. The place for a per-host held override.
     wrapper_env:
       ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS: "600"
+    # Optional: requirement ids (verify_host_contract.py requirements) whose
+    # failing row is a ruled exception for this host, each with a one-line
+    # reason citing the ruling. check_verify_host.py prints such a row as waived.
+    waived:
+      memory: "<who ruled it, when, and where the ruling is recorded>"
     projects:
       dark_factory:
         git_remote: example-verify-host

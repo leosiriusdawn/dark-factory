@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ from escalation import archive
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
+    RepeatScope,
     append_amendment_capped,
     elide,
     has_framing,
@@ -768,6 +769,22 @@ def _warn_cross_tier_duplicates(root_paths: list[Path], archive_paths: list[Path
             )
 
 
+def index_pending_l2_parents(records: Iterable[Escalation]) -> dict[str, frozenset[str]]:
+    """Map each member id to the ids of the pending level-2 records listing it.
+
+    The one definition of an L1's parents (task 3587).  A member with two
+    entries is a co-parent shape: resolution cascades only downward, so when
+    one parent closes the other is left pending over dismissed members.
+    """
+    parents: dict[str, set[str]] = {}
+    for record in records:
+        if record.level != 2 or record.status != 'pending':
+            continue
+        for member_id in record.members:
+            parents.setdefault(member_id, set()).add(record.id)
+    return {member_id: frozenset(ids) for member_id, ids in parents.items()}
+
+
 class EscalationQueue:
     """Filesystem queue for escalations.
 
@@ -1434,6 +1451,18 @@ class EscalationQueue:
             grouped.setdefault(esc.task_id, []).append(esc)
         return grouped
 
+    def pending_l2_parents(self, member_ids: Iterable[str]) -> dict[str, frozenset[str]]:
+        """``index_pending_l2_parents`` over one pending scan, for *member_ids* only.
+
+        A requested id with no pending parent is absent from the result.
+        """
+        index = index_pending_l2_parents(self.get_pending())
+        return {
+            member_id: index[member_id]
+            for member_id in dict.fromkeys(member_ids)
+            if member_id in index
+        }
+
     def resolve(
         self, escalation_id: str, resolution: str, dismiss: bool = False,
         *, resolved_by: str | None = None, resolution_turns: int | None = None,
@@ -1443,6 +1472,8 @@ class EscalationQueue:
         recut: bool = False,
         outcome: ResolveOutcome | None = None,
         ruled_by_human: bool | None = None,
+        children: dict[str, dict] | None = None,
+        superseded_by: list[int] | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1460,6 +1491,14 @@ class EscalationQueue:
         path, and not propagated through the member cascade.  Legality is the
         caller's job: ``escalation/action_effects.py::effect_for`` is the
         authority ``escalation/server.py::resolve_issue`` consults first.
+
+        ``children`` / ``superseded_by`` (task 8145): an abandon's
+        cancel-with-children decisions, in their wire form, stamped like
+        ``granted_files`` when not ``None``: on the applied path only, never
+        on the already-terminal path, and not propagated through the member
+        cascade. The archived head is the record the harness's abandon reads
+        them from (plans/cancel-with-children-prd.md §4.12 step 3); shape
+        validation is the caller's, ``escalation/server.py::resolve_issue``.
 
         ``recut`` (task 5516): qualifies a ``'restart'`` resolution — the next
         dispatch re-cuts the task fresh off main.  Any other pairing
@@ -1629,6 +1668,10 @@ class EscalationQueue:
                 esc.ruled_by_human = ruled_by_human
             if granted_files is not None:
                 esc.granted_files = granted_files
+            if children is not None:
+                esc.children = children
+            if superseded_by is not None:
+                esc.superseded_by = superseded_by
             if resolution_action is not None:
                 esc.resolution_action = resolution_action
             esc.recut = recut
@@ -2527,6 +2570,7 @@ class EscalationQueue:
     def amend(
         self, escalation_id: str, *, root_cause: str = '', summary: str = '',
         detail: str = '', options: list[str] | None = None, agent_role: str = '',
+        repeat_scope: RepeatScope = RepeatScope.RECORD_POSITION,
     ) -> AmendResult:
         """Append one framing :class:`~escalation.models.Amendment` to a pending record.
 
@@ -2554,6 +2598,13 @@ class EscalationQueue:
         only a RECORDED amendment bumps it and rewrites the file.  A repeat of
         what the record already says and an all-empty framing write nothing.
 
+        *repeat_scope* is passed to :func:`append_amendment_capped` and decides
+        what counts as already said.  The default is the record's last
+        position.  A periodic writer re-stating one fact each pass passes
+        ``RepeatScope.ROLE_LATEST``, so its unchanged statement stays a repeat
+        whatever other roles amended in between (task 3587).  The check runs
+        here, under the per-id lock, against the freshly loaded record.
+
         Serialized per-id by ``escalation_id_lock``; the result is computed
         inside it.  See :class:`AmendResult`.
         """
@@ -2577,6 +2628,7 @@ class EscalationQueue:
             recorded, dropped = append_amendment_capped(
                 esc, root_cause=root_cause, summary=summary, evidence=detail,
                 options=options, agent_role=agent_role, caller='amend',
+                repeat_scope=repeat_scope,
             )
             # Framing already passed has_framing above, so nothing recorded
             # can only mean the record already says it.

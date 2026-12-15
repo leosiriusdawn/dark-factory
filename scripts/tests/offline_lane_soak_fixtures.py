@@ -72,6 +72,7 @@ HEAD = 'aaaaaaaaaaaa1111'
 OTHER_HEAD = 'bbbbbbbbbbbb2222'
 UNIT = 'unit'
 LINT = 'lint'
+SUB_RUN_SECS = 30
 FAILURE_LINE = 'AssertionError: expected 3, got 4'
 
 
@@ -234,7 +235,12 @@ class SoakProject:
         return ledger_db_path(self.root)
 
     def _run(
-        self, lane_pass: LanePass, phase: Phase, failures: Sequence[FailureRecord], probe: ProbeResult | None,
+        self,
+        lane_pass: LanePass,
+        phase: Phase,
+        failures: Sequence[FailureRecord],
+        probe: ProbeResult | None,
+        secs: float = SUB_RUN_SECS,
     ) -> RunRecord:
         returncode = 1 if failures else 0
         output = lane_pass.output_path(phase)
@@ -245,7 +251,7 @@ class SoakProject:
             head=lane_pass.head,
             phase=phase.value,
             started_at=lane_pass.started_at,
-            ended_at=lane_pass.started_at + timedelta(seconds=30),
+            ended_at=lane_pass.started_at + timedelta(seconds=secs),
             returncode=returncode,
             ended_by=classify_exit(returncode).value,
             output_path=str(output),
@@ -272,19 +278,21 @@ class SoakProject:
         blocks: bool = True,
         probe: ProbeResult | None = None,
         debt_fields: bool = True,
+        detect_secs: float = SUB_RUN_SECS,
+        confirm_secs: float = SUB_RUN_SECS,
     ) -> LanePass:
         """One pass: *detect* None writes no sub-run (a header only), ``()`` a green one.
 
         *blocks* False leaves the outcome and effect blocks as the header wrote them,
         which is how an interrupted pass, and a pass written before δ2, look.
-        *debt_fields* is :meth:`set_blocks`'.
+        *debt_fields* is :meth:`set_blocks`'. Each sub-run lasts its ``*_secs`` from the pass's start.
         """
         self.clock.current = at
         lane_pass = self.records.allocate_pass(command, Leg.GENERIC, head)
         if detect is not None:
-            self._run(lane_pass, Phase.DETECT, detect, probe)
+            self._run(lane_pass, Phase.DETECT, detect, probe, detect_secs)
         if confirm is not None:
-            self._run(lane_pass, Phase.CONFIRM, confirm, None)
+            self._run(lane_pass, Phase.CONFIRM, confirm, None, confirm_secs)
         if blocks:
             self.set_blocks(lane_pass, outcome=outcome, effect=effect, debt_fields=debt_fields)
         return lane_pass

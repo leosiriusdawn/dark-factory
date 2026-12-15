@@ -11,9 +11,11 @@ regex-matching human text, falling back to the text table otherwise (C2).
 Self-contained: this module defines its own compiled regex copies rather
 than importing them from verify.py, both to avoid a verify <->
 verify_classify import cycle and to decouple the machine-category
-classifier from verify.py's ``_extract_cause_hint`` human-hint ladder — a
-separate, deliberately unchanged concern (see that function's docstring in
-verify.py).
+classifier from verify.py's ``_extract_cause_hint`` human-hint ladder (see
+that function's docstring in verify.py). The decoupling is about import
+direction only: ``NPM_ERROR_LINE_RE`` is deliberately shared with that
+ladder, which imports it as its npm rung, because npm's line shape is a
+single fact (task 10905). Editing it moves cause hints too.
 """
 
 from __future__ import annotations
@@ -183,7 +185,17 @@ _CARGO_CLI_ERROR_RE = re.compile(
 _TEST_FAILURE_TRAILING_RE = re.compile(r'^.+\s+FAILED\s*$', re.MULTILINE)
 _TEST_FAILURE_LEADING_RE = re.compile(r'^FAILED\s', re.MULTILINE)
 
-_NPM_ERROR_RE = re.compile(r'npm\s+(ERR!|error)', re.MULTILINE)
+# npm writes every line of its own error report at column 0: `npm ERR! `
+# (npm <= 9) or `npm error ` (npm 10, measured 10.9.9); `(?!\S)` admits
+# npm 10's bare `npm error` line. A mid-line occurrence NAMES the condition
+# rather than reporting it, e.g. a pytest parametrize id `[npm ERR! oops]` on
+# an xdist node-id or PASSED line (task 10905). The full line is matched
+# because verify.py's cause-hint ladder quotes group(0). Residual: a wrapper
+# that prefixes npm's lines (turbo `web:build: `, concurrently `[0] `, docker
+# buildkit `#12 3.456 `) is not matched; no factory project ran npm under one
+# when this was anchored (task 10905). Add a grounded prefix alternative for
+# such a wrapper rather than reverting to a mid-line match.
+NPM_ERROR_LINE_RE = re.compile(r'^npm (?:ERR!|error)(?!\S).*$', re.MULTILINE)
 _FLOCK_ERROR_RE = re.compile(r'^flock:', re.MULTILINE)
 _TREE_SITTER_GENERATE_RE = re.compile(r'tree-sitter generate', re.MULTILINE)
 
@@ -738,6 +750,38 @@ _VERIFY_WORKTREE_COLLATERAL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r'^=== INTERRUPTED \(worktree removed\) ===', re.MULTILINE),
 ]
 
+# uv package index unreachable (task 13904 / esc-460-5): uv fails before the
+# leg's tool runs. uv 0.11.6 renders the same error chain two ways: miette
+# `├─▶`/`╰─▶` links, which wrap a long URL onto a `│` continuation line, and
+# anyhow `Caused by:` links. Each pattern needs a `Failed to fetch:` link with
+# an http(s) URL and, later in the SAME contiguous chain, a network-cause link.
+# A status error after the fetch link (401, 404) is excluded on purpose:
+# a branch can cause it. A leg that printed a FAILED verdict ran its tool, so
+# uv did not stop it: that verdict vetoes the arm (the ordering of
+# `_PYTEST_USAGE_ERROR_RE` in `_PYTEST_PATTERNS`, task 5580).
+# Grounded samples are in orchestrator/tests/_uv_index_failure_fixtures.py.
+# Extend only on a new grounded sample, per `_CARGO_CLI_ERROR_RE`'s discipline.
+_UV_NETWORK_CAUSE = r'(?:error sending request for url|client error \(Connect\)|operation timed out)'
+_UV_INDEX_UNREACHABLE_PATTERNS = (
+    re.compile(
+        r'^[ \t]*├─▶ Failed to fetch:'
+        r'(?: `https?://[^`\n]+`|[ \t]*\n[ \t]*│[ \t]+`https?://[^`\n]+`)[ \t]*\n'
+        r'(?:[ \t]*(?:├─▶|│)[ \t][^\n]*\n)*?'
+        rf'[ \t]*[├╰]─▶ {_UV_NETWORK_CAUSE}',
+        re.MULTILINE,
+    ),
+    re.compile(
+        r'^[ \t]*Caused by: Failed to fetch: `https?://[^`\n]+`[ \t]*\n'
+        r'(?:[ \t]*Caused by: [^\n]*\n)*?'
+        rf'[ \t]*Caused by: {_UV_NETWORK_CAUSE}',
+        re.MULTILINE,
+    ),
+)
+
+
+def _reports_uv_index_unreachable(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _UV_INDEX_UNREACHABLE_PATTERNS)
+
 
 def _reports_fatal_slot_timeout(
     scoped: str, event_channel: VerifyEventChannel | None,
@@ -752,7 +796,7 @@ def _classify_environmental(
 ) -> FailureCategory | None:
     """Tool-blind host-infrastructure guard: DISK_FULL / ENV_TRANSIENT (broken
     ``_merge-verify`` worktree, incl. restart collateral; mis-resolved pyright
-    interpreter) / SEMAPHORE_TIMEOUT.
+    interpreter; uv package-index unreachable) / SEMAPHORE_TIMEOUT.
 
     Checked in ``classify_failure`` immediately after the ``timed_out`` ->
     ``INFRA_TIMEOUT`` guard and before any per-tool dispatch — these
@@ -799,7 +843,9 @@ def _classify_environmental(
     pyright-misresolution check, and LAST the SEMAPHORE_TIMEOUT arm.
     DISK_FULL/ENOSPC remains the most-specific root cause and stays first
     (see ``test_enospc_with_unreadable_lock_stays_disk_full`` and
-    ``test_enospc_with_collateral_stays_disk_full``).
+    ``test_enospc_with_collateral_stays_disk_full``). The uv
+    package-index-unreachable check (task 13904) sits after the pyright check
+    and before SEMAPHORE_TIMEOUT, so a co-occurring ENOSPC stays DISK_FULL.
 
     Task 4492 left this order UNCHANGED and it REMAINS LOAD-BEARING. Scoping
     changes WHICH TEXT each arm reads, never the sequence they are tried in,
@@ -1037,6 +1083,10 @@ def _classify_environmental(
         return FailureCategory.ENV_TRANSIENT
     if is_interpreter_missing_workspace_packages(scoped):
         return FailureCategory.ENV_TRANSIENT
+    if _reports_uv_index_unreachable(scoped) and not (
+        _TEST_FAILURE_LEADING_RE.search(output) or _TEST_FAILURE_TRAILING_RE.search(output)
+    ):  # veto reads FULL output
+        return FailureCategory.ENV_TRANSIENT
     # task 4212: sentinel half is gated on disposition
     # (`_has_fatal_slot_timeout_sentinel` above has the full grounding);
     # basename half stays ungated — its emitters carry no `disposition` field.
@@ -1073,7 +1123,7 @@ def classify_failure(
        ``FailureCategory.SEMAPHORE_TIMEOUT``, or ``FailureCategory.ENV_TRANSIENT``
        (broken ``_merge-verify`` worktree; a mis-resolved pyright
        interpreter holding none of the workspace's third-party packages —
-       task 3367)
+       task 3367; uv package-index unreachable — task 13904)
        when grounded in *output* (wins over any per-tool output
        pattern for the same "root cause is the environment, not the command
        output" reason as guard 2 — a host condition like a full disk, a
@@ -1398,7 +1448,7 @@ def _classify_cargo(output: str) -> FailureCategory:
 # ---------------------------------------------------------------------------
 
 _NPX_PATTERNS: list[tuple[re.Pattern[str], FailureCategory]] = [
-    (_NPM_ERROR_RE, FailureCategory.NPM_ERROR),
+    (NPM_ERROR_LINE_RE, FailureCategory.NPM_ERROR),
 ]
 
 
@@ -1550,7 +1600,7 @@ _CLASSIFY_PATTERNS: list[tuple[re.Pattern[str], FailureCategory]] = [
     (_PYTEST_INTERNALERROR_RE, FailureCategory.PYTEST_INTERNALERROR),
     (_TEST_FAILURE_TRAILING_RE, FailureCategory.TEST_FAILURE),
     (_TEST_FAILURE_LEADING_RE, FailureCategory.TEST_FAILURE),
-    (_NPM_ERROR_RE, FailureCategory.NPM_ERROR),
+    (NPM_ERROR_LINE_RE, FailureCategory.NPM_ERROR),
     (_FLOCK_ERROR_RE, FailureCategory.FLOCK_ERROR),
     (_TREE_SITTER_GENERATE_RE, FailureCategory.TREE_SITTER_GENERATE_ERROR),
 ]

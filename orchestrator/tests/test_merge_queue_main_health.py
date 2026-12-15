@@ -38,6 +38,8 @@ from orchestrator.verify_runner import (
 )
 from orchestrator.workflow import _normalize_cause_hint
 
+pytestmark = pytest.mark.medium
+
 MAIN_SHA = 'cafecafe1234567890deadbeef'
 
 COMPILE_ERROR_RESULT = VerifyResult(
@@ -1253,6 +1255,7 @@ class TestPostMergeVerifySeedsBaseline:
             ):
                 return await verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.py'], failing_result, probe_git_ops,
+                    role='merge',
                 )
 
         result = asyncio.run(_ask())

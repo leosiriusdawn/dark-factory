@@ -31,6 +31,8 @@ from _fm_helpers import load_script_module
 
 from fused_memory.services.write_journal import WriteJournal
 
+pytestmark = pytest.mark.medium
+
 _SCRIPTS_DIR = Path(__file__).parent.parent / 'scripts'
 _CORPUS_FIXTURE_ARCHIVE = Path(__file__).parent / 'fixtures' / 'transcript_corpus'
 _STAMP = '20260101T000000Z'
@@ -42,7 +44,6 @@ _MIGRATED_SCRIPTS = [
     ('telemetry_query.py', '--journal'),
     ('backfill_gate_backlog_summaries.py', '--queue-dir'),
     ('investigate_cross_graph_duplication.py', '--uuid'),
-    ('measure_stale_status_snapshot_sweep.py', '--triage-note'),
     ('repair_recon_citation.py', '--target-run-id'),
     ('run_write_triage_config_matrix.py', '--data-root'),
     ('duplicate_cluster_report.py', '--plan'),

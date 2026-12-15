@@ -16,7 +16,7 @@ from orchestrator.decision_registry import DecisionRecord, normalize_escalations
 from orchestrator.session_records import SessionRecord, Status
 from shared.project_id import fold_project_token
 from shared.task_statuses import TERMINAL
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import ledger as ledger_mod
 from sitting import preparation as prep_mod
 from sitting import prepare_sitting as mod
@@ -32,7 +32,7 @@ from sitting.inventory import (
 from sitting.ownership import ProbeResult
 from sitting.preparation import Manual, Standing
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 NOW = '2026-09-26T09:00:00+00:00'
 LATER = '2026-09-26T10:00:00+00:00'

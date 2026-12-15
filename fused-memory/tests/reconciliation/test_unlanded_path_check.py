@@ -27,9 +27,9 @@ from _merged_branch_repo import (
 
 from fused_memory.models.reconciliation import EventSource, EventType, ReconciliationEvent
 from fused_memory.reconciliation.cli_stage_runner import FINDING_ITEM_SCHEMA
-from fused_memory.reconciliation.flag_dedup import (
-    ABSENCE_FLAG_TYPES,
+from fused_memory.reconciliation.flag_filters.task_state_refutations import (
     STALE_METADATA_FAMILY,
+    TASK_ABSENCE_FAMILY,
 )
 from fused_memory.reconciliation.flag_identity import compute_flag_signature
 from fused_memory.reconciliation.unlanded_path_check import (
@@ -47,6 +47,8 @@ from fused_memory.services.unlanded_branch_paths import (
     UnlandedPath,
     UnlandedPathsProbe,
 )
+
+pytestmark = pytest.mark.medium
 
 OTHER = 'src/pkg/helper.py'
 MERGE_SHA = 'abcdef0123' + '4' * 30
@@ -212,7 +214,7 @@ class TestBuildUnlandedPathFlag:
 
     def test_flag_type_survives_the_done_task_filters(self):
         assert not STALE_METADATA_FAMILY.matches(UNLANDED_PATH_FLAG_TYPE)
-        assert UNLANDED_PATH_FLAG_TYPE not in ABSENCE_FLAG_TYPES
+        assert not TASK_ABSENCE_FAMILY.matches(UNLANDED_PATH_FLAG_TYPE)
 
 
 class TestUnlandedPathCheckResult:

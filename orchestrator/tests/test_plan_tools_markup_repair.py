@@ -47,7 +47,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
-from _git_fixtures import RepoSeed, seed_repo
+from _git_fixtures import RepoSeed, copy_repo, seed_repo
 from _markup_helpers import (
     INVOKE_CLOSER,
     closer,
@@ -59,6 +59,7 @@ from _plan_markup_fixtures import (
     isolate_the_refusal_memo,  # noqa: F401 — autouse; pytest resolves it by name
     on_disk,
 )
+from shared.defects import ExemptionReason, RetirementCode, WithdrawalCode, mint_redmain_ref
 from shared.plan_deviation import DEVIATION_KINDS
 from shared.toolcall_markup import detect
 
@@ -67,7 +68,13 @@ from orchestrator.artifacts import (
     ArtifactWriteError,
     TaskArtifacts,
 )
+from orchestrator.defect_tests import plan_defect_declarations
 from orchestrator.mcp import plan_markup_repair, plan_tools
+
+pytestmark = pytest.mark.medium
+
+#: A well-formed defect ref for the probes of the defect declaration tools.
+_PROBE_DEFECT_REF = mint_redmain_ref('0123456789abcdef')
 
 # ---------------------------------------------------------------------------
 # The four REAL specimen shapes, measured on the 28 corrupted live plans.
@@ -395,7 +402,7 @@ def _observed_plan_keys(root) -> dict[str | None, set[str]]:
 
 
 def _alternate_writer_changed_the_cell(
-    root, collection: str | None, field: str, tool_name: str
+    seeded_root: Path, root, collection: str | None, field: str, tool_name: str
 ) -> tuple[bool, Mapping[str, object] | None]:
     """(changed, refusal) for calling *tool_name* on a plan seeded through the
     real writers, addressed at the (*collection*, *field*) cell.
@@ -428,10 +435,13 @@ def _alternate_writer_changed_the_cell(
     without ever taking a ``description`` argument at all. Proving the write
     behaviourally is the invariant the signature proxy was standing in for.
 
-    Seeds via :func:`_seed_plan_through_real_writers` (same five real writers
-    as :func:`_observed_plan_keys`), snapshots the addressed cell, invokes
-    *tool_name* with arguments synthesized from ITS OWN live signature — never
-    a hardcoded call. A parameter name this synthesis does not recognise
+    Runs on a COPY, at *root*, of *seeded_root* — a root
+    :func:`_seed_plan_through_real_writers` already seeded (same five real
+    writers as :func:`_observed_plan_keys`) — so every probe starts from the
+    same pristine real-writer plan; the seeding's durable, fsync'd writes are
+    invariant across probes, so a sweep pays them once rather than per probe.
+    It snapshots the addressed cell, then invokes *tool_name* with arguments
+    synthesized from ITS OWN live signature — never a hardcoded call. A parameter name this synthesis does not recognise
     raises loudly rather than being silently left unset, so a probe can never
     pass by having quietly called the alternate with a hole in its arguments.
 
@@ -444,7 +454,8 @@ def _alternate_writer_changed_the_cell(
     on-branch guard (``orchestrator/mcp/branch_probes.py::sha_exists_on_branch``)
     passes for real.
     """
-    artifacts = _seed_plan_through_real_writers(root)
+    copy_repo(seeded_root, root)
+    artifacts = TaskArtifacts(root)
 
     seeded_id = None
     address_by_index = False
@@ -480,14 +491,26 @@ def _alternate_writer_changed_the_cell(
     for name in inspect.signature(impl).parameters:
         if name == 'artifacts':
             continue
-        if name in ('step_id', 'prereq_id'):
+        if name in ('step_id', 'prereq_id', 'confirmed_by_step'):
             kwargs[name] = seeded_id
         elif name == 'step_type':
             kwargs[name] = 'test'
+        elif name == 'decision_index':
+            kwargs[name] = 0
         elif name == 'kind':
             kwargs[name] = sorted(DEVIATION_KINDS)[0]
         elif name == 'prose_only':
             kwargs[name] = False
+        elif name == 'reproduces':
+            kwargs[name] = []
+        elif name == 'added_at_clock':
+            kwargs[name] = plan_tools.utc_now
+        elif name == 'ref':
+            kwargs[name] = _PROBE_DEFECT_REF
+        elif name == 'owner':
+            kwargs[name] = {'type': 'task', 'id': 1}
+        elif name in ('duplicate_of', 'superseded_by'):
+            kwargs[name] = None
         elif name in ('sha', 'commit_sha', 'commit'):
             kwargs[name] = _head_sha(artifacts.worktree)
         elif name == 'disposition':
@@ -506,6 +529,7 @@ def _alternate_writer_changed_the_cell(
             'description', 'analysis', 'title', 'decision', 'rationale',
             'what', 'where', 'how', 'reason',
             'observed', 'expected', 'action_taken', 'note',
+            'premise', 'evidence', 'correction', 'corrected_task_title',
         ):
             kwargs[name] = f'Probe marker for {tool_name}.{name}.'
         else:
@@ -567,10 +591,13 @@ def _undeclared_alternates(
     # Derived ONCE, not once per row: the module walk (a `vars(plan_tools)`
     # scan plus an `inspect.getsource`/`ast.parse` per artifacts-first private
     # function) cannot change while this loop runs, and paying it per row made
-    # its cost grow as rows x plan-tools surface. Deliberately hoisted rather
-    # than `lru_cache`d — the completeness tests monkeypatch new writers onto
-    # the module BETWEEN calls, and a cache would hide them.
+    # its cost grow as rows x plan-tools surface; likewise the seeded root,
+    # whose fsync'd real-writer plan every probe copies rather than re-seeds.
+    # Deliberately hoisted rather than `lru_cache`d — the completeness tests
+    # monkeypatch new writers onto the module BETWEEN calls, and a cache would
+    # hide them.
     candidates = _plan_writing_tool_names(registered)
+    seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
     undeclared: set[tuple[str, str | None, str]] = set()
     for record in plan_tools._REPAIRABLE_PLAN_FIELDS:
         owner = _COLLECTION_SCHEMA_TOOL_NAME[record.collection]
@@ -579,7 +606,7 @@ def _undeclared_alternates(
                 continue  # already reported as `tool`, not an "alternate"
             root = tmp_path / f'{record.collection}-{record.field}-{tool_name}'
             changed, _refusal = _alternate_writer_changed_the_cell(
-                root, record.collection, record.field, tool_name
+                seeded_root, root, record.collection, record.field, tool_name
             )
             if not changed:
                 continue
@@ -748,6 +775,7 @@ class TestRepairableFieldTable:
         AND one that names a real entry point that simply does not write the
         field (which the signature proxy could not).
         """
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         for record in plan_tools._REPAIRABLE_PLAN_FIELDS:
             assert isinstance(record.also_written_by, tuple)
             owner = _COLLECTION_SCHEMA_TOOL_NAME[record.collection]
@@ -759,7 +787,7 @@ class TestRepairableFieldTable:
                 )
                 root = tmp_path / f'{record.collection}-{record.field}-{name}'
                 changed, refusal = _alternate_writer_changed_the_cell(
-                    root, record.collection, record.field, name
+                    seeded_root, root, record.collection, record.field, name
                 )
                 assert changed, (
                     f'{name!r} refused the probe call: {refusal!r} — the probe '
@@ -843,9 +871,11 @@ class TestRepairableFieldTable:
         first (the probe below), THEN assert the declaration — half (c) is the
         invariant; the table is only a restatement of it.
         """
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         for collection in ('steps', 'prerequisites'):
             changed, refusal = _alternate_writer_changed_the_cell(
-                tmp_path / collection, collection, 'description', 'mark_step_committed'
+                seeded_root, tmp_path / collection, collection, 'description',
+                'mark_step_committed',
             )
             assert changed, (
                 f'mark_step_committed refused the probe call: {refusal!r} — the '
@@ -1120,9 +1150,10 @@ class TestRepairableFieldTable:
             plan_tools, '_tuple_returning_writer', _tuple_returning_writer, raising=False
         )
 
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         with pytest.raises(AssertionError) as exc_info:
             _alternate_writer_changed_the_cell(
-                tmp_path, 'steps', 'description', 'tuple_returning_writer'
+                seeded_root, tmp_path / 'probe', 'steps', 'description', 'tuple_returning_writer'
             )
         assert 'tuple_returning_writer' in str(exc_info.value)
 
@@ -1181,6 +1212,40 @@ class TestRepairableFieldTable:
         message = str(exc_info.value)
         assert 'probe_flavoured' in message
         assert 'flavour' in message
+
+    def test_a_sweep_seeds_through_the_real_writers_once_not_per_probe(
+        self, tmp_path, monkeypatch,
+    ):
+        seedings: list[Path] = []
+        real_init = TaskArtifacts.init
+
+        def counting_init(self, *args, **kwargs):
+            seedings.append(self.worktree)
+            return real_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(TaskArtifacts, 'init', counting_init)
+
+        _undeclared_alternates(
+            tmp_path, registered=frozenset({'replace_plan_step', 'update_plan_metadata'}),
+        )
+
+        assert len(seedings) == 1, (
+            f'the sweep seeded through the real writers {len(seedings)} times '
+            f'({[root.name for root in seedings]}); it must seed once and probe '
+            "copies, since every extra seeding re-pays seven fsync'd artifact "
+            'writes per probe'
+        )
+
+    def test_a_probe_works_on_a_copy_and_leaves_the_seed_untouched(self, tmp_path):
+        seeded_artifacts = _seed_plan_through_real_writers(tmp_path / 'seeded')
+        seeded_plan = seeded_artifacts.artifact_path('plan.json').read_bytes()
+
+        for probe_root in (tmp_path / 'probe-1', tmp_path / 'probe-2'):
+            assert _alternate_writer_changed_the_cell(
+                seeded_artifacts.worktree, probe_root, 'steps', 'description', 'replace_plan_step',
+            ) == (True, None)
+
+        assert seeded_artifacts.artifact_path('plan.json').read_bytes() == seeded_plan
 
 
 # ---------------------------------------------------------------------------
@@ -1266,10 +1331,10 @@ class TestRepairPlanFieldsTrailing:
         assert facts == [
             {
                 'tool': 'add_design_decision',
-                # add_design_decision is the ONLY writer of this field, so the
-                # fact claims no alternates. Where a field has more than one
-                # writer the fact says so rather than overstating its precision.
-                'also_written_by': [],
+                # supersede_design_decision rewrites this field in place too
+                # (task 3865), so the fact names it rather than overstating
+                # its precision.
+                'also_written_by': ['supersede_design_decision'],
                 'param': 'rationale',
                 'pattern': closer('rationale'),
                 'misclose': closer('rationale'),
@@ -2581,6 +2646,21 @@ def _added_decision(plan: dict, _sha: str) -> None:
     }
 
 
+def _decision_superseded(plan: dict, _sha: str) -> None:
+    entry = plan['design_decisions'][1]
+    for version in entry['superseded_versions']:
+        assert isinstance(version.pop('superseded_at'), str)
+    assert entry == {
+        'decision': 'A superseding decision.',
+        'rationale': 'A superseding rationale.',
+        'superseded_versions': [{
+            'decision': 'A second clean decision.',
+            'rationale': 'A second clean rationale.',
+            'reason': 'The second rationale proved wrong.',
+        }],
+    }
+
+
 def _added_reuse(plan: dict, _sha: str) -> None:
     assert plan['reuse'][2]['what'] == 'A newly reused thing'
 
@@ -2603,6 +2683,10 @@ def _metadata_updated(plan: dict, _sha: str) -> None:
 
 def _step_removed(plan: dict, _sha: str) -> None:
     assert [s['id'] for s in plan['steps']] == ['step-1']
+
+
+def _declared(plan: dict, _sha: str) -> None:
+    assert [event.ref for event in plan_defect_declarations(plan)] == [_PROBE_DEFECT_REF]
 
 
 def _step_replaced(plan: dict, _sha: str) -> None:
@@ -2662,6 +2746,21 @@ READ_PATH_CASES = [
         ),
         lambda _sha: {'status': 'ok', 'total_decisions': 3},
         _added_decision,
+    ),
+    (
+        # Index 1, so index 0's repaired rationale stays the observable cell.
+        'supersede_design_decision',
+        lambda a, _sha: plan_tools._supersede_design_decision(
+            a, 1, 'A superseding decision.', 'A superseding rationale.',
+            'The second rationale proved wrong.',
+        ),
+        lambda _sha: {
+            'status': 'ok',
+            'decision_index': 1,
+            'superseded_decision': 'A second clean decision.',
+            'superseded_versions': 1,
+        },
+        _decision_superseded,
     ),
     (
         'add_reuse_item',
@@ -2724,6 +2823,30 @@ READ_PATH_CASES = [
         ),
         lambda _sha: {'status': 'ok', 'replaced': 'step-2'},
         _step_replaced,
+    ),
+    (
+        'declare_not_reproducible',
+        lambda a, _sha: plan_tools._declare_not_reproducible(
+            a, _PROBE_DEFECT_REF, ExemptionReason.NEEDS_EXTERNAL_SYSTEM.value, {'type': 'task', 'id': 1},
+        ),
+        lambda _sha: {'status': 'ok', 'declared': 'declare_closure', 'ref': _PROBE_DEFECT_REF},
+        _declared,
+    ),
+    (
+        'declare_withdrawn',
+        lambda a, _sha: plan_tools._declare_withdrawn(
+            a, _PROBE_DEFECT_REF, WithdrawalCode.TEST_WAS_WRONG.value,
+        ),
+        lambda _sha: {'status': 'ok', 'declared': 'declare_closure', 'ref': _PROBE_DEFECT_REF},
+        _declared,
+    ),
+    (
+        'retire_defect_test',
+        lambda a, _sha: plan_tools._retire_defect_test(
+            a, _PROBE_DEFECT_REF, RetirementCode.FEATURE_REMOVED.value,
+        ),
+        lambda _sha: {'status': 'ok', 'declared': 'declare_retirement', 'ref': _PROBE_DEFECT_REF},
+        _declared,
     ),
     (
         'confirm_plan',

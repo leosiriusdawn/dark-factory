@@ -26,9 +26,8 @@ import startup_completion_fixtures as scf
 from _oauth_accounts import ALL_TOKEN_LETTERS, available_tokens
 
 from shared import cli_invoke
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # Live re-probe gate — account scan single-homed in _oauth_accounts (task 3700);
 # see its module docstring for the history and for the two letter sets.
@@ -244,7 +243,7 @@ class TestReportedCountsMatchTheCorpus:
 
     def test_no_build_or_uv_wedge_is_killed_today(self):
         # F2's load-bearing negative claim: today's kill is already inert on the
-        # wedge shapes its own source comment says it catches.
+        # wedge shapes the kill was originally believed to catch.
         for row in scf.load_startup_completion_corpus():
             if row['wedge_shape'] in {'from_source_build', 'uv_resolving'}:
                 assert row['substrate_returns']['count_transcript_turns'] is None, (
@@ -462,11 +461,11 @@ class TestSnapshotSampler:
 class TestCorpusSecretHygiene:
     """The committed artifacts must not carry credential material.
 
-    Load-bearing, not theatre: the healthy observation is captured from a real
-    ``CLAUDE_CONFIG_DIR`` whose ``.credentials.json`` holds a live OAuth access
-    token (``TaskConfigDir.write_credentials``).  The probe redacts at capture
-    time; this asserts over what is actually committed, so a later hand-edit
-    cannot reintroduce a token.
+    Load-bearing, not theatre: the committed healthy observations were captured
+    from a real ``CLAUDE_CONFIG_DIR`` while ``TaskConfigDir`` still wrote a live
+    OAuth access token to its ``.credentials.json``.  The probe redacts at
+    capture time; this asserts over what is actually committed, so a later
+    hand-edit cannot reintroduce a token.
     """
 
     # Synthetic, obviously-fake stand-ins for each real credential shape.

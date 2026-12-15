@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from escalation.categories import EscalationCategory
-from escalation.models import HARNESS_SENTINEL_ROLE_PREFIXES
+from escalation.models import HARNESS_SENTINEL_ROLE_PREFIXES, EvidenceEntry
 from escalation.queue import EscalationQueue
 
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
@@ -111,6 +111,33 @@ def test_filed_warning_carries_the_summary(queue, caplog):
         and 'probe tripped: 3 lanes drifted' in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_files_the_evidence_and_child_rows_it_is_given(queue):
+    evidence = [EvidenceEntry(
+        observation='child task 12: status=pending', measured_at='2026-12-06T00:00:00+00:00',
+        ref='task:dark_factory:12',
+    )]
+    rows = [{'id': 12, 'project_id': 'dark_factory', 'title': 'child 12'}]
+
+    escalation = file_deduped_born_at_l2(
+        queue, _ALARM, summary='probe tripped', detail='probe detail',
+        event_store=None, filing_claimant_run_id=None,
+        evidence=evidence, cancel_children=rows,
+    )
+
+    assert escalation is not None
+    (pending,) = queue.get_pending()
+    assert pending.evidence == evidence
+    assert pending.cancel_children == rows
+
+
+def test_files_no_evidence_or_child_rows_unless_given(queue):
+    _file(queue)
+
+    (pending,) = queue.get_pending()
+    assert pending.evidence == []
+    assert pending.cancel_children is None
 
 
 def test_long_summary_is_cut_to_one_line_limit(queue):

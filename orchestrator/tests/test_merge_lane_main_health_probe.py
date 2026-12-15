@@ -26,12 +26,16 @@ import asyncio
 import dataclasses
 import time
 from collections.abc import Iterator
+from os.path import commonprefix
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _orch_helpers import make_placeholder_future
+from _main_probe_doubles import MainProbeHarness
+from _orch_helpers import make_placeholder_future, wait_responsive
 from escalation.queue import EscalationQueue
+from shared.elision import elision_marker
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -49,6 +53,7 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     QueuedBranch,
 )
+from orchestrator.triage_text import CAUSE_CHARS, SUMMARY_CHARS
 from orchestrator.verify import _PROBE_CACHE, VerifyResult, clear_main_probe_caches
 from orchestrator.verify_categories import PREEXISTING_BREAK_SKIP_CATEGORIES
 from orchestrator.workflow import (
@@ -76,11 +81,14 @@ def _fresh_probe_caches() -> Iterator[None]:
     clear_main_probe_caches()
 
 
-def _config(tmp_path: Path, *, escalate_preexisting: bool = True) -> OrchestratorConfig:
+def _config(
+    tmp_path: Path, *, escalate_preexisting: bool = True, deferred_main_probe_max_concurrent: int = 1,
+) -> OrchestratorConfig:
     return OrchestratorConfig(
         project_root=tmp_path,
         max_concurrent_tasks=1,
         escalate_preexisting_main_break=escalate_preexisting,
+        deferred_main_probe_max_concurrent=deferred_main_probe_max_concurrent,
         git=GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',
             worktree_dir='.worktrees',
@@ -298,6 +306,163 @@ class TestDeferredVerdict:
 
 
 # ---------------------------------------------------------------------------
+# (e) The merge lane asks bare main at its own role, merge
+
+
+def _main_failing_differently(tmp_path: Path, config: OrchestratorConfig) -> MainProbeHarness:
+    """Bare main fails with no category, so no signature matches and no confirm re-run runs."""
+    harness = MainProbeHarness(config, MAIN_SHA, tmp_path / 'probe')
+    harness.whole_tree_ids = []
+    return harness
+
+
+class TestMergeLaneProbesBareMainAtMerge:
+    def test_the_synchronous_classifier_probes_at_merge(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        harness = _main_failing_differently(tmp_path, config)
+
+        with harness.patched():
+            outcome = asyncio.run(classify_main_health_red(
+                harness.git_ops, _request(tmp_path, config), COMPILE_ERROR,
+            ))
+
+        assert outcome is None
+        assert harness.whole_tree_runs[0]['role'] == 'merge'
+
+    def test_the_deferred_probe_probes_at_merge(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        harness = _main_failing_differently(tmp_path, config)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def spawn_and_settle() -> None:
+            assert spawn_main_health_probe(
+                handles, harness.git_ops, _request(tmp_path, config), COMPILE_ERROR,
+            )
+            await asyncio.gather(*handles.background_tasks)
+
+        with harness.patched():
+            asyncio.run(spawn_and_settle())
+
+        assert harness.whole_tree_runs[0]['role'] == 'merge'
+
+
+# ---------------------------------------------------------------------------
+# (f) Deferred probes take turns; the synchronous probe never waits for one
+
+
+async def _settle() -> None:
+    """Yield to the loop enough times for every runnable task to reach its next await."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+class _GatedMain:
+    """One git_ops per probe whose main-SHA lookup, the probe's first await,
+    logs its entry, parks until released, then logs its exit."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.log: list[str] = []
+        self.entered: dict[str, asyncio.Event] = {}
+        self.release: dict[str, asyncio.Event] = {}
+
+    def git_ops(self, task_id: str) -> GitOps:
+        entered = self.entered[task_id] = asyncio.Event()
+        release = self.release[task_id] = asyncio.Event()
+
+        async def main_sha() -> str:
+            self.log.append(f'enter {task_id}')
+            entered.set()
+            await release.wait()
+            self.log.append(f'leave {task_id}')
+            return MAIN_SHA
+
+        git_ops = _git_ops(self.tmp_path)
+        git_ops.get_main_sha = AsyncMock(side_effect=main_sha)
+        return git_ops
+
+    async def wait_entered(self, task_id: str) -> None:
+        await wait_responsive(self.entered[task_id].wait(), label=f'probe {task_id} entered')
+
+    def spawn(
+        self, handles: MainHealthProbeHandles, config: OrchestratorConfig, task_id: str,
+    ) -> bool:
+        return spawn_main_health_probe(
+            handles, self.git_ops(task_id), _request(self.tmp_path, config, task_id),
+            COMPILE_ERROR,
+        )
+
+
+class TestDeferredProbesTakeTurns:
+    def test_one_turn_runs_deferred_probes_one_after_the_other(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        _script_bare_main(COMPILE_ERROR, fails=False)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def scenario() -> list[str]:
+            main = _GatedMain(tmp_path)
+            assert main.spawn(handles, config, '1')
+            assert main.spawn(handles, config, '2')
+            in_flight = set(handles.background_tasks)
+            await main.wait_entered('1')
+            await _settle()
+            assert not main.entered['2'].is_set()
+
+            main.release['1'].set()
+            await main.wait_entered('2')
+            main.release['2'].set()
+            await wait_responsive(asyncio.gather(*in_flight), label='the deferred probes finished')
+            return main.log
+
+        assert asyncio.run(scenario()) == ['enter 1', 'leave 1', 'enter 2', 'leave 2']
+        assert handles.background_tasks == set()
+
+    def test_two_turns_run_two_deferred_probes_at_once(self, tmp_path: Path) -> None:
+        config = _config(tmp_path, deferred_main_probe_max_concurrent=2)
+        _script_bare_main(COMPILE_ERROR, fails=False)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def scenario() -> None:
+            main = _GatedMain(tmp_path)
+            assert main.spawn(handles, config, '1')
+            assert main.spawn(handles, config, '2')
+            in_flight = set(handles.background_tasks)
+            await main.wait_entered('1')
+            await main.wait_entered('2')
+
+            main.release['1'].set()
+            main.release['2'].set()
+            await wait_responsive(asyncio.gather(*in_flight), label='the deferred probes finished')
+
+        asyncio.run(scenario())
+        assert handles.background_tasks == set()
+
+    def test_the_synchronous_classifier_never_waits_for_a_turn(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        _script_bare_main(COMPILE_ERROR, fails=False)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def scenario() -> None:
+            main = _GatedMain(tmp_path)
+            assert main.spawn(handles, config, '1')
+            in_flight = set(handles.background_tasks)
+            await main.wait_entered('1')
+
+            synchronous = asyncio.create_task(classify_main_health_red(
+                _git_ops(tmp_path), _request(tmp_path, config, '2'), COMPILE_ERROR,
+            ))
+            await _settle()
+            assert synchronous.done()
+            assert synchronous.result() is None
+            assert not any(task.done() for task in in_flight)
+
+            main.release['1'].set()
+            await wait_responsive(asyncio.gather(*in_flight), label='the deferred probes finished')
+
+        asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
 # (d) file_main_health_escalation
 
 
@@ -326,3 +491,104 @@ class TestFileMainHealthEscalation:
             _confirmed_break(COMPILE_ERROR, fingerprint='fp-main'),
             suggested_action=MainHealthNextAction.NO_FIX_OWNER,
         ) is None
+
+
+# ---------------------------------------------------------------------------
+# (e) the triage text a main-health-red block carries
+
+
+def _leg(i: int) -> str:
+    return (
+        f'FAILED tests/test_widget_{i}.py::test_roundtrip - AssertionError: '
+        'expected the widget to survive a save and reload but the reloaded copy '
+        'lost its colour, its label and its position in the layout grid'
+    )
+
+
+def _failing_with_cause(cause_hint: str) -> VerifyResult:
+    return dataclasses.replace(COMPILE_ERROR, cause_hint=cause_hint, category='test_failure')
+
+
+def _main_health_outcome(tmp_path: Path, verify: VerifyResult) -> MergeOutcome:
+    config = _config(tmp_path)
+    _script_bare_main(verify, fails=True)
+    outcome = asyncio.run(classify_main_health_red(
+        _git_ops(tmp_path), _request(tmp_path, config), verify,
+    ))
+    assert outcome is not None
+    return outcome
+
+
+def _cause_line(outcome: MergeOutcome) -> str:
+    return outcome.reason.split('\n', 1)[0]
+
+
+def _cause_part(outcome: MergeOutcome, verify: VerifyResult) -> str:
+    first_line = _cause_line(outcome)
+    prefix = f'{MAIN_HEALTH_RED_REASON_PREFIX} (category={verify.category!r}): '
+    assert first_line.startswith(prefix)
+    return first_line[len(prefix):]
+
+
+class TestMainHealthTriageText:
+    def test_a_three_leg_cause_hint_survives_whole_in_the_reason(self, tmp_path: Path) -> None:
+        cause_hint = ' | '.join(_leg(i) for i in range(3))
+        assert 160 < len(cause_hint) < CAUSE_CHARS
+        verify = _failing_with_cause(cause_hint)
+
+        outcome = _main_health_outcome(tmp_path, verify)
+
+        assert _cause_part(outcome, verify) == cause_hint
+
+    def test_an_oversized_cause_hint_ends_in_the_counted_house_marker(self, tmp_path: Path) -> None:
+        cause_hint = ' | '.join(_leg(i) for i in range(15))
+        assert len(cause_hint) > CAUSE_CHARS
+        verify = _failing_with_cause(cause_hint)
+
+        cause_part = _cause_part(_main_health_outcome(tmp_path, verify), verify)
+
+        head = commonprefix([cause_part, cause_hint])
+        assert len(cause_part) <= CAUSE_CHARS
+        assert cause_part == head + elision_marker(len(cause_hint) - len(head))
+
+    def test_the_filed_summary_of_a_long_reason_is_capped_with_the_marker(self, tmp_path: Path) -> None:
+        verify = _failing_with_cause(' | '.join(_leg(i) for i in range(15)))
+        outcome = _main_health_outcome(tmp_path, verify)
+        assert len(outcome.reason) > SUMMARY_CHARS
+        queue = EscalationQueue(tmp_path / 'esc')
+
+        file_main_health_escalation(
+            queue, _request(tmp_path, _config(tmp_path)), outcome,
+            suggested_action=MainHealthNextAction.NO_FIX_OWNER,
+        )
+
+        [esc] = queue.get_pending()
+        assert len(esc.summary) <= SUMMARY_CHARS
+        assert ends_in_elided(esc.summary, _cause_line(outcome))
+        assert esc.detail == outcome.reason
+
+    def test_the_filed_summary_is_the_cause_line_not_the_failure_report(self, tmp_path: Path) -> None:
+        outcome = _main_health_outcome(tmp_path, _failing_with_cause(_leg(0)))
+        assert '\n' in outcome.reason
+        queue = EscalationQueue(tmp_path / 'esc')
+
+        file_main_health_escalation(
+            queue, _request(tmp_path, _config(tmp_path)), outcome,
+            suggested_action=MainHealthNextAction.NO_FIX_OWNER,
+        )
+
+        [esc] = queue.get_pending()
+        assert esc.summary == _cause_line(outcome)
+        assert esc.detail == outcome.reason
+
+    def test_the_filed_summary_of_a_short_reason_is_the_reason(self, tmp_path: Path) -> None:
+        outcome = _confirmed_break(COMPILE_ERROR, fingerprint='fp-short')
+        queue = EscalationQueue(tmp_path / 'esc')
+
+        file_main_health_escalation(
+            queue, _request(tmp_path, _config(tmp_path)), outcome,
+            suggested_action=MainHealthNextAction.NO_FIX_OWNER,
+        )
+
+        [esc] = queue.get_pending()
+        assert esc.summary == outcome.reason

@@ -32,7 +32,7 @@ import logging
 import math
 import os
 import shlex
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -48,10 +48,10 @@ from orchestrator.merge_lane.types import (
     _HostUnavailability,
 )
 from orchestrator.remote_gate import SHIM_REMEDY, shim_suspected
-from orchestrator.verify_runner import _SSH_BASE_OPTS
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
+    from orchestrator.verify_runner import SshHealthProbe
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -179,11 +179,15 @@ def newest_content_mtime(root: Path) -> float | None:
     below *root*), unavoidable for a "what is the true newest mtime"
     query without OS-level change notification (inotify) support.
     :class:`VerifyProgressWatch` invokes this at most once per
-    ``INFLIGHT_VERIFY_PROGRESS_PROBE_SECS`` of an in-flight verify, only
-    while the cheaper CPU fingerprint is silent, so its cadence assumes this walk
-    stays cheap relative to the verify — i.e. the worktree's content tree
-    (build/test output, excluding ``.git``) has at most thousands, not
-    millions, of entries. A repo with a much larger generated tree should
+    ``LaneTimingBudgets.no_progress_probe_secs`` of an in-flight verify, only
+    while the cheaper CPU fingerprint is silent, and the verify walks once
+    more, unconditionally, to seed that watch as it starts (the off-loop
+    walk's wall-clock bound is stated at
+    orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._await_verdict).
+    That cadence assumes this walk stays cheap relative to the verify —
+    i.e. the worktree's content tree (build/test output, excluding
+    ``.git``) has at most thousands, not millions, of entries. A repo
+    with a much larger generated tree should
     widen the caller's probe interval accordingly.
 
     Args:
@@ -264,14 +268,14 @@ class VerifyProgressWatch:
             last_cpu_ticks=cpu_ticks, last_content_mtime=content_mtime,
         )
 
-    def observe(
+    async def observe(
         self,
         now: float,
         *,
         dispatch_live: bool,
         probe_every_secs: float,
-        cpu_ticks: Callable[[], int | None],
-        content_mtime: Callable[[], float | None],
+        cpu_ticks: Callable[[], Awaitable[int | None]],
+        content_mtime: Callable[[], Awaitable[float | None]],
     ) -> VerifyProgressWatch:
         """This watch after one poll at *now*; the probes run only when due."""
         if dispatch_live:
@@ -279,10 +283,10 @@ class VerifyProgressWatch:
         if now - self.last_probe_at < probe_every_secs:
             return self
         probed = dataclasses.replace(self, last_probe_at=now)
-        cpu = cpu_ticks()
+        cpu = await cpu_ticks()
         if cpu is not None and cpu != self.last_cpu_ticks:
             return dataclasses.replace(probed, last_progress_at=now, last_cpu_ticks=cpu)
-        mtime = content_mtime()
+        mtime = await content_mtime()
         if mtime is not None and (self.last_content_mtime is None or mtime > self.last_content_mtime):
             return dataclasses.replace(probed, last_progress_at=now, last_content_mtime=mtime)
         return probed
@@ -554,8 +558,8 @@ def _safety_valve_due(attempt_count: int, every_n: int) -> bool:
 
 # Prefix for per-host verify-unreachable escalation sentinels (task 1795).
 # Each host gets its own sentinel: ``__verify_host_unreachable__<host>``.
-# This keeps divergence-quarantine alarms (DriftDetector) and
-# unreachability alarms (RunnerUnavailable) in separate dedup namespaces.
+# This keeps drift-check divergence alarms (DriftDetector, sentinel __drift__)
+# and unreachability alarms (RunnerUnavailable) in separate dedup namespaces.
 _VERIFY_HOST_UNREACHABLE_SENTINEL_PREFIX = '__verify_host_unreachable__'
 
 
@@ -585,15 +589,10 @@ def _verify_host_skew_sentinel(host: str) -> str:
     return f'{_VERIFY_HOST_SKEW_SENTINEL_PREFIX}{host}'
 
 
-def ssh_health_probe_command(ssh_target: str) -> str:
-    """The shell line of the probe ``RemoteRunner.health`` runs against *ssh_target*."""
-    return shlex.join(['ssh', *_SSH_BASE_OPTS, ssh_target, 'true'])
-
-
-def _health_probe_lines(host: str, ssh_target: str | None) -> str:
-    if ssh_target is None:
-        return f'SSH target: unknown ({host!r} is not in the verify_runners config)\n'
-    return f'SSH target: {ssh_target}\nHealth probe: {ssh_health_probe_command(ssh_target)}\n'
+def _health_probe_lines(host: str, probe: SshHealthProbe | None) -> str:
+    if probe is None:
+        return f'SSH target: unknown (the host allocator holds no RemoteRunner for {host!r})\n'
+    return f'SSH target: {probe.ssh_target}\nHealth probe: {shlex.join(probe.argv)}\n'
 
 
 def _alarm_verify_host_unreachable(
@@ -603,7 +602,7 @@ def _alarm_verify_host_unreachable(
     *,
     streak: int,
     duration_s: float,
-    ssh_target: str | None,
+    probe: SshHealthProbe | None,
     event_store: Any = None,
 ) -> None:
     """Submit a dedup'd L1 escalation when a remote verify host is persistently unreachable.
@@ -614,10 +613,10 @@ def _alarm_verify_host_unreachable(
     is re-opened; recovery resolves it via
     :func:`_clear_verify_host_unreachable` (task 5290).
 
-    The detail names *ssh_target*, the configured ``ssh_host`` the runner
-    dials, which can differ from the runner name *host*, and the exact
-    health-probe command the reprobe runs against it, so a reader can repeat
-    the orchestrator's own recovery check.
+    The detail names *probe*'s ssh target, the host the runner dials, which
+    can differ from the runner name *host*, and the exact health-probe command
+    the reprobe runs against it, so a reader can repeat the orchestrator's own
+    recovery check.
 
     The escalation is:
 
@@ -638,9 +637,9 @@ def _alarm_verify_host_unreachable(
         reason: ``str(exc)`` from the most-recent ``RunnerUnavailable`` exception.
         streak: Consecutive RunnerUnavailable failure count for this episode.
         duration_s: Seconds since the first failure in this episode.
-        ssh_target: The runner's configured ``ssh_host``, or ``None`` when
-            *host* is not in the verify_runners config; the detail then says
-            so rather than guessing.
+        probe: The health probe of the RemoteRunner the worker's host
+            allocator holds for *host*, or ``None`` when it holds none; the
+            detail then says so rather than guessing.
         event_store: Optional event store; when provided a
             ``EventType.verify_host_unreachable`` event is emitted.
     """
@@ -660,7 +659,7 @@ def _alarm_verify_host_unreachable(
     )
     detail = (
         f'Host: {host}\n'
-        f'{_health_probe_lines(host, ssh_target)}'
+        f'{_health_probe_lines(host, probe)}'
         f'Reason: {reason}\n'
         f'Consecutive failures: {streak}\n'
         f'Duration since first failure: {duration_str}\n'
@@ -704,7 +703,8 @@ def _alarm_verify_host_unreachable(
         event_store.emit(
             EventType.verify_host_unreachable,
             data={
-                'host': host, 'ssh_target': ssh_target, 'reason': reason,
+                'host': host, 'ssh_target': probe.ssh_target if probe is not None else None,
+                'reason': reason,
                 'streak': streak, 'duration_s': duration_s,
             },
         )
@@ -845,13 +845,6 @@ def _alarm_verify_host_skew(
     ))
 
 
-def _resolve_verify_host_skew(escalation_queue: Any, host: str, resolution: str) -> bool:
-    """Resolve *host*'s pending skew records with *resolution*; return whether one was open."""
-    if escalation_queue is None:
-        return False
-    return bool(_resolve_pending_alarm(escalation_queue, _verify_host_skew_sentinel(host), resolution))
-
-
 def _clear_verify_host_skew(
     escalation_queue: Any,
     event_store: Any,
@@ -879,21 +872,35 @@ def _clear_verify_host_skew(
     )
 
 
-def _clear_verify_host_skew_of_an_earlier_process(
+def _clear_bench_alarms_of_an_earlier_process(
     escalation_queue: Any, host: str, *, code_sha: str | None,
 ) -> None:
-    """Resolve a skew L1 that a previous orchestrator process left open for *host*.
+    """Resolve the unreachability and skew L1s (and promoted L2s) an earlier process left open.
 
     A restart clears every bench, sticky ones included (design D6): this
-    process starts with no bench and no skew count, so an L1 still open is
-    about a bench that no longer exists.  If the cause survives, this
-    process benches the host again and files a fresh L1.
+    process starts with no bench, no RunnerUnavailable tracker entry and no
+    skew count, so an open bench L1 is about a bench that no longer exists.
+    If the cause survives, this process benches the host again and files a
+    fresh L1.  Nothing observed the host recover, so this emits no
+    verify_host_recovered event.  None-safe on *escalation_queue*.
     """
-    _resolve_verify_host_skew(
-        escalation_queue, host,
-        f'Orchestrator restarted at {code_sha}; the skew bench of {host!r} from the '
-        'previous process is cleared (a restart resets every bench).  A new L1 '
-        'follows if the cause survives.',
+    if escalation_queue is None:
+        return
+
+    def restart_text(bench: str, follows_if: str) -> str:
+        return (
+            f'Orchestrator restarted at {code_sha}; the {bench} bench of {host!r} from the '
+            'previous process is cleared (a restart resets every bench).  A new L1 '
+            f'follows if {follows_if}.'
+        )
+
+    _resolve_pending_alarm(
+        escalation_queue, _verify_host_unreachable_sentinel(host),
+        restart_text('unreachability', f'{host!r} is still unreachable'),
+    )
+    _resolve_pending_alarm(
+        escalation_queue, _verify_host_skew_sentinel(host),
+        restart_text('skew', 'the cause survives'),
     )
 
 
@@ -1158,18 +1165,43 @@ async def release_chain_build_lane(
 async def drift_check_lane(git_ops: GitOps, merge_commit: str) -> AsyncIterator[Path]:
     """The worktree the drift check's local leg verifies *merge_commit* in.
 
-    Where a warm-lane pool is configured it is a CoW-seeded ``_driftcheck-<hex>``
-    throwaway, never silently cold: an unseedable one raises
-    :class:`~orchestrator.git_ops.WarmSeedUnavailable` and the caller defers.
-    With no pool it is the cold ``_merge-<hex>`` throwaway, held under its lane
-    flock against the periodic reap (task 3018), which must close before the
-    cleanup.  Pinned by orchestrator/tests/test_merge_liveness.py::TestDriftCheckLane
+    - A warm-lane pool and a persistent merge lane: the persistent
+      ``_merge-verify`` lane, reset to *merge_commit* and held under the
+      persistent-lane lease (task 13703). A lane with no ``target/`` builds it
+      there (orchestrator/src/orchestrator/cold_fallback.py's module
+      docstring). While a leg holds this lane, warm-lane GC reclaim defers
+      (OPERATIONS.md, "The local leg promotes the warm base").
+    - A pool and no persistent lane: a CoW-seeded ``_driftcheck-<hex>``
+      throwaway, never silently cold. An unseedable one raises
+      :class:`~orchestrator.git_ops.WarmSeedUnavailable` and the caller defers.
+    - No pool: the cold ``_merge-<hex>`` throwaway, held under its lane flock
+      against the periodic reap (task 3018), which must close before the
+      cleanup.
+
+    Pinned by orchestrator/tests/test_merge_liveness.py::TestDriftCheckLane
     and orchestrator/tests/test_merge_drift.py::TestDriftCheckHoldsLaneLease.
     """
-    if git_ops.pool_in_use():
-        async with git_ops.warm_ephemeral_worktree(WorktreeKind.DRIFT_CHECK, merge_commit) as wt:
-            yield wt
-        return
+    if not git_ops.pool_in_use():
+        lane = _cold_drift_lane(git_ops, merge_commit)
+    elif git_ops.config.persistent_merge_worktree:
+        lane = _persistent_drift_lane(git_ops, merge_commit)
+    else:
+        lane = git_ops.warm_ephemeral_worktree(WorktreeKind.DRIFT_CHECK, merge_commit)
+    async with lane as wt:
+        yield wt
+
+
+@contextlib.asynccontextmanager
+async def _persistent_drift_lane(git_ops: GitOps, merge_commit: str) -> AsyncIterator[Path]:
+    """Reset first, lease second, as the local merge verify does: the reset
+    takes the same lane flock itself."""
+    wt = await git_ops.reset_persistent_merge_worktree(merge_commit)
+    async with git_ops.merge_verify_lease():
+        yield wt
+
+
+@contextlib.asynccontextmanager
+async def _cold_drift_lane(git_ops: GitOps, merge_commit: str) -> AsyncIterator[Path]:
     wt = await git_ops.create_ephemeral_verify_worktree(merge_commit)
     try:
         async with git_ops.merge_verify_lease(lane_dir=wt):

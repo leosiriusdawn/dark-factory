@@ -47,7 +47,7 @@ import logging
 import os
 import time
 import uuid as uuid_mod
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -86,6 +86,9 @@ from shared.transcript_archive import ArchiveBeforeDelete, archive_before_delete
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.backends.task_backend_types import MetadataLookupRow
+from fused_memory.embedder.width import ContainerFamily
+from fused_memory.embedder.width_guard import Access, EmbedderWidthGuard
+from fused_memory.embedder.width_probes import WidthProbeResult, probe_collection_width
 from fused_memory.mcp_tools.scheduler_state import effective_lock_depth
 from fused_memory.middleware.cancelled_premise_blocklist import BlocklistEntry, load_blocklist
 from fused_memory.middleware.cancelled_premise_blocklist import (
@@ -95,6 +98,7 @@ from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
     DeferReason,
+    masked_prefix,
     pool_defer_reason,
 )
 from fused_memory.middleware.curator_registry import (
@@ -122,6 +126,9 @@ from fused_memory.middleware.curator_types import (
     is_combine_eligible,
     item_count_of,
     render_declared_scope,
+    stored_task_embedding_text,
+    stored_task_files,
+    stored_task_title,
 )
 from fused_memory.middleware.followup_hold import is_holder
 from fused_memory.middleware.operational_ask_registry import (
@@ -152,7 +159,7 @@ from fused_memory.services.provider_billing import billing_source_of
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
-    from qdrant_client.models import ExtendedPointId, PointStruct
+    from qdrant_client.models import ExtendedPointId, PointStruct, ScoredPoint
     from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
 
@@ -407,7 +414,10 @@ def _corpus_failed_deferral(
         candidate.title, error,
     )
     return CuratorDecision.deferred(
-        DeferReason.CORPUS_FAILED, pool_sizes=empty_pool_sizes(), latency_ms=_elapsed_ms(start),
+        DeferReason.CORPUS_FAILED,
+        error=error,
+        pool_sizes=empty_pool_sizes(),
+        latency_ms=_elapsed_ms(start),
     )
 
 
@@ -688,6 +698,7 @@ def _failure_error(
         cost_usd=agent_result.cost_usd,
         transcript_turns=agent_result.transcript_turns,
         tools_used=evidence.other_tool_uses if evidence else None,
+        output=agent_result.output,
     )
 
 
@@ -751,6 +762,8 @@ def _render_candidate_section(
         lines.append('  files_to_modify: ' + ', '.join(candidate.files_to_modify))
     lines.append(f'  declared_scope: {render_declared_scope(candidate.declared_scope)}')
     lines.append(f'  followup_items: {len(candidate.items)}')
+    if candidate.defects:
+        lines.append('  defects: ' + ', '.join(defect.ref for defect in candidate.defects))
     lines.append('')
 
     lines.append(f'# {headings.pool} ({len(pool)} tasks)')
@@ -857,6 +870,31 @@ class CorpusSearchError(RuntimeError):
         super().__init__(message)
 
 
+def _corpus_hit(point: ScoredPoint) -> dict[str, Any]:
+    """One scored corpus point as a search hit; the payload keys are _corpus_point's."""
+    payload = point.payload or {}
+    return {
+        'task_id': payload.get('task_id'),
+        'title': payload.get('title'),
+        'description': payload.get('description'),
+        'files_to_modify': payload.get('files_to_modify', []),
+        'priority': payload.get('priority'),
+        'updated_at': payload.get('updated_at'),
+        'score': point.score,
+    }
+
+
+class NoStoredVectorError(LookupError):
+    """The task has no vector in its project's corpus, so it has no stored neighbours to rank by."""
+
+    error_type = 'NoStoredVector'
+
+    def __init__(self, project_id: str, task_id: str) -> None:
+        self.project_id = project_id
+        self.task_id = task_id
+        super().__init__(f'task {task_id} has no vector in the task corpus of project {project_id}')
+
+
 class TaskCurator:
     """LLM-judged drop/combine/create gate plus the Qdrant corpus backing it."""
 
@@ -873,9 +911,11 @@ class TaskCurator:
         invoke: CuratorInvoke = invoke_with_cap_retry,
         embedder: CorpusEmbedder | None = None,
         qdrant_client: AsyncQdrantClient | None = None,
+        width_guard: EmbedderWidthGuard | None = None,
     ) -> None:
         self._config = config
         self._invoke = invoke
+        self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
         self._taskmaster = taskmaster
         self._usage_gate = usage_gate
         self._cost_store = cost_store
@@ -994,10 +1034,20 @@ class TaskCurator:
     def _collection_name(self, project_id: str) -> str:
         return f'task_curator_{project_id}'
 
+    async def _require_width(self, name: str, access: Access) -> None:
+        """Pass the embedder width guard (``embedder/width_guard.py``) for corpus *name*, probing over this curator's client."""
+        async def probe() -> WidthProbeResult:
+            return await probe_collection_width(
+                await self._get_qdrant(), name, width=self._width_guard.configured_width,
+            )
+
+        await self._width_guard.require(ContainerFamily.QDRANT_CURATOR, name, access, probe)
+
     async def _ensure_collection(self, project_id: str) -> str:
         name = self._collection_name(project_id)
         if name in self._initialized_collections:
             return name
+        await self._require_width(name, Access.WRITE)
         client = await self._get_qdrant()
         if not await client.collection_exists(name):
             from qdrant_client.models import Distance, VectorParams
@@ -1678,13 +1728,15 @@ class TaskCurator:
             return await self._run_pipeline(list(prepared), project_id, project_root, start)
         except POOL_UNAVAILABLE_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 'task_curator: the curation pipeline raised for %d candidate(s) of '
                 'project %s; deferring every one of them',
                 len(prepared), project_id,
             )
-            return _deferred_each(prepared, DeferReason.CURATOR_RAISED, start)
+            return _deferred_each(
+                prepared, DeferReason.CURATOR_RAISED, start, error=exception_summary(exc),
+            )
 
     async def _run_pipeline(
         self,
@@ -1756,7 +1808,7 @@ class TaskCurator:
                 # decision that stands alone may answer a later identical call.
                 if decision.batch_target_index is None:
                     self._store_cache(hashes[i], decision)
-                decided[i] = decision
+                decided[i] = decision.judged_by_model()
 
         stamped = [_with_stream_census(decided[i], bundle) for i, bundle in enumerate(bundles)]
         for i in llm_bound:
@@ -1790,7 +1842,7 @@ class TaskCurator:
                 'deferring them %s',
                 len(bundles), project_id, reason,
             )
-            return _deferred_each(bundles, reason, start)
+            return _deferred_each(bundles, reason, start, error=exception_summary(exc))
 
     async def _flag_unverified_claims_of(self, candidates: list[CandidateTask]) -> None:
         """Run the claim advisory (task 2438) over *candidates*, building the probe at most once.
@@ -1850,6 +1902,9 @@ class TaskCurator:
         # 10. Only the LLM call is the cost the breaker exists to avoid.
         deferred = self._defer_while_breaker_open([bundle], start)
         return deferred[0] if deferred is not None else None
+
+    def zero_output_breaker_open(self) -> bool:
+        return self._zero_output_breaker.is_open(time.monotonic())
 
     def _defer_while_breaker_open(
         self, bundles: Sequence[PreparedCandidate], start: float,
@@ -1925,7 +1980,7 @@ class TaskCurator:
                 exc,
                 exc_info=True,
             )
-            return PreparedCandidate.corpus_failed(candidate, str(exc))
+            return PreparedCandidate.corpus_failed(candidate, exception_summary(exc))
         # batch_index=0 is fine for the estimate — only a couple of digits of
         # rendered length difference at most across realistic batch sizes.
         # The census IS included: the estimate has to be taken over the section
@@ -1955,6 +2010,7 @@ class TaskCurator:
             embedder = await self._get_embedder()
             text = embedding_text(
                 candidate.title, candidate.description, candidate.files_to_modify,
+                subject=task_id,
             )
             embedding = await embedder.create(text)
             point = self._corpus_point(
@@ -2111,6 +2167,7 @@ class TaskCurator:
         try:
             client = await self._get_qdrant()
             name = self._collection_name(project_id)
+            await self._require_width(name, Access.SEARCH)
             if not await client.collection_exists(name):
                 return []
             embedding = await (await self._get_embedder()).create(clip_for_embedding(query))
@@ -2121,21 +2178,56 @@ class TaskCurator:
                 score_threshold=score_threshold,
                 with_payload=True,
             )
-            hits: list[dict[str, Any]] = []
-            for point in results.points:
-                payload = point.payload or {}
-                hits.append(
-                    {
-                        'task_id': payload.get('task_id'),
-                        'title': payload.get('title'),
-                        'description': payload.get('description'),
-                        'files_to_modify': payload.get('files_to_modify', []),
-                        'priority': payload.get('priority'),
-                        'updated_at': payload.get('updated_at'),
-                        'score': point.score,
-                    },
-                )
-            return hits
+            return [_corpus_hit(point) for point in results.points]
+        except Exception as exc:
+            raise CorpusSearchError(project_id, exc) from exc
+
+    async def search_corpus_near_task(
+        self,
+        task_id: str,
+        project_id: str,
+        *,
+        limit: int,
+        score_threshold: float,
+        exclude_task_ids: Collection[str] = (),
+    ) -> list[dict[str, Any]]:
+        """The filed tasks nearest *task_id*'s stored vector, in search_corpus's hit shape.
+
+        Makes no embedding call and never creates the collection. The task
+        itself and every id in *exclude_task_ids* are left out inside Qdrant,
+        so up to *limit* neighbours come back.
+
+        Raises:
+            NoStoredVectorError: the project has no corpus, or the task no vector in it.
+            CorpusSearchError: Qdrant failed, so the answer is unknown.
+        """
+        from qdrant_client.models import FieldCondition, Filter, MatchAny
+
+        try:
+            client = await self._get_qdrant()
+            name = self._collection_name(project_id)
+            await self._require_width(name, Access.SEARCH)
+            if not await client.collection_exists(name):
+                raise NoStoredVectorError(project_id, task_id)
+            records = await client.retrieve(
+                collection_name=name, ids=[self._point_id(project_id, task_id)], with_vectors=True,
+            )
+            vector = records[0].vector if records else None
+            if not isinstance(vector, list) or not vector:
+                raise NoStoredVectorError(project_id, task_id)
+            results = await client.query_points(
+                collection_name=name,
+                query=vector,
+                limit=limit,
+                score_threshold=score_threshold,
+                with_payload=True,
+                query_filter=Filter(must_not=[FieldCondition(
+                    key='task_id', match=MatchAny(any=sorted({task_id, *exclude_task_ids})),
+                )]),
+            )
+            return [_corpus_hit(point) for point in results.points]
+        except NoStoredVectorError:
+            raise
         except Exception as exc:
             raise CorpusSearchError(project_id, exc) from exc
 
@@ -2181,7 +2273,10 @@ class TaskCurator:
         if not tasks:
             return BackfillResult()
 
-        titled = [task for task in tasks if _task_title(task)]
+        titled = [
+            (task, text) for task in tasks
+            if (text := stored_task_embedding_text(task)) is not None
+        ]
         result = BackfillResult(skipped=len(tasks) - len(titled))
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
@@ -2202,7 +2297,8 @@ class TaskCurator:
                 )
                 break
             embedded = await asyncio.gather(*(
-                self._backfill_point(task, project_id, embedder, embed_slots) for task in batch
+                self._backfill_point(task, text, project_id, embedder, embed_slots)
+                for task, text in batch
             ))
             points = [point for point in embedded if point is not None]
             landed = await self._upsert_backfill_batch(
@@ -2267,18 +2363,19 @@ class TaskCurator:
     async def _backfill_point(
         self,
         task: dict,
+        text: str,
         project_id: str,
         embedder: CorpusEmbedder,
         embed_slots: asyncio.Semaphore,
     ) -> PointStruct | None:
-        """The corpus point for titled *task*, or None when its embed fails (logged)."""
+        """The corpus point for titled *task* embedded over *text*, or None when its embed fails (logged)."""
         task_id = str(task.get('id', '') or '')
-        title = _task_title(task)
+        title = stored_task_title(task)
         description = str(task.get('description', '') or '')
-        files = _task_files(task)
+        files = stored_task_files(task)
         try:
             async with embed_slots:
-                embedding = await embedder.create(embedding_text(title, description, files))
+                embedding = await embedder.create(text)
         except Exception:
             logger.warning(
                 'task_curator: backfill embed failed for task %s', task_id, exc_info=True,
@@ -2448,7 +2545,8 @@ class TaskCurator:
         every stream it attempted failed and some failure was not a refusal of
         this candidate's input, it raises ``_CorpusUnavailableError`` instead,
         since an empty pool would then only look like no overlap, and a retry
-        could change it.
+        could change it. When every failure was such a refusal, it returns the
+        empty pool with ``withheld.every_stream_refused`` set.
         """
         # Resolve lock_depth PER PROJECT, not from a single global scalar:
         # fused-memory serves many projects and each orchestrator resolves its
@@ -2545,7 +2643,7 @@ class TaskCurator:
             admit(dep_entries)
 
         if reads.is_outage():
-            raise _CorpusUnavailableError(tuple(reads.unavailable))
+            raise _CorpusUnavailableError(tuple(reads.unavailable), reads.errors)
 
         # Every stream has run, so seen_ids is now the complete admitted set
         # and a stream's overflow can be resolved into what the pool actually
@@ -2583,6 +2681,7 @@ class TaskCurator:
             },
             lower_bounds=('embedding',) if embedding_window_full else (),
             unavailable_streams=tuple(reads.unavailable),
+            every_stream_refused=reads.every_stream_refused(),
         )
         return pool, pool_sizes, withheld
 
@@ -2622,7 +2721,7 @@ class TaskCurator:
             # ignored the filter must not widen the stream.
             if str(t.get('status', '')) not in _OPEN_BACKLOG_STATUSES:
                 continue
-            task_modules = set(files_to_modules(_task_files(t), depth=lock_depth))
+            task_modules = set(files_to_modules(stored_task_files(t), depth=lock_depth))
             if not (task_modules & candidate_modules):
                 continue
             entry = _to_pool_entry(t, source='module', lock_depth=lock_depth)
@@ -2654,7 +2753,10 @@ class TaskCurator:
         """
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
-        text = embedding_text(candidate.title, candidate.description, candidate.files_to_modify)
+        text = embedding_text(
+            candidate.title, candidate.description, candidate.files_to_modify,
+            subject=_cut_subject(candidate),
+        )
         embedding = await embedder.create(text)
         client = await self._get_qdrant()
         cap = self._config.curator.pool_embedding_cap
@@ -2893,8 +2995,7 @@ class TaskCurator:
         Gate-less, no per-call OAuth token is passed, so the CLI needs the login
         in its default config dir, which an isolated one would hide. Concurrent
         gated calls share this dir safely: each authenticates from its own
-        ``CLAUDE_CODE_OAUTH_TOKEN``, never from the ``.credentials.json`` they
-        all rewrite (``shared/tests/test_config_dir_credentials_live.py``).
+        ``CLAUDE_CODE_OAUTH_TOKEN``, and the dir holds no credential.
 
         The dead-PID sweep runs on a worker thread and is not awaited: it
         reclaims other processes' leftovers, so no call depends on it, and a
@@ -3115,14 +3216,9 @@ class TaskCurator:
         a batch the pipeline has given up on leaves no LLM call running.
         """
         mid = len(bundles) // 2
-        detail = (
-            f'subtype={exc.subtype} timed_out={exc.timed_out}'
-            if isinstance(exc, CuratorFailureError)
-            else exception_summary(exc)
-        )
         logger.warning(
-            'task_curator: bisecting a size-%d batch on %s (%s) → halves of %d and %d',
-            len(bundles), type(exc).__name__, detail, mid, len(bundles) - mid,
+            'task_curator: bisecting a size-%d batch on %s → halves of %d and %d',
+            len(bundles), _failure_detail(exc), mid, len(bundles) - mid,
         )
         async with asyncio.TaskGroup() as halves:
             left = halves.create_task(
@@ -3193,7 +3289,10 @@ class TaskCurator:
                 candidate.title, exc,
             )
             return CuratorDecision.deferred(
-                pool_defer_reason(exc), pool_sizes=bundle.pool_sizes, latency_ms=_elapsed_ms(start),
+                pool_defer_reason(exc),
+                error=exception_summary(exc),
+                pool_sizes=bundle.pool_sizes,
+                latency_ms=_elapsed_ms(start),
             )
 
         if not isinstance(exc, CuratorFailureError):
@@ -3210,7 +3309,10 @@ class TaskCurator:
                 'task_curator: LLM call failed, deferring curation of %r', candidate.title,
             )
             return CuratorDecision.deferred(
-                DeferReason.LLM_FAILED, pool_sizes=bundle.pool_sizes, latency_ms=_elapsed_ms(start),
+                DeferReason.LLM_FAILED,
+                error=_failure_detail(exc),
+                pool_sizes=bundle.pool_sizes,
+                latency_ms=_elapsed_ms(start),
             )
 
         # A fresh timestamp, so the cooldown runs from when the hang was
@@ -3314,13 +3416,36 @@ def _elapsed_ms(start: float) -> int:
 
 
 def _deferred_each(
-    bundles: Sequence[PreparedCandidate], reason: DeferReason, start: float,
+    bundles: Sequence[PreparedCandidate], reason: DeferReason, start: float, *, error: str | None,
 ) -> list[CuratorDecision]:
     latency_ms = _elapsed_ms(start)
     return [
-        CuratorDecision.deferred(reason, pool_sizes=bundle.pool_sizes, latency_ms=latency_ms)
+        CuratorDecision.deferred(
+            reason, error=error, pool_sizes=bundle.pool_sizes, latency_ms=latency_ms,
+        )
         for bundle in bundles
     ]
+
+
+_FAILURE_DETAIL_OUTPUT_CHARS = 200
+
+
+def _failure_detail(exc: Exception) -> str:
+    """How a failed curator call is named in a log line and a deferral's error.
+
+    A ``CuratorFailureError``'s message leads with the call's output, which
+    would push its subtype past ``exception_summary``'s cut. So the subtype
+    comes first here, then the head of the output, which is where a failure
+    with no informative subtype (an API error, an over-long prompt) says what
+    went wrong, cut by :func:`masked_prefix`.
+    """
+    if isinstance(exc, CuratorFailureError):
+        output_head = masked_prefix(exc.output, _FAILURE_DETAIL_OUTPUT_CHARS)
+        return (
+            f'{type(exc).__name__}: subtype={exc.subtype!r} timed_out={exc.timed_out} '
+            f'output={output_head!r}'
+        )
+    return exception_summary(exc)
 
 
 def _failure_report(exc: Exception) -> _FailureReport:
@@ -3373,6 +3498,8 @@ class _StreamReads:
     # The subset of ``unavailable`` whose read raised EmbedderRefusal: a
     # refusal of this candidate's input, which a retry will not change.
     refused: list[str] = field(default_factory=list)
+    # Each failed stream's exception_summary, keyed by stream.
+    errors: dict[str, str] = field(default_factory=dict)
 
     async def read(self, stream: str, read: Awaitable[_T], fallback: _T) -> _T:
         """Await *stream*'s *read*; a failure is logged, recorded, and answered with *fallback*."""
@@ -3385,41 +3512,67 @@ class _StreamReads:
                 'which a retry will not change: %s',
                 stream, exception_summary(exc),
             )
-            self.unavailable.append(stream)
+            self._record_failure(stream, exc)
             self.refused.append(stream)
             return fallback
         except Exception as exc:
             logger.warning(
                 'task_curator: corpus stream %s unavailable: %s', stream, exception_summary(exc),
             )
-            self.unavailable.append(stream)
+            self._record_failure(stream, exc)
             return fallback
 
+    def _record_failure(self, stream: str, exc: Exception) -> None:
+        self.unavailable.append(stream)
+        self.errors[stream] = exception_summary(exc)
+
+    def none_answered(self) -> bool:
+        """Whether some stream was attempted and every attempted stream failed."""
+        return bool(self.attempted) and len(self.unavailable) == len(self.attempted)
+
     def is_outage(self) -> bool:
-        """Whether some stream was attempted, every attempted stream failed, and a retry could change that.
+        """Whether no stream answered and a retry could change that.
 
         A retry could change it when at least one failure was not a refusal.
         """
-        return (
-            bool(self.attempted)
-            and len(self.unavailable) == len(self.attempted)
-            and len(self.refused) < len(self.unavailable)
-        )
+        return self.none_answered() and len(self.refused) < len(self.unavailable)
+
+    def every_stream_refused(self) -> bool:
+        """Whether no stream answered because every attempted stream refused this candidate's input."""
+        return self.none_answered() and len(self.refused) == len(self.unavailable)
 
 
 class _CorpusUnavailableError(RuntimeError):
     """No attempted corpus stream answered and at least one failed in a way a retry could clear."""
 
-    def __init__(self, streams: tuple[str, ...]) -> None:
-        super().__init__(f'every corpus stream failed: {", ".join(streams)}')
+    def __init__(self, streams: tuple[str, ...], errors: Mapping[str, str]) -> None:
+        failures = '; '.join(f'{stream} ({errors[stream]})' for stream in streams)
+        super().__init__(f'every corpus stream failed: {failures}')
         self.streams = streams
 
 
 def _with_stream_census(decision: CuratorDecision, bundle: PreparedCandidate) -> CuratorDecision:
-    """*decision*, naming the corpus streams that failed for its *bundle*."""
+    """*decision*, naming the corpus streams that failed for its *bundle* and whether all of them refused."""
     if bundle.withheld is None or not bundle.withheld.unavailable_streams:
         return decision
-    return replace(decision, unavailable_streams=bundle.withheld.unavailable_streams)
+    return replace(
+        decision,
+        unavailable_streams=bundle.withheld.unavailable_streams,
+        every_stream_refused=bundle.withheld.every_stream_refused,
+    )
+
+
+def _cut_subject(candidate: CandidateTask) -> str | None:
+    """*candidate*'s decision-cache key, naming it in an embedding cut fact, or None when it has none.
+
+    A lone surrogate leaves the candidate without a key, since ``payload_hash``
+    cannot encode it, while its embedding input drops it and still reads: the
+    label must not fail the read it labels.
+    """
+    try:
+        return candidate.payload_hash()
+    except UnicodeEncodeError:
+        return None
 
 
 def _count_absent(task_ids: Iterable[str], admitted: set[str]) -> int:
@@ -3431,30 +3584,6 @@ def _count_absent(task_ids: Iterable[str], admitted: set[str]) -> int:
     moment each cap fires reports entries that end up present.
     """
     return len({tid for tid in task_ids if tid and tid not in admitted})
-
-
-def _task_title(task: dict) -> str:
-    """The stripped title of a raw taskmaster task dict; '' when it has none."""
-    return str(task.get('title', '') or '').strip()
-
-
-def _task_files(task: dict) -> list[str]:
-    """Extract files_to_modify from a raw taskmaster task dict.
-
-    Priority: top-level ``files_to_modify`` (curator wire shape) →
-    ``metadata.files`` (canonical orchestrator field) →
-    ``metadata.files_to_modify`` (legacy curator-internal name).
-    """
-    files = task.get('files_to_modify')
-    if files is None:
-        meta = task.get('metadata') or {}
-        if isinstance(meta, dict):
-            files = meta.get('files') or meta.get('files_to_modify')
-    if not files:
-        return []
-    if isinstance(files, str):
-        return [files]
-    return [str(f) for f in files if f]
 
 
 # The module and dependency streams pool the open backlog only: a done task
@@ -3501,7 +3630,7 @@ def _to_pool_entry(
     if not tid:
         return None
     status = str(task.get('status', 'unknown'))
-    files = _task_files(task)
+    files = stored_task_files(task)
     metadata = coerce_task_metadata(task.get('metadata')) or {}
     return PoolEntry(
         task_id=tid,

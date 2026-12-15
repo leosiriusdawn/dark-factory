@@ -4,7 +4,10 @@ The fake is an executable put first on PATH, so the code under test resolves
 and spawns it exactly as it would the real one. It writes each call's
 arguments to its own record file, then exits with ``FAKE_SYSTEMCTL_RC``
 (default 0). When ``FAKE_SYSTEMCTL_SLEEP_SECS`` is set it instead becomes
-``sleep`` for that long, so a caller's timeout branch can be driven.
+``sleep`` for that long, so a caller's timeout branch can be driven. When
+``FAKE_SYSTEMCTL_SCRIPT`` names an sh file, each call sources it after
+recording, with the call's arguments as ``"$@"``, so it can print, write
+stderr and ``exit`` per subcommand, or fall through to the lines above.
 
 Imported by bare module name, like ``_fake_systemd_run``. A module using the
 fixture re-exports it by redundant alias
@@ -36,6 +39,7 @@ def fake_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         '#!/bin/sh\n'
         f'rec=$(mktemp {shlex.quote(str(argv_dir))}/argv.XXXXXX)\n'
         'for a in "$@"; do printf \'%s\\0\' "$a" >> "$rec"; done\n'
+        'if [ -n "${FAKE_SYSTEMCTL_SCRIPT:-}" ]; then . "$FAKE_SYSTEMCTL_SCRIPT"; fi\n'
         'if [ -n "${FAKE_SYSTEMCTL_SLEEP_SECS:-}" ]; then exec sleep "$FAKE_SYSTEMCTL_SLEEP_SECS"; fi\n'
         'exit "${FAKE_SYSTEMCTL_RC:-0}"\n'
     )
@@ -43,6 +47,7 @@ def fake_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv('PATH', f'{fakebin}{os.pathsep}' + os.environ['PATH'])
     monkeypatch.delenv('FAKE_SYSTEMCTL_RC', raising=False)
     monkeypatch.delenv('FAKE_SYSTEMCTL_SLEEP_SECS', raising=False)
+    monkeypatch.delenv('FAKE_SYSTEMCTL_SCRIPT', raising=False)
     return argv_dir
 
 

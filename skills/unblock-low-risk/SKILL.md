@@ -120,6 +120,15 @@ In a pytest project, when the defect is declared, mark that test
 Never weaken a failing test (loosen or delete an assertion, skip it, mark it
 xfail, or delete the test) without stating in the commit message why the test,
 not the code, was wrong.
+
+When you plan a declared defect's fix, the test step that reproduces it lists
+the defect's ref in `reproduces` and comes before the first impl step. Close a
+declared defect on the plan instead when it cannot be proven by a test
+(`declare_not_reproducible`) or is not a defect to prove (`declare_withdrawn`).
+A change that removes a proven defect's test records `retire_defect_test`.
+Off the planning path, declare a defect you find, or such a closure or
+retirement, with `declare_defect`. The reviewer rules on every
+closure and retirement.
 ```
 <!-- defect-test-rule-mirror:end -->
 
@@ -449,12 +458,10 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
        shape the shared rule counts as a landing) → success; proceed with sub-steps a–d using
        `done_provenance={"kind": "found_on_main", "commit": "<merge_sha>", "note": "landed
        per the task_id-keyed merge_status git-authority tier, after an epistemic request_id
-       answer"}`. **Two exceptions**, where `merge_sha` is not safe to stamp as returned: a
+       answer"}`. **One exception**, where `merge_sha` is not safe to stamp as returned: a
        project that sets `git.commit_citation_pattern: ""` (there `merge_sha` is the raw
-       branch tip, not a commit on main), and a task that declares a non-empty
-       `metadata.delivered_checks` (there `merge_sha` may name a landing since reverted). In
-       either case, run [Deriving the landed sha](#deriving-the-landed-sha) and stamp only
-       the sha it yields.
+       branch tip, not a commit on main). In that case, run [Deriving the landed
+       sha](#deriving-the-landed-sha) and stamp only the sha it yields.
      - `landing_unattributable` → run [Deriving the landed sha](#deriving-the-landed-sha). A
        stampable sha → success; proceed with sub-steps a–d using
        `done_provenance={"kind": "found_on_main", "commit": "<sha from the ladder>",

@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 import pytest
 import pytest_asyncio
 from _falkor_index_live import live_backends, scratch_graphs
-from _falkor_plans import explain, scan_operators, spy_on_queries
+from _falkor_plans import explain, scan_operators, spy_on_queries, spy_on_replies
 from _fm_falkor_live import await_index_operational, falkor_skipif
 from _query_recorder import IssuedQuery, recording_driver
 from _unused_embedder import UnusedEmbedder
@@ -199,6 +199,42 @@ class TestPlanShape:
         plan = await explain(seeded.graph, query)
 
         assert 'Node By Label Scan' in scan_operators(plan), str(plan)
+
+
+# --- Replies ------------------------------------------------------------------
+
+
+def fact_embeddings_in(replies: list[list[dict]]) -> list[str]:
+    """The uuid of every reply record whose ``attributes`` carry a fact embedding."""
+    return [
+        record['uuid']
+        for records in replies
+        for record in records
+        if (record.get('attributes') or {}).get('fact_embedding') is not None
+    ]
+
+
+class TestRepliesCarryNoEmbedding:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('leg', sorted(GET_LEGS))
+    async def test_no_reply_record_carries_the_fact_embedding(self, seeded, leg):
+        replies = spy_on_replies(seeded.driver)
+
+        await GET_LEGS[leg](seeded.driver)
+
+        assert [record['uuid'] for records in replies for record in records] != []
+        assert fact_embeddings_in(replies) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('leg', sorted(GET_LEGS))
+    async def test_builtin_replies_carry_the_fact_embedding(self, seeded, leg):
+        """Negative control: the seeded edges hold vectors, so the assertion above discriminates."""
+        builtin = builtin_driver(seeded.driver)
+        replies = spy_on_replies(builtin)
+
+        await GET_LEGS[leg](builtin)
+
+        assert fact_embeddings_in(replies) != []
 
 
 # --- Rows ---------------------------------------------------------------------

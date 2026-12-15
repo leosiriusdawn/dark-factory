@@ -10,7 +10,7 @@ splice is pinned here in the orchestrator suite.
 One structural property is pinned, and no prose: the assembled prompt contains
 the rendered guidance, rendered with live values. Without this, the certified
 text could become prose no agent reads, the failure that
-``test_memory_instructions_are_spliced_into_at_least_one_role`` guards against
+``test_read_instructions_are_spliced_into_at_least_one_role`` guards against
 for role prompts.
 """
 
@@ -32,11 +32,10 @@ def test_assembled_review_prompt_carries_the_rendered_reflection_instructions(tm
     checkpoint = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
 
     prompt = checkpoint._build_prompt(
-        mode='focused',
         phase1=VerifyResult(
             passed=True, summary='OK', test_output='', lint_output='', type_output=''
         ),
-        modules=['orchestrator'],
+        scope=None,
         briefing_content='',
         review_id='REV-TEST',
     )

@@ -31,6 +31,7 @@ from _fm_helpers import (
     extract_params,
 )
 from _graph_access_fake import FakeGraphAccess
+from _offline_graphiti import connect_offline
 from falkordb.asyncio import FalkorDB
 from redis.exceptions import ResponseError
 
@@ -98,9 +99,8 @@ class TestScanDuplicateEntityNames:
     ):
         """A duplicated name returns [(name, count)] and fires a WARN naming
         both the group_id and the duplicated name."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[['Foo', 2]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.backends.graphiti_client'):
             result = await backend._scan_duplicate_entity_names(group_id='g1')
@@ -119,9 +119,8 @@ class TestScanDuplicateEntityNames:
         `n.group_id = $group_id` property predicate, not just the graph key
         selected via _graph_for — a foreign-group_id clone must not alarm
         here."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         await backend._scan_duplicate_entity_names(group_id='g1')
 
@@ -135,9 +134,8 @@ class TestScanDuplicateEntityNames:
         self, mock_config, make_backend, make_graph_mock, caplog,
     ):
         """No duplicate names -> empty list and no WARNING emitted."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.backends.graphiti_client'):
             result = await backend._scan_duplicate_entity_names(group_id='g1')
@@ -335,9 +333,10 @@ class TestInitializeRunsIdentityScan:
     """initialize() must run the startup identity-integrity scan (task 2210).
 
     Mirrors the preflight-wiring pattern in
-    test_openai_responses_preflight.py:132-158: monkeypatch
-    _MultiTenantFalkorDriver / Graphiti to mocks and disable the openai
-    api_key so initialize() never attempts a real FalkorDB/LLM connection.
+    test_openai_responses_preflight.py::TestGraphitiBackendInitializePreflightWiring:
+    patch the FalkorDB connection with connect_offline, mock Graphiti, and
+    disable the openai api_key so initialize() never attempts a real
+    FalkorDB/LLM connection.
     """
 
     @pytest.mark.asyncio
@@ -348,9 +347,7 @@ class TestInitializeRunsIdentityScan:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''  # skip the OpenAI preflight/client
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -371,9 +368,7 @@ class TestInitializeRunsIdentityScan:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -409,9 +404,7 @@ class TestInitializeSkipMaintenance:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''  # skip the OpenAI preflight/client
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -438,9 +431,7 @@ class TestInitializeSkipMaintenance:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -463,9 +454,7 @@ class TestInitializeSkipMaintenance:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )

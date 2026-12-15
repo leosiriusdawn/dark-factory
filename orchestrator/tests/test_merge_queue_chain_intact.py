@@ -10,7 +10,7 @@ NOT base==main.
 
 This file is the boundary-test leaf (PRD §7).  It reuses the merge-queue unit
 harness by bare module-name sibling import (no ``tests/__init__.py``):
-  - ``_make_fake_item`` / ``_make_inflight_entry`` / ``_make_merged_item`` —
+  - ``_make_fake_item`` / ``_make_merged_item`` —
     pure builders (test_merge_queue_two_layer_integration).  ``_make_worker`` is
     LOCAL to this file: the sibling's forwards no collaborators.
 
@@ -41,7 +41,6 @@ from _merge_lane_fakes import verifies as verifies
 from test_merge_queue_concurrent_verify import _one_remerge, _record_remerges
 from test_merge_queue_two_layer_integration import (
     _make_fake_item,
-    _make_inflight_entry,
     _make_merged_item,
 )
 from test_merge_queue_verify_base_invariant import _fake_local_allocator
@@ -59,6 +58,7 @@ from orchestrator.merge_lane.types import (
     ItemLifecycleState,
     MergeRequest,
     NoHost,
+    ParkedDispatch,
     RemergeBase,
     RemergeReason,
     SpecPermit,
@@ -73,6 +73,8 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 from orchestrator.verify_runner import HostLease
+
+pytestmark = pytest.mark.medium
 
 # ── Fixtures (git_repo seeds via seed_repo; the rest mirror
 #    test_merge_queue_verify_base_invariant.py) ──────────────────────────────
@@ -510,10 +512,13 @@ class TestDispatchDeadBaseRecheck:
 
     async def test_live_base_dispatches_normally_under_inflight_verify(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        verifies: VerifyTasks,
     ) -> None:
         # Control: base_sha == current main → chain intact; the item must dispatch
         # normally (verify launched, no remerge, no void) even though an UNRELATED
-        # dead commit sits in the ledger and _has_inflight_verify is True.
+        # dead commit sits in the ledger and _has_inflight_verify is True.  Every
+        # speculation slot is taken: with a free one, task 11002's dispatch rule
+        # would first restack this main-based item onto the verifying head.
         main_sha = await git_ops.get_main_sha()   # the REAL tip the re-check reads
         store = _LateArrivalFakeEventStore()
         worker = _make_worker(git_ops, event_store=store)
@@ -530,7 +535,9 @@ class TestDispatchDeadBaseRecheck:
         _, head = _make_fake_item(
             'head2', base_sha=main_sha, merge_commit='headc2', config=config, git_repo=git_repo,
         )
-        worker._inflight.append(_make_inflight_entry(head, verifying=True))
+        assert isinstance(head, RealMergeItem)
+        worker._inflight.append(_frontier_entry(head, verifies.pending()))
+        _hold_every_slot(worker)
 
         _, item = _make_fake_item(
             'live-straggler', base_sha=main_sha, merge_commit='livec', config=config,
@@ -726,6 +733,14 @@ def _ledger(worker: SpeculativeMergeWorker) -> PermitLedger[SpecPermit]:
     return worker._speculation_ledger
 
 
+def _hold_every_slot(worker: SpeculativeMergeWorker) -> frozenset[SpecPermit]:
+    """Take every free speculation slot, so a dispatch has no permit to stack with."""
+    ledger = _ledger(worker)
+    while ledger.try_acquire() is not None:
+        pass
+    return ledger.live
+
+
 async def _remerge(
     worker: SpeculativeMergeWorker, req: MergeRequest, claim: RemergeClaim,
 ) -> SpeculativeItem:
@@ -839,7 +854,7 @@ async def _dead_based_straggler(
     return straggler, permit
 
 
-async def _dispatch(worker: SpeculativeMergeWorker, item: RealMergeItem) -> InflightEntry | NoHost:
+async def _dispatch(worker: SpeculativeMergeWorker, item: RealMergeItem) -> InflightEntry | ParkedDispatch:
     return await worker.verify_dispatch.dispatch(item)
 
 
@@ -849,7 +864,7 @@ def _the_row(store: _LateArrivalFakeEventStore, event_type: EventType) -> dict[s
     return rows[0]['data']
 
 
-def _replacement(entry: InflightEntry | NoHost) -> RealMergeItem:
+def _replacement(entry: InflightEntry | ParkedDispatch) -> RealMergeItem:
     assert isinstance(entry, InflightEntry), entry
     assert isinstance(entry.item, RealMergeItem), entry.item
     return entry.item
@@ -907,8 +922,9 @@ class TestDispatchSitesReanchor:
     ) -> None:
         """Driven through ``_verifier_loop``: the re-merge falls to main and
         frees the permit, then the free host is taken before the acquire.  The
-        replacement is parked, and it re-dispatches as-is, holding no
-        speculation slot."""
+        replacement is parked.  Beside a live tip with every slot taken, it
+        re-dispatches as-is, holding no speculation slot; with a free slot,
+        task 11002's dispatch rule would restack it onto that tip."""
         store = _LateArrivalFakeEventStore()
         worker = _dispatching_worker(git_ops, store, monkeypatch)
         straggler, permit = await _dead_based_straggler(worker, git_ops, config)
@@ -936,9 +952,10 @@ class TestDispatchSitesReanchor:
         allocator.acquire.return_value = lease
         allocator.free_host_count.return_value = 1
         await _live_tip(worker, git_ops, config, verifies)
+        held = _hold_every_slot(worker)
         entry = await _dispatch(worker, parked)
         assert isinstance(entry, InflightEntry) and entry.item is parked
-        assert entry.permit is None and not _ledger(worker).live
+        assert entry.permit is None and _ledger(worker).live == held
 
     async def test_losing_the_host_race_parks_an_ordinary_item_without_its_cap(
         self, git_ops: GitOps, config: OrchestratorConfig,

@@ -20,21 +20,34 @@ Test coverage:
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import os
 import subprocess
+import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 from _write_set_helpers import make_write_set
+from shared.project_layout import (
+    agent_transcripts_dir,
+    escalation_queue_dir,
+    markup_guard_journal_dir,
+)
 
 from orchestrator.agents.write_set import (
     WriteSet,
     compute_write_set,
     ensure_sandbox_dirs,
+    sandbox_tool_env,
     write_set_of,
 )
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.mcp import markup_journal, markup_sink
+from orchestrator.task_meta_gc import sweep_task_roots
+
+pytestmark = pytest.mark.medium
 
 
 def _git(args: list[str], cwd: Path) -> None:
@@ -154,6 +167,41 @@ class TestComputeWriteSetHappyPath:
         assert ws.tmp == Path('/tmp')
         assert ws.dev == Path('/dev')
 
+    def test_markup_guard_journal_is_the_main_checkouts_journal_dir(
+        self, worktree: Path, main_repo: Path, tmp_home: Path,
+    ):
+        ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
+        assert ws.markup_guard_journal == markup_guard_journal_dir(main_repo).resolve()
+        assert ws.markup_guard_journal == (
+            markup_journal.journal_path(main_repo, 'plan-tools').parent.resolve()
+        )
+
+    def test_the_grant_and_the_writer_derive_the_same_main_checkout(
+        self, worktree: Path, tmp_home: Path,
+    ):
+        # The writer finds its root with git rev-parse --git-common-dir; the
+        # write set parses the worktree's .git gitdir line. Two derivations of
+        # one directory, so this pins that they agree.
+        ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
+        writer_root = markup_sink.resolve_project_root(worktree)
+        assert writer_root is not None
+        assert ws.markup_guard_journal == (
+            markup_journal.journal_path(writer_root, 'plan-tools').parent.resolve()
+        )
+
+    def test_no_other_main_checkout_data_dir_is_granted(
+        self, worktree: Path, main_repo: Path, tmp_home: Path,
+    ):
+        # The grant is the markup-guard SUBDIR. Widening it to data/, to the
+        # main checkout, or to any other ancestor of a data/ peer makes a
+        # granted path an ancestor of that peer. /tmp and /dev are left out,
+        # as in the tree-sitter test below.
+        ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
+        main = main_repo.resolve()
+        granted = [p for p in ws.writable_paths() if p not in (ws.tmp, ws.dev)]
+        for peer in (escalation_queue_dir(main), agent_transcripts_dir(main)):
+            assert [p for p in granted if peer.is_relative_to(p)] == [], peer
+
     def test_tree_sitter_grant_covers_no_other_cache_peer(
         self, worktree: Path, tmp_home: Path,
     ):
@@ -177,7 +225,7 @@ class TestComputeWriteSetHappyPath:
         assert tmp_home.resolve() / '.claude' not in paths
         assert (tmp_home.resolve() / '.claude' / 'hooks' / 'state') not in paths
 
-    def test_writable_paths_returns_exactly_the_twelve_named_fields_in_order(
+    def test_writable_paths_returns_exactly_the_thirteen_named_fields_in_order(
         self, worktree: Path, tmp_home: Path,
     ):
         ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
@@ -192,17 +240,19 @@ class TestComputeWriteSetHappyPath:
             ws.uv_cache,
             ws.tree_sitter_cache,
             ws.claude_fleet,
+            ws.markup_guard_journal,
             ws.tmp,
             ws.dev,
         ]
         paths = ws.writable_paths()
         assert paths == expected
-        assert len(paths) == 12
+        assert len(paths) == 13
 
     def test_purity_no_makedirs_side_effect(self, worktree: Path, tmp_home: Path):
         ws = compute_write_set(worktree, task_id='2904', home=tmp_home)
         assert not ws.uv_cache.exists()
         assert not ws.tree_sitter_cache.exists()
+        assert not ws.markup_guard_journal.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -444,31 +494,35 @@ class TestWriteSetDigest:
 class TestEnsureSandboxDirs:
     """Pins ``ensure_sandbox_dirs(write_set) -> list[Path]`` — the SEPARATE,
     explicitly side-effecting helper that materializes every must-pre-exist
-    carve-out OUTSIDE the sandbox before dispatch: ``claude_fleet`` (task 2996)
-    and ``tree_sitter_cache`` (task 3382). It returns the paths it could NOT
-    create; an empty list means every carve-out is present.
+    carve-out OUTSIDE the sandbox before dispatch: ``claude_fleet`` (task 2996),
+    ``tree_sitter_cache`` (task 3382) and ``markup_guard_journal`` (task 12150).
+    It returns the paths it could NOT create; an empty list means every
+    carve-out is present.
 
     ``compute_write_set`` stays PURE (``test_purity_no_makedirs_side_effect``);
     this helper is the one place those carve-outs are created so BOTH backends
     can grant them (neither can bind / add a nonexistent path, and the agent
-    cannot create one from inside, where ~/.claude and ~/.cache are read-only).
+    cannot create one from inside, where ~/.claude, ~/.cache and the main
+    checkout's data/ are read-only).
 
     This class tests the MODULE-LEVEL helper. ``TestInvokeWiresEnsureSandboxDirs``
     in ``test_workflow_sandbox_events.py`` tests it through ``TaskWorkflow._invoke``,
     whose wrapper owns the operator-facing warning.
     """
 
-    def test_creates_both_carve_outs_and_missing_parents_on_a_fresh_home(
+    def test_creates_every_carve_out_and_missing_parents_on_a_fresh_home(
         self, tmp_path: Path,
     ):
         ws = make_write_set(tmp_path)
         home = tmp_path / 'home'
         assert not home.exists()
+        assert not (tmp_path / 'main' / 'data').exists()
 
         assert ensure_sandbox_dirs(ws) == []
 
         assert ws.claude_fleet.is_dir()
         assert ws.tree_sitter_cache.is_dir()
+        assert ws.markup_guard_journal.is_dir()
 
     def test_idempotent_when_dirs_already_exist(self, tmp_path: Path):
         ws = make_write_set(tmp_path)
@@ -478,6 +532,7 @@ class TestEnsureSandboxDirs:
 
         assert ws.claude_fleet.is_dir()
         assert ws.tree_sitter_cache.is_dir()
+        assert ws.markup_guard_journal.is_dir()
 
     def test_returns_failing_path_and_still_creates_the_other(self, tmp_path: Path):
         # A regular FILE cannot be a parent dir, so mkdir(parents=True) raises
@@ -491,6 +546,109 @@ class TestEnsureSandboxDirs:
 
         assert not claude_fleet.exists()
         assert ws.tree_sitter_cache.is_dir()
+
+    def test_a_failing_markup_guard_journal_leaves_the_home_carve_outs_created(
+        self, tmp_path: Path,
+    ):
+        blocker = tmp_path / 'blocker'
+        blocker.write_text('i am a regular file, not a directory\n')
+        markup_guard_journal = blocker / 'markup-guard'
+        ws = make_write_set(tmp_path, markup_guard_journal=markup_guard_journal)
+
+        assert ensure_sandbox_dirs(ws) == [markup_guard_journal]
+
+        assert not markup_guard_journal.exists()
+        assert ws.claude_fleet.is_dir()
+        assert ws.tree_sitter_cache.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# task 4840: sandbox_tool_env() — pure-cache env redirects into granted rows
+# ---------------------------------------------------------------------------
+
+
+_PROJECT_OWNED_TOOL_HOMES = frozenset({
+    'CARGO_HOME', 'RUSTUP_HOME', 'GRADLE_USER_HOME',
+    'CODE_INDEX_PATH', 'UV_TOOL_DIR', 'XDG_CACHE_HOME',
+})
+_ANY_GRACE_SECS = 60.0
+
+
+class TestSandboxToolEnv:
+    """Pins ``sandbox_tool_env(write_set) -> dict[str, str]``: the env vars the
+    harness redirects for a sandboxed role so a tool's cache lands in a row the
+    write set already grants, instead of a home-directory cache it does not."""
+
+    def test_npm_cache_redirects_under_the_task_root(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        assert sandbox_tool_env(ws)['npm_config_cache'] == str(ws.task_root / 'npm-cache')
+
+    def test_every_redirect_lies_inside_the_task_root(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        for var, value in sandbox_tool_env(ws).items():
+            target = Path(value)
+            assert target != ws.task_root and target.is_relative_to(ws.task_root), (
+                f'{var}={value} is not strictly inside the task root {ws.task_root}: '
+                'task_meta_gc.py::TaskMetaGc reclaims only task roots, and a cold '
+                "worktree's lane root is never reaped; see "
+                'docs/sandbox-fleet-status.md §Tool caches'
+            )
+
+    def test_redirect_is_reclaimed_with_its_terminal_task_root(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+        redirects = [Path(v) for v in sandbox_tool_env(ws).values()]
+        for target in redirects:
+            target.mkdir(parents=True)
+            (target / 'cached-entry').write_text('cache')
+        written_before_grace = time.time() - 2 * _ANY_GRACE_SECS
+        for dirpath, dirnames, filenames in os.walk(ws.task_root):
+            for name in (*dirnames, *filenames):
+                os.utime(Path(dirpath) / name, (written_before_grace, written_before_grace))
+        os.utime(ws.task_root, (written_before_grace, written_before_grace))
+
+        async def all_done(ids: list[str]) -> tuple[Mapping[str, str], Exception | None]:
+            return {task_id: 'done' for task_id in ids}, None
+
+        result = asyncio.run(sweep_task_roots(
+            ws.worktree.parent, read_statuses=all_done,
+            grace_secs=_ANY_GRACE_SECS, now=time.time(),
+        ))
+
+        assert result.failures == ()
+        assert not any(target.exists() for target in redirects)
+
+    def test_every_redirect_lies_inside_a_non_tmp_writable_row(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+        rows = [p for p in ws.writable_paths() if p not in (ws.tmp, ws.dev)]
+
+        for var, value in sandbox_tool_env(ws).items():
+            target = Path(value)
+            assert any(target != p and target.is_relative_to(p) for p in rows), (
+                f'{var}={value} is not strictly inside a writable row other than '
+                f'/tmp or /dev: {rows}'
+            )
+
+    def test_is_pure_no_filesystem_side_effect(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        redirects = sandbox_tool_env(ws)
+
+        assert redirects
+        assert not any(Path(v).exists() for v in redirects.values())
+
+    def test_project_owned_tool_homes_are_never_redirected(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        overlap = _PROJECT_OWNED_TOOL_HOMES & set(sandbox_tool_env(ws))
+
+        assert not overlap, (
+            f'{sorted(overlap)} are project-owned tool homes, not pure caches; '
+            'see docs/sandbox-fleet-status.md §Tool caches (a harness CARGO_HOME '
+            "split from verify's dirties every registry dep in a shared target/, "
+            'and these vars carry config or data)'
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -15,6 +15,11 @@ class Mem0AddOutcome:
     empty_result_error: str | None
 
     def __post_init__(self) -> None:
+        if self.empty_result_error == '':
+            raise ValueError(
+                'Mem0AddOutcome: empty_result_error must be None or non-empty text, '
+                f'got empty_result_error={self.empty_result_error!r}'
+            )
         if self.empty_result_error is not None and self.landed:
             raise ValueError(
                 'Mem0AddOutcome: an empty_result_error is only valid with zero '
@@ -43,6 +48,11 @@ class Mem0LegResult:
     pending_retry_reason: str | None = None
 
     def __post_init__(self) -> None:
+        if self.error == '':
+            raise ValueError(
+                'Mem0LegResult: error must be None or non-empty text, '
+                f'got error={self.error!r}'
+            )
         if self.error is not None and self.pending_retry_reason is not None:
             raise ValueError(
                 'Mem0LegResult: a leg either failed or was deferred, not both, got '
@@ -61,6 +71,11 @@ class Mem0LegResult:
     @property
     def pending_retry(self) -> bool:
         return self.pending_retry_reason is not None
+
+    @property
+    def failure(self) -> str | None:
+        """The leg's error text when it failed (the raise's text, or the empty-result diagnostic); None when it landed, was deferred for retry, or was a legitimate no-op."""
+        return self.error if self.error is not None else self.outcome.empty_result_error
 
 
 def read_mem0_add_result(

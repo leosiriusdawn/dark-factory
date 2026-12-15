@@ -1,0 +1,2 @@
+Command exited with non-zero status 1
+arm=interpose wall=1335.23 user=486.79 sys=127.11

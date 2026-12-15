@@ -22,8 +22,8 @@ from uuid import uuid4
 
 from shared.cli_invoke import AllAccountsCappedException
 from shared.project_layout import escalation_queue_dir
-from shared.scheduler_state import SchedulerStateSnapshot
 from shared.storm_counter import StormCounter
+from shared.streak import KeyedStreaks
 from shared.usage_gate import UsageGate
 
 from fused_memory.backends.falkor_indices import (
@@ -31,7 +31,6 @@ from fused_memory.backends.falkor_indices import (
     normalize_index_records,
 )
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
-from fused_memory.mcp_tools.scheduler_state import read_scheduler_state
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ReconciliationEvent,
@@ -48,14 +47,25 @@ from fused_memory.models.scope import (
     configured_known_projects_map,
     configured_primary_root,
 )
+from fused_memory.recon_state.backlog_policy import BacklogPolicy
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
-from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
     gc_run_config_dir,
+    newest_transcript_write,
     recon_archive_root,
 )
+from fused_memory.reconciliation.cycle_progress_alarm import (
+    CycleProgressAlarm,
+    CycleStall,
+    file_cycle_stall,
+)
 from fused_memory.reconciliation.dangling_citation import dangling_citation_identity
+from fused_memory.reconciliation.degenerate_task_node_sweep import (
+    DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+)
 from fused_memory.reconciliation.drained_event_restore import (
     restore_on_raise,
     restore_unless_completed_best_effort,
@@ -64,7 +74,6 @@ from fused_memory.reconciliation.episode_window import next_episode_window_ancho
 from fused_memory.reconciliation.escalation_archive import (
     scan_recently_resolved_fingerprints,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.finding_task_escalation import (
     FINDING_TASK_ESCALATION_CATEGORY,
     build_finding_task_escalation_kwargs,
@@ -77,7 +86,6 @@ from fused_memory.reconciliation.finding_task_escalation import (
 )
 from fused_memory.reconciliation.index_drift_detector import escalate_missing_indices
 from fused_memory.reconciliation.index_health import summarize_index_health
-from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.judge import Judge, NoVerdict, NoVerdictReason
 from fused_memory.reconciliation.mem0_dedup import find_prior_memory
 from fused_memory.reconciliation.overreach_flags import (
@@ -97,12 +105,12 @@ from fused_memory.reconciliation.sqlite_failures import (
     sqlite_classification,
     sqlite_log_fields,
 )
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import (
     MemoryConsolidator,
     write_stage1_cycle_summary,
 )
 from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
     TaskKnowledgeSync,
     write_stage2_cycle_summary,
 )
@@ -117,19 +125,18 @@ from fused_memory.reconciliation.task_filter import (
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
-from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.live_workflow_detector import (
+    Corroboration,
     TaskLiveness,
-    corroboration_for_task,
+    corroboration_verdict,
     is_pure_gate_metadata,
     is_workflow_live_for_task,
+    read_corroboration_inputs,
     worktree_index_kwargs,
 )
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.orchestrator_detector import (
-    is_orchestrator_lock_held,
-    orchestrator_started_at,
-)
+from fused_memory.utils.async_utils import ThreadStartError, run_to_completion_in_thread
+from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
@@ -848,6 +855,7 @@ class ReconciliationHarness:
         escalation_queue: EscalationQueue | None = None,
         usage_gate: UsageGate | None = None,
         cost_store: CostStore | None = None,
+        active_runs: ActiveRunRegistry | None = None,
     ):
         self.memory = memory_service
         # systemd-held listening socket for the escalation port, so it stays
@@ -952,6 +960,11 @@ class ReconciliationHarness:
         # a restart resets every streak to 0, which only makes remediation run
         # SOONER than the bound would have — the fail-safe direction.
         self._remediation_deferrals: dict[str, int] = {}
+        # Per-project lock-busy streak of the degenerate sweep; stages are rebuilt
+        # every cycle, so the harness owns it and injects it into each consolidator.
+        self._degenerate_lock_busy_streaks: KeyedStreaks[str] = KeyedStreaks(
+            threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+        )
 
         # Usage gate (multi-account cap failover): the injected one, else one from config.
         # Either way the harness owns it and shuts it down with itself.
@@ -1004,11 +1017,23 @@ class ReconciliationHarness:
         self._drain_complete_logged: bool = False
 
         # In-flight full-cycle registry — source of the machine-readable
-        # `recon_busy` signal on /health (task 2703 δ). Updated only inside
+        # `recon_busy` signal on /health (task 2703 δ) and of the progress the
+        # cycle-progress alarm ages (task 3767). Entries open only inside
         # run_full_cycle via `with self._active_runs.track(...)`, so an entry
         # clears on every exit path (return / Exception / the CancelledError a
         # drain or timeout raises mid-stage), never leaking a phantom-busy run.
-        self._active_runs = ActiveRunRegistry()
+        self._active_runs = active_runs if active_runs is not None else ActiveRunRegistry()
+        self._cycle_progress_alarm = CycleProgressAlarm(
+            read_cycles=self._active_runs.progress_snapshot,
+            read_transcript_write=lambda run_id: newest_transcript_write(
+                self.journal.data_dir, run_id,
+            ),
+            file_stall=self._file_cycle_stall,
+            threshold_seconds=self.config.cycle_progress_stall_threshold_seconds,
+            stage_startup_grace_secs=self.config.stage_startup_grace_secs,
+            clock=self._active_runs.clock,
+        )
+        self._cycle_progress_task: asyncio.Task | None = None
 
         # Q4 (task 3709): last-reported set of UNEXPECTED (operator-added)
         # indices per graph, so `_detect_index_drift` logs one at INFO only when
@@ -1292,6 +1317,7 @@ class ReconciliationHarness:
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
             cost_store=self._cost_store,
+            degenerate_lock_busy_streaks=self._degenerate_lock_busy_streaks,
         )
         stage2 = TaskKnowledgeSync(
             StageId.task_knowledge_sync, self.memory, self.taskmaster, self.journal,
@@ -1463,6 +1489,8 @@ class ReconciliationHarness:
             return FilteredTaskTree(unavailable_reason=TaskTreeUnavailableReason.non_absolute_project_root)
         try:
             tasks_data = await self.taskmaster.get_tasks(project_root=project_root)
+            if not isinstance(tasks_data, dict):
+                raise TypeError(f'get_tasks returned {type(tasks_data).__name__}, not dict')
             raw_count = len(tasks_data.get('tasks', []))
             filtered = filter_task_tree(tasks_data)
             # Anomaly predicate is intentionally narrow (task-985 policy): only the
@@ -1559,13 +1587,14 @@ class ReconciliationHarness:
             return {}
 
     async def _check_graphiti_queue_health(self, project_id: ProjectId) -> dict | None:
-        """Read the Graphiti async-queue dead-letter count for project_id.
+        """Read the Graphiti async-queue health (dead and parked counts) for project_id.
 
         Uses DurableWriteQueue.get_stats(group_id=project_id) to classify the
-        queue state via summarize_graphiti_queue_health.  When dead_count > 0,
-        emits a WARNING-level log carrying per-operation attribution
-        (dead_by_operation) — this is the observable signal for the silent
-        drop that add_memory's success=True at enqueue time hides.
+        queue state via summarize_graphiti_queue_health.  While the queue is
+        unhealthy, emits one WARNING-level log covering both kinds of write
+        that wait on an operator: dead letters, the silent drop that
+        add_memory's success=True at enqueue time hides (attributed per
+        operation by dead_by_operation), and parked writes (parked_count).
 
         Args:
             project_id: Project identifier, used as the queue group_id.
@@ -1587,6 +1616,7 @@ class ReconciliationHarness:
                         'project_id': project_id,
                         'dead_count': health['dead_count'],
                         'pending_count': health['pending_count'],
+                        'parked_count': health['parked_count'],
                         'oldest_pending_age_seconds': health['oldest_pending_age_seconds'],
                         'dead_by_operation': health['dead_by_operation'],
                     },
@@ -1615,9 +1645,8 @@ class ReconciliationHarness:
             group_id: The graph to check (a project id).
 
         Returns:
-            A `summarize_index_health()` record, or None when the graphiti
-            backend is unavailable, the graph does not exist yet, or the read
-            failed.  None means UNKNOWN — never a synthesised healthy record.
+            A `summarize_index_health()` record, or None when the graph does
+            not exist yet or the read failed.  None means UNKNOWN — never a synthesised healthy record.
 
         Raises:
             IndexRecordShapeError: `CALL db.indexes()` returned a record shape α
@@ -1626,11 +1655,8 @@ class ReconciliationHarness:
                 a fully-provisioned graph as entirely un-provisioned and file a
                 bogus escalation.
         """
-        graphiti = getattr(self.memory, 'graphiti', None)
-        if graphiti is None:
-            return None
         try:
-            records = await graphiti.list_indices(group_id=group_id)
+            records = await self.memory.list_graph_indices(project_id=group_id)
         except Exception as exc:
             # Decide graph-absence STRUCTURALLY, never by matching FalkorDB's
             # error wording (D2).  A registered project with no graph yet (D6
@@ -1639,13 +1665,14 @@ class ReconciliationHarness:
             # reporting the full expected set as missing would file an
             # escalation an operator cannot act on.
             try:
-                if group_id not in await graphiti.list_graphs():
-                    return None
+                graph_ids = await self.memory.list_graph_ids()
             except Exception as probe_exc:
                 logger.warning(
                     f'_check_index_health could not determine whether graph '
-                    f'{group_id!r} exists after a failed read: {probe_exc}'
+                    f'{group_id!r} exists after a failed read: {probe_exc!r}'
                 )
+                return None
+            if group_id not in graph_ids:
                 return None
             logger.warning(
                 f'_check_index_health failed for group_id={group_id!r}: {exc}'
@@ -1658,7 +1685,7 @@ class ReconciliationHarness:
         # would emit two identical records per project per cycle forever (the
         # third being the stage report's).  Read failures above ARE logged here:
         # those facts exist nowhere else, since this method degrades them to a
-        # None the caller cannot distinguish from "no graphiti backend".
+        # None the caller cannot distinguish from "no graph yet".
         return summarize_index_health(
             normalize_index_records(records), expected_index_set()
         )
@@ -2097,7 +2124,7 @@ class ReconciliationHarness:
                         f"projects: {proj_label}) — "
                         f'watchdog SIGABRT churn — full recon runs not completing'
                     )
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_watchdog_kill_storm',
                         run.id,
                         summary,
@@ -2105,7 +2132,7 @@ class ReconciliationHarness:
                         finding=_DEAD_OWNER_STORM_FINDING,
                     )
             else:
-                self._escalate(
+                await self._escalate_off_loop(
                     'recon_stale_run',
                     run.id,
                     f'Run stale (>{cutoff}s, lock expired), recovered',
@@ -2172,7 +2199,8 @@ class ReconciliationHarness:
         # Task 2744: sweep the config dir a dead predecessor process may have left
         # behind for this run. Defensive — never mask the recovery outcome.
         try:
-            gc_run_config_dir(
+            await run_to_completion_in_thread(
+                gc_run_config_dir,
                 self.journal.data_dir, run.id,
                 archive_root=recon_archive_root(self.config),
             )
@@ -2567,9 +2595,9 @@ class ReconciliationHarness:
                 project_id=None,
                 project_root=None,
             ),
-            prefix_resolver=lambda project_id, prefix: IdResolver.for_memory_service(
-                self.memory
-            ).resolve_prefix(project_id, prefix),
+            prefix_resolver=lambda project_id, prefix: self.memory.id_resolver().resolve_prefix(
+                project_id, prefix,
+            ),
             # This store serves every project, so each call is scoped by its
             # stage's X-Escalation-Project header, honoured only for a known project.
             per_call_projects=frozenset(self._known_projects),
@@ -2684,6 +2712,8 @@ class ReconciliationHarness:
 
         Every path that files nothing, other than the recently-resolved fold,
         logs ``reconciliation.escalation_dropped``.
+
+        It blocks on queue I/O, so coroutines reach it through :meth:`_escalate_off_loop`.
         """
         if not HAS_ESCALATION or self._escalation_queue is None:
             _log_dropped_escalation(
@@ -2739,6 +2769,36 @@ class ReconciliationHarness:
             submit_or_dedupe(queue, esc, _RECON_DEDUP_CONFIG)  # type: ignore[possibly-undefined]
         except Exception as e:
             _log_dropped_escalation(category, run_id, summary, reason=f'submit failed: {e!r}')
+
+    async def _escalate_off_loop(
+        self,
+        category: str,
+        run_id: str,
+        summary: str,
+        detail: str = '',
+        *,
+        finding: dict | None = None,
+        resolved_fps: frozenset[str] | None = None,
+    ) -> None:
+        """:meth:`_escalate` on its own thread through
+        ``run_to_completion_in_thread``: a cancellation of the caller waits for
+        the filing, then propagates. Like :meth:`_escalate`, it never raises
+        an Exception: a filing no thread can start for is logged as dropped.
+
+        The wait is :meth:`_escalate`'s own duration. Without
+        ``resolved_fps`` it walks the whole escalation archive once for each
+        run of consecutive calls sharing a ``run_id``; then ``make_id`` waits
+        on the queue's flock for as long as another process holds it, and the
+        record is fsynced."""
+        try:
+            await run_to_completion_in_thread(
+                self._escalate, category, run_id, summary, detail,
+                finding=finding, resolved_fps=resolved_fps,
+            )
+        except ThreadStartError as e:
+            _log_dropped_escalation(
+                category, run_id, summary, reason=f'thread start failed: {e.__cause__!r}',
+            )
 
     def _file_finding_task_escalation(
         self,
@@ -2806,6 +2866,9 @@ class ReconciliationHarness:
         failed, not because it was confirmed not live (task 5370). It marks the
         WARNING-level filed log line, and the record's detail lists the target
         under ``LIVENESS_UNKNOWN_DETAIL_KEY``.
+
+        It blocks on the flock probe and queue I/O, so coroutines reach it
+        through ``asyncio.to_thread``.
         """
         # Mirrors _escalate's guard: on ImportError the module-level names are
         # left UNBOUND (not set to None as in targeted.py), so `HAS_ESCALATION`
@@ -3071,6 +3134,18 @@ class ReconciliationHarness:
         except Exception as e:
             logger.warning(f'_check_index_health_at_startup at startup failed: {e}')
 
+        self._cycle_progress_task = asyncio.create_task(
+            self._cycle_progress_alarm.run_forever(), name='recon-cycle-progress-alarm',
+        )
+
+    async def _stop_cycle_progress_alarm(self) -> None:
+        task, self._cycle_progress_task = self._cycle_progress_task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._cycle_progress_alarm.close()
+
     async def run_loop(self) -> None:
         """Management loop — discover active projects, spawn per-project loops.
 
@@ -3143,6 +3218,7 @@ class ReconciliationHarness:
                     *self._project_tasks.values(), return_exceptions=True,
                 )
             self._project_tasks.clear()
+            await self._stop_cycle_progress_alarm()
             # Drain in-flight judge tasks too (task 2708). Cancelled judges leave
             # their judge_pending markers intact for startup re-run, so no verdict
             # is silently dropped by the shutdown.
@@ -3559,9 +3635,22 @@ class ReconciliationHarness:
         accepted trade-off, since the expensive, interruption-sensitive work a
         cycle-aware restart must protect is the stage pipeline, not the judge.
         The inline remediation pass runs inside the same ``track(...)`` block, so
-        it reuses the parent cycle's entry rather than opening its own.
+        it reuses the parent cycle's entry rather than opening its own, and
+        advances that entry's stage through ``enter_stage``.
         """
         return self._active_runs.snapshot()
+
+    def project_of_run(self, run_id: str) -> str | None:
+        """The project of the in-flight cycle whose run id, or whose executing stage's run id, is run_id."""
+        return self._active_runs.project_of(run_id)
+
+    async def check_cycle_progress(self) -> list[CycleStall]:
+        """Run one cycle-progress alarm check; return the stalls it filed."""
+        return await self._cycle_progress_alarm.check_once()
+
+    def _file_cycle_stall(self, stall: CycleStall) -> bool:
+        # Read at file time: _start_escalation_server may create the queue lazily.
+        return file_cycle_stall(self._escalation_queue, stall)
 
     async def run_full_cycle(
         self,
@@ -4000,15 +4089,18 @@ class ReconciliationHarness:
         )
         run.status = RunStatus.failed
         run.stage_reports['_error'] = failure
-        # Filed first: a failing or cancelled bookkeeping write below must not lose it (esc-5545-1).
-        self._escalate(
-            'recon_failure', run_id,
-            f'Stage {current_stage_name} failed: {exc}',
-        )
-        await self._end_run_unless_completed(
-            run, project_id, current_stage_name,
-            lambda: self._journal_failed_and_restore_drained(run_id, project_id),
-        )
+        # Filed first, so a failing or cancelled bookkeeping write cannot lose it,
+        # and the bookkeeping still runs when a cancellation lands at the filing (esc-5545-1).
+        try:
+            await self._escalate_off_loop(
+                'recon_failure', run_id,
+                f'Stage {current_stage_name} failed: {exc}',
+            )
+        finally:
+            await self._end_run_unless_completed(
+                run, project_id, current_stage_name,
+                lambda: self._journal_failed_and_restore_drained(run_id, project_id),
+            )
 
     async def _journal_failed_and_restore_drained(self, run_id: str, project_id: str) -> None:
         """The ending the failed arms share: journal *run_id* failed, then
@@ -4296,8 +4388,10 @@ class ReconciliationHarness:
         :meth:`run_full_cycle` and :meth:`_run_remediation_pass`, called after
         :meth:`_flush_cycle_summaries` so the persisted copy carries its markers.
 
-        The GC runs even when a second cancellation lands mid-write, and that
-        cancellation still propagates
+        The GC runs on its own thread through ``run_to_completion_in_thread``,
+        so the loop stays free, and a cancellation landing during the GC waits
+        for it, then propagates. It runs even when a second cancellation lands
+        mid-write, and that cancellation still propagates
         (``tests/test_harness.py::test_run_full_cycle_finally_gcs_config_dir_despite_a_second_cancellation``).
         A GC failure is logged, never raised.
         """
@@ -4311,7 +4405,8 @@ class ReconciliationHarness:
             await asyncio.shield(stage_reports_write)
         finally:
             try:
-                gc_run_config_dir(
+                await run_to_completion_in_thread(
+                    gc_run_config_dir,
                     self.journal.data_dir, run.id,
                     archive_root=recon_archive_root(self.config),
                 )
@@ -5084,7 +5179,7 @@ class ReconciliationHarness:
                         f'and recent memory deletions'
                     )
                     storm_detail = f'project={project_id} parent_run={parent_run_id}'
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_remediation_phantom_citation_storm',
                         parent_run_id,
                         storm_summary,
@@ -5121,7 +5216,7 @@ class ReconciliationHarness:
                         f'without a follow-up cite_* call)'
                     )
                     storm_detail = f'project={project_id} parent_run={parent_run_id}'
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_remediation_placeholder_storm',
                         parent_run_id,
                         storm_summary,
@@ -5261,7 +5356,7 @@ class ReconciliationHarness:
             )
         except Exception as e:
             logger.error(f'Remediation check failed for run {parent_run_id}: {e}')
-            self._escalate(
+            await self._escalate_off_loop(
                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                 parent_run_id,
                 f'Remediation orchestration failed: {e}',
@@ -5348,7 +5443,7 @@ class ReconciliationHarness:
             #
             # Task 2964: `_tasks_snapshot_at` is the instant the per-task snapshot
             # below (task_by_id, and therefore every heartbeat_at it carries) was
-            # read. It is threaded into corroboration_for_task ONLY to age-check
+            # read. It is threaded into corroboration_verdict ONLY to age-check
             # that snapshot's own heartbeat_at against DEFAULT_CLAIMANT_HEARTBEAT_TTL, so it
             # must be the snapshot's clock, not the clock at the moment the gate
             # runs: the gate fires AFTER the focused S1→S2→S3 stages, i.e. after
@@ -5550,6 +5645,9 @@ class ReconciliationHarness:
             reports = []
             for stage in stages:
                 current_stage_name = stage.stage_id.value
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=run_id,
+                )
 
                 # Task 4186 — pre-Stage-3 cycle_summary flush, the very same
                 # call run_full_cycle makes (see the long WHY comment there);
@@ -5668,37 +5766,11 @@ class ReconciliationHarness:
                 # renderer's identical hoist (render_live_workflow_section in
                 # reconciliation/live_workflow_section.py) is safe at the top of
                 # its call only because its read-to-use gap is microseconds; this
-                # one's is not, so the read moves to the use.
-                #
-                # Both are constant for this project_root over the gate loop below.
-                # A read that raises leaves its signal unable to fire, so a False
-                # corroboration computed without it is not a confirmed one:
-                # `_corroboration_inputs_failed` makes `_task_liveness` report such
-                # a negative as UNKNOWN. read_scheduler_state already returns
-                # SchedulerStateSnapshot.empty() for an absent/invalid file;
-                # orchestrator_started_at returns None for an absent or
-                # unparseable lock.
-                _corroboration_inputs_failed = False
-                try:
-                    _sched_state: SchedulerStateSnapshot | None = read_scheduler_state(
-                        Path(project_root)
-                    )
-                except Exception:
-                    logger.warning(
-                        'read_scheduler_state failed for %s; negative liveness '
-                        'verdicts this pass are unknown', project_root, exc_info=True,
-                    )
-                    _sched_state = None
-                    _corroboration_inputs_failed = True
-                try:
-                    _orch_started: datetime | None = orchestrator_started_at(project_root)
-                except Exception:
-                    logger.warning(
-                        'orchestrator_started_at failed for %s; negative liveness '
-                        'verdicts this pass are unknown', project_root, exc_info=True,
-                    )
-                    _orch_started = None
-                    _corroboration_inputs_failed = True
+                # one's is not, so the read moves to the use. It is file I/O, so
+                # it runs off the event loop like the renderer's and Gate 2's.
+                _corroboration_inputs = await asyncio.to_thread(
+                    read_corroboration_inputs, project_root,
+                )
 
                 # Task 3778: hoist the whole-repo `git worktree list --porcelain`
                 # out of the cited-task fan-out below, the same way
@@ -5723,48 +5795,26 @@ class ReconciliationHarness:
                     Shared (task 4821) by the cited-task gate and the
                     routed-target gate below, so both ask the same question of
                     the same pass-local, loop-constant inputs (`task_by_id`,
-                    `_tasks_snapshot_at`, `_sched_state`, `_orch_started`,
+                    `_tasks_snapshot_at`, `_corroboration_inputs`,
                     `_index_kwargs`).
 
                     LIVE suppresses an escalation here, so a probe that could
-                    not run must never answer LIVE (task 5370). A corroboration
-                    error reaches the detector as corroborated=False, which
-                    demands genuine per-task evidence; a negative verdict that
-                    rests on a failed corroboration or failed inputs is UNKNOWN,
-                    and so is a detector error.
+                    not run must never answer LIVE (task 5370): see
+                    live_workflow_detector.py::corroboration_verdict.
                     """
                     _task = task_by_id.get(tid)
                     _metadata = _task.get('metadata') if _task else None
                     _status = _task.get('status') if _task else None
-                    # In-progress-only, mirroring the renderer's
-                    # `task.get('status') == 'in-progress'` guard so all
-                    # three consumers gate corroboration identically.
-                    corroborated: bool | None = None
-                    corroboration_known = True
-                    if _status == 'in-progress' and _task is not None:
-                        try:
-                            corroborated = corroboration_for_task(
-                                _task, tid,
-                                # The snapshot's own clock, NOT now() — see
-                                # the _tasks_snapshot_at comment above: the
-                                # heartbeat being aged came from that same
-                                # read, and the 10-minute TTL is comparable
-                                # to a remediation pass.
-                                now=_tasks_snapshot_at,
-                                scheduler_state=_sched_state,
-                                orchestrator_started_at=_orch_started,
-                            )
-                            corroboration_known = (
-                                corroborated or not _corroboration_inputs_failed
-                            )
-                        except Exception:
-                            logger.warning(
-                                'corroboration_for_task failed for task %s; '
-                                'requiring per-task evidence of liveness',
-                                tid, exc_info=True,
-                            )
-                            corroborated = False
-                            corroboration_known = False
+                    verdict = corroboration_verdict(
+                        _task, tid,
+                        status=_status,
+                        # The snapshot's own clock, NOT now() — see the
+                        # _tasks_snapshot_at comment above: the heartbeat
+                        # being aged came from that same read, and the
+                        # 10-minute TTL is comparable to a remediation pass.
+                        now=_tasks_snapshot_at,
+                        inputs=_corroboration_inputs,
+                    )
                     try:
                         # Awaited (task 3778): the detector's three git
                         # probes are async now, so this gate no longer
@@ -5781,15 +5831,12 @@ class ReconciliationHarness:
                             # pure gate). is_pure_gate_metadata's own
                             # non-Mapping -> False contract is the guard,
                             # so an absent or malformed blob degrades
-                            # toward live with no extra check here. This
-                            # completes the input parity: this consumer,
-                            # recon_write_policy Gate 2 and
-                            # render_live_workflow_section now all pass
-                            # the identical status/task_kind/pure_gate/
-                            # corroborated tuple — the invariant task 2964
-                            # exists to establish.
+                            # toward live with no extra check here.
                             pure_gate=is_pure_gate_metadata(_metadata),
-                            corroborated=corroborated,
+                            corroborated=verdict.detector_input(live_is_protective=False),
+                            max_worktree_age_hours=(
+                                self.config.live_workflow_max_worktree_age_hours
+                            ),
                         )
                     except Exception:
                         logger.warning(
@@ -5799,10 +5846,12 @@ class ReconciliationHarness:
                         return TaskLiveness.UNKNOWN
                     if live:
                         return TaskLiveness.LIVE
-                    return TaskLiveness.NOT_LIVE if corroboration_known else TaskLiveness.UNKNOWN
+                    if verdict is Corroboration.UNKNOWN:
+                        return TaskLiveness.UNKNOWN
+                    return TaskLiveness.NOT_LIVE
 
                 # Task 5550: liveness is loop-constant per task id here, like
-                # `_sched_state` above, so each id's git probes run once per pass.
+                # `_corroboration_inputs` above, so each id's git probes run once per pass.
                 _liveness_by_task: dict[str, TaskLiveness] = {}
 
                 async def _task_liveness_memoised(tid: str) -> TaskLiveness:
@@ -5902,7 +5951,7 @@ class ReconciliationHarness:
                                         'task_ids': sorted(liveness_unknown),
                                     },
                                 )
-                            self._escalate(
+                            await self._escalate_off_loop(
                                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                                 run_id,
                                 f'Persistently unresolved after remediation '
@@ -6049,7 +6098,8 @@ class ReconciliationHarness:
                                 routed_liveness = await _task_liveness_memoised(
                                     routed_task_id
                                 )
-                                self._file_finding_task_escalation(
+                                await asyncio.to_thread(
+                                    self._file_finding_task_escalation,
                                     project_id, run_id, finding, persistence,
                                     task_id=routed_task_id,
                                     liveness_unknown=(
@@ -6122,7 +6172,7 @@ class ReconciliationHarness:
                 )
             # Do NOT re-raise — parent run already completed
             # Do NOT restore events — there are none
-            self._escalate(
+            await self._escalate_off_loop(
                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                 run_id,
                 f'Remediation pass failed at {current_stage_name}: {e}',
@@ -6148,6 +6198,12 @@ class ReconciliationHarness:
             await self._flush_cycle_summaries(
                 run, run_id, project_id, current_stage_name, run.started_at,
             )
+            # Hand the parent's entry back before the GC deletes this run's
+            # transcripts, so the cycle's tail ages from this pass's end.
+            if current_stage_name is not None:
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=parent_run_id,
+                )
             await self._persist_stage_reports_then_gc_config_dir(run)
 
 
@@ -6220,6 +6276,7 @@ class BacklogIterator:
             taskmaster=self.harness.taskmaster,
             config=self.config,
             project_root=scope.project_root,
+            known_projects=self.harness.known_projects,
         )
 
         async with self._iteration_deadline(self.config.cycle_timeout_seconds):
@@ -6317,7 +6374,7 @@ class BacklogIterator:
                     )
                 except Exception as e:
                     logger.error(f'Backlog chunk {chunk_num} failed: {e}')
-                    self.harness._escalate(
+                    await self.harness._escalate_off_loop(
                         'recon_backlog_overflow', chunk_id,
                         f'Backlog chunk {chunk_num} failed, stopping iteration: {e}',
                     )

@@ -17,14 +17,10 @@ from typing import Any
 import pytest
 from _distinct_git_repo import init_distinct_git_repo
 from _fm_helpers import load_script_module
-from shared.project_layout import tasks_db
-from shared.task_store_schema import TASK_STORE_DDL
-from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.falkor_read_only import RO_COMMAND
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT_PATH = (
     Path(__file__).parent.parent / 'scripts' / 'audit_unverified_completion_claims.py'
@@ -60,8 +56,13 @@ ESC_3085_1_INSTANCE_2 = (
     "dark_factory's task tree as ticket tkt_0RRRC5AASJ9Z630VP4PCN9H376"
 )
 
-#: esc-3085-1 instance (1): an applied-work claim about a still-open task.
+#: esc-3085-1 instance (1): an applied-work claim about a still-open task. A
+#: claim about a task is no longer judged (task 12460), so a record carrying
+#: only this is dropped.
 ESC_3085_1_INSTANCE_1 = "task 5422's de-flake fix has been applied"
+
+#: An applied-work claim naming a commit: judged, and resolved in the record's project.
+COMMIT_CLAIM = 'the de-flake fix landed in commit 23f1c27ddf'
 
 
 def _record(
@@ -199,15 +200,8 @@ class TestScanRecords:
         assert claims[0].subject == 'ticket'
         assert claims[0].ref == 'tkt_0RRRC5AASJ9Z630VP4PCN9H376'
 
-    def test_esc_3085_1_instance_1_yields_the_task_claim(self) -> None:
-        scanned = self._scan([_record(text=ESC_3085_1_INSTANCE_1)])
-        assert len(scanned) == 1
-        claims = scanned[0].claims
-        assert len(claims) == 1
-        assert claims[0].kind == 'applied_work'
-        assert claims[0].subject == 'task'
-        assert claims[0].ref == '5422'
-        assert claims[0].project_id == 'reify'
+    def test_a_record_whose_only_claim_is_about_a_task_is_dropped(self) -> None:
+        assert self._scan([_record(text=ESC_3085_1_INSTANCE_1)]) == []
 
     def test_negated_claim_yields_nothing(self) -> None:
         """Proves the imported strippers are LIVE, not re-derived."""
@@ -218,9 +212,9 @@ class TestScanRecords:
 
     def test_out_of_scope_category_is_excluded(self) -> None:
         scanned = self._scan([
-            _record(uuid='ep-a', text=ESC_3085_1_INSTANCE_1,
+            _record(uuid='ep-a', text=COMMIT_CLAIM,
                     category='entities_and_relations'),
-            _record(uuid='ep-b', text=ESC_3085_1_INSTANCE_1, category=None),
+            _record(uuid='ep-b', text=COMMIT_CLAIM, category=None),
         ])
         assert scanned == []
 
@@ -228,21 +222,21 @@ class TestScanRecords:
         scanned = self._scan([
             _record(uuid='ep-a', text='an ordinary observation about the tree'),
             _record(uuid='ep-b', text=''),
-            _record(uuid='ep-c', text=ESC_3085_1_INSTANCE_1),
+            _record(uuid='ep-c', text=COMMIT_CLAIM),
         ])
         assert [s.record.uuid for s in scanned] == ['ep-c']
 
     def test_output_order_is_deterministic(self) -> None:
         """Sorted by (category, created_at, uuid) — never dict iteration order."""
         records = [
-            _record(uuid='ep-z', text=ESC_3085_1_INSTANCE_1,
+            _record(uuid='ep-z', text=COMMIT_CLAIM,
                     category='temporal_facts', created_at='2026-07-27T00:00:00Z'),
-            _record(uuid='ep-a', text=ESC_3085_1_INSTANCE_1,
+            _record(uuid='ep-a', text=COMMIT_CLAIM,
                     category='temporal_facts', created_at='2026-07-26T00:00:00Z'),
-            _record(uuid='ep-m', text=ESC_3085_1_INSTANCE_1,
+            _record(uuid='ep-m', text=COMMIT_CLAIM,
                     category='decisions_and_rationale',
                     created_at='2026-07-28T00:00:00Z'),
-            _record(uuid='ep-b', text=ESC_3085_1_INSTANCE_1,
+            _record(uuid='ep-b', text=COMMIT_CLAIM,
                     category='temporal_facts', created_at='2026-07-26T00:00:00Z'),
         ]
         expected = ['ep-m', 'ep-a', 'ep-b', 'ep-z']
@@ -251,7 +245,7 @@ class TestScanRecords:
 
     def test_record_project_id_overrides_the_default(self) -> None:
         scanned = self._scan(
-            [_record(text=ESC_3085_1_INSTANCE_1, project_id='dark_factory')]
+            [_record(text=COMMIT_CLAIM, project_id='dark_factory')]
         )
         assert scanned[0].claims[0].project_id == 'dark_factory'
 
@@ -267,7 +261,6 @@ class TestAdjudicate:
         self,
         text: str,
         *,
-        task_status: object = None,
         ticket: object = None,
         commit: object = None,
         category: str = 'temporal_facts',
@@ -282,7 +275,6 @@ class TestAdjudicate:
         )
         return adjudicate(
             scanned,
-            task_status_probe=lambda ref, project_id: task_status,
             ticket_probe=lambda ref: ticket,
             commit_probe=lambda ref, project_id: commit,
         )
@@ -321,36 +313,6 @@ class TestAdjudicate:
             ticket={'project_id': 'dark_factory', 'status': 'open'},
         )
         assert findings == []
-
-    def test_terminal_task_status_verifies_and_is_dropped(self) -> None:
-        """Verified claims never appear — the report is a report of problems."""
-        assert self._adjudicate(ESC_3085_1_INSTANCE_1, task_status='done') == []
-
-    def test_filing_claim_about_an_open_task_is_not_a_finding(self) -> None:
-        """Filing asserts existence, so a pending task verifies it (sweep Class A)."""
-        assert self._adjudicate(
-            'the regression was refiled as task 4263', task_status='pending',
-        ) == []
-
-    def test_open_task_status_is_a_mismatch(self) -> None:
-        findings = self._adjudicate(ESC_3085_1_INSTANCE_1, task_status='in-progress')
-        assert len(findings) == 1
-        assert findings[0].status == 'mismatch'
-        assert findings[0].observed == 'in-progress'
-
-    def test_unresolvable_task_status_is_unverifiable(self) -> None:
-        findings = self._adjudicate(ESC_3085_1_INSTANCE_1, task_status=None)
-        assert len(findings) == 1
-        assert findings[0].status == 'unverifiable'
-
-    def test_unknown_task_status_is_unverifiable_not_mismatch(self) -> None:
-        """'unknown' is get_statuses' NULL sentinel, not a live status.
-
-        It cannot contradict the claim, but it cannot confirm it either.
-        """
-        findings = self._adjudicate(ESC_3085_1_INSTANCE_1, task_status='unknown')
-        assert len(findings) == 1
-        assert findings[0].status == 'unverifiable'
 
     def test_absent_commit_is_a_mismatch_unresolvable_is_not(self) -> None:
         text = 'task 3142 has landed in commit 23f1c27ddf'
@@ -401,7 +363,7 @@ class TestAdjudicate:
             [
                 _record(uuid='ep-unver', text=ESC_3085_1_INSTANCE_2,
                         category='decisions_and_rationale'),
-                _record(uuid='ep-mism', text=ESC_3085_1_INSTANCE_1,
+                _record(uuid='ep-mism', text=COMMIT_CLAIM,
                         category='temporal_facts'),
             ],
             default_project_id='reify',
@@ -410,9 +372,8 @@ class TestAdjudicate:
         )
         findings = adjudicate(
             scanned,
-            task_status_probe=lambda ref, project_id: 'in-progress',
             ticket_probe=lambda ref: UNRESOLVABLE,
-            commit_probe=lambda ref, project_id: None,
+            commit_probe=lambda ref, project_id: False,
         )
         assert [f.status for f in findings] == ['mismatch', 'unverifiable']
 
@@ -1040,12 +1001,10 @@ def _args(**overrides: object) -> object:
 
 
 def _probes(
-    task_status: object = None,
     ticket: object = None,
     commit: object = None,
 ) -> object:
     return Probes(
-        task_status_probe=lambda ref, project_id: task_status,
         ticket_probe=lambda ref: ticket,
         commit_probe=lambda ref, project_id: commit,
     )
@@ -1198,13 +1157,12 @@ class TestRunEndToEnd:
     ) -> None:
         reader = _FakeReader([
             _record(uuid='ep-1', text=ESC_3085_1_INSTANCE_2),
-            _record(uuid='ep-2', text=ESC_3085_1_INSTANCE_1),
+            _record(uuid='ep-2', text=COMMIT_CLAIM),
         ])
         _code, report, _ = await self._run_capture(
             capsys,
             reader,
             Probes(
-                task_status_probe=lambda ref, project_id: None,
                 ticket_probe=lambda ref: None,
                 commit_probe=lambda ref, project_id: None,
             ),
@@ -1254,7 +1212,7 @@ class TestDerivedEdgeLookupKeying:
             [
                 _record(
                     uuid=episode,
-                    text=ESC_3085_1_INSTANCE_1,
+                    text=ESC_3085_1_INSTANCE_2,
                     project_id='know_live',
                     graph_name='dark_factory',
                 )
@@ -1262,7 +1220,7 @@ class TestDerivedEdgeLookupKeying:
             edges={episode: (edge,)},
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert reader.edge_lookups == [episode]
         assert report is not None
@@ -1277,14 +1235,14 @@ class TestDerivedEdgeLookupKeying:
             [
                 _record(
                     uuid='ep-1',
-                    text=ESC_3085_1_INSTANCE_1,
+                    text=ESC_3085_1_INSTANCE_2,
                     project_id='know_live',
                     graph_name='dark_factory',
                 )
             ],
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert report is not None
         finding = report['findings'][0]
@@ -1311,7 +1269,7 @@ class TestDerivedEdgeLookupKeying:
             [
                 _record(
                     uuid='ep-orphan',
-                    text=ESC_3085_1_INSTANCE_1,
+                    text=ESC_3085_1_INSTANCE_2,
                     project_id='reify',
                     graph_name='reify',  # not among --project
                 )
@@ -1319,7 +1277,7 @@ class TestDerivedEdgeLookupKeying:
             edges={'ep-orphan': ('edge-in-dark-factory',)},
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert report is not None
         finding = report['findings'][0]
@@ -1336,12 +1294,12 @@ class TestDerivedEdgeLookupKeying:
     ) -> None:
         """A query that blew up is also not a measured zero."""
         reader = _ExplodingEdgeReader(
-            [_record(uuid='ep-1', text=ESC_3085_1_INSTANCE_1,
+            [_record(uuid='ep-1', text=ESC_3085_1_INSTANCE_2,
                      project_id='know_live', graph_name='dark_factory')]
         )
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             _code, report = await self._run_capture(
-                capsys, reader, _probes(task_status='in-progress')
+                capsys, reader, _probes(ticket=None)
             )
         assert report is not None
         finding = report['findings'][0]
@@ -1354,12 +1312,12 @@ class TestDerivedEdgeLookupKeying:
     ) -> None:
         """The two cases must stay distinguishable in the artifact."""
         reader = _FakeReader(
-            [_record(uuid='ep-1', text=ESC_3085_1_INSTANCE_1,
+            [_record(uuid='ep-1', text=ESC_3085_1_INSTANCE_2,
                      project_id='know_live', graph_name='dark_factory')],
             edges={},  # the reader answers, with nothing
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert report is not None
         finding = report['findings'][0]
@@ -1384,7 +1342,7 @@ class TestDerivedEdgeLookupKeying:
             [
                 _record(
                     uuid=episode,
-                    text=ESC_3085_1_INSTANCE_1,
+                    text=ESC_3085_1_INSTANCE_2,
                     project_id='dark_factory',
                     graph_name='reify',
                 )
@@ -1397,7 +1355,7 @@ class TestDerivedEdgeLookupKeying:
         code = await _run(
             _args(project=['reify', 'dark_factory']),
             reader_factory=lambda project: readers[project],
-            probes=_probes(task_status='in-progress'),
+            probes=_probes(ticket=None),
         )
         out = capsys.readouterr().out
         report = json.loads(out)
@@ -1439,7 +1397,7 @@ class TestDerivedEdgeLookupKeying:
             [
                 _record(
                     uuid=episode,
-                    text=ESC_3085_1_INSTANCE_1,
+                    text=ESC_3085_1_INSTANCE_2,
                     project_id='know_live',  # NOT among --project
                     graph_name='reify',
                 )
@@ -1452,7 +1410,7 @@ class TestDerivedEdgeLookupKeying:
         code = await _run(
             _args(project=['reify', 'dark_factory']),
             reader_factory=lambda project: readers[project],
-            probes=_probes(task_status='in-progress'),
+            probes=_probes(ticket=None),
         )
         report = json.loads(capsys.readouterr().out)
         assert code == 0
@@ -1482,7 +1440,7 @@ class TestDerivedEdgeLookupKeying:
             [
                 _record(
                     uuid=episode,
-                    text=ESC_3085_1_INSTANCE_1,
+                    text=ESC_3085_1_INSTANCE_2,
                     project_id='dark_factory',
                     graph_name='reify',
                 )
@@ -1502,7 +1460,7 @@ class TestDerivedEdgeLookupKeying:
         code = await _run(
             _args(project=['reify', 'dark_factory', 'know_live']),
             reader_factory=lambda project: readers[project],
-            probes=_probes(task_status='in-progress'),
+            probes=_probes(ticket=None),
         )
         report = json.loads(capsys.readouterr().out)
         assert code == 0
@@ -1530,11 +1488,11 @@ class TestDerivedEdgeLookupKeying:
         which is the precise fail-soft the null state exists to prevent.
         """
         reader = _ExplodingEdgeReader(
-            [_record(uuid='ep-1', text=ESC_3085_1_INSTANCE_1,
+            [_record(uuid='ep-1', text=ESC_3085_1_INSTANCE_2,
                      project_id='know_live', graph_name='dark_factory')]
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert report is not None
         finding = report['findings'][0]
@@ -1558,7 +1516,7 @@ class TestDerivedEdgeLookupKeying:
             [
                 _record(
                     uuid=episode,
-                    text=ESC_3085_1_INSTANCE_1,
+                    text=ESC_3085_1_INSTANCE_2,
                     project_id='reify',
                     graph_name='reify',
                 )
@@ -1572,7 +1530,7 @@ class TestDerivedEdgeLookupKeying:
         code = await _run(
             _args(project=['reify', 'dark_factory']),
             reader_factory=lambda project: readers[project],
-            probes=_probes(task_status='in-progress'),
+            probes=_probes(ticket=None),
         )
         report = json.loads(capsys.readouterr().out)
         assert code == 0
@@ -1596,12 +1554,12 @@ class TestDerivedEdgeLookupKeying:
         than as a measured zero — the same discipline as ``truncated_by``.
         """
         reader = _FakeReader(
-            [_record(uuid='ep-1', text=ESC_3085_1_INSTANCE_1,
+            [_record(uuid='ep-1', text=ESC_3085_1_INSTANCE_2,
                      project_id='dark_factory', graph_name='dark_factory')],
             edges={'ep-1': ('edge-1',)},
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert report is not None
         finding = report['findings'][0]
@@ -1622,7 +1580,7 @@ class TestDerivedEdgeLookupKeying:
             [
                 _record(
                     uuid='ep-1',
-                    text=ESC_3085_1_INSTANCE_1,
+                    text=ESC_3085_1_INSTANCE_2,
                     project_id='know_live',
                     graph_name='dark_factory',
                 )
@@ -1630,7 +1588,7 @@ class TestDerivedEdgeLookupKeying:
             edges={'ep-1': ('edge-1',)},
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert report is not None
         finding = report['findings'][0]
@@ -1642,13 +1600,13 @@ class TestDerivedEdgeLookupKeying:
         """Batched: the graph is scanned once however many episodes flagged."""
         reader = _FakeReader(
             [
-                _record(uuid=f'ep-{i}', text=ESC_3085_1_INSTANCE_1,
+                _record(uuid=f'ep-{i}', text=ESC_3085_1_INSTANCE_2,
                         project_id='dark_factory', graph_name='dark_factory')
                 for i in range(4)
             ],
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert report is not None
         assert report['summary']['mismatch'] == 4
@@ -1664,14 +1622,14 @@ class TestDerivedEdgeLookupKeying:
         # the real degradation: the scan RAISES, so no graph answers.
         reader = _ExplodingEdgeReader(
             [
-                _record(uuid='ep-a', text=ESC_3085_1_INSTANCE_1,
+                _record(uuid='ep-a', text=ESC_3085_1_INSTANCE_2,
                         project_id='know_live', graph_name='dark_factory'),
-                _record(uuid='ep-b', text=ESC_3085_1_INSTANCE_1,
+                _record(uuid='ep-b', text=ESC_3085_1_INSTANCE_2,
                         project_id='reify', graph_name='dark_factory'),
             ],
         )
         _code, report = await self._run_capture(
-            capsys, reader, _probes(task_status='in-progress')
+            capsys, reader, _probes(ticket=None)
         )
         assert report is not None
         assert report['summary']['edges_unqueried'] == 2
@@ -1680,7 +1638,7 @@ class TestDerivedEdgeLookupKeying:
 
 @pytest.mark.asyncio
 class TestProbeBuilders:
-    """The three probe builders, tested DIRECTLY against real stores.
+    """The two probe builders, tested DIRECTLY against real stores.
 
     Every other test in this file injects a hand-written probe, so the builders
     themselves were unexercised: someone "simplifying" ``_build_ticket_probe``
@@ -1702,6 +1660,10 @@ class TestProbeBuilders:
         assert probe('tkt_OTHER') is UNRESOLVABLE
         # TicketStore.initialize() would have mkdir'd and CREATE TABLE'd here.
         assert not db_path.exists()
+
+    async def test_ticket_probe_without_a_db_path_is_unresolvable(self) -> None:
+        probe = await _mod._build_ticket_probe(None, ['tkt_ANY'])
+        assert probe('tkt_ANY') is UNRESOLVABLE
 
     async def test_ticket_probe_unopenable_db_is_unresolvable(self, tmp_path) -> None:
         """A corrupt/foreign file is an unreadable registry, not a fabrication."""
@@ -1741,89 +1703,6 @@ class TestProbeBuilders:
         # Never asked about: unresolvable, not an accusation.
         assert probe('tkt_NEVER_REQUESTED') is UNRESOLVABLE
 
-    async def test_task_status_probe_unregistered_project_is_unresolvable(
-        self, caplog
-    ) -> None:
-        """The path that produced the shipped report's know_live unverifiables."""
-        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
-            probe = await _mod._build_task_status_probe({}, {'know_live': {'5422'}})
-        assert probe('5422', 'know_live') is None
-        assert 'know_live' in caplog.text
-
-    async def test_task_status_probe_reads_the_real_schema(self, tmp_path) -> None:
-        """Statuses come back per (project, id), scoped to the master tag.
-
-        The fixture database is created from
-        ``shared.task_store_schema.TASK_STORE_DDL``, the DDL the backend creates
-        every store with, so this test fails if the read's SQL ever drifts from
-        the schema the backend writes — the silent-all-unverifiable regression.
-        """
-        import sqlite3
-
-        root = tmp_path / 'proj'
-        db_path = tasks_db(root)
-        db_path.parent.mkdir(parents=True)
-        conn = sqlite3.connect(db_path)
-        conn.executescript(TASK_STORE_DDL)
-        conn.executemany(
-            'INSERT INTO tasks (tag, id, title, status, updated_at) '
-            'VALUES (?, ?, ?, ?, ?)',
-            [
-                ('master', 5422, 'a task', 'in-progress', '2026-07-26T00:00:00Z'),
-                ('master', 5638, 'another', 'done', '2026-07-26T00:00:00Z'),
-                ('other-tag', 5999, 'off-tag', 'done', '2026-07-26T00:00:00Z'),
-            ],
-        )
-        conn.commit()
-        conn.close()
-
-        probe = await _mod._build_task_status_probe(
-            {'reify': str(root)}, {'reify': {'5422', '5638', '5999', '4040'}}
-        )
-        assert probe('5422', 'reify') == 'in-progress'
-        assert probe('5638', 'reify') == 'done'
-        assert probe('5999', 'reify') is None  # another tag is not this tree
-        assert probe('4040', 'reify') is None  # no such task -> unresolvable
-        assert probe('5422', 'dark_factory') is None  # wrong project's tree
-
-    async def test_task_status_probe_stub_store_logs_the_refusal(
-        self, tmp_path, caplog
-    ) -> None:
-        """The 0-byte decoy is logged as connect_ro's EMPTY_STUB refusal, not as
-        `no such table: tasks`, and the claim stays UNVERIFIABLE."""
-        root = tmp_path / 'proj'
-        db_path = tasks_db(root)
-        db_path.parent.mkdir(parents=True)
-        db_path.write_bytes(b'')
-
-        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
-            probe = await _mod._build_task_status_probe(
-                {'reify': str(root)}, {'reify': {'5422'}}
-            )
-
-        assert probe('5422', 'reify') is None
-        logged = [r.exc_info[1] for r in caplog.records if r.exc_info]
-        assert len(logged) == 1
-        assert isinstance(logged[0], TaskDbUnreadable)
-        assert logged[0].reason is TaskDbProblem.EMPTY_STUB
-
-    async def test_task_status_probe_missing_db_creates_nothing(
-        self, tmp_path
-    ) -> None:
-        """SqliteTaskBackend would mkdir the parents and apply the schema here.
-
-        A sweep must never bring a .taskmaster tree into existence in a
-        checkout that has none, so the absence of the directory afterwards is
-        the assertion that matters.
-        """
-        root = tmp_path / 'empty-checkout'
-        root.mkdir()
-        probe = await _mod._build_task_status_probe(
-            {'reify': str(root)}, {'reify': {'5422'}}
-        )
-        assert probe('5422', 'reify') is None
-        assert not (root / '.taskmaster').exists()
-
     async def test_commit_probe_unregistered_project_is_unresolvable(self) -> None:
         """Searching the WRONG repo would be a false 'no such commit'."""
         probe = _mod._build_commit_probe({})
@@ -1855,3 +1734,21 @@ class TestProbeBuilders:
             {'reify': str(reify_root), 'dark_factory': str(df_root)}
         )
         assert probe(df_sha, 'reify') is True
+
+
+class TestDefaultTicketDbPath:
+    @pytest.mark.defect('explore:20261202T072310:4')
+    def test_failing_config_load_resolves_no_ticket_db_path(self, tmp_path) -> None:
+        bad = tmp_path / 'bad.yaml'
+        bad.write_text('reconciliation:\n  data_dir: [1, 2]\n')
+        assert _mod._default_ticket_db_path(str(bad)) is None
+
+    def test_loaded_config_resolves_ticket_db_via_resolve_data_dir(
+        self, tmp_path
+    ) -> None:
+        cfg = tmp_path / 'config.yaml'
+        cfg.write_text(f'reconciliation:\n  data_dir: {tmp_path / "recon"}\n')
+        assert (
+            _mod._default_ticket_db_path(str(cfg))
+            == tmp_path / 'recon' / 'tickets.db'
+        )

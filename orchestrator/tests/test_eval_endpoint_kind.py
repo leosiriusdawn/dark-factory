@@ -9,12 +9,13 @@ reliable about where the model runs.
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from _campaign_gate_helpers import eval_base_config
 from _eval_workflow_cell import executor_task, stub_workflow_cell
+from _terminal_report_doubles import ended
+from shared.vllm_bridge_route import bridge_upstream
 
 from orchestrator.evals import configs, runner
 from orchestrator.evals.configs import (
@@ -94,7 +95,7 @@ def test_vendor_endpoint_bundles_and_vendor_harness_arms_are_vendor_cloud():
         *zcode_candidates(),
         *(c for c in codex_pi_candidates() if c.backend == 'codex'),
     ]
-    assert len([c for c in vendor if c.backend == 'codex']) == 3
+    assert len([c for c in vendor if c.backend == 'codex']) == 2
     assert len([c for c in vendor if c.backend == 'mimo']) == 2
     assert len([c for c in vendor if c.backend == 'zcode']) == 1
     for cfg in vendor:
@@ -119,6 +120,19 @@ def test_a_bare_config_defaults_to_native_anthropic():
     assert EvalConfig('x', 'claude', 'opus', 'high').endpoint_kind is EndpointKind.NATIVE_ANTHROPIC
 
 
+def test_a_claude_config_bypasses_the_vllm_bridge_exactly_when_a_vendor_serves_it():
+    claude_configs = [
+        c for c in [*_every_registered_config(), *VLLM_EVAL_CONFIGS] if c.backend == 'claude'
+    ]
+    for cfg in claude_configs:
+        # vLLM configs gain their URL only at run time (`orchestrator eval --vllm-url`).
+        env = {**cfg.env_overrides, 'ANTHROPIC_BASE_URL': 'http://vllm:8000'}
+        bypasses = bridge_upstream(env) is None
+        assert bypasses == (cfg.endpoint_kind is EndpointKind.VENDOR_CLOUD), cfg.name
+    kinds = {c.endpoint_kind for c in claude_configs}
+    assert {EndpointKind.VENDOR_CLOUD, EndpointKind.SELF_HOSTED_VLLM} <= kinds
+
+
 _TASK_PATH = Path('/fake/task.json')
 
 
@@ -132,7 +146,7 @@ def _stub_done_cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workflow = MagicMock()
 
     async def run():
-        return SimpleNamespace(outcome=WorkflowOutcome.DONE)
+        return ended(WorkflowOutcome.DONE)
 
     workflow.run = run
     stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow)

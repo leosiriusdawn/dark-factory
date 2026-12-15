@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily timer for the overtaken-claim adjudicator (task 12466)
+
+[Timer]
+# 02:45 on the OPERATIONS.md nightly ladder, after the 02:15 link-heal sweep
+# and the 02:30 transcript-secret sweep. A claim is judged once per input, so
+# a run missed while the host slept is caught up by the next one.
+OnCalendar=*-*-* 02:45:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

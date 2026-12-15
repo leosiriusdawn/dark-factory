@@ -42,6 +42,15 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "describe-config-key": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] PATH"
+  },
   "eval": {
     "options": [
       [
@@ -297,6 +306,39 @@
     ],
     "usage": "[OPTIONS] COMMAND [ARGS]..."
   },
+  "eval-shadow landed-tests": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
+      ],
+      [
+        "--limit-tasks INTEGER RANGE",
+        "Check only the first N landed tasks, in landing order (default: every landed task).  [x>=1]"
+      ],
+      [
+        "--control TEXT",
+        "The arm every other arm is set against (default: shadow_eval.consequence_implementer)."
+      ],
+      [
+        "--force",
+        "Re-check arms that already have a complete record."
+      ],
+      [
+        "--report-only",
+        "Report the stored records without running the check."
+      ],
+      [
+        "--json",
+        "Emit the report as JSON."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "eval-shadow report": {
     "options": [
       [
@@ -304,7 +346,7 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
       ],
       [
-        "--shape [implementer|architect|architect-consequence|end-to-end]",
+        "--shape [implementer|architect|architect-consequence|end-to-end|steward]",
         "Cell shape to report.  [default: implementer]"
       ],
       [
@@ -335,8 +377,51 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "flake-ledger-accept": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--ruling TEXT",
+        "The human won't-fix ruling this cites: who ruled, when, and the item, for example \"Leo 2026-11-28, item 731\".  [required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] TEST_ID"
+  },
   "gate-identity": {
     "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "merge-test-schedule": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "merge-test-schedule plan": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--tip TEXT",
+        "The commit to plan, as one request on its merge-base with main.  [required]"
+      ],
       [
         "--help",
         "Show this message and exit."
@@ -392,10 +477,6 @@
         "project_root with uncommitted changes always starts; this silently skips filing the born-at-L2 cleanup escalation"
       ],
       [
-        "--retag-modules",
-        "Force re-tag all non-done/cancelled tasks with code modules"
-      ],
-      [
         "--until-idle",
         "Exit when the task queue drains (default: run forever, idling for newly-scheduled tasks)"
       ],
@@ -435,15 +516,11 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree audited."
       ],
       [
-        "--log-dir PATH",
-        "Where each module's raw output is written (default: <project_root>/.df-verify-cache-audit)."
-      ],
-      [
         "--help",
         "Show this message and exit."
       ]
     ],
-    "usage": "[OPTIONS]"
+    "usage": "[OPTIONS] [NODES]..."
   },
   "verify-cache enable": {
     "options": [
@@ -454,6 +531,94 @@
       [
         "--config PATH",
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache observe-run": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree observed."
+      ],
+      [
+        "--every-hours FLOAT RANGE",
+        "How long a usable pass of either kind, observed or plain, stays current before the next is due.  [x>0; required]"
+      ],
+      [
+        "--plain-every INTEGER",
+        "One due pass in this many runs plain, without the observer, as the baseline for what observing costs; 0 means never.  [default: 7]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache observed-pass-check": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache record-run": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree recorded."
+      ],
+      [
+        "--log-dir PATH",
+        "Where each module's raw output and shards are written (default: <project_root>/.df-verify-cache-record)."
+      ],
+      [
+        "--registry PATH",
+        "The registry the recordings are written to (default: the registry of the tree's main checkout)."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache report": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the observed tree. Not needed with --check or --capstone-check."
+      ],
+      [
+        "--file-every-hours FLOAT RANGE",
+        "At most 10 defect tasks are filed per this many hours; the report's own window (24) when omitted.  [x>0]"
+      ],
+      [
+        "--key-units-per-run INTEGER RANGE",
+        "At most this many units are keyed per run; a unit keys one (observed pass, commit) pair or compares two observations of one pass's sampled tests.  [x>=1]"
+      ],
+      [
+        "--landings-per-run INTEGER RANGE",
+        "At most this many landings on main have their fall-back places computed per run.  [x>=1]"
+      ],
+      [
+        "--key-files-per-module INTEGER RANGE",
+        "Every test of this many test files per module is sampled for the key figures.  [x>=1]"
+      ],
+      [
+        "--check",
+        "Run no report: answer whether the newest report run measured every section and its filing is done (predicate \u03c0R), reading the records of the current directory's main checkout."
+      ],
+      [
+        "--capstone-check",
+        "Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes since its anchor (predicate \u03c0C), reading the current directory's main checkout."
       ],
       [
         "--help",
@@ -493,6 +658,41 @@
         "--json",
         "Print the runner's record as JSON"
       ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-lanes": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "verify-lanes reset": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-lanes status": {
+    "options": [
       [
         "--config PATH",
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."

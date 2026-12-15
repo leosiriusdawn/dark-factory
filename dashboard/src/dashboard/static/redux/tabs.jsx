@@ -19,11 +19,11 @@ const { orchEmptyLabel } = window.DF_ORCH_FILTER || { orchEmptyLabel: () => 'No 
 // a chart with no bands rather than fail. index.html's load order is the
 // enforced contract, pinned per-module by test_index_html.py: both scripts are
 // asserted served-200 and asserted to load before this file.
-const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum } = window.DF_TASK_ROW_CELLS;
+const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, titledDeps } = window.DF_TASK_ROW_CELLS;
 // The Datum readers. Module scope, no fallback, bound under datum.js's own
 // names — see the CANONICAL note in datum.js's header.
 const { plainDatum, derivedDatum, servedDatum, datumView } = window.DF_DATUM;
-const { burndownStacks, burndownLegend, parityBannerState, burndownDatum, forecastText, projectBurndownBlock } = window.DF_BURNDOWN_BANDS;
+const { burndownStacks, burndownLegend, parityBannerState, burndownDatum, forecastText, heldReading, projectBurndownBlock } = window.DF_BURNDOWN_BANDS;
 const { reconRunCounts, reconSuccessPct, reconStatusTone } = window.DF_RECON_STATUS;
 // Every OrchTab count is a named reading over the served census — task_snapshot.js.
 const { projectCensus, censusOver, projectRows, viewRows, terminalSelectingProjects, createTerminalWindowHooks, censusSegments, censusHistory, terminalOfTotal, CENSUS_VIEWS: TASK_CENSUS_VIEWS, CENSUS_TILES: TASK_CENSUS_TILES } = window.DF_TASK_SNAPSHOT;
@@ -35,7 +35,7 @@ const {
   attemptCount, attemptsOver, attemptsHistory, worstP95Over, projectAttempts, totalHint,
   projectLandingRate, landingRateCaption, landingRateReading,
 } = window.DF_MERGE_QUEUE;
-const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth } = window.DF_MEMORY_READINGS;
+const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
 const { healthTone } = window.DF_SYSTEM_HEALTH;
 // PerfTab reads the served cards, and why a tile over them is empty — performance_cards.js.
@@ -222,8 +222,8 @@ function ChipList({ items, renderChip, maxInline = 2, persistKey, expandLayout =
   );
 }
 
-function DepsCell({ task }) {
-  const sorted = [...(task.deps || [])].sort((a, b) => Number(a.done) - Number(b.done)); // incomplete first
+function DepsCell({ task, rowById }) {
+  const sorted = titledDeps(task, rowById).sort((a, b) => Number(a.done) - Number(b.done)); // incomplete first
   return <ChipList items={sorted} renderChip={(d) => <DepChip key={d.id} dep={d} />} maxInline={2} persistKey={`df.deps.${task.id}`} />;
 }
 
@@ -293,6 +293,7 @@ function OrchTab({ projectFilter, search }) {
       {matches.map(o => {
         const census = projectCensus(DF, o.project);
         const filter = getFilter(o.pid);
+        const rowById = new Map((projectRows(DF, o.project).value || []).map(row => [row.id, row]));
         const { rows, placeholder, notes } = viewRows(projectRows(DF, o.project), terminalWindowOf(o.project), filter);
         const filtered = rows.filter(matchesSearch);
 
@@ -381,7 +382,7 @@ function OrchTab({ projectFilter, search }) {
                             <td className="mono" style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.phase)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane_state)}</td>
-                            <td><DepsCell task={t} /></td>
+                            <td><DepsCell task={t} rowById={rowById} /></td>
                             <td><LocksCell task={t} datum={schedulerLocksDatum(DF.SCHEDULER, o.project, DF.__receipt)} /></td>
                             <td>
                               <span className={`badge ${
@@ -586,6 +587,7 @@ function PerfTab({ projectFilter }) {
 function MemoryTab({ projectFilter, onNavigate }) {
   const queue = writeQueue(DF);
   const route = planRoute(DF);
+  const referentCounts = referentSourceCounts(DF);
   const projects = Object.entries(DF.MEMORY_STATUS.projects).filter(([pid]) => projectFilter.length === 0 || projectFilter.includes(pid));
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
@@ -683,6 +685,27 @@ function MemoryTab({ projectFilter, onNavigate }) {
                   </tr>
                 );
               })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="col-span-12 panel">
+        <DatumPanelHead title="Referent declarations · last 7d" datum={referentCounts}
+            reading={sourceWindow => referentWritesText(sourceWindow, projectFilter)} />
+        <div className="panel-body flush">
+          <table className="tbl">
+            <thead><tr><th>Project</th>{referentSourceNames(referentCounts).map(source => <th key={source} className="num">{source}</th>)}<th className="num">unrecorded</th><th className="num">undeclared</th><th className="num">none %</th></tr></thead>
+            <tbody>
+              {referentSourceRows(referentCounts, projectFilter).map(r => (
+                <tr key={r.project_id}>
+                  <td className="mono" style={{ color: 'var(--fg-1)' }}>{r.project_id}</td>
+                  {r.buckets.map(([source, count]) => <td key={source} className="num">{fmtCount(count)}</td>)}
+                  <td className="num">{fmtCount(r.unrecorded)}</td>
+                  <td className="num mono">{r.undeclared_text}</td>
+                  <td className="num mono">{r.none_text}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
@@ -1240,7 +1263,7 @@ function BurnTab({ projectFilter, displayWindow }) {
           <div className="panel-head"><span className="title">Per project · summary</span></div>
           <div className="panel-body flush">
             <table className="tbl">
-              <thead><tr><th>Project</th><th className="num">Completed</th><th className="num">Running</th><th className="num">Blocked</th><th className="num">Pending</th><th>Trend</th></tr></thead>
+              <thead><tr><th>Project</th><th className="num">Completed</th><th className="num">Running</th><th className="num">Blocked</th><th className="num">Pending</th><th className="num">Held</th><th>Trend</th></tr></thead>
               <tbody>
                 {projects.map(p => {
                   const pb = projectBurndownBlock(DF, p.id);
@@ -1253,6 +1276,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                       <td className="num" style={{ color: CP.accent }}><DatumReading datum={pbLatest} format={r => r.counts.in_progress} /></td>
                       <td className="num" style={{ color: CP.bad }}><DatumReading datum={pbLatest} format={r => r.counts.blocked} /></td>
                       <td className="num" style={{ color: CP.warn }}><DatumReading datum={pbLatest} format={r => r.counts.pending} /></td>
+                      <td className="num" style={{ color: CP.info }}><DatumReading datum={pbLatest} format={heldReading} /></td>
                       <td style={{ width: 200 }}><div style={{ height: 22 }}><SP values={deriveVelocitySeries(pb.done, pb.labels, smoothSecs)} color={CP.accent} /></div></td>
                     </tr>
                   );
@@ -1274,6 +1298,7 @@ function BurnTab({ projectFilter, displayWindow }) {
             <Pip datum={pbLatest} format={r => r.counts.in_progress} color={CP.accent} label="running" />
             {last('blocked') > 0 && <Pip datum={pbLatest} format={r => r.counts.blocked} color={CP.bad} label="blocked" />}
             <Pip datum={pbLatest} format={r => r.counts.pending} color={CP.warn} label="pending" />
+            <Pip datum={pbLatest} format={heldReading} color={CP.info} />
             <span style={{ color: 'var(--fg-3)' }}>· <DatumReading datum={pbLatest} format={r => `${r.velocity.toFixed(1)}/day`} /></span>
           </>
         );

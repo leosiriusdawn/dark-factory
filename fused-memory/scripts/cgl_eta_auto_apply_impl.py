@@ -192,12 +192,11 @@ async def main() -> int:
     backend._run_startup_identity_scan = types.MethodType(_noop_scan, backend)
     await backend.initialize()
     migrate = _load_migrate()
-    shim = types.SimpleNamespace(graphiti=backend)
 
     try:
         # 2. fresh census -> manifest
         dry_args = types.SimpleNamespace(apply=False, manifest=None, page_size=1000, config=None)
-        manifest = await migrate.run(dry_args, shim)
+        manifest = await migrate.run(dry_args, backend)
         man_path = OUTDIR / f'apply-manifest-{STAMP}.json'
         man_path.write_text(json.dumps(manifest, indent=2, default=str))
         summ = manifest.get('summary', {})
@@ -253,7 +252,7 @@ async def main() -> int:
         # The dry-run census at step 2 above is correctly NOT probed -- it
         # mutates nothing and returns before migrate's guard site.
         apply_args = types.SimpleNamespace(apply=True, manifest=str(man_path), page_size=1000, config=None)
-        report = await migrate.run(apply_args, shim)
+        report = await migrate.run(apply_args, backend)
         rep_path = OUTDIR / f'apply-report-{STAMP}.json'
         rep_path.write_text(json.dumps(report, indent=2, default=str))
         ar = report.get('apply_results', [])

@@ -11,7 +11,7 @@ filesystem I/O that coroutine callers run under ``asyncio.to_thread`` (INV-8).
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from shared.project_layout import escalation_queue_dir
@@ -30,7 +30,7 @@ EscalationQueueFactory = Callable[[Path], 'EscalationQueue']
 # `escalation` is an optional workspace package. When it is absent the default
 # factory is None and every escalation path degrades to its logged no-op or veto.
 try:
-    from escalation.models import Escalation  # type: ignore[import-untyped]
+    from escalation.models import Escalation, EvidenceEntry
     from escalation.pins import is_queue_handoff
     from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
     INSTALLED_ESCALATION_QUEUE_FACTORY: EscalationQueueFactory | None = EscalationQueue
@@ -48,9 +48,12 @@ def file_reconciler_l1(
     summary: str,
     detail: str,
     suggested_action: str,
+    evidence: Sequence[Mapping[str, str]] = (),
+    cancel_children: list[dict] | None = None,
 ) -> str:
     """File one reconciler-authored L1 escalation and return its id.
 
+    ``evidence`` (EvidenceEntry dicts) and ``cancel_children`` (``rows_to_json``) land as passed.
     Blocking filesystem I/O: callers run it under ``asyncio.to_thread``
     (INV-8). The queue is built here, only when a filing actually happens,
     because ``EscalationQueue.__init__`` mkdirs: an eager build would leave
@@ -67,6 +70,8 @@ def file_reconciler_l1(
         summary=summary,
         detail=detail,
         suggested_action=suggested_action,
+        evidence=[EvidenceEntry(**entry) for entry in evidence],
+        cancel_children=cancel_children,
         level=1,
     ))
 

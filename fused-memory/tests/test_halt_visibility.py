@@ -25,7 +25,7 @@ from reconciliation.harness_fixtures import (
 )
 from test_backlog_policy import _seed_buffered, _StubQueue
 
-from fused_memory.reconciliation.backlog_policy import BacklogPolicy
+from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.harness import ReconciliationHarness
 from fused_memory.reconciliation.judge import Judge
 from fused_memory.server.tools import create_mcp_server

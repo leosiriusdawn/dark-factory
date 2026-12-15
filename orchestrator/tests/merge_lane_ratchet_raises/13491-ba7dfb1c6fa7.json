@@ -1,0 +1,18 @@
+{
+  "task_id": "13491",
+  "reason": "The late-lease-stamp defect's harness-level reproducing test (followup:10941:767341d8e8fdc629) drives Harness._run_slot and reconciles the harness's own lease (Harness._claimant_lease) mid-workflow, like every sibling in test_harness_claimant_clear.py; there is no public seam for either.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_claimant_clear.py",
+      "baseline": 21,
+      "current": 23
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6069,
+      "current": 6071
+    }
+  ]
+}

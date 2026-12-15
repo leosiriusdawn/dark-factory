@@ -23,7 +23,7 @@
 # them, so watch the merge-phase share of slot time after the redeploy.
 # Red tier: takes effect at the next redeploy.
 # 24 -> 36 (Leo, 2026-11-15): the merge queue drained to depth 0, and every task
-# verify module now goes to leo-laptop (verify_task_host_policy: remote_all),
+# verify module now goes to the remote verify host (verify_task_host_policy: remote_all),
 # whose task slots went 1 -> 3, all in the same ruling. Applied at the gate-8273
 # drained fleet restart. Watch task-verify admission wait and local merge-verify
 # time after the redeploy.
@@ -91,22 +91,23 @@ max_concurrent_tasks: 36
 lock_depth: 12
 
 # HUB-FILE LOCK WIDTH (limit 2 on each hub file listed below; Leo 2026-10-19). A
-# BOUNDED EXPERIMENT, not a standing setting; max_per_module stays 1 everywhere else.
+# STANDING SETTING since gate 7202 (Leo, 2026-12-06: KEEP); max_per_module stays 1
+# everywhere else.
 # Why: each hub file is a heavily contended lock key (workflow.py and harness.py
 # were the two most contended; config.py's case is below), and this is the only
 # lever that lets two orchestrator tasks hold one hub file at once.
 # Correctness rests on BRE (acquire-before-edit) + full-workspace merge-verify,
 # as for lock_depth above; the price is paid at rebase/merge time.
-# The experiment, its 14d baseline and the REVERT CLAUSE live in task
-# 7202: a deterministic always_escalates human gate that fires 7 days
-# after the deploy task closes and re-measures. Read it there before changing or
-# keeping this key.
-# config.py joined the two-holder experiment on Leo's ruling of 2026-11-14 (lock
+# Measured result (gate 7202, 14 d code-live windows after 7302/7736 landed):
+# collisions with a co-holder that the limit of 2 made possible were 0 on
+# workflow.py, 1 on harness.py (8562 vs 8826, 11-21) and 1 on config.py (4687 vs
+# 4693, 12-03), inside the gate's KEEP band of 0-2 per 14 d (about 1 conflict a
+# week). Evidence: data/escalations/brief-7202-2026-12-05.md (untracked) and the
+# esc-7202-2 resolution. Re-open only on a new measurement above that band.
+# config.py joined the two-holder setting on Leo's ruling of 2026-11-14 (lock
 # hand-off study): the scheduling fixes that were ruled waited on each other for
 # this one file; of its last 70 consecutive pairs of landed changes 1.4% touched
-# overlapping lines and 4.3% came within 10 lines (measured 2026-11-12). The review
-# gate is task 7202, whose amendment of 2026-11-14 covers this file and counts a
-# collision with a co-holder that has already landed.
+# overlapping lines and 4.3% came within 10 lines (measured 2026-11-12).
 # Keys are depth-lock_depth paths (4 components, inside lock_depth 12), so they
 # match exactly what ModuleLockTable._limit_for looks up; a deeper key never would.
 # RED TIER: module_overrides is not in RELOADABLE_FIELDS and _limit_for memoises
@@ -407,7 +408,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -806,6 +807,16 @@ type_check_command: "cd fused-memory && npx pyright && cd ../orchestrator && npx
 # 3600/5400, task 4902's re-measurement and the false infra_timeout it recorded,
 # the 2026-09-12 raise and its revert condition, and task 3496's finding — is in
 # plans/fleet-verify-budget-history.md.
+#
+# SHORT OF ITS CEILING FLOOR, DELIBERATELY UNRAISED (task 9396). This chain's
+# worst green run (7033.84s, task 10419 attempt-1, 2026-12-01) plus even the
+# 300s verify CLI default exceeds 7200, which ruling D17
+# (CENSUS_FLOOR_REFUSAL_CEILING) forbids raising past, so a hang late in the
+# chain is killed before its per-test ceiling fires. It is recorded as the
+# '__fallback__' entry of
+# tests/scripts/test_module_verify_budgets.py::LEGS_SHORT_OF_THEIR_CEILING
+# (esc-9396-1), owned by tkt_0RXSG40HJ0DKZ94VRMXSKXQ4TQ, which trims or splits
+# the chain; that entry fails once the chain meets its floor.
 verify_command_timeout_secs: 7200
 verify_cold_command_timeout_secs: 10800
 
@@ -827,9 +838,11 @@ verify_cold_command_timeout_secs: 10800
 # terminal BLOCKED task plus an L2 escalation plus a human unblock session,
 # because the planning path has no retry for this shape.
 #
-# NOT the whole fix. This widens a fixed budget; it does not make the budget
-# load-aware, and it does not fix the stderr naming the wrong bound. Task 3326
-# ("Watchdog two-regime startup grace") owns both halves and remains pending.
+# NOT load-aware: this widens a fixed budget. A kill's stderr names the bound
+# that fired (task 5287, shared/src/shared/watchdog_bounds.py::render_kill_stderr).
+# A run whose transcript proves startup completed gets
+# timeouts.server_error_startup_grace_secs (default 900, task 3326) instead of
+# this value; 450 stays the bound for an unproven run.
 #
 # Green-tier: timeouts.startup_grace_secs is in RELOADABLE_FIELDS via
 # _submodel_leaf_paths('timeouts', TimeoutsConfig). Applies via the escalation
@@ -918,21 +931,29 @@ verify_admission_slots_dir: "/tmp/df-verify-slots-1000-dark_factory"
 # re-paraphrasing what follows: several copies of one rationale drift apart
 # silently, which is the same failure this key's guard test exists to prevent.
 #
-# REACHES ROLES {task, background} ONLY. `merge` is deliberately never
-# -n-capped: it bypasses admission slot-counting and is latency-critical
-# (verify.py gates the cap on `role in {'task','background'}`).
+# THIS KNOB REACHES ROLES {task, background} ONLY. `merge` is deliberately
+# never capped by it: merge bypasses admission slot-counting and is
+# latency-critical (verify.py gates the cap on `role in {'task','background'}`).
+# Merge is still affected by the addopts literal; the layering below says how.
 #
-# INTERIM, PENDING TASK 3589 — do NOT close 3589 on the back of this. 3589 puts
-# `-n 8` in `addopts` (orchestrator/pyproject.toml, fused-memory/pyproject.toml)
-# and thereby ALSO covers merge verifies, the offline lane, and agent-initiated
-# pytest inside the implement phase — none of which this knob reaches, since it
-# lives entirely inside verify.py and nothing outside it is touched. When 3589
-# lands, reconcile the two to the same value and state in that commit which
-# layer is authoritative.
+# LAYERING SINCE TASK 3589 — which layer is authoritative where:
+#   - addopts `-n 8` (orchestrator/pyproject.toml, fused-memory/pyproject.toml)
+#     is the cap for every pytest run outside verify: the offline lane, agent
+#     shells, a bare local `pytest`.
+#   - THIS knob is authoritative over verify's task/background legs, applied as
+#     a CLI `-n` on top of addopts. While numeric it must equal that literal,
+#     guarded by tests/scripts/test_merge_gate_parallelism_config.py.
+#   - At merge, verify_env's PYTEST_XDIST_AUTO_NUM_WORKERS (below) is
+#     authoritative: verify.py re-pins an ini literal to it as a CLI `-n`
+#     (Leo 2026-09-17, esc-5204-1). That holds for every merge test leg, and
+#     per `&&` segment for a chained leg such as
+#     merge_gate_history_test_command
+#     (orchestrator/src/orchestrator/verify_worker_pin.py::pin_ini_literal_worker_count).
 #
 # GREEN-TIER hot-reloadable (RELOADABLE_FIELDS, config.py:5250): reverting to
-# "auto" (or deleting this key) restores the previous behaviour instantly, with
-# no restart and no code change.
+# "auto" (or deleting this key) uncaps the task/background legs of the `-n auto`
+# members instantly, with no restart and no code change; orchestrator and
+# fused-memory then run at their addopts literal.
 #
 # MEASURED BASIS FOR 8, from task 3589's loaded-host ladder:
 #   - vs n=16: ~108% wall clock at ~61% of CPU-seconds and ~50% of RAM.
@@ -962,7 +983,7 @@ verify_admission_pytest_n: "8"
 # take a slot. The code default is 1
 # (config.py::OrchestratorConfig.verify_admission_task_slots).
 # 3 since 2026-11-15 ~14:40Z, by Leo's ruling: this key also sizes the task legs sent
-# to each remote verify host, so the laptop's 3 slots need it (step down on a
+# to each remote verify host, so the remote host's 3 slots need it (step down on a
 # local merge verify over 46 min).
 # Basis, step-down triggers and the dated value history:
 # plans/verify-admission-task-slots-gate.md.
@@ -973,15 +994,17 @@ verify_admission_pytest_n: "8"
 # the in-flight work this knob protects.
 verify_admission_task_slots: 3
 
-# TASK-VERIFY ADMISSION ORDER (arrival; 2026-10-16, task 5629, PRD task beta of
-# plans/verify-admission-fifo-prd.md). Grant waiters in arrival order within a
-# role class instead of the unordered poll. This is a TAIL fix only, not a
-# mean-duration or throughput change. Prediction to check against the recorded
-# verify_admission_plan events (rows with order='arrival'): mean plan completion
-# unchanged, median about +35% (the expected cost, not a regression), p90 about
-# -30%, maximum wait about 34h -> 12h. Revert by setting 'unordered' (green
-# tier: applies at the next reload_config or restart).
-verify_admission_order: arrival
+# TASK-VERIFY ADMISSION ORDER (priority; 2026-12-01, task 8261,
+# plans/priority-at-later-gates-prd.md 6.3). Within a role class, waiters go by
+# task_priority.order_key: tier, pin order, then age. Until the scheduler's lookup
+# supplies age_anchor (that PRD's α2), age runs from the plan's arrival, so a task
+# back for another verify re-enters its tier at the back. A leg below 'high' rises
+# one tier per verify_admission_priority_age_secs waited since its plan arrived. That
+# period is what scripts/verify_admission_promotion_period.py printed for
+# 2026-11-17..2026-12-01: n=784 task-role legs, p95 2404 s, rounded up to the hour.
+# Roll back by setting 'arrival' (green tier: applies at the next reload_config).
+verify_admission_order: priority
+verify_admission_priority_age_secs: 3600
 
 # Run each verify leg in its own weighted cgroup scope, a sibling of this unit
 # under app.slice, so agents stop losing thread-for-thread to verify xdist
@@ -990,13 +1013,16 @@ verify_admission_order: arrival
 # Restart tier: not in RELOADABLE_FIELDS, so it goes live at the next redeploy.
 verify_use_cgroup_scope: true
 
-# Pin `-n auto` for every verify subprocess (task 3589's residual, operator
-# decision Leo 2026-09-08). pytest-xdist resolves `-n auto` via psutil physical
-# cores (16) when psutil is importable and via sched_getaffinity (32) when it is
-# not; psutil is only a `sampler` dependency, so it lands in a cold worktree's
-# .venv only through `uv sync --all-packages`. The MERGE test leg carries no `-n`
-# (it is deliberately exempt from verify_admission_pytest_n, see above) and so
-# ran 16 or 32 workers depending on that accident. This pins it at 16, the
+# Pin `-n auto` for every verify subprocess (operator decision Leo
+# 2026-09-08). pytest-xdist resolves `-n auto` via psutil physical cores (16)
+# when psutil is importable and via sched_getaffinity (32) when it is not;
+# psutil is only a `sampler` dependency, so it lands in a cold worktree's .venv
+# only through `uv sync --all-packages`, and an unpinned merge leg ran 16 or 32
+# workers depending on that accident. This is the MERGE test leg's worker
+# count: an `-n auto` leg resolves through it, and verify.py re-pins an
+# ini-literal leg (orchestrator, fused-memory: task 3589's `-n 8`) to this
+# value as a CLI `-n`, including each such segment of a chained leg (the
+# history leg; see verify_admission_pytest_n above). Pinned at 16, the
 # physical-core count and the wall-clock optimum of 3589's loaded-host ladder;
 # it is NOT a merge throttle. Task/background legs are untouched: their explicit
 # `-n 8` beats this (the env var only feeds `-n auto`). This overlays LAST in
@@ -1009,7 +1035,7 @@ verify_env:
 
   # ARM THE REAL-KERNEL SANDBOX ENFORCEMENT SURFACE (task 4635, esc-4559-9).
   #
-  # THE GAP THIS CLOSES. orchestrator/tests/test_landlock.py and
+  # THE GAP THIS CLOSES. shared/tests/test_landlock.py and
   # test_sandbox_enforcement_matrix.py each probe /var/tmp with an actual
   # ``tempfile.mkdtemp(dir='/var/tmp')`` write before running the real-kernel
   # Landlock enforcement rows (TestLandlockEnforcement, TestLandlockRefer,
@@ -1090,7 +1116,8 @@ verify_env:
 # cosmetic probe difference would cost more than the finding; if this should
 # ever gate, that is a deliberate operator decision, not a silent one.
 #
-# LIVE ON THIS PROJECT. This file enables the `laptop` verify runner with
+# LIVE ON THIS PROJECT. This project's entry in the private verify-host roster
+# (SETUP.md §12) puts a remote verify host in its pool, and this file sets
 # verify_drift_check_every_n_lands: 20, so these probes run on both hosts at the
 # first drift check after the deploy that carries them, and every 20 lands after
 # that. The first check is expected to report the real tool skew measured below
@@ -1104,7 +1131,7 @@ verify_env:
 #     dispatches `orchestrator verify-merge` through, with
 #     verify_runner.py::REMOTE_TOOL_PATH_PRELUDE putting ~/.local/bin on PATH
 #     exactly as RemoteRunner's remote `uv sync` does (task 7097). Caveat:
-#     leo-laptop's /usr/local/bin/orchestrator wrapper puts ~/.cargo/bin
+#     the remote host's /usr/local/bin/orchestrator wrapper puts ~/.cargo/bin
 #     BEFORE ~/.local/bin, the prelude the reverse; no tool differs between
 #     the two dirs today, so this is latent.
 #   - LOCAL: verify_runner.env_probe_local_run spawns via execve (no shell)
@@ -1119,7 +1146,7 @@ verify_env:
 # that root DOES have a node_modules/ — but it holds only `codex`, and
 # (measured 2026-08-28) `npx pyright --version` returned 1.1.413 from both the
 # root and $HOME. The pin closes the gap against a future repo-local
-# node_modules/.bin/pyright, which would otherwise read as laptop drift.
+# node_modules/.bin/pyright, which would otherwise read as remote-host drift.
 #
 # WHY THE LOCAL SEAM IS SPELLED OUT. capture_env_fingerprint's own default
 # (_default_subprocess_run) is a bare create_subprocess_exec with NO env=, so a
@@ -1139,12 +1166,12 @@ verify_env:
 # says; do not "simplify" the local capture back onto capture's default.
 #
 # MEASURED (workstation via env_probe_local_run — execve, no shell, scrubbed
-# env, cwd=$HOME; leo-laptop via `ssh leo-laptop <cmd>` — the remote capture
+# env, cwd=$HOME; the remote verify host via `ssh <host> <cmd>` — the remote capture
 # seam). uv / node / python3 re-measured 2026-08-29 under that exact seam and
-# unchanged; pyright and the whole leo-laptop column carry their 2026-08-28
+# unchanged; pyright and the whole remote-host column carry their 2026-08-28
 # measurement forward (see the note under the table):
 #
-#   probe    workstation                            leo-laptop
+#   probe    workstation                            remote host
 #   -------  -------------------------------------  ----------------------------
 #   pyright  pyright 1.1.413                        pyright 1.1.413
 #   uv       uv 0.11.6 (x86_64-unknown-linux-gnu)   NOT ON PATH (rc=127)
@@ -1158,14 +1185,16 @@ verify_env:
 # That is a known sandbox artifact, not a host condition: agents/write_set.py::
 # compute_write_set grants ~/.cache/uv and ~/.claude/fleet but has no ~/.npm
 # row, so npm cannot write _cacache/_logs and aborts with EACCES before it
-# ever execs pyright (task 3162 owns the fix; the `sudo chown -R` the npm
-# error text suggests is a confirmed no-op — the tree is already leo:leo).
+# ever execs pyright (since task 4840, a sandboxed role's npm_config_cache is
+# redirected under its task root `.task-meta/task-<id>/`; see docs/sandbox-fleet-status.md
+# §Tool caches. The `sudo chown -R` the npm error text suggests is a confirmed
+# no-op — the tree is already owned by the invoking user).
 # The unsandboxed daemon that runs the real probe is unaffected. The table's
 # rc=127 for uv predates the remote prelude (task 7097): it was a PATH-scope
-# artefact of the bare non-login shell, not a missing install (`ssh leo-laptop
+# artefact of the bare non-login shell, not a missing install (`ssh <host>
 # bash -lc "uv --version"` finds uv 0.10.6). Under the seam above, the first
 # live drift check is expected to report TWO genuine diverging probes:
-#   - uv: 0.11.6 on the workstation vs 0.10.6 on the laptop.
+#   - uv: 0.11.6 on the workstation vs 0.10.6 on the remote host.
 #   - node: a genuine patch-level skew.
 # pyright is EQUAL today only by coincidence: type_check_command chains bare
 # `npx pyright` with no package.json, so each host resolves whatever its npx
@@ -1177,7 +1206,7 @@ verify_env:
 # EnvFingerprint's hardcoded rustc/cargo/sccache dimensions are skipped (see
 # verify_runner.compare_env_fingerprints' `dimensions` parameter). dark_factory
 # is a Python project, and this workstation carries a stray
-# ~/.cargo/bin/rustc that leo-laptop need not; comparing it would manufacture
+# ~/.cargo/bin/rustc that the remote host need not; comparing it would manufacture
 # drift on a toolchain nothing here builds with. A Rust project declares
 # rustc/cargo in this list explicitly instead.
 #
@@ -1201,7 +1230,6 @@ verify_env_probes:
 # Port scheme: reify=xxx0, autopilot-video=xxx1, dark-factory=xxx2
 fused_memory:
   url: "http://localhost:8002"
-  project_id: "dark_factory"
   config_path: "fused-memory/config/config.yaml"
   server_command: []
 
@@ -1334,7 +1362,11 @@ models:
   # in half the turns (p50 17 vs 24) and half the wall clock (p50 7 min vs 14), with no
   # drop-guard violation and +23% per run ($1.64 vs $1.33 median) on ~18-79 runs/month.
   # Cache read is $0.25/Mtok (measured), so the swap premium is output + cache-create only.
-  merger: claude-fable-5-1
+  # Moved to claude-fable-5-2 (Leo ruling, 2026-11-17): a replay of the same 16 conflicts per
+  # model resolved 15/16 on 5.2 vs 16/16 on 5.1, neither dropped a file; on the 15 both
+  # resolved, 5.2 cost 72% of 5.1 and took 77% of the time. claude-fable-5-1 stays admitted
+  # (routing.allowed_models), so rollback is this one line plus a reload.
+  merger: claude-fable-5-2
 
 # Every role that runs Opus here drops effort max -> xhigh (Leo, 2026-09-24): early
 # reports on the newly released Opus show max burning many times the reasoning tokens
@@ -1351,12 +1383,12 @@ effort:
   merger: high
   deep_reviewer: xhigh
 
-# Model routing (Leo ruling D6, 2026-09-10; applied 2026-09-12). Admits claude-fable-5-1
-# for exactly two roles: the merger (via models.merger above) and the steward on its
-# second attempt (the steward rule below). The reviewer stays opus: the D5 campaign's
-# pre-registered paired three-repeat F1 rule FAILED for Fable (Δ +0.028 / -0.062 /
-# -0.052); task 5438 reruns it on the D2 briefing. The architect and implementer are
-# out of scope by ruling.
+# Model routing (Leo ruling D6, 2026-09-10; applied 2026-09-12). Admits Fable for exactly
+# one role: the merger (via models.merger above). Since Leo's 2026-11-17 ruling the merger
+# runs on claude-fable-5-2; claude-fable-5-1 stays admitted for rollback. The reviewer
+# stays opus: the D5 campaign's pre-registered paired three-repeat F1 rule FAILED for
+# Fable (Δ +0.028 / -0.062 / -0.052); task 5438 reruns it on the D2 briefing. The
+# architect and implementer are out of scope by ruling.
 #
 # DELIBERATE DEVIATION from P4-06's "ladder top = fable": the ladder is left at
 # [haiku, sonnet, opus] because the shipped `retry-tier-up` rule bumps implementer,
@@ -1364,16 +1396,65 @@ effort:
 # excluded roles' retries to fable. Absolute model strings are used instead.
 #
 # A project-level `rules:` list REPLACES the fleet default list (config._deep_merge only
-# recurses into dicts), so the four shipped rules from orchestrator/defaults.yaml are
-# restated verbatim here ahead of the steward rule; keep them in step with that file.
+# recurses into dicts), so the pre-experiment-1 rule table from
+# orchestrator/src/orchestrator/defaults.yaml is restated here (dark-factory is out of
+# experiment 1; see the comment above `large-plan-modules-4` there).
 # `usage_cap.scoped_cap_models` (restart-tier) is set below so Fable's cap hits stay
 # scoped once the daemon restarts. Green-tier fields hot-reload.
 routing:
-  allowed_models: [haiku, sonnet, opus, claude-fable-5-1]
+  allowed_models: [haiku, sonnet, opus, claude-fable-5-1, claude-fable-5-2]
   ladder: [haiku, sonnet, opus]
   per_model_daily_ceiling_usd:
     claude-fable-5-1: 150.0
+    claude-fable-5-2: 150.0
   rules:
+    # Effort experiment, salt routing-exp-effort-impl-1 (task 10581; Leo's ruling 2026-11-16/17):
+    # implementer and debugger run xhigh in control and high in the treated arm; the architect
+    # is not in it. These rows stay live until ruling gate task 10583 decides keep/revert/extend.
+    - id: effort-impl-high-large-plan-steps
+      match:
+        role: [implementer, debugger]
+        plan_min_steps: 12
+        split:
+          salt: routing-exp-effort-impl-1
+          buckets: 2
+          bucket: 1
+      set:
+        model: opus
+        max_turns: 120
+        effort: high
+    - id: effort-impl-high-large-plan-modules
+      match:
+        role: [implementer, debugger]
+        plan_min_modules: 3
+        split:
+          salt: routing-exp-effort-impl-1
+          buckets: 2
+          bucket: 1
+      set:
+        model: opus
+        max_turns: 120
+        effort: high
+    - id: effort-impl-high-retry-tier-up
+      match:
+        role: [implementer, debugger]
+        min_routing_tier: 1
+        split:
+          salt: routing-exp-effort-impl-1
+          buckets: 2
+          bucket: 1
+      set:
+        model: "+1"
+        effort: high
+    - id: effort-impl-high
+      match:
+        role: [implementer, debugger]
+        split:
+          salt: routing-exp-effort-impl-1
+          buckets: 2
+          bucket: 1
+      set:
+        effort: high
     - id: large-plan-steps
       match:
         role: [implementer, debugger]
@@ -1416,11 +1497,46 @@ watcher_daily_cost_ceiling_usd: 150.0
 # Usage cap / multi-account failover
 usage_cap:
   enabled: true
-  accounts_file: "${USAGE_ACCOUNTS_FILE:/home/leo/src/dark-factory/config/usage-accounts.yaml}"
-  # Restart-tier (not hot-reloadable): keeps claude-fable-5-1 cap hits scoped to that
-  # model per account instead of marking the whole account capped (ruling D6, 2026-09-12).
-  # Until the next restart a Fable cap hit counts against the general scope.
-  scoped_cap_models: [claude-fable-5, claude-fable-5-1]
+  # A relative path resolves against the dark-factory checkout the code runs from; USAGE_ACCOUNTS_FILE overrides it.
+  accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"
+  # Restart-tier (not hot-reloadable): keeps claude-fable-5-1 and claude-fable-5-2 cap hits
+  # scoped to that model per account instead of marking the whole account capped (ruling D6,
+  # 2026-09-12; 5-2 added 2026-11-17). shared/src/shared/usage_gate.py::scope_for matches
+  # by exact string, so every Fable id that models.* can dispatch must be listed here; an
+  # id added here stays in the general scope until the next restart.
+  scoped_cap_models: [claude-fable-5, claude-fable-5-1, claude-fable-5-2]
+
+# Leo 2026-12-07, gate 10453 option B (data/escalations/brief-10453-2026-12-06.md):
+# these roles write message content to the prompt cache at the five-minute rate
+# instead of the one-hour rate; tools and the system prompt stay at one hour, so
+# the role prefix other sessions read is unaffected. Not the implementer or the
+# merger (their pauses make it a loss); a `steward` entry is never read, since
+# the steward path passes no role env. Never give `judge` an endpoint (routing)
+# key such as ANTHROPIC_BASE_URL (see the judge comment in
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
+# set CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
+# Leo 2026-12-15: MCP_TIMEOUT is the Claude CLI's MCP connect limit (ms) for the
+# roles that start a per-session plan-tools or verdict-tools server. The built-in
+# 30 s was missed under CPU load. Keep it well below timeouts.startup_grace_secs.
+# Restart tier. `judge` and `merger` are left on the built-in 30 s for now: six
+# tests in orchestrator/tests/test_workflow_e2e.py (TestBuildAgentEnv*) read this
+# file and assert those two roles get no env at all. Task 14082's code default
+# covers them.
+role_env_overrides:
+  reviewer_comprehensive:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
+    MCP_TIMEOUT: "90000"
+  architect:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
+    MCP_TIMEOUT: "90000"
+  debugger:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
+    MCP_TIMEOUT: "90000"
+  simple_task:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
+    MCP_TIMEOUT: "90000"
+  implementer:
+    MCP_TIMEOUT: "90000"
 
 # Project root (absolute path)
 project_root: "${PROJECT_ROOT:/home/leo/src/dark-factory}"
@@ -1441,6 +1557,19 @@ project_root: "${PROJECT_ROOT:/home/leo/src/dark-factory}"
 sandbox:
   enabled: true
   backend: landlock
+
+# Keep the ambient .mcp.json (playwright) out of every orchestrator role
+# session (task 10451). The orchestrator-built config already supplies
+# fused-memory and escalation; plan-tools and verdict-tools are injected per
+# role. Like `sandbox.*`, it is not hot-reloadable: it takes effect at the
+# next orchestrator restart.
+strict_mcp_config: true
+
+# Leo 2026-12-13, gate 10455: the reviewer's system prompt carries CLAUDE.md
+# (task 10454), so its prefix and the CLAUDE.md tokens are read from cache across
+# worktrees instead of being written again per dispatch. One role first; a
+# one-week read of its sessions gates the rest. Hot-reloadable (green tier).
+claude_md_in_system_prompt: [reviewer_comprehensive]
 
 # Post-merge staleness hook — U2 restart-on-merge for the orchestrator fleet
 # itself. Flips the (previously dormant, enabled=False-by-default) coordinator
@@ -1561,7 +1690,7 @@ merge_verify_breadth: "full"
 # through the leg below. tests/scripts/test_merge_gate_history_leg.py keeps the
 # marks, this leg's segments and the flag in step.
 merge_gate_history_pure: true
-merge_gate_history_test_command: "uv run --directory fused-memory pytest tests/ -m 'reads_git_history and not integration' --tb=short -q --timeout=300 && uv run --directory orchestrator pytest tests/ -m 'reads_git_history and not warm_lane_bash' --tb=short -q --timeout=300 && uv run --directory dashboard pytest tests/ -m reads_git_history --tb=short -q --timeout=300"
+merge_gate_history_test_command: "uv run --directory fused-memory pytest tests/ -m 'reads_git_history and not integration and not large and not host' --tb=short -q --timeout=300 && uv run --directory orchestrator pytest tests/ -m 'reads_git_history and not warm_lane_bash and not large and not host' --tb=short -q --timeout=300 && uv run --directory dashboard pytest tests/ -m 'reads_git_history and not large and not host' --tb=short -q --timeout=300"
 # Workflow-side train former OFF (Leo's ruling, 2026-10-29). It is the same
 # opportunistic batching as coalescing and formed no trains in 399k events
 # (task 5375); deep merge-ahead chains batch queued singles instead. Its
@@ -1594,6 +1723,14 @@ merge_train_max_members: 3
 # serialized), accepted against the oversubscription-flake churn it removes.
 merge_verify_max_concurrent_modules: 1
 
+# Detached merge-lane main-health probes run one at a time
+# (orchestrator/src/orchestrator/main_probe_turns.py::MainProbeTurns). The
+# merge verify and the synchronous probe are not counted, and the probes run at
+# role merge, so they never wait on task admission. Green tier: live-tunable
+# via mcp__escalation__reload_config. Design:
+# plans/verify-oversubscription-control-prd.md §10.
+deferred_main_probe_max_concurrent: 1
+
 # Verify-result cache in log mode for both roles: plans/verify-result-cache-prd.md § Modes and rollout, A3.
 # The code default stays off; merge 'on' waits for epsilon (task 5655).
 # Remote replay logs first (A5.2); 'on' is an operator action after three days in log, and remote_merge_mode on also waits for epsilon (task 5655).
@@ -1603,23 +1740,26 @@ verify_cache:
   remote_task_mode: log
   remote_merge_mode: log
 
-# ── Lever C (multi-host post-merge verify): laptop runner, prefer_remote ──────
-# ENABLED 2026-09-30 (task 5053 = D1; plans/merge-lane-throughput-prd.md). leo-laptop
-# joins this project's merge-verify pool. It takes effect at the next orchestrator
-# restart of ANY kind (coordinator, staleness backstop, liveness revive); task 5054
-# (D2) is the deliberate one. Measured 2026-09-03 on reify's workload: the laptop
-# verifies ~2.5x faster than this workstation (p50 17.4 vs 43.4 min) and sits
-# 78-88% idle while this host's CPU is the lane bottleneck. DF's own measurement,
-# 2026-09-30: the laptop ran DF's full 9-module gate in ~12.7 min against 57-75 min
-# locally. Fail-safe: an unreachable laptop falls back to local, never stalls.
-# Every laptop verify runs in an immutable checkout of the dispatcher's own deployed
-# sha under gate_checkouts_path, cloned from df_checkout_path (task 6565). Both are
-# laptop paths and are restart-tier.
-# Laptop-side knobs live on leo-laptop, not here: its dark-factory-laptop.yaml sets
-# merge_verify_max_concurrent_modules: 1 and verify_use_cgroup_scope: true.
+# ── Lever C (multi-host post-merge verify): remote verify host, prefer_remote ──
+# ENABLED 2026-09-30 (task 5053 = D1; plans/merge-lane-throughput-prd.md). A remote
+# verify host joins this project's merge-verify pool. The host is declared in the private
+# roster file, not in this file (SETUP.md §12; orchestrator/src/orchestrator/config.py::_roster_verify_runners),
+# and the pool takes effect at the next orchestrator restart of ANY kind (coordinator,
+# staleness backstop, liveness revive); task 5054 (D2) is the deliberate one. Measured
+# 2026-09-03 on reify's workload: the remote host verifies ~2.5x faster than this
+# workstation (p50 17.4 vs 43.4 min) and sits 78-88% idle while this host's CPU is the
+# lane bottleneck. DF's own measurement, 2026-09-30: the remote host ran DF's full
+# 9-module gate in ~12.7 min against 57-75 min locally. Fail-safe: an unreachable host
+# falls back to local, never stalls.
+# Every remote verify runs in an immutable checkout of the dispatcher's own deployed
+# sha under the host's gate_checkouts_path, cloned from its df_checkout_path (task 6565).
+# Both are remote-host paths and are restart-tier.
+# Host-side knobs live in this project's host_config in the roster, rendered to the
+# host's verify_runners[].config_path by provision_verify_host.sh --sync-config, not
+# here: it sets merge_verify_max_concurrent_modules: 1 and verify_use_cgroup_scope: true.
 # verify_cgroup_memory (orchestrator/src/orchestrator/config.py::VerifyCgroupMemoryConfig,
-# task 6106) is the field that replaces the laptop's per-scope systemd drop-ins; moving
-# leo-laptop onto it, with the ruled values, and removing the drop-ins is task 8384.
+# task 6106) is the field that replaces the host's per-scope systemd drop-ins; moving
+# the host onto it, with the ruled values, and removing the drop-ins is task 8384.
 # A memory-killed leg is a no-verdict that falls back to local (task 6667).
 # TRUST-ANCHOR TRADE-OFF, EYES OPEN: prefer-local existed because local is the trust
 # anchor (a laptop false green landed a red commit, #5120). Under prefer_remote nearly
@@ -1627,8 +1767,8 @@ verify_cache:
 # standing fidelity guard: 1 in 20 landings (Leo's ruling 2026-11-20, down from 1 in 10;
 # the key stays explicit so the value sits beside this rationale). A drift check leases
 # BOTH hosts and runs both legs. Measured 2026-11-12 to 2026-11-19: 14 checks held the
-# workstation merge slot 9.5 h and the laptop's 2.6 h. 77 checks since 2026-10-03 gave 72
-# agreements and 5 divergences: one real laptop false green (2026-10-15), four
+# workstation merge slot 9.5 h and the remote host's 2.6 h. 77 checks since 2026-10-03
+# gave 72 agreements and 5 divergences: one real remote false green (2026-10-15), four
 # workstation-side noise. Leo ruled the check is worth keeping at half the rate.
 # verify_cross_check_remote_green: false (2026-10-02, task 5416 OFF step). Leo ruled on
 # esc-5416-2 to shorten the parity window to one day and pre-approved the OFF step. The
@@ -1636,17 +1776,11 @@ verify_cache:
 # local re-verify of every non-trivial remote green): dark_factory verdict_parity_ok x13,
 # zero mismatch or inconclusive. reload_config re-reads this file and takes no arguments,
 # so OFF needs this key; deleting it restores TRUE on the next reload.
-# ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config);
-# enabled: false, or dropping this block, needs a restart (verify_runners and
-# verify_drift_check_every_n_lands are restart-only).
-verify_runners:
-  - name: laptop
-    ssh_host: leo-laptop
-    git_remote: leo-laptop
-    config_path: /home/leo/.config/orchestrator/dark-factory-laptop.yaml
-    df_checkout_path: /home/leo/src/dark-factory
-    gate_checkouts_path: /home/leo/src/dark-factory-gate
-    enabled: true
+# ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config).
+# To drop the host for this project only, remove this project's entry under the host's
+# `projects:` in the roster. `enabled: false` on the host's roster entry, or dropping the
+# host, takes it out of EVERY project's pool on this workstation. Both need a restart
+# (verify_runners and verify_drift_check_every_n_lands are restart-only).
 verify_host_policy: prefer_remote
 verify_drift_check_every_n_lands: 20
 verify_cross_check_remote_green: false
@@ -1658,19 +1792,24 @@ verify_cross_check_remote_green: false
 # 2026-11-10, gate 6673 (task ε) step 4: the three-day parity window opens on these
 # values. Both parity knobs are on for the window only; Leo rules at its end (PRD §12
 # Q7: cross-check 0 and red-confirm off after a zero-disagreement window, the 5416
-# precedent). The laptop side (verify_admission_task_slots: 3 since 2026-11-15,
-# verify_admission_pytest_n: "8") lives in leo-laptop's dark-factory-laptop.yaml.
+# precedent). The remote-host side (verify_admission_task_slots: 3 since 2026-11-15,
+# verify_admission_pytest_n: "8") lives in the host's per-project yaml (rendered from the
+# roster's host_config).
 # 2026-11-13, gate 6673 step 6, Leo's ruling (esc-6673-1): keep remote legs on, turn
-# red-confirm off, and keep the cross-check at 5 until task 7030 lands. 7030 gives the
-# laptop a pinned reify checkout; until then three reify-dependent guards can skip
-# there silently. The cross-check then goes to 0. Measurements:
+# red-confirm off, and keep the cross-check at 5 until reify state could no longer split
+# verdicts between the workstation and the remote host. 2026-11-27 (esc-11681-1): that
+# condition is met without task 7030 (cancelled as superseded), so the cross-check is
+# off. Tasks 11623 and 11630 took the lock-charter and verify-plan reify reads off the
+# merge gate. The one reify read left, the watchdog port test, always skips on the
+# workstation, so it can red only the remote host: not the false-green the cross-check samples.
+# Measurements:
 # plans/merge-lane-throughput-prd.measurements/2026-11-10-task-6673-remote-task-leg-window.md.
 # 2026-11-15, Leo: remote_modules [orchestrator] -> remote_all. Every task verify is
-# eligible for leo-laptop, whose dark-factory-laptop.yaml went to 3 task slots.
+# eligible for the remote verify host, whose per-project yaml went to 3 task slots.
 verify_task_host_policy: remote_all            # local | remote_modules | remote_all
 verify_task_remote_modules: [orchestrator]     # read only under remote_modules
 verify_task_remote_red_confirms_locally: false # off after the window (2 raw / 0 adjudicated splits)
-verify_task_remote_cross_check_every_n: 5      # kept until task 7030 lands, then 0
+verify_task_remote_cross_check_every_n: 0      # off: reify can no longer cause a false remote green (11623, 11630); esc-6673-1
 # ROLLBACK: verify_task_host_policy: local (or delete the keys) + mcp__escalation__reload_config.
 
 # Pre-merge rebase: the merge phase only REBASES (Leo, 2026-10-09, task 6580).
@@ -1770,14 +1909,110 @@ git:
       command: "uv run pytest -m warm_lane_bash"
       cwd: "orchestrator"
       fix_task_priority: "high"
+    # Cost classes large and host run here, one entry per module leg holding
+    # marked tests (task 8398): docs/test-cost-classes.md, pinned both ways by
+    # orchestrator/tests/test_cost_class_lane_placement.py.
+    - name: cost-class-off-gate-client-feed
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "client-feed"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-cockpit
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "cockpit"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-dashboard
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "dashboard"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-fused-memory
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "fused-memory"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-orchestrator
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "orchestrator"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-shared
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "shared"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-scripts
+      command: "uv run --project shared pytest tests/scripts/ scripts/tests/ --import-mode=importlib -m 'large or host'"
+      cwd: "."
+      fix_task_priority: "medium"
     # The verify-result cache audit (plans/verify-result-cache-prd.md § Audit, task 5655).
     # PROJECT_ROOT points the head's own config at the lane worktree, so the
     # audited module set is the head's. DF_VERIFY_CACHE=off forces both roles'
     # cache modes off (A3). Its red handler is verify_cache/audit_hook.py.
+    # Every landed head still gets the full audit as its detect. A red pass's
+    # confirm reruns only the detect's failing tests, as `audit-run
+    # <module>::<node id> ...` (confirm_appends_ids; task 12491, Leo ruling 2 on
+    # gate 10458), so nothing may follow --config in the command.
+    # SWITCHED OFF 2026-12-10 by Leo's ruling [task 13559]: the cache replays nothing
+    # yet, so the audit protects no replay while it ran about five full-suite passes a
+    # day. Stage 1's observed pass runs as its own lane command (verify-cache-observe,
+    # task 13326), not through this entry; whether the audit returns is decided with
+    # stage 2 (plans/verify-result-cache-prd-a7-stage2-design-record.md).
     - name: verify-cache-audit
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache audit-run --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "high"
+      confirm_appends_ids: true
+      enabled: false
+    # Stage 1's observed pass (plans/verify-result-cache-prd-a7-per-test.md A7.2, A7.21,
+    # task 13326): every module's test suite run with the observer on. The command itself
+    # starts a pass at most once every 24 hours and otherwise exits at once. It reports to
+    # the observation store and never names a failing test to the lane, so there is no
+    # confirm_appends_ids. `enabled: false` switches it off.
+    - name: verify-cache-observe
+      command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "high"
+    # Stage 1's report (plans/verify-result-cache-prd-a7-per-test.md A7.4, A7.21, task 13335):
+    # the defect tables, key figures and observing cost read from the observation store,
+    # run after the observed pass so a lane pass that observed also reports on it. It runs
+    # no test, so it is cheap on every lane pass; it files defect tasks itself, at most
+    # once per 24 hours (--file-every-hours). It is red only when it could not read what
+    # the passes wrote. Removing this entry switches it off.
+    - name: verify-cache-report
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache report --config dark-factory-orchestrator.yaml --file-every-hours 24'
+      cwd: "."
+      fix_task_priority: "medium"
+    # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
+    # command, writing each green module's recordings to the main checkout's registry.
+    # SWITCHED OFF 2026-12-07 by Leo's ruling (task 13119): the recorder records one
+    # small module (sampler) and refuses every other module whole, yet each run took
+    # 1.5 to 4.7 hours and delayed every lane pass. Off until the per-test recorder is
+    # rebuilt (plans/verify-result-cache-prd.md, amendment A7 when it lands); the
+    # rebuild's own leaf switches it back on at one run a day.
+    - name: verify-cache-record
+      command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache record-run --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "medium"
+      enabled: false
+    # The test-environment census (plans/verify-result-cache-prd-a7-per-test.md A7.7):
+    # which tests fail only with both test-environment switches on. It exits 0 unless it
+    # could not run, and files the failing tests itself, slowly (a test must fail in two
+    # censuses). It runs once a day (--every-hours 24) and must stay after every
+    # cost-class-off-gate-* entry. Leaf σX removes this entry once both changes are
+    # switched on.
+    - name: verify-cache-env-census
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "medium"
+    # The weekly cost-class cadence (task 13851; Leo's ruling of 2026-12-13 on gate 8399:
+    # report only, no landing refused). It measures at most once a week (--every-days 7)
+    # and otherwise exits at once, unless growth from an earlier run is not yet settled,
+    # which it offers again. A due run writes the week's baseline and its growth since the
+    # previous one under the main checkout's data/cost_class_baseline/, files notable
+    # growth per docs/quality-findings-contract.md §13, and exits 2 when it could not run,
+    # 3 when it could not file growth it offered, and 4 when it filed but could not record
+    # which growth is still unsettled. Details: docs/test-cost-classes.md,
+    # "The weekly cadence".
+    - name: cost-class-cadence
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/cost_class_cadence.py --every-days 7 --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "low"
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot
@@ -1821,31 +2056,23 @@ convert_to_blocked_enforce: true
 # window. Restart-only, so it goes live at the next fleet restart.
 workflow_exit_contract_enforce: true
 
-# INTERIM (Leo 2026-11-13): raise the starvation watchdog's lock_refused/dual
-# threshold from the default 50 so a task must be refused in more scans before
-# it is announced. That cuts the post-restart bursts of the auto-pin cap L1
-# (plans/starvation-cap-study-2026-11-12.md). The cap itself stays 3. Task 9636
-# makes that L1 change-driven and restart-safe, and DELETES this block when it
-# lands. Green tier: applied with reload_config.
-starvation_watchdog:
-  skip_threshold: 150
-
 psi_admission:           # PRD plans/load-throttle-harmonisation-prd.md §6.2 (2026-09-08)
   mem_some_avg10: 15.0
   mem_full_avg10: 3.0
-  io_some_avg10: 40.0
+  io_full_avg10: 8.0      # PRD §6.2 amendment of 2026-11-26 (Leo's ruling, task 11899)
   runqueue_ratio: 6.0     # calibrated: plans/load-threshold-calibration-2026-11-03.md (esc-5219-1)
   min_inflight_floor: 3
   # cpu_some_avg10 and own_cpu_some_avg10 deliberately absent: off (D1, D2)
+  # io_some_avg10 absent: off by code default since the 2026-11-26 amendment (io_full replaces it)
 
 # Task 5057 (deep-chain canary; plans/deep-merge-ahead-prd.md), Leo's ruling B of
 # 2026-10-20: carry the flip (carrier 7619) one week after reify's canary 3189.
 # Reify's week was neutral: 122 merge verifies, 95 landings (66 the week before),
 # 2 deep verifies, 1 chain landing, 0 chain-attributed red.
 # Since task 8528 chain_cap is the kill switch only: any positive value turns
-# chains on, and 6 is not a bound. merge_deep.depth_table sets the depth from
-# the rolling per-item pass estimate (plans/merge-lane-policy-prd.md D6/D7); it
-# is left at the code default (depth 3 at 0.75 up to depth 12 at 0.992), so no key here.
+# chains on, and 6 is not a bound. Since task 11055 the batch rule
+# (plans/merge-pool-batches-prd.md 6.5) sizes and fills each batch within the
+# merge_evidence caps; the depth table it replaced is gone.
 # STOP RULE: chain_cap: 0 if gates per landed item exceed 1.0, or on any
 # chain-attributed red main or rebase-conflict cluster. Green tier: reload_config
 # applies a change without a restart. The coalesce test this flip once redded
@@ -1854,6 +2081,27 @@ merge_deep:
   chain_cap: 6
   # No warm spec pool here, so builds are git-only (8 builds, max 31 s).
   chain_build_timeout_secs: 300
+
+# Culprit scans of a red batch (task 11052; plans/merge-pool-batches-prd.md D6).
+# auto acts as on until task beta1 fits the scan's cost. Green tier: scan: off
+# applied with mcp__escalation__reload_config is the kill switch; red batches then
+# send their members alone, and each waiting scan is abandoned to that fallback
+# unrun (merge_scan reason scan_off). A scan already running runs to its end.
+# merge_deep.chain_cap: 0 still turns batching off.
+merge_evidence:
+  scan: auto
+
+# MERGE POOL PROMOTION PERIOD (2026-12-12, task 13626,
+# plans/priority-at-later-gates-prd.md D9). Under merge_pool.order: priority, a
+# request below 'high' rises one tier per promote_after_secs waited since its own
+# enqueue. That period is what scripts/merge_pool_promotion_period.py printed for
+# 2026-11-28..2026-12-12: n=402 merge requests, p95 33947 s, rounded up to the
+# hour. Order stays arrival until gate ι2 (the human gate of D14) flips it; picks
+# still record the promoted rank. Both leaves are green tier: they apply at the
+# next mcp__escalation__reload_config.
+merge_pool:
+  order: arrival
+  promote_after_secs: 36000
 
 # Merge pre-verify screen (task 7919). Kill switch: a hot reload of manifest: null.
 # It fails open; a streak of errored screens files merge_screen_unavailable.
@@ -1867,8 +2115,14 @@ merge_screen:
 # docs/narrow-merge-gate.md. Green tier: to roll back, set enabled: false and
 # apply it with mcp__escalation__reload_config. Docs and comments merges still
 # keep FIFO order; the docs lane is task 10996.
+# reverify_docs_delta (task 6661; Leo's ruling, gate task 10572 Q8): when main
+# moves under a verified request by a docs-only change, the re-verify gate runs
+# the docs checks on the rebased tree instead of the full gate, and the verifies
+# stacked on that request are kept. To roll back only this, set it false and
+# apply it with mcp__escalation__reload_config.
 narrow_merge_gate:
   enabled: true
+  reverify_docs_delta: true
   docs_paths:
     - "*.md"
     - "docs/**/*.md"
@@ -1913,7 +2167,7 @@ fairness:
 # verify_admission_gate.py::gate_for, keyed by the resolved slots dir, hands cells
 # production's gate. Cells therefore verify with role='task' on the same
 # AdmissionGate and flock as production (verify_admission_task_slots, above). With remote
-# task legs (6673) moving production's legs to leo-laptop, the workstation semaphore
+# task legs (6673) moving production's legs to the remote verify host, the workstation semaphore
 # frees more often, so it can absorb more verifies per completed task.
 # FINDING (read from code, 2026-11-19): shadow cell verifies are LOCAL-ONLY.
 # evals/shadow_invocation.py::SHADOW_PROFILE gives a shadow cell
@@ -1922,8 +2176,9 @@ fairness:
 # constructed only in harness.py, so no cell reaches it and every cell verifies on the
 # workstation. Each extra cell lands entirely on the workstation's task slots, which
 # bears on how far to raise this. Do not raise above 2 without remote cell verifies.
-# No shadow runner is wired in production yet (shadow_eval.py::ShadowCoordinator is never
-# constructed in orchestrator/src), so this value has no runtime effect until one is.
+# Every run builds a shadow coordinator (harness.py::Harness._start_shadow_eval, task 5388),
+# but shadow_eval.enabled is not set here and defaults to false, so this value has no
+# runtime effect until shadow eval is enabled.
 # verify_admission_task_slots is deliberately untouched by this task (value and history:
 # plans/verify-admission-task-slots-gate.md).
 # Rollback: one reload_config with max_concurrent back at 1 (or delete this block).

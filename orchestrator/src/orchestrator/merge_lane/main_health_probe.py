@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
@@ -28,9 +29,11 @@ from orchestrator.event_store import EventStore
 from orchestrator.flake_recorder import record_flake_observation
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
+from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import _emit_merge_attempt
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
+from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.verify import (
     FlakeObservationSink,
     VerifyResult,
@@ -94,7 +97,7 @@ def _build_main_health_outcome(verify: VerifyResult, probe_sha: str) -> MergeOut
     main HEAD fold to one escalation parent).
     """
     detail = verify.failure_report()
-    suffix = (verify.cause_hint or verify.summary or '')[:160]
+    suffix = clip_cause(verify.cause_hint or verify.summary or '')
     reason = (
         f'{MAIN_HEALTH_RED_REASON_PREFIX} '
         f'(category={verify.category!r}): {suffix}'
@@ -165,7 +168,7 @@ async def _bare_main_fails_alike(
     """``(is_preexisting, probe_sha)``: whether bare main fails *verify*'s way, at which sha."""
     return await verify_failure_is_preexisting_on_main(
         req.worktree, req.config, req.module_configs, req.task_files,
-        verify, git_ops,
+        verify, git_ops, role='merge',
         flake_sink=_main_probe_flake_sink(
             req, event_store=event_store, escalation_queue=escalation_queue,
         ),
@@ -245,10 +248,14 @@ class MainHealthProbeHandles:
     production call site passes
     ``SpeculativeMergeWorker._auto_heal_main_health_deferred`` (task 2564
     step-24).
+
+    Every detached probe takes a turn from ``probe_turns`` (task 5139): the
+    worker passes its single instance, and bare/test handles get their own.
     """
 
     background_tasks: set[asyncio.Task] = dataclasses.field(default_factory=set)
     auto_heal: AutoHeal | None = None
+    probe_turns: MainProbeTurns = dataclasses.field(default_factory=MainProbeTurns)
 
 
 async def _main_is_still_at(git_ops: GitOps, req: MergeRequest, probe_sha: str) -> bool:
@@ -402,7 +409,7 @@ def file_main_health_escalation(
 ) -> str | None:
     """File (or fold) a dedup'd ``preexisting_main_break`` escalation for a
     confirmed pre-existing main-red *outcome* (task 2564).  *detail* defaults
-    to ``outcome.reason``.
+    to ``outcome.reason``, and the summary is its first line, the cause.
 
     Returns the id of the SURVIVING (parent) escalation, or ``None`` when
     *escalation_queue* is None.  A folded submission returns the PARENT's id
@@ -438,7 +445,7 @@ def file_main_health_escalation(
         agent_role='orchestrator',
         severity='blocking',
         category='preexisting_main_break',
-        summary=outcome.reason[:200],
+        summary=clip_summary(outcome.reason.split('\n', 1)[0]),
         detail=outcome.reason if detail is None else detail,
         suggested_action=suggested_action,
         dedupe_fingerprint=fp,
@@ -506,6 +513,10 @@ def spawn_main_health_probe(
     sequence of failing merges for the same task must not pile up duplicate
     probes.
 
+    The spawned task first waits for a turn from ``handles.probe_turns``,
+    at most ``deferred_main_probe_max_concurrent`` at once; a probe still
+    waiting for its turn is in flight for the dedup and the return value.
+
     Registers the spawned task into ``handles.background_tasks`` with a
     discard done-callback, named ``f'main-health-probe-{req.task_id}'`` so
     ``SpeculativeMergeWorker``'s existing ``self._background_tasks``
@@ -537,11 +548,16 @@ def spawn_main_health_probe(
         return True
     try:
         task = asyncio.create_task(
-            _run_deferred_main_health_probe(
-                git_ops, req, verify,
-                escalation_queue=escalation_queue, event_store=event_store,
-                auto_heal=handles.auto_heal,
-                origin_is_local=origin_is_local,
+            handles.probe_turns.run(
+                functools.partial(
+                    _run_deferred_main_health_probe,
+                    git_ops, req, verify,
+                    escalation_queue=escalation_queue, event_store=event_store,
+                    auto_heal=handles.auto_heal,
+                    origin_is_local=origin_is_local,
+                ),
+                limit=lambda: req.config.deferred_main_probe_max_concurrent,
+                label=req.task_id,
             ),
             name=task_name,
         )

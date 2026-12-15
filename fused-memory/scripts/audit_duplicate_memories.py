@@ -20,7 +20,7 @@ about what a cluster IS -- only about which pairs are candidates.
     dominate this corpus, structurally blind to paraphrase.
   - ANN: each record's OWN stored Qdrant vector (fetched by
     ``scroll_by_metadata(..., with_vectors=True)``) used as the query vector
-    for ``query_points``. Catches same-meaning/different-wording pairs the
+    for ``Mem0Backend.nearest_points``. Catches same-meaning/different-wording pairs the
     lexical scan cannot, at zero embedding API calls and with no second
     metric space.
 
@@ -148,9 +148,9 @@ it would duplicate one of those two schedules.
 Structural parallel to ``scripts/audit_duplicate_tasks.py`` (union-find
 near-duplicate clustering + pick_survivor + dry-run/apply split) and the Mem0
 sweep-script family (``scripts/prune_recon_cycle_summaries.py``,
-``scripts/sweep_orphan_flag_markers.py``): enumerate via
-``memory.mem0.scroll_by_metadata``, delete losers via
-``memory.delete_memory`` best-effort.
+``scripts/sweep_orphan_flag_markers.py``): enumerate via the Mem0 backend's
+``scroll_by_metadata``, delete losers via the service's ``delete_memory``
+best-effort, both taken from the one ``MaintenanceStores`` the run opens.
 
 Read-only against the live corpus except for ``--apply`` deletions and the
 artifact directory (memory-eval PRD §7).
@@ -209,17 +209,17 @@ import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
 
 from fused_memory.canonical_marker import is_canonical
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.reconciliation.recon_prose_grammar import (
     LIVE_TASK_STATUS_RE,
     POINT_IN_TIME_CHECK_RE,
     TASK_REF_RE,
     # `WIDE_CLAUSE_BOUNDARY_RE` is for ALLOWLISTED consumers only — an AST
-    # scan over `src/` and `scripts/` (tests/test_task_filter.py
+    # scan over `src/` and `scripts/` (tests/test_recon_prose_grammar.py
     # ::test_clause_split_re_has_no_out_of_module_consumers) enforces an
     # explicit allowlist, because the WIDENED splitter is only defensible for
     # callers that fail toward something self-healing. This module qualifies:
@@ -228,9 +228,8 @@ from fused_memory.reconciliation.task_filter import (
     # `test_no_liveness_member_is_ever_a_delete_candidate` and
     # `test_the_apply_gate_is_never_handed_a_liveness_group`) — and the report
     # is regenerated from scratch every run, so an over-long clause costs a
-    # reviewer one glance and is gone next cycle. Same fail-safe direction as
-    # the two soft-block write gates, which is why `STRICT_CLAUSE_BOUNDARY_RE`
-    # is the WRONG constant here: its narrow alphabet is precisely what
+    # reviewer one glance and is gone next cycle. That fail-safe direction is
+    # why `STRICT_CLAUSE_BOUNDARY_RE` is the WRONG constant here: its narrow alphabet is precisely what
     # returned the empty set on all four real records.
     #
     # Report-only bounds what `--apply` can DELETE, not what the metric
@@ -246,6 +245,9 @@ from fused_memory.reconciliation.task_filter import (
 from fused_memory.utils.created_at import parse_created_at
 from fused_memory.utils.mem0_content_keys import mem0_payload_text
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.backends.mem0_client import Mem0Backend
 
 logger = logging.getLogger('audit_duplicate_memories')
 
@@ -433,14 +435,14 @@ def _lexical_pairs_scored(
 
 
 # The live task-table fields a liveness snapshot reports, enumerated ONCE and
-# deliberately the SAME four `task_filter.LIVE_TASK_STATUS_RE` gates on, so
+# deliberately the SAME four `recon_prose_grammar.LIVE_TASK_STATUS_RE` gates on, so
 # "what counts as a live field" keeps one definition shared with the gate that
 # forces these observations into their durable point-in-time form.
 #
 # That alignment is now LOAD-BEARING, not merely tidy: both call sites below
 # prefilter on `LIVE_TASK_STATUS_RE`, which is only semantics-preserving while
 # every name here is one the imported gate also recognises in assignment form.
-# Adding a field here without the matching `task_filter` change would silently
+# Adding a field here without the matching `recon_prose_grammar` change would silently
 # start DROPPING real snapshots rather than counting them — the parametrized
 # premise guard in `TestLivenessDetectorRegexBudget` exists to catch exactly
 # that edit.
@@ -621,12 +623,11 @@ def extract_liveness_snapshot_fact(record: dict) -> str | None:
     Classification requires BOTH markers:
 
     * ``POINT_IN_TIME_CHECK_RE`` — the timestamped "liveness check performed
-      <date>" framing. Requiring it is not incidental: gate 2628
-      (``task_filter.frames_live_task_status_as_current_fact``) BLOCKS the
-      bare current-fact framing in the four gated categories, so every
-      liveness observation written since it landed necessarily carries this
-      framing. Requiring it therefore costs no recall on the corpus this
-      detector sweeps.
+      <date>" framing. Requiring it is not incidental: from task 2628 until
+      task 10087 a reconciliation write gate refused the bare current-fact
+      framing (``recon_prose_grammar.frames_live_task_status_as_current_fact``)
+      in four categories, so the liveness observations written in that window
+      carry this framing.
     * At least one extractable ``<live_field>=<value>`` assignment. A
       ``LIVE_TASK_STATUS_RE`` paraphrase ("actively driven by") names no
       readable fields, so there is no fact to key on.
@@ -672,7 +673,7 @@ def liveness_snapshot_subject_task_ids(record: dict) -> set[str]:
     costs a reviewer one glance, never data.
 
     Every id is coerced to ``str`` and blanks are dropped — the project-wide
-    convention ``memory_service._normalize_task_id_metadata`` enforces at every
+    convention ``memory_metadata_policy.normalize_task_id_metadata`` enforces at every
     write boundary, so an int ``94`` and the string ``'94'`` are one subject
     rather than two. A ``related_task_ids`` that is not a collection degrades
     without raising: a scalar contributes itself, anything else contributes
@@ -791,9 +792,8 @@ def liveness_snapshot_subject_facts(
     unconditional *core_fact* bucket.
 
     The clause-scoped key comes from splitting the content with
-    ``task_filter.WIDE_CLAUSE_BOUNDARY_RE`` and reading each clause's task refs
-    (``TASK_REF_RE``) and ``<field>=<value>`` assignments separately — the
-    technique ``task_filter.find_conflicting_task_status_ids`` uses — unioned
+    ``recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`` and reading each clause's task refs
+    (``TASK_REF_RE``) and ``<field>=<value>`` assignments separately, unioned
     over the clauses that NAME the subject. A clause ``_readable_field_pairs``
     declines contributes nothing rather than a survivors-only fragment: the
     record-level gate has already proved every recognised field in the whole
@@ -942,7 +942,7 @@ def find_liveness_snapshot_recurrences(
 
     The core fact is keyed PER SUBJECT by ``liveness_snapshot_subject_facts``,
     which splits the content into clauses with
-    ``task_filter.WIDE_CLAUSE_BOUNDARY_RE`` and adds each subject's own
+    ``recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`` and adds each subject's own
     clause-scoped key beside the whole-record one — but only when BOTH of
     that function's gates hold: the DIVERGENCE gate
     (the record's union key names one field twice) and the FIELD-VOCABULARY
@@ -964,7 +964,7 @@ def find_liveness_snapshot_recurrences(
     (``TestLivenessSubjectFactsIsAdditive``).
 
     Clause scoping was INERT when the detector was first written:
-    ``task_filter``'s clause splitter split on EVERY ``.``, shattering
+    ``recon_prose_grammar``'s clause splitter split on EVERY ``.``, shattering
     ``dark-factory-orchestrator.yaml`` mid-sentence, and the real content
     writes ``task/94``, which ``TASK_REF_RE``'s separator did not match —
     together the EMPTY SET on all four real records. Task 3403 fixed both at
@@ -2589,7 +2589,7 @@ def build_metric_series(
 
 
 async def fetch_memories(
-    memory: Any,
+    mem0: Mem0Backend,
     project_id: str,
     *,
     categories: Iterable[str] = ALL_CATEGORIES,
@@ -2613,7 +2613,8 @@ async def fetch_memories(
     never deleted.
 
     Args:
-        memory: Live (or mock) MemoryService instance.
+        mem0: Live (or mock) Mem0Backend. Only ``scroll_by_metadata`` is
+            touched.
         project_id: Project scope to scan.
         categories: Categories to enumerate (default: all three Mem0 ones).
         scan_limit: Max points PER CATEGORY.
@@ -2646,7 +2647,7 @@ async def fetch_memories(
         # that category's counts, so nothing is lost from the disclosure.
         if category in scan_stats:
             continue
-        raw_records = await memory.mem0.scroll_by_metadata(
+        raw_records = await mem0.scroll_by_metadata(
             scope, {'category': category}, limit=scan_limit, with_vectors=with_vectors,
         ) or []
         scan_stats[category] = {
@@ -2670,7 +2671,7 @@ async def fetch_memories(
 
 
 async def fetch_procedural_memories(
-    memory: Any,
+    mem0: Mem0Backend,
     project_id: str,
     scan_limit: int = 5000,
 ) -> list[dict[str, Any]]:
@@ -2686,7 +2687,7 @@ async def fetch_procedural_memories(
     scan stats the truncation guard and the metrics series both need.
     """
     records, _scan_stats = await fetch_memories(
-        memory, project_id,
+        mem0, project_id,
         categories=('procedural_knowledge',),
         scan_limit=scan_limit,
     )
@@ -2971,7 +2972,7 @@ would be a self-inflicted load spike.
 
 
 async def fetch_ann_neighbors(
-    memory: Any,
+    mem0: Mem0Backend,
     project_id: str,
     records: list[dict[str, Any]],
     *,
@@ -2982,16 +2983,15 @@ async def fetch_ann_neighbors(
 ) -> tuple[dict[Any, list[dict[str, Any]]], dict[str, int]]:
     """ANN neighbours for each record, queried with the record's OWN vector.
 
-    Mirrors ``task_curator.search_corpus``'s ``query_points`` call, retargeted
-    from the curator's own collection to the Mem0 collection. The query vector
+    One ``Mem0Backend.nearest_points`` read per record, the public ANN read
+    over the project's Mem0 collection. The query vector
     is the embedding Mem0 already stored (fetched by
     ``scroll_by_metadata(..., with_vectors=True)``), NOT a freshly-embedded
     string: the detector therefore makes zero embedding API calls at runtime
     and cannot drift into a second metric space.
 
-    The record's CATEGORY is pushed into the query as a payload filter (the
-    same ``Filter``/``FieldCondition``/``MatchValue`` shape
-    ``Mem0Backend.scroll_by_metadata`` and ``count_by_metadata`` build). The
+    The record's CATEGORY is pushed into the query as ``nearest_points``'
+    *category*, which the backend turns into a payload equality filter. The
     collection holds every category, so an unfiltered ``top_k`` could be spent
     entirely on records the per-category sweep will discard — the genuine
     same-category candidates cut off below them would be lost recall the ANN
@@ -3001,7 +3001,7 @@ async def fetch_ann_neighbors(
     unfiltered exactly as before.
 
     Args:
-        memory: Live (or mock) MemoryService instance.
+        mem0: Live (or mock) Mem0Backend. Only ``nearest_points`` is touched.
         project_id: Project scope to query.
         records: Normalised records, each optionally carrying ``'vector'``.
         top_k: Neighbours wanted per record. The query asks for ``top_k + 1``
@@ -3039,8 +3039,6 @@ async def fetch_ann_neighbors(
             for a record that was never asked: the recall lost to missing
             calibration stays a counted number either way.
     """
-    from qdrant_client.http import models as qmodels
-
     from fused_memory.models.scope import Scope
 
     neighbors: dict[Any, list[dict[str, Any]]] = {}
@@ -3069,44 +3067,26 @@ async def fetch_ann_neighbors(
         return neighbors, disclosure
 
     scope = Scope(project_id=project_id)
-    collection_name = scope.mem0_collection_name(memory.config.mem0.collection_prefix)
-    client = await memory.mem0._get_async_qdrant()
-
-    filter_by_category: dict[Any, Any] = {}
-
-    def _category_filter(category: Any) -> Any:
-        if not category:
-            return None
-        if category not in filter_by_category:
-            filter_by_category[category] = qmodels.Filter(must=[
-                qmodels.FieldCondition(
-                    key='category', match=qmodels.MatchValue(value=category),
-                ),
-            ])
-        return filter_by_category[category]
-
     semaphore = asyncio.Semaphore(concurrency)
 
     async def _query(record: dict[str, Any]) -> tuple[Any, list[dict[str, Any]] | None]:
         record_id = record.get('id')
         async with semaphore:
             try:
-                result = await client.query_points(
-                    collection_name=collection_name,
-                    query=record.get('vector'),
+                hits = await mem0.nearest_points(
+                    scope, record['vector'],
                     limit=top_k + 1,  # +1 absorbs the guaranteed self-hit
                     score_threshold=score_threshold,
-                    query_filter=_category_filter(record.get('category')),
-                    with_payload=False,
+                    category=record.get('category') or None,
                 )
             except Exception as exc:
                 # Per-record, so one bad point is counted rather than fatal.
                 logger.error('ANN query failed for memory %s: %s', record_id, exc)
                 return record_id, None
         return record_id, [
-            {'id': point.id, 'score': point.score}
-            for point in result.points
-            if point.id != record_id
+            {'id': point_id, 'score': score}
+            for point_id, score in hits
+            if point_id != str(record_id)
         ]
 
     # gather preserves argument order, so `neighbors` is populated in input
@@ -3213,7 +3193,7 @@ async def _run(args: argparse.Namespace) -> int:
     from shared.memory_eval_metrics import run_stamp
 
     import fused_memory.config.schema as _schema
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import maintenance_stores
 
     if args.config:
         os.environ['CONFIG_PATH'] = str(args.config)
@@ -3221,14 +3201,14 @@ async def _run(args: argparse.Namespace) -> int:
     # Fail-CLOSED capability preflight, one probe per run, BEFORE anything.
     #
     # Why THIS line specifically. It sits before ``MemoryService`` is
-    # constructed and before ``memory.initialize()``, so a refused --apply
+    # constructed and before the service's ``initialize()``, so a refused --apply
     # never opens a client at all -- which is also why it stays OUTSIDE the
-    # ``maintenance_service`` entry below. Guarding inside would entangle the
+    # ``maintenance_stores`` entry below. Guarding inside would entangle the
     # refusal with the teardown of a service that was never initialized. It
     # likewise precedes the whole scan:
     # ``fetch_memories``' per-category ``scroll_by_metadata`` with
     # ``with_vectors=True``, ``fetch_ann_neighbors``' per-record
-    # ``query_points`` fan-out, clustering, metrics, and the artifact write.
+    # ``nearest_points`` fan-out, clustering, metrics, and the artifact write.
     #
     # Why run-wide rather than per-record: the delete loop in
     # ``apply_deletions`` wraps each ``memory.delete_memory`` in an
@@ -3273,7 +3253,7 @@ async def _run(args: argparse.Namespace) -> int:
     config = _schema.FusedMemoryConfig()
     async with contextlib.AsyncExitStack() as stack:
         try:
-            _, memory = await stack.enter_async_context(maintenance_service(config=config))
+            stores = await stack.enter_async_context(maintenance_stores(config=config))
         except OSError as exc:
             logger.error(
                 'ABORT: the memory store could not be opened (%s): %s',
@@ -3285,7 +3265,7 @@ async def _run(args: argparse.Namespace) -> int:
         # calibrated: the ANN path is disabled and counted, never run against
         # a guessed threshold.
         ann_thresholds, disclosures = resolve_ann_threshold(
-            memory, args.ann_threshold, categories, project_id=args.project_id,
+            stores.service, args.ann_threshold, categories, project_id=args.project_id,
         )
         # Floor pushed down to Qdrant: the MIN of the resolved cutoffs cannot
         # drop a candidate any category would have accepted (every cutoff is
@@ -3294,7 +3274,7 @@ async def _run(args: argparse.Namespace) -> int:
         ann_threshold = min(ann_thresholds.values()) if ann_thresholds else None
 
         records, scan_stats = await fetch_memories(
-            memory, args.project_id, categories=categories,
+            stores.mem0, args.project_id, categories=categories,
             scan_limit=args.scan_limit, with_vectors=ann_threshold is not None,
         )
         logger.info(
@@ -3305,7 +3285,7 @@ async def _run(args: argparse.Namespace) -> int:
         ann_scores: dict[tuple[int, int], float] = {}
         if ann_threshold is not None:
             neighbors, query_disclosure = await fetch_ann_neighbors(
-                memory, args.project_id, records,
+                stores.mem0, args.project_id, records,
                 top_k=args.ann_top_k, score_threshold=ann_threshold,
                 # The same mapping that gates the pairs below. A record in a
                 # category it does not cover is never queried: its hits could
@@ -3337,7 +3317,7 @@ async def _run(args: argparse.Namespace) -> int:
             # an operator number gates every category, so it is what makes
             # them un-evidenced. One value, one story.
             unevidenced_categories=categories_without_own_cutoff(
-                memory, categories, args.ann_threshold, project_id=args.project_id,
+                stores.service, categories, args.ann_threshold, project_id=args.project_id,
             ),
             scan_coverage={
                 c: {**scan_stats[c], 'scan_limit': args.scan_limit} for c in categories
@@ -3434,7 +3414,7 @@ async def _run(args: argparse.Namespace) -> int:
             return EXIT_RUN_FAILED
 
         result = await apply_deletions(
-            memory, args.project_id, plan, dry_run=False,
+            stores.service, args.project_id, plan, dry_run=False,
             candidates=apply_candidates,
         )
         logger.info(

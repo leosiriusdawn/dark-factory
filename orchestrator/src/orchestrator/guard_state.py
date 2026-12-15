@@ -40,9 +40,7 @@ load and on flush, so an aged-out guard genuinely re-arms and the sidecar's
 growth is bounded without a separate sweeper.
 
 ``now`` is always injected rather than read from the wall clock internally,
-so a caller — and every TTL test — can drive elapsed scenarios deterministically
-(the convention
-``orchestrator/src/orchestrator/chronic_flake.py::FilingLedger`` established).
+so a caller — and every TTL test — can drive elapsed scenarios deterministically.
 """
 
 from __future__ import annotations

@@ -23,6 +23,8 @@ from escalation.queue import EscalationQueue
 from orchestrator.harness import Harness
 from orchestrator.task_ground_truth import RecoveryAction
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixture
 # ---------------------------------------------------------------------------
@@ -305,7 +307,8 @@ class TestAgeGateSweepIntegration:
         harness._escalation_queue = queue
         harness._escalation_events.clear()
 
-        # Recent stamp: just now
+        # Recent stamp: just now. The in-memory cancel grace alone is what
+        # leaves the task.
         harness._workflow_cancel_at[task_id] = time.monotonic()
 
         harness.scheduler.get_statuses = AsyncMock(
@@ -434,13 +437,7 @@ class TestActiveWorkflowGateSuppressesReFile:
         assert task_id in harness._escalation_events, (
             'Pre-condition: event must be in _escalation_events before sweep'
         )
-        # Production dispatch ordering (task 2243, W10-θ2 design decision):
-        # scheduler.acquire_next() adds task_id to scheduler._dispatched
-        # BEFORE _register_escalation_event runs, so is_actively_held(tid) is
-        # already True whenever _escalation_events holds an entry. Mirror
-        # that ordering here — post-migration, recovery_for's live_claimant
-        # (via is_actively_held) is the operative suppression signal, not
-        # _escalation_events membership on its own.
+        # The in-memory dispatch hold alone is what leaves the task.
         harness.scheduler._dispatched.add(task_id)  # type: ignore[attr-defined]
 
         # Task appears as blocked in the status map (e.g. it was soft-cancelled
@@ -528,17 +525,9 @@ class TestRecoveryForDrivesReFileEscalation:
     async def test_dispatched_task_not_in_escalation_events_is_not_refiled(
         self, harness: Harness, tmp_path: Path,
     ):
-        """A blocked task the scheduler has actively dispatched
-        (is_actively_held via scheduler._dispatched) must not be re-filed —
-        even when _escalation_events was never populated for it. Mirrors the
-        real acquire_next() -> _register_escalation_event ordering
-        (production sets both), but is_actively_held alone is now the
-        operative signal (task 2243, W10-θ2 design decision: is_actively_held
-        subsumes the old _escalation_events-only guard).
-
-        RED under current code: the pre-migration guard chain never consults
-        scheduler._dispatched for the blocked-escalation path, so it would
-        incorrectly file here.
+        """A blocked task the scheduler has actively dispatched must not be
+        re-filed, even when _escalation_events was never populated for it.
+        The scheduler's in-memory hold is the operative signal.
         """
         queue = EscalationQueue(tmp_path / 'esc_dispatched')
         task_id = 'task-dispatched-only'

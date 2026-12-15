@@ -31,6 +31,8 @@ from client_feed.filer_tools import (
 )
 from client_feed.policy import FilerPolicy, Policy
 
+pytestmark = pytest.mark.medium
+
 REF = 'portal:acme-widgets:2:3'
 SECRET = 'SECRET-SERVER-TEXT'
 
@@ -111,7 +113,7 @@ def test_every_call_names_the_policy_root_and_only_the_closed_tools(tmp_path: Pa
     assert tools.get_task(fix).dependencies == {gate}
     tools.declare_withdrawal(fix, WITHDRAWAL)
     tools.record_acceptance(fix, REF, ACCEPTANCE)
-    tools.cancel(gate)
+    tools.cancel(gate, note='ruled')
 
     assert fake.task(fix)['metadata']['defects'][0]['status'] == 'withdrawn'
     assert fake.task(gate)['status'] == 'cancelled'
@@ -144,11 +146,11 @@ def test_a_submission_is_always_planned_and_names_the_filer(tmp_path: Path) -> N
     assert fake.task(task_id)['status'] == 'deferred'
 
 
-def test_cancel_sends_cancelled_and_nothing_else(tmp_path: Path) -> None:
+def test_cancel_sends_cancelled_with_a_moot_reason_and_nothing_else(tmp_path: Path) -> None:
     fake = FakeFusedMemory(tmp_path)
     task_id = str(fake.seed_task())
 
-    ClosedTools(fake, tmp_path).cancel(task_id)
+    ClosedTools(fake, tmp_path).cancel(task_id, note='ruled')
 
     [(name, arguments)] = fake.calls
     assert name == 'set_task_status'
@@ -157,6 +159,7 @@ def test_cancel_sends_cancelled_and_nothing_else(tmp_path: Path) -> None:
         'status': 'cancelled',
         'project_root': str(tmp_path),
         'agent_id': FILER_IDENTITY,
+        'cancel_reason': {'kind': 'moot', 'note': 'ruled'},
     }
 
 

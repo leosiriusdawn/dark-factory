@@ -102,8 +102,10 @@ User-observable:
 3. **Role scope: implementer + debugger + SIMPLE_TASK.** SIMPLE_TASK is an
    implementer with a smaller pipeline (`roles.py:1412`, same
    Edit/Write/Bash surface + per-step commit contract) — inclusion is
-   `sandboxed=True` on the role. MERGER/STEWARD/architect-Bash: out of scope
-   (§Out of scope).
+   `sandboxed=True` on the role. MERGER/STEWARD: out of scope
+   (§Out of scope). Task 3262 extends the role scope to the read-mostly
+   architect, reviewer_comprehensive and judge, whose Bash was otherwise
+   unconfined under bypassPermissions (it closes their raw `tasks.db` write).
 4. **Fail posture: fail-closed.** `enabled` + `role.sandboxed` + resolved
    backend unavailable → **refuse the invocation** and escalate (mirror
    `RemediationSandboxUnavailable`). `backend: none` remains an explicit
@@ -166,6 +168,7 @@ admin name (`.git` file → `gitdir`), main-repo common `.git` dir, task id,
 | `<main>/.git/worktrees/<name>/` | RW | index, HEAD.lock, logs/HEAD, COMMIT_EDITMSG, MERGE_* (incl. unlink) |
 | `~/.cache/uv/` | RW | uv cache locks (even warm) |
 | `~/.claude/fleet/` | RW | session-registry hooks |
+| `<main>/data/orchestrator/markup-guard/` | RW | the plan-tools/verdict-tools stdio servers' markup fact journal (task 12150); the only grant under the main checkout's data/, and data/escalations stays read-only |
 | `~/.claude/hooks/state/` | RW | hook state (α1 may drop — see D5) |
 | `/tmp/`, `/dev/` | RW | orchestrator temp files, pytest FIFO, verify-slot semaphores, device nodes |
 | *conditional:* `<project_root>/.git/` | RW | docs-only tasks only — the hook-gated direct-main docs commit (§Docs-only main grant) |
@@ -175,7 +178,9 @@ admin name (`.git` file → `gitdir`), main-repo common `.git` dir, task id,
 The two conditional rows exist only when
 `orchestrator/src/orchestrator/agents/docs_scope.py::docs_only_paths(declared_files)`
 is non-empty, where the declared files are the plan's `files`, else the
-task's `metadata.files`. `project_root` itself is never granted as a docs
+task's `metadata.files`, and only for a role that edits files
+(`AgentRole.edits_files`): the read-only sandboxed roles never commit to
+main, so they never get them (task 3262). `project_root` itself is never granted as a docs
 path, and neither is any path that lies in or contains `.git`,
 `.taskmaster`, the lane base (the worktree's parent, from
 `git.worktree_dir`) or the `.task-meta` base, so rows 2 and 2b stay the
@@ -218,6 +223,10 @@ Invariants:
 | 21 | write `<main>/hooks/pre-commit` | docs-only declared files | permission error; the gate script stays tamper-proof |
 | 22 | create declared new top-level `<main>/NEW.md` | docs-only declared files | permission error (documented limitation) |
 | 23 | rows 3 and 6 shapes with `declared_files` holding a non-docs path | mixed declared files | both still denied |
+| 24 | a sandboxed plan-tools child refuses a repairable markup leak | `<main>/data/` has no `markup-guard/` yet | succeeds; one `markup_detected` line appended to `<main>/data/orchestrator/markup-guard/plan-tools.jsonl` (task 12150) |
+| 25 | write `<main>/data/escalations/<x>` | queue dir exists | permission error; the queue is written only through the escalation server |
+| 26 | a sandboxed plan-tools child refuses an unrepairable markup leak | plan-tools launched with `--markup-outbox` | the residue is spooled to `<task_root>/markup_outbox/plan-tools/` and returned as `residue_spool_path`; `data/escalations` is never created; the journal holds only the `markup_detected` line |
+| 27 | the orchestrator delivers that outbox after the invocation | unsandboxed | the queue holds the residue under `plan-tools-markup-residue`; the spool entry is removed (task 7927) |
 
 Rows 3 and 6 are unconditional for non-docs tasks; see row 23.
 
@@ -406,8 +415,9 @@ table being machine-pinned by α4's matrix. No waivers needed.
 
 ## Out of scope (explicit)
 
-- **MERGER / STEWARD / architect-Bash sandboxing** — merger's rebase `.git`
-  surface needs its own trace; steward has full authority by design.
+- **MERGER / STEWARD sandboxing** — merger's rebase `.git` surface needs its
+  own trace; steward has full authority by design. (Architect-Bash left this
+  list when task 3262 sandboxed architect, reviewer_comprehensive and judge.)
 - **Module/plan-granular tightening** — δ1 books the analysis; not designed
   here.
 - **Read containment / secret scoping** — whole FS stays readable (incl.

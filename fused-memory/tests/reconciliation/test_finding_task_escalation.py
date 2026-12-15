@@ -76,8 +76,8 @@ class TestResolveFindingTaskTargetMultiPartTaskId:
     """A comma-joined task_id must NOT be routed verbatim.
 
     `add_finding` stores the value canonicalized by
-    `recon_report._canonicalize_task_id_string`, which splits on ',', sorts and
-    REJOINS with ',' -- a documented supported shape -- and `flagged_items`
+    `flag_identity.recon_signature_task_id`, which sorts the components and
+    REJOINS them with ',' -- a documented supported shape -- and `flagged_items`
     copies it straight through. Routing `'5040,5149'` verbatim would store a
     record that `get_by_task` (exact equality) misses for BOTH 5040 and 5149,
     recreating the dead-end this module exists to close.
@@ -118,6 +118,23 @@ class TestResolveFindingTaskTargetMultiPartTaskId:
         finding = {
             'cited_tasks': [
                 _citation('dark_factory', '5040,5149'),
+                _citation('dark_factory', '4458'),
+            ],
+        }
+        assert resolve_finding_task_target(finding, 'dark_factory') == '4458'
+
+
+class TestResolveFindingTaskTargetNonIdValues:
+    """Only a str or an int names a task; any other value is never stringified into one."""
+
+    @pytest.mark.parametrize('task_id', [True, False, 4458.0, ['4458'], {'id': 4458}])
+    def test_a_bare_non_id_value_is_not_routed(self, task_id):
+        assert resolve_finding_task_target({'task_id': task_id}, 'dark_factory') is None
+
+    def test_a_non_id_citation_is_skipped_for_a_later_good_one(self):
+        finding = {
+            'cited_tasks': [
+                {'project_id': 'dark_factory', 'task_id': True},
                 _citation('dark_factory', '4458'),
             ],
         }

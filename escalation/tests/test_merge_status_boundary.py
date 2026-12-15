@@ -59,7 +59,7 @@ from escalation.merge_status_answer import hint_for
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _RUN_PRIOR = 'run-prior'
 _RUN_CURRENT = 'run-current'
@@ -159,6 +159,7 @@ _GIT_OPS_LANDING_PRIMITIVES = (
 _MODULE_LANDING_PRIMITIVES = (
     (landing_evidence, 'patch_content_contained'),
     (landing_evidence, 'branch_work_landed'),
+    (landing_evidence, 'validate_attributed_landing'),
     (merge_worker, 'patch_content_contained'),
 )
 

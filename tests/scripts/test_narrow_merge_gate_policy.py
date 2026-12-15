@@ -18,12 +18,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 from orchestrator.narrow_gate_class import ChangedPath, MergeGateResolution, classify_docs_change
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROSE = (
     'README.md',
@@ -58,6 +57,13 @@ def _gate_for_added(path: str, config: OrchestratorConfig) -> MergeGateResolutio
 
 def test_the_narrow_merge_gate_is_on(root_config: OrchestratorConfig) -> None:
     assert root_config.narrow_merge_gate.enabled is True
+
+
+def test_the_docs_class_reverify_is_on(root_config: OrchestratorConfig) -> None:
+    """Leo's 2026-11-20 ruling, gate task 10572 question 8: Dark Factory switches the docs-class
+    re-verify on at landing (task 6661)."""
+    gate = root_config.narrow_merge_gate
+    assert (gate.enabled, gate.reverify_docs_delta) == (True, True)
 
 
 @pytest.mark.parametrize('path', PROSE)

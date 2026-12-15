@@ -3,8 +3,8 @@
 ``RedPathLane`` owns a real ``OfflineLaneWorker`` over a seeded tmp repo whose
 ``lane/`` fixture project is the command's cwd, a stub ``pytest`` on PATH that
 plays back one scripted ``Run`` per launch, the production typed task client over a
-stateful stand-in for fused-memory's task tools, a real escalation queue and an
-injected clock.  The worker is stepped through its public surface only: ``on_post_merge``
+stateful stand-in for fused-memory's task tools, a real escalation queue, an
+injected clock and a scripted host-pressure meter.  The worker is stepped through its public surface only: ``on_post_merge``
 then ``run`` as a background task, which ends when the worker reads main's head
 once more than the drive allowed (``MeteredGitOps``).
 """
@@ -80,6 +80,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
 )
 from orchestrator.offline_lane_runs import RUN_ALL_INFRA_SCRIPT, RUN_OFFLINE_DEEP_SCRIPT
+from orchestrator.offline_lane_starvation import HostStallSnapshot
 from orchestrator.scheduler import Scheduler
 
 A = 'tests/test_a.py::test_one'
@@ -724,6 +725,31 @@ async def sync_storm_window(scratch_root: Path) -> None:
     raise AssertionError(f'the merge gate storm window did not fire within {STORM_SYNC_BOUND} suppressions')
 
 
+class ScriptedPressure:
+    """The lane's pressure meter: each sub-run, in launch order, reads the next of *cpu_some_percents*, then 0.
+
+    A launch reads its meter just before its spawn and again after its end, so the
+    readings pair up; each pair spans ``WINDOW_SECS`` of virtual time.  No reading
+    comes from the live host.
+    """
+
+    WINDOW_SECS = 100.0
+
+    def __init__(self, cpu_some_percents: Sequence[float] = ()) -> None:
+        self._percents = list(cpu_some_percents)
+        self._at_secs = 0.0
+        self._cpu_some_us = 0
+        self._window_open = False
+
+    def __call__(self) -> HostStallSnapshot:
+        if self._window_open:
+            percent = self._percents.pop(0) if self._percents else 0.0
+            self._at_secs += self.WINDOW_SECS
+            self._cpu_some_us += round(percent * self.WINDOW_SECS * 10_000)
+        self._window_open = not self._window_open
+        return HostStallSnapshot(at_secs=self._at_secs, cpu_some_us=self._cpu_some_us, io_some_us=0)
+
+
 class RedPathLane:
     """One real offline-lane worker over a seeded repo, a stub test runner, a fake task store, a real queue and a fake clock."""
 
@@ -740,6 +766,7 @@ class RedPathLane:
         lock_path: Path,
         hooks: Sequence[PassOutcomeHook],
         stopping: bool = False,
+        pressure: Sequence[float] = (),
     ) -> None:
         self.config = config
         self.git = git_ops
@@ -751,6 +778,7 @@ class RedPathLane:
         self.lock_path = lock_path
         self.hooks = tuple(hooks)
         self.stopping = stopping
+        self.pressure_meter = ScriptedPressure(pressure)
         self.advances = 0
         self.worker = self.build_worker()
 
@@ -765,10 +793,12 @@ class RedPathLane:
         hooks: Sequence[PassOutcomeHook] = (),
         legacy: LegacyLeg | None = None,
         stopping: bool = False,
+        pressure: Sequence[float] = (),
     ) -> RedPathLane:
         """A lane running *command*, or with *legacy* only that legacy leg, whose script is committed to main.
 
         *stopping* is what the worker's stop predicate answers, as the harness's drain flag would.
+        *pressure* is each sub-run's host CPU-some percent, in launch order; later sub-runs read 0.
         """
         repo = seed_repo(tmp_path / 'repo', LANE_SEED)
         stub = LaneStub(tmp_path / 'stub')
@@ -795,6 +825,7 @@ class RedPathLane:
             lock_path=tmp_path / 'offline_lane.lock',
             hooks=hooks,
             stopping=stopping,
+            pressure=pressure,
         )
 
     @property
@@ -839,6 +870,7 @@ class RedPathLane:
             pass_outcome_hooks=self.hooks,
             now=self.clock,
             stopping=lambda: self.stopping,
+            pressure_meter=self.pressure_meter,
         )
 
     async def head(self) -> str:

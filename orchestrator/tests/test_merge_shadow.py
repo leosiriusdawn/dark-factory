@@ -27,6 +27,8 @@ from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.mark.asyncio
 class TestColdShadowRowsAreLocalByRule:
@@ -1292,7 +1294,8 @@ def test_build_warm_shadow_results_empty_parse_returned_unchanged() -> None:
 #
 # Task 3018 promoted `reap_orphaned_merge_worktrees` from a startup-only sweep
 # to a steady-state one fired from the merge worker's `_heartbeat_loop`, which
-# silently turned RESOURCE_AUDIT_WORKTREE_GRACE_SECS from a *detection*
+# silently turned the worktree grace (LaneTimingBudgets.worktree_grace_secs)
+# from a *detection*
 # threshold into a *destruction* deadline.  The cold-shadow throwaway
 # `_merge-<uuid>` worktree is neither registered in `_owned_merge_worktrees`
 # nor touched by `_touch_owned_merge_worktrees`, so its measured age is real

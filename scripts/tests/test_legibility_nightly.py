@@ -56,9 +56,8 @@ from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import resolve_claude_binary
 from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Shared test fixtures
@@ -1725,7 +1724,7 @@ class TestRunNightlyRunsOnThePooledSessionRunner:
         assert not config_dir.is_relative_to(home), (
             f'the digest ran under {config_dir}, inside the operator login at {home}'
         )
-        assert call['credentials'] == {'claudeAiOauth': {'accessToken': roster.token(_P)}}
+        assert call['credentials'] is None
         assert call['env']['CLAUDE_CODE_OAUTH_TOKEN'] == roster.token(_P), (
             'the roster is walked first-available, like the orchestrator; the '
             'trickle no longer drains it from the end'

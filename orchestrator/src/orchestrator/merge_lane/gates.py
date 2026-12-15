@@ -25,15 +25,28 @@ import posixpath
 import re
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation, EvidenceEntry
+from shared.storm_counter import StormCounter
+
+from orchestrator import plan_descope
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps, _run
 from orchestrator.index_lock_liveness import GitProcessScan, diagnose_index_lock
+from orchestrator.merge_lane.branch_range import (
+    BranchRange,
+    RestorationProbe,
+    patch_id_of,
+    snapshot_branch_range,
+)
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
+from orchestrator.merge_lane.git_read import GitReadFailed, resolve_commit_or_none_in
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence
 from orchestrator.merge_lane.reverify_gate_decision import (
     MAX_LOGGED_OVERLAP_PATHS,
@@ -43,18 +56,27 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     ReverifyGateReason,
     emit_reverify_gate_decision,
 )
+from orchestrator.merge_lane.typecheck_coverage import (
+    PostLandingTypecheck,
+    TypecheckCoverage,
+    post_landing_typecheck,
+)
 from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     OutcomeKind,
     TerminalOutcomeRetention,
 )
+from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.rebase_drops import DroppedCommit, RebaseDropLedger
-from orchestrator.verify import VerifyResult, run_verification
+from orchestrator.verify import VerifyResult, rebase_docs_gate_decision, run_verification
+from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_evidence import GREEN_OUTCOMES, Leg, module_leg_name, units_from_wire
 from orchestrator.verify_plan import full_suite_type_check_modules, merge_breadth_is_full
 
 if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
     from orchestrator.config import ModuleConfig, OrchestratorConfig
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -115,15 +137,16 @@ async def _run_unscoped_typechecks(
 
     Returns:
         :class:`PostMergePyrightResult` with the classification of each
-        module's type-check outcome.
+        module's type-check outcome, and the tree it checked.
     """
+    checked_tree = await _tree_or_none('HEAD', worktree)
     covered = _type_covered_modules(executed, config)
     active = [
         mc for mc in module_configs
         if mc.type_check_command is not None and mc.prefix not in covered
     ]
     if not active:
-        return PostMergePyrightResult()
+        return PostMergePyrightResult(checked_tree=checked_tree)
 
     async def _run_one(mc: ModuleConfig) -> tuple[ModuleConfig, VerifyResult]:
         # Run only the type-check command verbatim (unscoped).
@@ -157,8 +180,8 @@ async def _run_unscoped_typechecks(
             # Collect bounded detail from the FIRST failing subproject only
             # (matches PostMergePyrightResult.detail docstring).
             if not detail_parts:
-                raw = verify.failure_report() or verify.type_output or ''
-                if isinstance(raw, str) and raw:
+                raw = verify.failure_report()
+                if raw:
                     detail_parts.append(raw[:_POST_MERGE_PYRIGHT_MAX_DETAIL])
 
     detail = '\n'.join(detail_parts)
@@ -166,7 +189,21 @@ async def _run_unscoped_typechecks(
         failing_subprojects=failing_subprojects,
         timed_out_subprojects=timed_out_subprojects,
         detail=detail,
+        checked_tree=checked_tree,
     )
+
+
+async def _tree_or_none(rev: str, cwd: Path) -> str | None:
+    """The tree *rev* names in *cwd*, or None, logged, when git cannot answer.
+
+    None leaves a landing uncovered, so its post-landing check runs; the
+    WARNING keeps a systematic read failure from silently giving the skip back.
+    """
+    try:
+        return await tree_objects.tree_of(cwd, rev)
+    except tree_objects.TreeReadError as exc:
+        logger.warning('no type-gate coverage: the tree of %s in %s is unreadable: %s', rev, cwd, exc)
+        return None
 
 
 def _type_covered_modules(executed: VerifyResult | None, config: OrchestratorConfig) -> frozenset[str]:
@@ -226,6 +263,7 @@ def _emit_merge_attempt(
     skew_evidence: SkewEvidence | None = None,
     gate_clearance: GateClearance | None = None,
     conflict_evidence: ConflictEvidence | None = None,
+    post_landing_typecheck: PostLandingTypecheck | None = None,
 ) -> None:
     """Emit a ``merge_attempt`` event for the given outcome.
 
@@ -289,6 +327,11 @@ def _emit_merge_attempt(
     When omitted (every non-conflict call site), no key is added -- existing
     callers' payloads stay byte-identical.
 
+    *post_landing_typecheck* is what a ``done`` landing did about the
+    post-landing type-check (task 10998), written under
+    ``'post_landing_typecheck'``.  When omitted (every other row), no key is
+    added.
+
     This helper is deliberately disposition-AGNOSTIC about evidence: it writes
     whatever bundle it is handed, and deciding *when* to emit at all is the
     caller's guard. That is what lets one code path serve both the
@@ -310,6 +353,8 @@ def _emit_merge_attempt(
             data['probe_host'] = probe_host
         if gate_clearance is not None:
             data['gate_clearance'] = gate_clearance.value
+        if post_landing_typecheck is not None:
+            data['post_landing_typecheck'] = post_landing_typecheck.value
         if skew_evidence is not None:
             for key, items in (
                 ('failing_tests', skew_evidence.failing_tests),
@@ -708,7 +753,9 @@ ran), so we do NOT revert.  We skip ``push_main`` (same as the equivalence
 check), emit an L1 blocked outcome, and route to human / auto-watcher for a
 fix-forward task.  Consistent with ``POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX``:
 a landed merge must never be blocked by a flaky hang or infra error, so the
-check fails open on timeouts and worktree-create exceptions."""
+check fails open on timeouts and worktree-create exceptions.  Whether a landing
+runs it at all is decided by
+``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``."""
 
 
 @dataclass
@@ -726,11 +773,14 @@ class PostMergePyrightResult:
             (post-advance fail-open path).  Empty list means no timeouts.
         detail: Bounded human-readable detail from the first failing
             subproject's output, for inclusion in the escalation reason.
+        checked_tree: The tree of the worktree the check ran in, or None
+            when git could not name it.
     """
 
     failing_subprojects: list[str] = field(default_factory=list)
     timed_out_subprojects: list[str] = field(default_factory=list)
     detail: str = ''
+    checked_tree: str | None = None
 
     @property
     def broken(self) -> bool:
@@ -923,6 +973,7 @@ class _PostAdvanceContext:
     chain_ctx: _GenerationChainContext | None
     merged_branch_tip: str | None
     log_label: str
+    post_landing_typecheck: PostLandingTypecheck = PostLandingTypecheck.ran
 
 
 async def _run_equivalence_gate(ctx: _PostAdvanceContext) -> GateVerdict:
@@ -994,7 +1045,13 @@ async def _auto_chain_on_equivalence_blocked(ctx: _PostAdvanceContext) -> MergeO
 
 
 async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
-    """Decision-3 post-merge unscoped type-check gate."""
+    """Decision-3 post-merge unscoped type-check gate, skipped for a covered landing."""
+    if ctx.post_landing_typecheck is not PostLandingTypecheck.ran:
+        logger.info(
+            'Task %s%s: post-merge unscoped type-check skipped on %s (%s)',
+            ctx.req.task_id, ctx.log_label, ctx.advanced_sha[:12], ctx.post_landing_typecheck,
+        )
+        return GateVerdict.ok()
     pyright_result = await _check_post_merge_pyright(
         ctx.advanced_sha, ctx.git_ops, ctx.req.config, ctx.req.module_configs,
         task_id=ctx.req.task_id,
@@ -1048,6 +1105,7 @@ async def _finalize_advanced_merge(
     chain_ctx: _GenerationChainContext | None = None,
     merged_branch_tip: str | None = None,
     advanced_sha: str | None = None,
+    typecheck_coverage: TypecheckCoverage | None = None,
 ) -> MergeOutcome:
     """Post-advance success block shared by MergeWorker and SpeculativeMergeWorker.
 
@@ -1088,6 +1146,11 @@ async def _finalize_advanced_merge(
     itself: ``worker.py::SpeculativeMergeWorker._finalize_landed_by_successor``
     passes a verified commit a later landing already carried onto main, so
     there *advanced_sha* is on main but behind its tip (task 7196).
+
+    *typecheck_coverage* is the passed merge verify's type gate this landing
+    may rest on; ``typecheck_coverage.py::post_landing_typecheck`` decides
+    from it whether the pyright gate runs (task 10998).  ``None`` (trains,
+    and every landing whose verify reported no tree) runs it.
     """
     cas_retries.pop(req.task_id, None)
     timeouts.pop(req.task_id, None)
@@ -1124,6 +1187,7 @@ async def _finalize_advanced_merge(
     if resolved_merged_tip is None and await _commit_is_linear(git_ops, advanced_sha):
         allow_worktree_head_fallback = False
 
+    typecheck = await _decide_post_landing_typecheck(git_ops, advanced_sha, typecheck_coverage)
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
         req=req,
@@ -1138,6 +1202,7 @@ async def _finalize_advanced_merge(
         chain_ctx=chain_ctx,
         merged_branch_tip=merged_branch_tip,
         log_label=log_label,
+        post_landing_typecheck=typecheck,
     )
 
     # Declarative post-advance gate chain (task λ): iterate the registered
@@ -1198,6 +1263,7 @@ async def _finalize_advanced_merge(
         duration_ms=_elapsed_ms(started_monotonic),
         train_id=train_id,
         member_task_ids=member_task_ids,
+        post_landing_typecheck=ctx.post_landing_typecheck,
     )
     # γ2: clean landing — reset the per-branch generation chain counter
     # so consecutive tip-advances count is cleared for this branch.
@@ -1216,6 +1282,30 @@ async def _finalize_advanced_merge(
     note_queue_verified_main_tip(git_ops.project_root, advanced_sha)
     push_status = await git_ops.push_main()
     return MergeOutcome('done', merge_sha=advanced_sha, push_status=push_status)
+
+
+async def _decide_post_landing_typecheck(
+    git_ops: GitOps, advanced_sha: str, coverage: TypecheckCoverage | None,
+) -> PostLandingTypecheck:
+    """Read the git facts ``post_landing_typecheck`` decides *advanced_sha* on.
+
+    Without a *coverage* nothing is read.  The gated commit's tree and the
+    ancestry are read only when the landed tree is not the gate's own.
+    """
+    if coverage is None:
+        return PostLandingTypecheck.ran
+    landed_tree = await _tree_or_none(advanced_sha, git_ops.project_root)
+    gate_commit_tree: str | None = None
+    landed_below_gate = False
+    if landed_tree != coverage.gate_tree:
+        gate_commit_tree = await _tree_or_none(coverage.gate_commit, git_ops.project_root)
+        landed_below_gate = await git_ops.is_ancestor(advanced_sha, coverage.gate_commit)
+    return post_landing_typecheck(
+        coverage,
+        landed_tree=landed_tree,
+        gate_commit_tree=gate_commit_tree,
+        landed_below_gate=landed_below_gate,
+    )
 
 
 async def _map_advance_failure(
@@ -3032,6 +3122,332 @@ async def _attribute_rebase_drops(
     return attributed
 
 
+DESCOPE_NOT_HONOURED_REASON_PREFIX = 'descope disposition not honoured'
+_DESCOPE_REMEDIES: Mapping[str, str] = MappingProxyType({
+    plan_descope.DescopeDisposition.ORPHAN: (
+        'remove the commit, and any rebased twin of it, from the branch'
+    ),
+    plan_descope.DescopeDisposition.REVERT: (
+        'in a later commit, restore at least one file it changed to its content before it'
+    ),
+})
+_DESCOPE_CHECKED_DISPOSITIONS: frozenset[str] = frozenset(_DESCOPE_REMEDIES)
+_DESCOPE_UNCHECKED_DISPOSITIONS: frozenset[str] = frozenset({
+    plan_descope.DescopeDisposition.RIDE_ALONG,
+})
+
+
+def _require_every_disposition_classified() -> None:
+    unclassified = (
+        plan_descope.DESCOPE_DISPOSITIONS
+        - _DESCOPE_CHECKED_DISPOSITIONS - _DESCOPE_UNCHECKED_DISPOSITIONS
+    )
+    if unclassified:
+        raise RuntimeError(
+            f'descope disposition(s) {sorted(unclassified)} have no γ ruling: give each a '
+            'remedy in _DESCOPE_REMEDIES or list it in _DESCOPE_UNCHECKED_DISPOSITIONS'
+        )
+
+
+_require_every_disposition_classified()
+
+
+@dataclass(frozen=True)
+class UnhonouredDescope:
+    """A descope record the branch contradicts: *commit* still lands, as *landed_as*."""
+
+    step_id: str
+    commit: str
+    disposition: str
+    landed_as: str
+
+    def to_evidence(self, head: str | None) -> EvidenceEntry:
+        return {
+            'observation': (
+                f'descoped step {self.step_id} records commit {self.commit} as '
+                f'{self.disposition}, yet the branch lands it as {self.landed_as}'
+            ),
+            'measured_at': f'HEAD={head}',
+            'ref': self.landed_as,
+        }
+
+
+@dataclass(frozen=True)
+class DescopeDispositionVerdict:
+    """:func:`check_descope_dispositions`' answer; :meth:`reason` is rebase-stable."""
+
+    unhonoured: tuple[UnhonouredDescope, ...] = ()
+    unresolvable: tuple[plan_descope.DescopedStep, ...] = ()
+    invalid_records: tuple[str, ...] = ()
+    fail_open: GitReadFailed | None = None
+    head: str | None = None
+
+    @property
+    def passed(self) -> bool:
+        return not self.unhonoured
+
+    def reason(self) -> str:
+        records = sorted(
+            f'step {u.step_id} commit {u.commit} disposition {u.disposition}'
+            for u in self.unhonoured
+        )
+        remedies = ' '.join(
+            f'To honour {disposition}: {_DESCOPE_REMEDIES[disposition]}.'
+            for disposition in sorted({u.disposition for u in self.unhonoured})
+        )
+        return f'{DESCOPE_NOT_HONOURED_REASON_PREFIX}: {"; ".join(records)}. {remedies}'
+
+    def detail(self) -> str:
+        lines = [self.reason(), '', f'Measured at HEAD={self.head}.']
+        lines += [
+            f'- step {u.step_id}: recorded {u.commit} ({u.disposition}) lands as {u.landed_as}'
+            for u in self.unhonoured
+        ]
+        lines += [
+            f'- step {e.step_id}: recorded {e.commit} does not resolve; not checked'
+            for e in self.unresolvable
+        ]
+        lines += [f'- invalid descope record: {msg}' for msg in self.invalid_records]
+        return '\n'.join(lines)
+
+    def evidence(self) -> list[EvidenceEntry]:
+        return [u.to_evidence(self.head) for u in self.unhonoured]
+
+
+class DescopeGateTally:
+    """Process-lifetime counts behind :func:`check_descope_dispositions`; fail-opens feed its storm escape."""
+
+    WINDOW_SECS = 86400.0
+    STORM_THRESHOLD = 2
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._unresolvable = 0
+        self._fail_opens = StormCounter(time_provider=clock)
+
+    def record_unresolvable(self, n: int) -> None:
+        self._unresolvable += n
+
+    @property
+    def unresolvable_total(self) -> int:
+        return self._unresolvable
+
+    def record_fail_open(self) -> int:
+        """Charge one fail-open; return how many fall in the trailing window."""
+        return self._fail_opens.observe(window_seconds=self.WINDOW_SECS)
+
+
+DESCOPE_GATE_TALLY = DescopeGateTally()
+DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL = '__descope_gate_git_error_storm__'
+_DESCOPE_GATE_STORM_ROLE = 'orchestrator-descope-gate'
+_DESCOPE_STORM_STDERR_CHARS = 1000
+
+
+def _descope_gate_storm_escalation(
+    escalation_queue: EscalationQueue, *, observed: int, failure: GitReadFailed,
+) -> Escalation:
+    window_hours = DescopeGateTally.WINDOW_SECS / 3600.0
+    summary = (
+        f'Descope-disposition gate failed open {observed} times in the trailing '
+        f'{window_hours:.0f}h (threshold {DescopeGateTally.STORM_THRESHOLD}): '
+        'orphan/revert dispositions are NOT being checked'
+    )
+    detail = (
+        f'Fail-opens in the window: {observed}\n'
+        f'Window: {DescopeGateTally.WINDOW_SECS:.0f}s; threshold: '
+        f'{DescopeGateTally.STORM_THRESHOLD}\n'
+        f'Latest failing command: {" ".join(failure.command)}\n'
+        f'Its stderr: {failure.stderr.strip()[:_DESCOPE_STORM_STDERR_CHARS]}\n'
+        '\n'
+        'While this holds, the gate at merge submission '
+        '(orchestrator/src/orchestrator/merge_lane/gates.py::check_descope_dispositions, '
+        'PRD plans/task-amendment-delivery-prd.md C6) is NOT checking orphan/revert '
+        'descope dispositions: a descoped commit can land. Filed against a synthetic '
+        f'sentinel ({DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL}), never a real task.'
+    )
+    return Escalation(
+        id=escalation_queue.make_id(DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL),
+        task_id=DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL,
+        agent_role=_DESCOPE_GATE_STORM_ROLE,
+        severity='blocking',
+        category=EscalationCategory.DESCOPE_GATE_GIT_ERROR,
+        summary=summary,
+        detail=detail,
+        suggested_action=(
+            'Investigate git health in the task worktrees (unresolvable main ref, '
+            'index locks, corrupt objects), then resolve this escalation.'
+        ),
+        level=1,
+    )
+
+
+def file_descope_gate_git_error_storm(
+    escalation_queue: EscalationQueue | None, *, observed: int, failure: GitReadFailed,
+) -> bool:
+    """Best-effort, deduped L1 once γ's fail-opens reach the storm threshold (INV-4); True iff filed."""
+    if observed < DescopeGateTally.STORM_THRESHOLD:
+        return False
+    if escalation_queue is None:
+        return False
+    try:
+        if escalation_queue.has_open_l1(
+            DESCOPE_GATE_GIT_ERROR_STORM_SENTINEL,
+            category=EscalationCategory.DESCOPE_GATE_GIT_ERROR,
+        ):
+            return False
+        esc = _descope_gate_storm_escalation(
+            escalation_queue, observed=observed, failure=failure,
+        )
+        escalation_queue.submit(esc)
+    except Exception:
+        logger.warning(
+            'descope-dispositions: failed to file the git-error storm escalation '
+            '(%d fail-opens observed); continuing without it', observed, exc_info=True,
+        )
+        return False
+    logger.warning(
+        'descope-dispositions: filed storm escalation %s (%d fail-opens in %.0fs)',
+        esc.id, observed, DescopeGateTally.WINDOW_SECS,
+    )
+    return True
+
+
+def _failed_open(
+    failure: GitReadFailed,
+    *,
+    task_id: str,
+    tally: DescopeGateTally,
+    escalation_queue: EscalationQueue | None,
+    unresolvable: tuple[plan_descope.DescopedStep, ...],
+    invalid: tuple[str, ...],
+) -> DescopeDispositionVerdict:
+    logger.warning(
+        'descope-dispositions: git error, failing open task_id=%s command=%r stderr=%s',
+        task_id, failure.command, failure.stderr.strip()[:_DESCOPE_STORM_STDERR_CHARS],
+    )
+    observed = tally.record_fail_open()
+    file_descope_gate_git_error_storm(escalation_queue, observed=observed, failure=failure)
+    return DescopeDispositionVerdict(
+        fail_open=failure, unresolvable=unresolvable, invalid_records=invalid,
+    )
+
+
+def _checked_entries(
+    entries: Iterable[plan_descope.DescopedStep],
+) -> tuple[plan_descope.DescopedStep, ...]:
+    return tuple(e for e in entries if e.disposition in _DESCOPE_CHECKED_DISPOSITIONS)
+
+
+def _log_invalid_records(task_id: str, invalid: tuple[str, ...]) -> None:
+    for message in invalid:
+        logger.warning(
+            'descope-dispositions: invalid descope record, not checked task_id=%s: %s',
+            task_id, message,
+        )
+
+
+def _count_unresolvable(
+    unresolvable: tuple[plan_descope.DescopedStep, ...], *, task_id: str, tally: DescopeGateTally,
+) -> None:
+    tally.record_unresolvable(len(unresolvable))
+    for entry in unresolvable:
+        logger.warning(
+            'descope-dispositions: recorded commit does not resolve, not checked '
+            'task_id=%s step_id=%s commit=%s disposition=%s unresolvable_total=%d',
+            task_id, entry.step_id, entry.commit, entry.disposition, tally.unresolvable_total,
+        )
+
+
+async def _resolve_entries(
+    checkout: Path, entries: tuple[plan_descope.DescopedStep, ...],
+) -> tuple[tuple[tuple[plan_descope.DescopedStep, str], ...], tuple[plan_descope.DescopedStep, ...]]:
+    resolved: list[tuple[plan_descope.DescopedStep, str]] = []
+    unresolvable: list[plan_descope.DescopedStep] = []
+    for entry in entries:
+        sha = await resolve_commit_or_none_in(checkout, entry.commit)
+        if sha is None:
+            unresolvable.append(entry)
+        else:
+            resolved.append((entry, sha))
+    return tuple(resolved), tuple(unresolvable)
+
+
+def _landings(
+    entry: plan_descope.DescopedStep, pid: str | None, branch: BranchRange,
+) -> tuple[str, ...]:
+    twins = branch.twins(pid)
+    return tuple(
+        sha for sha in branch.commits
+        if plan_descope.commits_match(entry.commit, sha) or sha in twins
+    )
+
+
+async def _judge(
+    entry: plan_descope.DescopedStep, sha: str, branch: BranchRange,
+    checkout: Path, probe: RestorationProbe,
+) -> UnhonouredDescope | None:
+    landings = _landings(entry, await patch_id_of(checkout, sha), branch)
+    if not landings:
+        return None
+    reverted = entry.disposition == plan_descope.DescopeDisposition.REVERT
+    if reverted and await probe.any_path_restored_after(landings[0]):
+        return None
+    return UnhonouredDescope(
+        step_id=entry.step_id, commit=entry.commit,
+        disposition=entry.disposition, landed_as=landings[0],
+    )
+
+
+async def _judge_all(
+    resolved: tuple[tuple[plan_descope.DescopedStep, str], ...],
+    checkout: Path, main_ref: str,
+) -> tuple[tuple[UnhonouredDescope, ...], str]:
+    branch = await snapshot_branch_range(checkout, main_ref)
+    probe = RestorationProbe(checkout, branch.head)
+    judged = [await _judge(entry, sha, branch, checkout, probe) for entry, sha in resolved]
+    return tuple(u for u in judged if u is not None), branch.head
+
+
+async def check_descope_dispositions(
+    plan: Mapping,
+    checkout: Path,
+    main_ref: str,
+    *,
+    escalation_queue: EscalationQueue | None,
+    task_id: str,
+    tally: DescopeGateTally = DESCOPE_GATE_TALLY,
+) -> DescopeDispositionVerdict:
+    """γ: every orphan/revert descope record is true of ``merge-base(main, HEAD)..HEAD`` (PRD C6)."""
+    entries, invalid = plan_descope.parse_descoped_steps(plan.get(plan_descope.DESCOPED_STEPS_KEY))
+    _log_invalid_records(task_id, invalid)
+    checked = _checked_entries(entries)
+    if not checked:
+        return DescopeDispositionVerdict(invalid_records=invalid)
+    failing_open = functools.partial(
+        _failed_open, task_id=task_id, tally=tally,
+        escalation_queue=escalation_queue, invalid=invalid,
+    )
+    try:
+        resolved, unresolvable = await _resolve_entries(checkout, checked)
+    except GitReadFailed as exc:
+        return failing_open(exc, unresolvable=())
+    _count_unresolvable(unresolvable, task_id=task_id, tally=tally)
+    if not resolved:
+        return DescopeDispositionVerdict(unresolvable=unresolvable, invalid_records=invalid)
+    try:
+        unhonoured, head = await _judge_all(resolved, checkout, main_ref)
+    except GitReadFailed as exc:
+        return failing_open(exc, unresolvable=unresolvable)
+    if unhonoured:
+        logger.warning(
+            'descope-dispositions: not honoured task_id=%s head=%s unhonoured=%r',
+            task_id, head, unhonoured,
+        )
+    return DescopeDispositionVerdict(
+        unhonoured=unhonoured, unresolvable=unresolvable,
+        invalid_records=invalid, head=head,
+    )
+
+
 async def _rename_aware_compare_set(
     branch_touched: list[str],
     main_touched: set[str],
@@ -3577,6 +3993,7 @@ def _declared_history_leg(req: MergeRequest) -> str | None:
 async def _decide_reverify_gate(
     git_ops: GitOps,
     req: MergeRequest,
+    merge_wt: Path,
     *,
     verified_merge_sha: str,
     merge_sha: str,
@@ -3607,13 +4024,41 @@ async def _decide_reverify_gate(
     if overlap == _OVERLAP_GIT_ERROR_SENTINEL:
         return decide(reason=ReverifyGateReason.overlap_unknown)
     if overlap:
-        return decide(reason=ReverifyGateReason.overlap, overlap=tuple(overlap))
+        return await _docs_class_or_full_gate(
+            decide(reason=ReverifyGateReason.overlap, overlap=tuple(overlap)), merge_wt, req.config,
+        )
     blockers = _disjoint_skip_blockers(
         req, project_root=git_ops.project_root, rebased_onto=rebased_onto,
     )
     if blockers:
-        return decide(reason=ReverifyGateReason.disjoint_untrusted, blockers=tuple(blockers))
+        return await _docs_class_or_full_gate(
+            decide(reason=ReverifyGateReason.disjoint_untrusted, blockers=tuple(blockers)),
+            merge_wt, req.config,
+        )
     return decide(reason=ReverifyGateReason.disjoint)
+
+
+async def _docs_class_or_full_gate(
+    full_gate: ReverifyGateDecision, merge_wt: Path, config: OrchestratorConfig,
+) -> ReverifyGateDecision:
+    """*full_gate*, unless the rebased tree at *merge_wt* differs from the verified tree only by a docs-class main delta.
+
+    Then only the docs checks run (``ReverifyGateReason.docs_delta``, task 6661,
+    docs/narrow-merge-gate.md), and the decision still names the arm it replaced, with that
+    arm's overlap paths or blockers; otherwise *full_gate* stands, recording why the docs arm missed.
+    """
+    docs_gate = await rebase_docs_gate_decision(
+        merge_wt, config,
+        verified_merge_sha=full_gate.verified_merge_sha,
+        rebased_from=full_gate.rebased_from,
+        rebased_onto=full_gate.rebased_onto,
+        merge_sha=full_gate.merge_sha,
+    )
+    if docs_gate.resolution is not MergeGateResolution.DOCS:
+        return dataclasses.replace(full_gate, docs_miss=docs_gate.miss)
+    return dataclasses.replace(
+        full_gate, reason=ReverifyGateReason.docs_delta, docs_gate=docs_gate, docs_replaced=full_gate.reason,
+    )
 
 
 def _log_reverify_gate_decision(decision: ReverifyGateDecision) -> None:
@@ -3692,7 +4137,19 @@ async def _reverify_rebased_tree(
        :func:`_disjoint_skip_blockers`: clear as ``GateClearance.disjoint``
        with no verify.  Disjointness alone is NOT sufficient: see that
        function's docstring for the two premises.
-    2. Otherwise (an overlap, an unknown overlap, or untrusted disjointness):
+    2. **Docs-class main delta**, consulted only for an overlap or untrusted
+       disjointness: when ``verify.py::rebase_docs_gate_decision`` finds both
+       the intervening main delta and the verified-to-rebased delta
+       docs-class, with the narrow gate's evidence on *merge_wt*, only task
+       5411's docs checks run, inline through *run_post_merge_verify* with
+       ``decided_gate``, never as a dispatch; a pass clears as
+       ``GateClearance.docs_delta``.  It fails closed to step 3, recording the
+       miss on the row, while ``narrow_merge_gate.reverify_docs_delta`` or
+       ``enabled`` is off, on a non-docs or deleted path, a comments-only
+       change, an empty or unreadable range, absent evidence or an empty
+       command set (docs/narrow-merge-gate.md).  An unknown overlap stays on
+       the full gate.
+    3. Otherwise (an overlap, an unknown overlap, or untrusted disjointness):
        delegate to *run_post_merge_verify* against the rebased *merge_wt*;
        the worker's handles it carries write the re-verify's ``merge_verify``
        row.  ``None`` from it → ``GateClearance.reverified``; a
@@ -3727,8 +4184,9 @@ async def _reverify_rebased_tree(
     run_post_merge_verify:
         The worker's verify callable, carrying the worker's handles, its
         event store included.  This gate delegates the re-verify to it when
-        it fires, and the declared history leg to it, as
-        ``history_leg_command``, on a same tree.
+        it fires, the declared history leg to it, as
+        ``history_leg_command``, on a same tree, and the docs checks to it, as
+        ``decided_gate``, on a docs-class main delta.
     event_store:
         Receives the decision row only.
     dispatch_reverify:
@@ -3736,7 +4194,7 @@ async def _reverify_rebased_tree(
         running it.  Trains leave it False and re-verify inline.
     """
     decision = await _decide_reverify_gate(
-        git_ops, req,
+        git_ops, req, merge_wt,
         verified_merge_sha=verified_merge_sha,
         merge_sha=merge_sha,
         rebased_from=rebased_from,
@@ -3757,12 +4215,11 @@ async def _reverify_rebased_tree(
         merge_sha=merge_sha,
         keep_worktrees=keep_worktrees,
         history_leg_command=decision.history_leg_command,
+        decided_gate=decision.decided_gate,
     )
     if failure is not None:
         return failure
-    if decision.history_leg_command is None:
-        return GateClearance.reverified
-    return GateClearance.history_leg
+    return decision.reason.verified_clearance
 
 
 async def _check_post_merge_pyright(
@@ -3798,7 +4255,9 @@ async def _check_post_merge_pyright(
       treat as clean.
 
     The merge has already landed via ``update-ref`` before this runs; we NEVER
-    block a landed merge on a flaky hang or transient infra error.
+    block a landed merge on a flaky hang or transient infra error.  A covered
+    landing never reaches it; see
+    ``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``.
 
     .. note::
         **Pre-condition**: This check has no baseline. If a subproject's

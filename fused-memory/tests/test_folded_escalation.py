@@ -37,7 +37,7 @@ import pytest
 from _ast_guard import parse_python_module
 from _fm_helpers import make_insufficient_quota_error
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import _folded_escalation
 from fused_memory.middleware._folded_escalation import (
@@ -46,13 +46,13 @@ from fused_memory.middleware._folded_escalation import (
     refresh_folded_escalation,
     resolve_folded_escalations,
 )
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import BacklogKind, DeferReason
 from fused_memory.middleware.ticket_store import CurationBacklog
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
 from fused_memory.services.provider_billing import classify_billing_exhaustion, plan_cap_of
 from fused_memory.services.write_journal import JournalGrowthSample, Mem0RetryBacklog
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 #: Applied PER CLASS rather than as a module-level ``pytestmark``, so the
 #: pairwise anchor-collision regression at the foot of this file keeps running
@@ -948,6 +948,14 @@ def _journal_growth(ceiling: str) -> Callable[[Any, str], object]:
     return fire
 
 
+def _falkor_server_alarm(kind: str) -> Callable[[Any, str], object]:
+    def fire(module: Any, project_root: str) -> object:
+        alarm = module.FalkorAlarm(module.FalkorAlarmKind[kind], 's', 'd', 'a')
+        return module.file_falkor_alarm(project_root, alarm)
+
+    return fire
+
+
 def _mem0_retry_backlog(module: Any, project_root: str) -> object:
     now = datetime(2026, 11, 3, 12, tzinfo=UTC)
     return module.emit_mem0_retry_backlog_escalation(
@@ -980,10 +988,12 @@ class _OneCurationBacklogStore:
     async def summarise_awaiting_curation(self) -> list[CurationBacklog]:
         return [CurationBacklog(
             project_id='dark_factory', defer_reason=DeferReason.ALL_ACCOUNTS_CAPPED,
-            count=1, oldest_created_at='2026-10-08T00:00:00+00:00', max_attempts=2,
+            kind=BacklogKind.NOTHING_CURATED, count=1,
+            oldest_created_at='2026-10-08T00:00:00+00:00', max_attempts=2,
+            max_reason_attempts=2, curated_meanwhile=0,
         )]
 
-    async def oldest_awaiting_curation(self, project_id, *, defer_reason, limit) -> list[dict]:
+    async def oldest_awaiting_curation(self, project_id, *, defer_reason, kind, limit) -> list[dict]:
         return []
 
 
@@ -1116,10 +1126,36 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         1,
     ),
     _Filer(
+        'falkor_server_alarm restart',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('RESTART'),
+        1,
+    ),
+    _Filer(
+        'falkor_server_alarm settings-shortfall',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('SETTINGS_SHORTFALL'),
+        1,
+    ),
+    _Filer(
+        'falkor_server_alarm unreadable',
+        'fused_memory.services.falkor_server_alarm',
+        _falkor_server_alarm('UNREADABLE'),
+        1,
+    ),
+    _Filer(
         'link_heal_executor',
         'fused_memory.maintenance.link_heal_executor',
         lambda m, root: m.FoldedEscapeFiler(root)(
             m.Escape(anchor=m.BACKLOG_ANCHOR, summary='s', detail={}),
+        ),
+        1,
+    ),
+    _Filer(
+        'overtaken_claim_alarms',
+        'fused_memory.maintenance.overtaken_claim_alarms',
+        lambda m, root: m.AlarmFiler(root)(
+            m.Alarm(anchor=m.BACKLOG_ANCHOR, summary='s', detail={}),
         ),
         1,
     ),
@@ -1143,6 +1179,22 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         _plan_cap,
         # L2 on purpose: only Leo can upgrade the ChatGPT plan (task 9944).
         2,
+    ),
+    _Filer(
+        'followup_promotion_escalation',
+        'fused_memory.middleware.followup_promotion_escalation',
+        lambda m, root: m.file_followup_promotion_failure(
+            root, stage=m.PromotionStage.DEPENDENCIES, task_id='42', error=RuntimeError('x'),
+        ),
+        1,
+    ),
+    _Filer(
+        'host_half_successor_escalation',
+        'fused_memory.middleware.host_half_successor_escalation',
+        lambda m, root: m.file_host_half_successor_failure(
+            root, parent_id='42', tag=None, host_paths=('scripts/x@.timer',), reason='RuntimeError: x',
+        ),
+        1,
     ),
 )
 
@@ -1391,6 +1443,21 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.maintenance.link_heal_executor import (
         WRITE_FAILURE_ANCHOR as LINK_HEAL_WRITE_FAILURE_ANCHOR,
     )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        BACKLOG_ANCHOR as OVERTAKEN_CLAIMS_BACKLOG_ANCHOR,
+    )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        BATCH_FAILURES_ANCHOR as OVERTAKEN_CLAIMS_BATCH_FAILURES_ANCHOR,
+    )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        OVERTAKEN_BAND_ANCHOR as OVERTAKEN_CLAIMS_OVERTAKEN_BAND_ANCHOR,
+    )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        UNCLEAR_SHARE_ANCHOR as OVERTAKEN_CLAIMS_UNCLEAR_SHARE_ANCHOR,
+    )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        WRITES_WITHHELD_ANCHOR as OVERTAKEN_CLAIMS_WRITES_WITHHELD_ANCHOR,
+    )
     from fused_memory.middleware.candidate_key_escalation import (
         _ANCHOR_TASK_ID as CANDIDATE_KEY_ANCHOR,
     )
@@ -1402,6 +1469,12 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     )
     from fused_memory.middleware.entity_mint_storm_escalator import (
         _ANCHOR_TASK_ID as ENTITY_MINT_ANCHOR,
+    )
+    from fused_memory.middleware.followup_promotion_escalation import (
+        ANCHOR_TASK_ID as FOLLOWUP_PROMOTION_ANCHOR,
+    )
+    from fused_memory.middleware.host_half_successor_escalation import (
+        ANCHOR_TASK_ID as HOST_HALF_SUCCESSOR_ANCHOR,
     )
     from fused_memory.middleware.mem0_update_storm_escalator import (
         _ANCHOR_TASK_ID as MEM0_UPDATE_ANCHOR,
@@ -1448,6 +1521,10 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.services.completion_claim_gate import (
         _ANCHOR_PREFIX as UNVERIFIED_CLAIM_PREFIX,
     )
+    from fused_memory.services.falkor_server_alarm import (
+        ANCHOR_TASK_IDS as FALKOR_ANCHORS,
+    )
+    from fused_memory.services.falkor_server_alarm import FalkorAlarmKind
     from fused_memory.services.journal_growth_alarm import (
         _FILE_SIZE_ANCHOR_TASK_ID as JOURNAL_SIZE_ANCHOR,
     )
@@ -1483,8 +1560,15 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'journal_growth_alarm insert_rate': JOURNAL_RATE_ANCHOR,
         'classification_fallback_alarm': CLASSIFICATION_FALLBACK_ANCHOR,
         'mem0_retry_backlog_alarm': MEM0_RETRY_BACKLOG_ANCHOR,
+        'falkor_server_alarm restart': FALKOR_ANCHORS[FalkorAlarmKind.RESTART],
+        'falkor_server_alarm settings-shortfall': (
+            FALKOR_ANCHORS[FalkorAlarmKind.SETTINGS_SHORTFALL]
+        ),
+        'falkor_server_alarm unreadable': FALKOR_ANCHORS[FalkorAlarmKind.UNREADABLE],
         'billing_exhaustion_alarm': BILLING_EXHAUSTION_ANCHOR,
         'plan_cap_alarm': PLAN_CAP_ANCHOR,
+        'followup_promotion_escalation': FOLLOWUP_PROMOTION_ANCHOR,
+        'host_half_successor_escalation': HOST_HALF_SUCCESSOR_ANCHOR,
         # -- markup_guard, which CALLS the tripwire's filers with anchors of
         #    its own rather than carrying a copy of the skeleton -------------
         'markup_guard storm': GUARD_STORM_ANCHOR,
@@ -1497,10 +1581,18 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'link_heal adjudicator': LINK_HEAL_ADJUDICATOR_ANCHOR,
         'link_heal calibration': LINK_HEAL_CALIBRATION_ANCHOR,
         'link_heal run-report': LINK_HEAL_RUN_REPORT_ANCHOR,
-        # -- the ticket janitor's curation backlog, one anchor per defer reason
+        # -- the overtaken-claim adjudicator's alarms (task 12466) ------------
+        'overtaken_claims batch-failures': OVERTAKEN_CLAIMS_BATCH_FAILURES_ANCHOR,
+        'overtaken_claims unclear-share': OVERTAKEN_CLAIMS_UNCLEAR_SHARE_ANCHOR,
+        'overtaken_claims overtaken-band': OVERTAKEN_CLAIMS_OVERTAKEN_BAND_ANCHOR,
+        'overtaken_claims backlog': OVERTAKEN_CLAIMS_BACKLOG_ANCHOR,
+        'overtaken_claims writes-withheld': OVERTAKEN_CLAIMS_WRITES_WITHHELD_ANCHOR,
+        # -- the ticket janitor's curation backlog, one anchor per defer
+        #    reason and backlog kind
         **{
-            f'ticket_janitor curation-backlog {reason}': curation_backlog_anchor(reason)
+            f'ticket_janitor curation-backlog {reason} {kind}': curation_backlog_anchor(reason, kind)
             for reason in DeferReason
+            for kind in BacklogKind
         },
         # -- the non-member neighbours. They dedupe on content fingerprints
         #    via `submit_or_dedupe`, not on a pending anchor, so they are NOT
@@ -1566,10 +1658,10 @@ _QUEUE_FILERS_OUTSIDE_THE_SWEEP: dict[str, str] = {
         'its project-queue filer, `_file_finding_task_escalation`, files under '
         "the finding's real task id; the synthetic `recon-<run_id>` records of "
         '`_escalate` go to the reconciliation queue, a different store',
-    'fused_memory.reconciliation.backlog_policy':
+    'fused_memory.recon_state.backlog_policy':
         'files `task_id=None` and folds on a content fingerprint, so there is '
         'no anchor to squat',
-    'fused_memory.reconciliation.bulk_reset_guard':
+    'fused_memory.recon_state.bulk_reset_guard':
         'writes `task_id=None` records under a timestamped id and rate-limits '
         'in memory, so there is no anchor to squat',
 }
@@ -1640,6 +1732,9 @@ class TestNoTwoFilersShareAnAnchor:
             'journal_growth_alarm file_size',
             'journal_growth_alarm insert_rate',
             'classification_fallback_alarm',
+            'falkor_server_alarm restart',
+            'falkor_server_alarm settings-shortfall',
+            'falkor_server_alarm unreadable',
             'billing_exhaustion_alarm',
             'plan_cap_alarm',
             'markup_guard storm',
@@ -1654,6 +1749,11 @@ class TestNoTwoFilersShareAnAnchor:
             'link_heal adjudicator',
             'link_heal calibration',
             'link_heal run-report',
+            'overtaken_claims batch-failures',
+            'overtaken_claims unclear-share',
+            'overtaken_claims overtaken-band',
+            'overtaken_claims backlog',
+            'overtaken_claims writes-withheld',
             'curator_escalator',
             'ticket_janitor curator-bucket',
             'dead_letter_escalator',

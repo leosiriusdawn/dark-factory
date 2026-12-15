@@ -10,6 +10,7 @@ import json
 import pytest
 from shared.cli_invoke import AgentResult
 
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     ReviewerFailureKind,
@@ -135,6 +136,7 @@ def test_exception_names_its_type_and_message():
 
 class TestKindPolicy:
     REQUEUE_ELIGIBLE = {ReviewerFailureKind.SERVER_ERROR, ReviewerFailureKind.ZERO_WORK}
+    SKIPS_IN_PHASE_RETRY = {ReviewerFailureKind.SERVER_ERROR, ReviewerFailureKind.MISATTRIBUTED}
 
     @pytest.mark.parametrize('kind', list(ReviewerFailureKind))
     def test_requeue_eligible_only_for_transient_kinds(self, kind: ReviewerFailureKind):
@@ -142,9 +144,15 @@ class TestKindPolicy:
         assert failure.requeue_eligible is (kind in self.REQUEUE_ELIGIBLE)
 
     @pytest.mark.parametrize('kind', list(ReviewerFailureKind))
-    def test_only_server_errors_skip_the_in_phase_retry(self, kind: ReviewerFailureKind):
+    def test_in_phase_retry_skipped_only_for_listed_kinds(self, kind: ReviewerFailureKind):
         failure = ReviewerFailure(kind, 'd')
-        assert failure.retry_in_phase is (kind is not ReviewerFailureKind.SERVER_ERROR)
+        assert failure.retry_in_phase is (kind not in self.SKIPS_IN_PHASE_RETRY)
+
+    def test_misattributed_blocks_and_never_retries_in_phase(self):
+        failure = ReviewerFailure(ReviewerFailureKind.MISATTRIBUTED, 'd')
+        assert failure.requeue_eligible is False
+        assert failure.retry_in_phase is False
+        assert not should_retry_reviewer(error_review(ROLE, failure, summary='s'))
 
     @pytest.mark.parametrize('kind', list(ReviewerFailureKind))
     def test_label_names_a_cause_and_never_says_infrastructure(
@@ -248,42 +256,64 @@ def _triage(results: dict[str, AgentResult]):
     )
 
 
+_REQUEUEING_PANELS = {
+    'single_5xx': (
+        {ROLE: _SERVER_529},
+        RequeueCause.PROVIDER_SERVER_ERROR, 529, True,
+    ),
+    'two_5xx': (
+        {'reviewer_a': _SERVER_529, 'reviewer_b': _SERVER_503},
+        RequeueCause.PROVIDER_SERVER_ERROR, 529, True,
+    ),
+    '5xx_plus_zero_work': (
+        {'reviewer_a': _SERVER_529, 'reviewer_b': _zero_work(transcript_turns=0)},
+        RequeueCause.REVIEWER_TRANSIENT, 529, True,
+    ),
+    'zero_work_only': (
+        {ROLE: _zero_work(transcript_turns=0)},
+        RequeueCause.REVIEWER_TRANSIENT, None, False,
+    ),
+}
+
+
 class TestTriageRequeues:
-    def test_all_5xx_rides_the_transient_lane(self):
-        triage = _triage({ROLE: _SERVER_529})
+    @pytest.mark.parametrize(
+        ('panel', 'cause', 'status', 'transient_lane'),
+        list(_REQUEUEING_PANELS.values()),
+        ids=list(_REQUEUEING_PANELS),
+    )
+    def test_panel_cause_status_and_lane(
+        self,
+        panel: dict[str, AgentResult],
+        cause: RequeueCause,
+        status: int | None,
+        transient_lane: bool,
+    ):
+        triage = _triage(panel)
         assert triage.requeue
-        assert triage.api_error_status == 529
-        assert 'agent API error: HTTP 529' in triage.reason
-        assert is_transient_api_requeue(triage.reason, api_error_status=triage.api_error_status)
+        assert triage.requeue_cause is cause
+        assert triage.api_error_status == status
+        assert is_transient_api_requeue(
+            triage.reason, api_error_status=triage.api_error_status,
+        ) is transient_lane
+
+    def test_5xx_reason_names_the_status(self):
+        assert 'agent API error: HTTP 529' in _triage({ROLE: _SERVER_529}).reason
 
     def test_two_5xx_reviewers_carry_the_first_name_s_status(self):
         reviewer_a = _errored('reviewer_a', _SERVER_529)
         reviewer_b = _errored('reviewer_b', _SERVER_503)
         a_first = triage_reviewer_errors({'reviewer_a': reviewer_a, 'reviewer_b': reviewer_b})
         b_first = triage_reviewer_errors({'reviewer_b': reviewer_b, 'reviewer_a': reviewer_a})
-        assert a_first.requeue
         assert a_first.api_error_status == 529
         assert a_first == b_first
-
-    def test_all_zero_work_rides_the_genuine_lane(self):
-        triage = _triage({ROLE: _zero_work(transcript_turns=0)})
-        assert triage.requeue
-        assert triage.api_error_status is None
-        assert not is_transient_api_requeue(triage.reason, api_error_status=None)
-
-    def test_5xx_plus_zero_work_carries_the_5xx_status(self):
-        triage = _triage({
-            'reviewer_a': _SERVER_529,
-            'reviewer_b': _zero_work(transcript_turns=0),
-        })
-        assert triage.requeue
-        assert triage.api_error_status == 529
 
 
 class TestTriageBlocks:
     def test_5xx_mixed_with_a_quality_error_blocks(self):
         triage = _triage({'reviewer_a': _SERVER_529, 'reviewer_b': _NO_VERDICT})
         assert not triage.requeue
+        assert triage.requeue_cause is None
 
     def test_turn_cap_is_named_up_front_and_never_called_infrastructure(self):
         triage = _triage({ROLE: _TURN_CAP})
@@ -302,6 +332,15 @@ class TestTriageBlocks:
         legacy = {'reviewer': ROLE, 'verdict': 'ERROR', 'issues': [], 'summary': 'old'}
         triage = triage_reviewer_errors({ROLE: legacy})
         assert not triage.requeue
+
+    def test_misattributed_triage_blocks_and_carries_the_evidence(self):
+        failure = ReviewerFailure(
+            ReviewerFailureKind.MISATTRIBUTED, 'cited: crates/a.rs; changed: src/mine.py',
+        )
+        triage = triage_reviewer_errors({ROLE: error_review(ROLE, failure, summary='s')})
+        assert not triage.requeue
+        assert 'crates/a.rs' in triage.detail
+        assert 'src/mine.py' in triage.detail
 
 
 def test_detail_names_every_reviewer_kind_and_status():

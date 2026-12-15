@@ -3,7 +3,7 @@
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -14,8 +14,11 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.config_models import UsageCapConfig
+from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH
 
+from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
+from fused_memory.config.embedder_scope import EmbedderScopeConfig
 from fused_memory.config.overlay import (
     OVERLAY_ENV_VAR,
     PROVENANCE_FIELD,
@@ -23,8 +26,11 @@ from fused_memory.config.overlay import (
     load_overlay,
     merge_overlay,
 )
+from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
+from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
 # The ONE topic-slug namespace (task 3198, PRD D4). Imported from the
 # stdlib-only leaf, NOT from fused_memory.memory_metadata: that module
@@ -188,6 +194,9 @@ _MIRROR_FORCE_EXIT_BUDGET = 75.0
 _MIRROR_SYSTEMD_TIMEOUT_STOP_SECS = 90.0
 
 
+LoggerLevelName = Literal['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
+
+
 class ServerConfig(BaseModel):
     """Server configuration."""
 
@@ -219,19 +228,62 @@ class ServerConfig(BaseModel):
         default=1000,
         description=(
             'Event-loop scheduling overshoot (ms) above which the on-loop heartbeat '
-            '(_loop_lag_monitor) emits a WARNING instead of an INFO line. Sits two '
+            '(server/background_loops.py::_loop_lag_monitor) emits a WARNING instead '
+            'of an INFO line. Sits two '
             'orders of magnitude above the observed idle baseline (a few ms) and an '
             'order of magnitude below the 15-43s stalls of task 3778, so it neither '
             'cries wolf nor misses a real wedge. The complement to '
             'thread_warn_threshold: that one watches thread growth, this one watches '
             'whether the loop is still being scheduled at all. Not hot-reloadable '
-            '(_start_loop_lag_monitor captures it by value at spawn, like '
+            '(server/background_loops.py::start_loop_lag_monitor captures it by value '
+            'at spawn, like '
             'thread_warn_threshold) — a tuned value takes effect at the next restart.'
+        ),
+    )
+    read_deadline_seconds: float = Field(
+        default=45.0,
+        gt=0,
+        description=(
+            'Server-side deadline on the deadline-bound read tools (today get_task; see '
+            'server/read_deadline.py). It sits below the Claude Code MCP client floor of '
+            '60 s (the CLI HTTP transport aborts after max(60000 ms, MCP_TOOL_TIMEOUT, '
+            'MCP_TIMEOUT)), so the server answers with a structured ReadDeadlineExceeded '
+            "before that client gives up with a bare 'The operation timed out.'. "
+            'It is also resolve_ticket\'s wait when the caller omits timeout_seconds, so an '
+            "undecided ticket's wait ends before that same client floor. "
+            'Restart-only: server/main.py captures it when it calls create_mcp_server.'
+        ),
+    )
+    read_retry_after_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description='The pause a ReadDeadlineExceeded reply advises before the read is retried.',
+    )
+    add_memory_response_deadline_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How long the add_memory tool waits for its write before answering "
+            "write_outcome='unresolved' while the write continues "
+            '(server/add_memory_replay.py). Like read_deadline_seconds, it sits below the '
+            'Claude Code MCP client floor of 60 s, so the server answers before that '
+            "client gives up with a bare 'The operation timed out.'. "
+            'Restart-only: server/main.py captures it when it calls create_mcp_server.'
         ),
     )
     recon_report_port: int = Field(
         default=8003,
         description='Second uvicorn port for the recon_report MCP namespace (PRD §12 OQ1)',
+    )
+    log_levels: dict[str, LoggerLevelName] = Field(
+        default_factory=dict,
+        description=(
+            "Maps a logger's dotted name to a level. Applied once at startup, after the "
+            'code-owned pins in server/main.py, so an entry overrides them. Restart-tier: '
+            'reload_config reports a change under restart_required. Also settable from the '
+            'environment as the JSON value of SERVER__LOG_LEVELS. Recipe: OPERATIONS.md '
+            "§\"Raising one fused-memory logger's level\"."
+        ),
     )
 
     @model_validator(mode='after')
@@ -313,6 +365,44 @@ class LLMProvidersConfig(BaseModel):
     anthropic: AnthropicProviderConfig | None = None
 
 
+# The graphiti_core 0.28.2 prompts a route may carry (node_operations.py::_call_extraction_llm, edge_operations.py::extract_edges, node_operations.py::_process_summary_flight).
+RoutedPromptName = Literal[
+    'extract_nodes.extract_message',
+    'extract_nodes.extract_text',
+    'extract_nodes.extract_json',
+    'extract_edges.edge',
+    'extract_nodes.extract_summaries_batch',
+]
+
+
+class ExtractionRouteConfig(BaseModel):
+    """One category's graphiti route: the prompts it carries, and the model, effort, endpoint and key they ride."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    model: str = Field(description="Model the route's prompts are sent to.")
+    reasoning_effort: Literal['low', 'medium', 'high'] = Field(
+        description='reasoning.effort sent on every routed call, with no temperature.',
+    )
+    prompt_names: frozenset[RoutedPromptName] = Field(
+        min_length=1,
+        description='The graphiti prompt_names this route carries; every other prompt stays on llm.model.',
+    )
+    api_url: str | None = Field(
+        default=None,
+        description=(
+            'Base URL of the route; it is built only when this is the plan proxy the plan-route gate '
+            'gates and both api_url and api_key are set (graphiti_client.py::build_llm_client).'
+        ),
+    )
+    api_key: str | None = Field(default=None, description='Bearer key for api_url; blank is unset.')
+
+    @field_validator('api_url', 'api_key')
+    @classmethod
+    def _blank_is_unset(cls, value: str | None) -> str | None:
+        return blank_means_inherit(value)
+
+
 class LLMConfig(BaseModel):
     """LLM configuration — shared by both backends."""
 
@@ -345,6 +435,14 @@ class LLMConfig(BaseModel):
     # restart-tier — absent from config/reload.py's RELOADABLE_FIELDS).
     max_tokens: int = Field(default=4096)
     providers: LLMProvidersConfig = Field(default_factory=LLMProvidersConfig)
+    extraction_routes: dict[str, ExtractionRouteConfig] = Field(
+        default_factory=dict,
+        description=(
+            'Keyed by a MemoryCategory value, validated where consumed '
+            '(graphiti_client.py::build_llm_client): schema.py cannot import fused_memory.models '
+            'without an import cycle.'
+        ),
+    )
 
     # Which graphiti-core LLM client to construct on the `provider='openai'`
     # branch (it does NOT affect the anthropic branch).
@@ -434,6 +532,31 @@ class EmbedderConfig(BaseModel):
 
 # --- Graphiti backend ---
 
+class FalkorServerAlarmConfig(BaseModel):
+    """Cadence and patience of ``services/falkor_server_alarm.py``.
+
+    Restart-only: absent from ``config/reload.py::RELOADABLE_FIELDS``, because
+    the alarm captures these at construction.
+    """
+
+    check_interval_seconds: float = Field(
+        default=60.0, gt=0,
+        description='Seconds between two reads of the FalkorDB server identity and settings.',
+    )
+    unreadable_alarm_after_seconds: float = Field(
+        default=600.0, gt=0,
+        description=(
+            'Seconds the reads must keep failing before an unreadable alarm files. '
+            "A restart's LOADING window answers errors for its whole length: 165 s "
+            "measured 2026-10-30 at that day's data size."
+        ),
+    )
+    read_timeout_seconds: float = Field(
+        default=10.0, gt=0,
+        description='Bound on each read; a read that outlasts it counts as a read error.',
+    )
+
+
 class FalkorDBProviderConfig(BaseModel):
     uri: str = 'redis://localhost:6379'
     password: str | None = None
@@ -450,6 +573,7 @@ class FalkorDBProviderConfig(BaseModel):
             'its named budget rather than on a socket error.'
         ),
     )
+    server_alarm: FalkorServerAlarmConfig = Field(default_factory=FalkorServerAlarmConfig)
 
 
 class GraphitiBackendConfig(BaseModel):
@@ -598,11 +722,32 @@ class QueueConfig(BaseModel):
         'ServerDisconnectedError',
         'OperationalError',
         'APITimeoutError',
+        'EmbedderWidthUnverified',
     ])
     write_timeout_seconds: float = Field(default=120.0)
+    write_timeout_max_seconds: float = Field(default=480.0)
     backend_read_timeout_seconds: float = Field(default=30.0)
     backend_write_timeout_seconds: float = Field(default=120.0)
     search_timeout_seconds: float = Field(default=15.0)
+    foreign_hold_poll_seconds: float = Field(
+        default=1.0,
+        gt=0,
+        description=(
+            'How long the durable-queue worker waits before re-checking a group '
+            "another process holds. Also the queue worker's host-wide wait at the "
+            'identity lock before it raises ForeignHoldDeferred and returns the '
+            'row to the queue. Restart-only.'
+        ),
+    )
+    foreign_hold_alarm_seconds: float = Field(
+        default=1800.0,
+        gt=0,
+        description=(
+            'A deferral older than this logs one queue_foreign_hold_alarm WARNING '
+            "naming the holder's pid and /proc state; state T means a stopped "
+            'holder. Restart-only.'
+        ),
+    )
     # A relative value is anchored at the checkout root at load
     # (config/checkout_anchor.py::anchor_at_checkout), never the process CWD (task 10210).
     data_dir: str = Field(default='./data/queue', validate_default=True)
@@ -611,6 +756,13 @@ class QueueConfig(BaseModel):
     @classmethod
     def _anchor_data_dir(cls, value: str) -> str:
         return anchor_at_checkout(value)
+
+    @model_validator(mode='after')
+    def _validate_attempt_budget(self) -> 'QueueConfig':
+        AttemptBudgetPolicy(
+            base_s=self.write_timeout_seconds, max_s=self.write_timeout_max_seconds,
+        )
+        return self
 
     @model_validator(mode='after')
     def _validate_transient_max_attempts(self) -> 'QueueConfig':
@@ -693,6 +845,11 @@ class WriteJournalConfig(BaseModel):
     #: ``idempotent_ops`` client keys, which only need to outlive the retry
     #: window they guard (``services/write_journal.py::WriteJournal.prune_idempotent_ops``).
     idempotent_ops_retention_days: float = Field(default=7.0, gt=0)
+    #: How long an identical add_memory is answered from its recorded ack
+    #: (``server/add_memory_replay.py::AddMemoryReplay``). The record is an
+    #: ``idempotent_ops`` row, so the window must fit inside that table's
+    #: retention.
+    add_memory_replay_window_seconds: float = Field(default=3600.0, gt=0)
 
     @model_validator(mode='after')
     def _validate_search_outlives_reads(self) -> 'WriteJournalConfig':
@@ -712,6 +869,25 @@ class WriteJournalConfig(BaseModel):
             )
         return self
 
+    @model_validator(mode='after')
+    def _validate_replay_window_fits_retention(self) -> 'WriteJournalConfig':
+        """An add_memory replay record must outlive its replay window.
+
+        The startup prune deletes ``idempotent_ops`` rows older than
+        ``idempotent_ops_retention_days``. A window longer than that would let
+        an identical retry miss its pruned record and write twice.
+        """
+        retention_seconds = self.idempotent_ops_retention_days * 86400
+        if self.add_memory_replay_window_seconds > retention_seconds:
+            raise ValueError(
+                f'add_memory_replay_window_seconds ({self.add_memory_replay_window_seconds}) '
+                f'must be <= idempotent_ops_retention_days '
+                f'({self.idempotent_ops_retention_days}) * 86400 = {retention_seconds}: '
+                'a replay record pruned before its window ends lets an identical '
+                'add_memory retry write twice.'
+            )
+        return self
+
 
 class WriteJournalGrowthAlarmConfig(BaseModel):
     """Ceilings for ``services/journal_growth_alarm.py``.
@@ -728,7 +904,7 @@ class WriteJournalGrowthAlarmConfig(BaseModel):
     #: ``write_ops`` rows inserted in the trailing 24 h.
     max_rows_inserted_per_day: int = Field(default=75_000, gt=0)
     #: Minimum seconds between two checks. Checks ride the checkpoint loop's tick
-    #: (``server/main.py::_CHECKPOINT_INTERVAL``), so the effective interval is
+    #: (``server/background_loops.py::CHECKPOINT_INTERVAL``), so the effective interval is
     #: this value rounded UP to a whole number of ticks: below one tick, every tick.
     check_interval_seconds: float = Field(default=3600.0, gt=0)
 
@@ -786,9 +962,23 @@ class FollowupHoldConfig(BaseModel):
         description=(
             'RESTART-ONLY: when True, each fused-memory start holds every pending '
             'follow-up the hold rule matches behind its project\'s holder, once per '
-            'known project, before the server serves (server/main.py::'
+            'known project, before the server serves (server/background_loops.py::'
             'backfill_followup_holds_at_startup). A second start adds nothing.'
         ),
+    )
+    repromote_enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, fused-memory re-drives, in every known project, each '
+            'follow-up promotion whose trigger\'s write landed without it, at startup and then '
+            'every repromote_interval_seconds '
+            '(server/background_loops.py::start_followup_repromote_sweep).'
+        ),
+    )
+    repromote_interval_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description='RESTART-ONLY: seconds between two passes of the follow-up repromote sweep.',
     )
 
 
@@ -897,6 +1087,21 @@ class TaskStatusConfig(BaseModel):
     )
 
 
+class CancelReasonConfig(BaseModel):
+    """The cancel-reason gate's rollout flag (docs/task-authoring.md §9, task 8264)."""
+
+    enforce: bool = Field(
+        default=False,
+        description=(
+            'Off: a cancel with no cancel_reason is allowed, while a supplied one is still '
+            'validated and stamped. On: a cancel with no cancel_reason is refused as '
+            'cancel_reason_required. Green-tier: read per call off the interceptor\'s '
+            'shared config. A follow-up turns it on once the fleet runs task 8264\'s '
+            'callers; task 13129 removes it.'
+        ),
+    )
+
+
 # --- Reconciliation ---
 
 class ProceduralTopicCluster(BaseModel):
@@ -910,10 +1115,10 @@ class ProceduralTopicCluster(BaseModel):
     near-duplicate guard that this topic guard complements (see
     ``procedural_knowledge_near_dup_guard_enabled`` on ``ReconciliationConfig``)
     remains ``procedural_knowledge``-only. A blocked write routes the writer
-    to consolidate/update the existing entries or add context to the human gate
-    task named in ``hint`` -- instead of accumulating another paraphrased,
-    below-cosine-threshold restatement the semantic near-dup guard cannot catch
-    (task 2845). ``extra='forbid'`` so a mistyped cluster key fails loud at config
+    to the hint's outcomes (override with allow_near_duplicate, skip, or
+    escalate) or, while ``gate`` names an open task, to that gate -- instead of
+    accumulating another paraphrased, below-cosine-threshold restatement the
+    semantic near-dup guard cannot catch (task 2845). ``extra='forbid'`` so a mistyped cluster key fails loud at config
     load/reload, never silently matches nothing.
 
     The ``sufficient_phrases`` arm (task 3054) exists because hits do NOT
@@ -968,9 +1173,10 @@ class ProceduralTopicCluster(BaseModel):
         description=(
             'Opt-in subset of phrases that qualify this cluster ALONE, bypassing '
             'min_phrase_hits (task 3054). Reserved for phrases so distinctive they '
-            'cannot appear incidentally -- identifier-shaped names like a tool or '
-            'handler name -- NEVER generic tokens or common commands, which would '
-            'turn every incidental mention into a false block. Every entry must '
+            'cannot appear incidentally -- identifier-shaped names like a private '
+            'handler name -- NEVER a public tool name (notes enumerate those, task '
+            '4815), generic tokens or common commands, which would turn every '
+            'incidental mention into a false block. Every entry must '
             'also appear in phrases (compared case-insensitively); a stray entry '
             'is rejected at config load rather than silently matching nothing.'
         ),
@@ -978,8 +1184,16 @@ class ProceduralTopicCluster(BaseModel):
     hint: str = Field(
         default='',
         description=(
-            'Optional remediation hint (e.g. the human gate task to route to). '
+            'Optional remediation hint. Name a gate task in `gate`, never here. '
             'When empty, the guard substitutes a module-default hint.'
+        ),
+    )
+    gate: QualifiedTaskRef | None = Field(
+        default=None,
+        description=(
+            'The open human gate task this cluster routes blocked writers to, '
+            'project-qualified. add_memory renders it into the block ONLY while the '
+            'live task registry reports it non-terminal. Never name a gate in `hint` prose.'
         ),
     )
 
@@ -1050,6 +1264,37 @@ class ProceduralTopicCluster(BaseModel):
         return v
 
 
+def _adjudicated_topic_hint(
+    *, summary: str, entries: str, query: str, context: str = '', coda: str = '',
+) -> str:
+    """A seed hint for a consolidated dark_factory topic, in the three-outcome shape.
+
+    The same outcomes as the pytest-xdist seed and
+    ``server/topic_cluster_store.py::_consolidated_topic_hint``. A per-cluster
+    hint replaces the guard's default, so it must carry the override and the
+    escalation itself, naming only tools every dispatched role holds. Each
+    segment is a whole sentence or more; the empty ones are dropped.
+    """
+    segments = (
+        f'Known dark_factory topic ({summary}), already consolidated into {entries}.',
+        f"To check, run search(query='{query}', project_id='dark_factory') and look "
+        'for a result whose id is a uuid named here -- a bare-uuid query will not '
+        'find it, since search is semantic, not an id lookup.',
+        context,
+        'Do NOT add another entry.',
+        '(1) Your content is genuinely DISTINCT from what is recorded there -- re-send '
+        "this write with metadata={'allow_near_duplicate': True}, which is open to "
+        'every agent.',
+        '(2) It duplicates or extends what is recorded there -- SKIP the write. '
+        'Consolidation belongs to a curation sitting running '
+        'skills/curate-fused-memories, not to you.',
+        '(3) It CONTRADICTS what is recorded there, or you are unsure -- escalate with '
+        'escalate_blocker (or escalate_info if you are merely unsure).',
+        coda,
+    )
+    return ' '.join(segment for segment in segments if segment)
+
+
 def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
     """Seed the known-contradictory/recurring procedural_knowledge topic clusters.
 
@@ -1059,17 +1304,14 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
     closes task 2974 -- it is the topic that originally motivated the guard
     (9 duplicates consolidated into canonical memory 8bb3eb15) but was never
     itself seeded. Two clusters (task 3013) seed architect-related families:
-    report_task_already_done / main-reachable-commit, registered
-    prospectively ahead of still-open gate 3011; and plan-revalidation after
-    requeue/lock, gated to already-adjudicated task 2973 (canonical Mem0
-    entries 6a96a020 / 974b0adb). The fourth (task 3435) seeds the
-    "``ruff format`` is not an enforced gate; only ``ruff check`` / pyright
-    gate commits" family, registered prospectively ahead of still-blocked
-    gate 3342 -- the first cluster whose corpus spans BOTH
-    ``procedural_knowledge`` and ``preferences_and_norms`` (11 + 3 of its 14
-    entries), which is how it grew uncaught. The fifth (task 3862) seeds
-    the "``npx pyright`` aborts with npm EACCES on /home/leo/.npm/_cacache"
-    family, registered prospectively ahead of still-blocked gate 3417 -- the
+    report_task_already_done / main-reachable-commit; and plan-revalidation
+    after requeue/lock (canonical Mem0 entries 6a96a020 / 974b0adb). The
+    fourth (task 3435) seeds the "``ruff format`` is not an enforced gate;
+    only ``ruff check`` / pyright gate commits" family -- the first cluster
+    whose corpus spans BOTH ``procedural_knowledge`` and
+    ``preferences_and_norms`` (11 + 3 of its 14 entries), which is how it
+    grew uncaught. The fifth (task 3862) seeds the "``npx pyright`` aborts
+    with npm EACCES on /home/leo/.npm/_cacache" family -- the
     first cluster whose 21 members CONTRADICT EACH OTHER on causation rather
     than merely paraphrasing one another, which is why its phrases are keyed
     on the invariant symptom instead of the adjudicated correct diagnosis.
@@ -1108,8 +1350,8 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
     incident response -- but it carries both defects above, so it goes too.
 
     Task 3054 then made per-phrase distinctiveness expressible: the
-    report_task_already_done cluster declares its two identifier-shaped
-    phrases ``sufficient_phrases``, so either qualifies that cluster ALONE.
+    report_task_already_done cluster declares its private handler name
+    ``sufficient_phrases``, so it qualifies that cluster ALONE.
     Before that, a write naming one distinctive phrase from each of three
     clusters reached no cluster's ``min_phrase_hits`` and was blocked by none.
     The same task extended the plan-revalidation cluster with the warm-lane
@@ -1210,28 +1452,24 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # (unlike the now-retired venv-shadowing cluster, whose short
             # generic tokens had to be narrowed twice before it was deleted
             # outright -- see the module docstring) is needed. Registered
-            # prospectively:
-            # gate task 3011's 12-entry cluster is still open awaiting a
-            # consolidation ruling, but this guard is forward-looking (it only
-            # blocks NEW near-dup writes), so seeding it now stops that cluster
-            # from growing further while 3011 is parked.
+            # prospectively: this guard is forward-looking (it only blocks NEW
+            # near-dup writes), so seeding it stops that cluster from growing.
             #
-            # SUFFICIENCY (task 3054): the comment above argues all four
-            # phrases are distinctive literal identifiers -- yet under
-            # count-only matching none of them could block a write ALONE, so
-            # a note naming report_task_already_done while ALSO touching the
-            # plan-tools and plan-revalidation vocabularies scored exactly 1
-            # hit in each of three clusters and was blocked by none (hits do
-            # not aggregate across clusters). The two identifier-shaped
-            # phrases -- a public tool name and a PRIVATE handler name --
-            # cannot plausibly appear in off-topic text, so they are declared
-            # sufficient and now qualify this cluster on their own.
+            # SUFFICIENCY (task 3054): only the PRIVATE handler name
+            # '_handle_already_done_report' qualifies this cluster alone. The
+            # PUBLIC tool name 'report_task_already_done' was sufficient too
+            # until task 4815 measured an unrelated note that merely listed the
+            # plan-tools server's report_* tools being blocked on it alone: a
+            # public tool name is enumeration vocabulary. It still counts
+            # toward min_phrase_hits. Task 3054's straddling write stays
+            # blocked, by the plan-revalidation cluster via '.task/plan.json'
+            # + 'lane reseed'.
             #
             # The other two are deliberately NOT sufficient. 'merge-base
             # --is-ancestor' is a generic git command: a plain git-ancestry
             # note must stay unblocked (test_does_not_match_unrelated_merge_
             # base_note exists precisely to pin that), and promoting it would
-            # mis-route genuine git notes to gate 3011. 'main-reachable' is
+            # block genuine git notes as this topic. 'main-reachable' is
             # likewise too generic standalone. Each still counts normally
             # toward min_phrase_hits.
             phrases=[
@@ -1240,16 +1478,17 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                 'merge-base --is-ancestor',
                 '_handle_already_done_report',
             ],
-            sufficient_phrases=[
-                'report_task_already_done',
-                '_handle_already_done_report',
-            ],
+            sufficient_phrases=['_handle_already_done_report'],
             min_phrase_hits=2,
-            hint=(
-                'Known-contradictory topic (architect report_task_already_done '
-                'requires a main-reachable commit) gated to human task 3011. Do '
-                'NOT add another entry -- update/consolidate the existing entries, '
-                'or add context to gate task 3011.'
+            hint=_adjudicated_topic_hint(
+                summary='architect report_task_already_done requires a main-reachable commit',
+                entries='three subcase entries: 7a9b4757-3cb8-40a1-a7bc-dc349d0ddccd (complete '
+                'work not on main: author a normal plan), '
+                '74542b31-8ad5-40e9-830f-798328572d8a (partial uncommitted WIP: restore '
+                'it and re-plan) and '
+                '8c7b99dc-1c11-4428-a6fb-afbf1f4c890a (a clean fast-forward, verified '
+                'and reviewed: a merge-landing desync)',
+                query='architect report_task_already_done main-reachable commit',
             ),
         ),
         ProceduralTopicCluster(
@@ -1290,15 +1529,14 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # subsystems -- so an ordinary note about lane recycling ('after a
             # lane reseed, worktrees/.task-meta/<lane>/ is rewritten by ...')
             # reached min_phrase_hits on those two phrases ALONE, with no plan
-            # involved at all. That write would have been soft-blocked and
-            # routed to gate 2973, whose hint tells the writer to consolidate
-            # into canonical entries describing the OTHER two sub-cases -- a
-            # remediation instruction that is simply wrong for the note that
-            # tripped it. Unlike every other seeded phrase this one was also
-            # not drawn verbatim from a cited canonical entry (this sub-case
-            # has none). Anchoring on '.task/plan.json' instead keeps the
-            # sub-case blockable while requiring the note to actually be about
-            # a plan, which is the failure the gate adjudicates.
+            # involved at all. That write would have been soft-blocked by a
+            # hint about entries describing lost plans -- a remediation
+            # instruction that is simply wrong for the note that tripped it.
+            # Unlike every other seeded phrase this one was also not drawn
+            # verbatim from a cited canonical entry (this sub-case has none).
+            # Anchoring on '.task/plan.json' instead keeps the sub-case
+            # blockable while requiring the note to actually be about a plan,
+            # which is the failure this cluster covers.
             #
             # NESTING EXCLUSION (the invariant asserted over every seeded
             # cluster): 'warm-lane reseed' is omitted because 'lane reseed'
@@ -1318,18 +1556,18 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                 'lane reseed',
             ],
             min_phrase_hits=2,
-            hint=(
-                'Known-recurring topic (architect plan-revalidation after a '
-                'requeue rebase, a lock loss, or a warm-lane reseed that left '
-                '.task/plan.json a dangling symlink) gated to human task 2973 '
-                '-- see canonical memory 6a96a020-6193-4a7e-82a6-4f27bcf5378e '
-                '(plan.json gitignore wipe) and 974b0adb-ed54-44bd-aa12-'
-                'aeaeae8b3ea6 (lost-plan reconstruction). The reseed sub-case '
-                'has no canonical entry yet, so if that is what you are writing '
-                'up, add it as context on gate task 2973 rather than merging it '
-                'into either entry above. Do NOT add another entry -- '
-                'update/consolidate the existing entries, or add context to '
-                'gate task 2973.'
+            hint=_adjudicated_topic_hint(
+                summary='architect plan-revalidation after a requeue rebase, a lock loss, or a '
+                'warm-lane reseed that left .task/plan.json a dangling symlink',
+                entries='canonical memories 6a96a020-6193-4a7e-82a6-4f27bcf5378e (plan.json '
+                'gitignore wipe) and 974b0adb-ed54-44bd-aa12-aeaeae8b3ea6 (lost-plan '
+                'reconstruction)',
+                query='architect plan-revalidation lost .task/plan.json after requeue or lane reseed',
+                context=(
+                    'The warm-lane reseed sub-case has its own entry, '
+                    '469817b9-0f8f-41f8-8f13-ac00ecdfc2fb: a reseed note restating it is '
+                    'case (2) below, and only a genuinely new reseed finding is case (1).'
+                ),
             ),
         ),
         ProceduralTopicCluster(
@@ -1377,8 +1615,8 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # ACCEPTED RESIDUAL (mirroring the bare '-n0' note above): a
             # routine note naming both tools ("I ran ruff check and ruff
             # format before committing") reaches 2 hits. Accepted, because
-            # the block is SOFT and merely routes the writer to gate 3342,
-            # and because raising min_phrase_hits to 3 is not available -- no
+            # the block is SOFT and overridable, and because raising
+            # min_phrase_hits to 3 is not available -- no
             # third phrase co-occurs across the corpus, so a 3-hit cluster
             # would MISS most of the 14 real entries and become exactly the
             # silent no-op guard this module treats as strictly worse than a
@@ -1387,11 +1625,10 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # tuner can tell it apart from a regression and cannot narrow it
             # away silently.
             #
-            # Registered prospectively while gate 3342 is still blocked,
-            # following the task-3013 precedent: the guard is forward-looking
-            # (it only blocks NEW near-dup writes), so seeding now stops the
-            # cluster growing further while the consolidation ruling is
-            # parked. 11 of the 14 entries are procedural_knowledge -- the
+            # Registered prospectively, following the task-3013 precedent:
+            # the guard is forward-looking (it only blocks NEW near-dup
+            # writes), so seeding stops the cluster growing further. 11 of
+            # the 14 entries are procedural_knowledge -- the
             # category the guard covers today -- so the seed bites
             # immediately; the preferences_and_norms half activates when
             # companion task 3430's category generalization lands.
@@ -1403,13 +1640,12 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                 'not format-clean',
             ],
             min_phrase_hits=2,
-            hint=(
-                'Known-recurring topic (`ruff format` is not an enforced gate; '
-                'only `ruff check` / pyright gate commits) gated to human task '
-                '3342, whose ~14-entry cluster spans BOTH procedural_knowledge '
-                'and preferences_and_norms and is still awaiting a consolidation '
-                'ruling. Do NOT add another entry -- update/consolidate the '
-                'existing entries, or add context to gate task 3342.'
+            hint=_adjudicated_topic_hint(
+                summary='`ruff format` is not an enforced gate; only `ruff check` / pyright '
+                'gate commits',
+                entries='canonical memory a1792a9a-b15e-4c27-b905-77a739267000 and '
+                'CONTRIBUTING.md section 3',
+                query='ruff format is not an enforced gate',
             ),
         ),
         ProceduralTopicCluster(
@@ -1511,9 +1747,9 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             #     symptom and the matcher has no negative-phrase arm. No
             #     phrase separates them either -- the discriminating
             #     vocabulary lives only in the excluded entry. Accepted
-            #     because the block is SOFT and routes to 3417, whose
-            #     description documents this very exclusion, so the writer
-            #     lands on the right reading.
+            #     because the block is SOFT and the canonical entry itself
+            #     flags the `npx --offline` hang as a distinct failure, so
+            #     the writer lands on the right reading.
             #     (test_known_residual_excluded_offline_hang_entry_matches)
             # (2) a pyright version-pin note ('.venv/bin/pyright is 1.1.408
             #     while npx pyright resolves 1.1.411') scores 2. Judged
@@ -1533,9 +1769,9 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             #     this host shares /home/leo. Measured against the live seed: a
             #     pump-web-ui `npm ci` note (3 hits), a know-live toolchain
             #     note (3 hits) and an autopilot-video `npx tsc` note (2 hits,
-            #     no pyright at all) are all BLOCKED and routed to dark-factory
-            #     gate 3417, whose "consolidate into the pyright entries"
-            #     instruction is wrong for that writer. Per task 3162's
+            #     no pyright at all) are all BLOCKED under this dark-factory
+            #     cluster, whose pyright remediation is wrong for that
+            #     writer. Per task 3162's
             #     2026-08-10 audit these are precisely the gap projects
             #     (know-live, autopilot-video, pump-web-ui,
             #     solar-challenge-platform).
@@ -1571,13 +1807,10 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             #     to proceed.
             #     (test_known_residual_cross_project_npm_eacces_note_matches)
             #
-            # Registered PROSPECTIVELY while gate 3417 is still blocked behind
-            # 3524, following the task-3013 and task-3435 precedents: the
-            # guard is forward-looking (it only blocks NEW writes, never
-            # existing entries), so seeding now stops the cluster growing
-            # while the consolidation ruling is parked. Consolidating or
-            # editing the 21 members is deliberately NOT done here -- that is
-            # 3417's content-shaping judgment call.
+            # Registered PROSPECTIVELY, following the task-3013 and task-3435
+            # precedents: the guard is forward-looking (it only blocks NEW
+            # writes, never existing entries), so seeding stops the cluster
+            # growing.
             phrases=[
                 'npx pyright',
                 'EACCES',
@@ -1588,33 +1821,35 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                 'sudo chown -R 1000:1000',
             ],
             min_phrase_hits=2,
-            hint=(
-                'Known-contradictory topic (`npx pyright` aborting with npm '
-                'EACCES on /home/leo/.npm/_cacache) gated to human task 3417, '
-                'whose still-growing cluster is awaiting a consolidation '
-                'ruling. The cluster DISAGREES WITH ITSELF, so read this before '
-                'writing: the `sudo chown -R 1000:1000 /home/leo/.npm` remedy '
-                'several existing entries prescribe is a CONFIRMED NO-OP -- the '
-                'tree is already drwxrwxr-x leo:leo and every agent role runs as '
-                'uid 1000, and npm emits that text for any EACCES it cannot '
-                'explain. The verified cause is the landlock write set: '
-                "compute_write_set()'s ALLOW-LIST has no ~/.npm row "
-                '(orchestrator/src/orchestrator/agents/write_set.py), so '
-                'npm cannot write _cacache/_logs and aborts before exec\'ing '
-                'pyright. Task 3162 owns the fix. Do NOT add another entry -- '
-                'update/consolidate the existing entries, or add context to gate '
-                'task 3417. '
-                'CROSS-PROJECT WRITERS: if your note is NOT about dark-factory '
-                "`npx pyright` -- e.g. it is npm EACCES in pump-web-ui, "
-                'know-live, autopilot-video or solar-challenge-platform -- then '
-                'this is a KNOWN FALSE POSITIVE, not a duplicate. This guard is '
-                'not yet project-scoped and /home/leo/.npm, _cacache and EACCES '
-                'are host-wide npm vocabulary shared by every project on this '
-                'host. Do NOT consolidate into gate 3417 and do NOT drop your '
-                "write: re-submit it unchanged with metadata={'allow_near_"
-                "duplicate': True}. Those per-project toolchain-cache-redirect "
-                'gaps are a DIFFERENT failure class (see memory f9c9ea2a) and '
-                'belong to task 3162, not 3417.'
+            hint=_adjudicated_topic_hint(
+                summary='`npx pyright` aborting with npm EACCES on /home/leo/.npm/_cacache',
+                entries='canonical memory edebfc8e-03c4-41f7-815d-aa5527b26b17',
+                query='npx pyright npm EACCES agent sandbox',
+                context=(
+                    'Its older entries DISAGREE WITH EACH OTHER, so read this before '
+                    'writing: the `sudo chown -R 1000:1000 /home/leo/.npm` remedy '
+                    'several of them prescribe is a CONFIRMED NO-OP -- the tree is '
+                    'already drwxrwxr-x leo:leo and every agent role runs as uid 1000, '
+                    'and npm emits that text for any EACCES it cannot explain. The '
+                    "verified cause is the landlock write set: compute_write_set()'s "
+                    'ALLOW-LIST has no ~/.npm row '
+                    '(orchestrator/src/orchestrator/agents/write_set.py), so npm cannot '
+                    "write _cacache/_logs and aborts before exec'ing pyright. "
+                    'dark_factory:3162 owns the fix.'
+                ),
+                coda=(
+                    'CROSS-PROJECT WRITERS: if your note is NOT about dark-factory '
+                    '`npx pyright` -- e.g. it is npm EACCES in pump-web-ui, know-live, '
+                    'autopilot-video or solar-challenge-platform -- then this is a KNOWN '
+                    'FALSE POSITIVE, not a duplicate. This guard is not yet '
+                    'project-scoped and /home/leo/.npm, _cacache and EACCES are '
+                    'host-wide npm vocabulary shared by every project on this host. Do '
+                    "NOT drop your write: re-submit it unchanged with metadata="
+                    "{'allow_near_duplicate': True}. Those per-project "
+                    'toolchain-cache-redirect gaps are a DIFFERENT failure class (see '
+                    'memory f9c9ea2a-d8d2-43ab-a267-9f6740d290fe) and belong to '
+                    'dark_factory:3162, not to this topic.'
+                ),
             ),
         ),
     ]
@@ -1943,6 +2178,20 @@ class ReconciliationConfig(BaseModel):
             'Basis: plans/recon-stage-startup-wedge-rca-2026-09-27.md.'
         ),
     )
+    cycle_progress_stall_threshold_seconds: float = Field(
+        default=3000.0,
+        gt=0,
+        description=(
+            'How long (s) an in-flight full cycle may go without PROGRESS (a '
+            'stage transition, or a write to the executing stage CLI\'s '
+            'transcript) before the cycle-progress alarm files one '
+            'recon_cycle_stalled escalation. Not total elapsed time. Must '
+            'exceed stage_startup_grace_secs plus the 1800s stage cap-wait '
+            'bound plus the 600s stage pre-spawn allowance; that floor is enforced by '
+            'reconciliation/cycle_progress_alarm.py::minimum_stall_threshold_seconds. '
+            'Restart-required.'
+        ),
+    )
     @model_validator(mode='after')
     def _validate_cli_timeouts_within_stage(self) -> 'ReconciliationConfig':
         """Enforce timeout hierarchy: per-CLI budgets and the stage startup grace
@@ -2017,6 +2266,18 @@ class ReconciliationConfig(BaseModel):
             "recon-stage caller) always rejects with "
             "done_evidence_stale_override_invalid regardless of this "
             'setting — that one rejection is not gated by warn/enforce.'
+        ),
+    )
+
+    file_host_half_successors: bool = Field(
+        default=True,
+        description=(
+            "A found_on_main close of a non-deterministic task whose "
+            "metadata.files names host-install artifacts files a "
+            "deterministic pure-gate successor carrying that host half, "
+            "unless a deterministic task already depends on the closed task "
+            "or names it in spawned_from (task 4615). False disables the "
+            "filing. Rule home: shared/src/shared/host_half.py."
         ),
     )
 
@@ -2330,7 +2591,7 @@ class ReconciliationConfig(BaseModel):
     # match -- so at limit=5 the window fills with siblings and the record that
     # answers the question never appears. Same ownership note as the near-dup fields
     # above: enforced in the SERVICE read path (services/topic_anchor.py::
-    # resolve_topic_anchor_enabled + the anchoring block in MemoryService.search),
+    # resolve_topic_anchor_enabled + services/topic_anchor.py::apply_topic_anchor),
     # colocated on ReconciliationConfig because it is the retrieval-side counterpart
     # to the same duplicate-accretion problem Stage-1 consolidation creates, NOT
     # because the reconciliation subsystem executes it. Read live per
@@ -2355,6 +2616,19 @@ class ReconciliationConfig(BaseModel):
         ),
     )
 
+    live_workflow_max_worktree_age_hours: Annotated[float, Field(gt=0)] | None = Field(
+        default=DEFAULT_MAX_WORKTREE_AGE_HOURS,
+        description=(
+            'Age (hours) past which a registered worktree whose branch has no recent '
+            'own commit counts as stale, for the live_workflow_detector worktree_stale '
+            'signal and its is_live downgrade gate (task 3947). Read live, per call, '
+            'by the Stage 1/2 Live-Workflow Signals renderer, recon_write_policy '
+            'Gate 2 and the harness integrity-escalation gate. null disables the '
+            'gate; a non-positive value is rejected. Green-tier hot-reloadable via '
+            'the reload_config MCP tool.'
+        ),
+    )
+
     # Caller bar for `deterministic-*` done provenance (PRD C5, task 5237).
     # Lives here rather than on ConsolidationAutoConfig because the bar governs
     # every deterministic provenance kind, not only auto-consolidation's.
@@ -2373,14 +2647,8 @@ class ReconciliationConfig(BaseModel):
             "back to — which is why 'orchestrator' is the "
             'sole default. DENY-ON-MISSING is the consumer contract: a caller '
             'matching no prefix is refused, and an EMPTY list denies every '
-            'caller (the live kill switch for the provenance kind). The '
-            'finished one-shot fused-memory/scripts/cgl_eta_finalize_gate.py '
-            '(which sends no agent_id; its clientInfo is '
-            "'cgl-sched-gate', advertised by "
-            'fused-memory/scripts/cgl_eta_scheduler_gate.py::McpClient) is '
-            'deliberately NOT in the default — it has '
-            'already run, and shipping a retired caller in an allowlist is how '
-            'an allowlist stops meaning anything. NOTE: the identity this bar '
+            'caller (the live kill switch for the provenance kind). '
+            'NOTE: the identity this bar '
             'reads is SELF-REPORTED, so it deters a cooperating caller rather '
             'than enforcing a boundary. Green-tier hot-reloadable via '
             'reload_config.'
@@ -2388,17 +2656,17 @@ class ReconciliationConfig(BaseModel):
     )
 
 class DedupOutageDetectorConfig(BaseModel):
-    """Detects a window of curated tickets with no combine at all, resolved
-    faster than any real curator LLM call can complete.
+    """Detects a window in which at least ``min_samples`` curated tickets resolved and at least
+    ``min_fail_open_share`` of them were created with no curator verdict behind them
+    (``tickets.fail_open_mode``).
 
-    The back-test behind these defaults is in
-    ``plans/curator-dedup-outage-2026-08-15-rca.md``.
+    The back-test behind these defaults is §10 of ``plans/curator-dedup-outage-2026-08-15-rca.md``.
     """
 
     enabled: bool = Field(default=True)
     window_seconds: float = Field(default=21600.0, gt=0)
     min_samples: int = Field(default=10, ge=1)
-    max_median_resolve_seconds: float = Field(default=15.0, gt=0)
+    min_fail_open_share: float = Field(default=0.5, gt=0, le=1)
 
 
 class TicketJanitorConfig(BaseModel):
@@ -2446,6 +2714,61 @@ class SummaryRebuildConfig(BaseModel):
         description='project_ids to sweep; empty = no-op regardless of enabled.',
     )
     force: bool = Field(default=False)
+
+
+PackSweepMode = Literal['off', 'observe', 'enforce']
+
+_PACK_SWEEP_PRD = 'plans/followup-packing-sweep-prd.md §4.3'
+
+
+class PackSweepConfig(BaseModel):
+    """The held-follow-up packing sweep (middleware/pack_sweep.py), read fresh at every tick.
+
+    Not frozen: a config reload mutates the live object in place, and the sweep holds that object.
+    """
+
+    mode: PackSweepMode = Field(
+        default='off',
+        description=(
+            f"'off' writes nothing, 'observe' judges and records proposals, 'enforce' also applies "
+            f'them; read per tick, so off is a hot kill switch. {_PACK_SWEEP_PRD}.'
+        ),
+    )
+    interval_seconds: float = Field(
+        default=86400.0,
+        gt=0,
+        description=f'Seconds between sweeps; read before every sleep. {_PACK_SWEEP_PRD}.',
+    )
+    max_pack_items: int = Field(
+        default=PACK_MAX_ITEMS,
+        ge=1,
+        le=PACK_MAX_ITEMS,
+        description=f'Most follow-up items in one pack; may tighten the generator bound, never loosen it. {_PACK_SWEEP_PRD}.',
+    )
+    max_union_keys: int = Field(
+        default=PACK_MAX_UNION_KEYS,
+        ge=1,
+        le=PACK_MAX_UNION_KEYS,
+        description=f'Most lock keys one pack may union; may tighten the generator bound, never loosen it. {_PACK_SWEEP_PRD}.',
+    )
+    max_packs_per_run: int = Field(
+        default=10,
+        ge=0,
+        description=f'Enforce: proposals applied per project per tick; read per tick. {_PACK_SWEEP_PRD}.',
+    )
+    max_judge_calls_per_run: int = Field(
+        default=25,
+        ge=0,
+        description=f'Judge calls per project per tick; read per tick. {_PACK_SWEEP_PRD}.',
+    )
+    write_failure_streak: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            f'Enforce: consecutive partial applies that stop a tick and escalate; read per tick. '
+            f'{_PACK_SWEEP_PRD}.'
+        ),
+    )
 
 
 class CuratorConfig(BaseModel):
@@ -2663,6 +2986,9 @@ class CuratorConfig(BaseModel):
     # Background janitor that surfaces failed tickets to the orchestrator.
     janitor: TicketJanitorConfig = Field(default_factory=TicketJanitorConfig)
 
+    # Periodic sweep packing coherent held follow-ups into one survivor.
+    pack_sweep: PackSweepConfig = Field(default_factory=PackSweepConfig)
+
     # Zero-output-timeout (ZOT) circuit-breaker watchdog.
     # ZOTs are an accepted, recurring transient pre-turn hang on the curator's
     # sonnet+json-schema call shape (ACCEPT-AND-RETUNE ruling on
@@ -2847,19 +3173,9 @@ class PathScopeAdjudicatorConfig(BaseModel):
 
 
 def _default_curator_usage_cap() -> UsageCapConfig:
-    """Construct the curator's default :class:`UsageCapConfig`.
-
-    Reads ``USAGE_ACCOUNTS_FILE`` if set (aligns with the orchestrator / eval
-    runner), otherwise falls back to the canonical shared accounts file. The
-    fused-memory server inherits the unset shell env, so it gets the shared
-    G→F→E→C→D pool used by the orchestrator — see memory note
-    ``project_eval_account_isolation.md``.
-    """
+    """USAGE_ACCOUNTS_FILE if set, else the checkout's tracked roster, which UsageCapConfig anchors at the checkout."""
     return UsageCapConfig(
-        accounts_file=os.environ.get(
-            'USAGE_ACCOUNTS_FILE',
-            '/home/leo/src/dark-factory/config/usage-accounts.yaml',
-        ),
+        accounts_file=os.environ.get(USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH),
     )
 
 
@@ -2895,6 +3211,12 @@ def _require_cutoffs_in_unit_range(
             'than hand-editing.',
         )
     return value
+
+
+#: The most provider calls one judged write may make. Every concurrent judged
+#: write retries on the same schedule against an upstream that has just said it
+#: is overloaded, so a hot-reloaded count must not turn into a retry storm.
+JUDGE_MAX_ATTEMPTS_CEILING = 10
 
 
 class WriteTriageConfig(BaseModel):
@@ -3096,19 +3418,43 @@ class WriteTriageConfig(BaseModel):
             'and read as a total judge outage caused by nothing. 15 s rather '
             'than 10 s because the frontier judge arms measured p95 4.6-6.4 s '
             '(plans/write-triage-flip-readiness-prd.md §11.2 D15). This budget '
-            'is the judge call\'s overall bound, and nothing retries inside it: '
-            'every judge arm builds its SDK client with max_retries=0 '
-            '(server/write_triage_judge.py::_JUDGE_SDK_MAX_RETRIES), so a '
-            'provider 5xx, 429 or connection error is raised on its first '
-            'occurrence and the fail-open record names it, instead of being '
-            'retried with backoff inside this budget and logged as a bare '
-            'TimeoutError. The SDK\'s own per-attempt timeouts still apply '
-            'within the budget: the openai and anthropic connect timeout '
-            'defaults to 5 s, so a DNS or connect stall fails open at about 5 s '
-            'as APITimeoutError, and a budget below 5 s expires first. The '
-            'accepted cost: a transient error a retry would have rescued is a '
-            'counted fail-open, and the write is still stored (contract C1). '
-            'Task 8521.'
+            'is the judge call\'s overall bound, attempts and waits included: '
+            'each attempt gets what remains of it, and a retry is taken only '
+            'when its wait ends inside it. Retries are bounded by '
+            'judge_max_attempts and taken only for a transient upstream answer '
+            '(task 13952, superseding task 8521\'s no-retry stance for those). '
+            'The SDK client still makes one request per attempt '
+            '(server/write_triage_judge.py::_JUDGE_SDK_MAX_RETRIES), so every '
+            'attempt is counted and the fail-open record names the provider\'s '
+            'own error rather than a bare TimeoutError. The SDK\'s own '
+            'per-attempt timeouts still apply within the budget: the openai and '
+            'anthropic connect timeout defaults to 5 s, so a DNS or connect '
+            'stall fails open at about 5 s as APITimeoutError, and a budget '
+            'below 5 s expires first. A failure that is not retried, or the '
+            'last one, is a counted fail-open, and the write is still stored '
+            '(contract C1). Task 8521.'
+        ),
+    )
+    judge_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=JUDGE_MAX_ATTEMPTS_CEILING,
+        description=(
+            'Provider calls one judged write may make, the first included. Only '
+            'a transient upstream answer is retried: a 5xx, or a 429 naming its '
+            'Retry-After; billing exhaustion never is '
+            '(fused_memory/llm/transient_retry.py::transient_upstream_delay). '
+            '1 restores single-attempt behaviour. Green-tier, read live per '
+            'judged write. Task 13952.'
+        ),
+    )
+    judge_retry_base_delay_seconds: float = Field(
+        default=0.5,
+        ge=0,
+        description=(
+            'The wait before judge retry n is base * 2 ** (n - 1) seconds, '
+            'unless the upstream names its own Retry-After. 0 retries at once. '
+            'Green-tier, read live per judged write. Task 13952.'
         ),
     )
     judge_reasoning_effort: JudgeReasoningEffort | None = Field(
@@ -3379,7 +3725,9 @@ class Mem0UpdateConfig(BaseModel):
             'preserving half. link-heal- admits the link-heal executor\'s '
             'metadata-only heals (fused-memory/scripts/link_heal.py, agent_id '
             'link-heal-<run8>; plans/write-triage-link-healing-prd.md H1, task '
-            '6181); task 6431 made it a schema default on this arm only, '
+            '6181) and the window backfill of the triage-contest marker '
+            '(fused-memory/scripts/mark_window_triage_contests.py, task 6840, '
+            'same agent_id shape); task 6431 made it a schema default on this arm only, '
             'mirroring curator-\'s 2026-08-12 ruling, so no config.yaml '
             'override is needed on any deployment. Green-tier hot-reloadable '
             'via reload_config.'
@@ -3400,8 +3748,11 @@ class Mem0UpdateConfig(BaseModel):
             ),
             'link-heal-': (
                 'the link-heal executor (fused-memory/scripts/link_heal.py), which '
-                'writes metadata-only heals as agent_id link-heal-<run>; no '
-                'session adopts it by hand'
+                'writes metadata-only heals as agent_id link-heal-<run>, and the '
+                'window backfill of the triage-contest marker '
+                '(fused-memory/scripts/mark_window_triage_contests.py), which writes '
+                'that marker under the same agent_id shape; no session adopts it '
+                'by hand'
             ),
         },
         description=(
@@ -3496,7 +3847,7 @@ class EntityMintConfig(BaseModel):
             'real bar, and this tool is strictly MORE careful than '
             'merge_entities, delete_entity(force=True), rename_entity, '
             'set_entity_summary and reassign_edge — all already on the MCP '
-            'surface with no locking and no allowlist at all. Green-tier '
+            'surface with no allowlist at all. Green-tier '
             'hot-reloadable via reload_config: it is read live on every tool '
             'call by server/entity_mint_authz.py::resolve_entity_mint_enabled, '
             'so flipping it denies the very NEXT call with no restart.'
@@ -3518,24 +3869,6 @@ class EntityMintConfig(BaseModel):
             'need only claim a different agent_id. Green-tier hot-reloadable via '
             'reload_config; read live per call by '
             'server/entity_mint_authz.py::resolve_entity_mint_allowed_prefixes.'
-        ),
-    )
-    lock_timeout_seconds: float = Field(
-        default=5.0,
-        gt=0,
-        description=(
-            'Bound on the wait for the per-group_id write-time-identity lock '
-            '(backends/graphiti_client.py::GraphitiBackend._identity_lock_for), '
-            'which the mint must hold across its exact-name pre-read and the '
-            'mint itself. Bounded rather than unbounded because the other '
-            'holder — services/memory_service.py::MemoryService._execute_graphiti_write '
-            '— keeps that lock across a full LLM extraction plus the entire '
-            '_reconcile_episode_identity chain, so an unbounded wait would block '
-            'an MCP request for tens of seconds. On expiry the tool returns an '
-            'EntityMintLockBusy refusal VALUE and mints nothing. Green-tier '
-            'hot-reloadable: read live off the shared config object per call and '
-            'passed as the timeout ARGUMENT to asyncio.wait_for, which is what '
-            'makes it genuinely reloadable rather than restart-only in disguise.'
         ),
     )
     storm_threshold: int = Field(
@@ -3561,6 +3894,54 @@ class EntityMintConfig(BaseModel):
             'Rolling window for storm_threshold. Half-open: a mint aged exactly '
             'this long is already out. Green-tier hot-reloadable on the same '
             'read-live-per-record() basis as storm_threshold.'
+        ),
+    )
+
+
+class IdentityLockConfig(BaseModel):
+    """The bound on waits for GraphitiBackend.identity_lock (task 9194).
+
+    Declared on FusedMemoryConfig as a BARE submodel so config/reload.py's
+    ``_iter_leaves`` reaches the leaf and it stays green tier (esc-2718-1).
+    """
+
+    acquire_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description=(
+            'The INTERACTIVE caller class\'s bound (MCP tools, reconciliation) on '
+            'both halves of backends/graphiti_client.py::GraphitiBackend.'
+            'bounded_identity_locks: merge_entities, rename_entity, delete_entity, '
+            'reassign_edge and ensure_entity_node. The cross_graph_move moves use '
+            'maintenance_acquire_timeout_seconds instead. The durable-queue worker '
+            'is the one unbounded holder, across a full LLM extraction, so an '
+            'unbounded wait here could block an MCP request for tens of seconds. '
+            'On expiry the call refuses with IdentityLockBusy naming the group and '
+            'its holder, and touches nothing. Green-tier hot-reloadable: read live '
+            'per call.'
+        ),
+    )
+    maintenance_acquire_timeout_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            'The MAINTENANCE caller class\'s bound on both halves of '
+            'backends/graphiti_client.py::GraphitiBackend.bounded_identity_locks: '
+            'the maintenance/cross_graph_move.py moves (and, once δ of '
+            'plans/fm-cross-process-identity-exclusion-prd.md puts them under the '
+            'lock, the raw maintenance sites). On expiry the call refuses with '
+            'IdentityLockBusy and touches nothing. Green-tier hot-reloadable: read '
+            'live per call.'
+        ),
+    )
+    maintenance_max_hold_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            'Budget for one MAINTENANCE hold taken through '
+            'GraphitiBackend.bounded_identity_locks. A hold that lasts longer '
+            'logs identity_hold_overrun on release; it is not enforced. '
+            'Green-tier hot-reloadable: read live per call.'
         ),
     )
 
@@ -3698,26 +4079,15 @@ class ConsolidationAutoConfig(BaseModel):
             "supervised dry-run posture. Green-tier hot-reloadable."
         ),
     )
-    max_gate_filings_per_cycle: int = Field(
-        default=3,
-        ge=0,
-        description=(
-            'Most human gates filed in one cycle for refused clusters. Without '
-            'it a systematically-refusing predicate would file a gate per '
-            'cluster per cycle and bury the human sitting it is meant to '
-            'serve. 0 is a legal off switch (refusals are still recorded, no '
-            'gate is filed). Green-tier hot-reloadable.'
-        ),
-    )
     backlog_multiplier: int = Field(
         default=5,
         ge=1,
         description=(
-            'Proposals above (max_auto_per_cycle + max_gate_filings_per_cycle) '
-            'x this trip the backlog regime: the cycle executes and files '
-            'nothing and emits ONE aggregate escalation, so a flooding proposer '
-            'costs one human-visible record per cycle rather than a gate per '
-            'cluster. Applied by '
+            'Proposals above max_adjudications_per_cycle x this trip the '
+            'backlog regime: the cycle adjudicates and executes nothing and '
+            'emits ONE aggregate escalation, so a flooding proposer costs one '
+            'human-visible record per cycle rather than one per cluster. '
+            'Applied by '
             'reconciliation/consolidation_flood_control.py::rank_and_cap. '
             'Green-tier hot-reloadable.'
         ),
@@ -4053,6 +4423,135 @@ class LinkHealConfig(BaseModel):
     )
 
 
+class OvertakenClaimsWrites(BaseModel):
+    """Whether the overtaken-claim sweep may write amendments, per claim kind.
+
+    Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7, "Shadow
+    and switch-on". Both ship off. Gate θ's ruling and leaf λ turn a kind on,
+    and a writing kind also needs a calibration record for the adjudicator's
+    current identity.
+    """
+
+    model_config = ConfigDict(extra='forbid')
+
+    task_link: bool = Field(
+        default=False,
+        description=(
+            'Whether an overtaken verdict on a declared blocker or fix writes its '
+            'amendment, and whether a reopened task gets its reopened amendment. '
+            'PRD C7.'
+        ),
+    )
+    file_marker: bool = Field(
+        default=False,
+        description=(
+            'Whether an overtaken verdict on a declared file marker writes its '
+            'amendment. PRD C7.'
+        ),
+    )
+
+
+class OvertakenClaimsConfig(BaseModel):
+    """The overtaken-claim adjudicator's sweep, judge and alarms (task 12466).
+
+    Contract: ``plans/fused-recall-relations-and-routes-prd.md`` C7. The only
+    consumer is ``fused-memory/scripts/overtaken_claims.py``, which loads config
+    afresh at each run start; the server holds no copy, so every leaf is
+    green-tier.
+    """
+
+    projects: list[str] = Field(
+        default_factory=list,
+        description=(
+            'The projects one sweep covers. Empty means the home project only. '
+            'PRD C7, "Candidates".'
+        ),
+    )
+    writes: OvertakenClaimsWrites = Field(
+        default_factory=OvertakenClaimsWrites,
+        description='Write switches per claim kind; both ship off. PRD C7.',
+    )
+    adjudicator_model: str = Field(
+        default='opus',
+        min_length=1,
+        description=(
+            "Claude CLI model alias the judge asks; half of the adjudicator's "
+            'identity. PRD C7, "Judge".'
+        ),
+    )
+    shard_size: int = Field(
+        default=40,
+        ge=1,
+        description='Claims per judge CLI call. PRD C7, "Judge".',
+    )
+    field_chars: int = Field(
+        default=4000,
+        ge=1,
+        description=(
+            "Cap per judged text (note text, diff), with link-heal's truncation "
+            'marker. Part of the prompt hash. PRD C7, "Judge".'
+        ),
+    )
+    shard_failure_streak: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Consecutive failed judge calls that stop judging for the run and '
+            'raise the batch-failure alarm. PRD C7, "Alarms".'
+        ),
+    )
+    max_adjudications_per_run: int = Field(
+        default=200,
+        ge=1,
+        description=(
+            'Most claims one run judges, oldest note first; the rest are backlog '
+            'and are counted. PRD C7, "Candidates".'
+        ),
+    )
+    rejudge_after_days: int = Field(
+        default=30,
+        ge=1,
+        description=(
+            'A file marker judged holds or unclear is judged again only after a '
+            'further commit and no sooner than this. PRD C7, "Candidates".'
+        ),
+    )
+    max_write_attempts: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "Most times one overtaken verdict's amendment write is tried and "
+            'fails before the sweep gives it up; withheld and stale-input '
+            'outcomes do not count. PRD C7, "Writes".'
+        ),
+    )
+    unclear_share_ceiling: float = Field(
+        default=0.25,
+        ge=0,
+        le=1,
+        description=(
+            "A kind's unclear share above this in one run raises the "
+            'unclear-share alarm. PRD C7, "Alarms".'
+        ),
+    )
+    share_alarm_min_verdicts: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            'Verdicts of a kind one run needs before either share alarm may '
+            'fire. PRD C7, "Alarms".'
+        ),
+    )
+    backlog_alarm_runs: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Consecutive runs that end with backlog for a kind before the backlog '
+            'alarm fires. PRD C7, "Alarms".'
+        ),
+    )
+
+
 class OverreachGuardConfig(BaseModel):
     """The ruling-overreach guard's Stage S shadow (design.md §6.1, task 6137)."""
 
@@ -4080,6 +4579,8 @@ class FusedMemoryConfig(BaseSettings):
     server: ServerConfig = Field(default_factory=ServerConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embedder: EmbedderConfig = Field(default_factory=EmbedderConfig)
+    # Restart-only: the width guard captures its rules at construction.
+    embedder_scope: EmbedderScopeConfig = Field(default_factory=EmbedderScopeConfig)
     graphiti: GraphitiBackendConfig = Field(default_factory=GraphitiBackendConfig)
     mem0: Mem0BackendConfig = Field(default_factory=Mem0BackendConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
@@ -4099,6 +4600,7 @@ class FusedMemoryConfig(BaseSettings):
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
     memory_metadata: MemoryMetadataConfig = Field(default_factory=MemoryMetadataConfig)
     task_status: TaskStatusConfig = Field(default_factory=TaskStatusConfig)
+    cancel_reason: CancelReasonConfig = Field(default_factory=CancelReasonConfig)
     reconciliation: ReconciliationConfig = Field(default_factory=ReconciliationConfig)
     # Bare (non-Optional) submodel on purpose — see WriteTriageConfig's docstring:
     # reload.py descends only into required submodels, so nullability here would
@@ -4128,6 +4630,8 @@ class FusedMemoryConfig(BaseSettings):
     # Here nullability would additionally cost the KILL SWITCH its green tier,
     # and a restart-only kill switch is no kill switch.
     entity_mint: EntityMintConfig = Field(default_factory=EntityMintConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage above.
+    identity_lock: IdentityLockConfig = Field(default_factory=IdentityLockConfig)
     # Bare submodel for the same per-leaf-reload reason as write_triage above,
     # and for the same kill-switch reason as entity_mint: `enabled` and
     # `enabled_projects` are the PRD §11 rollout levers, so both must stay
@@ -4137,6 +4641,8 @@ class FusedMemoryConfig(BaseSettings):
     )
     # Bare submodel for the same per-leaf-reload reason as write_triage above.
     link_heal: LinkHealConfig = Field(default_factory=LinkHealConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage above.
+    overtaken_claims: OvertakenClaimsConfig = Field(default_factory=OvertakenClaimsConfig)
     curator: CuratorConfig = Field(default_factory=CuratorConfig)
     summary_rebuild: SummaryRebuildConfig = Field(default_factory=SummaryRebuildConfig)
     path_scope_adjudicator: PathScopeAdjudicatorConfig = Field(

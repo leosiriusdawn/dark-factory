@@ -22,7 +22,7 @@ from escalation.queue import EscalationQueue
 from shared.psi import resolve_own_cgroup
 
 from orchestrator.artifacts import AgentSession
-from orchestrator.config import TranscriptArchiveConfig
+from orchestrator.config import ProjectSliceConfig, TranscriptArchiveConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.liveness import MergeLivenessConfigError
@@ -33,6 +33,8 @@ from orchestrator.startup_steps import (
     run_startup_step,
     sentinel_task_id,
 )
+
+pytestmark = pytest.mark.medium
 
 _INJECTABLE = [
     ('2c', '_recover_crashed_tasks'),
@@ -67,7 +69,6 @@ def _stub_table_steps(
     sync_stubs = {attr: MagicMock() for attr in SYNC_STEPS if attr not in real_attrs}
     for attr, stub in {**stubs, **sync_stubs}.items():
         setattr(h, attr, stub)
-    h._tag_task_modules = AsyncMock()
     h._tag_prd_metadata = AsyncMock()
     return stubs, sync_stubs
 
@@ -207,6 +208,49 @@ class TestNonFatalStepFailure:
         [refreshed] = _startup_l1s(_queue(second.harness))
         assert refreshed.id == filed.id
         assert refreshed.dedupe_count == 1
+
+
+_SEED_STEP = '2c0-first-eligible-seed'
+
+
+@pytest.mark.asyncio
+class TestFirstEligibleSeedAtStartup:
+    """The seed sees dispatched tasks before startup re-pends them (plans/priority-at-later-gates-prd.md §6.2)."""
+
+    async def test_the_seed_runs_before_2c_2d_and_the_first_tick(
+        self, make_startup_harness,
+    ) -> None:
+        handle = make_startup_harness()
+        order: list[str] = []
+        handle.scheduler.seed_first_eligible = AsyncMock(side_effect=lambda: order.append('seed'))
+        handle.stubs['_recover_crashed_tasks'].side_effect = lambda *a, **k: order.append('2c')
+        handle.stubs['_reconcile_stranded_in_progress'].side_effect = (
+            lambda *a, **k: order.append('2d')
+        )
+        handle.scheduler.finish_startup.side_effect = lambda: order.append('finish')
+
+        await _run(handle.harness)
+
+        assert order == ['seed', '2c', '2d', 'finish']
+
+    async def test_a_failed_seed_is_reported_and_startup_continues(
+        self, make_startup_harness,
+    ) -> None:
+        handle = make_startup_harness()
+        handle.scheduler.seed_first_eligible = AsyncMock(
+            side_effect=RuntimeError('injected seed failure'),
+        )
+
+        await _run(handle.harness)
+
+        handle.scheduler.finish_startup.assert_called_once()
+        [event] = _failed_events(handle.harness)
+        assert (event['data']['step'], event['data']['status']) == (_SEED_STEP, 'failed')
+        [esc] = _startup_l1s(_queue(handle.harness))
+        assert esc.task_id == sentinel_task_id(_SEED_STEP)
+        installed = {**handle.stubs, **handle.sync_stubs}
+        for later in ('_recover_crashed_tasks', *_steps_after('2c')):
+            assert installed[later].called, f'{later} must still run after the seed failed'
 
 
 @pytest.mark.asyncio
@@ -381,6 +425,7 @@ class TestProjectSliceWeightIsOptIn:
         self, make_startup_harness,
     ) -> None:
         h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+        h.config.project_slice = ProjectSliceConfig(cpu_weight=250, service_cpu_weight=40)
         ensure = AsyncMock(return_value=SliceWeightOutcome.APPLIED)
 
         with patch('orchestrator.harness.ensure_project_slice_weight', ensure):
@@ -391,3 +436,5 @@ class TestProjectSliceWeightIsOptIn:
         project_id, own_cgroup_path = ensure.await_args.args
         assert project_id == 'test'
         assert own_cgroup_path == resolve_own_cgroup(None).path
+        assert ensure.await_args.kwargs['slice_cpu_weight'] == 250
+        assert ensure.await_args.kwargs['service_cpu_weight'] == 40

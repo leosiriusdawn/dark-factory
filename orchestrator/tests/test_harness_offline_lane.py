@@ -28,6 +28,8 @@ from orchestrator.harness import Harness
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_episode_state import EpisodeStore
 
+pytestmark = pytest.mark.medium
+
 _COMMAND = 'lane-q'
 _FAILING_ONE_TEST = "printf 'FAILED tests/test_q.py::test_a - AssertionError: boom\\n'; exit 1"
 _WAIT_SECS = 60.0
@@ -134,6 +136,7 @@ class TestOfflineLaneWiring:
         submit_task = AsyncMock(return_value=SubmittedTask('7001', 'deferred'))
         harness.scheduler.submit_task = submit_task
         harness.scheduler.dispatch_tool = AsyncMock(side_effect=_no_open_lane_tasks)
+        harness.config.verify_cold_preprovision_command = ''
         git = harness.config.git
         git.offline_lane_enabled = True
         git.persistent_offline_deep_worktree = True

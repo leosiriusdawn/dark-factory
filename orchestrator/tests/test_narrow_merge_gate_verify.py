@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import patch
 
 import pytest
@@ -16,23 +16,60 @@ from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
-from orchestrator.narrow_gate_plan import NarrowGateDecision
-from orchestrator.verify import VerifyResult, narrow_merge_gate_decision, run_scoped_verification
+from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
+from orchestrator.verify import (
+    VerifyResult,
+    narrow_merge_gate_decision,
+    rebase_docs_gate_decision,
+    run_scoped_verification,
+)
 from orchestrator.verify_cmd import VerifyCmd, parse_config_command
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 
+pytestmark = pytest.mark.medium
+
 _GUARD_SCRIPT = '#!/bin/sh\nexit 0\n'
+_RS = 'crates/a/src/lib.rs'
+_CARGO_WORKSPACE: dict[str, str] = {
+    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+    'crates/a/Cargo.toml': '[package]\nname = "crate-a"\n',
+    _RS: 'pub fn f() -> u8 { 1 } // why\n',
+}
+_CHECK_DOCS = './scripts/check-docs.sh'
+_GLOBAL_COMMANDS: dict[str, dict[str, str]] = {
+    'docs': {'test_command': _CHECK_DOCS},
+    'comments': {'test_command': 'cargo test --doc --workspace', 'lint_command': 'cargo clippy --workspace -- -D warnings'},
+}
+
+
+class _Rebased(NamedTuple):
+    """A verified merge rebased onto a moved main: the shas the re-verify gate decides over."""
+
+    worktree: Path
+    verified: str
+    rebased_from: str
+    rebased_onto: str
+    rebased_sha: str
 
 
 class _Scene:
-    """A repo whose main carries one registered module, and merges built in a linked worktree."""
+    """A repo whose main carries one registered module, and merges built in a linked worktree.
 
-    def __init__(self, tmp_path: Path) -> None:
+    With *registry* False main carries no module but a Cargo workspace, and the config declares
+    narrow_merge_gate.global_commands: Reify's shape.
+    """
+
+    def __init__(self, tmp_path: Path, *, registry: bool = True) -> None:
         self.tmp_path = tmp_path
         root = tmp_path / 'repo'
         root.mkdir()
         self.repo = LandingRepo.init(root)
-        self.repo.commit('base', {'README.md': 'hello\n', 'docs/a.md': 'a\n', **REGISTERED_MODULE})
+        self.repo.git('config', 'user.email', 'test@test.com')
+        self.repo.git('config', 'user.name', 'Test')
+        self.repo.commit('base', {
+            'README.md': 'hello\n', 'docs/a.md': 'a\n', **(REGISTERED_MODULE if registry else _CARGO_WORKSPACE),
+        })
+        self.global_commands: dict[str, dict[str, str]] = {} if registry else _GLOBAL_COMMANDS
         self._merges = 0
 
     def on_main(self, files: dict[str, str]) -> None:
@@ -49,25 +86,79 @@ class _Scene:
         worktree = self.tmp_path / f'wt{self._merges}'
         self.repo.git('worktree', 'add', '-q', '--detach', str(worktree), 'main')
         self.repo.git('-C', str(worktree), 'merge', '--no-ff', '-q', '-m', f'merge {branch}', branch)
-        return worktree, base, self.repo.git('-C', str(worktree), 'rev-parse', 'HEAD')
+        return worktree, base, self.head(worktree)
 
-    def config(self, *, enabled: bool = True, full_gate_globs: list[str] | None = None) -> OrchestratorConfig:
+    def head(self, worktree: Path) -> str:
+        return self.repo.git('-C', str(worktree), 'rev-parse', 'HEAD')
+
+    def rebased(self, drift: dict[str, str]) -> _Rebased:
+        """A verified merge of a non-docs change, then main moves by *drift* and the merge worktree rebases onto it."""
+        worktree, rebased_from, verified = self.merge({'b.txt': 'b\n'})
+        self.on_main(drift)
+        rebased_onto = self.repo.sha('main')
+        self.repo.git('-C', str(worktree), 'rebase', '-q', rebased_onto)
+        return _Rebased(worktree, verified, rebased_from, rebased_onto, self.head(worktree))
+
+    def commit_in(self, worktree: Path, files: dict[str, str]) -> str:
+        for rel, text in files.items():
+            (worktree / rel).write_text(text)
+        self.repo.git('-C', str(worktree), 'commit', '-q', '-am', 'merge worktree moves')
+        return self.head(worktree)
+
+    def config(
+        self, *, enabled: bool = True, reverify_docs_delta: bool = False, full_gate_globs: list[str] | None = None,
+    ) -> OrchestratorConfig:
         path = self.tmp_path / 'dark-factory-orchestrator.yaml'
         path.write_text(yaml.safe_dump({
             'project_root': str(self.repo.root),
             'git': {'merge_config_only_full_gate_globs': full_gate_globs or []},
-            'narrow_merge_gate': {'enabled': enabled, 'docs_paths': ['docs/**', '*.md']},
+            'narrow_merge_gate': {
+                'enabled': enabled, 'reverify_docs_delta': reverify_docs_delta, 'docs_paths': ['docs/**', '*.md'],
+                'global_commands': self.global_commands,
+            },
         }))
         return load_config(path)
 
 
-@pytest.fixture
-def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
-    built = _Scene(tmp_path)
+def _built_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, registry: bool) -> _Scene:
+    built = _Scene(tmp_path, registry=registry)
     # The autouse config isolation pins ORCH_PROJECT_ROOT to tmp_path, which outranks the yaml's
     # project_root; module discovery must walk the repo, not the merge worktrees beside it.
     monkeypatch.setenv('ORCH_PROJECT_ROOT', str(built.repo.root))
     return built
+
+
+@pytest.fixture
+def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
+    return _built_scene(tmp_path, monkeypatch, registry=True)
+
+
+@pytest.fixture
+def cargo_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
+    return _built_scene(tmp_path, monkeypatch, registry=False)
+
+
+class TestSceneHermeticity:
+
+    def test_a_rebased_scene_builds_with_no_git_identity_from_outside_its_repository(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        outside = tmp_path / 'outside'
+        (outside / 'home').mkdir(parents=True)
+        gitconfig = outside / 'gitconfig'
+        gitconfig.write_text('[user]\n\tuseConfigOnly = true\n')
+        monkeypatch.setenv('HOME', str(outside / 'home'))
+        monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(gitconfig))
+        monkeypatch.setenv('GIT_CONFIG_SYSTEM', str(gitconfig))
+        for name in ('EMAIL', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'):
+            monkeypatch.delenv(name, raising=False)
+
+        scene = _Scene(tmp_path)
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+
+        in_worktree = ('-C', str(rebased.worktree))
+        committer = scene.repo.git(*in_worktree, 'show', '-s', '--format=%ce', rebased.rebased_sha)
+        assert scene.repo.git(*in_worktree, 'config', '--show-scope', 'user.email') == f'local\t{committer}'
 
 
 def _full(reason: MissReason, path: str | None = None) -> tuple[MergeGateResolution, GateMiss, None]:
@@ -192,6 +283,162 @@ class TestNarrowMergeGateDecision:
         assert _outcome(decision) == _full(MissReason.DECISION_FAULT)
 
 
+@pytest.mark.asyncio
+class TestGlobalFormDecision:
+    """Task 11763: a project with no module_configs narrows through its declared global commands."""
+
+    async def test_a_comment_only_rs_merge_takes_the_comments_gate_scoped_to_its_crate(
+        self, cargo_scene: _Scene,
+    ) -> None:
+        decision = await _decide(cargo_scene, {_RS: 'pub fn f() -> u8 { 1 } // why not\n'})
+
+        assert (decision.resolution, decision.miss) == (MergeGateResolution.COMMENTS, None)
+        assert decision.plan is not None
+        assert planned_commands(decision.plan) == (
+            f'{_CHECK_DOCS} && cargo test --doc -p crate-a', 'cargo clippy -p crate-a -- -D warnings',
+        )
+
+    async def test_a_docs_merge_takes_the_docs_gate_with_the_docs_command_only(self, cargo_scene: _Scene) -> None:
+        decision = await _decide(cargo_scene, {'docs/x.md': 'x\n'})
+
+        assert (decision.resolution, decision.miss) == (MergeGateResolution.DOCS, None)
+        assert decision.plan is not None
+        assert planned_commands(decision.plan) == (_CHECK_DOCS,)
+
+    @pytest.mark.parametrize(('files', 'reads_the_crate_map'), [
+        ({'docs/x.md': 'x\n'}, False),
+        ({_RS: 'pub fn f() -> u8 { 1 } // why not\n'}, True),
+    ])
+    async def test_only_a_comments_decision_reads_the_crate_map(
+        self, cargo_scene: _Scene, caplog: pytest.LogCaptureFixture, files: dict[str, str], reads_the_crate_map: bool,
+    ) -> None:
+        cargo_scene.on_main({'Cargo.toml': '[workspace\n'})
+
+        with caplog.at_level('WARNING', logger='orchestrator.cargo_scope'):
+            await _decide(cargo_scene, files)
+
+        assert any('failed to parse' in r.getMessage() for r in caplog.records) is reads_the_crate_map
+
+    async def test_an_rs_code_change_is_the_full_gate(self, cargo_scene: _Scene) -> None:
+        decision = await _decide(cargo_scene, {_RS: 'pub fn f() -> u8 { 2 } // why\n'})
+
+        assert _outcome(decision) == _full(MissReason.CODE_CHANGED, _RS)
+
+    async def test_a_crate_relayout_at_the_same_worktree_path_is_decided_against_the_new_layout(
+        self, cargo_scene: _Scene,
+    ) -> None:
+        worktree, base, merge_sha = cargo_scene.merge({_RS: 'pub fn f() -> u8 { 1 } // why not\n'})
+        config = cargo_scene.config()
+        first = await narrow_merge_gate_decision(worktree, config, base_sha=base, merge_sha=merge_sha)
+        assert first.plan is not None and '-p crate-a' in planned_commands(first.plan)[0]
+        cargo_scene.on_main({'crates/a/Cargo.toml': '[package]\nname = "crate-z"\n'})
+        moved_main = cargo_scene.repo.sha('main')
+        cargo_scene.repo.git('-C', str(worktree), 'rebase', '-q', moved_main)
+
+        again = await narrow_merge_gate_decision(
+            worktree, config, base_sha=moved_main, merge_sha=cargo_scene.head(worktree),
+        )
+
+        assert again.resolution is MergeGateResolution.COMMENTS and again.plan is not None
+        assert planned_commands(again.plan) == (
+            f'{_CHECK_DOCS} && cargo test --doc -p crate-z', 'cargo clippy -p crate-z -- -D warnings',
+        )
+
+
+async def _rebase_decide(
+    scene: _Scene, rebased: _Rebased, *, merge_sha: str | None = None,
+    enabled: bool = True, reverify_docs_delta: bool = True,
+) -> NarrowGateDecision:
+    return await rebase_docs_gate_decision(
+        rebased.worktree, scene.config(enabled=enabled, reverify_docs_delta=reverify_docs_delta),
+        verified_merge_sha=rebased.verified, rebased_from=rebased.rebased_from,
+        rebased_onto=rebased.rebased_onto,
+        merge_sha=rebased.rebased_sha if merge_sha is None else merge_sha,
+    )
+
+
+@pytest.mark.asyncio
+class TestRebaseDocsGateDecision:
+    """Task 6661: the re-verify gate's docs-class decision over a rebased merge worktree."""
+
+    async def test_a_docs_move_of_main_takes_the_docs_gate_with_the_guard_family(self, scene: _Scene) -> None:
+        decision = await _rebase_decide(scene, scene.rebased({'docs/n.md': 'n\n'}))
+
+        assert (decision.resolution, decision.miss) == (MergeGateResolution.DOCS, None)
+        assert decision.changed_paths == ('docs/n.md',)
+        pytest_run = _run(decision, 'pytest')
+        assert (pytest_run.scope_kind, pytest_run.scoped_targets) == (ScopeKind.FILE_SCOPED, (_GUARD,))
+        assert _run(decision, 'lint').scope_kind is ScopeKind.SKIPPED
+
+    async def test_a_move_with_a_code_path_is_the_full_gate(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n', _SOURCE: '"""Module."""\nx = 2\n'})
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
+
+    async def test_a_comments_only_move_is_not_admitted(self, scene: _Scene) -> None:
+        rebased = scene.rebased({_SOURCE: '"""Reworded."""\nx = 1  # why\n'})
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
+
+    async def test_a_non_allowlisted_yaml_move_is_the_full_gate(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'pkg/x.yaml': 'a: 1\n'})
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.NOT_ALLOWLISTED, 'pkg/x.yaml')
+
+    async def test_an_unmoved_main_is_an_empty_delta(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+        unmoved = rebased._replace(
+            verified=rebased.rebased_sha, rebased_from=rebased.rebased_onto,
+        )
+
+        assert _outcome(await _rebase_decide(scene, unmoved)) == _full(MissReason.EMPTY_DELTA)
+
+    async def test_an_unknown_rebased_from_is_an_unreadable_delta(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})._replace(rebased_from='0' * 40)
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.DELTA_UNREADABLE)
+
+    @pytest.mark.parametrize(('enabled', 'reverify_docs_delta'), [(True, False), (False, True)])
+    async def test_either_flag_off_is_disabled(
+        self, scene: _Scene, enabled: bool, reverify_docs_delta: bool,
+    ) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+
+        decision = await _rebase_decide(scene, rebased, enabled=enabled, reverify_docs_delta=reverify_docs_delta)
+
+        assert _outcome(decision) == _full(MissReason.DISABLED)
+
+    async def test_a_worktree_not_at_the_merge_is_absent_evidence(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+
+        decision = await _rebase_decide(scene, rebased, merge_sha=rebased.verified)
+
+        assert _outcome(decision) == _full(MissReason.EVIDENCE_ABSENT)
+
+    async def test_a_guard_test_missing_from_disk_is_absent_evidence(self, scene: _Scene) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+        (rebased.worktree / _GUARD).unlink()
+
+        assert _outcome(await _rebase_decide(scene, rebased)) == _full(MissReason.EVIDENCE_ABSENT, _GUARD)
+
+    async def test_a_code_move_is_rejected_on_its_class_before_any_evidence_is_read(self, scene: _Scene) -> None:
+        rebased = scene.rebased({_SOURCE: '"""Module."""\nx = 2\n'})
+        (rebased.worktree / _GUARD).unlink()
+
+        decision = await _rebase_decide(scene, rebased)
+
+        assert _outcome(decision) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
+        assert decision.changed_paths == (_SOURCE,)
+
+    async def test_a_rebased_tree_that_is_not_the_verified_tree_plus_a_docs_move_is_the_full_gate(
+        self, scene: _Scene,
+    ) -> None:
+        rebased = scene.rebased({'docs/n.md': 'n\n'})
+        moved = rebased._replace(rebased_sha=scene.commit_in(rebased.worktree, {_SOURCE: '"""Module."""\nx = 3\n'}))
+
+        assert _outcome(await _rebase_decide(scene, moved)) == _full(MissReason.NOT_ALLOWLISTED, _SOURCE)
+
+
 class _Execution:
     """One merge-role run_scoped_verification over a merge, with every command recorded instead of run."""
 
@@ -204,13 +451,13 @@ class _Execution:
         return 0, '', False
 
     async def verify(
-        self, worktree: Path, config: OrchestratorConfig, task_files: list[str], **narrow: Any,
+        self, worktree: Path, config: OrchestratorConfig, task_files: list[str], **options: Any,
     ) -> VerifyResult:
         with patch('orchestrator.verify._run_cmd', side_effect=self._record):
             return await run_scoped_verification(
                 worktree, config, list(config.module_configs_or_empty.values()), task_files,
                 role='merge', is_merge_verify=True, event_store=self.events,
-                **narrow,
+                **options,
             )
 
     def escalations(self) -> list[str]:
@@ -260,6 +507,39 @@ class TestNarrowGateExecution:
         assert (result.passed, result.trivial, result.narrow_gate) == (True, False, resolution)
         assert result.plan == decision.plan.to_dict()
         assert execution.escalations() == []
+
+    @pytest.mark.parametrize('force_workspace', [False, True])
+    @pytest.mark.parametrize(('files', 'resolution'), [
+        ({'docs/x.md': 'x\n'}, MergeGateResolution.DOCS),
+        ({_RS: 'pub fn f() -> u8 { 1 } // why not\n'}, MergeGateResolution.COMMENTS),
+    ])
+    async def test_a_global_form_decision_runs_exactly_its_plan(
+        self, cargo_scene: _Scene, files: dict[str, str], resolution: MergeGateResolution, force_workspace: bool,
+    ) -> None:
+        worktree, config, decision = await _merged_decision(cargo_scene, files)
+        assert decision.resolution is resolution and decision.plan is not None
+        execution = _Execution(cargo_scene.tmp_path)
+
+        result = await execution.verify(
+            worktree, config, list(decision.changed_paths), narrow_gate=decision, force_workspace=force_workspace,
+        )
+
+        assert sorted(execution.calls) == sorted(planned_commands(decision.plan))
+        assert (result.passed, result.trivial, result.narrow_gate) == (True, False, resolution)
+        assert result.plan == decision.plan.to_dict()
+        assert execution.escalations() == []
+
+    async def test_a_narrow_decision_outranks_the_workspace_override(self, scene: _Scene) -> None:
+        worktree, config, decision = await _merged_decision(scene, {'docs/x.md': 'x\n'})
+        assert decision.plan is not None
+        execution = _Execution(scene.tmp_path)
+
+        result = await execution.verify(
+            worktree, config, list(decision.changed_paths), narrow_gate=decision, force_workspace=True,
+        )
+
+        assert _executed(execution.calls) == _prescribed(decision.plan)
+        assert result.narrow_gate is MergeGateResolution.DOCS
 
     async def test_without_a_decision_a_docs_merge_still_escalates_to_the_full_gate(self, scene: _Scene) -> None:
         worktree, config, decision = await _merged_decision(scene, {'docs/x.md': 'x\n'})

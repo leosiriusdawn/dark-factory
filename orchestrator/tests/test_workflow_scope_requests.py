@@ -601,7 +601,6 @@ class TestDebuggerScopeRequest:
             '_run_scoped_verification_with_infra_retry',
             AsyncMock(side_effect=[_failing_verify(), _failing_verify(), _passing_verify()]),
         )
-        monkeypatch.setattr(wf, '_maybe_file_chronic_flakes', AsyncMock())
 
         with (
             patch(
@@ -776,7 +775,6 @@ async def test_a_contested_debugger_request_before_a_green_verify_is_followed_up
     rig.cfg.max_verify_attempts = 5
     verify = AsyncMock(side_effect=[_failing_verify(), _passing_verify(), _passing_verify()])
     monkeypatch.setattr(wf, '_run_scoped_verification_with_infra_retry', verify)
-    monkeypatch.setattr(wf, '_maybe_file_chronic_flakes', AsyncMock())
 
     with (
         patch(
@@ -806,7 +804,6 @@ def _verify_loop_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_res
     rig.cfg.max_consecutive_zero_output_timeouts = 3
     verify = AsyncMock(side_effect=verify_results)
     monkeypatch.setattr(rig.wf, '_run_scoped_verification_with_infra_retry', verify)
-    monkeypatch.setattr(rig.wf, '_maybe_file_chronic_flakes', AsyncMock())
     return rig, verify
 
 

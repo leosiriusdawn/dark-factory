@@ -10,7 +10,6 @@ undeclared kwarg fails loudly instead of being absorbed by a patch.
 
 from __future__ import annotations
 
-import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -19,8 +18,9 @@ import pytest_asyncio
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.write_journal import WriteJournal
+from server.journal_rows import search_rows
 
 _PROJECT_ID = 'dark_factory'
 
@@ -89,20 +89,8 @@ def _make_server(write_journal, *, results=None, raises: Exception | None = None
     return mock_service, create_mcp_server(mock_service, None, write_journal)
 
 
-async def _search_rows(journal: WriteJournal) -> list[dict]:
-    db = journal._require_access().connection
-    async with db.execute(
-        "SELECT * FROM write_ops WHERE operation = 'search' ORDER BY created_at"
-    ) as cursor:
-        rows = [dict(r) for r in await cursor.fetchall()]
-    for row in rows:
-        row['params'] = json.loads(row['params'] or '{}')
-        row['result_summary'] = json.loads(row['result_summary'] or '{}')
-    return rows
-
-
 async def _one_search_row(journal: WriteJournal) -> dict:
-    rows = await _search_rows(journal)
+    rows = await search_rows(journal)
     assert len(rows) == 1, f'Expected exactly one journalled search row, got {rows!r}'
     return rows[0]
 

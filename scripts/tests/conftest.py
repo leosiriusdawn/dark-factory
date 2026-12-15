@@ -59,6 +59,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 
 # Suite-wide git isolation (task 3355, incident esc-3072-3).  A run rooted at
 # this directory does not load the repo-root conftest.py, so each test-root
@@ -69,6 +70,7 @@ import pytest
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
@@ -76,6 +78,8 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_test_environment import arm_test_environment
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 _SCRIPTS_DIR = Path(__file__).parent.parent  # scripts/tests/../ = scripts/
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -102,6 +106,9 @@ def pytest_configure(config):
     """Refuse an unsafe --basetemp (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
+    arm_test_environment(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
     from shared import usage_gate
@@ -635,12 +642,13 @@ class SeedingConnection(sqlite3.Connection):
         project_id='dark_factory',
         review_cycles=0,
         execute_iterations=0,
+        verify_attempts=0,
     ):
         """Insert one `task_results` row: one task's outcome within one run."""
         self.execute(
             'INSERT INTO task_results (run_id, task_id, project_id, outcome, '
-            'review_cycles, execute_iterations, completed_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            'review_cycles, execute_iterations, verify_attempts, completed_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 run_id,
                 str(task_id),
@@ -648,6 +656,7 @@ class SeedingConnection(sqlite3.Connection):
                 outcome,
                 review_cycles,
                 execute_iterations,
+                verify_attempts,
                 completed_at,
             ),
         )

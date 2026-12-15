@@ -1366,11 +1366,8 @@ def _make_stranded_reaper_harness(tmp_path: Path) -> Harness:
     # evidence" invariant (docstring above).
     h.git_ops.resolve_branch_sha = AsyncMock(return_value=None)
     # TaskGroundTruth.derive_truth (task 2243, W10-θ2) resolves a worktree
-    # path via _resolve_task_worktree for both _resolve_live_claimant's
-    # plan.lock read and worktree_present — a bare MagicMock chain there
-    # isn't a real Path, so json.loads(<MagicMock>.read_text()) blows up
-    # with TypeError instead of gracefully reading "no lock file". Route
-    # through a real (never-created) tmp_path so `.exists()` cleanly
+    # path via _resolve_task_worktree for worktree_present — a bare
+    # MagicMock chain there isn't a real Path. Route through a real (never-created) tmp_path so `.exists()` cleanly
     # returns False, matching this fixture's "no worktree" invariant.
     h.git_ops.warm_lane_pool = None
     h.git_ops.worktree_base = tmp_path / 'worktrees'
@@ -1387,6 +1384,7 @@ def _make_stranded_reaper_harness(tmp_path: Path) -> Harness:
     h._escalation_queue.get_by_task = MagicMock(return_value=[])
     h._escalation_events = {}
     h._workflow_cancel_at = {}
+    h._workflow_cancel_events = {}
     h.event_store = None
     return h
 
@@ -1957,7 +1955,7 @@ def _streak_recon_harness(tmp_path: Path) -> tuple[Harness, _FakeClock]:
     # Sources B and C are orthogonal to the release half; keep them inert so a
     # test failure here can only mean the release misbehaved.
     h.scheduler.get_task = AsyncMock(return_value=None)
-    h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    h.config.escalation_revalidation_enabled = False
     h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
     return h, clock
 
@@ -2317,6 +2315,8 @@ class TestDeterministicReconQueueAbsentNoticeReArms:
     ) -> None:
         h = _emitting_recon_harness(tmp_path)
         queue = h._escalation_queue
+        assert queue is not None
+        queue.get_by_task = MagicMock(return_value=[_pinning_esc()])
         task = _pinned_deploy_strand()
 
         h._escalation_queue = None
@@ -2571,7 +2571,7 @@ class TestRecoveredThisPassBookkeepingIsPreserved:
         h._escalation_queue.get_pending = MagicMock(return_value=list(rows))  # type: ignore[union-attr]
         spy = AsyncMock(return_value=None)
         h._revalidate_open_deterministic_escalation = spy  # type: ignore[method-assign]
-        h._revalidate_open_l2 = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        h.config.escalation_revalidation_enabled = False
         return spy
 
     async def test_a_dedup_skipped_task_is_still_revalidated_by_source_b(

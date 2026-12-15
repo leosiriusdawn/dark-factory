@@ -7,11 +7,11 @@ parse; only a whole-document fault yields no checks at all.
 from __future__ import annotations
 
 import dataclasses
-from pathlib import Path
 
 import pytest
+import yaml
+from _shipped_config import REPO_ROOT, shipped_config
 
-from orchestrator.config import load_config
 from orchestrator.screen_manifest import (
     CHECK_KEYS,
     MANIFEST_SENTINEL,
@@ -20,9 +20,11 @@ from orchestrator.screen_manifest import (
     ScreenManifest,
     load_screen_manifest,
     parse_screen_manifest,
+    parse_screen_manifest_text,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+pytestmark = pytest.mark.medium
+
 REGISTERED = frozenset({'orchestrator', 'scripts', 'tests/scripts'})
 SOURCE = 'fixture/merge_screen.yaml'
 
@@ -135,6 +137,34 @@ def test_a_missing_file_is_one_sentinel_error_naming_the_path(tmp_path):
     _assert_whole_document_fault(load_screen_manifest(path, REGISTERED), str(path), 'unreadable')
 
 
+SHIPPED_SHAPE_TEXT = """\
+checks:
+  - id: alpha
+    module: orchestrator
+    node_ids:
+      - tests/test_a.py::test_one
+  - id: beta
+    module: scripts
+    node_ids:
+      - scripts/tests/test_b.py
+"""
+
+
+def test_text_parses_to_the_same_manifest_as_its_loaded_document():
+    manifest = parse_screen_manifest_text(SHIPPED_SHAPE_TEXT, REGISTERED, source=SOURCE)
+    assert manifest == parse_screen_manifest(yaml.safe_load(SHIPPED_SHAPE_TEXT), REGISTERED, source=SOURCE)
+    assert [check.id for check in manifest.checks] == ['alpha', 'beta']
+
+
+def test_absent_text_is_one_sentinel_error_naming_the_source():
+    _assert_whole_document_fault(parse_screen_manifest_text(None, REGISTERED, source=SOURCE), SOURCE, 'unreadable')
+
+
+def test_malformed_yaml_text_is_one_sentinel_error_naming_the_source():
+    manifest = parse_screen_manifest_text('checks: [', REGISTERED, source=SOURCE)
+    _assert_whole_document_fault(manifest, SOURCE, 'unreadable')
+
+
 def test_load_parses_a_readable_file(tmp_path):
     path = tmp_path / 'merge_screen.yaml'
     path.write_text(
@@ -146,8 +176,7 @@ def test_load_parses_a_readable_file(tmp_path):
 
 
 def test_the_shipped_manifest_parses_clean_against_the_shipped_registry(monkeypatch):
-    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(REPO_ROOT))
-    config = load_config(REPO_ROOT / 'dark-factory-orchestrator.yaml')
+    config = shipped_config(monkeypatch)
     registered = {mc.prefix for mc in config.module_configs_or_empty.values()}
 
     manifest = load_screen_manifest(REPO_ROOT / 'scripts' / 'merge_screen.yaml', registered)
@@ -161,4 +190,8 @@ def test_the_shipped_manifest_parses_clean_against_the_shipped_registry(monkeypa
         'uv_run_venv_isolation',
         'recovery_veto_predicate_collapse',
         'disjoint_skip_breadth_yaml',
+        'repo_wide_guard_family_tests_scripts',
+        'repo_wide_guard_family_scripts',
+        'atomic_write_renamers',
+        'killpg_frozen_pgid',
     ]

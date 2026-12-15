@@ -5,6 +5,8 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Tests for shared Qdrant test scaffolding (task 2277)
 # ---------------------------------------------------------------------------
@@ -15,6 +17,14 @@ import pytest
 
 class TestQdrantHelpers:
     """Unit tests for QDRANT_URL, _qdrant_available(), and qdrant_skipif()."""
+
+    @pytest.fixture
+    def refused_qdrant(self, monkeypatch):
+        """The probe's client refuses, so a test building the marker never dials the live Qdrant."""
+        def _refused(*args, **kwargs):
+            raise ConnectionRefusedError('no live Qdrant in this suite')
+
+        monkeypatch.setattr('qdrant_client.QdrantClient', _refused)
 
     def test_qdrant_url_constant(self):
         """QDRANT_URL matches the local-Qdrant default both integration files used."""
@@ -56,6 +66,7 @@ class TestQdrantHelpers:
 
         assert _qdrant_available() is False
 
+    @pytest.mark.usefixtures('refused_qdrant')
     def test_qdrant_skipif_default_reason(self):
         """qdrant_skipif() returns a pytest.mark.skipif marker with a non-empty default reason."""
         from _fm_qdrant_live import qdrant_skipif
@@ -65,6 +76,7 @@ class TestQdrantHelpers:
         assert m.name == 'skipif'
         assert isinstance(m.kwargs['reason'], str) and m.kwargs['reason']
 
+    @pytest.mark.usefixtures('refused_qdrant')
     def test_qdrant_skipif_custom_reason(self):
         """qdrant_skipif(reason=...) propagates a caller-supplied reason string."""
         from _fm_qdrant_live import qdrant_skipif
@@ -93,8 +105,8 @@ class TestQdrantHelpers:
 # integration fixtures. No live Qdrant is used here, so this suite runs in the
 # default merge-verify lane even though the helper's live consumers are
 # integration-only. TestEnsureFreshCollection drives a MagicMock client,
-# constructs qdrant_client.http.exceptions.UnexpectedResponse directly and
-# asserts on call counts and ordering. The abandoned-meta-op classes (task
+# constructs qdrant_client.http.exceptions.UnexpectedResponse and
+# ResponseHandlingException directly and asserts on call counts and ordering. The abandoned-meta-op classes (task
 # 10599) drive a real QdrantClient over a real socket against
 # _stub_qdrant_server and assert on the requests and state the stub records.
 
@@ -124,6 +136,34 @@ class TestEnsureFreshCollection:
 
         names = [c[0] for c in client.method_calls]
         assert names == ['collection_exists', 'delete_collection', 'create_collection']
+
+    def test_an_existence_check_left_unanswered_past_the_client_timeout_deletes_before_creating(self):
+        from _fm_qdrant_live import ensure_fresh_collection
+        from qdrant_client.http.exceptions import ResponseHandlingException
+
+        client = MagicMock()
+        client.collection_exists.side_effect = ResponseHandlingException(httpx.ReadTimeout('timed out'))
+
+        ensure_fresh_collection(client, 'c', size=8)
+
+        names = [c[0] for c in client.method_calls]
+        assert names == ['collection_exists', 'delete_collection', 'create_collection']
+        client.delete_collection.assert_called_once_with('c')
+        assert client.create_collection.call_count == 1
+
+    def test_an_existence_check_that_cannot_reach_the_server_propagates(self):
+        from _fm_qdrant_live import ensure_fresh_collection
+        from qdrant_client.http.exceptions import ResponseHandlingException
+
+        client = MagicMock()
+        client.collection_exists.side_effect = ResponseHandlingException(httpx.ConnectError('refused'))
+
+        with pytest.raises(ResponseHandlingException) as excinfo:
+            ensure_fresh_collection(client, 'c', size=8)
+
+        assert isinstance(excinfo.value.source, httpx.ConnectError)
+        client.delete_collection.assert_not_called()
+        client.create_collection.assert_not_called()
 
     def test_conflict_on_create_triggers_single_delete_and_retry(self):
         """A 409 on the first create_collection triggers exactly one delete then a second create.

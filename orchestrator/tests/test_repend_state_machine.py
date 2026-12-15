@@ -34,6 +34,7 @@ from _workflow_helpers import (
     _build_workflow_with_escalation,
     _init_repo,
 )
+from escalation.abandon_children import ABANDON_REASON_NOTE
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
@@ -58,6 +59,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import WorkflowOutcome, _is_gating_escalation
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures — pre-2
@@ -668,7 +671,7 @@ class TestClusterActionsB4B5:
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason={'kind': 'moot', 'note': ABANDON_REASON_NOTE},
         )
 
         # Sweep: task is 'cancelled' — sweep never touches it.

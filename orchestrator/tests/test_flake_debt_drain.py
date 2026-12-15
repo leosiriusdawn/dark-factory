@@ -16,14 +16,14 @@ import asyncio
 import contextlib
 import functools
 import logging
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from _flake_golden import merge_gate_regression_detail
+from _flake_ledger_fakes import FakeLedgerTaskClient, RecordingQueue
 from escalation.queue import EscalationQueue
-from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask
+from shared.task_submit import SubmitOutcome
 
 from orchestrator import flake_debt_drain
 from orchestrator.flake_debt_drain import (
@@ -68,156 +68,6 @@ GOOD_HEAD = 'b' * 40
 UNREAD_HEAD = 'c' * 40
 
 
-class _FakeLedgerTaskClient:
-    """The ``flake_ledger.FlakeLedgerTaskClient`` seam, recorded, minting a DISTINCT id
-    per filing (``deflake-N``), so "each test got its own owner" is testable.
-
-    An id handed out by ``submit_task`` is registered as *status_after_submit*;
-    *statuses* pre-seeds or overrides that per id.  ``get_task`` reads the SAME status
-    map, and a ``done`` task carries ``metadata.done_provenance`` naming its entry in
-    *commits*.  An unknown id is a corroborated absence, ``(None, None)``.
-    :meth:`finish` is the orchestrator completing a task: the live state changes and the
-    ledger is never told.
-
-    ``get_statuses`` returns the ``(statuses, error)`` PAIR the Protocol declares — a
-    bare dict would make every corroboration raise into the ledger's degrade branch and
-    the live-owner dedup branch would never run.
-
-    *submit_raises* (toggleable) makes ``submit_task`` raise it.  *planning_commits*
-    (toggleable): ``commit_planning`` releases a ``deferred`` task to
-    ``pending``; ``False`` records the call and leaves it ``deferred``, the silent
-    failure.  *unreachable* (toggleable): fused-memory is down — ``submit_task``
-    answers ``SubmitFailed``, the reads answer an error half, ``commit_planning`` does
-    nothing.  *submit_hangs* / *commit_hangs* (toggleable) never answer, setting
-    :attr:`submit_entered` / :attr:`commit_entered` first.  *on_call* runs at the start
-    of every method (a test's clock advance).  *folds_titles* (toggleable) is the task
-    store's candidate key: a submission whose title matches an existing task that is not
-    cancelled is answered as COMBINED into that task, a ``done`` one included.
-    *get_task_hangs* (toggleable) makes ``get_task`` never answer, setting
-    :attr:`get_task_entered` first.
-    """
-
-    def __init__(
-        self,
-        *,
-        submit_raises: BaseException | None = None,
-        status_after_submit: str = 'pending',
-        statuses: dict[str, str] | None = None,
-        commits: dict[str, str] | None = None,
-        statuses_error: Exception | None = None,
-        statuses_raises: BaseException | None = None,
-        order: list[str] | None = None,
-        planning_commits: bool = True,
-        unreachable: bool = False,
-        submit_hangs: bool = False,
-        commit_hangs: bool = False,
-        on_call: Callable[[], None] | None = None,
-        folds_titles: bool = False,
-        get_task_hangs: bool = False,
-    ) -> None:
-        self.folds_titles = folds_titles
-        self.get_task_hangs = get_task_hangs
-        self._titles: dict[str, str] = {}
-        self.submit_calls: list[dict] = []
-        self.statuses_calls: list[list[str]] = []
-        self.task_calls: list[str] = []
-        self.commit_calls: list[list[str]] = []
-        self.filed: list[str] = []
-        self.order: list[str] = order if order is not None else []
-        self.planning_commits = planning_commits
-        self.unreachable = unreachable
-        self.submit_hangs = submit_hangs
-        self.commit_hangs = commit_hangs
-        self.submit_entered = asyncio.Event()
-        self.commit_entered = asyncio.Event()
-        self.get_task_entered = asyncio.Event()
-        self._on_call = on_call
-        self.submit_raises = submit_raises
-        self._status_after_submit = status_after_submit
-        self._statuses: dict[str, str] = dict(statuses or {})
-        self._commits: dict[str, str] = dict(commits or {})
-        self._statuses_error = statuses_error
-        self._statuses_raises = statuses_raises
-
-    def _enter(self, name: str) -> None:
-        self.order.append(name)
-        if self._on_call is not None:
-            self._on_call()
-
-    async def submit_task(self, arguments: dict) -> SubmitOutcome:
-        self._enter('submit_task')
-        self.submit_calls.append(arguments)
-        if self.submit_hangs:
-            self.submit_entered.set()
-            await asyncio.Event().wait()
-        if self.submit_raises is not None:
-            raise self.submit_raises
-        if self.unreachable:
-            return SubmitFailed('unreachable')
-        if self.folds_titles:
-            for task_id, title in self._titles.items():
-                if title == arguments['title'] and self._statuses.get(task_id) != 'cancelled':
-                    return SubmittedTask(task_id, self._statuses.get(task_id), combined=True)
-        new_id = f'deflake-{len(self.filed) + 1}'
-        self._titles[new_id] = arguments['title']
-        self.filed.append(new_id)
-        self._statuses.setdefault(new_id, self._status_after_submit)
-        return SubmittedTask(new_id, self._status_after_submit)
-
-    async def get_statuses(
-        self, ids: list[str],
-    ) -> tuple[dict[str, str], Exception | None]:
-        self._enter('get_statuses')
-        self.statuses_calls.append(list(ids))
-        if self._statuses_raises is not None:
-            raise self._statuses_raises
-        if self.unreachable:
-            return {}, ConnectionError('unreachable')
-        return (
-            {i: self._statuses[i] for i in ids if i in self._statuses},
-            self._statuses_error,
-        )
-
-    async def get_task(self, task_id: str) -> tuple[dict | None, Exception | None]:
-        self._enter('get_task')
-        self.task_calls.append(task_id)
-        if self.get_task_hangs:
-            self.get_task_entered.set()
-            await asyncio.Event().wait()
-        if self.unreachable:
-            return None, ConnectionError('unreachable')
-        if task_id not in self._statuses:
-            return None, None
-        status = self._statuses[task_id]
-        metadata: dict = {}
-        if status == 'done' and task_id in self._commits:
-            metadata = {
-                'done_provenance': {'kind': 'merged', 'commit': self._commits[task_id]},
-            }
-        return {'id': task_id, 'status': status, 'metadata': metadata}, None
-
-    async def commit_planning(self, task_ids: list[str]) -> None:
-        self._enter('commit_planning')
-        self.commit_calls.append(list(task_ids))
-        if self.commit_hangs:
-            self.commit_entered.set()
-            await asyncio.Event().wait()
-        if self.unreachable or not self.planning_commits:
-            return
-        for task_id in task_ids:
-            if self._statuses.get(task_id) == 'deferred':
-                self._statuses[task_id] = 'pending'
-
-    def finish(self, task_id: str, *, commit: str | None = None) -> None:
-        """*task_id* goes ``done``, its fix merged at *commit* when one is recorded."""
-        self._statuses[task_id] = 'done'
-        if commit is not None:
-            self._commits[task_id] = commit
-
-    def status(self, task_id: str) -> str | None:
-        return self._statuses.get(task_id)
-
-
 class _RaisingTaskClient:
     """A client whose every method raises: a partial or broken adapter."""
 
@@ -259,24 +109,6 @@ class _Clock:
 
     def advance(self, delta: timedelta) -> None:
         self.now += delta
-
-
-class _RecordingQueue(EscalationQueue):
-    """The real queue, with every submitted record also kept in :attr:`submitted`."""
-
-    def __init__(self, queue_dir: Path) -> None:
-        super().__init__(queue_dir)
-        self.submitted: list = []
-
-    def submit(self, escalation) -> str:
-        self.submitted.append(escalation)
-        return super().submit(escalation)
-
-    def regressions(self) -> list:
-        return [e for e in self.submitted if e.category == REGRESSED_AFTER_RESOLUTION]
-
-    def stale_records(self) -> list:
-        return self.get_by_task(STALE_DUE_ESCALATION_SENTINEL, status='pending')
 
 
 def _db(tmp_path: Path) -> Path:
@@ -323,7 +155,7 @@ async def _pass(
     )
 
 
-async def _owned(db: Path, client: _FakeLedgerTaskClient, clock: _Clock, test_id: str, n: int) -> str:
+async def _owned(db: Path, client: FakeLedgerTaskClient, clock: _Clock, test_id: str, n: int) -> str:
     """Open *test_id*'s first cycle through the drain and return its owner."""
     _enqueue(db, test_id, n, at=clock.now)
     await _pass(db, client, clock)
@@ -335,7 +167,7 @@ async def _owned(db: Path, client: _FakeLedgerTaskClient, clock: _Clock, test_id
 @pytest.mark.asyncio
 class TestFakeConformance:
     async def test_the_fakes_satisfy_their_protocols_statically(self) -> None:
-        client: FlakeLedgerTaskClient = _FakeLedgerTaskClient()
+        client: FlakeLedgerTaskClient = FakeLedgerTaskClient()
         git: AncestryPort = _FakeAncestry()
         assert await client.get_statuses(['x']) == ({}, None)
         assert await git.is_ancestor_checked('a', 'b') is True
@@ -345,7 +177,7 @@ class TestFakeConformance:
 class TestDrainFilesTheOwner:
     async def test_an_enqueued_item_gets_an_owner_and_leaves_the_list(self, tmp_path: Path) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(status_after_submit='deferred')
+        client = FakeLedgerTaskClient(status_after_submit='deferred')
         _enqueue(db, A, 0, at=clock.now)
 
         report = await _pass(db, client, clock)
@@ -360,7 +192,7 @@ class TestDrainFilesTheOwner:
         self, tmp_path: Path,
     ) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(status_after_submit='deferred', planning_commits=False)
+        client = FakeLedgerTaskClient(status_after_submit='deferred', planning_commits=False)
         _enqueue(db, A, 0, at=clock.now)
 
         await _pass(db, client, clock)
@@ -379,7 +211,7 @@ class TestDrainFilesTheOwner:
         self, tmp_path: Path,
     ) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(unreachable=True)
+        client = FakeLedgerTaskClient(unreachable=True)
         _enqueue(db, A, 0, at=clock.now)
 
         assert (await _pass(db, client, clock)).failed == 1
@@ -398,7 +230,7 @@ class TestDrainFilesTheOwner:
         self, tmp_path: Path,
     ) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(status_after_submit='deferred', commit_hangs=True)
+        client = FakeLedgerTaskClient(status_after_submit='deferred', commit_hangs=True)
         _enqueue(db, A, 0, at=clock.now)
 
         drain = asyncio.create_task(_pass(db, client, clock))
@@ -423,7 +255,7 @@ class TestDrainFilesTheOwner:
         self, tmp_path: Path,
     ) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
         tests = [f'orchestrator/tests/test_many.py::test_{i:02d}' for i in range(60)]
         for i, test_id in enumerate(tests):
             _enqueue(db, test_id, i, at=clock.now)
@@ -441,8 +273,8 @@ class TestDrainFilesTheOwner:
 
     async def test_an_item_with_no_head_runs_no_stale_head_check(self, tmp_path: Path) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client, git = _FakeLedgerTaskClient(), _FakeAncestry(default=False)
-        queue = _RecordingQueue(tmp_path / 'queue')
+        client, git = FakeLedgerTaskClient(), _FakeAncestry(default=False)
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         _enqueue(db, A, 1, at=clock.now, head=None)
@@ -462,7 +294,7 @@ class TestRegressionFromTheDrain:
     head and observing task taken from the due item."""
 
     async def _regress(
-        self, db: Path, client: _FakeLedgerTaskClient, clock: _Clock, queue, test_id: str = A,
+        self, db: Path, client: FakeLedgerTaskClient, clock: _Clock, queue, test_id: str = A,
         *, n: int = 0, commit: str | None = FIX,
     ) -> None:
         """Cycle 1 for *test_id*, its owner finished with *commit*, then a re-entry."""
@@ -474,8 +306,8 @@ class TestRegressionFromTheDrain:
     async def test_a_re_entry_raises_one_l2_citing_the_fix_and_the_item(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
-        queue = _RecordingQueue(tmp_path / 'queue')
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = RecordingQueue(tmp_path / 'queue')
 
         await self._regress(db, client, clock, queue)
 
@@ -507,8 +339,8 @@ class TestRegressionFromTheDrain:
         assert _items(db) == []
 
     async def test_a_merge_gate_re_entry_detail_is_byte_identical(self, tmp_path: Path) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
-        queue = _RecordingQueue(tmp_path / 'queue')
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         _enqueue(db, A, 1, at=clock.now)
@@ -543,7 +375,7 @@ class TestRegressionFromTheDrain:
     async def test_an_item_context_reaches_the_filed_task(self, tmp_path: Path) -> None:
         import dataclasses
 
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         cleared = DebtContext(
             call_site=FlakeCallSite.offline_lane,
             trigger=DebtTrigger.cleared,
@@ -573,7 +405,7 @@ class TestRegressionFromTheDrain:
     async def test_an_empty_context_files_the_merge_gate_text(self, tmp_path: Path) -> None:
         import dataclasses
 
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         _enqueue(db, A, 0, at=clock.now, context='{}')
 
         await _pass(db, client, clock)
@@ -588,7 +420,7 @@ class TestRegressionFromTheDrain:
         """The owner invariant (§5.9) outranks the wording."""
         import dataclasses
 
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         _enqueue(db, A, 0, at=clock.now, call_site='offline_lane', context='{"call_site": 1}')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.flake_ledger'):
@@ -603,8 +435,8 @@ class TestRegressionFromTheDrain:
         assert 'debt context' in caplog.text
 
     async def test_a_call_site_with_no_row_is_worded_neutrally(self, tmp_path: Path) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
-        queue = _RecordingQueue(tmp_path / 'queue')
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         _enqueue(db, A, 1, at=clock.now, call_site='main_probe')
@@ -624,8 +456,8 @@ class TestRegressionFromTheDrain:
         context is filed and escalated as the merge gate's, never half of each."""
         import dataclasses
 
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
-        queue = _RecordingQueue(tmp_path / 'queue')
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         lane = DebtContext(call_site=FlakeCallSite.offline_lane, trigger=DebtTrigger.cleared)
@@ -647,8 +479,8 @@ class TestRegressionFromTheDrain:
     async def test_a_failed_first_filing_and_a_hand_resolve_still_raise_one_escalation(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
-        queue = _RecordingQueue(tmp_path / 'queue')
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         _enqueue(db, A, 1, at=clock.now)
@@ -671,11 +503,11 @@ class TestRegressionFromTheDrain:
 
     async def test_each_test_and_cycle_dedups_on_its_own_sentinel(self, tmp_path: Path) -> None:
         clock = _Clock()
-        queue = _RecordingQueue(tmp_path / 'queue')
-        db, client = _db(tmp_path), _FakeLedgerTaskClient()
+        queue = RecordingQueue(tmp_path / 'queue')
+        db, client = _db(tmp_path), FakeLedgerTaskClient()
         await self._regress(db, client, clock, queue)
         replay_db = tmp_path / 'replay' / 'runs.db'
-        await self._regress(replay_db, _FakeLedgerTaskClient(), clock, queue)
+        await self._regress(replay_db, FakeLedgerTaskClient(), clock, queue)
         client.finish('deflake-2', commit='e' * 40)
         _enqueue(db, A, 2, at=clock.now)
         await _pass(db, client, clock, queue=queue)
@@ -691,8 +523,8 @@ class TestRegressionFromTheDrain:
             assert commit in ref, ref
 
     async def test_a_commitless_resolution_is_named_as_such(self, tmp_path: Path) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
-        queue = _RecordingQueue(tmp_path / 'queue')
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = RecordingQueue(tmp_path / 'queue')
 
         await self._regress(db, client, clock, queue, commit=None)
 
@@ -702,7 +534,7 @@ class TestRegressionFromTheDrain:
         assert all('None' not in entry['ref'] for entry in esc.evidence), esc.evidence
 
     async def test_no_queue_still_re_enters_and_is_loud(self, tmp_path: Path, caplog) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.flake_debt_drain'):
             await self._regress(db, client, clock, None)
@@ -718,8 +550,8 @@ class TestRegressionFromTheDrain:
         assert GOOD_HEAD in warned[0] and TASK_ID in warned[0]
 
     async def test_a_first_item_and_a_repeat_raise_no_regression(self, tmp_path: Path) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
-        queue = _RecordingQueue(tmp_path / 'queue')
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = RecordingQueue(tmp_path / 'queue')
 
         await _owned(db, client, clock, A, 0)
         _enqueue(db, A, 1, at=clock.now)
@@ -733,11 +565,11 @@ class TestRegressionFromTheDrain:
     async def test_a_raising_queue_costs_only_the_regression_signal(
         self, tmp_path: Path, caplog,
     ) -> None:
-        class _RaisingQueue(_RecordingQueue):
+        class _RaisingQueue(RecordingQueue):
             def submit(self, escalation) -> str:
                 raise RuntimeError('escalation queue unavailable')
 
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
 
         with caplog.at_level(logging.WARNING):
             await self._regress(db, client, clock, _RaisingQueue(tmp_path / 'queue'))
@@ -756,9 +588,9 @@ class TestStaleHead:
     async def test_merge_gate_form_closes_the_cycle_and_a_fixed_head_re_enters_once(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         git = _FakeAncestry({(FIX, STALE_HEAD): False, (FIX, GOOD_HEAD): True})
-        queue = _RecordingQueue(tmp_path / 'queue')
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         _enqueue(db, A, 1, at=clock.now, head=STALE_HEAD)
@@ -784,13 +616,13 @@ class TestStaleHead:
     async def test_a_re_entry_files_under_a_title_the_store_does_not_fold_onto_the_done_owner(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient(folds_titles=True)
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient(folds_titles=True)
         git = _FakeAncestry({(FIX, GOOD_HEAD): True})
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         _enqueue(db, A, 1, at=clock.now, head=GOOD_HEAD)
 
-        report = await _pass(db, client, clock, git=git, queue=_RecordingQueue(tmp_path / 'queue'))
+        report = await _pass(db, client, clock, git=git, queue=RecordingQueue(tmp_path / 'queue'))
 
         row = read_debt(db, A)
         assert row is not None and row.open_count == 2
@@ -800,9 +632,9 @@ class TestStaleHead:
     async def test_drain_timing_form_an_owner_done_after_the_enqueue_closes_the_cycle(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         git = _FakeAncestry({(FIX, STALE_HEAD): False})
-        queue = _RecordingQueue(tmp_path / 'queue')
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         _enqueue(db, A, 1, at=clock.now, head=STALE_HEAD)
         client.finish(owner, commit=FIX)
@@ -815,9 +647,9 @@ class TestStaleHead:
         assert _items(db) == []
 
     async def test_a_second_stale_item_of_a_closed_cycle_is_dropped(self, tmp_path: Path) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         git = _FakeAncestry({(FIX, STALE_HEAD): False})
-        queue = _RecordingQueue(tmp_path / 'queue')
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         _enqueue(db, A, 1, at=clock.now, head=STALE_HEAD)
@@ -833,9 +665,9 @@ class TestStaleHead:
         assert git.calls == [(FIX, STALE_HEAD), (FIX, STALE_HEAD)]
 
     async def test_a_closed_cycle_with_no_recorded_commit_re_enters(self, tmp_path: Path) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         git = _FakeAncestry(default=False)
-        queue = _RecordingQueue(tmp_path / 'queue')
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner)
         assert await resolve_debt(db, PROJECT, A, task_client=client)
@@ -852,9 +684,9 @@ class TestStaleHead:
     async def test_an_unreadable_ancestry_leaves_the_item_due_and_the_row_unchanged(
         self, tmp_path: Path, form: str,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         git = _FakeAncestry({(FIX, UNREAD_HEAD): None})
-        queue = _RecordingQueue(tmp_path / 'queue')
+        queue = RecordingQueue(tmp_path / 'queue')
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         if form == 'resolved_row':
@@ -875,7 +707,7 @@ class TestPassBounds:
     async def test_a_tests_later_item_waits_while_its_earlier_one_fails(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         git = _FakeAncestry({(FIX, UNREAD_HEAD): None})
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
@@ -902,7 +734,7 @@ class TestPassBounds:
 
     async def test_the_backoff_doubles_to_an_hour(self, tmp_path: Path) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(unreachable=True)
+        client = FakeLedgerTaskClient(unreachable=True)
         _enqueue(db, A, 0, at=clock.now)
 
         delays = []
@@ -917,7 +749,7 @@ class TestPassBounds:
 
     async def test_a_pass_stops_at_the_first_transport_failure(self, tmp_path: Path) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(unreachable=True)
+        client = FakeLedgerTaskClient(unreachable=True)
         for n, test_id in enumerate((A, B, C)):
             _enqueue(db, test_id, n, at=clock.now)
 
@@ -930,7 +762,7 @@ class TestPassBounds:
 
     async def test_a_pass_stops_at_its_time_budget(self, tmp_path: Path) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(on_call=lambda: clock.advance(timedelta(minutes=2)))
+        client = FakeLedgerTaskClient(on_call=lambda: clock.advance(timedelta(minutes=2)))
         for n, test_id in enumerate((A, B, C)):
             _enqueue(db, test_id, n, at=clock.now)
 
@@ -950,7 +782,7 @@ class TestPassBounds:
         assert _item(db, A).last_error == DueFailure.TASK_CLIENT_FAILED.value
         unopenable = tmp_path / 'not-a-db'
         unopenable.mkdir()
-        assert await _pass(unopenable, _FakeLedgerTaskClient(), clock) == DrainPassReport(
+        assert await _pass(unopenable, FakeLedgerTaskClient(), clock) == DrainPassReport(
             0, 0, 0, DrainStop.LEDGER_UNREADABLE,
         )
 
@@ -963,8 +795,8 @@ class TestStaleItemEscalation:
         self, tmp_path: Path,
     ) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(unreachable=True)
-        queue = _RecordingQueue(tmp_path / 'queue')
+        client = FakeLedgerTaskClient(unreachable=True)
+        queue = RecordingQueue(tmp_path / 'queue')
 
         async def _at(minutes: int) -> None:
             clock.now = T0 + timedelta(minutes=minutes)
@@ -1029,8 +861,8 @@ class TestStaleItemEscalation:
     ) -> None:
         """A watcher's park promotes the record to level 2, whose close must be classified."""
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(unreachable=True)
-        queue = _RecordingQueue(tmp_path / 'queue')
+        client = FakeLedgerTaskClient(unreachable=True)
+        queue = RecordingQueue(tmp_path / 'queue')
 
         async def _at(minutes: int) -> None:
             clock.now = T0 + timedelta(minutes=minutes)
@@ -1053,8 +885,8 @@ class TestStaleItemEscalation:
 
     async def test_the_stale_record_is_filed_before_any_client_call(self, tmp_path: Path) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(submit_hangs=True)
-        queue = _RecordingQueue(tmp_path / 'queue')
+        client = FakeLedgerTaskClient(submit_hangs=True)
+        queue = RecordingQueue(tmp_path / 'queue')
         _enqueue(db, A, 0, at=T0 - timedelta(minutes=31))
 
         drain = asyncio.create_task(_pass(db, client, clock, queue=queue))
@@ -1077,7 +909,7 @@ class TestTaskClientBounds:
         self, tmp_path: Path, monkeypatch,
     ) -> None:
         monkeypatch.setattr(flake_debt_drain, '_TASK_CLIENT_CALL_TIMEOUT_SECS', 0.05)
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient(submit_hangs=True)
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient(submit_hangs=True)
         _enqueue(db, A, 0, at=clock.now)
         _enqueue(db, B, 1, at=clock.now)
 
@@ -1090,7 +922,7 @@ class TestTaskClientBounds:
 
     async def test_a_cancellation_inside_a_client_call_propagates(self, tmp_path: Path) -> None:
         db, clock = _db(tmp_path), _Clock()
-        client = _FakeLedgerTaskClient(submit_raises=asyncio.CancelledError())
+        client = FakeLedgerTaskClient(submit_raises=asyncio.CancelledError())
         _enqueue(db, A, 0, at=clock.now)
 
         with pytest.raises(asyncio.CancelledError):
@@ -1106,7 +938,7 @@ class TestTaskClientBounds:
         monkeypatch.setattr(
             flake_debt_drain, 'open_debt', functools.partial(open_debt, resolve_budget_secs=0.05),
         )
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owner = await _owned(db, client, clock, A, 0)
         client.finish(owner, commit=FIX)
         client.get_task_hangs = True
@@ -1134,7 +966,7 @@ async def _resolution_pass(
     )
 
 
-async def _open_owned(db: Path, client: _FakeLedgerTaskClient, test_id: str) -> str:
+async def _open_owned(db: Path, client: FakeLedgerTaskClient, test_id: str) -> str:
     """Open *test_id*'s first cycle through the real ``open_debt`` and return its owner."""
     await open_debt(db, PROJECT, test_id, task_client=client)
     row = read_debt(db, test_id)
@@ -1153,7 +985,7 @@ class TestResolutionSweep:
     async def test_a_pass_closes_every_open_cycle_whose_owner_is_done(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owner_a = await _open_owned(db, client, A)
         owner_b = await _open_owned(db, client, B)
         await open_debt(db, PROJECT, C)
@@ -1174,7 +1006,7 @@ class TestResolutionSweep:
         assert client.submit_calls[filings:] == [], 'the pass files nothing'
 
     async def test_a_second_pass_finds_nothing_left_to_close(self, tmp_path: Path) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owner_a = await _open_owned(db, client, A)
         owner_b = await _open_owned(db, client, B)
         await open_debt(db, PROJECT, C)
@@ -1200,7 +1032,7 @@ class TestResolutionPassBounds:
     async def test_an_unreadable_owner_stops_the_pass_and_is_counted(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         for test_id in (A, B, C):
             client.finish(await _open_owned(db, client, test_id), commit=FIX)
         client.unreachable = True
@@ -1218,9 +1050,9 @@ class TestResolutionPassBounds:
         assert len(client.task_calls[reads:]) == 1
 
     async def test_a_pass_stops_at_its_time_budget(self, tmp_path: Path) -> None:
-        db, clock, seeding = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, seeding = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owners = [await _open_owned(db, seeding, test_id) for test_id in (A, B, C)]
-        client = _FakeLedgerTaskClient(
+        client = FakeLedgerTaskClient(
             statuses={owner: 'done' for owner in owners},
             on_call=lambda: clock.advance(timedelta(minutes=3)),
         )
@@ -1233,7 +1065,7 @@ class TestResolutionPassBounds:
         assert (_resolved(db, A), _resolved(db, B), _resolved(db, C)) == (True, True, False)
 
     async def test_a_pass_examines_at_most_fifty_rows(self, tmp_path: Path) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owners = [await _open_owned(db, client, _numbered(n)) for n in range(51)]
         reads = len(client.task_calls)
 
@@ -1247,11 +1079,11 @@ class TestResolutionPassBounds:
         unopenable = tmp_path / 'not-a-db'
         unopenable.mkdir()
         assert await _resolution_pass(
-            unopenable, _FakeLedgerTaskClient(), clock,
+            unopenable, FakeLedgerTaskClient(), clock,
         ) == flake_debt_drain.ResolutionPassReport(0, 0, 0, DrainStop.LEDGER_UNREADABLE)
 
         db = _db(tmp_path)
-        await _open_owned(db, _FakeLedgerTaskClient(), A)
+        await _open_owned(db, FakeLedgerTaskClient(), A)
         broken: FlakeLedgerTaskClient = _RaisingTaskClient()
         assert await _resolution_pass(db, broken, clock) == flake_debt_drain.ResolutionPassReport(
             examined=1, resolved=0, owner_unreadable=1, stop=DrainStop.TASK_CLIENT_FAILED,
@@ -1260,7 +1092,7 @@ class TestResolutionPassBounds:
     async def test_a_cancellation_inside_a_resolution_pass_propagates(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         await _open_owned(db, client, A)
         client.get_task_hangs = True
 
@@ -1280,7 +1112,7 @@ class TestResolutionSweepResumes:
     async def test_the_next_pass_resumes_after_the_fiftieth_row_and_then_wraps(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owners = [await _open_owned(db, client, _numbered(n)) for n in range(51)]
         sweep = flake_debt_drain.DebtResolutionSweep()
 
@@ -1295,7 +1127,7 @@ class TestResolutionSweepResumes:
     async def test_the_pass_after_an_unreadable_owner_resumes_past_it(
         self, tmp_path: Path,
     ) -> None:
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owner_a, owner_b, owner_c = [await _open_owned(db, client, t) for t in (A, B, C)]
         for owner in (owner_a, owner_b, owner_c):
             client.finish(owner, commit=FIX)
@@ -1319,7 +1151,7 @@ class TestResolutionSweepResumes:
     ) -> None:
         """A failed ledger read is not an empty backlog: the report says so, and the next
         pass resumes where the last readable one stopped."""
-        db, clock, client = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owners = [await _open_owned(db, client, _numbered(n)) for n in range(51)]
         unopenable = tmp_path / 'not-a-db'
         unopenable.mkdir()
@@ -1341,9 +1173,9 @@ class TestResolutionSweepResumes:
     ) -> None:
         """A and B stay open through the budget-stopped pass, so only the cursor, not
         the open set, can make the next pass start at C."""
-        db, clock, seeding = _db(tmp_path), _Clock(), _FakeLedgerTaskClient()
+        db, clock, seeding = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         owners = [await _open_owned(db, seeding, test_id) for test_id in (A, B, C)]
-        slow = _FakeLedgerTaskClient(
+        slow = FakeLedgerTaskClient(
             statuses={owner: 'pending' for owner in owners},
             on_call=lambda: clock.advance(timedelta(minutes=3)),
         )
@@ -1353,7 +1185,7 @@ class TestResolutionSweepResumes:
                 examined=2, resolved=0, owner_unreadable=0, stop=DrainStop.BUDGET,
             )
         )
-        client = _FakeLedgerTaskClient(statuses={owner: 'done' for owner in owners})
+        client = FakeLedgerTaskClient(statuses={owner: 'done' for owner in owners})
 
         resumed = await _resolution_pass(db, client, clock, sweep)
 

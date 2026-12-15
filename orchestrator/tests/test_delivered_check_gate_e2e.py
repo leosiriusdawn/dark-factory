@@ -21,6 +21,8 @@ Boundary rows owned by this file (see the PRD's Boundary-test sketch):
   fail-safe wait, then real recovery once the script exists)
 - row 10 (a CANCELLED producer carrying a failing check is gated exactly
   like a done one)
+- task 4700: an overdue check premise files one info L0 against the
+  producer and never changes the gate's verdict
 
 Rig pattern adapted from
 ``orchestrator/tests/test_cross_project_dispatch_integration.py``: a
@@ -45,8 +47,12 @@ from _recording_event_store import _RecordingEventStore
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.delivered_check_premise_warn import PREMISE_RECHECK_ROLE
+from orchestrator.dep_capability_premise import is_premise_record
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
+
+pytestmark = pytest.mark.medium
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Import-resolution smoke test (prerequisite pre-1)
@@ -386,10 +392,10 @@ class TestRealGitGrepGate:
         project_root = _init_git_repo(tmp_path, marker_rel_path=_MARKER_REL_PATH_34)
         session = _LocalDepMcpSession()
         _register_producer(
-            session, 'P34', status='done',
+            session, '9034', status='done',
             checks=[_grep_check(_CAP_NAME_34, _CAP_TOKEN_34, [_MARKER_REL_PATH_34])],
         )
-        _register_dependent(session, 'D34', dep_id='P34')
+        _register_dependent(session, '9134', dep_id='9034')
 
         harness = _build_harness(project_root, session, tmp_path / 'escalations')
 
@@ -403,7 +409,7 @@ class TestRealGitGrepGate:
             'row 4: a delivered_check_gate_held event must be recorded for '
             'the withheld dependent'
         )
-        assert harness.scheduler._streak_delivered_hold.value('D34') >= 1, (
+        assert harness.scheduler._streak_delivered_hold.value('9134') >= 1, (
             'row 4: _streak_delivered_hold must bump for the withheld dependent'
         )
 
@@ -411,7 +417,7 @@ class TestRealGitGrepGate:
         _commit_marker(project_root, _MARKER_REL_PATH_34, _CAP_TOKEN_34)
 
         result = await _run_tick(harness)
-        assert result == 'D34', (
+        assert result == '9134', (
             f'row 3: once the real `git grep` finds the token on main, the '
             f'dependent must dispatch; got {result!r}'
         )
@@ -453,10 +459,10 @@ class TestScriptRunnerErrorFailSafe:
         project_root = _init_git_repo(tmp_path)
         session = _LocalDepMcpSession()
         _register_producer(
-            session, 'P7', status='done',
+            session, '9007', status='done',
             checks=[script_check(_CAP_NAME_7, _SCRIPT_REL_PATH_7)],
         )
-        _register_dependent(session, 'D7', dep_id='P7')
+        _register_dependent(session, '9107', dep_id='9007')
 
         harness = _build_harness(project_root, session, tmp_path / 'escalations')
 
@@ -473,10 +479,10 @@ class TestScriptRunnerErrorFailSafe:
                 f'tick {tick}: an ERRORED check must NOT emit a '
                 f'delivered_check_gate_held event (row 7 fail-safe contract)'
             )
-            assert harness.scheduler._streak_delivered_fail.value(('D7', 'P7')) == 0, (
+            assert harness.scheduler._streak_delivered_fail.value(('9107', '9007')) == 0, (
                 f'tick {tick}: an ERRORED check must NOT bump _streak_delivered_fail'
             )
-            assert _l2_for(harness, 'D7') == [], (
+            assert _l2_for(harness, '9107') == [], (
                 f'tick {tick}: an ERRORED check must NOT file a born-at-L2 escalation'
             )
 
@@ -484,7 +490,7 @@ class TestScriptRunnerErrorFailSafe:
         install_delivered_check_script(project_root, _SCRIPT_REL_PATH_7, '#!/bin/sh\nexit 0\n')
 
         result = await _run_tick(harness)
-        assert result == 'D7', (
+        assert result == '9107', (
             f'once the script exists and exits 0, the dependent must '
             f'dispatch; got {result!r}'
         )
@@ -521,10 +527,10 @@ class TestCancelledProducerSameLaneAsDone:
         project_root = _init_git_repo(tmp_path, marker_rel_path=_MARKER_REL_PATH_10)
         session = _LocalDepMcpSession()
         _register_producer(
-            session, 'P10', status='cancelled',
+            session, '9010', status='cancelled',
             checks=[_grep_check(_CAP_NAME_10, _CAP_TOKEN_10, [_MARKER_REL_PATH_10])],
         )
-        _register_dependent(session, 'D10', dep_id='P10')
+        _register_dependent(session, '9110', dep_id='9010')
 
         harness = _build_harness(
             project_root, session, tmp_path / 'escalations',
@@ -538,7 +544,7 @@ class TestCancelledProducerSameLaneAsDone:
                 f'tick {tick}: a cancelled dep with a failing check must '
                 f'withhold dispatch exactly like a done one; got {result!r}'
             )
-            assert _l2_for(harness, 'D10') == [], (
+            assert _l2_for(harness, '9110') == [], (
                 f'tick {tick}: no L2 escalation must exist before grace_cycles '
                 f'({_GRACE_CYCLES_10}) is reached'
             )
@@ -551,7 +557,7 @@ class TestCancelledProducerSameLaneAsDone:
             f'got {result!r}'
         )
 
-        escs = _l2_for(harness, 'D10')
+        escs = _l2_for(harness, '9110')
         assert len(escs) == 1, (
             f'expected exactly one pending born-at-L2 escalation for the '
             f'dependent on tick {_GRACE_CYCLES_10}; got {escs!r}'
@@ -559,24 +565,24 @@ class TestCancelledProducerSameLaneAsDone:
         esc = escs[0]
         assert 'DEP_CAPABILITY_NOT_DELIVERED' in esc.summary, esc.summary
         assert _CAP_NAME_10 in esc.summary, esc.summary
-        assert 'P10' in esc.summary, esc.summary
+        assert '9010' in esc.summary, esc.summary
         assert 'cancelled' in esc.summary, esc.summary
 
         d10_status = next(
-            (t['status'] for t in session.tasks if str(t.get('id')) == 'D10'), None,
+            (t['status'] for t in session.tasks if str(t.get('id')) == '9110'), None,
         )
         assert d10_status == 'blocked', (
-            f"expected D10.status=='blocked' after the grace-streak escalation; "
+            f"expected 9110.status=='blocked' after the grace-streak escalation; "
             f"got {d10_status!r}"
         )
 
         # --- land the capability + re-pend -> dispatches (trusts main, not
         # the status label) ---
         _commit_marker(project_root, _MARKER_REL_PATH_10, _CAP_TOKEN_10)
-        await _flip_status(session, 'D10', 'pending')
+        await _flip_status(session, '9110', 'pending')
 
         result = await _run_tick(harness)
-        assert result == 'D10', (
+        assert result == '9110', (
             f'once the capability lands on main, a cancelled dep must '
             f'satisfy the gate exactly like a done one; got {result!r}'
         )
@@ -674,9 +680,9 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _MISAUTHORED_CAP, _MISAUTHORED_PATTERN, [_MISAUTHORED_REL_PATH],
             ),
-            producer_id='P3500A', dependent_id='D3500A',
+            producer_id='93501', dependent_id='94501',
         )
-        bad_escs = await _tick_through_grace(bad_harness, 'D3500A')
+        bad_escs = await _tick_through_grace(bad_harness, '94501')
 
         assert len(bad_escs) == 1, bad_escs
         bad = bad_escs[0]
@@ -691,7 +697,7 @@ class TestAuthoringDefectIsDistinguishable:
         assert _MISAUTHORED_REL_PATH in bad.detail, bad.detail
 
         bad_status = next(
-            (t['status'] for t in bad_session.tasks if str(t.get('id')) == 'D3500A'), None,
+            (t['status'] for t in bad_session.tasks if str(t.get('id')) == '94501'), None,
         )
         assert bad_status == 'blocked'
 
@@ -702,9 +708,9 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _UNDELIVERED_CAP, _UNDELIVERED_TOKEN, [_UNDELIVERED_REL_PATH],
             ),
-            producer_id='P3500B', dependent_id='D3500B',
+            producer_id='93502', dependent_id='94502',
         )
-        good_escs = await _tick_through_grace(good_harness, 'D3500B')
+        good_escs = await _tick_through_grace(good_harness, '94502')
 
         assert len(good_escs) == 1, good_escs
         good = good_escs[0]
@@ -715,7 +721,7 @@ class TestAuthoringDefectIsDistinguishable:
         assert 'AUTHORING DIAGNOSIS' not in good.detail, good.detail
 
         good_status = next(
-            (t['status'] for t in good_session.tasks if str(t.get('id')) == 'D3500B'), None,
+            (t['status'] for t in good_session.tasks if str(t.get('id')) == '94502'), None,
         )
         assert good_status == 'blocked'
 
@@ -744,9 +750,9 @@ class TestAuthoringDefectIsDistinguishable:
                 'expect': 'present',
                 'paths': ['src/row3500_never_created.py'],
             },
-            producer_id='P3500E', dependent_id='D3500E',
+            producer_id='93505', dependent_id='94505',
         )
-        escs = await _tick_through_grace(harness, 'D3500E')
+        escs = await _tick_through_grace(harness, '94505')
 
         assert len(escs) == 1, escs
         esc = escs[0]
@@ -755,7 +761,7 @@ class TestAuthoringDefectIsDistinguishable:
         assert 'src/row3500_never_created.py' in esc.detail, esc.detail
         assert 'AUTHORING DIAGNOSIS' not in esc.detail, esc.detail
         status = next(
-            (t['status'] for t in session.tasks if str(t.get('id')) == 'D3500E'), None,
+            (t['status'] for t in session.tasks if str(t.get('id')) == '94505'), None,
         )
         assert status == 'blocked'
 
@@ -784,9 +790,9 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _MISAUTHORED_CAP, _MISAUTHORED_PATTERN, [_MISAUTHORED_REL_PATH],
             ),
-            producer_id='P3500C', dependent_id='D3500C',
+            producer_id='93503', dependent_id='94503',
         )
-        escs = await _tick_through_grace(harness, 'D3500C')
+        escs = await _tick_through_grace(harness, '94503')
 
         assert len(escs) == 1, escs
         esc = escs[0]
@@ -794,7 +800,7 @@ class TestAuthoringDefectIsDistinguishable:
         assert esc.level == 2 and esc.severity == 'critical'
         assert 'AUTHORING DIAGNOSIS' not in esc.detail, esc.detail
         status = next(
-            (t['status'] for t in session.tasks if str(t.get('id')) == 'D3500C'), None,
+            (t['status'] for t in session.tasks if str(t.get('id')) == '94503'), None,
         )
         assert status == 'blocked'
 
@@ -826,9 +832,9 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _MISAUTHORED_CAP, _MISAUTHORED_PATTERN, [_MISAUTHORED_REL_PATH],
             ),
-            producer_id='P3500F', dependent_id='D3500F',
+            producer_id='93506', dependent_id='94506',
         )
-        escs = await _tick_through_grace(harness, 'D3500F')
+        escs = await _tick_through_grace(harness, '94506')
 
         assert len(escs) == 1 and 'AUTHORING DIAGNOSIS' in escs[0].detail
         assert loop_running_in_lint_thread == [False]
@@ -844,16 +850,16 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _MISAUTHORED_CAP, _MISAUTHORED_PATTERN, [_MISAUTHORED_REL_PATH],
             ),
-            producer_id='P3500D', dependent_id='D3500D',
+            producer_id='93504', dependent_id='94504',
         )
-        assert len(await _tick_through_grace(harness, 'D3500D')) == 1
+        assert len(await _tick_through_grace(harness, '94504')) == 1
 
         # Re-pend and drive a second full grace arc: still exactly one open L2.
-        await _flip_status(session, 'D3500D', 'pending')
+        await _flip_status(session, '94504', 'pending')
         for _ in range(_GRACE_CYCLES_3500):
             await _run_tick(harness)
 
-        assert len(_l2_for(harness, 'D3500D')) == 1
+        assert len(_l2_for(harness, '94504')) == 1
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -936,8 +942,9 @@ class TestRecordNamesTheCheckOwner:
         }
         lines = esc.detail.splitlines()
         assert f'Check owner: task {self._PRODUCER}, the dependency.' in esc.detail
-        assert [line for line in lines if self._DEPENDENT in line] == [lines[-1]]
-        assert lines[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        assert [line for line in lines if self._DEPENDENT in line] == [lines[-2]]
+        assert lines[-2].startswith('Blocked dependents are NOT auto-re-pended')
+        assert lines[-1].startswith('Exception: if the blocked task stops depending')
         assert esc.summary.startswith(
             f'DEP_CAPABILITY_NOT_DELIVERED: task {self._DEPENDENT} — dep {self._PRODUCER} '
             f'done but check {_OWNER_CAP!r} fails on main@'
@@ -1000,6 +1007,25 @@ class TestRecordNamesTheCheckOwner:
         assert f'Sidecar: none (task {self._PRODUCER} has no prd_path)' in escs[0].detail
 
     @pytest.mark.asyncio
+    async def test_the_filed_record_is_one_the_stale_premise_sweep_judges(
+        self, tmp_path: Path
+    ) -> None:
+        """The scheduler and the harness filer, not a hand-built record, must
+        produce what the task-3048 sweep matches, or a renamed role or
+        category would silently stop every stale-premise close."""
+        harness, _session = _drive_to_l2(
+            tmp_path / 'repo', tmp_path / 'esc',
+            marker_rel_path=_OWNER_MARKER,
+            check=self._check(),
+            producer_id=self._PRODUCER, dependent_id=self._DEPENDENT,
+        )
+
+        escs = await _tick_through_grace(harness, self._DEPENDENT)
+
+        assert len(escs) == 1, escs
+        assert is_premise_record(escs[0])
+
+    @pytest.mark.asyncio
     async def test_a_raising_verify_never_costs_the_escalation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1027,6 +1053,81 @@ class TestRecordNamesTheCheckOwner:
             'check_name': _OWNER_CAP,
             'sidecar': {'path': _OWNER_SIDECAR, 'on_main': 'unverified'},
         }
-        assert esc.detail.splitlines()[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        *_, re_pend, stale_premise = esc.detail.splitlines()
+        assert re_pend.startswith('Blocked dependents are NOT auto-re-pended')
+        assert stale_premise.startswith('Exception: if the blocked task stops depending')
         status = next(t['status'] for t in session.tasks if str(t['id']) == self._DEPENDENT)
         assert status == 'blocked'
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestOverduePremiseWarnsNeverBlocks — task 4700: warn, never block
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PREMISE_CAP = 'no_legacy_token'
+_PREMISE_TOKEN = 'PREMISE_LEGACY_TOKEN_NEVER_COMMITTED'
+_PREMISE_MARKER = 'src/premise_marker.py'
+_PREMISE_PRODUCER = '9470'
+_PREMISE_DEPENDENT = '9471'
+_OVERDUE_AS_OF = '2020-01-01'
+_FRESH_AS_OF = '2099-12-31'
+
+
+class TestOverduePremiseWarnsNeverBlocks:
+    """A check's dated premise past ``premise_recheck_after_days`` files one
+    info L0 against the producer that declares it, and the gate's verdict and
+    the dependent's dispatch are exactly what they would be without it."""
+
+    def _harness(self, tmp_path: Path, *, expect: str, as_of: str, grace_cycles: int | None = None) -> Harness:
+        project_root = _init_git_repo(tmp_path / 'repo', marker_rel_path=_PREMISE_MARKER)
+        session = _LocalDepMcpSession()
+        check = {
+            **_grep_check(_PREMISE_CAP, _PREMISE_TOKEN, [_PREMISE_MARKER]),
+            'expect': expect,
+            'premise': {'stated': f'nothing names {_PREMISE_TOKEN}', 'as_of': as_of},
+        }
+        _register_producer(session, _PREMISE_PRODUCER, status='done', checks=[check])
+        _register_dependent(session, _PREMISE_DEPENDENT, dep_id=_PREMISE_PRODUCER)
+        harness = _build_harness(project_root, session, tmp_path / 'esc', grace_cycles=grace_cycles)
+        harness.scheduler.escalation_queue = harness._escalation_queue
+        return harness
+
+    @staticmethod
+    def _premise_warnings(harness: Harness) -> list:
+        queue = harness._escalation_queue
+        assert queue is not None
+        return queue.get_by_task(_PREMISE_PRODUCER, agent_role=PREMISE_RECHECK_ROLE)
+
+    @pytest.mark.asyncio
+    async def test_overdue_premise_on_passing_absent_check_dispatches_and_files_one_info(
+        self, tmp_path: Path
+    ) -> None:
+        harness = self._harness(tmp_path, expect='absent', as_of=_OVERDUE_AS_OF)
+
+        assert await _run_tick(harness) == _PREMISE_DEPENDENT
+
+        (warning,) = self._premise_warnings(harness)
+        assert warning.severity == 'info'
+        assert warning.level == 0
+        assert _PREMISE_CAP in warning.summary
+        assert _OVERDUE_AS_OF in warning.summary
+        assert _l2_for(harness, _PREMISE_DEPENDENT) == []
+
+    @pytest.mark.asyncio
+    async def test_overdue_premise_on_failing_check_still_withholds_and_files_once_across_ticks(
+        self, tmp_path: Path
+    ) -> None:
+        harness = self._harness(tmp_path, expect='present', as_of=_OVERDUE_AS_OF, grace_cycles=5)
+
+        assert await _run_tick(harness) is None
+        assert await _run_tick(harness) is None
+
+        assert len(self._premise_warnings(harness)) == 1
+
+    @pytest.mark.asyncio
+    async def test_fresh_premise_files_nothing(self, tmp_path: Path) -> None:
+        harness = self._harness(tmp_path, expect='absent', as_of=_FRESH_AS_OF)
+
+        assert await _run_tick(harness) == _PREMISE_DEPENDENT
+
+        assert self._premise_warnings(harness) == []

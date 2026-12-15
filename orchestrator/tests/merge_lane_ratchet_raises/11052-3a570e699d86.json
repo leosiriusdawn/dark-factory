@@ -1,0 +1,30 @@
+{
+  "task_id": "11052",
+  "reason": "esc-11052-1 review fix: ScanQueue contains a raise while settling a scan (abandon it, file one guarded L1, keep draining) and stop() logs a dead drain instead of re-raising into the worker's shutdown; net-additive guards, not a failed refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py",
+      "baseline": 58,
+      "current": 63
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py::ScanQueue::_run_one",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py::ScanQueue::stop",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6302,
+      "current": 6307
+    }
+  ]
+}

@@ -371,9 +371,9 @@ class TestHarnessDeliveredCheckBlockWiring:
         submitted: Escalation = mock_queue.submit.call_args.args[0]
         assert submitted.delivered_check_owner == owner
         assert 'Check owner: task 5' in submitted.detail
-        assert submitted.detail.splitlines()[-1].endswith(
-            'set task 42 back to pending once the check passes on main.'
-        )
+        *_, re_pend, stale_premise = submitted.detail.splitlines()
+        assert re_pend.endswith('set task 42 back to pending once the check passes on main.')
+        assert stale_premise.startswith('Exception: if the blocked task stops depending on task 5')
 
     @pytest.mark.asyncio
     async def test_legacy_call_keeps_the_re_pend_recipe_without_an_owner(

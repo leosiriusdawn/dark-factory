@@ -1,0 +1,18 @@
+{
+  "task_id": "4839",
+  "reason": "survives_restart now tells an operator's cancel (OperatorMergeCancel message) from a shutdown's bare cancel, through the new cancelled_by_operator helper, so a merge an operator abandoned before it was buffered is dropped from the journal instead of replayed at the next boot.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/queue_store.py",
+      "baseline": 97,
+      "current": 99
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5810,
+      "current": 5812
+    }
+  ]
+}

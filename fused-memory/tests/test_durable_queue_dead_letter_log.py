@@ -18,6 +18,8 @@ from _fm_helpers import make_retry_budget_queue
 from _fm_polling import poll_until_dead
 from _queued_write_fixtures import queued
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -37,6 +39,7 @@ async def test_one_dead_letter_warning_carries_every_triage_field(
         tmp_path, AsyncMock(side_effect=exc), transient_max_attempts=3
     )
     await q.initialize()
+    await q.start()
     try:
         with caplog.at_level(
             logging.WARNING, logger='fused_memory.services.durable_queue'

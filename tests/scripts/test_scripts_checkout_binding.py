@@ -17,9 +17,8 @@ from pathlib import Path
 from types import MappingProxyType
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -250,7 +249,6 @@ _BOUND_SCRIPTS = (
     'inline_suppressions',
     'gen_dashboard_task_vocab',
     'suite_census',
-    'trial_module_tagger_haiku',
 )
 
 _IMPORT_THEN_PRINT_MEMBER_FILES = (

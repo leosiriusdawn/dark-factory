@@ -150,6 +150,8 @@ From the study (`evidence/REPORT.md`) and the measurements (`evidence/measure.md
   Derived once, not live: a live percentile would lengthen as the low tier waits longer.
 - **D10. The "high" lane remains**, strictly ahead of everything, ordered inside by `order_key` when the order is `priority`. It stays reserved
   for main repair; moving ordinary work into it by hand should stop being needed once pins reach the lane.
+  - 2026-12-03 (task 10996): the docs lane sits directly after the high lane in the pick order. `pool_order()` under `priority` must keep
+    it there (high, docs, the rest); task 9935 lands second, so it makes the two orders agree.
 - **D14. Each gate's new order sits behind its own switch, defaulting to today's.** `verify_admission_order` gains
   the value `priority` (per project, as today). `merge_pool.order` is `arrival` or `priority`. The merge pool's
   switch is flipped by a human gate that presents a readout of recorded picks (ι1, ι2), after task 8532's seven-day
@@ -409,10 +411,22 @@ Notes for decompose:
 ## 10. Open questions (tactical)
 
 1. **Whether the seed prefers `lock_acquired` or `task_started`.** Suggested: the earlier of the two. Decide in α2.
+   *Resolved in α2 (task 9934, 2026-11-23):* the earlier of the two, across runs
+   (`orchestrator/src/orchestrator/first_eligible_seed.py::first_dispatches`). The dispatched rule covers
+   in-progress, review, merge-deferred and blocked tasks; a blocked task takes no `updatedAt` fallback, since a
+   dependent of a cancelled parent is blocked undispatched. Deferred tasks are not seeded and age from their enqueue.
+   A pending task with dispatch history takes the earlier of its anchor and its first dispatch, and a stamp observed
+   before the seed is moved only earlier (`orchestrator/src/orchestrator/eligibility_clock.py::EligibilityClock.seed`).
+   A task that went done or cancelled and came back before the seed takes its first dispatch from that earlier life:
+   §6.2's accepted over-age.
 2. **How `pool_order()` learns task 8528's suspect list.** Its planned form is an ordered list of task ids; γ maps
    each to its first buffered request, as `take_buffered` does. If 8528 lands a set, γ orders its members by buffer
    position, which is where 8528 put them. Decide in γ.
+   *Void (task 9935, 2026-12-10):* no suspect list exists, per §6.4's 2026-11-20 note.
 3. **Whether a promoted waiter's `rank` is recorded raw or promoted.** Suggested: both, as `rank` and
    `base_rank`. Decide in γ.
+   *Resolved in γ (task 9935, 2026-12-10):* both. `rank` is the promoted rank the pick sorted by, and `base_rank`,
+   the unpromoted one, is added only when promotion moved it
+   (`orchestrator/src/orchestrator/merge_lane/pool_order.py::PoolStanding.record_fields`).
 4. **Whether γ splits.** The footprint and the bounce cap separate cleanly from the pool order if γ outgrows the
    sizing band. Decide at decompose.

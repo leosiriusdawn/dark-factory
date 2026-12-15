@@ -47,10 +47,10 @@ of those constants, never a string literal or regex against prompt prose.
 Two tests reference IMPLEMENTER/DEBUGGER/SIMPLE_TASK BY IDENTITY (imported
 objects) to pin WHICH variant each of those three known roles carries. A
 third test (task 4370 review, suggestion 2) instead derives its role set
-from the ``sandboxed`` invariant on ``ROLES``: for every role with
-``sandboxed=True``, at least one of the two constants must appear in its
-``system_prompt``. The by-identity tests alone would let a future sandboxed
-role ship with no Scope Boundary section at all and stay silently green --
+from ``_role_splice_contract.is_sandboxed_writer`` over ``ROLES``: for every
+sandboxed role that may edit files, at least one of the two constants must
+appear in its ``system_prompt``. The by-identity tests alone would let a future
+sandboxed writer role ship with no Scope Boundary section at all and stay silently green --
 the same silent-pass shape this module's deleted ``'scope_violation'`` check
 had -- so the invariant-based test closes that gap without pinning prose or
 literals, while the by-identity tests keep guarding which variant the three
@@ -58,6 +58,8 @@ known roles get.
 """
 
 from __future__ import annotations
+
+from _role_splice_contract import is_sandboxed_writer
 
 from orchestrator.agents.roles import (
     DEBUGGER,
@@ -100,18 +102,20 @@ def test_simple_task_carries_the_simple_variant() -> None:
 
 
 def test_every_sandboxed_role_carries_scope_boundary_guidance() -> None:
-    """Every ``sandboxed=True`` role in ROLES carries a Scope Boundary variant.
+    """Every sandboxed writer role in ROLES carries a Scope Boundary variant.
 
-    Derived from the ``sandboxed`` invariant on ``ROLES`` (task 4370 review,
+    Derived from ``is_sandboxed_writer`` over ``ROLES`` (task 4370 review,
     suggestion 2) rather than a hand-written tuple, so a future role that
-    sets ``sandboxed=True`` without adding a Scope Boundary splice fails
-    here instead of passing silently. The two tests above keep pinning
-    WHICH variant IMPLEMENTER/DEBUGGER/SIMPLE_TASK each carry by identity;
-    this one only guards that every sandboxed role carries *a* variant.
+    is sandboxed and may edit files without adding a Scope Boundary splice
+    fails here instead of passing silently. The sandboxed read-only roles
+    (task 3262) write no file, so the scope rules have nothing to govern
+    there. The two tests above keep pinning WHICH variant
+    IMPLEMENTER/DEBUGGER/SIMPLE_TASK each carry by identity; this one only
+    guards that every sandboxed writer role carries *a* variant.
     """
     offenders = [
         role.name for role in ROLES.values()
-        if role.sandboxed
+        if is_sandboxed_writer(role)
         and SCOPE_BOUNDARY_GUIDANCE not in role.system_prompt
         and SCOPE_BOUNDARY_GUIDANCE_SIMPLE not in role.system_prompt
     ]

@@ -13,8 +13,11 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from fused_memory.middleware.recall_annotation import bind_tasks, render_task_facts
+from fused_memory.middleware.task_facts import read_task_facts
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ContextFetchFailure,
@@ -22,6 +25,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
+from fused_memory.recon_state.audit_trail_rotation import HINT_QUERIES_EXECUTED
 from fused_memory.reconciliation.child_memory_link import render_parent_link
 from fused_memory.services.read_telemetry import (
     summarize_search_query,
@@ -31,6 +35,8 @@ from fused_memory.utils.async_utils import gather_collect
 from fused_memory.utils.clip_disclosure import elide_text
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.config.schema import ReconciliationConfig
     from fused_memory.models.memory import MemoryResult
@@ -43,10 +49,6 @@ logger = logging.getLogger(__name__)
 #: that disagrees with the real one would misreport what the search could have
 #: returned (SPOT).
 _HINT_SEARCH_LIMIT = 3
-
-#: How many leading memory_hints queries a reconciliation run executes.
-#: audit_trail_rotation.py never sheds this prefix.
-HINT_QUERIES_EXECUTED = 3
 
 #: `write_ops.source` for a memory_hints execution. A distinct value from the
 #: MCP boundary's 'mcp_tool' so a consumer can tell a reconciliation-originated
@@ -115,11 +117,14 @@ class ContextAssembler:
         taskmaster: TaskBackendProtocol | None,
         config: ReconciliationConfig,
         project_root: str = '',
+        *,
+        known_projects: Mapping[str, str],
     ):
         self.memory = memory_service
         self.taskmaster = taskmaster
         self.config = config
         self.project_root = project_root
+        self.known_projects = known_projects
         self._search_limit = config.context_search_limit
         self._batch_size = config.context_fetch_batch_size
 
@@ -240,6 +245,24 @@ class ContextAssembler:
             return []
         return await handler(event, project_id)
 
+    async def _memory_items_with_task_facts(
+        self, results: Sequence[MemoryResult], project_id: str, *, event_id: str,
+    ) -> list[ContextItem]:
+        """*results* as context items, then one block of the live facts of the tasks they name."""
+        items = [
+            ContextItem(id=r.id, source=r.source_store.value, formatted=_format_memory_result(r))
+            for r in results
+        ]
+        bindings = bind_tasks(results, project_id=project_id, known_projects=self.known_projects)
+        facts = await read_task_facts(
+            [bound.ref for bound in bindings.tasks],
+            reader=self.taskmaster, known_projects=self.known_projects,
+        )
+        block = render_task_facts(bindings, facts, project_id=project_id, read_at=datetime.now(UTC))
+        if block:
+            items.append(ContextItem(id=f'task-facts:{event_id}', source='task', formatted=block))
+        return items
+
     async def _ctx_memory_added(
         self, event: ReconciliationEvent, project_id: str,
     ) -> list[ContextItem]:
@@ -255,14 +278,7 @@ class ContextAssembler:
             categories=categories,
             limit=self._search_limit,
         )
-        return [
-            ContextItem(
-                id=r.id,
-                source=r.source_store.value,
-                formatted=_format_memory_result(r),
-            )
-            for r in results
-        ]
+        return await self._memory_items_with_task_facts(results, project_id, event_id=event.id)
 
     async def _ctx_memory_deleted(
         self, event: ReconciliationEvent, project_id: str,
@@ -276,14 +292,7 @@ class ContextAssembler:
             project_id=project_id,
             limit=3,
         )
-        return [
-            ContextItem(
-                id=r.id,
-                source=r.source_store.value,
-                formatted=_format_memory_result(r),
-            )
-            for r in results
-        ]
+        return await self._memory_items_with_task_facts(results, project_id, event_id=event.id)
 
     async def _ctx_task_event(
         self, event: ReconciliationEvent, project_id: str,
@@ -308,12 +317,11 @@ class ContextAssembler:
         # If task has memory hints with queries, search for each
         hints = (task.get('metadata') or {}).get('memory_hints', {})
         queries = hints.get('queries', []) if isinstance(hints, dict) else []
-        # Resolved ONCE, not per query, and via the public accessor rather than
-        # MemoryService's private attribute. None means an unwired deployment,
-        # which must journal nothing rather than fail.
-        journal = getattr(self.memory, 'write_journal', None)
+        # Resolved once, not per query.
+        journal = self.memory.write_journal
         _hint_exc_logged = False
         _hint_journal_exc_logged = False
+        hint_results: list[MemoryResult] = []
         for query in queries[:HINT_QUERIES_EXECUTED]:
             try:
                 results = await self.memory.search(
@@ -321,20 +329,13 @@ class ContextAssembler:
                     project_id=project_id,
                     limit=_HINT_SEARCH_LIMIT,
                 )
-                for r in results:
-                    items.append(ContextItem(
-                        id=r.id,
-                        source=r.source_store.value,
-                        formatted=_format_memory_result(r),
-                    ))
+                hint_results.extend(results)
             except Exception:
                 if not _hint_exc_logged:
                     logger.warning('memory.search failed for hint query; skipping', exc_info=True)
                     _hint_exc_logged = True
                 else:
                     logger.warning('memory.search failed for hint query; skipping')
-                continue
-            if journal is None:
                 continue
             try:
                 # The THIRD producer of the shape whose single home is
@@ -344,8 +345,8 @@ class ContextAssembler:
                 #
                 # `caller_task_id` is the ONE identity in scope here: the
                 # assembler has no run_id or causation_id at assemble() time,
-                # and gaining one would mean a 5th __init__ parameter that
-                # tests/test_harness.py's six assembler stubs do not accept.
+                # and gaining one would mean another __init__ parameter that
+                # every assembler stub in tests/test_harness.py must accept.
                 #
                 # degraded/failed_stores is recorded here exactly as the other
                 # two producers record it.  Without it a hint search that ran
@@ -383,6 +384,7 @@ class ContextAssembler:
                     _hint_journal_exc_logged = True
                 else:
                     logger.warning('journalling failed for hint query; hint results kept')
+        items.extend(await self._memory_items_with_task_facts(hint_results, project_id, event_id=event.id))
         return items
 
     async def _ctx_task_deleted(
@@ -397,14 +399,7 @@ class ContextAssembler:
             project_id=project_id,
             limit=3,
         )
-        return [
-            ContextItem(
-                id=r.id,
-                source=r.source_store.value,
-                formatted=_format_memory_result(r),
-            )
-            for r in results
-        ]
+        return await self._memory_items_with_task_facts(results, project_id, event_id=event.id)
 
     async def _ctx_episode_added(
         self, event: ReconciliationEvent, project_id: str,
@@ -418,12 +413,5 @@ class ContextAssembler:
             project_id=project_id,
             limit=self._search_limit,
         )
-        return [
-            ContextItem(
-                id=r.id,
-                source=r.source_store.value,
-                formatted=_format_memory_result(r),
-            )
-            for r in results
-        ]
+        return await self._memory_items_with_task_facts(results, project_id, event_id=event.id)
 

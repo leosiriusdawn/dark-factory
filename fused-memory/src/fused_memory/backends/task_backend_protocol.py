@@ -16,6 +16,12 @@ from typing import Protocol, runtime_checkable
 
 from shared.defects import DeclareEvent, OutcomeEvent
 
+from fused_memory.backends.landed_files_index import (
+    LandedFilesQuery,
+    LandedFilesResult,
+    Landing,
+    MergedCompletion,
+)
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.task_backend_types import (
     AddTaskResult,
@@ -27,6 +33,7 @@ from fused_memory.backends.task_backend_types import (
     SetTaskStatusResult,
     StatusWriteNotPersistedResult,
     TaskFactsRow,
+    TaskPageResult,
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
@@ -74,6 +81,17 @@ class TaskBackendProtocol(Protocol):
         """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``."""
         ...
 
+    async def get_task_page(
+        self, project_root: str, tag: str | None = None,
+        statuses: list[str] | None = None,
+        fields: Sequence[str] | None = None,
+        *,
+        limit: int,
+        offset: int,
+    ) -> TaskPageResult:
+        """One window of ``get_tasks``' rows plus their total; the statement is ``fused_memory/backends/task_rows_sql.py``."""
+        ...
+
     async def get_task(
         self, task_id: str, project_root: str, tag: str | None = None
     ) -> dict: ...
@@ -103,10 +121,28 @@ class TaskBackendProtocol(Protocol):
         """Return ``{id_str: status_str}`` without decoding metadata columns."""
         ...
 
+    async def get_status_counts(
+        self, project_root: str, tag: str | None = None,
+    ) -> dict[str, int]:
+        """Return ``{status: n}`` per-status task counts from one read; ``NULL`` counts as ``'unknown'``."""
+        ...
+
     async def get_task_facts(
         self, ids: Sequence[str], project_root: str,
     ) -> dict[str, TaskFactsRow]:
         """Status, title, dependencies and done provenance of *ids*; see plans/live-task-facts-at-recall-prd.md C1."""
+        ...
+
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """Tasks whose merges landed on *query*'s paths, ranked; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        ...
+
+    async def unindexed_merged_completions(
+        self, project_root: str,
+    ) -> list[MergedCompletion]:
+        """Merged done tasks whose completion's landing is not recorded; see plans/fused-recall-relations-and-routes-prd.md C5."""
         ...
 
     async def get_statuses(
@@ -151,6 +187,10 @@ class TaskBackendProtocol(Protocol):
         ...
 
     # ── Mutations ──────────────────────────────────────────────────────
+
+    async def record_landed_files(self, project_root: str, landing: Landing) -> int:
+        """Record *landing* and its paths (a landing with no path is still recorded), returning the path rows new to the index; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        ...
 
     async def set_task_status(
         self,

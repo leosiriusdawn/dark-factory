@@ -6,25 +6,25 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _mcp_client_recorder import RecordingClientFactory
 from _orch_helpers import pydantic_spec
 from _review_fixtures import review_aggregation, review_issue
-from shared.cli_invoke import AllAccountsCappedException
 from shared.testing_mcp_stub import StubMcpServer, tool_reply_body
 
-from orchestrator.agents.triage import suggestion_hash
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.curator_submit import SubmitBatchResult, SubmitOutcome
 from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_submit_arguments,
 )
+from orchestrator.review_suggestions.dedup import suggestion_hash
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import StewardInterrupted, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -392,18 +392,18 @@ class TestRouteReviewSuggestionsToCurator:
 
     @pytest.mark.asyncio
     async def test_escalation_queue_never_touched(self):
-        """escalation_queue.submit must never be called by the curator path."""
+        """A batch the curator took in full never reaches escalation_queue.submit."""
         suggestions = self._suggestions()
         queue = MagicMock()
         wf = _make_workflow(escalation_queue=queue)
 
         with patch('httpx.AsyncClient.post', new_callable=AsyncMock) as mock_post:
-            mock_post.return_value = MagicMock(
-                status_code=200,
-                json=lambda: {'result': {'ticket': 'tkt-1'}},
+            mock_post.return_value = _ticket_response()
+            disposition = await wf._route_review_suggestions_to_curator(
+                _fake_reviews(suggestions),
             )
-            await wf._route_review_suggestions_to_curator(_fake_reviews(suggestions))
 
+        assert disposition == SuggestionDisposition.CURATOR
         queue.submit.assert_not_called()
 
     @pytest.mark.asyncio
@@ -789,6 +789,27 @@ class TestRouteReviewSuggestionsDisposition:
         )
 
     @pytest.mark.asyncio
+    async def test_only_the_suggestions_without_a_ticket_go_to_steward_triage(self):
+        queue = MagicMock()
+        queue.make_id.return_value = 'esc-42-0'
+        queue.get_by_task.return_value = []
+        wf = _make_workflow(escalation_queue=queue)
+        landed, refused = review_issue('landed'), review_issue('refused')
+        post = AsyncMock(return_value=_batch_result(delivered=1, failed=1))
+
+        with patch.object(wf, '_post_submit_tasks', post):
+            disposition = await wf._route_review_suggestions_to_curator(
+                review_aggregation([], [landed, refused])
+            )
+
+        assert disposition == SuggestionDisposition.UNDELIVERED
+        queue.submit.assert_called_once()
+        [filed] = queue.submit.call_args.args
+        assert (filed.category, filed.severity) == ('review_suggestions', 'info')
+        assert refused['description'] in filed.detail
+        assert landed['description'] not in filed.detail
+
+    @pytest.mark.asyncio
     async def test_identical_reentry_after_undelivered_is_resubmitted(self):
         wf = _make_workflow()
         post = AsyncMock(side_effect=[_batch_result(delivered=0, failed=1), _batch_result()])
@@ -871,8 +892,7 @@ class TestDoneBranchCallSiteViaWorkflow:
     ``_verify_debugfix_loop`` returning DONE, stubbed ``_review`` returning a
     real ``ReviewAggregation``, and stubbed ``_suggestions_in_scope`` returning
     ``[]`` so the amendment branch is skipped.  Only the two DONE-branch
-    routing methods are patched, so the real call site at lines 2437-2440 of
-    workflow.py is exercised.
+    sinks are patched, so the real call site in workflow.py is exercised.
     """
 
     def _make_e2e_workflow(self, tmp_path: Path):
@@ -918,13 +938,14 @@ class TestDoneBranchCallSiteViaWorkflow:
         ([], 0, 1),
     ])
     async def test_done_branch_routing_via_real_workflow(
-        self, tmp_path, suggestions, route_n, write_n
+        self, tmp_path, monkeypatch, suggestions, route_n, write_n
     ):
-        """DONE-branch call site at workflow.py:2437-2440: curator vs memory routing.
+        """DONE-branch call site: deferral vs memory routing.
 
-        With non-empty suggestions the real call site routes to
-        ``_route_review_suggestions_to_curator``; with an empty list it routes
-        to ``_write_suggestions_to_memory``.  ``_execute_verify_review_loop``
+        With non-empty suggestions the real call site defers them through
+        ``_defer_review_suggestions`` until the task merges (task 8031) and
+        the curator router is not awaited; with an empty list it routes to
+        ``_write_suggestions_to_memory``.  ``_execute_verify_review_loop``
         is driven end-to-end, so a regression (swapped branches, dropped
         ``await``, inverted condition) causes this test to fail.
         """
@@ -939,18 +960,21 @@ class TestDoneBranchCallSiteViaWorkflow:
 
         wf._review = AsyncMock(return_value=reviews)  # type: ignore[method-assign]
 
+        defer_mock = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
         route_mock = AsyncMock()
         write_mock = AsyncMock()
+        monkeypatch.setattr(wf, '_defer_review_suggestions', defer_mock)
         wf._route_review_suggestions_to_curator = route_mock  # type: ignore[method-assign]
         wf._write_suggestions_to_memory = write_mock  # type: ignore[method-assign]
 
         outcome = await wf._execute_verify_review_loop()
 
         assert outcome == WorkflowOutcome.DONE
-        assert route_mock.await_count == route_n
+        assert defer_mock.await_count == route_n
         assert write_mock.await_count == write_n
+        route_mock.assert_not_awaited()
         if route_n:
-            route_mock.assert_awaited_once_with(reviews)
+            defer_mock.assert_awaited_once_with(reviews)
         else:
             write_mock.assert_awaited_once_with(reviews)
 
@@ -1171,371 +1195,6 @@ class TestReviewLoopRouting:
         suggestions = [{'description': 'something'}]
         reviews = _fake_reviews(suggestions)
         await wf._escalate_suggestions(reviews)
-
-
-# ---------------------------------------------------------------------------
-# Pre-triage integration (steward)
-# ---------------------------------------------------------------------------
-
-
-def _make_suggestions(n):
-    """Generate n fake review suggestions."""
-    return [
-        {
-            'reviewer': 'test_analyst',
-            'severity': 'suggestion',
-            'location': f'src/mod{i}.py:{i * 10}',
-            'category': 'coverage',
-            'description': f'Missing test for case {i}',
-            'suggested_fix': f'Add test for case {i}',
-        }
-        for i in range(n)
-    ]
-
-
-def _fake_agent_result(*, cost=0.5, turns=3, structured_output=None):
-    """Return a mock AgentResult."""
-    result = MagicMock()
-    result.cost_usd = cost
-    result.duration_ms = 2000
-    result.turns = turns
-    result.success = True
-    result.session_id = 'sess-123'
-    result.stderr = ''
-    result.output = ''
-    result.structured_output = structured_output
-    result.account_name = ''
-    return result
-
-
-def _write_triage_verdict(steward, triage_output: dict) -> None:
-    """Simulate the verdict-tools server's submit_triage tool call.
-
-    Writes the verdict envelope through the same ``TaskArtifacts.for_task``
-    roots _pre_triage_suggestions reads (task 3155). Creates the task root
-    first since TaskArtifacts.write_verdict guards on root.is_dir() (it does
-    not mkdir the root itself, only verdicts/ under an existing root).
-    """
-    artifacts = TaskArtifacts.for_task(steward.worktree, steward.task_id)
-    artifacts.task_root.mkdir(parents=True, exist_ok=True)
-    envelope = {
-        'role': 'triage',
-        'schema_version': 1,
-        'session_id': 'sess-triage',
-        'emitted_at': '2026-07-14T00:00:00+00:00',
-        'verdict': triage_output,
-    }
-    artifacts.write_verdict('triage', envelope)
-
-
-def _invoke_writing_verdict(steward, triage_output: dict, **result_kwargs):
-    """Build an invoke_with_cap_retry side_effect that writes the verdict
-    artifact (simulating submit_triage) before returning a fake AgentResult.
-
-    The write must happen DURING the (mocked) invocation, not before it:
-    ``_pre_triage_suggestions`` clears any pre-existing verdict (I-FRESH)
-    immediately before spawning, so a verdict written before entering the
-    method under test would be wiped before the read-back.
-    """
-    def _side_effect(*args, **kwargs):
-        _write_triage_verdict(steward, triage_output)
-        return _fake_agent_result(**result_kwargs)
-    return _side_effect
-
-
-class TestPreTriageSuggestions:
-    @pytest.mark.asyncio
-    async def test_pre_triage_invoked_above_threshold(self, make_steward):
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-
-        triage_output = {
-            'accepted': [
-                {'index': i, 'suggestion': f'case {i}', 'reason': 'merit',
-                 'files': [f'src/mod{i}.py'], 'proposed_task_title': f'Fix {i}'}
-                for i in range(10)
-            ],
-            'skipped': [
-                {'index': i, 'suggestion': f'case {i}', 'reason': 'noise'}
-                for i in range(10, 15)
-            ],
-            'proposed_task_groups': [
-                {'title': 'Add tests', 'description': 'Add missing tests',
-                 'accepted_indices': list(range(10))},
-            ],
-        }
-
-        esc = _make_escalation(detail=json.dumps(suggestions))
-
-        # Simulate the triage agent calling submit_triage during the
-        # (mocked) invocation: the verdict write happens as a side effect of
-        # invoke_with_cap_retry, not before it — replaces the old
-        # structured_output= kwarg.
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry',
-            side_effect=_invoke_writing_verdict(steward, triage_output),
-        ):
-            result = await steward._pre_triage_suggestions(esc)
-
-        assert '## Pre-Triaged Results' in result.detail
-        assert '10 accepted' in result.summary
-        assert '5 skipped' in result.summary
-
-    @pytest.mark.asyncio
-    async def test_pre_triage_not_invoked_below_threshold(self, make_steward):
-        """Small suggestion sets should skip pre-triage in _handle_escalation."""
-        steward = make_steward()
-        suggestions = _make_suggestions(5)
-        esc = _make_escalation(detail=json.dumps(suggestions))
-
-        # Steward session mock — returns resolved escalation
-        steward_result = _fake_agent_result(cost=2.0)
-        cast(MagicMock, steward.escalation_queue).get.return_value = MagicMock(status='resolved')
-
-        with patch('orchestrator.steward.invoke_agent', return_value=steward_result) as mock_invoke:
-            await steward._handle_escalation(esc)
-
-        # Only the steward session should be called — no triage invocation
-        assert mock_invoke.call_count == 1
-        call_kwargs = mock_invoke.call_args
-        assert call_kwargs.kwargs.get('model') or 'opus' in str(call_kwargs)
-
-    @pytest.mark.asyncio
-    async def test_pre_triage_failure_falls_back(self, make_steward):
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        esc = _make_escalation(detail=json.dumps(suggestions))
-
-        # No verdict written — simulates the agent never calling submit_triage
-        # (or the tool call failing), so read_verdict('triage') returns None.
-        with patch('orchestrator.steward.invoke_with_cap_retry',
-                   return_value=_fake_agent_result()):
-            result = await steward._pre_triage_suggestions(esc)
-
-        # Original escalation returned unchanged
-        assert result.detail == esc.detail
-        assert result.summary == esc.summary
-
-    @pytest.mark.asyncio
-    async def test_pre_triage_clears_stale_verdict_before_spawn(self, make_steward):
-        """I-FRESH: a stale verdicts/triage.json from a prior run must not be
-        consumed by a run whose invocation never calls submit_triage.
-
-        Pre-seeds a stale (valid-shaped) verdict at the worktree meta-root
-        before invoking _pre_triage_suggestions; the mocked invocation writes
-        nothing (simulating a run where the agent never calls submit_triage).
-        Until _pre_triage_suggestions clears the verdict before the spawn,
-        this stale verdict would be read back and returned as a bogus
-        pre-triaged escalation instead of falling back to the original.
-        """
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        esc = _make_escalation(detail=json.dumps(suggestions))
-
-        stale_triage_output = {
-            'accepted': [
-                {'index': 0, 'suggestion': 'stale case', 'reason': 'stale',
-                 'files': ['src/stale.py'], 'proposed_task_title': 'Stale fix'},
-            ],
-            'skipped': [],
-            'proposed_task_groups': [
-                {'title': 'Stale group', 'description': 'stale',
-                 'accepted_indices': [0]},
-            ],
-        }
-        # Pre-seed a STALE verdict, simulating leftover artifact state from a
-        # prior triage run against the same worktree meta-root.
-        _write_triage_verdict(steward, stale_triage_output)
-
-        # This invocation's mocked agent writes NOTHING (never calls submit_triage).
-        with patch('orchestrator.steward.invoke_with_cap_retry',
-                   return_value=_fake_agent_result()):
-            result = await steward._pre_triage_suggestions(esc)
-
-        # Must fall back to the ORIGINAL escalation — the stale verdict must
-        # have been cleared before the spawn, not consumed.
-        assert result.detail == esc.detail
-        assert result.summary == esc.summary
-
-    @pytest.mark.asyncio
-    async def test_pre_triage_cost_tracked_in_metrics(self, make_steward):
-        steward = make_steward()
-        assert steward.metrics.total_cost_usd == 0.0
-
-        suggestions = _make_suggestions(15)
-        esc = _make_escalation(detail=json.dumps(suggestions))
-
-        triage_output = {
-            'accepted': [], 'skipped': [],
-            'proposed_task_groups': [],
-        }
-        result = _fake_agent_result(cost=0.75, structured_output=triage_output)
-
-        with patch('orchestrator.steward.invoke_with_cap_retry', return_value=result):
-            await steward._pre_triage_suggestions(esc)
-
-        assert steward.metrics.total_cost_usd == 0.75
-        assert steward.metrics.invocations == 1
-
-    @pytest.mark.asyncio
-    async def test_pre_triage_replaces_escalation_detail(self, make_steward):
-        steward = make_steward()
-        suggestions = _make_suggestions(12)
-        esc = _make_escalation(detail=json.dumps(suggestions))
-
-        triage_output = {
-            'accepted': [
-                {'index': 0, 'suggestion': 'case 0', 'reason': 'merit',
-                 'files': ['src/mod0.py'], 'proposed_task_title': 'Fix 0'},
-            ],
-            'skipped': [
-                {'index': i, 'suggestion': f'case {i}', 'reason': 'noise'}
-                for i in range(1, 12)
-            ],
-            'proposed_task_groups': [
-                {'title': 'Fix case 0', 'description': 'Fix it',
-                 'accepted_indices': [0]},
-            ],
-        }
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry',
-            side_effect=_invoke_writing_verdict(steward, triage_output),
-        ):
-            result = await steward._pre_triage_suggestions(esc)
-
-        # Detail is replaced with pre-triaged markdown
-        assert '## Pre-Triaged Results' in result.detail
-        assert 'Fix case 0' in result.detail
-        # Original suggestions are embedded as reference
-        assert 'Original Suggestions' in result.detail
-
-    @pytest.mark.asyncio
-    async def test_pre_triage_malformed_item_falls_back(self, make_steward):
-        """A malformed per-item shape (a proposed_task_groups entry missing
-        'title') must degrade to the original escalation unchanged, not
-        raise KeyError out of format_pretriaged_detail's unguarded
-        g["title"] indexing (steward.py:766, outside the try/except).
-        """
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        esc = _make_escalation(detail=json.dumps(suggestions))
-
-        malformed_triage_output = {
-            'accepted': [
-                {'index': 0, 'suggestion': 'case 0', 'reason': 'merit',
-                 'files': ['src/mod0.py'], 'proposed_task_title': 'Fix 0'},
-            ],
-            'skipped': [],
-            'proposed_task_groups': [
-                # Missing 'title' — malformed per-item shape.
-                {'description': 'Fix it', 'accepted_indices': [0]},
-            ],
-        }
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry',
-            side_effect=_invoke_writing_verdict(steward, malformed_triage_output),
-        ):
-            result = await steward._pre_triage_suggestions(esc)
-
-        # Must fall back to the ORIGINAL escalation, not raise or return a
-        # broken pre-triaged detail.
-        assert result.detail == esc.detail
-        assert result.summary == esc.summary
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        'triage_output',
-        [
-            {
-                'accepted': [
-                    {'index': 0, 'suggestion': 'case 0', 'reason': 'merit',
-                     'files': 5, 'proposed_task_title': 'Fix 0'},
-                ],
-                'skipped': [],
-                'proposed_task_groups': [
-                    {'title': 'Fix 0', 'description': 'Fix it',
-                     'accepted_indices': [0]},
-                ],
-            },
-            {
-                'accepted': [
-                    {'index': 0, 'suggestion': 'case 0', 'reason': 'merit',
-                     'files': ['src/mod0.py'], 'proposed_task_title': 'Fix 0'},
-                ],
-                'skipped': [],
-                'proposed_task_groups': [
-                    {'title': 'Fix 0', 'description': 'Fix it',
-                     'accepted_indices': ['0']},
-                ],
-            },
-        ],
-        ids=['accepted-files-non-list', 'group-accepted-indices-non-int-element'],
-    )
-    async def test_pre_triage_wrong_value_type_falls_back(self, triage_output, make_steward):
-        """A well-shaped-but-mistyped verdict (all required keys present, but
-        `files` or `accepted_indices` has the wrong value type) must degrade
-        to the original escalation unchanged, not raise TypeError out of
-        format_pretriaged_detail's extend(int) / `0 <= '0'` comparison
-        (steward.py:766, outside the try/except).
-        """
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        esc = _make_escalation(detail=json.dumps(suggestions))
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry',
-            side_effect=_invoke_writing_verdict(steward, triage_output),
-        ):
-            result = await steward._pre_triage_suggestions(esc)
-
-        # Must fall back to the ORIGINAL escalation, not raise or return a
-        # broken pre-triaged detail.
-        assert result.detail == esc.detail
-        assert result.summary == esc.summary
-
-
-# ---------------------------------------------------------------------------
-# Pre-triage cap handling
-# ---------------------------------------------------------------------------
-
-
-class TestPreTriageCapHandling:
-    @pytest.mark.asyncio
-    async def test_pre_triage_returns_original_escalation_on_cap(
-        self, caplog, make_steward
-    ):
-        """_pre_triage_suggestions must return the original escalation unchanged on cap.
-
-        Before step-8 impl: AllAccountsCappedException propagates out of
-        _pre_triage_suggestions, crashing the steward.
-        After step-8 impl: exception is caught, original escalation returned.
-        """
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        escalation = _make_escalation(detail=json.dumps(suggestions))
-
-        cap_exc = AllAccountsCappedException(
-            retries=2, elapsed_secs=30.0, label='Steward for task 42 [pre-triage]'
-        )
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry',
-            AsyncMock(side_effect=cap_exc),
-        ), caplog.at_level(logging.WARNING, logger='orchestrator.steward'):
-            result = await steward._pre_triage_suggestions(escalation)
-
-        # Must return the original escalation (identity check)
-        assert result is escalation, (
-            'Expected original escalation object to be returned unchanged'
-        )
-
-        # Must emit a warning containing 'all accounts capped'
-        warning_texts = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any(
-            'all accounts capped' in t.lower() for t in warning_texts
-        ), f'Expected warning with "all accounts capped", got: {warning_texts}'
 
 
 # ---------------------------------------------------------------------------

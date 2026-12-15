@@ -83,8 +83,8 @@ throwaway-graph rehearsal, not this task -- see ε's module docstring and PRD
 decision 5. Foreign non-``:Entity`` nodes (Episodic, Community, ...) are
 classified ``EPISODIC_SKIP`` -- listed in the manifest for visibility but
 NEVER dispatched to an ``:Entity``-scoped primitive (ε's
-``move_entity_across_graphs`` / ``merge_foreign_duplicate`` and this script's
-own ``rekey_node_in_place`` all require an ``:Entity`` match) -- their live
+``move_entity_across_graphs`` / ``merge_foreign_duplicate`` and
+``rekey_node_in_place`` all require an ``:Entity`` match) -- their live
 relocation remains η's concern.
 
 Usage
@@ -105,10 +105,9 @@ import contextlib
 import json
 import logging
 import sys
-import types
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.maintenance.cross_graph_move import (
@@ -116,8 +115,12 @@ from fused_memory.maintenance.cross_graph_move import (
     create_moved_node,
     delete_source_node,
     recreate_subgraph_relationships,
+    rekey_node_in_place,
 )
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.backends.graphiti_client import GraphitiBackend
 
 logger = logging.getLogger('migrate_cross_graph_leak')
 
@@ -144,16 +147,16 @@ UNRESOLVED: str = 'UNRESOLVED'
 # already physically lives in its home graph and only its group_id property
 # is a variant spelling (e.g. 'know-live' aliasing to the 'know_live' graph
 # it's already in). This is an in-place re-key, never a cross-graph MOVE/
-# MERGE -- see classify_node and rekey_node_in_place.
+# MERGE -- see classify_node and cross_graph_move.rekey_node_in_place.
 REKEY: str = 'REKEY'
 # A foreign node whose labels do NOT positively confirm :Entity (Episodic,
 # Community, or no labels at all). The epsilon primitives
-# (move_entity_across_graphs / merge_foreign_duplicate) and this script's own
-# rekey_node_in_place all MATCH (n:Entity {uuid}) -- dispatching a non-Entity
-# node to one would either raise NodeNotFoundError (aborting the whole apply)
-# or silently no-op (surfacing only as a post-verify count mismatch). Such a
-# node is listed in the manifest for visibility but never actioned here; see
-# classify_node.
+# (move_entity_across_graphs / merge_foreign_duplicate) and
+# cross_graph_move.rekey_node_in_place all MATCH (n:Entity {uuid}) --
+# dispatching a non-Entity node to one would either raise NodeNotFoundError
+# (aborting the whole apply) or silently no-op (surfacing only as a
+# post-verify count mismatch). Such a node is listed in the manifest for
+# visibility but never actioned here; see classify_node.
 EPISODIC_SKIP: str = 'EPISODIC_SKIP'
 
 DEFAULT_PAGE_SIZE: int = 1000
@@ -254,7 +257,7 @@ def build_manifest(
 # ---------------------------------------------------------------------------
 
 async def census_foreign_nodes(
-    graphiti: Any,
+    graphiti: GraphitiBackend,
     graph_key: str,
     *,
     page_size: int = DEFAULT_PAGE_SIZE,
@@ -352,7 +355,7 @@ async def count_node_edges_episodes(graph: GraphHandle, uuid: str) -> dict:
 
 
 async def classify_node(
-    graphiti: Any,
+    graphiti: GraphitiBackend,
     node: dict,
     populated_graphs: set[str] | list[str] | frozenset[str],
     *,
@@ -377,8 +380,9 @@ async def classify_node(
       would find the node ITSELF (present=True), misclassifying it as MERGE
       and sending it through merge_foreign_duplicate(wrong==home), which
       DETACH DELETEs the node's only copy (see the REKEY constant and
-      rekey_node_in_place). disposition_for is not consulted for this case:
-      the target==source decision is made here, not there.
+      cross_graph_move.rekey_node_in_place). disposition_for is not
+      consulted for this case: the target==source decision is made here,
+      not there.
     - Resolved target DIFFERS from source_graph: a presence probe against
       the target feeds disposition_for's MOVE/MERGE split, as before.
 
@@ -413,43 +417,6 @@ async def classify_node(
         'edge_count': counts['edges'],
         'episode_count': counts['episodes'],
     }
-
-
-# ---------------------------------------------------------------------------
-# Graphiti: in-place mutation (REKEY only)
-# ---------------------------------------------------------------------------
-
-async def rekey_node_in_place(graph: GraphHandle, uuid: str, new_group_id: str) -> None:
-    """In-place group_id re-key for a REKEY-dispositioned node.
-
-    Unlike MOVE (``move_entity_across_graphs``) and MERGE
-    (``merge_foreign_duplicate``), a REKEY node already physically lives in
-    its home graph -- only its ``group_id`` property is a variant spelling.
-    This rewrites ``group_id`` via ``SET``, uniformly across the node and
-    its incident RELATES_TO edges and Episodic MENTIONS links (mirroring
-    ``move_entity_across_graphs``' uniform ``new_group_id`` treatment across
-    a moved subgraph) -- and ONLY via ``SET``. It never issues ``CREATE`` or
-    ``DETACH DELETE``, so there is no crash window in which the node's only
-    copy could be lost (the data-loss trap this whole REKEY path exists to
-    avoid -- see the REKEY constant and classify_node).
-    """
-    await graph.query(
-        'MATCH (n:Entity {uuid: $uuid}) SET n.group_id = $gid',
-        {'uuid': uuid, 'gid': new_group_id},
-        op='rekey_node_in_place',
-    )
-    await graph.query(
-        'MATCH (n:Entity {uuid: $uuid})-[e:RELATES_TO]-(m:Entity) '
-        'SET e.group_id = $gid',
-        {'uuid': uuid, 'gid': new_group_id},
-        op='rekey_node_in_place',
-    )
-    await graph.query(
-        'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
-        'SET e.group_id = $gid',
-        {'uuid': uuid, 'gid': new_group_id},
-        op='rekey_node_in_place',
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +456,7 @@ def missing_required_node_keys(node: dict) -> list[str]:
     return [key for key in _REQUIRED_NODE_KEYS if key not in node]
 
 
-async def run(args: Any, memory_service: Any) -> dict:
+async def run(args: Any, graphiti: GraphitiBackend) -> dict:
     """Census -> classify -> manifest (dry-run), or apply a reviewed manifest.
 
     Dry-run (default, ``args.apply`` False): enumerates every populated
@@ -503,9 +470,9 @@ async def run(args: Any, memory_service: Any) -> dict:
     manifest file (``args.manifest``) -- it refuses (non-zero ``exit_code``,
     zero mutations, no census recompute) if none is given, rather than
     silently falling back to a freshly recomputed census.
-    """
-    graphiti = memory_service.graphiti
 
+    *graphiti* is the GraphitiBackend :func:`open_graphiti` yields.
+    """
     if not args.apply:
         populated = set(await graphiti.list_graphs())
         census_counts: dict[str, int] = {}
@@ -636,10 +603,11 @@ async def run(args: Any, memory_service: Any) -> dict:
             # an in-place group_id SET, never a create/delete, so it carries
             # none of the barrier-ordering constraints the MOVE/MERGE phases
             # below exist for. Applied immediately; isolated in its own
-            # try/except so one bad REKEY node cannot abort the batch.
+            # try/except so one bad REKEY node, or a busy graph
+            # (IdentityLockBusy names the holder), cannot abort the batch.
             try:
                 await rekey_node_in_place(
-                    graphiti.graph_access.graph(node['source_graph']), uuid, node['target_graph'],
+                    graphiti, uuid, node['source_graph'], node['target_graph'],
                 )
             except Exception as exc:
                 apply_results.append({
@@ -793,7 +761,10 @@ async def run(args: Any, memory_service: Any) -> dict:
             })
             continue
         try:
-            await delete_source_node(graphiti, uuid, spec['source_graph'])
+            await delete_source_node(
+                graphiti, uuid, spec['source_graph'],
+                relationships_seen=edge_result.seen_relationships(uuid),
+            )
         except Exception as exc:
             apply_results.append({
                 'uuid': uuid, 'disposition': MOVE, 'applied': False, 'blocked': True,
@@ -824,7 +795,10 @@ async def run(args: Any, memory_service: Any) -> dict:
             })
             continue
         try:
-            await delete_source_node(graphiti, uuid, spec['source_graph'])
+            await delete_source_node(
+                graphiti, uuid, spec['source_graph'],
+                relationships_seen=edge_result.seen_relationships(uuid),
+            )
         except Exception as exc:
             apply_results.append({
                 'uuid': uuid, 'disposition': MERGE, 'applied': False, 'blocked': True,
@@ -905,11 +879,13 @@ async def run(args: Any, memory_service: Any) -> dict:
     # informational -- deliberately NOT folded into exit_code, since a null
     # embedding is valid data, not a failure requiring human review.
     report['embedding_omitted'] = edge_result.embedding_omitted
-    # merge_mentions_dropped / _uuids (task 4183): the MERGE fold recreates
-    # RELATES_TO edges only, so an Episodic MENTIONS link pointing at a
-    # merged-away wrong copy is destroyed by that node's Phase-C DETACH
-    # DELETE. This link count plus the distinct mentioning-episode uuids
-    # convert that previously-silent loss into a reviewable report line.
+    # merge_mentions_dropped / _uuids (task 4183): the MERGE fold carries an
+    # Episodic MENTIONS link onto the home copy only when its episode is
+    # already in home, so a link whose episode stayed elsewhere (this script
+    # never relocates episodes: they are EPISODIC_SKIP) is destroyed by the
+    # wrong copy's Phase-C DETACH DELETE. This link count plus the distinct
+    # mentioning-episode uuids convert that previously-silent loss into a
+    # reviewable report line.
     # Read it as MENTIONS LINKS AT RISK IF PHASE C PROCEEDS -- an upper
     # bound, not a confirmed loss. The census is taken in Phase B and cannot
     # see the two paths above that withhold a source deletion: on
@@ -953,8 +929,8 @@ async def run(args: Any, memory_service: Any) -> dict:
 # ---------------------------------------------------------------------------
 
 @contextlib.asynccontextmanager
-async def open_memory_service(args: Any, config: Any) -> AsyncIterator[Any]:
-    """Open the backend/service run() drives, branching on args.apply, and close it on exit.
+async def open_graphiti(args: Any, config: Any) -> AsyncIterator[GraphitiBackend]:
+    """Open the GraphitiBackend run() drives, branching on args.apply, and close it on exit.
 
     Dry-run (``args.apply`` False): the census/classify path only ever
     READS (``list_graphs``, ``ro_query``) -- it never needs a full
@@ -964,29 +940,27 @@ async def open_memory_service(args: Any, config: Any) -> AsyncIterator[Any]:
     ``skip_maintenance=True`` so the default
     ``python migrate_cross_graph_leak.py > manifest.json`` invocation no
     longer mutates on startup or contends with a running service's own
-    maintenance sweep. Yielded as a tiny namespace exposing ``.graphiti``
-    (the backend itself), the one attribute ``run()`` reads from a full
-    ``MemoryService``; the backend is closed when the block exits, and after
-    a failed ``initialize`` too.
+    maintenance sweep. The backend is yielded, and closed when the block
+    exits, and after a failed ``initialize`` too.
 
     Apply (``args.apply`` True): ``--apply`` legitimately mutates, so the
-    full ``MemoryService`` is opened, unskipped, by ``maintenance_service``,
-    which also closes it.
+    full ``MemoryService`` is opened, unskipped, by ``maintenance_stores``,
+    which also closes it; the graph backend it was built over is yielded.
     """
     from fused_memory.backends.graphiti_client import GraphitiBackend
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import maintenance_stores
 
     if not args.apply:
         backend = GraphitiBackend(config)
         try:
             await backend.initialize(skip_maintenance=True)
-            yield types.SimpleNamespace(graphiti=backend)
+            yield backend
         finally:
             await backend.close()
         return
 
-    async with maintenance_service(config=config) as (_, memory):
-        yield memory
+    async with maintenance_stores(config=config) as stores:
+        yield stores.graphiti
 
 
 # ---------------------------------------------------------------------------
@@ -1024,7 +998,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    """Parse CLI args, build a live MemoryService, and run the census/apply."""
+    """Parse CLI args, open the live graph backend, and run the census/apply."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(name)s %(levelname)s %(message)s',
@@ -1039,8 +1013,8 @@ def main() -> int:
         from fused_memory.config.schema import FusedMemoryConfig
 
         config = FusedMemoryConfig()
-        async with open_memory_service(args, config) as built:
-            return await run(args, built)
+        async with open_graphiti(args, config) as graphiti:
+            return await run(args, graphiti)
 
     report = asyncio.run(_run_live())
     print(json.dumps(report, indent=2, default=str))

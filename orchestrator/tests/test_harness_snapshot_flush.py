@@ -12,9 +12,10 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _dry_run_harness import dry_run_harness
 from shared.project_layout import runs_db, scheduler_state_json
 from shared.scheduler_state import (
     CheckedSchedulerState,
@@ -27,6 +28,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.pause_policy import PauseClass
 from orchestrator.run_store import RunStore
+
+pytestmark = pytest.mark.medium
 
 _COST_REASON = 'cost_ceiling_orch_exceeded'
 _PRIOR_PAUSE_AT = '2026-11-20T03:11:09+00:00'
@@ -179,37 +182,7 @@ class TestRunFlushOrder:
     ) -> None:
         mock_orch_config.fused_memory.project_id = 'test'
         _seed_pause(tmp_path, 'test')
-
-        with patch('orchestrator.harness.McpLifecycle') as mock_mcp_cls, \
-             patch('orchestrator.harness.Scheduler'), \
-             patch('orchestrator.harness.BriefingAssembler'):
-            h = Harness(mock_orch_config)
-
-        mock_mcp = mock_mcp_cls.return_value
-        mock_mcp.start = AsyncMock()
-        mock_mcp.stop = AsyncMock()
-
-        h.git_ops = MagicMock()
-        h.git_ops.has_dirty_working_tree = AsyncMock(return_value=None)
-        h.git_ops.worktree_base = tmp_path / '.worktrees'
-
-        stubs: tuple[tuple[str, object], ...] = (
-            ('_start_escalation_server', AsyncMock()),
-            ('_start_merge_worker', AsyncMock()),
-            ('_dismiss_stale_escalations', AsyncMock()),
-            ('_tag_task_modules', AsyncMock()),
-            ('_recover_crashed_tasks', AsyncMock()),
-            ('_reconcile_lane_checkouts', AsyncMock()),
-            ('_reconcile_stranded_in_progress', AsyncMock()),
-            ('_tag_prd_metadata', AsyncMock()),
-        )
-        for name, stub in stubs:
-            monkeypatch.setattr(h, name, stub)
-
-        h.scheduler = MagicMock()
-        h.scheduler.get_tasks = AsyncMock(return_value=[])
-        h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
-        h.scheduler.set_task_status = AsyncMock()
+        h = dry_run_harness(mock_orch_config, tmp_path, monkeypatch)
 
         order: list[str] = []
         h.scheduler.pause = MagicMock(side_effect=lambda *_a, **_k: order.append('pause'))

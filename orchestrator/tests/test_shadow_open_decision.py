@@ -1,4 +1,7 @@
-"""The pure open policy of the shadow coordinator (plans/live-shadow-eval-prd.md C2).
+"""The pure open policy, ``shadow_open_policy.py`` (plans/live-shadow-eval-prd.md C2).
+
+Which phase moves open which shadow shapes, which candidate roles a shape
+admits, and whether one cell opens.
 
 Sampling is a pure function of (task_id, candidate, shape, stratum, seed, rate),
 so both projects' coordinators cut identically (PRD decision 8); the gate walk
@@ -13,10 +16,11 @@ import random
 import pytest
 from shared.psi import PsiSample
 
-from orchestrator.config import PsiAdmissionConfig
+from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
 from orchestrator.event_store import ShadowSkipReason
-from orchestrator.shadow_eval import (
+from orchestrator.shadow_open_policy import (
     HostVerdict,
     OpenDecision,
     OpenInputs,
@@ -24,9 +28,12 @@ from orchestrator.shadow_eval import (
     candidate_has_credentials,
     cost_basis_of,
     decide_open,
+    enabled_shapes_opened,
     host_verdict,
+    phase_edges,
     sample_point,
     sampled_in,
+    shape_admits,
     shapes_triggered_by,
 )
 from orchestrator.shadow_types import CostBasis, ShadowShape
@@ -34,6 +41,7 @@ from orchestrator.workflow_types import WorkflowState
 
 _STRATUM = ('df', 'feature', 'full')
 _R = ShadowSkipReason
+_W = WorkflowState
 
 
 def _open_inputs(**overrides) -> OpenInputs:
@@ -232,6 +240,54 @@ class TestGatePrecedence:
         assert decide_open(_open_inputs(spent_usd=49.99)).open is True
 
 
+def _consequence_sampled_out_task() -> str:
+    """A task whose consequence-shape point lies above 0.5 at seed 0."""
+    return next(
+        str(task)
+        for task in range(1000)
+        if sample_point(
+            str(task), 'glm-5.3-endpoint', ShadowShape.ARCHITECT_CONSEQUENCE, _STRATUM, 0,
+        ) >= 0.5
+    )
+
+
+def _consequence_inputs(**overrides) -> OpenInputs:
+    return _open_inputs(**{
+        'task_id': _consequence_sampled_out_task(),
+        'shape': ShadowShape.ARCHITECT_CONSEQUENCE,
+        'enabled_shapes': frozenset({ShadowShape.ARCHITECT_CONSEQUENCE}),
+        'sample_rate': 0.5,
+        **overrides,
+    })
+
+
+# Every gate but sampling, each failed alone, as a consequence leg-2 cell meets it.
+_CHILD_GATE_FAILURES = [
+    (reason, failure) for reason, failure in _GATE_FAILURES
+    if reason is not _R.SAMPLED_OUT and 'shape' not in failure
+]
+
+
+class TestConsequenceLegInheritsSampling:
+    def test_a_parentless_cell_outside_the_rate_is_sampled_out(self):
+        assert decide_open(_consequence_inputs()).reason is _R.SAMPLED_OUT
+
+    def test_a_child_cell_was_sampled_with_its_parent(self):
+        decision = decide_open(_consequence_inputs(parent_cell_id='leg-one'))
+
+        assert decision == OpenDecision(open=True, reason=None, host=HostVerdict.CLEAR)
+
+    @pytest.mark.parametrize(
+        'reason,failure',
+        _CHILD_GATE_FAILURES,
+        ids=[f'{reason.value}-{i}' for i, (reason, _) in enumerate(_CHILD_GATE_FAILURES)],
+    )
+    def test_every_other_gate_still_refuses_a_child_cell(self, reason, failure):
+        decision = decide_open(_consequence_inputs(parent_cell_id='leg-one', **failure))
+
+        assert decision.reason is reason
+
+
 class TestShapeTriggers:
     def test_architect_is_enabled_by_the_consequence_shape_alone(self):
         decision = decide_open(
@@ -382,3 +438,82 @@ class TestCandidateFacts:
         config = get_config_by_name(name)
         assert config is not None
         assert cost_basis_of(config) is CostBasis.METERED
+
+
+class TestPhaseEdges:
+    def test_re_entering_planning_starts_it_again_and_ends_nothing(self):
+        assert phase_edges(_W.PLAN, _W.PLAN) == ((_W.PLAN, True),)
+
+    def test_moving_on_to_work_ends_planning_and_enters_execute(self):
+        assert phase_edges(_W.PLAN, _W.EXECUTE) == ((_W.PLAN, False), (_W.EXECUTE, True))
+
+    @pytest.mark.parametrize('stop', [_W.BLOCKED, _W.CANCELLED, _W.ESCALATED, _W.DONE])
+    def test_leaving_planning_for_a_stop_is_no_completion(self, stop):
+        assert phase_edges(_W.PLAN, stop) == ((stop, True),)
+
+    @pytest.mark.parametrize('settled', [_W.DONE, _W.BLOCKED])
+    @pytest.mark.parametrize('new', [_W.PLAN, _W.EXECUTE, _W.MERGE])
+    def test_a_move_out_of_done_or_blocked_exits_nothing(self, settled, new):
+        assert phase_edges(settled, new) == ((new, True),)
+
+
+_ADMITTED_ROLES = {
+    ShadowShape.IMPLEMENTER: {RoleUnderTest.IMPLEMENTER},
+    ShadowShape.ARCHITECT: {RoleUnderTest.ARCHITECT},
+    ShadowShape.ARCHITECT_CONSEQUENCE: {RoleUnderTest.ARCHITECT},
+    ShadowShape.END_TO_END: {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT},
+    ShadowShape.STEWARD: {RoleUnderTest.STEWARD},
+}
+
+
+_CANDIDATE_ROLES = sorted(CANDIDATE_ROLES, key=lambda role: role.value)
+
+
+@pytest.mark.parametrize('shape', list(ShadowShape), ids=[shape.value for shape in ShadowShape])
+@pytest.mark.parametrize('role', _CANDIDATE_ROLES, ids=[role.value for role in _CANDIDATE_ROLES])
+def test_every_shape_admits_exactly_its_candidate_roles(shape: ShadowShape, role: RoleUnderTest):
+    assert shape_admits(shape, role) is (role in _ADMITTED_ROLES[shape])
+
+
+_EVERY_EDGE = [(phase, entering) for phase in WorkflowState for entering in (True, False)]
+
+
+class TestEnabledShapesOpened:
+    """The enabled shapes a phase edge opens under one config: the notify door's gate."""
+
+    @pytest.mark.parametrize(('phase', 'entering'), _EVERY_EDGE)
+    def test_nothing_opens_while_shadow_eval_is_off(self, phase, entering):
+        config = ShadowEvalConfig(enabled=False, shapes=list(ShadowShape), candidates=['glm-5.3-endpoint'])
+
+        assert enabled_shapes_opened(config, phase, entering) == ()
+
+    def test_leaving_planning_opens_the_listed_implementer_shape_and_entering_it_does_not(self):
+        config = ShadowEvalConfig(enabled=True, shapes=[ShadowShape.IMPLEMENTER])
+
+        assert enabled_shapes_opened(config, WorkflowState.PLAN, False) == (ShadowShape.IMPLEMENTER,)
+        assert enabled_shapes_opened(config, WorkflowState.PLAN, True) == ()
+
+    def test_the_consequence_shape_enables_its_architect_leg(self):
+        config = ShadowEvalConfig(enabled=True, shapes=[ShadowShape.ARCHITECT_CONSEQUENCE])
+
+        assert enabled_shapes_opened(config, WorkflowState.PLAN, True) == (ShadowShape.ARCHITECT,)
+
+    @pytest.mark.parametrize('end_to_end_candidates', [[], ['glm-5.3-endpoint']], ids=['none', 'one'])
+    def test_the_end_to_end_shape_opens_whatever_candidates_it_lists(self, end_to_end_candidates):
+        config = ShadowEvalConfig(
+            enabled=True,
+            shapes=[ShadowShape.END_TO_END],
+            candidates=['glm-5.3-endpoint'],
+            end_to_end_candidates=end_to_end_candidates,
+        )
+
+        assert enabled_shapes_opened(config, WorkflowState.PLAN, True) == (ShadowShape.END_TO_END,)
+
+    @pytest.mark.parametrize(('phase', 'entering'), _EVERY_EDGE)
+    def test_the_shapes_come_in_shadow_shape_order(self, phase, entering):
+        config = ShadowEvalConfig(enabled=True, shapes=list(reversed(ShadowShape)))
+
+        opened = enabled_shapes_opened(config, phase, entering)
+
+        assert list(opened) == [shape for shape in ShadowShape if shape in opened]
+        assert set(opened) <= set(shapes_triggered_by(phase, entering))

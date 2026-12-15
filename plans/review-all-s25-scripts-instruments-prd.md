@@ -270,10 +270,9 @@ them from being host-local.
 
 **No row.** `CONFIG_PATH`, `PROJECT_ROOT` and `TASKMASTER_DIR` are rendered from `__REPO_ROOT__`,
 so preserving them would pin the server at the old checkout, the `DASHBOARD_PROJECT_ROOT` hazard
-again. `FUSED_MEMORY_PREDONE_HOOK_REIFY` looks host-local because it carries a literal host path,
-but it is committed verbatim with no sentinel, so a re-render reproduces it byte for byte.
-Preserving it would pin a possibly stale hook path over the committed one. The default policy is
-right for all four.
+again. A project's pre-done hook is not in the template at all: it lives in a drop-in the project
+installs (task 13021), so neither the renderer nor this table sees it. The default policy is right
+for all three.
 
 **The impossible rows.** `EnvPolicy.__post_init__` rejects them, so a module declaring one fails at
 import.

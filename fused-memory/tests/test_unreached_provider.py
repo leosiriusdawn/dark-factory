@@ -24,7 +24,7 @@ from fused_memory.server.write_triage import (
     TriageFailOpenCounter,
     triage_write,
 )
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 
 async def _sdk_call(handler: Callable[[httpx.Request], httpx.Response]) -> None:

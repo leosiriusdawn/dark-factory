@@ -50,6 +50,17 @@ from shared.uuid_prefix_guard import (
 
 from escalation import git_authority
 from escalation import sweep as _sweep
+from escalation.abandon_children import (
+    ABANDON_ACTION,
+    AbandonDispositions,
+    Clear,
+    PreflightVerdict,
+    Refused,
+    UnverifiedCause,
+    cascade_task_ids,
+    parse_abandon_dispositions,
+    unverified,
+)
 from escalation.action_effects import effect_for
 from escalation.authority import (
     PROMOTE_ALLOWED,
@@ -70,7 +81,10 @@ from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfa
 from escalation.guard_storm_alarm import GuardStormAlarm, file_storm_once
 from escalation.merge_lane_resolution import (
     InvalidMergeLane,
+    QueueAssignedLane,
+    durable_relane_lane,
     resolve_merge_lane,
+    validate_relane_target,
     validate_requested_lane,
 )
 from escalation.merge_status_answer import (
@@ -95,13 +109,20 @@ from escalation.models import (
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
     EvidenceEntry,
+    MainFixTaskRefusal,
     max_severity,
     note_to_file_class_conflict,
     recut_action_conflict,
 )
 from escalation.note_to_file import file_note_to_file, note_to_file_refusal
 from escalation.pins import classify_pins
-from escalation.policy_gate import identity_resolve_refusal, perform_claim, queue_kind_of
+from escalation.policy_gate import (
+    cascade_candidates,
+    identity_resolve_refusal,
+    perform_claim,
+    queue_kind_of,
+    residue_close_refusal,
+)
 from escalation.project_root_guard import ProjectRootGuard
 from escalation.queue import (
     AmendmentOutcome,
@@ -274,6 +295,33 @@ def _info_only_refusal(members: dict[str, Escalation | None]) -> dict[str, Any]:
         'members': list(usable),
         'unusable': unusable,
         'derived_severity': 'info',
+    }
+
+
+def _claimed_members(
+    queue: EscalationQueue, member_ids: list[str], *, fold_target: str | None,
+) -> dict[str, list[str]]:
+    """Map each of *member_ids* already in a pending L2 other than *fold_target* to those L2s.
+
+    An L1 joins at most one pending L2 (task 3587). Resolution cascades only
+    downward, so a second parent is left pending over dismissed members once
+    the first closes. The fold target is not a co-parent of itself.
+    """
+    claimed: dict[str, list[str]] = {}
+    for member_id, parents in queue.pending_l2_parents(member_ids).items():
+        others = sorted(parent for parent in parents if parent != fold_target)
+        if others:
+            claimed[member_id] = others
+    return claimed
+
+
+def _already_clustered_refusal(claimed: dict[str, list[str]]) -> dict[str, Any]:
+    """The ``members_already_clustered`` refusal: every member already has a pending L2."""
+    return {
+        'status': 'refused',
+        'code': 'members_already_clustered',
+        'claimed': claimed,
+        'next_action': 'amend or fold into the named parent instead',
     }
 
 
@@ -519,6 +567,52 @@ def _granted_files_blocker(harness: Any | None, task_id: str) -> GrantDelivery |
         'GrantDelivery (ignored)', task_id, blocker,
     )
     return None
+
+
+NO_ORCHESTRATOR_TASK_STATUS_EFFECT = 'none_no_orchestrator'
+
+
+def _abandon_preflight(
+    harness: Any | None,
+    rec: Escalation,
+    members: Sequence[Escalation | None],
+    dispositions: AbandonDispositions,
+) -> PreflightVerdict | None:
+    """Ask *harness* whether the abandon's cancels would be refused; None with no orchestrator.
+
+    Centralises the ``cancel_children_blocker`` probe
+    (``orchestrator/src/orchestrator/harness.py::Harness.cancel_children_blocker``) as
+    ``_granted_files_blocker`` does its own. Unlike that diagnostic this one gates the
+    resolve, so it fails closed: a probe that raises or answers something other than a
+    verdict is ``cancel_children_unverified``. Only a harness without the attribute at all
+    (a test stub) proceeds unprobed.
+    """
+    if harness is None:
+        return None
+    probe = getattr(harness, 'cancel_children_blocker', None)
+    if not callable(probe):
+        logger.debug('harness has no cancel_children_blocker; abandon of %s not probed', rec.id)
+        return Clear()
+    task_ids = cascade_task_ids(rec, members)
+    if not task_ids:
+        return Clear()
+    try:
+        verdict = probe(task_ids, dispositions)
+    except Exception as exc:
+        logger.warning('abandon pre-flight for %s failed', rec.id, exc_info=True)
+        return unverified(
+            f'the pre-flight probe raised {exc!r}',
+            cause=UnverifiedCause.RAISED,
+            task_id=rec.task_id,
+        )
+    if isinstance(verdict, Clear | Refused):
+        return verdict
+    logger.warning('abandon pre-flight for %s answered %r, not a verdict', rec.id, verdict)
+    return unverified(
+        f'the pre-flight probe answered {type(verdict).__name__}, not a verdict',
+        cause=UnverifiedCause.NOT_A_VERDICT,
+        task_id=rec.task_id,
+    )
 
 
 def _stamp_grant_delivery(
@@ -1010,6 +1104,7 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'claim_warm_worktree',
     'clear_verify_host_quarantine',
     'declare_pin',
+    'ensure_main_fix_task',
     'escalate_blocker',
     'escalate_info',
     'get_escalation',
@@ -2424,6 +2519,8 @@ def create_server(
         terminate: Any = None,
         ruled_by_human: bool | None = None,
         project_root: str | None = None,
+        children: dict[str, Any] | None = None,
+        superseded_by: list[int] | None = None,
     ) -> dict[str, Any]:
         """Resolve or dismiss an escalation.
 
@@ -2521,6 +2618,30 @@ def create_server(
         returns before the record is resolved, so it DISCARDS a grant and says
         so; a resolve against an already-closed record records nothing.
 
+        ``children`` / ``superseded_by`` (task 8145) qualify ``action='abandon'``
+        only: a ``children`` map keyed by each child's id (or
+        ``<project_id>:<id>`` for an external dependent) with one disposition
+        each, and the task ids replacing the abandoned ones, exactly as
+        ``set_task_status(<id>, 'cancelled', children=..., superseded_by=...)``
+        takes them (plans/cancel-with-children-prd.md §4.12). One flat map
+        covers every task the abandon cancels, the head's and each pending
+        member's. Either on another action, or a malformed map, is refused
+        ``cancel_children_invalid`` with no record change. Before the record is
+        touched, the harness pre-flight reads each cancelled task's live
+        children and refuses, returning the §4.4 payload verbatim plus a
+        ``code`` equal to its ``error``: ``cancel_children_undispositioned`` (a
+        live child the map does not decide), ``cancel_children_unknown`` (a key
+        no cancelled task lists as a live child), ``cancel_children_invalid``
+        (a key or target the abandon itself cancels),
+        ``cancel_children_parent_terminal`` (dispositions on a head task already
+        done or cancelled: use the late path, then ``close_only``) and
+        ``cancel_children_unverified`` (the children could not be read; fails
+        closed). The archived record keeps
+        ``children`` and ``superseded_by``, the audit of what was decided, and
+        the harness cancels from them. With no orchestrator attached an abandon
+        cancels nothing, and the response says so with ``task_status_effect:
+        'none_no_orchestrator'``.
+
         ``resolution_class`` optionally stamps an explicit
         ``'benign'``/``'actionable'`` classification
         (escalation-lifecycle-dashboard-prd.md Contract Seam 1). Validated
@@ -2617,8 +2738,9 @@ def create_server(
         **Gate precedence**, in order: the ``project_root`` guard (a bare
         ``{'error': ...}`` with no ``code`` key, the same shape as the sibling
         tools' refusal) → the argument-validation refusals
-        (``invalid_resolution_class``, ``recut_requires_restart``) → the
-        connection-capability gate
+        (``invalid_resolution_class``, ``recut_requires_restart``, and, after
+        the record is read, ``cancel_children_invalid`` for the shape of
+        ``children`` / ``superseded_by``) → the connection-capability gate
         (``bad_capability_header`` / ``level_forbidden``) → the policy-table
         identity gate (``ruled_by_human_forbidden`` /
         ``resolution_class_required`` / ``policy_state_unreadable`` /
@@ -2627,7 +2749,10 @@ def create_server(
         (``park_on_info``, via ``_park_on_info_refusal``; ``park`` only, on an
         info-severity target, because an info record never pins its task,
         pins.py link 1) → park's early return → the declared-pin gate
-        (``declared_pin_refused``) → the level-2 class refusal
+        (``declared_pin_refused``) → the residue gate
+        (``cancel_children_residue_requires_late_disposition``) → the abandon pre-flight (the
+        ``cancel_children_*`` refusals above; ``abandon`` of a pending record
+        only) → the level-2 class refusal
         (``resolution_class_required``), raised inside ``queue.resolve``. A
         caller failing several gates receives the earliest one's error. None of these gates mutates the record, so the
         ordering is an error-reporting precedence only, not a correctness
@@ -2707,11 +2832,21 @@ def create_server(
         POSITIONALLY (the gate sits after park's early return) so it cannot be
         got wrong by a later edit.
 
-        In the **Gate precedence** ordering this gate runs LAST: after the
+        In the **Gate precedence** ordering this gate runs after the
         capability, Table B and park-on-info gates, so a caller failing several
         gates learns about the capability and legality problems first.  None
         of them mutates the record, so the ordering is an error-reporting
         precedence only.
+
+        **Residue gate** (task 12940).  The auto-watcher and executor identities
+        (``authority.RESIDUE_CLOSE_FORBIDDEN``) are refused any resume, restart,
+        abandon or close_only when the target or any pending cascade member
+        carries a non-empty ``cancel_children``: neither seat can run
+        ``/cancel-with-children <parent> --late``.  Header-less callers and the
+        coordinator are unaffected: ``claim_policy_class`` refuses the executor
+        the same records, so no claim it could never spend holds the coordinator
+        off.  The payload is
+        ``escalation/src/escalation/policy_gate.py::residue_close_refusal``'s.
 
         NOTE: resolve_issue itself writes no task status — this call changes
         only the escalation record. The orchestrator harness applies the
@@ -2783,6 +2918,13 @@ def create_server(
             conflict := note_to_file_class_conflict(rec, resolution_class)
         ):
             return {'error': conflict, 'code': 'invalid_resolution_class'}
+        dispositions = parse_abandon_dispositions(
+            children=children, superseded_by=superseded_by, action=action,
+            head_task_id=rec.task_id,
+            project_id=store_identity.project_id if store_identity is not None else None,
+        )
+        if not isinstance(dispositions, AbandonDispositions):
+            return {**dispositions, 'code': dispositions['error']}
 
         # D7 effective ceiling: an identity mapped in ROLE_LEVEL_ALLOWLIST is
         # AUTHORITATIVE — a present X-Escalation-Levels header may only
@@ -2930,11 +3072,8 @@ def create_server(
         # acknowledge_declared_pins-as-a-list was shaped to prevent.  The target
         # needs the filter for the same reason a member does — queue.get falls
         # back to the ARCHIVE, so `rec` itself may already be closed.
-        candidates = [rec] if rec.status == 'pending' else []
-        for member_id in rec.members:
-            member = queue.get(member_id)
-            if member is not None and member.status == 'pending':
-                candidates.append(member)
+        members = [queue.get(member_id) for member_id in rec.members]
+        candidates = cascade_candidates(rec, members)
         blocked = blocking_pin_declarations(
             candidates, acknowledged=acknowledge_declared_pins or (),
         )
@@ -2952,6 +3091,20 @@ def create_server(
                 ],
             }
 
+        # After park's early return and before queue.resolve for the declared-pin gate's
+        # reasons; `candidates` carries the pending members the cascade would close.
+        if (refusal := residue_close_refusal(identity, candidates)) is not None:
+            return refusal
+
+        # ABANDON PRE-FLIGHT (plans/cancel-with-children-prd.md §4.12 step 2): after
+        # the declared-pin gate and before queue.resolve, for the declared-pin gate's
+        # reason: the head is archived before its members cascade, so a refusal
+        # here is the last point at which nothing has been written.
+        if action == ABANDON_ACTION and rec.status == 'pending':
+            preflight = _abandon_preflight(harness, rec, members, dispositions)
+            if isinstance(preflight, Refused):
+                return {**preflight.payload, 'code': preflight.payload['error']}
+
         dismiss = action in _DISMISS_ACTIONS
         resolve_outcome = blank_resolve_outcome()
         try:
@@ -2964,6 +3117,8 @@ def create_server(
                 recut=recut,
                 outcome=resolve_outcome,
                 ruled_by_human=ruled_by_human,
+                children=dispositions.children_json(),
+                superseded_by=dispositions.superseded_by_json(),
             )
         except ResolutionClassRequired as exc:
             return {'error': str(exc), 'code': exc.code}
@@ -3017,6 +3172,8 @@ def create_server(
             workflow_disposition=effect.workflow_disposition,
             applied=resolve_outcome['applied'],
         )
+        if action == ABANDON_ACTION and harness is None:
+            payload['task_status_effect'] = NO_ORCHESTRATOR_TASK_STATUS_EFFECT
         return _attach_related_pending(payload, esc)
 
     @mcp.tool()
@@ -3416,6 +3573,11 @@ def create_server(
         uncommitted changes.  A record on the executor's deny list gets
         ``level_forbidden``.  A claim expires ``authority.CLAIM_TTL`` after
         ``claimed_at``.  ``stamp_triage`` stays ungated.
+
+        A record that is, or whose L2 cascade reaches, a pending cancel-children
+        residue record is refused with
+        ``cancel_children_residue_requires_late_disposition``, as
+        ``resolve_issue`` refuses its close (task 12940).
         """
         return perform_claim(
             queue,
@@ -3696,6 +3858,16 @@ def create_server(
         refusal (see *severity*) is judged BEFORE this fold, so an all-info
         cluster is never folded into an already-pending L2 either.
 
+        **An L1 joins at most one pending L2** (task 3587).  A member id that
+        another pending L2 already lists is filtered out of both the create and
+        the fold, and every judgement below — eval lane, severity, info-only,
+        sentinel identity — runs over the JOINING members only.  The fold
+        target itself is not a co-parent, so a re-promote under its own root
+        cause still folds.  Why: resolution cascades only downward, so when one
+        of two parents closes, the other is left pending over dismissed members
+        (esc-3713-9 in esc-3713-10 and esc-3713-12).  The parent index is
+        ``escalation/src/escalation/queue.py::index_pending_l2_parents``.
+
         **Members stay at L1**: the member L1 escalations are referenced but
         NOT promoted; they remain pending at L1 until the L2 is resolved.
 
@@ -3857,6 +4029,17 @@ def create_server(
         omitted the argument is how the inherited value becomes visible — and
         on the update path is the post-floor value, not the argument.
 
+        Both shapes gain ``'already_clustered': {<member>: [<sorted pending
+        L2 ids>]}`` when, and only when, a member was filtered out because
+        another pending L2 already lists it; otherwise they are unchanged.
+
+        Already-clustered refusal (every member already belongs to another
+        pending L2; nothing is minted and nothing is folded)::
+
+            {'status': 'refused', 'code': 'members_already_clustered',
+             'claimed': {<member>: [<sorted pending L2 ids>]},
+             'next_action': 'amend or fold into the named parent instead'}
+
         Info-only refusal (an omitted *severity* whose members derive
         ``'info'``; nothing is minted and nothing is folded)::
 
@@ -3967,20 +4150,43 @@ def create_server(
             # per-member queue.get() can itself trigger a targeted archive rglob
             # via _locate_path, so it is a scan worth hopping rather than a cheap
             # read to leave behind.
+            #
+            # Every judgement below — eval lane, severity, info-only, sentinel
+            # identity — is over the JOINING members only: an id another
+            # pending L2 already holds never joins this one.
             def _read_for_promote():
-                members = _read_members(queue, member_ids)
-                derived = None if severity is not None else _derive_l2_severity(members)
+                existing_id = queue.find_pending_l2_by_root_cause(root_cause)
+                claimed = _claimed_members(queue, member_ids, fold_target=existing_id)
+                members = _read_members(
+                    queue, [mid for mid in member_ids if mid not in claimed],
+                )
+                derived = (
+                    None if severity is not None or not members
+                    else _derive_l2_severity(members)
+                )
                 return (
                     members,
                     derived,
-                    queue.find_pending_l2_by_root_cause(root_cause),
+                    existing_id,
+                    claimed,
                     _sentinel_bound_task_ids(members),
                     _eval_lane_members(members),
                 )
 
             (
-                members, derived, existing_id, required_task_ids, eval_lane_members,
+                members, derived, existing_id, claimed, required_task_ids,
+                eval_lane_members,
             ) = await asyncio.to_thread(_read_for_promote)
+
+            if not members:
+                logger.info(
+                    'promote_to_l2: refused task_id=%r root_cause=%r; every member '
+                    'already belongs to a pending L2: %s',
+                    task_id, root_cause, claimed,
+                )
+                return _already_clustered_refusal(claimed)
+            joining_ids = list(members)
+            filtered = {'already_clustered': claimed} if claimed else {}
 
             if eval_lane_members:
                 logger.warning(
@@ -4042,7 +4248,7 @@ def create_server(
                 }
                 updated = queue.add_members_to_l2(
                     existing_id,
-                    list(dict.fromkeys(member_ids)),
+                    joining_ids,
                     severity_floor=severity_floor,
                     # The framing this promote carried in is APPENDED to the L2's
                     # `amendments` rather than discarded (task 3997, C2).  The
@@ -4082,6 +4288,7 @@ def create_server(
                         # landed instead of having to re-read the record to find out.
                         'amendment_recorded': outcome['recorded'],
                         'amendments': len(updated.amendments),
+                        **filtered,
                     }
                 # Race: the pending L2 was resolved/archived between find and update.
                 # Fall through to the create path so the caller gets a valid result
@@ -4101,11 +4308,11 @@ def create_server(
                 logger.info(
                     'promote_to_l2: refused task_id=%r for sentinel-bound members %s; '
                     'required one of %s',
-                    task_id, member_ids, required,
+                    task_id, joining_ids, required,
                 )
                 return {
                     'error': (
-                        f'every resolvable member of {member_ids} is a sentinel-class '
+                        f'every resolvable member of {joining_ids} is a sentinel-class '
                         f'record, so the L2 must be minted under one of their own task '
                         f'ids {required}, not {task_id!r}: an L2 minted under the real '
                         'task id is read by every veto predicate on that task, so the '
@@ -4116,9 +4323,9 @@ def create_server(
                     'required_task_ids': required,
                 }
 
-            # Create path: build a fresh L2 and submit it.
-            # Deduplicate member_ids via dict.fromkeys so duplicate ids in the input
-            # do not create duplicate entries in the on-disk record.
+            # Create path: build a fresh L2 and submit it.  joining_ids is
+            # already de-duplicated (_read_members keys on dict.fromkeys), so a
+            # duplicate input id never becomes a duplicate on-disk member.
             # Task 3550: unstamped by design — level=2 (pins Link 3 -> QUEUE_HANDOFF
             # regardless of filing identity) and filed by a human/watcher promotion,
             # not by a task-workflow incarnation.
@@ -4132,7 +4339,7 @@ def create_server(
                 summary=summary,
                 detail=evidence,
                 level=2,
-                members=list(dict.fromkeys(member_ids)),
+                members=joining_ids,
                 root_cause=root_cause.strip(),
                 options=list(options),
             )
@@ -4142,6 +4349,7 @@ def create_server(
                 'status': 'created',
                 'members': esc.members,
                 'severity': esc.severity,
+                **filtered,
             }
 
     # --- Merge queue tools ---
@@ -4173,8 +4381,9 @@ def create_server(
         - ``0`` (default): return immediately — dispatched branch returns
           ``status='queued'``; coalesced branch returns ``status='attached'``.
           Shape: ``{status, request_id, snapshot_tip, generation, position,
-          queue_depth, eta_seconds, lane, lane_source, lane_applied}``, where
-          ``position`` is ``int | None`` (see the Queued shape below).
+          queue_depth, eta_seconds, lane, lane_source, lane_assigned_by,
+          lane_applied}``, where ``position`` is ``int | None`` (see the
+          Queued shape below).
         - ``>0``: server-clamped to ``≤_MAX_WAIT_SECS`` (100 s); bounded
           wait via ``asyncio.wait_for(asyncio.shield(future), clamp)``.
           Resolves within clamp → terminal outcome shape.
@@ -4211,7 +4420,11 @@ def create_server(
         **``lane`` > ``metadata.merge_lane`` > ``'normal'``**, and an explicit
         argument wins even when it EQUALS the default — passing
         ``lane='normal'`` deliberately holds a ``metadata.merge_lane='high'``
-        task back to the normal lane.
+        task back to the normal lane.  The third lane, ``'docs'``, only the
+        queue assigns, to a docs-only request at intake
+        (``orchestrator/src/orchestrator/merge_lane/lane_assignment.py``);
+        naming it returns ``{error, code='queue_assigned_lane', hint}`` and
+        enqueues nothing.
 
         Omitting it is not free: honouring ``metadata.merge_lane`` means
         reading the task, which costs one Taskmaster ``get_task`` with an
@@ -4255,17 +4468,11 @@ def create_server(
         it because ``'normal'`` alone cannot distinguish "the task asked for
         normal" from "nothing asked at all" from "the task-store read failed"
         (``'unavailable'``, task 5564).  The rest of the audit trail is
-        elsewhere, and deliberately so: ``get_merge_queue`` already carries
-        ``lane`` per queue item (from the worker snapshot,
-        ``orchestrator/src/orchestrator/merge_queue.py::
-        SpeculativeMergeWorker::snapshot``), while the ``merge_queued`` EVENT
-        does NOT and cannot — ``merge_queue.py`` is frozen by
-        ``orchestrator/tests/test_merge_lane_ratchet.py`` against a
-        line/prose/cognitive baseline that a single added line would break, so
-        extending the event is unavailable at any price this change can pay
-        (task 4888 design decision 4).  The response covers the half
-        ``get_merge_queue`` cannot: which source won, and anything at all
-        about a coalesced submission that never becomes a queue item.
+        elsewhere: ``get_merge_queue`` carries ``lane`` per queue item, and
+        the ``merge_queued`` event carries ``lane``, ``lane_assigned_by`` and
+        ``submitted_lane``.  The response covers the half neither can: which
+        source won, and anything at all about a coalesced submission that
+        never becomes a queue item.
 
         Response shapes:
         - Normal outcome: ``{status, request_id, reason, conflict_details,
@@ -4279,9 +4486,12 @@ def create_server(
           (e.g. ``'mr-a1b2c3d4'``).
         - Queued: ``{status='queued', request_id, snapshot_tip, generation,
           position, queue_depth, eta_seconds, lane, lane_source,
-          lane_applied}``.  Branch was
+          lane_assigned_by, lane_applied}``.  Branch was
           freshly dispatched (or wait_secs timeout expired).  ``lane`` is the
-          resolved merge lane and ``lane_source`` names which input won it —
+          lane the request was queued in; ``lane_assigned_by`` is
+          ``'queue'`` when intake placed it in a queue-assigned lane
+          (``'docs'``), else ``'submitter'``.  ``lane_source`` names which
+          input won the submitter's lane —
           ``'argument'``, ``'task_metadata'``, ``'default'`` (the task was
           read and asked for nothing) or ``'unavailable'`` (the task-store
           read failed, so the lane fell open to ``'normal'`` without finding
@@ -4291,8 +4501,9 @@ def create_server(
           ``None`` means the live merge-worker snapshot was unavailable, so
           render it as "unknown" — NEVER as front-of-queue (task 5368).
         - Attached: ``{status='attached', request_id, snapshot_tip, generation,
-          position, queue_depth, eta_seconds, lane, lane_source, lane_applied,
-          inflight_task_id, source, inflight_request_id, poll_by, pollable}``.
+          position, queue_depth, eta_seconds, lane, lane_source,
+          lane_assigned_by, lane_applied, inflight_task_id, source,
+          inflight_request_id, poll_by, pollable}``.
           Branch is
           already in-flight; request_id is the *existing* entry's id (D8), not
           the submitting call's id.  ``lane``/``lane_source`` describe THIS
@@ -4358,12 +4569,13 @@ def create_server(
           or the worker detected the branch was already merged via merge marker
           (worker-path — also carries request_id and a None commit from
           outcome.merge_sha).  The degeneracy guard REDIRECTS a degenerate
-          branch from the fast path to the worker rather than eliminating it:
-          the worker reaches ``already_merged`` by its own ancestry
-          short-circuit, so this status is still reachable for that shape — but
-          it arrives with ``commit=None`` and a request_id instead of the
-          parked foreign SHA.  All keys are present in both paths; callers
-          can safely read reason/conflict_details/push_status without KeyError.
+          branch from the fast path to the worker, which answers
+          ``status='blocked'`` (its reason names the zero-commit branch) when
+          the task's metadata records its ``branch_base_sha`` (task 4324), and
+          ``already_merged`` with ``commit=None`` only when it could not read
+          the metadata or found no recorded base in it (fail-open).  All keys
+          are present in both paths; callers can safely read
+          reason/conflict_details/push_status without KeyError.
         """
         if merge_queue is None:
             return {'error': 'Merge queue not available — orchestrator not running'}
@@ -4381,6 +4593,15 @@ def create_server(
         # returning its 'not available' answer.
         try:
             validated_lane = validate_requested_lane(lane)
+        except QueueAssignedLane as exc:
+            return {
+                'error': f'merge lane {exc.value!r} is assigned by the queue',
+                'code': 'queue_assigned_lane',
+                'hint': (
+                    f"the queue assigns {exc.value!r} to docs-only requests: submit "
+                    "'normal' or omit the lane"
+                ),
+            }
         except InvalidMergeLane as exc:
             # Same {error, code, hint} envelope as the duplicate_in_verify
             # reject below; callers branch on `code`, never on the prose.  The
@@ -4408,6 +4629,7 @@ def create_server(
         from orchestrator.merge_lane.landing_evidence import (
             branch_is_degenerate,
         )
+        from orchestrator.merge_lane.lane_assignment import lane_assigned_by
 
         # Single git_ops handle reused for both the already_merged fast-path
         # (below) and the coalesce-gate disk-scan (coalesce_or_enqueue call).
@@ -4539,17 +4761,17 @@ def create_server(
             # no enclosing fire-safe wrapper): a probe fault must never break
             # submission.
             #
-            # What declining the fast path actually does.  NOT "the worker
-            # re-detects already-merged, a redundant no-op merge" — the worker
-            # performs no merge at all here.  merge_queue.py:5616 finds
-            # effective_tip (the parked base) an ancestor of main;
-            # _already_merged_is_genuine (:5455) resolves candidate_tip to that
-            # same parked base and returns True at its FIRST ancestry check
-            # (:5515); :5650 returns a terminal MergeOutcome('already_merged')
-            # with merge_sha=None, which the terminal-outcome block below maps
-            # to {'status':'already_merged', 'commit': None, 'request_id': ...}.
-            # A degenerate branch is therefore REDIRECTED to the worker, not
-            # eliminated, and this guard buys exactly three things:
+            # What declining the fast path actually does: it REDIRECTS a
+            # degenerate branch to the merge worker, whose degenerate-branch
+            # guard
+            # (orchestrator/src/orchestrator/merge_lane/worker.py::classify_and_merge,
+            # task 4324) re-reads the task's branch_base_sha at decision time
+            # and answers a terminal 'blocked' whose reason names the
+            # zero-commit branch.  The terminal-outcome block below maps it to
+            # {'status': 'blocked', 'commit': None, 'request_id': ...}.  A
+            # worker that cannot read the metadata, or finds no recorded base
+            # in it, falls open to already_merged, still with commit=None.
+            # Declining here buys:
             #   (i)   the submit-time response can no longer carry the parked
             #         foreign SHA as 'commit', which skills/unblock/SKILL.md
             #         stamps verbatim as done_provenance={"commit": ...} — a
@@ -4558,28 +4780,13 @@ def create_server(
             #   (ii)  the submission becomes an auditable queue record (a
             #         request_id and a merge_queued event) instead of a silent
             #         submit-time short-circuit;
-            #   (iii) on the worker path 'commit' is None, which routes that
-            #         same runbook clause to its exact-subject marker search —
-            #         empty for a genuinely unmerged branch — and thence to a
-            #         {"note": ...} provenance rather than a SHA.
-            # Residual, stated plainly: 'status' is still 'already_merged',
-            # which the runbooks treat as terminal success, so the phantom-done
-            # hole is narrowed, not closed.  Follow-up
-            # tkt_0RSHM98C6F78MW4J0SK3S29YZG; single fix point
-            # merge_queue.py:5515.
+            #   (iii) the final status is the worker's, judged against the
+            #         branch's live tip rather than this probe's.
             #
-            # Why this task does NOT instead gate _already_merged_is_genuine on
-            # branch_is_degenerate: that makes the worker fall THROUGH and
-            # merge.  _classify_branch_presence (merge_queue.py:3939) returns
-            # None because the ref is present, and `git merge --no-ff
-            # <ancestor>` is a no-op ("Already up to date.", rc 0, HEAD
-            # unchanged), so merge_to_main's `git rev-parse HEAD`
-            # (git_ops.py:9306) reads back that unchanged main HEAD and reports
-            # MergeResult(success=True, merge_commit=<unrelated main commit>).
-            # That converts today's already_merged/None into a 'done' carrying
-            # a real-looking foreign SHA — strictly worse — and burns a
-            # head-of-line verify slot on a guaranteed no-op.  Long form lives
-            # in the ticket above.
+            # Where the worker asks, and why, is the worker's own record:
+            # orchestrator/src/orchestrator/merge_lane/worker.py::_degenerate_branch_decision,
+            # pinned by
+            # orchestrator/tests/test_merge_guard_pipeline.py::TestClassifyAndMergeDegenerateBranch.
             _degenerate_verdict: bool | None = None
 
             async def _declined() -> bool:
@@ -4821,7 +5028,9 @@ def create_server(
             evaporate while the response appeared to confirm it — the same
             silent-loss-of-lane-intent defect this parameter exists to
             remove, one level up.  Derived from ``status`` rather than passed,
-            so neither call site can forget it or disagree with it.
+            so neither call site can forget it or disagree with it.  Where it
+            took effect, ``lane`` is ``req.lane`` as intake left it, which may
+            be a lane the queue assigned in place of the submitter's.
             """
             request_id_val = req_id_override if req_id_override is not None else req.request_id
             worker = _get_merge_worker(harness)
@@ -4852,6 +5061,8 @@ def create_server(
                 # the initialiser above; only position needs to be set.
                 position = max(0, queue_depth - 1)
             eta = _registry.eta_seconds(branch) if _registry is not None else None
+            lane_applied = status == 'queued'
+            reported_lane = req.lane if lane_applied else lane_choice.lane
             return {
                 'status': status,
                 'request_id': request_id_val,
@@ -4860,9 +5071,10 @@ def create_server(
                 'position': position,
                 'queue_depth': queue_depth,
                 'eta_seconds': eta,
-                'lane': lane_choice.lane,
+                'lane': reported_lane,
                 'lane_source': lane_choice.source,
-                'lane_applied': status == 'queued',
+                'lane_assigned_by': lane_assigned_by(reported_lane),
+                'lane_applied': lane_applied,
             }
 
         if dispatch.rejected:
@@ -4961,9 +5173,9 @@ def create_server(
         # 'commit' (outcome.merge_sha) is included for shape convergence with the
         # fast-path already_merged response.  It is None for most statuses and for
         # the worker-produced already_merged case (neither the merge-marker path
-        # nor the ancestry short-circuit that a degenerate branch takes returns a
-        # SHA); it is non-None for 'done' and 'done_wip_recovery' where main was
-        # advanced.
+        # nor the worker's ancestry or patch-id short-circuit returns a SHA), and
+        # for the 'blocked' a degenerate branch is answered with (task 4324); it
+        # is non-None for 'done' and 'done_wip_recovery' where main was advanced.
         result: dict[str, Any] = {
             'status': outcome.status,
             'request_id': merge_req.request_id,
@@ -5000,6 +5212,28 @@ def create_server(
                 'reason': 'No orchestrator harness wired in — running in standalone mode',
             }
         return await harness.clear_verify_host_quarantine(host)
+
+    @mcp.tool()
+    async def ensure_main_fix_task(escalation_id: str) -> dict[str, Any]:
+        """Give a confirmed main break its one fix-main task, for the steward.
+
+        Call it once you have confirmed that the escalation's failure is
+        already on bare main.  It adopts the open fix-main task that owns the
+        break (``metadata.main_health_signature``), or files one, through the
+        orchestrator's MainFixTaskFiler.  It answers ``{ensured: true,
+        task_id, filed, signature}``, or ``{ensured: false, reason, detail}``
+        with ``reason`` from ``escalation.models::MainFixTaskRefusal``.
+        """
+        if harness is None:
+            return MainFixTaskRefusal.NO_ORCHESTRATOR.answer(
+                'No orchestrator harness wired in — running in standalone mode',
+            )
+        esc = await asyncio.to_thread(queue.get, escalation_id)
+        if esc is None:
+            return MainFixTaskRefusal.UNKNOWN_ESCALATION.answer(
+                f'No escalation {escalation_id} in this store',
+            )
+        return await harness.ensure_main_fix_task(esc)
 
     @mcp.tool()
     async def release_workflow(
@@ -5556,7 +5790,7 @@ def create_server(
         """
         if raw == 'queued':
             return MergeState.queued
-        if raw in ('merging', 'awaiting_verify', 'verifying'):
+        if raw in ('merging', 'awaiting_host', 'awaiting_verify', 'verifying'):
             return MergeState.verifying
         if raw == 'gate_reverify':
             return MergeState.gate
@@ -5593,6 +5827,7 @@ def create_server(
                 'position': entry.get('position'),
                 'enqueued_at': entry.get('enqueued_at'),
                 'eta_seconds': eta,
+                'lane': entry.get('lane'),
             },
         )
 
@@ -5896,10 +6131,13 @@ def create_server(
              worker delivered an outcome but the _waiters.pop done-callback hasn't run yet):
              {cancelled: False, state: <coarse terminal via map_terminal_state>, reason: ...}.
              Excepted futures (abnormal) map to state='blocked'.
-          4. Waiter present, future pending: cancel the future, then FULLY RETIRE
-             the entry (release the branch slot, reap the in-flight worktree via
-             the C1 primitive, clear the sticky per-task result) BEFORE returning
-             {cancelled: True, state: 'abandoned', reason: None}.
+          4. Waiter present, future pending: cancel the future with an
+             OperatorMergeCancel message, so the durable merge journal drops the
+             request rather than replaying it at the next boot
+             (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart),
+             then FULLY RETIRE the entry (release the branch slot, reap the
+             in-flight worktree via the C1 primitive, clear the sticky per-task
+             result) BEFORE returning {cancelled: True, state: 'abandoned', reason: None}.
 
         RETIREMENT (task ε): on the pending path, after cancelling the future the
         entry is fully retired BEFORE returning via retire_cancelled_merge_request:
@@ -5973,11 +6211,15 @@ def create_server(
         # BEFORE returning: release the branch slot, reap the in-flight worktree
         # via the C1 primitive, and clear the sticky retention result, so an
         # immediate resubmit gets a FRESH entry.  lookup→cancel above stays
-        # await-free (I10); the only awaits are here, after cancel.
-        rec.future.cancel()
+        # await-free (I10; an import is not an await); the only awaits are
+        # here, after cancel.  The cancel carries OperatorMergeCancel, as the
+        # lane's own cancel_request does, so the durable journal drops the
+        # request instead of replaying it at the next boot (task 7494).
         from orchestrator.merge_lane import (
+            OperatorMergeCancel,
             retire_cancelled_merge_request,
         )
+        rec.future.cancel(OperatorMergeCancel(request_id))
         await retire_cancelled_merge_request(
             request_id=request_id,
             branch=rec.branch,
@@ -6003,9 +6245,12 @@ def create_server(
         ``lane`` or the task's ``metadata.merge_lane``.  Editing that metadata
         afterwards moves nothing, so this tool is the lever for an
         already-enqueued request.  ``lane='high'`` gets the request picked
-        ahead of every normal-lane request, and ``lane='normal'`` demotes it.
-        It is non-preemptive: a merge or verify already in progress is never
-        touched.
+        ahead of every other lane, and ``lane='normal'`` demotes it.
+        ``lane='docs'`` returns a request the queue classified docs-only to
+        the docs lane; any other request is refused with ``'not_docs_only'``
+        (``orchestrator/src/orchestrator/merge_lane/worker.py::
+        SpeculativeMergeWorker.relane``).  It is non-preemptive: a merge or verify
+        already in progress is never touched.
 
         Name the request with exactly one of *request_id* (as
         ``get_merge_queue`` lists it) or *task_id*.  A task coalesced into a
@@ -6018,8 +6263,10 @@ def create_server(
         only) on every task the entry carries: the request's own task, or
         every member of a train.  A train's live lane is lost when the train
         dissolves (a restart drain dissolves an unstarted one), but its
-        members re-enqueue at the written lane.  ``metadata_writes`` reports
-        each write.  A ``written: False`` entry means that task will
+        members re-enqueue at the written lane.  A relane into ``'docs'``
+        writes ``'normal'``, since task metadata never names a queue-assigned
+        lane (``escalation/src/escalation/merge_lane_resolution.py::
+        durable_relane_lane``).  ``metadata_writes`` reports each write.  A ``written: False`` entry means that task will
         re-enqueue at its old lane, so set its ``metadata.merge_lane`` by
         hand.
         If you relane a request seconds after it was enqueued, re-read
@@ -6031,6 +6278,7 @@ def create_server(
         (orchestrator/src/orchestrator/merge_lane/types.py::RelaneOutcome).
         ``refusal`` is ``'already_picked'`` once the merger has taken the
         request (``state`` names where it is) and nothing is written.
+        ``'not_docs_only'`` refuses a move into the docs lane.
         ``'not_found'`` can be transient while a request passes between two
         of the lane's containers, so re-read ``get_merge_queue`` before
         concluding it is gone.  Bad input or no merge worker returns
@@ -6040,7 +6288,7 @@ def create_server(
         Operator-only: this tool appears in no agent role's allow-list.
         """
         try:
-            validated_lane = validate_requested_lane(lane)
+            validated_lane = validate_relane_target(lane)
         except InvalidMergeLane as exc:
             valid = ', '.join(repr(v) for v in exc.valid_lanes)
             return {
@@ -6065,7 +6313,9 @@ def create_server(
         if outcome.relaned:
             outcome = replace(
                 outcome,
-                metadata_writes=await _write_merge_lane_metadata(outcome.task_ids, outcome.lane),
+                metadata_writes=await _write_merge_lane_metadata(
+                    outcome.task_ids, durable_relane_lane(outcome.lane),
+                ),
             )
         answer = asdict(outcome)
         if outcome.refusal == 'not_found' and request_id is not None:

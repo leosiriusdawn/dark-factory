@@ -35,11 +35,14 @@ from dashboard.data.escalation_corpus import (
     EscalationCorpus,
     EscalationView,
     Location,
+    MissKind,
     PendingEscalations,
     QueueKind,
     QueueRef,
+    RecordMiss,
     acquire_corpus,
     corpus_queues,
+    live_record,
     measure_corpus,
     pending_escalation_ids,
     pending_level2_by_task,
@@ -399,6 +402,110 @@ class TestPendingEscalationIds:
 
         assert ids is None
 
+
+
+class TestLiveRecord:
+    """One live-queue escalation's full record, looked up in the corpus walk (task 13886).
+
+    The /escalations list serves only root-location records, so the record the
+    sidebar asks for is the one at that queue's root; ids are unique only
+    within a queue.
+    """
+
+    def _heavy(self, esc_id: str) -> dict:
+        return {
+            **_record(esc_id),
+            'detail': 'the whole story',
+            'dedupe_children': ['esc-7-8', 'esc-7-9'],
+            'dedupe_count': 2,
+            'triage_note': 'verified on main',
+        }
+
+    def test_the_root_record_with_that_id_is_the_answer(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, self._heavy('esc-7-1'))
+        _write(queue_dir, _record('esc-7-2'))
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-1')
+
+        assert isinstance(found, Escalation)
+        assert found.to_dict() == Escalation.from_dict(self._heavy('esc-7-1')).to_dict()
+        assert (found.detail, found.dedupe_children, found.triage_note) == (
+            'the whole story', ['esc-7-8', 'esc-7-9'], 'verified on main',
+        )
+
+    def test_an_id_only_in_the_archive_is_a_miss(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-mem0-write-retry-backlog-1'), archived=True)
+        refiled = queue_dir / 'archive' / '2026-09-02'
+        refiled.mkdir(parents=True)
+        (refiled / 'esc-mem0-write-retry-backlog-1.json').write_text(
+            json.dumps(_record('esc-mem0-write-retry-backlog-1', status='resolved')),
+        )
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-mem0-write-retry-backlog-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.ABSENT
+        assert 'live queue' in found.reason
+
+    def test_an_unknown_id_is_a_miss(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-7-1'))
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-99')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.ABSENT
+        assert 'esc-7-99' in found.reason
+
+    def test_a_queue_the_corpus_does_not_carry_is_a_miss_naming_it(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-7-1'))
+        queue = _queue(queue_dir)
+        other = str(tmp_path / 'other')
+
+        found = live_record(walk_corpus((queue,)), other, 'esc-7-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.UNKNOWN_QUEUE
+        assert other in found.reason
+
+    def test_an_unreached_queue_is_a_miss(self, tmp_path):
+        queue = _queue(tmp_path / 'never-escalated')
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.UNREACHED
+        assert str(tmp_path / 'never-escalated') in found.reason
+
+    def test_several_root_records_carrying_the_id_are_an_ambiguous_miss(self, tmp_path):
+        queue_dir = tmp_path / 'escalations'
+        _write(queue_dir, _record('esc-7-1'))
+        (queue_dir / 'esc-7-1-copy.json').write_text(json.dumps(_record('esc-7-1')))
+        queue = _queue(queue_dir)
+
+        found = live_record(walk_corpus((queue,)), queue.id, 'esc-7-1')
+
+        assert isinstance(found, RecordMiss)
+        assert found.kind is MissKind.AMBIGUOUS
+        assert found.reason.startswith('2 records')
+
+    def test_an_id_at_another_queues_root_is_a_miss_for_this_one(self, tmp_path):
+        first_dir = tmp_path / 'a' / 'escalations'
+        second_dir = tmp_path / 'b' / 'escalations'
+        _write(first_dir, _record('esc-7-1'))
+        _write(second_dir, _record('esc-3-1', task_id='3'))
+        first = _queue(first_dir, 'a')
+        second = _queue(second_dir, 'b')
+        corpus = walk_corpus((first, second))
+
+        assert isinstance(live_record(corpus, first.id, 'esc-3-1'), RecordMiss)
+        assert isinstance(live_record(corpus, second.id, 'esc-3-1'), Escalation)
 
 
 @pytest.fixture(autouse=True)

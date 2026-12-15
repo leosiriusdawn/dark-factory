@@ -18,9 +18,12 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from shared.built_on_edge import EdgeKind
 from shared.project_layout import runs_db, scheduler_state_json
 from shared.scheduler_state import (
+    BuiltOnRecord,
     CheckedSchedulerState,
+    HolderRoles,
     MalformedSnapshotError,
     OverrideRecord,
     ParkRecord,
@@ -28,6 +31,7 @@ from shared.scheduler_state import (
     PinQueueEntry,
     RequeueCooldown,
     SchedulerStateSnapshot,
+    StartFirstEntry,
     read_scheduler_state_checked,
 )
 
@@ -38,11 +42,14 @@ _SNAPSHOT_KEYS = {
     'pin_reservations',
     'effective_priorities',
     'pin_queue',
+    'start_first_queue',
     'overrides',
     'current_holders',
     'held_by_task',
     'holder_limits',
     'successor_of',
+    'holder_roles',
+    'built_on',
     'lock_depth',
     'is_paused',
     'pause_reason',
@@ -79,6 +86,9 @@ def _populated() -> SchedulerStateSnapshot:
         pin_reservations={'P': ParkRecord(modules=('pin/mod', 'pin/other'), installed_at=_INSTALLED_AT)},
         effective_priorities={'T3': 'high'},
         pin_queue=(PinQueueEntry(task_id='P', order=1),),
+        start_first_queue=(
+            StartFirstEntry(task_id='R', kind='waiting_for_start', waiting_since=_INSTALLED_AT),
+        ),
         overrides={
             'T1': OverrideRecord(
                 boost_tier='high',
@@ -91,6 +101,8 @@ def _populated() -> SchedulerStateSnapshot:
         held_by_task={'T6': ('mod/a',), 'T7': ('mod/a',)},
         holder_limits={'mod/a': sys.maxsize},
         successor_of={'T7': 'T6'},
+        holder_roles={'mod/a': HolderRoles(writers=('T7',), sealed=('T6',))},
+        built_on={'T7': (BuiltOnRecord(task_id='T6', kind=EdgeKind.DEPENDENCY),)},
         lock_depth=3,
         is_paused=True,
         pause_reason='operator halt',
@@ -124,11 +136,14 @@ class TestEmpty:
             'pin_reservations': {},
             'effective_priorities': {},
             'pin_queue': [],
+            'start_first_queue': [],
             'overrides': {},
             'current_holders': {},
             'held_by_task': {},
             'holder_limits': {},
             'successor_of': {},
+            'holder_roles': {},
+            'built_on': {},
             'lock_depth': None,
             'is_paused': False,
             'pause_reason': None,
@@ -171,6 +186,11 @@ class TestWireShape:
     def test_pin_queue(self) -> None:
         assert _populated().to_json()['pin_queue'] == [{'task_id': 'P', 'order': 1}]
 
+    def test_start_first_queue(self) -> None:
+        assert _populated().to_json()['start_first_queue'] == [
+            {'task_id': 'R', 'kind': 'waiting_for_start', 'waiting_since': _INSTALLED_AT},
+        ]
+
     def test_override_record(self) -> None:
         assert _populated().to_json()['overrides'] == {
             'T1': {
@@ -210,6 +230,43 @@ class TestWireShape:
         assert wire['is_paused'] is True
         assert wire['pause_reason'] == 'operator halt'
         assert wire['pause_class'] == 'operator'
+
+
+class TestHolderRolesAndBuiltOn:
+    """Each held key's writers and sealed holders, and what each task is built on (plans/start-on-queued-work-prd.md section 7)."""
+
+    def _snapshot(self) -> SchedulerStateSnapshot:
+        return SchedulerStateSnapshot(
+            holder_roles={'a.py': HolderRoles(writers=('N',), sealed=('S',))},
+            built_on={'N': (BuiltOnRecord(task_id='S', kind=EdgeKind.LOCK),)},
+        )
+
+    def test_wire_form(self) -> None:
+        wire = self._snapshot().to_json()
+        assert wire['holder_roles'] == {'a.py': {'writers': ['N'], 'sealed': ['S']}}
+        assert wire['built_on'] == {'N': [{'task_id': 'S', 'kind': 'lock'}]}
+
+    def test_round_trip(self) -> None:
+        snap = self._snapshot()
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(snap.to_json()))) == snap
+
+    def test_an_older_producer_without_either_key_reads_empty(self) -> None:
+        wire = self._snapshot().to_json()
+        del wire['holder_roles'], wire['built_on']
+        parsed = SchedulerStateSnapshot.from_json(wire)
+        assert parsed.holder_roles == {}
+        assert parsed.built_on == {}
+
+    def test_an_edge_kind_outside_the_vocabulary_is_malformed(self) -> None:
+        wire = self._snapshot().to_json()
+        wire['built_on'] = {'N': [{'task_id': 'S', 'kind': 'lokc'}]}
+        with pytest.raises(MalformedSnapshotError, match='lokc'):
+            SchedulerStateSnapshot.from_json(wire)
+
+    def test_successor_of_keeps_one_task_per_task(self) -> None:
+        assert SchedulerStateSnapshot.from_json({'successor_of': {'N': 'S'}}).successor_of == {'N': 'S'}
+        with pytest.raises(MalformedSnapshotError):
+            SchedulerStateSnapshot.from_json({'successor_of': {'N': ['S', 'T']}})
 
 
 class TestRollingRestart:

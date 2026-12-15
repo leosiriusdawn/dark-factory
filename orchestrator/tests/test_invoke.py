@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _dispatch_argv import UNCALLED_BUILTINS
 from _orch_helpers import make_gate_yielding as _make_gate_yielding  # centralized (task 1458)
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from shared.cli_invoke import (
@@ -37,7 +38,9 @@ from orchestrator.agents.invoke import (
     codex_exec_argv,
     invoke_agent,
 )
-from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE
+from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE, ROLES
+
+pytestmark = pytest.mark.medium
 
 # Cap-retry path is now the unified shared loop; orchestrator callers
 # pass ``invoke_fn=invoke_agent`` to route through multi-backend dispatch.
@@ -57,7 +60,7 @@ def _attach_invoke_slot(gate: MagicMock) -> MagicMock:
     for iteration-level control.
     """
     @contextlib.asynccontextmanager
-    async def _cm(scope=None, *, park=True, max_wait_secs=None):
+    async def _cm(scope=None, *, park=True, max_wait_secs=None, work_class=None):
         token = await gate.before_invoke()
         # gate.before_invoke() is mocked to return a bare token (task W4-δ
         # changed the real UsageGate.before_invoke to return an AccountLease
@@ -510,13 +513,35 @@ class TestCodexDroppedToolSpecWarning:
         message = warnings[0].getMessage()
         for lost in ('Bash(git:*)', 'mcp__verdict-tools__*', 'mcp__fused-memory__set_task_status'):
             assert lost in message
-        for honoured in ('Read', 'Glob', 'Grep', 'Edit', 'Write'):
+        for honoured in ('Read', 'Glob', 'Grep', 'Edit', 'Write', *sorted(UNCALLED_BUILTINS)):
             assert not re.search(rf'\b{honoured}\b', message), honoured
 
     def test_unrestricted_caller_logs_no_warning(self, caplog) -> None:
         caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
         codex_exec_argv('gpt-6-astra')
         assert self._invoke_warnings(caplog) == []
+
+    def test_denying_only_the_uncalled_builtins_logs_no_warning(self, caplog) -> None:
+        """codex has none of these built-ins, so their deny already holds there."""
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        codex_exec_argv('gpt-6-astra', disallowed_tools=sorted(UNCALLED_BUILTINS))
+        assert self._invoke_warnings(caplog) == []
+
+    @pytest.mark.parametrize(
+        'role', list(ROLES.values()), ids=list(ROLES),
+    )
+    def test_no_role_dispatch_warns_about_an_uncalled_builtin(self, role, caplog) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        codex_exec_argv(
+            'gpt-6-astra',
+            allowed_tools=role.allowed_tools,
+            disallowed_tools=role.disallowed_tools,
+        )
+
+        for warning in self._invoke_warnings(caplog):
+            message = warning.getMessage()
+            named = sorted(t for t in UNCALLED_BUILTINS if re.search(rf'\b{t}\b', message))
+            assert not named, f'{role.name}: codex warning names {named!r}: {message}'
 
 
 _CODEX_MCP_CONFIG = {'mcpServers': {
@@ -672,8 +697,8 @@ class TestSandboxCallerPropagatesTimedOut:
         timed_result = SubprocessResult(stdout='', stderr='timeout', returncode=1,
                                          duration_ms=100, timed_out=True)
         with (
-            patch('orchestrator.agents.sandbox.is_bwrap_available', return_value=True),
-            patch('orchestrator.agents.sandbox.build_bwrap_command', side_effect=lambda cmd, *a, **k: cmd),
+            patch('shared.sandbox.bwrap.is_bwrap_available', return_value=True),
+            patch('shared.sandbox.bwrap.build_bwrap_command', side_effect=lambda cmd, *a, **k: cmd),
         ):
             agent = await _invoke_claude_with_sandbox(
                 prompt='hello', system_prompt='sys', cwd=tmp_path,
@@ -1198,7 +1223,7 @@ class TestSandboxPathForwardsSessionConfig:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1286,7 +1311,7 @@ class TestStartupGraceSecsForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1303,6 +1328,65 @@ class TestStartupGraceSecsForwarding:
 
         assert captured_kwargs['transcript'].startup_grace_secs == 33.0, (
             f'startup_grace_secs not forwarded to run_cli_subprocess; captured={captured_kwargs!r}'
+        )
+
+
+@pytest.mark.asyncio
+class TestServerErrorStartupGraceForwarding:
+    """invoke_agent and _invoke_claude_with_sandbox forward server_error_startup_grace_secs (C5)."""
+
+    async def test_non_sandbox_path_forwards_server_error_startup_grace_secs(self, tmp_path):
+        captured_kwargs: dict = {}
+
+        async def capturing_invoke_claude_agent(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return AgentResult(success=True, output='')
+
+        with patch(
+            'orchestrator.agents.invoke.invoke_claude_agent',
+            side_effect=capturing_invoke_claude_agent,
+        ):
+            await invoke_agent(
+                prompt='hello', system_prompt='sys', cwd=tmp_path,
+                backend='claude', sandbox_modules=None,
+                server_error_startup_grace_secs=444.0,
+            )
+
+        assert captured_kwargs.get('server_error_startup_grace_secs') == 444.0, captured_kwargs
+
+    async def test_sandbox_path_forwards_server_error_startup_grace_secs(self, tmp_path):
+        captured_kwargs: dict = {}
+
+        async def mock_run_subprocess(cmd, cwd, env, **kwargs):
+            captured_kwargs.update(kwargs)
+            return SubprocessResult(
+                stdout='', stderr='', returncode=0, duration_ms=50, timed_out=False,
+            )
+
+        with (
+            patch(
+                'orchestrator.agents.sandbox_dispatch.resolve_active_backend',
+                return_value='bwrap',
+            ),
+            patch(
+                'orchestrator.agents.sandbox_dispatch.wrap_command',
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
+            ),
+        ):
+            await _invoke_claude_with_sandbox(
+                prompt='hello', system_prompt='sys', cwd=tmp_path,
+                model='claude-sonnet-4-5', max_turns=5, max_budget_usd=1.0,
+                allowed_tools=None, disallowed_tools=None,
+                mcp_config=None, output_schema=None,
+                permission_mode='bypassPermissions',
+                sandbox_modules=['m'],
+                effort=None, timeout_seconds=30.0,
+                runner=mock_run_subprocess,
+                server_error_startup_grace_secs=444.0,
+            )
+
+        assert captured_kwargs['transcript'].server_error_startup_grace_secs == 444.0, (
+            captured_kwargs
         )
 
 
@@ -1385,7 +1469,7 @@ class TestSpawnEnvForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1439,7 +1523,7 @@ class TestSpawnEnvForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1520,7 +1604,7 @@ class TestProgressExtensionParamsForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1565,7 +1649,7 @@ class TestSandboxExtrasForwarding:
         """
         captured: dict = {}
 
-        def capturing_wrap_command(cmd, cwd, mods, writable_extras=None):
+        def capturing_wrap_command(cmd, cwd, mods, writable_extras=None, canon_root=''):
             captured['writable_modules'] = mods
             captured['writable_extras'] = writable_extras
             return cmd
@@ -1834,7 +1918,7 @@ class TestSandboxPathRejectsBlankPrompt:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
             argv_patch,
         )
@@ -1940,7 +2024,7 @@ class TestClaudeResumePriorForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         )
 

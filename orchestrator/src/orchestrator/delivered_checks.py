@@ -32,6 +32,8 @@ caller in production; both the git subprocess runner and the resolved
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -68,6 +70,7 @@ __all__ = [
     'DeliveredCheckResult',
     'DeliveredChecksBlock',
     'DeliveredChecksVerdict',
+    'descriptor_digest',
     'evaluate_delivered_checks_at',
     'gate_mark_done_on_delivered_checks',
     'run_delivered_check',
@@ -143,10 +146,14 @@ async def run_delivered_check(
     both read the committed tree (the ``script`` kind always runs against
     the working checkout — see the module docstring). *runner* is the injected subprocess seam
     (``(argv, **kwargs) -> (returncode, stdout, stderr)``), defaulting to
-    :func:`orchestrator.git_ops._run`.
+    :func:`orchestrator.git_ops._run`. A check's ``premise`` is ignored for
+    the verdict, even when malformed (``docs/task-authoring.md`` §3.3).
     """
+    if not isinstance(check, Mapping):
+        logger.warning('run_delivered_check: malformed check descriptor %r', check)
+        return DeliveredCheckResult.ERRORED
     try:
-        meta = DeliveredCheckMeta(**check)
+        meta = DeliveredCheckMeta.predicate_of(check)
     except (ValidationError, TypeError):
         logger.warning(
             'run_delivered_check: malformed check descriptor %r', check, exc_info=True
@@ -375,9 +382,12 @@ async def verify_delivered_checks_on_main(
     - ``TaskWorkflow``'s inline ``_mark_member_done`` closure and the
       solo-passer arm of ``TaskWorkflow._attribute_train_failure``;
     - ``merge_queue.reconcile_landed_row`` — the RC-2 crash-window journal
-      recovery.
+      recovery;
+    - ``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.dispatch_hold``
+      — the auto-eval partner-landed ``found_on_main`` stamp, reached through
+      ``Harness._delivered_checks_block``.
 
-    Those seams span three modules and both free functions and methods, which
+    Those seams span four modules and both free functions and methods, which
     is why the guard is a module-level function rather than a Harness method.
     Deliberately NOT routed: ``TaskWorkflow``'s own post-merge success stamp,
     where the workflow performed the merge itself and holds its own merge SHA —
@@ -425,17 +435,50 @@ async def verify_delivered_checks_on_main(
     return DeliveredChecksVerdict(outcome='errored', main_sha=main_sha)
 
 
+def descriptor_digest(checks: list | None) -> str:
+    """Canonical-JSON sha256 hex digest of a dep's whole ``delivered_checks``
+    list (task 2975).
+
+    ``scheduler.py::Scheduler._read_delivered_checks`` folds this digest into
+    its persistent cache key alongside ``(dep_task_id, main_sha)`` so that
+    an operator correcting a check descriptor (pattern/paths/script/args)
+    at a FIXED main SHA is a cache MISS — forcing a re-evaluation on the
+    very next sweep — rather than continuing to serve a stale cached
+    verdict until an unrelated commit advances main and prunes it
+    (esc-2911-1/2 recurrence). ``tip_checks.py::TipChecks`` keys its kept
+    verdicts at a dependency's branch tip by it for the same reason.
+
+    ``sort_keys=True`` canonicalizes dict-key order within each check so a
+    cosmetic key reordering does not needlessly bust the cache; list order
+    is deliberately preserved (order determines which check is reported
+    first on failure). ``checks or []`` normalizes both ``None`` and ``[]``
+    to the same digest — mirroring the falsy-checks short-circuit already
+    used at the collection site. Pure function: no scheduler state, no
+    side effects. Mirrors the repo's pure-hashlib sha256 hexdigest
+    convention (``agents/write_set.py``, ``shared/task_metadata.py``).
+    """
+    return hashlib.sha256(
+        json.dumps(checks or [], sort_keys=True, separators=(',', ':'), default=str).encode(
+            'utf-8'
+        )
+    ).hexdigest()
+
+
 class ChecksAtCommit(StrEnum):
     """A predecessor's delivered checks at its branch tip (early-start PRD §5.1, choice 1).
 
-    FAILED covers a definitive failure, an errored check, a timeout and an unreadable entry:
-    an error never reads as passed. SCRIPT_KIND means a script check is declared, which runs
-    against the working checkout and so cannot be evaluated at a commit; nothing was run.
+    FAILED is definitive for that commit and descriptor: a check ran cleanly and did not find
+    its capability, or an entry is unreadable. ERRORED means no check FAILED but one could not
+    be evaluated (a git error, an unresolvable commit, a timeout); it may read otherwise on a
+    later try, so it is never kept. Neither reads as passed. SCRIPT_KIND means a script check
+    is declared, which runs against the working checkout and so cannot be evaluated at a
+    commit; nothing was run.
     """
 
     PASSED = 'passed'
     SCRIPT_KIND = 'script_kind'
     FAILED = 'failed'
+    ERRORED = 'errored'
 
 
 async def evaluate_delivered_checks_at(
@@ -466,7 +509,9 @@ async def evaluate_delivered_checks_at(
     ))
     if all(result is DeliveredCheckResult.DELIVERED for result in results):
         return ChecksAtCommit.PASSED
-    return ChecksAtCommit.FAILED
+    if any(result is DeliveredCheckResult.FAILED for result in results):
+        return ChecksAtCommit.FAILED
+    return ChecksAtCommit.ERRORED
 
 
 @dataclass(frozen=True)

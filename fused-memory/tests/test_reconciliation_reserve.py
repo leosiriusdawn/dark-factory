@@ -54,6 +54,8 @@ from fused_memory.reconciliation.reserve_step_aside import (
     StepAsideSite,
 )
 
+pytestmark = pytest.mark.medium
+
 _STEP_ASIDE_LOGGER = 'fused_memory.reconciliation.reserve_step_aside'
 _HARNESS_LOGGER = 'fused_memory.reconciliation.harness'
 _AFTER_THE_RELEASE = RELEASE_AT - PROTECTED + timedelta(minutes=1)
@@ -256,7 +258,7 @@ async def yield_once(_seconds: float) -> None:
     await asyncio.sleep(0)
 
 
-def one_event_per_chunk_assembler(memory_service, taskmaster, config, project_root=''):
+def one_event_per_chunk_assembler(memory_service, taskmaster, config, project_root='', *, known_projects):
     """A ContextAssembler stand-in whose every chunk is the oldest peeked event."""
     assembler = MagicMock()
 

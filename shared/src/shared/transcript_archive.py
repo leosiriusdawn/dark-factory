@@ -688,7 +688,9 @@ def durable_archive_path(
       3619's archive-before-delete guard.
     * **I-E sole locator** — this is the only session-id-keyed lookup into the
       archive. Consumers call it rather than re-deriving the layout, so the
-      producer and every reader cannot drift (INV-5).
+      producer and every reader cannot drift (INV-5). It keys on the exact
+      session id by decision, not omission: no task-level most-recent
+      fallback (PRD decision D10).
     * **I-F deterministic** — when several lanes archived the same session,
       the newest-mtime match wins, with a stable tiebreak.
 

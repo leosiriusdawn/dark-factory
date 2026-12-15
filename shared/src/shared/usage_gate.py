@@ -31,6 +31,8 @@ from dotenv import load_dotenv
 
 from shared.account_reserve import (
     ActiveReserve,
+    InvalidReserve,
+    Reserve,
     ReserveConfig,
     ReserveEvent,
     ReserveRefusal,
@@ -83,6 +85,7 @@ from shared.invocation_outcome import (
 from shared.invocation_outcome import _parse_resets_at as _parse_resets_at_strict
 from shared.proc_group import terminate_process_group
 from shared.secret_env import agent_subprocess_env
+from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -926,6 +929,9 @@ class UsageGate:
     # created on first use, so a gate without a reserve never allocates it.
     _reserve_wait_count: int = 0
     _reserve_wake: asyncio.Event | None = None
+    # The reserve this process uses in place of the accounts file's, set only by
+    # invalidate_reserve_if; read through _reserve().
+    _reserve_override: Reserve | None = None
 
     def __init__(
         self,
@@ -967,16 +973,18 @@ class UsageGate:
         # creating this process's own, so our fresh dirs are never sweep
         # candidates (task 3086).
         _sweep_stale_probe_dirs_once()
-        # Per-(account, pid) probe config dirs (PRD §6 task θ, finding 5):
-        # concurrent probes across the ~6-process fleet, and the SIGHUP
-        # parallel all-account probe gather within one process, must not
-        # share a single .credentials.json. pid disambiguates cross-process
-        # same-account probes; acct.name disambiguates same-process
-        # cross-account probes.
+        # Per-(account, pid) probe config dirs (PRD §6 task θ, finding 5).
+        # They hold no credential: each probe authenticates from its own
+        # CLAUDE_CODE_OAUTH_TOKEN. The split remains so that concurrent probes
+        # (across the fleet's processes, and the SIGHUP parallel all-account
+        # gather within one) each keep their own CLI session state: pid
+        # separates cross-process same-account probes; acct.name separates
+        # same-process cross-account probes. The trailing pid is also what
+        # the dead-PID sweep above reads to recognise a dead owner's dir.
         #
-        # That per-(account, pid) naming fixed the race but made the dirs
-        # unbounded in /tmp, since nothing reclaimed them once their owner
-        # died (task 3086). They are now covered from both ends:
+        # That per-(account, pid) naming made the dirs unbounded in /tmp,
+        # since nothing reclaimed them once their owner died (task 3086).
+        # They are now covered from both ends:
         # cleanup_at_exit handles clean exits — including the constructors
         # that never call shutdown() (orchestrator/evals/runner.py,
         # fused_memory/reconciliation/harness.py) — and the sweep above
@@ -1483,12 +1491,7 @@ class UsageGate:
         so ``_open`` and ``paused_reason`` are left alone, and the same deadline
         raises a :class:`PoolFrozen` naming the reserve and its release time.
         """
-        # Session budget check
-        if (
-            self._config.session_budget_usd is not None
-            and self._cumulative_cost >= self._config.session_budget_usd
-        ):
-            raise SessionBudgetExhausted(self._cumulative_cost)
+        self.check_session_budget()
 
         if not self._accounts:
             raise RuntimeError(f'No OAuth accounts available {_EMPTY_POOL_FIX_HINT}')
@@ -1569,10 +1572,37 @@ class UsageGate:
         clock = self._reserve_clock
         return clock() if clock is not None else datetime.now(UTC)
 
+    def _reserve(self) -> Reserve | None:
+        """The reserve this process uses: the accounts file's, unless this process made it inert."""
+        override = self._reserve_override
+        return override if override is not None else self._config.reserve
+
     def _active_reserve_config(self) -> ReserveConfig | None:
         """The reserve rule in force, or None: the one gate-side test of "the rule applies"."""
-        reserve = self._config.reserve
+        reserve = self._reserve()
         return reserve.config if isinstance(reserve, ActiveReserve) else None
+
+    def invalidate_reserve_if(
+        self, problem: Callable[[ReserveConfig], str | None]
+    ) -> str | None:
+        """Make the active reserve inert for this process when *problem* names a reason.
+
+        PRD §6.2 invariant 3: a check the gate cannot make itself, such as the
+        caller's tier vocabulary, lives with the caller; the gate only goes inert,
+        exactly as for an invalid block. Returns the reason, or None when there is
+        no active reserve or *problem* found nothing. Call it before
+        :meth:`attach_cost_store`, so the one ``reserve_config`` row records the
+        invalid state.
+        """
+        rule = self._active_reserve_config()
+        if rule is None:
+            return None
+        reason = problem(rule)
+        if not reason:
+            return None
+        self._reserve_override = InvalidReserve(reason)
+        logger.warning('Allowance reserve %r is inert for this process: %s', rule.account, reason)
+        return reason
 
     def _reserve_view(self, work_class: WorkClassSource | None) -> _ReserveView | None:
         rule = self._active_reserve_config()
@@ -1599,8 +1629,8 @@ class UsageGate:
 
     @property
     def reserve_state(self) -> ReserveState | None:
-        """Whether the accounts file's reserve is active or invalid; None without a block."""
-        reserve = self._config.reserve
+        """Whether the reserve this process uses (the accounts file's, unless made inert) is active or invalid; None without a block."""
+        reserve = self._reserve()
         return None if reserve is None else reserve.state
 
     def _pool_frozen(
@@ -1690,7 +1720,7 @@ class UsageGate:
             sleep_for = min(sleep_for, _SCOPE_WAIT_REPOLL_CEIL_SECS)
         if park_left is not None:
             sleep_for = min(sleep_for, park_left)
-        with contextlib.suppress(TimeoutError):
+        with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
             await asyncio.wait_for(evt.wait(), timeout=sleep_for)
         return clock
 
@@ -1819,7 +1849,7 @@ class UsageGate:
                 wait_for = _ALL_CAPPED_PARK_LOG_INTERVAL_SECS
                 if deadline is not None:
                     wait_for = min(wait_for, deadline - now)
-                with contextlib.suppress(TimeoutError):
+                with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._open.wait(), timeout=wait_for)
         except BaseException:
             # Abandoned park: cancellation (the routine case — callers wrap
@@ -1927,7 +1957,7 @@ class UsageGate:
                 sleep_for = min(_RESERVE_WAIT_REPOLL_SECS, until_release)
                 if time_left is not None:
                     sleep_for = min(sleep_for, time_left)
-                with contextlib.suppress(TimeoutError):
+                with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=sleep_for)
         finally:
             self._reserve_wait_count -= 1
@@ -2813,7 +2843,7 @@ class UsageGate:
         passed to the constructor records no ``reserve_config`` row.
         """
         self._cost_store = store
-        reserve = self._config.reserve
+        reserve = self._reserve()
         if reserve is None:
             return
         account_name = reserve.config.account if isinstance(reserve, ActiveReserve) else ''
@@ -3046,6 +3076,12 @@ class UsageGate:
         """Accumulate cost for session budget tracking."""
         self._cumulative_cost += cost
 
+    def check_session_budget(self) -> None:
+        """Raise SessionBudgetExhausted once this run's tally reaches usage_cap.session_budget_usd."""
+        budget = self._config.session_budget_usd
+        if budget is not None and self._cumulative_cost >= budget:
+            raise SessionBudgetExhausted(self._cumulative_cost)
+
     async def _account_resume_probe_loop(self, acct: AccountState) -> None:
         """Repeatedly probe an account until it uncaps.
 
@@ -3184,8 +3220,7 @@ class UsageGate:
         _PROBE_TIMEOUT = 30
 
         config_dir = self._config_dir_for(acct)
-        if acct.token is not None:
-            config_dir.write_credentials(acct.token)
+        config_dir.recreate_if_missing()
 
         cmd = [
             claude_binary_spec(),

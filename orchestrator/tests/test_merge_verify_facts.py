@@ -3,8 +3,9 @@
 ``orchestrator.merge_verify_facts`` is the closed wire vocabulary the
 merge-lane-policy PRD (``plans/merge-lane-policy-prd.md`` D10) keys on:
 ``runner_reason`` says why a verify ran on the host it ran on,
-``base_relation`` says what the verified merge was built on, and
-``chain_depth_reason`` says why the deep policy chose the verify's depth.
+``base_relation`` says what the verified merge was built on,
+``chain_depth_reason`` says why the deep policy chose the verify's depth, and
+``anchor_reason`` says which base decision the dispatch ran under.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from orchestrator.merge_verify_facts import (
     ChainDepthReason,
     ChainMembers,
     MergeVerifyDispatchFacts,
+    RemergeReason,
     RunnerReason,
     classify_base_relation,
 )
@@ -80,7 +82,7 @@ class TestMergeVerifyDispatchFacts:
         fields = facts.event_fields()
         assert fields == {
             'runner_reason': 'remote_busy', 'base_relation': 'stacked',
-            'chain_depth_reason': None,
+            'chain_depth_reason': None, 'anchor_reason': None,
         }
         assert type(fields['runner_reason']) is str
         assert type(fields['base_relation']) is str
@@ -88,6 +90,7 @@ class TestMergeVerifyDispatchFacts:
     def test_event_fields_of_no_facts_are_present_and_null(self) -> None:
         assert MergeVerifyDispatchFacts().event_fields() == {
             'runner_reason': None, 'base_relation': None, 'chain_depth_reason': None,
+            'anchor_reason': None,
         }
 
     def test_as_retry_marks_the_held_host_and_keeps_the_base(self) -> None:
@@ -113,85 +116,90 @@ class TestMergeVerifyDispatchFacts:
         )
 
 
-def _table_row_reason() -> ChainDepthReason:
-    return ChainDepthReason(
-        basis=ChainDepthBasis.PASS_ESTIMATE,
-        pass_estimate=0.95,
-        row=(0.93, 8),
-        queue_depth=12,
-    )
+def _cost_rule_reason() -> ChainDepthReason:
+    return ChainDepthReason.cost_rule(pass_estimate=0.86, queue_depth=6)
 
 
 class TestChainDepthReason:
-    def test_wire_of_a_table_row_choice(self) -> None:
-        wire = _table_row_reason().wire()
-        assert wire == {
-            'basis': 'pass_estimate',
-            'pass_estimate': 0.95,
-            'row': [0.93, 8],
-            'queue_depth': 12,
-        }
-        assert type(wire['basis']) is str
-
-    def test_wire_of_a_cold_window_has_no_estimate(self) -> None:
-        reason = ChainDepthReason(
-            basis=ChainDepthBasis.NO_ESTIMATE,
-            pass_estimate=None,
-            row=(0.93, 8),
-            queue_depth=3,
-        )
-        assert reason.wire() == {
-            'basis': 'no_estimate',
-            'pass_estimate': None,
-            'row': [0.93, 8],
-            'queue_depth': 3,
-        }
-
-    def test_wire_of_an_estimate_below_every_row_has_no_row(self) -> None:
-        reason = ChainDepthReason(
-            basis=ChainDepthBasis.PASS_ESTIMATE,
-            pass_estimate=0.5,
-            row=None,
-            queue_depth=5,
-        )
-        assert reason.wire() == {
-            'basis': 'pass_estimate',
-            'pass_estimate': 0.5,
-            'row': None,
-            'queue_depth': 5,
-        }
-
     def test_is_frozen(self) -> None:
         pytest.raises(
             dataclasses.FrozenInstanceError, setattr,
-            _table_row_reason(), 'queue_depth', 1,
+            _cost_rule_reason(), 'queue_depth', 1,
         )
+
+    def test_wire_of_the_cost_rules_choice_has_no_row(self) -> None:
+        wire = _cost_rule_reason().wire()
+        assert wire == {
+            'basis': 'cost_rule',
+            'pass_estimate': 0.86,
+            'row': None,
+            'queue_depth': 6,
+        }
+        assert type(wire['basis']) is str
 
 
 class TestChainDepthReasonOnTheRow:
     def test_with_chain_depth_reason_is_a_new_value(self) -> None:
         original = MergeVerifyDispatchFacts(runner_reason=RunnerReason.REMOTE_BUSY)
-        reasoned = original.with_chain_depth_reason(_table_row_reason())
+        reasoned = original.with_chain_depth_reason(_cost_rule_reason())
         assert reasoned is not original
         assert original.chain_depth_reason is None
-        assert reasoned.chain_depth_reason == _table_row_reason()
+        assert reasoned.chain_depth_reason == _cost_rule_reason()
         assert reasoned.runner_reason is RunnerReason.REMOTE_BUSY
 
     def test_event_fields_carry_the_wire_shape(self) -> None:
-        facts = MergeVerifyDispatchFacts().with_chain_depth_reason(_table_row_reason())
-        assert facts.event_fields()['chain_depth_reason'] == _table_row_reason().wire()
+        facts = MergeVerifyDispatchFacts().with_chain_depth_reason(_cost_rule_reason())
+        assert facts.event_fields()['chain_depth_reason'] == _cost_rule_reason().wire()
+
+    def test_event_fields_carry_the_cost_rules_reason(self) -> None:
+        reason = ChainDepthReason.cost_rule(pass_estimate=0.86, queue_depth=6)
+        facts = MergeVerifyDispatchFacts().with_chain_depth_reason(reason)
+        assert facts.event_fields()['chain_depth_reason'] == {
+            'basis': 'cost_rule', 'pass_estimate': 0.86, 'row': None, 'queue_depth': 6,
+        }
 
     def test_reason_survives_covering_and_retry(self) -> None:
         members = ChainMembers(('mr-a', 'mr-b'), ('101', '102'))
         facts = (
             MergeVerifyDispatchFacts(runner_reason=RunnerReason.PREFER_REMOTE_FREE)
-            .with_chain_depth_reason(_table_row_reason())
+            .with_chain_depth_reason(_cost_rule_reason())
             .covering(members)
             .as_retry()
         )
-        assert facts.chain_depth_reason == _table_row_reason()
+        assert facts.chain_depth_reason == _cost_rule_reason()
         assert facts.members == members
-        assert facts.event_fields()['chain_depth_reason'] == _table_row_reason().wire()
+        assert facts.event_fields()['chain_depth_reason'] == _cost_rule_reason().wire()
+
+
+class TestAnchorReasonOnTheRow:
+    def test_event_fields_write_the_reason_value(self) -> None:
+        facts = MergeVerifyDispatchFacts(anchor_reason=RemergeReason.NO_PERMIT)
+        assert facts.event_fields()['anchor_reason'] == 'no_permit'
+        assert type(facts.event_fields()['anchor_reason']) is str
+
+    def test_a_default_row_writes_no_reason(self) -> None:
+        assert MergeVerifyDispatchFacts().event_fields()['anchor_reason'] is None
+
+    def test_with_anchor_reason_is_a_new_frozen_value(self) -> None:
+        original = MergeVerifyDispatchFacts(runner_reason=RunnerReason.REMOTE_BUSY)
+        reasoned = original.with_anchor_reason(RemergeReason.LIVE_TIP)
+        assert reasoned is not original
+        assert original.anchor_reason is None
+        assert reasoned.anchor_reason is RemergeReason.LIVE_TIP
+        assert reasoned.runner_reason is RunnerReason.REMOTE_BUSY
+        pytest.raises(
+            dataclasses.FrozenInstanceError, setattr,
+            reasoned, 'anchor_reason', RemergeReason.NO_TIP,
+        )
+
+    def test_reason_survives_covering_and_retry(self) -> None:
+        facts = (
+            MergeVerifyDispatchFacts(runner_reason=RunnerReason.PREFER_REMOTE_FREE)
+            .with_anchor_reason(RemergeReason.NO_PERMIT)
+            .covering(ChainMembers(('mr-a',), ('101',)))
+            .as_retry()
+        )
+        assert facts.event_fields()['anchor_reason'] == 'no_permit'
 
 
 class TestClosedVocabulary:
@@ -199,7 +207,7 @@ class TestClosedVocabulary:
         assert {r.value for r in RunnerReason} == {
             'prefer_remote_free', 'remote_busy', 'remote_quarantined',
             'local_only_rule', 'gate_on_head_host', 'retry_held_host',
-            'prefer_local_free', 'local_busy',
+            'prefer_local_free', 'local_busy', 'cross_check',
         }
 
     def test_base_relation_values(self) -> None:
@@ -208,6 +216,4 @@ class TestClosedVocabulary:
         }
 
     def test_chain_depth_basis_values(self) -> None:
-        assert {b.value for b in ChainDepthBasis} == {
-            'pass_estimate', 'no_estimate',
-        }
+        assert {b.value for b in ChainDepthBasis} == {'cost_rule'}

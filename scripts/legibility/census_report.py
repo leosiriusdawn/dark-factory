@@ -357,7 +357,7 @@ def build_census_record(
     renders, as plain JSON-safe values. The mining records themselves are
     not carried; the codebook holds what they merged. *findings* are the
     contract §1 rows (``census_findings.FindingRow.to_record``) and
-    *area_map* the ``finding_area.AreaMap.to_record`` that keyed them.
+    *area_map* the ``shared.finding_area.AreaMap.to_record`` that keyed them.
     *filing* is ``disposition.FilingReport.to_record``, *dispositions*
     ``disposition.OutcomeReport.to_record``, *screened*
     ``prescreen.ScreenReport.to_record``, *adjudication*

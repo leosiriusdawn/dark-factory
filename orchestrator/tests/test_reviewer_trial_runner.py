@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _eval_refusal import answered, refused_agent_result
 from _orch_helpers import build_usage_gate
+from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE, AgentResult
 from shared.config_models import AccountConfig
 from shared.cost_store import CapReason
@@ -67,6 +68,8 @@ from orchestrator.evals.reviewer_trial.variants import (
 )
 from orchestrator.review_inputs import gather_review_subject
 from orchestrator.review_payload import Verdict, normalize_review
+
+pytestmark = pytest.mark.medium
 
 
 @pytest.fixture
@@ -165,6 +168,7 @@ def _make_result(
         cost_usd=cost_usd,
         duration_ms=5000,
         turns=5,
+        agentic_turns=5,
         session_id='mock-session',
         structured_output=structured,
         subtype=subtype if subtype is not None else ('success' if success else 'error'),
@@ -682,7 +686,7 @@ class TestRunPanel:
             reviewers=[ReviewerSpec(name='r1', model='opus', specialization='S.', budget=3.0, backend=backend)],
         )
         inconclusive = _make_result(success=False, subtype='error', cost_usd=cost_usd)
-        assert inconclusive.turns == 5
+        assert inconclusive.agentic_turns == 5
 
         with patch('orchestrator.evals.reviewer_trial.runner.invoke_agent', new=AsyncMock(return_value=inconclusive)):
             result = await run_panel(variant, _diff_in(source), stagger_secs=0, max_turns=max_turns)
@@ -906,6 +910,7 @@ class TestRunnerIsolation:
 
         async def _cap_retry(usage_gate, label, *, invoke_fn, backend, **kwargs):
             captured.update(usage_gate=usage_gate, label=label, invoke_fn=invoke_fn, backend=backend, **kwargs)
+            kwargs.pop('work_class', None)
             return await _make_verdict_writing_invoke(verdict='PASS')(**kwargs)
 
         with (
@@ -919,6 +924,9 @@ class TestRunnerIsolation:
         assert captured['backend'] == 'claude'
         assert captured['strict_mcp_config'] is True
         assert 'oauth_token' not in captured
+        declared = resolve_work_class(captured['work_class'])
+        assert declared.kind is WorkKind.BACKGROUND
+        assert declared.role == 'reviewer_trial'
         assert result.reviews['r1']['verdict'] == 'PASS'
 
 

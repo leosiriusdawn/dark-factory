@@ -14,7 +14,7 @@ later extraction replaces one port with its module object.
 """
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -22,15 +22,17 @@ from typing import Any, Protocol
 from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
-from orchestrator.merge_lane.remerge_base import RemergeClaim
+from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
+from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import (
     CapPermit,
+    ChainPlan,
+    ChainResult,
     DeepPlacement,
     InflightEntrySlot,
     InflightVerifyResult,
     ItemLifecycleState,
-    MergeOutcome,
     MergeRequest,
     RealMergeItem,
     RemergeBase,
@@ -39,14 +41,14 @@ from orchestrator.merge_lane.types import (
     VerifyBaseDivergence,
 )
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
-from orchestrator.merge_verify_facts import ChainDepthReason
+from orchestrator.merge_lane.vouching_verdict import Vouch
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
 
 @dataclass(frozen=True)
 class DispatchCustody:
     """Who holds a dispatched request and its in-flight entry, and how a verify
-    hands either back: drop, requeue, bench its host, or adopt its head (μ)."""
+    hands either back: drop, requeue, bench its host, or adopt what it contains (μ)."""
 
     request_abandoned: Callable[[MergeRequest], bool]
     note_verify_completed: Callable[[object, InflightEntrySlot | None, HostLease | None], None]
@@ -57,7 +59,8 @@ class DispatchCustody:
     requeue_from_verify: Callable[[RealMergeItem, InflightEntrySlot | None], Awaitable[None]]
     bench_from_verify: Callable[[InflightEntrySlot | None, RunnerUnavailable], Awaitable[None]]
     bench_unavailable_runner: Callable[[str, RunnerUnavailable], None]
-    adopt_head_on_tip_authority: Callable[[RealMergeItem], Awaitable[object]]
+    adopt_contained_entries: Callable[[InflightEntrySlot | None, Vouch], Awaitable[object]]
+    """``(slot, vouch)``: land every in-flight entry the green verify's tree contains on *vouch* (task 10995)."""
     admission_halted: Callable[[], bool]
     requeue_built_item: Callable[[SpeculativeItem], None]
     retire_item: Callable[[str], None]
@@ -95,10 +98,20 @@ class ChainPlanning:
     feeds (λ, ``ChainPlanner``)."""
 
     probe_placement: Callable[[RealMergeItem], ProbeAttribution | None]
-    deep_chain_placement: Callable[[RealMergeItem, int, bool], Awaitable[DeepPlacement]]
-    """``(item, frontier_depth, verify_is_local)``; an external cancel propagates."""
-    note_tip_result: Callable[[ChainDepthReason | None, int, MergeOutcome | None], None]
-    mark_next_dispatch_unchained: Callable[[Iterable[str]], None]
+    deep_chain_placement: Callable[[RealMergeItem, int, bool], DeepPlacement]
+    """``(item, frontier_depth, verify_is_local)``: decide the chain and
+    reserve its links; never awaits."""
+    build_planned_chain: Callable[[RealMergeItem, ChainPlan], Awaitable[ChainResult | None]]
+    """Build a planned chain, bounded by ``chain_build_timeout_secs``; None
+    is the adjacent verify. The reservation is confirmed or released before
+    it returns, and an external cancel propagates after releasing it."""
+    decide_successor_base: Callable[[InflightEntrySlot], None]
+    """Decide what the merger held on the slot's entry stacks on."""
+    note_verdict: Callable[[EntryVerdict], bool]
+    """Settle a verdict over the dispatch's own members in the batch state,
+    before their reservation ends; True when it began a culprit scan."""
+    send_alone: Callable[[str], None]
+    """A raised batch verify's owner verifies alone until it leaves the lane."""
     end_chain_reservation: Callable[[str], None]
     """End the owner's chain reservation as not all landed."""
 
@@ -134,6 +147,8 @@ class DispatchRemerge:
     """``(task_id, reason, anchor)``: the ``speculative_discard`` row of a stale merge."""
     remerge: Callable[[MergeRequest, float | None, RemergeClaim], Awaitable[SpeculativeItem]]
     """``(req, started_monotonic, claim)``: re-merge *req* onto the claim's anchor."""
+    dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
+    """(item, main_sha): the base policy for *item*, whether its tree lacks the live tip, and whether that tip is still provisional (``tip_pending``, task 12569) (merge_lane/remerge_base.py::dispatch_anchor)"""
 
 
 @dataclass(frozen=True)

@@ -13,9 +13,8 @@ from datetime import UTC, datetime, timedelta
 
 import audit_model_admission
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # --- scan_routing_decisions: the resolver-decision surface (checks 1 and 3) ---
 
@@ -124,6 +123,7 @@ def test_a_rejection_on_a_decision_that_resolved_elsewhere_is_still_reported(run
     [
         'config:model-not-in-allowlist',
         'policy_rule:model-ceiling-exhausted',
+        'config:model-ceiling-unevaluated',
         'metadata_override:model-capacity-exhausted',
     ],
 )

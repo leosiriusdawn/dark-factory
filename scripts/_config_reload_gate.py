@@ -1,22 +1,27 @@
-"""The hot-reload step of a config-deploy script, shared by
-scripts/merge-deep-set-cap.sh and scripts/merge-pytest-n-ab-switch.sh.
+"""The hot-reload step of an orchestrator config change, shared by two shell
+deploy scripts, scripts/merge-deep-set-cap.sh and
+scripts/merge-pytest-n-ab-switch.sh, and by one Python caller,
+scripts/reload_orchestrator_config.py.
 
-Each of those scripts runs a `python3 -` heredoc that first LANDS its edit to
+Each shell script runs a `python3 -` heredoc that first LANDS its edit to
 an orchestrator's config through that project's own merge queue
 (scripts/_merge_queue_landing.py::land_file), never as a direct commit to its
 main, then fetches reload_config's report through this module and checks only
-its own knob's disposition in it. Everything between the landing and that
-check lives here once: importing the transport, calling reload_config through
-it, confirming the reload committed a re-read of the caller's own config file,
-and the operator-facing diagnostic for each way that can fail. The landing
-module shares this module's transport loader and its remedy.
+its own knob's disposition in it. scripts/reload_orchestrator_config.py imports
+this module directly and lands nothing: it reloads after a landing made
+elsewhere, then checks the dispositions of the keys it was given. Everything
+between a landing and that check lives here once: importing the transport,
+calling reload_config through it, confirming the reload committed a re-read of
+the caller's own config file, and the operator-facing diagnostic for each way
+that can fail. The landing module shares this module's transport loader and its
+remedy.
 
 `fetch_reload_report` is the one entry point. It raises `ReloadNotConfirmed`
 on any failure: its `.failure` is a `ReloadFailure` whose value is the wire
 tag a caller may print in its own verdict, and its `.detail` is the operator
 prose.
 
-The calling script's side of the contract:
+A shell caller's side of the contract:
 
 * Every input reaches the heredoc by ARGV, never a pipe: `python3 -` reads its
   PROGRAM from stdin and the heredoc IS stdin, so a pipe into it is silently

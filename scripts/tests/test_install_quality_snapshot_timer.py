@@ -19,9 +19,8 @@ import quality_snapshot_alarm
 import systemd_unit_parity
 from committed_git_repo import committed_repo
 from shared.project_id import project_id_for_root
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / 'install-quality-snapshot-timer.sh'
 TEMPLATES_DIR = Path(__file__).parent.parent

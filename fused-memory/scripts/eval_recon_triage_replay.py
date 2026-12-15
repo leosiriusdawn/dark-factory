@@ -260,8 +260,8 @@ def _child_block(position: int, total: int, row: Mapping[str, Any], texts: _roun
     metadata: dict[str, Any] = {PARENT_ID_KEY: row['target_id'], 'kind': _child_kind(row['outcome'])}
     if contested:
         metadata[CONTESTED_METADATA_KEY] = True
-    child, _ = format_memories([{'id': row['entry_id'], 'memory': texts.child_text, 'metadata': metadata}])
-    parent, _ = format_memories([{'id': row['target_id'], 'memory': texts.parent_text, 'metadata': {}}])
+    child = format_memories([{'id': row['entry_id'], 'memory': texts.child_text, 'metadata': metadata}])
+    parent = format_memories([{'id': row['target_id'], 'memory': texts.parent_text, 'metadata': {}}])
     return '\n'.join([
         f'#### child {row["entry_id"]} ({position} of {total})',
         f'triage_outcome={row["outcome"]} {CONTESTED_METADATA_KEY}={"true" if contested else "false"}',
@@ -518,9 +518,9 @@ class StageCliAsker:
     """Asks recon one worklist through the real Stage-1 CLI invocation, read-only.
 
     Each ask runs under a fresh session id and its own config dir under
-    *config_base*, so every transcript is kept; the OAuth token the gate
-    writes there is removed once the ask ends, however it ends. *usage_gate*
-    is the gate recon's harness runs its stages under.
+    *config_base*, so every transcript is kept; the dir holds no credential,
+    since the stage authenticates from ``CLAUDE_CODE_OAUTH_TOKEN``.
+    *usage_gate* is the gate recon's harness runs its stages under.
     """
 
     def __init__(
@@ -554,22 +554,19 @@ class StageCliAsker:
         config_dir = TaskConfigDir(
             task_id=f'recon-replay-{worklist.batch.name}-{session_id}', base_dir=self._config_base,
         )
-        try:
-            result = await self._run_stage(
-                system_prompt=REPLAY_SYSTEM_PROMPT,
-                payload=worklist.payload,
-                disallowed_tools=list(REPLAY_DISALLOWED),
-                config=self._config,
-                mcp_config={'mcpServers': dict(self._servers)},
-                usage_gate=self._usage_gate,
-                model=self._model,
-                cwd=self._cwd,
-                output_schema=dict(REPLAY_OUTPUT_SCHEMA),
-                session_id=session_id,
-                config_dir=config_dir,
-            )
-        finally:
-            config_dir.remove_credentials()
+        result = await self._run_stage(
+            system_prompt=REPLAY_SYSTEM_PROMPT,
+            payload=worklist.payload,
+            disallowed_tools=list(REPLAY_DISALLOWED),
+            config=self._config,
+            mcp_config={'mcpServers': dict(self._servers)},
+            usage_gate=self._usage_gate,
+            model=self._model,
+            cwd=self._cwd,
+            output_schema=dict(REPLAY_OUTPUT_SCHEMA),
+            session_id=session_id,
+            config_dir=config_dir,
+        )
         return AskReply(
             report=result.report, cost_usd=result.cost_usd, error=result.error,
             model=result.model or self._model,

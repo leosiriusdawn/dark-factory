@@ -50,8 +50,11 @@ from orchestrator.agents.skill_prompt import load_skill_system_prompt
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.completion import merge_completion_eligible
+from orchestrator.reserve_work_class import task_work_class
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
+from orchestrator.task_priority import TaskPriorityLookup
+from orchestrator.triage_text import clip_passage
 from orchestrator.unblock_types import BlockClass, BlockRecord, classify_block_reason
 from orchestrator.workflow_types import BlockDisposition, WorkflowState, classify_failure
 
@@ -174,9 +177,8 @@ def _failure_diagnostics(result: Any) -> dict[str, Any]:
 _TASK_TEXT_FIELD_CHARS = 4000
 """Per-field cap on rendered task text in the investigation prompt.
 
-Generous enough that ordinary task text survives whole — unlike the 160/120-
-char clips the block `detail` already suffers — but bounded, so one oversized
-task record cannot crowd out the rest of the prompt.
+Generous enough that ordinary task text survives whole, but bounded, so one
+oversized task record cannot crowd out the rest of the prompt.
 """
 
 _TASK_UNAVAILABLE_STATE = '**Task record:** unavailable'
@@ -285,7 +287,9 @@ def _task_context(task: dict[str, Any] | None) -> _TaskContext:
 # reaches this envelope. _INVESTIGATION_ENV_OVERRIDES restores what the host's
 # settings file used to supply: transcript persistence, which the watchdog and
 # the zero-output retry read, and compaction off.
-_GIT_READS = git_read_rules('log', 'diff', 'status', 'show', 'rev-parse', 'ls-files')
+_GIT_READS = git_read_rules(
+    'log', 'diff', 'status', 'show', 'rev-parse', 'ls-files', 'merge-base', 'ls-tree',
+)
 
 _ALLOWED_TOOLS: list[str] = [
     'Read',
@@ -608,6 +612,7 @@ async def run_dry_run_unblock(
     cost_store: Any = None,
     block_class: BlockClass | None = None,
     reviews_dir: Path | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -622,6 +627,9 @@ async def run_dry_run_unblock(
 
     *reviews_dir* is where this dispatch's reviewers wrote their verdicts;
     when omitted it is the task root's (see ``_reviews_directory``).
+
+    *task_priority* is the scheduler's tier lookup for the allowance
+    reserve's task class; without it the task's own tier is used.
     """
     import time
 
@@ -746,6 +754,7 @@ async def run_dry_run_unblock(
         # `md` comes from the single task fetch above the prompt build.
         decision = await resolve_and_record_route(
             role_name='unblock_auto',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 ua_cfg.model, ua_cfg.effort, ua_cfg.budget_usd, ua_cfg.max_turns,
             ),
@@ -756,6 +765,10 @@ async def run_dry_run_unblock(
             scheduler=scheduler,
             cost_store=cost_store,
             phase=WorkflowState.BLOCKED,
+        )
+        work_class = task_work_class(
+            project_id=project_id or None, task_id=task_id, role='unblock_auto',
+            lookup=task_priority, own_priority=task_doc.get('priority') if task_doc else None,
         )
 
         async def _one_attempt(session_id: str) -> Any:
@@ -768,6 +781,7 @@ async def run_dry_run_unblock(
                 task_id=task_id,
                 project_id=project_id,
                 role='unblock_auto',
+                work_class=work_class,
                 cap_wait_sanity_secs=_DRY_RUN_CAP_WAIT_SANITY_SECS,
                 # A fire-and-forget read-only investigation has no mid-work
                 # state worth resuming.
@@ -1191,7 +1205,7 @@ def _build_entry(result: Any, *, reason: str, budget_usd: float) -> dict[str, An
             'status': 'investigation_failed',
             'proposal_text': (
                 f'Investigation failed: subtype={result.subtype}; '
-                f'output={result.output[:200]}'
+                f'output={clip_passage(result.output or "")}'
             ),
             'risk_label': _HUMAN_REVIEW_REQUIRED,
             'files_referenced': [],

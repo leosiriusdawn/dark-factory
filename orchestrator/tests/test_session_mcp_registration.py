@@ -155,7 +155,7 @@ class TestRequiredSessionServers:
     def test_required_servers_are_ones_the_composer_injects(self, role, tmp_path):
         mcp_config = compose_invocation_mcp_config(
             role, mcp=None, escalation_url=None, cwd=tmp_path, task_root=tmp_path,
-            strict_mcp_config=False,
+            strict_mcp_config=False, sandboxed=role.sandboxed,
         )
         injected = frozenset((mcp_config or {}).get('mcpServers', {}))
         assert required_session_servers(role) <= injected <= PER_INVOCATION_MCP_SERVERS

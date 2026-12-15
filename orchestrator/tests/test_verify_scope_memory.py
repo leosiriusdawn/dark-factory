@@ -23,13 +23,14 @@ from _real_project_slice import real_project_slice as real_project_slice
 from shared.cgroup_slice import project_slice_name
 
 from orchestrator.config import (
-    FusedMemoryConfig,
     ModuleConfig,
     OrchestratorConfig,
     VerifyCgroupMemoryConfig,
     apply_reload,
 )
 from orchestrator.verify import run_verification
+
+pytestmark = pytest.mark.medium
 
 _TEST_CMD = 'true test-leg'
 _LINT_CMD = 'true lint-leg'
@@ -183,6 +184,7 @@ class TestRealScopeMemoryLimits:
     prefix drop-in can match the scope and override its limits.
     """
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_task_scope_reads_back_configured_limits(
         self, worktree, real_project_slice: RealProjectSlice,
@@ -195,7 +197,7 @@ class TestRealScopeMemoryLimits:
             verify_cgroup_memory=VerifyCgroupMemoryConfig(
                 high_gib=high, max_gib=cap, swap_max_gib=swap,
             ),
-            fused_memory=FusedMemoryConfig(project_id=real_project_slice.project_id),
+            project_root=real_project_slice.project_root,
         )
         module_config = ModuleConfig(
             prefix='pkg',

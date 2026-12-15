@@ -17,8 +17,9 @@ from shared.task_metadata import parse_metadata
 
 from fused_memory import memory_metadata
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.reconciliation.audit_trail_rotation import (
+from fused_memory.recon_state.audit_trail_rotation import (
     ARCHIVE_MAX_BYTES,
+    HINT_QUERIES_EXECUTED,
     HISTORY_KEEP,
     HISTORY_MAX,
     ROLLUP_KEY,
@@ -37,7 +38,6 @@ from fused_memory.reconciliation.audit_trail_rotation import (
     task_payload_bytes,
     unrotatable_reason,
 )
-from fused_memory.reconciliation.context_assembler import HINT_QUERIES_EXECUTED
 from fused_memory.reconciliation.prompts.stage2 import (
     STAGE2_SYSTEM_PROMPT,
     build_stage2_system_prompt,

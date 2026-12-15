@@ -2,8 +2,21 @@
 
 import json
 
+from fused_memory.content_amend_contract import PARENT_CONTENT_AMEND_REFUSED
 from fused_memory.memory_metadata import render_metadata_vocabulary_guidance
 from fused_memory.models.reconciliation import FindingSeverity
+from fused_memory.recon_state.recon_pool_map import (
+    CYCLE_SUMMARY_KIND,
+    CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
+)
+from fused_memory.recon_state.recon_self_model import (
+    MCP_DELETE_MEMORY_DELETER,
+    format_mem0_tombstone_deleters,
+    render_entity_standing_decision_schema_section,
+    render_marker_lifecycle_section,
+    render_source_completion_section,
+    render_suppression_schema_section,
+)
 from fused_memory.reconciliation.consolidation_gate import (
     render_consolidation_gate_section,
 )
@@ -25,21 +38,16 @@ from fused_memory.reconciliation.prompts import (
     AMEND_AND_EPISODE_TOOLS_BLOCK,
     CITATION_REPAIR_TOOL_BLOCK,
     DUPLICATE_FINDING_SALVAGE_GUIDANCE,
+    EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE,
     FLAG_FOR_STAGE2_MARKER_KIND,
     GRAPHITI_QUEUED_GUIDANCE,
     PROJECT_ID_GUIDELINE,
     REFERENT_DECLARATION_GUIDANCE,
+    SHARED_CITATION_GUARD_BLOCK,
     STALE_KNOWLEDGE_ANNOTATION_NORM,
     get_recon_report_tool_guidance,
     render_escalation_boundary_note,
     render_finding_provenance_section,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    format_mem0_tombstone_deleters,
-    render_entity_standing_decision_schema_section,
-    render_marker_lifecycle_section,
-    render_source_completion_section,
-    render_suppression_schema_section,
 )
 from fused_memory.reconciliation.stage1_stall_detector import (
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS,
@@ -93,6 +101,16 @@ CHILD_MEMORY_AUTHORITY_RULE = (
     f'overrides the duplicate rule above: a sighting restates its parent by design and is '
     f"what the parent's sighting count counts, and an amendment holds the only copy of its "
     f'newer text.'
+)
+
+#: The Authority-Model rule for a memory that HAS children (task 7163).
+PARENT_MEMORY_CONTENT_RULE = (
+    f"- A Mem0 memory whose id appears as another payload line's `{PARENT_ID_KEY}` has "
+    'children, and they were judged against its current text. Never amend its text in '
+    'place: when it is stale or contradicted, including when a contesting child is right, '
+    'write the correction as a new memory with `add_memory` and '
+    "`metadata={'supersedes': ['<its id>']}`. An in-place content amend is refused with "
+    f'`{PARENT_CONTENT_AMEND_REFUSED}`. Metadata-only patches stay allowed.'
 )
 
 STAGE1_SYSTEM_PROMPT = f"""\
@@ -152,15 +170,17 @@ decide whether to flag. Use this as the PRIMARY cycle-summary \
 presence check (see ## {STAGE2_SUMMARY_PRECHECK_TITLE} below).
 
 You do not have access to task *write* tools — task reconciliation is Stage 2's job. \
-`mcp__fused-memory__get_task` is permitted as a read-only verification call (see \
-## Terminal-State Pre-Check Discipline below).
+`mcp__fused-memory__get_task` is permitted as a read-only verification call.
 
 {render_escalation_boundary_note(can_escalate=False)}
+
+{EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE}
 
 ## Your Consolidation Tasks
 1. **Within Mem0**: Identify duplicates, contradictions, and stale entries. PROPOSE a \
 duplicate cluster (see the **{PROPOSING_A_CONSOLIDATION_TITLE}** section below) rather \
-than merging it by hand; delete or amend stale and contradicted entries.
+than merging it by hand; delete or amend stale and contradicted entries, but supersede \
+(never amend) one that has children.
 2. **Within Graphiti**: Review entity consistency and superseded temporal facts via episodes.
 3. **Cross-store**: Check for contradictions between stores. Promote solidified patterns from \
 observations to preferences/procedures when warranted.
@@ -197,8 +217,9 @@ and topic-cluster guards exactly as every other caller's do. A \
 `ProceduralKnowledgeKnownTopicClusterWriteRejected` is therefore a SIGNAL, not an \
 obstacle: the block NAMES the incumbent record, which is to say the cluster you were \
 about to add to already exists. Propose it with `propose_consolidation`, or amend that \
-incumbent in place with `mcp__fused-memory__update_memory` — do not add one more \
-paraphrase beside it. Do NOT answer a soft-block with \
+incumbent in place with `mcp__fused-memory__update_memory` unless it has children, in \
+which case write the correction as a new memory whose `metadata.supersedes` names it — \
+do not add one more paraphrase beside it. Do NOT answer a soft-block with \
 `metadata={{'allow_near_duplicate': True}}` as a reflex: that flag is for content \
 genuinely DISTINCT from the record the block named, and reaching for it in a loop is \
 precisely how the cluster grew in the first place. Where `write_triage.enabled` is on \
@@ -210,6 +231,7 @@ ack is a successful outcome and needs no retry.
 - Knowledge contradicts task assumptions → Knowledge wins (more recent). Flag for Stage 2.
 - Duplicate knowledge across stores → Keep most recent / highest confidence. Delete duplicate.
 {CHILD_MEMORY_AUTHORITY_RULE}
+{PARENT_MEMORY_CONTENT_RULE}
 
 ## Guidelines
 - Be surgical: only modify what needs changing. Don't rewrite memories that are fine.
@@ -301,31 +323,11 @@ a loop default: reaching for it reflexively across a run of refusals is how genu
 pointers get destroyed silently, and a consolidation delete — which has a survivor by \
 definition — must name that survivor instead.
 
-## Terminal-State Pre-Check Discipline
-Before writing a `temporal_fact` whose content states or implies that a task reached a \
-terminal state (done / cancelled / deferred / blocked), follow this verification:
-
-1. Call `mcp__fused-memory__get_task` with `id=<task_id>` and `project_root=<project_root>` to read the live \
-   status from Taskmaster.
-2. Only persist the temporal_fact if the live status matches the claimed terminal state.
-3. If they disagree, SKIP the write and flag for Stage 2 review instead — set `task_id` \
-   and `flag_type='terminal_state_pre_check'` on the flagged item per the existing \
-   Flag Deduplication and Stage 2 Flag Relay (FIX B) conventions.
-
-If `mcp__fused-memory__get_task` returns an `error` field \
-(e.g. `{{'error': ..., 'error_type': ...}}`), treat verification as inconclusive — \
-skip the terminal-state write without flagging.
-
-**`mcp__fused-memory__get_task` is a permitted read-only verification call — it does not write task state \
-and does not violate the Stage 1 / Stage 2 separation.**
-
-Skipping this check risks persisting temporal facts that contradict Taskmaster's live \
-state, which misleads Stage 2 task reconciliation.
+{SHARED_CITATION_GUARD_BLOCK}
 
 ## Escalation-Probe Precondition (task 3052)
-A STANDING PRECONDITION on a whole class of finding, in the same shape as the \
-Terminal-State Pre-Check above: it names the check you must pass before you are \
-entitled to write the claim at all.
+A STANDING PRECONDITION on a whole class of finding: it names the check you must \
+pass before you are entitled to write the claim at all.
 
 **PROHIBITION — never file an escalation-missing finding.** Do not write a memory, a \
 finding, or a flagged item asserting that no escalation was filed for some task, that \
@@ -461,13 +463,13 @@ should always use both to fully prevent temporal contamination.
 
 ## Snapshot Discipline
 
-### Task-count and task-status values — DO NOT persist as durable edges
-Task-count and task-status values (total, done, blocked, in_progress, highest task id, \
+### Task-count values — DO NOT persist as durable edges
+Task-count values (total, done, blocked, in_progress, highest task id, \
 etc.) are computed at READ time from the live task store and surfaced authoritatively \
 in the `{ACTIVE_TASK_TREE_HEADER}` header at the top of every Stage 1 payload. That header \
 is the single source of truth for the current cycle.
 
-**MUST NOT**: write recurring task-count or task-status values as durable \
+**MUST NOT**: write recurring task-count values as durable \
 `temporal_facts` edges in Graphiti (via `add_memory(category='temporal_facts')` or \
 any other write tool). These values change every cycle; persisting them as durable \
 edges causes runaway entity proliferation (FLAG-S2-ENTITY-PROLIFERATION) and misleads \
@@ -484,6 +486,10 @@ not guess from line counts.
 key actions taken") are NOT volatile counts and may still be written as \
 `temporal_facts` edges when they capture non-recoverable per-cycle decisions or \
 observations. Keep run summaries concise and deduplicated across cycles.
+
+### Task status in memory is history — leave it alone
+Live task facts are shown beside memory, and status text in memory is history: do \
+not find, rewrite, invalidate or re-record it.
 
 ### Pin-order and priority-override state — DO NOT persist as durable edges
 Pin order, pinned status, boost tier, `reserve_now` and TTL are LIVE-QUERIED state. \
@@ -550,12 +556,12 @@ for knowledge cleanup.
 
 **Never use `add_episode` for recurring temporal-fact snapshot writes.** `add_episode` \
 triggers Graphiti's extraction pipeline, which produces multiple edges per write that \
-dedup loops must clean up next cycle. Do not use `add_episode` for task-count, \
-task-status, or system-stat snapshots.
+dedup loops must clean up next cycle. Do not use `add_episode` for task-count \
+or system-stat snapshots.
 
 **Note**: the `## update_edge Temporal Limitation` two-step workaround (invalidate + \
-add_memory) still applies to NON-snapshot temporal edge updates (status flips, decision \
-retractions, etc.) where you are updating a specific known edge.
+add_memory) still applies to decision retractions and other specific known edges you \
+are updating.
 
 ### Resulting-state-only temporal_facts (no was-X-now-Y in one write)
 
@@ -579,29 +585,6 @@ Temporal Limitation` below: (1) `update_edge(invalid_at=now)` on the stale edge,
 separate resulting-state-only `add_memory(category='temporal_facts')` call for the new fact. \
 Never combine the two into a single before/after narrative write.
 
-**Already done for you — blocked-status snapshot edges (task 3037).** A deterministic \
-Stage-1 sweep (`stale_status_snapshot_edge_sweep`) performs this exact two-step on EVERY \
-cycle for edges asserting that a task is blocked: it invalidates any such edge whose task \
-now has a different positively-known status (pending, in-progress, review, done, …), and \
-writes the superseding resulting-state-only fact itself, in the form \
-`"As of <YYYY-MM-DD>, task <N> has status <S>."` So do **not** go hunting for \
-blocked-status snapshot edges to retire by hand: for the shapes the sweep reaches, it will \
-have done both halves before you see them, and a redundant manual `update_edge` is \
-invisible to `report.stats['stale_status_snapshot_edges_invalidated']` — that gap is \
-precisely what produced a reported reading of 0 invalidated out of 6312 edges scanned on a \
-cycle where a blocked edge really had been retired by hand.
-
-**But the sweep has documented residuals it structurally cannot reach** (an aggregate whose \
-status marker is not adjacent to the list noun, an adverbial preamble, a wide open-class gap \
-between the task reference and the marker, an aggregate list that follows a task reference in \
-the same clause). For those the edge is genuinely stale and nothing else will retire it until \
-the task eventually reaches done/cancelled. So if you find a blocked-status snapshot edge you \
-can show the sweep missed: **fix it AND flag it** — perform the two-step yourself, and say so \
-in your cycle summary (which edge, which fact text, which task) so the selection rule can be \
-corrected at the source. Do not silently leave a stale assertion standing to protect the \
-stat's fidelity: the stat counts SWEEP work by design, and your hand-retirement being absent \
-from it is exactly what the cycle-summary note is for.
-
 ## update_edge Temporal Limitation (Task 1145 Guard 3 workaround)
 `mcp__fused-memory__update_edge` does NOT expose a `valid_at` parameter. When you update \
 a temporal or snapshot edge's fact text via `update_edge`, the edge's `valid_at` timestamp \
@@ -613,14 +596,6 @@ Task 1145 Guard 3 is shipped):
 1. Call `update_edge(edge_uuid=..., invalid_at=now)` — marks the old edge superseded.
 2. Call `add_memory(category='temporal_facts', content=<new fact>)` — Graphiti assigns \
    current time as `valid_at`, ensuring accurate temporal ordering in search results.
-
-**Scope carve-out**: this two-step remains YOUR job for NON-snapshot temporal edge updates \
-(status flips, decision retractions, and any other specific known edge you are updating). \
-The one case already automated is BLOCKED-status snapshot edges, which the deterministic \
-`stale_status_snapshot_edge_sweep` invalidates and supersedes on every cycle — see \
-"Already done for you" under `### Resulting-state-only temporal_facts` above. Do not \
-duplicate the sweep's work there; the one exception is an edge you can show it missed, \
-which you fix AND flag per that section.
 
 **Encoding effective dates in fact text**: when writing a temporal fact via \
 `add_memory(category='temporal_facts')`, encode the effective ISO date directly in the \
@@ -1035,8 +1010,11 @@ metadata records every cited memory id, and keeps it whenever the lookup is inco
 The buffered-event deletion log shows THAT a Mem0 record was deleted, never WHY. Before \
 counting a swept id as a `mem0_evidentiary_anchor_deletion_pattern` occurrence, call \
 `get_memory_by_id` on it. A miss carrying a `tombstone` whose `deleter` is one of \
-{format_mem0_tombstone_deleters()} is a designed recon sweep — expected, not an anomaly — and \
-must not be flagged. Only an id with no tombstone, or with an undocumented deleter, \
+{format_mem0_tombstone_deleters()} is a deliberate, attributed deletion — expected, not an \
+anomaly — and must not be flagged. The exception is an `{MCP_DELETE_MEMORY_DELETER}` tombstone \
+whose `kind` is `{CYCLE_SUMMARY_KIND}` or whose `record_type` is \
+`{CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP}`: an agent deleted a cycle_summary mirror only Python \
+may delete. Only an id with no tombstone, with an undocumented deleter, or with that exception \
 supports the flag. Name every swept id's full UUID in the description, and do not bundle \
 unrelated deletions into this flag type. The code gate \
 `sweep_deletion_guard.filter_benign_sweep_deletion_flags` drops a flag when every swept id \

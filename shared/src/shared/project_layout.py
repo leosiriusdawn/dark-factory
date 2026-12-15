@@ -13,6 +13,10 @@ from pathlib import Path
 __all__ = [
     'ESCALATION_QUEUE_RELPATH',
     'KNOWN_PROJECT_ROOTS_ENV',
+    'MARKUP_GUARD_JOURNAL_RELPATH',
+    'USAGE_ACCOUNTS_FILE_ENV',
+    'USAGE_ACCOUNTS_RELPATH',
+    'VERIFY_LOGS_RELPATH',
     'CheckoutRootError',
     'StrPath',
     'agent_transcripts_dir',
@@ -20,21 +24,32 @@ __all__ = [
     'escalation_queue_dir',
     'known_project_roots',
     'main_checkout_of',
+    'markup_guard_journal_dir',
     'offline_lane_dir',
     'orchestrator_data_dir',
     'park_eviction_requests_db',
+    'reconciliation_escalation_queue_dir',
+    'reconciliation_ledger_db',
     'reconciliation_tickets_db',
+    'resume_record_db',
     'runs_db',
     'scheduler_eligibility_db',
     'scheduler_overrides_db',
     'scheduler_state_json',
+    'source_checkout',
     'startup_failures_json',
     'tasks_db',
+    'usage_accounts_file',
     'verify_logs_dir',
+    'verify_outcomes_db',
 ]
 
 ESCALATION_QUEUE_RELPATH = 'data/escalations'
+MARKUP_GUARD_JOURNAL_RELPATH = 'data/orchestrator/markup-guard'
 KNOWN_PROJECT_ROOTS_ENV = 'DASHBOARD_KNOWN_PROJECT_ROOTS'
+USAGE_ACCOUNTS_RELPATH = 'config/usage-accounts.yaml'
+USAGE_ACCOUNTS_FILE_ENV = 'USAGE_ACCOUNTS_FILE'
+VERIFY_LOGS_RELPATH = 'data/verify-logs'
 
 StrPath = str | os.PathLike[str]
 
@@ -55,8 +70,13 @@ def offline_lane_dir(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'offline-lane'
 
 
+def markup_guard_journal_dir(root: StrPath) -> Path:
+    """Beside agent-transcripts, under the repo-root-gitignored /data/, so a journal line never reaches a diff or a verify."""
+    return Path(root) / MARKUP_GUARD_JOURNAL_RELPATH
+
+
 def verify_logs_dir(root: StrPath) -> Path:
-    return Path(root) / 'data' / 'verify-logs'
+    return Path(root) / VERIFY_LOGS_RELPATH
 
 
 def runs_db(root: StrPath) -> Path:
@@ -83,6 +103,18 @@ def scheduler_eligibility_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'scheduler_eligibility.db'
 
 
+def resume_record_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'resume_record.db'
+
+
+def verify_outcomes_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'verify_outcomes.db'
+
+
+def usage_accounts_file(root: StrPath) -> Path:
+    return Path(root) / USAGE_ACCOUNTS_RELPATH
+
+
 def tasks_db(root: StrPath) -> Path:
     return Path(root) / '.taskmaster' / 'tasks' / 'tasks.db'
 
@@ -90,6 +122,16 @@ def tasks_db(root: StrPath) -> Path:
 def reconciliation_tickets_db(root: StrPath) -> Path:
     """fused-memory's tickets.db at its DEFAULT reconciliation.data_dir; a configured data_dir moves it."""
     return Path(root) / 'data' / 'reconciliation' / 'tickets.db'
+
+
+def reconciliation_ledger_db(root: StrPath) -> Path:
+    """fused-memory's recon ledger (reconciliation.db, holding the recon_ledger table) at its DEFAULT reconciliation.data_dir; a configured data_dir moves it."""
+    return Path(root) / 'data' / 'reconciliation' / 'reconciliation.db'
+
+
+def reconciliation_escalation_queue_dir(root: StrPath) -> Path:
+    """fused-memory's recon escalation queue (reconciliation.escalation_queue_dir) at its DEFAULT, beside the recon ledger; a configured queue dir moves it."""
+    return Path(root) / 'data' / 'reconciliation' / 'escalations'
 
 
 def known_project_roots(environ: Mapping[str, str] = os.environ) -> tuple[Path, ...]:
@@ -106,6 +148,11 @@ class CheckoutRootError(RuntimeError):
 
 
 _PROBE_ERRORS = (OSError, ValueError)
+
+
+def source_checkout() -> Path:
+    """The checkout whose source tree this module was imported from (editable install); no git probing, so it never raises, and a linked worktree answers with itself, unlike default_project_root."""
+    return Path(__file__).resolve().parents[3]
 
 
 def default_project_root() -> Path:

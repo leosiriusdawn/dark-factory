@@ -9,6 +9,9 @@
 //      Task-detail tab_tasks.jsx::ModuleLocksSection;
 //   4. the filed cell (filedCellState), at one site: tab_tasks.jsx::TaskDetail's
 //      'filed' kv row — the task's filing time and its named proxy.
+//   5. the dependency chips' titles (titledDeps), at two sites: tabs.jsx::DepsCell
+//      and tab_tasks.jsx::TaskDetail — rows ship each dep as {id, done}, and its
+//      title is its own row's.
 //
 // THE LOCKS CELL JOINED FOR THE SAME REASON THE FIRST TWO ARE HERE. The
 // Locks column is a cell of the identical task row, and its decision was a
@@ -291,6 +294,15 @@ function filedCellState(task) {
   return { text: `${date} (source not recorded)`, title: `filed ${iso}; time proxy not recorded` };
 }
 
+// ── What is each dependency chip titled? ──
+// The task's deps, each a new object titled from the dep's own row in
+// `rowById` (a Map from row uid to row), or '' when the view holds no row for
+// it. The server only ever titled a dep it found among the same payload's
+// rows, so the title is not shipped twice.
+function titledDeps(task, rowById) {
+  return (task.deps || []).map((dep) => ({ ...dep, title: rowById.get(dep.id)?.title || '' }));
+}
+
 // Module-unique export const, never a bare `API` — see the
 // shared-classic-script-scope note in graph_layout.js's header, enforced at
 // runtime by dashboard/tests/js/classic_script_scope.test.mjs. A collision
@@ -298,7 +310,7 @@ function filedCellState(task) {
 // top-level destructures in tab_tasks.jsx and tabs.jsx.
 const TASK_ROW_CELLS_API = {
   strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, filedCellState,
-  STRAND_TITLE, MUTED_COLOR,
+  titledDeps, STRAND_TITLE, MUTED_COLOR,
 };
 
 if (typeof module !== 'undefined' && module.exports) {

@@ -84,6 +84,7 @@ this guard actually runs under FULL_SUITE and merge-role
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import shlex
@@ -93,9 +94,8 @@ import tomllib
 
 import pytest
 import verify_command_invariants as vci
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -217,7 +217,9 @@ def _run_documented_query(body, marker):
     _target_subprocess_env`` strips ``VIRTUAL_ENV`` and the venv ``bin`` dir from
     PATH so a target resolves its own ``.venv``, so a PATH-resolved ``python``
     could be a system interpreter with none of these packages installed and would
-    go falsely red under verify. See the module docstring.
+    go falsely red under verify. See the module docstring. The child inherits this
+    process's environment on purpose, so the documented query resolves exactly as an
+    agent's shell would.
     """
     try:
         completed = subprocess.run(
@@ -226,6 +228,7 @@ def _run_documented_query(body, marker):
             text=True,
             timeout=_QUERY_TIMEOUT_SECS,
             check=False,
+            env=dict(os.environ),
         )
     except subprocess.TimeoutExpired:
         # The scoping gate. A scoped import query returns in well under a second;

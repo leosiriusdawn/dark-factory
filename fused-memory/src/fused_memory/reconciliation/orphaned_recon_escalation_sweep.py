@@ -81,6 +81,8 @@ import asyncio
 import logging
 from typing import Any, NamedTuple
 
+from shared.task_statuses import TERMINAL
+
 logger = logging.getLogger(__name__)
 
 # The two recon stale families this reaper covers.  Both are pending L1
@@ -97,13 +99,6 @@ REAPABLE_STALE_CATEGORIES: frozenset[str] = frozenset({
     'reconciliation_stale_gate_backlog',
     'reconciliation_stale_human_operator',
 })
-
-# Subject statuses from which a task can never return to ``blocked`` and so
-# can never re-qualify for re-selection by
-# ``stage1_stall_detector.py::extract_stalled_gate_backlog_task_ids``.
-# ``deferred`` is deliberately NOT here: a deferred task can be un-deferred
-# back into ``blocked``, so reaping its record would re-arm the filing rule.
-TERMINAL_TASK_STATUSES: frozenset[str] = frozenset({'done', 'cancelled'})
 
 # Stage-1 flag identity.  Together with the str-coerced subject ``task_id``
 # these form ``flag_dedup.compute_flag_signature``'s key, so the flag earns a
@@ -305,8 +300,9 @@ def classify_orphan(esc, statuses):
     Returns one of:
 
     - ``'terminal'`` — the subject's sole status is in
-      ``TERMINAL_TASK_STATUSES``.  The record is moot and provably cannot
-      churn if closed: selection requires ``status == 'blocked'``.
+      ``shared.task_statuses.TERMINAL``.  The record is moot and provably
+      cannot churn if closed: selection requires ``status == 'blocked'``
+      (``stage1_stall_detector.py::extract_stalled_gate_backlog_task_ids``).
     - ``'missing'`` — the subject has no row in the census at all.  The
       caller MUST have built that census cross-tag-complete (see
       ``_project_status_census``), because "absent from a single tag" is not
@@ -324,7 +320,8 @@ def classify_orphan(esc, statuses):
       verdict happened to coincide.
     - ``'live'`` — any other sole status, including ``blocked`` (the state
       that re-qualifies the subject for re-selection) and ``deferred`` (which
-      can return to ``blocked``).  A ``'live'`` record is never flagged.
+      can be un-deferred back into ``blocked``, so reaping its record would
+      re-arm the filing rule).  A ``'live'`` record is never flagged.
 
     Only ``'terminal'`` and ``'missing'`` are flaggable.
 
@@ -350,7 +347,7 @@ def classify_orphan(esc, statuses):
         return 'missing'
     if len(observed) > 1:
         return 'ambiguous'
-    if next(iter(observed)) in TERMINAL_TASK_STATUSES:
+    if next(iter(observed)) in TERMINAL:
         return 'terminal'
     return 'live'
 

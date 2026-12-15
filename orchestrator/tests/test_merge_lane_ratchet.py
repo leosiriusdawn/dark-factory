@@ -72,7 +72,7 @@ from _merge_lane_ratchet_fixtures import (
     source_measures,
     synthetic_report,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # This module AST-parses the Appendix A cluster (8 CLUSTER_PATHS entries, one
 # of them a glob), plus every *.py under orchestrator/tests/ (one pass,
@@ -100,7 +100,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # enforces it by os._exit()ing the xdist worker -- which with
 # --max-worker-restart=0 truncates the whole session and reports against an
 # innocent test (esc-3980-1). See
-# shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT. That mark is PER ITEM and the slowest single item has always
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT. That mark is PER ITEM and the slowest single item has always
 # sat far below it, so it was never the thing at risk here.
 #
 # NOTE this mark is deliberate and NOT compelled by the family guard
@@ -118,8 +118,10 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # in parallel with the rest of the suite. `xdist_group` is a registered marker;
 # see test_marker_registration_drift.py's allowlist.
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group('merge_lane_ratchet'),
+    pytest.mark.medium,
 ]
 
 _REPO_ROOT = Path(__file__).parents[2]

@@ -32,7 +32,7 @@ EPISODE_WIRE_KEYS = frozenset({
     'name', 'content', 'correlation_id', 'source', 'group_id',
     'source_description', 'project_id', 'agent_id', 'session_id',
     '_causation_id', '_write_op_id', 'temporal_context', 'unverified_claim',
-    'reference_time', 'referents',
+    'reference_time', 'referents', 'declared_links',
 })
 
 

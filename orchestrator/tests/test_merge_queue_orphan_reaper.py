@@ -34,12 +34,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import FakeClock
+from _merge_lane_fakes import FakeClock, lane_timing
 from _packaged_defaults import load_packaged_defaults
 from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
@@ -146,8 +148,10 @@ class TestReapOrphanedMergeWorktreesCore:
     async def test_aged_orphan_reaped_and_ledger_clears(self, git_ops: GitOps) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE),
+        )
         wt = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
 
         # Sanity: the detector flags this orphan BEFORE the sweep runs.
@@ -169,8 +173,10 @@ class TestReapOrphanedMergeWorktreesCore:
     async def test_fresh_orphan_within_grace_not_reaped(self, git_ops: GitOps) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE),
+        )
         # Real ephemeral worktree with a FRESH mtime (not backdated) — within
         # grace at now=_NOW.
         wt = await _new_merge_worktree(git_ops)
@@ -206,8 +212,10 @@ class TestReapOrphanedMergeWorktreesPreservation:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE),
+        )
 
         # (3) aged ephemeral, owned by this worker — expected preserved.
         #     Ownership is taken the way production takes it: an earlier
@@ -272,8 +280,10 @@ class TestReapOrphanedMergeWorktreesReadoption:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE),
+        )
         # Aged past grace — if this were an ordinary orphan it would be
         # reaped, but it backs a recovered in-flight merge so it must be
         # re-adopted instead.
@@ -336,8 +346,10 @@ class TestReapOrphanedMergeWorktreesFailOpen:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE),
+        )
         wt_a = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
         wt_b = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
 
@@ -367,8 +379,10 @@ class TestReapOrphanedMergeWorktreesFailOpen:
     ) -> None:
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE),
+        )
         orphan = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
 
         async def _boom(branch: str) -> Path | None:
@@ -406,8 +420,10 @@ class TestReapOrphanedMergeWorktreesFailOpen:
 
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE),
+        )
 
         # A recovered in-flight worktree re-adopted BEFORE the reap scan.
         inflight = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
@@ -472,8 +488,10 @@ class TestReapShape1InterruptedTeardown:
 
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE),
+        )
         wt = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
 
         # Simulate shape-1: remove the .git/worktrees/<name> admin dir (located
@@ -535,15 +553,14 @@ class TestPeriodicReapHelper:
         # seeding contract itself.
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), clock=FakeClock(time=0.0),
+            timing=lane_timing(worktree_grace_secs=_GRACE, periodic_reap_min_age_secs=_GRACE),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
-        # The periodic sweep destroys at PERIODIC_REAP_MIN_AGE_SECS, not at
+        # The periodic sweep destroys at periodic_reap_min_age_secs, not at
         # the detection grace (task 3018 step-14 — see
         # TestPeriodicReapDestructiveFloor for that split's own coverage).
-        # Pinned to _GRACE here so this test keeps testing what it is ABOUT —
+        # Pinned to _GRACE above so this test keeps testing what it is ABOUT —
         # first-call/owned-preservation semantics — rather than incidentally
         # re-testing the age floor.
-        worker.PERIODIC_REAP_MIN_AGE_SECS = _GRACE
 
         # An AGED worktree this worker owns, registered through the public
         # re-adoption path (see test_sweep_reaps_only_the_genuine_orphan).
@@ -579,12 +596,11 @@ class TestPeriodicReapHelper:
         # seed: at 0.0 the first call below is due against this test's _NOW.
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), clock=FakeClock(time=0.0),
+            timing=lane_timing(worktree_grace_secs=_GRACE, periodic_reap_min_age_secs=_GRACE),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
         # See test_first_call_reaps_orphan_preserves_owned: pin the task-3018
         # destruction floor to _GRACE so this test stays about the INTERVAL
         # rate-limit, not the age floor.
-        worker.PERIODIC_REAP_MIN_AGE_SECS = _GRACE
         worker._reap_interval_s = 50.0
 
         # First call: nothing to reap yet, but it still runs (no prior call)
@@ -638,9 +654,8 @@ class TestPeriodicReapHelper:
 
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), clock=FakeClock(time=_NOW),
+            timing=lane_timing(worktree_grace_secs=_GRACE, periodic_reap_min_age_secs=_GRACE),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = _GRACE
         orphan = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
 
         await worker._maybe_reap_orphaned_merge_worktrees(now=_NOW + 30)
@@ -702,11 +717,10 @@ class TestHeartbeatLoopReapWiring:
 
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), clock=FakeClock(time=_NOW),
+            timing=lane_timing(worktree_grace_secs=_GRACE, periodic_reap_min_age_secs=_GRACE),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
         # See TestPeriodicReapDestructiveFloor for the floor's own coverage;
         # pinned here so this test stays about the loop wiring.
-        worker.PERIODIC_REAP_MIN_AGE_SECS = _GRACE
         orphan = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
 
         # Before/after around the loop, in the shape of the sibling at
@@ -893,7 +907,7 @@ class TestHeartbeatLoopReapWiring:
 #
 # Promoting reap_orphaned_merge_worktrees from a startup-only sweep to a
 # steady-state one (steps 1-8 above) silently re-purposed
-# RESOURCE_AUDIT_WORKTREE_GRACE_SECS from a *detection* threshold into a
+# the worktree grace from a *detection* threshold into a
 # *destruction* deadline.  Those are different questions with different right
 # answers: "old enough to be worth REPORTING" is deliberately eager, while
 # "old enough that destroying it cannot interrupt live work" must be
@@ -926,12 +940,10 @@ def _shipped_cold_command_timeout_secs() -> float:
 
 @pytest.mark.asyncio
 class TestPeriodicReapDestructiveFloor:
-    """The periodic sweep destroys only past PERIODIC_REAP_MIN_AGE_SECS (3018).
+    """The periodic sweep destroys only past the periodic reap floor (3018).
 
-    RED until step-14 GREEN adds PERIODIC_REAP_MIN_AGE_SECS and the
-    ``min_age_secs`` parameter: today the periodic helper destroys at the
-    detection grace, so a tree in the detect-but-do-not-destroy band is
-    deleted.
+    The floor is ``LaneTimingBudgets.periodic_reap_min_age_secs``; the
+    detection grace is ``LaneTimingBudgets.worktree_grace_secs``.
     """
 
     async def test_periodic_floor_exceeds_detection_grace_and_cold_ceiling(
@@ -939,8 +951,8 @@ class TestPeriodicReapDestructiveFloor:
     ) -> None:
         """The floor is DERIVED, not guessed — assert the relations it must hold.
 
-        Asserts relations rather than the literal 21600.0 so a future retune of
-        either constant stays free as long as the derivation still holds.
+        Asserts relations rather than a literal so a future retune of a
+        margin stays free as long as the derivation still holds.
 
         (a) strictly above the DETECTION grace — otherwise the two thresholds
             are the same number wearing two hats, which is exactly the
@@ -956,10 +968,9 @@ class TestPeriodicReapDestructiveFloor:
         below that 2x ceiling, so it would not actually clear a slow cold
         verify.
         """
-        from orchestrator.merge_lane.worker import SpeculativeMergeWorker
-
-        floor = SpeculativeMergeWorker.PERIODIC_REAP_MIN_AGE_SECS
-        detection_grace = SpeculativeMergeWorker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS
+        timing = lane_timing()
+        floor = timing.periodic_reap_min_age_secs
+        detection_grace = timing.worktree_grace_secs
         cold_ceiling = 2 * _shipped_cold_command_timeout_secs()
 
         assert floor > detection_grace, (
@@ -991,9 +1002,8 @@ class TestPeriodicReapDestructiveFloor:
         # test_first_periodic_sweep_is_deferred_by_a_full_interval.
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), clock=FakeClock(time=0.0),
+            timing=lane_timing(worktree_grace_secs=_GRACE, periodic_reap_min_age_secs=_GRACE * 3),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = _GRACE * 3
 
         # Past DETECTION (age > _GRACE) but below the DESTRUCTION floor.
         in_band = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
@@ -1017,7 +1027,7 @@ class TestPeriodicReapDestructiveFloor:
         """Detection is deliberately UNCHANGED — it keeps observing in the band.
 
         The audit stays observation-only (PRD design decision 4) and keeps
-        flagging at RESOURCE_AUDIT_WORKTREE_GRACE_SECS, so a tree in the
+        flagging at the worktree grace, so a tree in the
         detect-but-do-not-destroy band is still reported on every heartbeat.
         It is simply not destroyed yet.  Raising the destruction floor must
         NOT have silently raised the detection threshold with it.
@@ -1029,9 +1039,8 @@ class TestPeriodicReapDestructiveFloor:
         # test_first_periodic_sweep_is_deferred_by_a_full_interval.
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), clock=FakeClock(time=0.0),
+            timing=lane_timing(worktree_grace_secs=_GRACE, periodic_reap_min_age_secs=_GRACE * 3),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = _GRACE * 3
 
         in_band = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
 
@@ -1053,9 +1062,8 @@ class TestPeriodicReapDestructiveFloor:
         # test_first_periodic_sweep_is_deferred_by_a_full_interval.
         worker = SpeculativeMergeWorker(
             git_ops, asyncio.Queue(), clock=FakeClock(time=0.0),
+            timing=lane_timing(worktree_grace_secs=_GRACE, periodic_reap_min_age_secs=_GRACE * 3),
         )
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = _GRACE * 3
 
         aged = await _create_backdated_merge_worktree(git_ops, age=_GRACE * 3 + 10)
 
@@ -1080,14 +1088,15 @@ class TestPeriodicReapDestructiveFloor:
         ``reap_orphaned_merge_worktrees`` with no ``min_age_secs``, and at
         startup there is by construction no in-process live verify to protect
         (the worker's own loops have not run a verify yet).  Pins that the new
-        parameter defaults back to RESOURCE_AUDIT_WORKTREE_GRACE_SECS so that
+        parameter defaults back to the worktree grace so that
         caller's behaviour is unchanged.
         """
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue())
-        worker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS = _GRACE
-        worker.PERIODIC_REAP_MIN_AGE_SECS = _GRACE * 3
+        worker = SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(),
+            timing=lane_timing(worktree_grace_secs=_GRACE, periodic_reap_min_age_secs=_GRACE * 3),
+        )
 
         orphan = await _create_backdated_merge_worktree(git_ops, age=_GRACE + 10)
 
@@ -1100,3 +1109,45 @@ class TestPeriodicReapDestructiveFloor:
         assert report['reaped'] == [str(orphan)], (
             f"the startup sweep's report must be unchanged, got {report!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# task 9140 (INV-16 lane-budgets-exceed-verify-timeouts): the grace and reap
+# floors are the worker's LaneTimingBudgets, handed in at construction.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestGraceAndReapFloorsComeFromTheLaneTiming:
+    _G = 100.0
+    _R = 300.0
+
+    def _worker(self, git_ops: GitOps):
+        from orchestrator.merge_lane.worker import SpeculativeMergeWorker
+
+        return SpeculativeMergeWorker(
+            git_ops, asyncio.Queue(), clock=FakeClock(time=0.0),
+            timing=lane_timing(worktree_grace_secs=self._G, periodic_reap_min_age_secs=self._R),
+        )
+
+    async def test_a_tree_between_grace_and_reap_is_reported_and_survives_the_sweep(
+        self, git_ops: GitOps,
+    ) -> None:
+        worker = self._worker(git_ops)
+        in_band = await _create_backdated_merge_worktree(git_ops, age=self._G + 10)
+        aged = await _create_backdated_merge_worktree(git_ops, age=self._R + 10)
+
+        violations = worker.worktree_ledger_violations(now=_NOW)
+        assert any(str(in_band) in v and 'scheduled for automatic reclaim' in v for v in violations), violations
+
+        await worker._maybe_reap_orphaned_merge_worktrees(now=_NOW)
+        assert not aged.exists(), 'the sweep did not run: the past-reap control tree survived it'
+        assert in_band.exists()
+
+    async def test_the_startup_sweep_destroys_at_grace(self, git_ops: GitOps) -> None:
+        worker = self._worker(git_ops)
+        orphan = await _create_backdated_merge_worktree(git_ops, age=self._G + 10)
+
+        report = await worker.reap_orphaned_merge_worktrees(now=_NOW)
+        assert report['reaped'] == [str(orphan)]
+        assert not orphan.exists()

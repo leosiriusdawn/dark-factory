@@ -17,7 +17,7 @@ attempt row per members key (:func:`adjudication_attempt_key`, K4) and a
 calibration row per adjudicator identity (:func:`adjudicator_calibration_key`,
 K5); this module defines their identities, and their writers own the rest.
 
-Clock-injected like :mod:`fused_memory.reconciliation.recon_ledger`: the
+Clock-injected like :mod:`fused_memory.recon_state.recon_ledger`: the
 builder takes ``now`` and an outcome carries a caller-supplied ``acted_at``
 rather than reading a clock. ``rationale`` and
 ``seeded_from`` are reviewer-facing and never reach canonical text (PRD D2);
@@ -39,12 +39,12 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from fused_memory.models.reconciliation import StageId
-from fused_memory.reconciliation.consolidation_auto import AutoOutcome
-from fused_memory.reconciliation.recon_ledger import (
+from fused_memory.recon_state.recon_ledger import (
     SERVICE_SCOPE_PROJECT_ID,
     ReconLedgerRecord,
     ReconLedgerStore,
 )
+from fused_memory.reconciliation.consolidation_auto import AutoOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -351,6 +351,10 @@ class ProposalOutcome:
 
     An outcome that touched the corpus (``executed``) is the authoritative
     record of the run and the source a reversal reads, so its row never expires.
+
+    ``reused_from`` marks a row whose decision is a memo copy of that row's.
+    ``adjudication_reused_from`` marks a row whose adjudication came from that
+    row's, so no adjudicator call was made for it.
     """
 
     state: ProposalState
@@ -372,9 +376,12 @@ class ProposalOutcome:
     effective_claim: str | None = None
     effective_category: str | None = None
     reused_from: ProposalRef | None = None
+    adjudication_reused_from: ProposalRef | None = None
     adjudication: AdjudicationRecord | None = None
 
     def __post_init__(self) -> None:
+        if self.adjudication_reused_from is not None and self.adjudication is None:
+            raise ValueError('adjudication_reused_from is set but the row carries no adjudication')
         frozen = MappingProxyType({code: tuple(ids) for code, ids in self.repaired.items()})
         object.__setattr__(self, 'repaired', frozen)
 
@@ -406,7 +413,11 @@ class ProposalOutcome:
             'effective_claim': self.effective_claim,
             'effective_category': self.effective_category,
             'reused_from': None if self.reused_from is None else self.reused_from.to_payload(),
-            'adjudication': None if self.adjudication is None else self.adjudication.to_payload(),
+            'adjudication_reused_from': (
+                None if self.adjudication_reused_from is None
+                else self.adjudication_reused_from.to_payload()
+            ),
+            'adjudication':None if self.adjudication is None else self.adjudication.to_payload(),
         }
 
     @classmethod
@@ -442,6 +453,9 @@ class ProposalOutcome:
             effective_claim=_optional_str(payload, 'effective_claim'),
             effective_category=_optional_str(payload, 'effective_category'),
             reused_from=_optional_object(payload, 'reused_from', ProposalRef.from_payload),
+            adjudication_reused_from=_optional_object(
+                payload, 'adjudication_reused_from', ProposalRef.from_payload,
+            ),
             adjudication=_optional_object(payload, 'adjudication', AdjudicationRecord.from_payload),
         )
 
@@ -567,6 +581,21 @@ def newest_per_topic(
     keep = tuple(r for r in records if id(r) in kept)
     superseded = tuple(r for r in records if id(r) not in kept)
     return keep, superseded
+
+
+def row_expired(record: ReconLedgerRecord, now: datetime) -> bool:
+    """Has *record*'s ``expires_at`` passed by *now*?
+
+    A row without one never expires. One that is not a timezone-aware
+    ISO-8601 timestamp cannot be compared, and counts as expired.
+    """
+    if record.expires_at is None:
+        return False
+    try:
+        expires = datetime.fromisoformat(record.expires_at)
+    except ValueError:
+        return True
+    return expires.utcoffset() is None or expires <= now
 
 
 #: :func:`content_sha256` of a record the store does not have. Never a hex digest.

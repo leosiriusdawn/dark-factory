@@ -17,6 +17,7 @@ from test_pure_stdlib_leaves import run_python_child
 
 from shared.cancel_dispositions import (
     CALLER_ACTIONS,
+    CALLER_REASON_KINDS,
     CANCEL_CHILDREN_SKILL,
     CHILD_CANCELLING_ACTIONS,
     DECISION_TABLE,
@@ -30,6 +31,12 @@ from shared.cancel_dispositions import (
     CancelChildrenRefusalCode,
     CancelChildrenView,
     CancelDispositionEntry,
+    CancelReason,
+    CancelReasonInvalid,
+    CancelReasonInvalidReason,
+    CancelReasonKind,
+    CancelReasonRecord,
+    CancelReasonRefusalCode,
     ChildDisposition,
     ChildDispositionVariant,
     ChildKey,
@@ -48,25 +55,35 @@ from shared.cancel_dispositions import (
     MootEntry,
     RepointDisposition,
     RepointEntry,
+    cancel_reason_required_error,
     capped,
     check_targets,
     children_to_json,
     co_cancelled_entry,
     entries_to_json,
     entry_for_parent,
+    legacy_reason,
+    parse_cancel_reason,
     parse_children,
     parse_entries,
+    parse_reason_record,
     parse_superseded_by,
+    preserved_text_fields,
     qualified_task_ref,
+    reason_for_disposition,
+    reason_record_to_json,
     render_cancel_children_rules,
     render_decision_table_markdown,
     rows_to_json,
     sibling_lookup_values,
     stamp_entry,
+    stamp_reason,
     with_entry,
 )
 from shared.task_metadata import parse_metadata
 from shared.task_statuses import TaskStatus
+
+pytestmark = pytest.mark.medium
 
 PARENT = 5869
 PROJECT = 'dark_factory'
@@ -1351,3 +1368,357 @@ def test_an_id_wider_than_a_sqlite_integer_still_yields_both_forms():
     too_wide = str(2**63)
 
     assert sibling_lookup_values(too_wide) == (too_wide, 2**63)
+
+
+# --- the cancel's own reason (task 8264) --------------------------------------
+
+_REASON_TASK = 8264
+_NOTE = 'note'
+_CALLER_KIND_VALUES = sorted(kind.value for kind in CALLER_REASON_KINDS)
+
+
+def _parse_reason(raw: object, *, superseded_by: list[int] | None = None) -> CancelReason:
+    return parse_cancel_reason(raw, task_ids=(_REASON_TASK,), superseded_by=superseded_by)
+
+
+def test_the_reason_kinds_are_the_seven_and_callers_send_all_but_legacy():
+    assert {kind.value for kind in CancelReasonKind} == {
+        'superseded_by',
+        'folded_into',
+        'duplicate_of',
+        'wont_fix',
+        'false_positive',
+        'moot',
+        'legacy',
+    }
+    assert set(CancelReasonKind) - {CancelReasonKind.LEGACY} == CALLER_REASON_KINDS
+
+
+@pytest.mark.parametrize(
+    ('raw', 'superseded_by', 'expected'),
+    [
+        pytest.param(
+            {'kind': 'superseded_by'},
+            [5],
+            CancelReason(kind=CancelReasonKind.SUPERSEDED_BY),
+            id='superseded_by',
+        ),
+        pytest.param(
+            {'kind': 'folded_into', 'target': 7},
+            None,
+            CancelReason(kind=CancelReasonKind.FOLDED_INTO, target=7),
+            id='folded_into',
+        ),
+        pytest.param(
+            {'kind': 'duplicate_of', 'target': 7, 'note': 'n'},
+            None,
+            CancelReason(kind=CancelReasonKind.DUPLICATE_OF, target=7, note='n'),
+            id='duplicate_of-with-note',
+        ),
+        *(
+            pytest.param(raw, None, CancelReason(kind=kind, note=note), id=f'{kind.value}-{label}')
+            for kind in (
+                CancelReasonKind.WONT_FIX,
+                CancelReasonKind.FALSE_POSITIVE,
+                CancelReasonKind.MOOT,
+            )
+            for label, raw, note in (
+                ('bare', {'kind': kind.value}, None),
+                ('with-note', {'kind': kind.value, 'note': 'why'}, 'why'),
+            )
+        ),
+    ],
+)
+def test_each_caller_reason_parses_to_a_frozen_reason(raw, superseded_by, expected):
+    parsed = _parse_reason(raw, superseded_by=superseded_by)
+
+    assert parsed == expected
+    with pytest.raises(ValidationError):
+        setattr(parsed, _NOTE, 'changed')
+
+
+_TOO_LONG_NOTE = 'x' * 501
+
+
+@pytest.mark.parametrize(
+    ('raw', 'superseded_by', 'reason_code', 'field', 'value'),
+    [
+        pytest.param(
+            'wont_fix', None, CancelReasonInvalidReason.INVALID_VALUE, 'cancel_reason',
+            'wont_fix', id='not-a-mapping',
+        ),
+        pytest.param(
+            {'note': 'n'}, None, CancelReasonInvalidReason.MISSING_FIELD,
+            'cancel_reason.kind', None, id='no-kind',
+        ),
+        pytest.param(
+            {'kind': 'nope'}, None, CancelReasonInvalidReason.UNKNOWN_KIND,
+            'cancel_reason.kind', 'nope', id='unknown-kind',
+        ),
+        pytest.param(
+            {'kind': 'legacy'}, None, CancelReasonInvalidReason.SERVER_ONLY_KIND,
+            'cancel_reason.kind', 'legacy', id='legacy',
+        ),
+        pytest.param(
+            {'kind': 'folded_into'}, None, CancelReasonInvalidReason.MISSING_FIELD,
+            'cancel_reason.target', None, id='folded_into-no-target',
+        ),
+        pytest.param(
+            {'kind': 'duplicate_of'}, None, CancelReasonInvalidReason.MISSING_FIELD,
+            'cancel_reason.target', None, id='duplicate_of-no-target',
+        ),
+        pytest.param(
+            {'kind': 'wont_fix', 'target': 7}, None, CancelReasonInvalidReason.FIELD_NOT_ALLOWED,
+            'cancel_reason.target', 7, id='wont_fix-with-target',
+        ),
+        pytest.param(
+            {'kind': 'moot', 'why': 'x'}, None, CancelReasonInvalidReason.FIELD_NOT_ALLOWED,
+            'cancel_reason.why', 'x', id='extra-key',
+        ),
+        pytest.param(
+            {'kind': 'folded_into', 'target': 0}, None, CancelReasonInvalidReason.INVALID_VALUE,
+            'cancel_reason.target', 0, id='target-zero',
+        ),
+        pytest.param(
+            {'kind': 'folded_into', 'target': '7'}, None,
+            CancelReasonInvalidReason.INVALID_VALUE, 'cancel_reason.target', '7',
+            id='target-text',
+        ),
+        pytest.param(
+            {'kind': 'folded_into', 'target': True}, None,
+            CancelReasonInvalidReason.INVALID_VALUE, 'cancel_reason.target', True,
+            id='target-bool',
+        ),
+        pytest.param(
+            {'kind': 'moot', 'note': _TOO_LONG_NOTE}, None,
+            CancelReasonInvalidReason.TEXT_TOO_LONG, 'cancel_reason.note', _TOO_LONG_NOTE,
+            id='note-too-long',
+        ),
+        pytest.param(
+            {'kind': 'duplicate_of', 'target': _REASON_TASK}, None,
+            CancelReasonInvalidReason.TARGET_IS_TASK, 'cancel_reason.target', _REASON_TASK,
+            id='target-is-the-task',
+        ),
+        pytest.param(
+            {'kind': 'superseded_by'}, None, CancelReasonInvalidReason.MISSING_FIELD,
+            'superseded_by', None, id='superseded_by-without-list',
+        ),
+        pytest.param(
+            {'kind': 'superseded_by'}, [], CancelReasonInvalidReason.MISSING_FIELD,
+            'superseded_by', [], id='superseded_by-empty-list',
+        ),
+    ],
+)
+def test_parse_cancel_reason_refuses_with_the_reason_field_and_value(
+    raw, superseded_by, reason_code, field, value
+):
+    with pytest.raises(CancelReasonInvalid) as caught:
+        _parse_reason(raw, superseded_by=superseded_by)
+
+    assert (caught.value.reason_code, caught.value.field, caught.value.value) == (
+        reason_code,
+        field,
+        value,
+    )
+
+
+def test_target_is_task_checks_every_id_of_the_call():
+    with pytest.raises(CancelReasonInvalid) as caught:
+        parse_cancel_reason(
+            {'kind': 'folded_into', 'target': 11}, task_ids=(10, 11), superseded_by=None
+        )
+
+    assert caught.value.reason_code == CancelReasonInvalidReason.TARGET_IS_TASK
+
+
+def test_an_invalid_reason_refusal_is_the_house_payload():
+    refusal = CancelReasonInvalid(
+        CancelReasonInvalidReason.UNKNOWN_KIND, 'cancel_reason.kind', {'nope'}
+    )
+
+    payload = refusal.to_error_dict(task_id='42')
+
+    assert payload['success'] is False
+    assert payload['error'] == CancelReasonRefusalCode.INVALID.value == 'cancel_reason_invalid'
+    assert payload['error_type'] == 'CancelReasonInvalid'
+    assert payload['task_id'] == '42'
+    assert payload['reason_code'] == 'unknown_kind'
+    assert payload['field'] == 'cancel_reason.kind'
+    assert payload['value'] == repr({'nope'})
+    assert payload['accepted_kinds'] == _CALLER_KIND_VALUES
+    assert payload['hint']
+
+
+def test_the_required_refusal_names_the_parameter_and_the_docs():
+    payload = cancel_reason_required_error('42')
+
+    assert payload['success'] is False
+    assert payload['error'] == CancelReasonRefusalCode.REQUIRED.value == 'cancel_reason_required'
+    assert payload['error_type'] == 'CancelReasonRequired'
+    assert payload['task_id'] == '42'
+    assert payload['accepted_kinds'] == _CALLER_KIND_VALUES
+    assert 'cancel_reason=' in payload['hint']
+    assert 'docs/task-authoring.md' in payload['hint']
+
+
+def test_both_refusal_enums_spell_error_type_the_same_way():
+    assert CancelChildrenRefusalCode.INVALID.error_type == 'CancelChildrenInvalid'
+    assert CancelReasonRefusalCode.INVALID.error_type == 'CancelReasonInvalid'
+
+
+_PARENT_REF = qualified_task_ref(PROJECT, PARENT)
+
+
+def test_a_fold_entry_gives_a_folded_into_reason_carrying_its_reason_as_note():
+    entry = FoldEntry(into=9, reason='r', parent=_PARENT_REF, **_STAMP)
+
+    assert reason_for_disposition(entry) == CancelReason(
+        kind=CancelReasonKind.FOLDED_INTO, target=9, note='r'
+    )
+
+
+def test_a_moot_entry_gives_a_moot_reason_carrying_its_reason_as_note():
+    entry = MootEntry(reason='gone', parent=_PARENT_REF, **_STAMP)
+
+    assert reason_for_disposition(entry) == CancelReason(kind=CancelReasonKind.MOOT, note='gone')
+
+
+@pytest.mark.parametrize(
+    'entry',
+    [
+        pytest.param(KeepEntry(parent=_PARENT_REF, **_STAMP), id='keep'),
+        pytest.param(RepointEntry(onto=(3,), parent=_PARENT_REF, **_STAMP), id='repoint'),
+        pytest.param(co_cancelled_entry(parent=_PARENT_REF, **_STAMP), id='co_cancelled'),
+    ],
+)
+def test_an_entry_that_cancels_nothing_has_no_reason(entry):
+    with pytest.raises(ValueError):
+        reason_for_disposition(entry)
+
+
+_REASON_STAMP = {'stamped_at': NOW, 'stamped_by': 'claude-x'}
+
+
+@pytest.mark.parametrize(
+    'record',
+    [
+        pytest.param(
+            stamp_reason(CancelReason(kind=CancelReasonKind.SUPERSEDED_BY), **_REASON_STAMP),
+            id='superseded_by',
+        ),
+        pytest.param(
+            stamp_reason(
+                CancelReason(kind=CancelReasonKind.FOLDED_INTO, target=9, note='r'),
+                **_REASON_STAMP,
+            ),
+            id='folded_into',
+        ),
+        pytest.param(
+            stamp_reason(CancelReason(kind=CancelReasonKind.DUPLICATE_OF, target=9), **_REASON_STAMP),
+            id='duplicate_of',
+        ),
+        *(
+            pytest.param(stamp_reason(CancelReason(kind=kind), **_REASON_STAMP), id=kind.value)
+            for kind in (
+                CancelReasonKind.WONT_FIX,
+                CancelReasonKind.FALSE_POSITIVE,
+                CancelReasonKind.MOOT,
+            )
+        ),
+        pytest.param(
+            legacy_reason(legacy_keys=('cancellation_reason', 'x_cancel_reason'), **_REASON_STAMP),
+            id='legacy',
+        ),
+        pytest.param(legacy_reason(legacy_keys=(), **_REASON_STAMP), id='legacy-no-keys'),
+    ],
+)
+def test_reason_records_round_trip_through_their_json_form(record):
+    wire = reason_record_to_json(record)
+
+    assert isinstance(record, CancelReasonRecord)
+    assert json.loads(json.dumps(wire)) == wire
+    assert parse_reason_record(wire) == record
+
+
+def test_stamp_reason_carries_the_stamp():
+    record = stamp_reason(CancelReason(kind=CancelReasonKind.MOOT), **_REASON_STAMP)
+
+    assert (record.kind, record.stamped_at, record.stamped_by) == (
+        CancelReasonKind.MOOT,
+        NOW,
+        'claude-x',
+    )
+
+
+def test_legacy_reason_points_at_the_legacy_keys():
+    record = legacy_reason(legacy_keys=('x_cancel_reason',), **_REASON_STAMP)
+
+    assert (record.kind, record.legacy_keys, record.target) == (
+        CancelReasonKind.LEGACY,
+        ('x_cancel_reason',),
+        None,
+    )
+
+
+def test_a_record_with_a_naive_stamp_is_rejected():
+    wire = reason_record_to_json(stamp_reason(CancelReason(kind=CancelReasonKind.MOOT), **_REASON_STAMP))
+    wire['stamped_at'] = '2026-11-03T12:00:00'
+
+    with pytest.raises(ValidationError):
+        parse_reason_record(wire)
+
+
+def test_legacy_keys_on_a_caller_kind_are_rejected():
+    with pytest.raises(ValidationError):
+        parse_reason_record(
+            {'kind': 'moot', 'legacy_keys': ['x_cancel_reason'], 'stamped_at': NOW.isoformat()}
+        )
+
+
+_STAMPED_RECORD = reason_record_to_json(
+    stamp_reason(CancelReason(kind=CancelReasonKind.MOOT), **_REASON_STAMP)
+)
+
+
+@pytest.mark.parametrize(
+    ('stored', 'preserved'),
+    [
+        pytest.param({}, {}, id='no-reason'),
+        pytest.param({'cancel_reason': None}, {}, id='null'),
+        pytest.param({'cancel_reason': _STAMPED_RECORD}, {}, id='record'),
+        pytest.param({'cancel_reason': 'text'}, {'x_cancel_reason': 'text'}, id='free-text'),
+        pytest.param(
+            {'cancel_reason': 'text', 'x_cancel_reason': 'text'},
+            {'x_cancel_reason': 'text'},
+            id='free-text-already-preserved',
+        ),
+        pytest.param(
+            {'cancel_reason': 'text', 'x_cancel_reason': 'other'},
+            {'x_cancel_reason_2': 'text'},
+            id='preserved-key-holds-other-text',
+        ),
+        pytest.param(
+            {'cancel_reason': 'text', 'x_cancel_reason': 'a', 'x_cancel_reason_2': 'b'},
+            {'x_cancel_reason_3': 'text'},
+            id='next-key-taken-too',
+        ),
+        pytest.param(
+            {'cancel_reason': {'why': 'x'}}, {'x_cancel_reason': '{"why": "x"}'}, id='malformed-as-json',
+        ),
+        pytest.param(
+            {'cancel_reason': {'kind': 'moot'}}, {'x_cancel_reason': '{"kind": "moot"}'}, id='unstamped',
+        ),
+    ],
+)
+def test_preserved_text_fields_move_every_non_record_aside_and_never_refuse(stored, preserved):
+    assert preserved_text_fields(stored) == preserved
+
+
+def test_the_rules_name_cancel_reason_and_every_caller_kind_but_never_legacy():
+    rules = render_cancel_children_rules()
+
+    assert '`cancel_reason`' in rules
+    for kind in CALLER_REASON_KINDS:
+        assert f'`{kind.value}`' in rules
+    assert CancelReasonKind.LEGACY.value not in rules
+

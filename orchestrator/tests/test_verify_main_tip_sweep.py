@@ -39,15 +39,25 @@ import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.verify import VerifyResult
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers / constants
 # ---------------------------------------------------------------------------
 
 MAIN_SHA = 'a' * 40
+
+_CANON = '/opt/reify-canon/ws'
+_CANON_ENOENT_HINT = (
+    "[Errno 2] No such file or directory: '/opt/reify-canon/ws/target/debug/build/x/out/f'"
+)
 
 PASSING_RESULT = VerifyResult(
     passed=True,
@@ -1023,6 +1033,64 @@ class TestRunMainTipSweepEnoentOwnWorktree:
 
         remove_calls = [c for c in run_calls if 'worktree' in c and 'remove' in c]
         assert remove_calls, 'git worktree remove should run even on drift passthrough'
+
+    def _sweep_with_canon_enoent(
+        self, tmp_path: Path, root: str, *, on_retry: bool,
+    ) -> tuple[tuple[str, VerifyResult] | None, list, int]:
+        """Run the sweep with a build_canon root and an ENOENT naming CANON (task 10785, PRD C8)."""
+        from orchestrator import verify as verify_module
+
+        config = _make_config(tmp_path)
+        config.build_canon = BuildCanonConfig(root=root)
+        git_ops = _make_git_ops(tmp_path)
+        run_calls: list = []
+        calls = 0
+
+        async def _fake_run(cmd, **kwargs):
+            run_calls.append(cmd)
+            return (0, '', '')
+
+        async def _fake_full_verify(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if on_retry and calls == 1:
+                return FAILING_RESULT
+            return VerifyResult(
+                passed=False,
+                test_output='',
+                lint_output='',
+                type_output='',
+                summary='unknown_test_failure',
+                cause_hint=_CANON_ENOENT_HINT,
+                category='unknown_test_failure',
+            )
+
+        with (
+            patch('orchestrator.git_ops._run', side_effect=_fake_run),
+            patch.object(verify_module, 'run_full_verification', side_effect=_fake_full_verify),
+        ):
+            result = asyncio.run(verify_module.run_main_tip_sweep(config, git_ops))
+        return result, run_calls, calls
+
+    def test_enoent_naming_canon_returns_none(self, tmp_path: Path) -> None:
+        """A leg that ran at CANON names CANON in its compiler errors, not the sweep's tmp_path."""
+        result, run_calls, _ = self._sweep_with_canon_enoent(tmp_path, _CANON, on_retry=False)
+        assert result is None
+        assert [c for c in run_calls if 'worktree' in c and 'remove' in c]
+
+    def test_enoent_naming_canon_on_retry_returns_none(self, tmp_path: Path) -> None:
+        result, run_calls, calls = self._sweep_with_canon_enoent(tmp_path, _CANON, on_retry=True)
+        assert result is None
+        assert calls == 2
+        assert [c for c in run_calls if 'worktree' in c and 'remove' in c]
+
+    def test_enoent_naming_canon_with_unset_root_is_drift(self, tmp_path: Path) -> None:
+        """CONTROL: an unset root never matches, though '' is in every string."""
+        result, _, _ = self._sweep_with_canon_enoent(tmp_path, '', on_retry=False)
+        assert result is not None
+        swept_sha, vr = result
+        assert swept_sha == MAIN_SHA
+        assert vr.cause_hint == _CANON_ENOENT_HINT
 
 
 # ---------------------------------------------------------------------------

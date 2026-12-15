@@ -11,12 +11,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _orch_helpers import make_gate_yielding
 from shared.testing_resume_rejection import measured_resume_rejection
 from test_invoke import _make_slot
 from test_session_resume_integration_gate import (
     _config,
-    _init_resume_repo,
     _make_resumed_workflow,
     _RecordingEventStore,
     _RecordingSink,
@@ -29,6 +29,8 @@ from orchestrator.config import GitConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 SID = '4aed993b-20c0-4b91-a8dd-60180e7db2e0'
 STEP_IDS = ['step-1', 'step-2']
@@ -45,9 +47,7 @@ def _downgraded_end_turn() -> AgentResult:
 async def _resumed_workflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[TaskWorkflow, _RecordingSink, _RecordingEventStore]:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    await _init_resume_repo(repo)
+    repo = seed_repo(tmp_path / 'repo', LIB_FUNCTION_SEED)
     git_ops = GitOps(
         GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
         repo,

@@ -25,6 +25,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
@@ -35,6 +36,8 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
 )
 from orchestrator.warm_lane_pool import WarmLanePool
+
+pytestmark = pytest.mark.medium
 
 
 def _git_config(**overrides) -> GitConfig:
@@ -175,15 +178,6 @@ class TestMergeVerifyLeaseContextManager:
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 async def _get_merge_commit(git_ops: GitOps, branch_name: str, filename: str) -> str:
     """Create a feature branch, commit a file, merge to main, return merge_commit."""
     wt_info = await git_ops.create_worktree(branch_name)
@@ -197,9 +191,7 @@ async def _get_merge_commit(git_ops: GitOps, branch_name: str, filename: str) ->
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """A real temporary git repository with an initial commit (step-13+)."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
+    repo = seed_repo(tmp_path / 'repo')
     return repo
 
 
@@ -398,15 +390,13 @@ class TestMergeVerifyLeaseHoldsLaneLock:
             )
 
     async def test_lease_excludes_concurrent_seed_warm_lane(
-        self, real_git_ops: GitOps, monkeypatch: pytest.MonkeyPatch,
+        self, real_git_ops: GitOps,
     ):
         """(b) END-TO-END MUTUAL EXCLUSION: a live merge_verify_lease() must
         block a concurrent _seed_warm_lane (the reseed side, real subprocess
         flock) on the SAME <lane_dir>.lock, rather than letting it proceed
         and clobber the tree underneath the verify.
         """
-        from orchestrator import git_ops as git_ops_mod
-
         merge_commit = await _get_merge_commit(real_git_ops, 'lease-lock-1', 'll1.py')
         warm_path = await real_git_ops.reset_persistent_merge_worktree(merge_commit)
 
@@ -419,13 +409,10 @@ class TestMergeVerifyLeaseHoldsLaneLock:
         )
         script.chmod(0o755)
 
-        # Shrink the outer <lane_dir>.lock bound so the test doesn't have to
-        # wait the real 30s for _seed_warm_lane's lock-wait timeout.
-        monkeypatch.setattr(git_ops_mod, '_SEED_WARM_LANE_LOCK_WAIT_SECS', 2)
-
         async with real_git_ops.merge_verify_lease():
             rc = await asyncio.wait_for(
-                real_git_ops._seed_warm_lane(warm_path, '--fresh-checkout'), 10,
+                real_git_ops._seed_warm_lane(warm_path, '--fresh-checkout', lock_wait_secs=2),
+                10,
             )
 
         assert rc == 124, (

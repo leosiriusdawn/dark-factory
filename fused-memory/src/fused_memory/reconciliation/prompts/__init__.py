@@ -5,14 +5,15 @@ import inspect
 import logging
 from collections.abc import Mapping
 
+from fused_memory.content_amend_contract import PARENT_CONTENT_FROZEN_NOTE
 from fused_memory.models.reconciliation import FINDING_SEVERITY_VALUES, FindingSeverity
+from fused_memory.recon_state.recon_self_model import (
+    ENTITY_STANDING_DECISIONS_HEADING,
+    INVESTIGATION_OUTCOME_RECORDS_HEADING,
+)
 from fused_memory.reconciliation.dangling_citation import (
     DANGLING_CITATION_LINE_LABEL,
     DANGLING_CROSS_RUN_CITATION_FLAG_TYPE,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    ENTITY_STANDING_DECISIONS_HEADING,
-    INVESTIGATION_OUTCOME_RECORDS_HEADING,
 )
 from fused_memory.reconciliation.standing_decision_writer import ARM2_MIN_DISTINCT_RUNS
 from fused_memory.utils.referent_resolution import render_referent_declaration_guidance
@@ -49,11 +50,14 @@ PREFER THIS over delete + re-add when consolidating a cluster: delete + re-add m
 new UUID and strands any task metadata citing the old one. Call with `store="mem0"` \
 (`store="graphiti"` is rejected — use `update_edge` instead) and a non-empty `reason` \
 whenever you pass `content`; the record payload goes in `metadata_patch` — `metadata` is \
-the causation envelope and is never stored on the record.
+the causation envelope and is never stored on the record. """ + PARENT_CONTENT_FROZEN_NOTE + """ \
+Pass `redaction=true` only to cut a secret or a leaked fragment out of the stored text.
 - `mcp__fused-memory__redact_episode_content` — in-place replacement of ONE episode's raw \
 content. NON-destructive: the episode's extracted edges are deliberately left untouched.
-- `mcp__fused-memory__delete_episode` — IRREVERSIBLE. `cascade=True` (the default) also \
-destroys entities and edges exclusively sourced from that episode.\
+- `mcp__fused-memory__delete_episode` — IRREVERSIBLE. Removes only the episode node: \
+every entity and edge extracted from it SURVIVES, still citing the deleted episode, so \
+its provenance is orphaned and can no longer be audited. No cascade is applied, whatever \
+`cascade` says.\
 """
 
 # ---------------------------------------------------------------------------
@@ -66,15 +70,11 @@ destroys entities and edges exclusively sourced from that episode.\
 # rejecting a call, so a held-but-unadvertised tool is indistinguishable from
 # one the stage does not have: there is nothing for the agent to probe.
 #
-# The stage-agnostic server-level listing is NOT the channel for this. The
-# claude CLI truncates FastMCP server `instructions` at 2048 characters and
-# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) is ~7560: the tool NAME
-# survives in the roster line near the top, while the numbered entry carrying
-# its call shape, its two-id contract and its error codes sits past the cut and
-# reaches no agent. The stage prompt is passed as the system prompt and is
-# subject to no such cap, so this block is the ONLY channel that delivers the
-# contract — which is why it states the call shape in full rather than
-# deferring to the server listing.
+# The stage-agnostic server-level listing is NOT the channel for this: held
+# under shared/src/shared/mcp_server_instructions.py::CLIENT_INSTRUCTIONS_CAP,
+# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) carries tool names, stage
+# gating and a few one-line facts, never call shapes. So this block states the
+# call shape and the two-id contract in full rather than deferring to the listing.
 #
 # SHARED between Stage 1 and Stage 2 because every sentence below is true
 # verbatim in both: the holding map, the two-id contract, and the reasons
@@ -164,6 +164,45 @@ On success `status` is `"repaired"`. Every refusal is keyed by `"error"` and car
 """
 )
 
+# The memory-level shared-citation guard (task 5151, esc-3796-1 clause (e)),
+# stated once for both stages that hold `delete_memory`: neither
+# STAGE1_DISALLOWED nor STAGE2_DISALLOWED folds DISALLOW_MEMORY_WRITES, and
+# Stage 2's FIX C protocol deletes flag markers that findings cite. Absent from
+# Stage 3, which is denied every memory write. Names `delete_memory` only:
+# both stages are denied consolidate_memories (DISALLOW_CONSOLIDATION_OP), and a
+# shared block names no tool either stage is denied. The definitions of LIVE
+# and OTHER are docs/shared-citation-guard.md's. A plain string with SINGLE
+# braces: it is interpolated into the stage f-strings, where a value's braces
+# are not re-parsed. Pinned by tests/test_shared_citation_guard_prompt_guidance.py.
+SHARED_CITATION_GUARD_BLOCK = """\
+**A memory a live reconciliation finding still cites is refused.** A `store='mem0'` \
+`delete_memory` returns `error_type='SharedFindingCitationBlocked'` while a live finding \
+from ANY reconciliation run, in any project, still cites the memory as evidence: \
+retiring it would leave that finding citing nothing. `replacement_memory_id` does not \
+clear this refusal, because it repoints task metadata and never a finding. The refusal \
+lists each such finding under `citing_findings` with its `finding_id`, `flag_type` and \
+`suggested_action`.
+
+**Only the OTHER findings block.** A finding whose own recommendation the delete carries \
+out stops blocking once you name it. In order:
+1. When you already hold the `finding_id` of the finding you are acting on, from your \
+payload item (including the finding behind a flag you are acknowledging) or from your \
+own `add_finding` response, pass `motivating_finding_ids=[<finding_id>]` on the first \
+call.
+2. On a refusal, read each `citing_findings[].suggested_action`. If one is the finding \
+whose recommendation you are carrying out, retry naming its `finding_id`, copied \
+verbatim as the full 36-character UUID. Every finding you did not name still blocks.
+3. Otherwise leave the memory in place and record why.
+
+`metadata={'allow_dangling_citations': True}` is NOT the remedy for a finding that \
+motivates the delete, and it is never a default across a run of refusals. It is only for \
+an individually reasoned drop of a memory whose citing findings you have judged obsolete; \
+it is recorded at WARNING and the response names every finding it strands.
+
+`error_type='SharedCitationScanFailed'` means the journal could not be read, so the \
+delete fails closed. Retry later; no flag bypasses it.\
+"""
+
 # ---------------------------------------------------------------------------
 # Shared referent-declaration guidance (task 3675)
 # ---------------------------------------------------------------------------
@@ -213,12 +252,12 @@ REFERENT_DECLARATION_GUIDANCE = render_referent_declaration_guidance()
 # different HOLDING SETS (Stage 1 + Stage 2 vs. Stage 2 alone); one merged block
 # would force this text into Stage 1.
 #
-# The server-level listing is not an alternative channel: the claude CLI truncates
-# FastMCP server `instructions` at 2048 characters and RECON_REPORT_INSTRUCTIONS
-# (server/recon_report.py) is ~7560, so this tool's numbered entry — the one carrying
-# its "Stage-2 ONLY" gating and both evidence arms — falls past the cut and reaches no
-# agent. Only the roster line naming it survives. That is why the text below states
-# the contract in full instead of pointing at the listing.
+# The server-level listing is not an alternative channel: held under
+# shared/src/shared/mcp_server_instructions.py::CLIENT_INSTRUCTIONS_CAP,
+# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) carries this tool's name, its
+# Stage-2-only gating and a one-line summary, never both evidence arms or its call
+# shape. That is why the text below states the contract in full instead of pointing at
+# the listing.
 #
 # MUST NOT contain the literal '## Available Tools' — build_stage2_system_prompt
 # raises RuntimeError unless that sentinel appears exactly once in
@@ -363,22 +402,28 @@ carries the fragment ("a redaction that re-introduces the leak is not a redactio
 verbatim copy with a prefix added is rejected every time. A refusal here does NOT mean \
 you should fall through to (c) — it means your replacement text is not yet leak-free; \
 excise the fragment and retry.
-(c) **Last resort**: `mcp__fused-memory__delete_episode` — see the tool listing above \
-for what `cascade=True` destroys. Use this only when (a) and (b) cannot resolve the \
-problem. A `redact_episode_content` REFUSAL is not such a case: `redact_episode_content` \
-exists precisely to avoid the cascade, so a rejected redaction means fix the \
-`new_content` and retry (b), never escalate to (c).
+(c) **Last resort**: `mcp__fused-memory__delete_episode` — see the tool listing above: \
+it orphans the provenance of every edge extracted from the episode and loses its text. \
+Use this only when (a) and (b) cannot resolve the problem. A `redact_episode_content` \
+REFUSAL is not such a case: `redact_episode_content` exists precisely to keep that \
+provenance, so a rejected redaction means fix the `new_content` and retry (b), never \
+escalate to (c).
 (d) **Mem0 duplicate clusters**: a MULTI-record duplicate cluster is consolidated by \
 code, never folded by hand — a hand-rolled write-then-delete sequence nets +1 entry per \
 failed pass. The amend-in-place-then-delete sequence is right only for superseding a \
 SINGLE record: amend the SURVIVOR in place FIRST with `mcp__fused-memory__update_memory`, \
 which preserves its id — see the tool listing above for why that matters — and only \
 THEN delete the redundant entry, naming the survivor via `replacement_memory_id`. Never \
-delete and re-add the survivor.
+delete and re-add the survivor. If the survivor has children its amend is refused; then \
+do NOT delete the redundant entry: write the merged text as a new memory with \
+`mcp__fused-memory__add_memory`, its `metadata.supersedes` naming the survivor and the \
+redundant entry.
 (e) **Leaked fragment in a Mem0 record** (e.g. a serialized tool-call tail appended to the \
-stored text): amend the record in place with `mcp__fused-memory__update_memory`, which \
-keeps its id. `content` is the record's current text, copied verbatim, with the fragment \
-cut out entirely; the substantive claim is unchanged, so no marker is needed. """
+stored text): amend the record in place with `mcp__fused-memory__update_memory` and \
+`redaction=true`, which keeps its id and is accepted even on a record that has children. \
+`content` is the record's current text, copied verbatim, with the fragment removed and \
+nothing added: a trailing fragment is simply cut, while one that sits mid-text is \
+replaced by `[REDACTED: leaked tool-call fragment]` rather than cut silently. """
     f"""`reason` \
 describes the removal in words, e.g. `{LEAKED_FRAGMENT_CLEANUP_REASON}`. To be more \
 specific, add the tag kinds and parameter names actually present in THAT record's \
@@ -541,6 +586,30 @@ detail as redundant.\
 """
 
 
+# Single-sourced per INV-5 `no-lockstep-duplication`: every stage prompt interpolates this
+# section, and tests/test_edge_absence_guidance.py pins that wiring. Reword HERE only. A
+# plain (non-f) string, so no literal braces; it names tools but never calls them
+# (test_recon_report_guidance_drift.py).
+EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE = """\
+## An Edge Missing From get_entity Is Not a Duplicate Node
+`mcp__fused-memory__get_entity` returns only ACTIVE edges, on both its exact and its \
+fuzzy branch: an edge with `invalid_at` set is left out, and the fuzzy branch also ranks \
+semantically and stops at `edge_limit`. So an edge that `cite_edge` or `search` shows \
+exists, but that no get_entity result for its named nodes contains, is most often just \
+retired. That absence is never evidence of a duplicate, orphaned or detached Entity node.
+
+Before filing or relaying any finding that alleges such a node, read the edge with \
+`mcp__fused-memory__get_edge_by_uuid` (cite_edge's response carries the same record \
+under `edge`). It returns the edge's real `source` and `target` endpoints, each a uuid \
+and name taken from graph topology, plus `active` and `invalid_at`.
+- `active` false: the absence is explained, so file nothing about node identity.
+- Endpoints equal to the nodes get_entity resolved: nothing is duplicated.
+
+Duplicate same-name nodes appear directly as several entries in get_entity's own \
+`nodes` list. That is the duplicate-node signal, not an edge count.\
+"""
+
+
 # Canonical finding-provenance metadata keys (esc-3796-1, task 4373).
 #
 # The recon prompts have always mandated CAPTURING a Stage-1 `finding_id`, but
@@ -628,7 +697,7 @@ def render_escalation_boundary_note(*, can_escalate: bool) -> str:
     """Render the escalation-store boundary note for one stage.
 
     Follows the :func:`render_source_completion_section` precedent
-    (reconciliation/recon_self_model.py): one shared stage-agnostic body plus a
+    (recon_state/recon_self_model.py): one shared stage-agnostic body plus a
     single clause selected by what the stage is actually sanctioned to do, with
     a keyword-only capability flag.
 
@@ -693,7 +762,7 @@ def render_finding_provenance_section(*, can_file_tasks: bool) -> str:
     each flagged item as a fixed projection with no passthrough, and
     ``add_finding`` accepts no ``**kwargs``, so a field Stage 1 invents is
     discarded before Stage 2 ever sees it. What DOES survive is that projection,
-    which ``stages/task_knowledge_sync.py::_format_flagged`` json.dumps into
+    which ``stage_report_format.py::format_flagged_items`` json.dumps into
     Stage 2's context unmodified. So the branch names the projected fields the
     two ``FLAGGED_ITEM_*`` constants hold, and names ``cite_memory`` — which
     Stage 1 does hold — as the only way to populate the citation one. The
@@ -974,7 +1043,10 @@ _GUIDANCE_TOOL_PROSE: dict[str, str] = {
     ),
     'cite_edge': (
         '- `{call}` — copy the UUID verbatim from the `id` field of a fresh tool result'
-        ' (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Never truncate or construct edge UUIDs.\n'
+        ' (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Never truncate or construct edge UUIDs.'
+        ' The response\'s `edge` block gives the edge\'s `source`/`target` endpoints and its'
+        ' `active`/`invalid_at`: a cited edge with `active` false is retired, which is why'
+        ' get_entity omits it.\n'
     ),
     'cite_task': (
         '- `{call}` — both project_id and task_id are required. **Dedup anchor**: cross-cycle'
@@ -1130,8 +1202,8 @@ def _render_recon_report_tool_guidance(
     if extra:
         bullets = '\n'.join(f'- `{render_call(tool)}`' for tool in extra)
         sections.append(
-            '\nAlso registered on this server (see the server instructions for full'
-            f' semantics):\n{bullets}'
+            '\nAlso registered on this server (see each tool description for its'
+            f' contract):\n{bullets}'
         )
 
     return ''.join(sections)

@@ -49,6 +49,7 @@ from orchestrator.agents.memory_recall import (
     MEMORY_SECTION_FAILURE_NOTICE,
     MemoryFailure,
 )
+from orchestrator.agents.related_tasks import RELATED_TASKS_HEADING
 
 _PLAN = {
     'task_id': '3609',
@@ -71,8 +72,9 @@ async def _prompt(briefing: BriefingAssembler) -> str:
 
 
 def _context_block(prompt: str) -> str:
-    """The ``# Context`` block, which the implementer prompt puts ahead of its identity."""
-    return prompt.split('\n\n## Agent Identity', 1)[0]
+    """The ``# Context`` block, which the implementer prompt puts ahead of its related tasks and identity."""
+    memory_part = prompt.split('\n\n## Agent Identity', 1)[0]
+    return memory_part.split(f'\n\n{RELATED_TASKS_HEADING}', 1)[0]
 
 
 async def _recall(briefing: BriefingAssembler, transport: AsyncMock) -> str:
@@ -513,6 +515,29 @@ class TestTaskEntityChannel:
         task_section = context.split('## Task Context')[1]
         assert '- Task 3609 landed as commit abc123. (2026-09-14)' in task_section
         assert 'Task 3609 is related to task 3212.' in task_section
+
+    async def test_exact_path_facts_render_newest_first_each_with_its_date(
+        self, briefing: BriefingAssembler,
+    ):
+        """The exact-name path dates its edges ({valid_at, invalid_at}) since
+        fused-memory's services/store_records.py::edge_to_dict maps them through
+        store_records.py::serialize_temporal, so the reply order no longer decides the order."""
+        context = await self._render(briefing, _entity_envelope(
+            nodes=[_node('Task 3609')],
+            edges=[
+                _edge('Task 3609 was reviewed.', valid_at='2026-09-02T10:00:00+00:00'),
+                _edge('Task 3609 was merged.', valid_at='2026-09-14T07:58:01.179808+00:00'),
+                _edge('Task 3609 was filed.', valid_at='2026-08-30T09:00:00+00:00'),
+            ],
+        ))
+
+        task_section = context.split('## Task Context')[1]
+        facts = [line for line in task_section.splitlines() if line.startswith('- Task 3609 was ')]
+        assert facts == [
+            '- Task 3609 was merged. (2026-09-14)',
+            '- Task 3609 was reviewed. (2026-09-02)',
+            '- Task 3609 was filed. (2026-08-30)',
+        ]
 
     async def test_a_graph_outage_is_named_not_rendered_as_an_empty_graph(
         self, briefing: BriefingAssembler,

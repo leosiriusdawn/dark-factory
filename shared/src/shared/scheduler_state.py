@@ -38,10 +38,13 @@ from pydantic import (
     field_serializer,
 )
 
+from shared.built_on_edge import EdgeKind
 from shared.project_layout import StrPath, runs_db, scheduler_state_json
 
 __all__ = [
+    'BuiltOnRecord',
     'CheckedSchedulerState',
+    'HolderRoles',
     'MalformedSnapshotError',
     'OverrideRecord',
     'ParkRecord',
@@ -49,6 +52,7 @@ __all__ = [
     'PinQueueEntry',
     'RequeueCooldown',
     'SchedulerStateSnapshot',
+    'StartFirstEntry',
     'read_scheduler_state_checked',
 ]
 
@@ -77,6 +81,16 @@ class PinQueueEntry(BaseModel):
 
     task_id: str
     order: int | None = None
+
+
+class StartFirstEntry(BaseModel):
+    """A restored hold that waits for a start: ``kind`` is the wire value of ``orchestrator/src/orchestrator/restored_hold.py::RestoredHoldKind`` and ``waiting_since`` the ISO-8601 time it began waiting."""
+
+    model_config = _RECORD_CONFIG
+
+    task_id: str
+    kind: str
+    waiting_since: str
 
 
 class OverrideRecord(BaseModel):
@@ -113,6 +127,24 @@ class RequeueCooldown(BaseModel):
     expires_at: str
 
 
+class HolderRoles(BaseModel):
+    """The holders of one lock key, split into writers and sealed holders, each sorted."""
+
+    model_config = _RECORD_CONFIG
+
+    writers: tuple[str, ...] = ()
+    sealed: tuple[str, ...] = ()
+
+
+class BuiltOnRecord(BaseModel):
+    """One edge of a task: the task it is built on, and why."""
+
+    model_config = _RECORD_CONFIG
+
+    task_id: str
+    kind: EdgeKind
+
+
 class SchedulerStateSnapshot(BaseModel):
     """``parks`` maps each owner to the modules it tops; ``park_stacks`` maps each
     module to its whole stack, bottom to top, as open entry records; ``lock_depth``
@@ -123,9 +155,13 @@ class SchedulerStateSnapshot(BaseModel):
     key, while ``current_holders`` names one holder per key, for display.
     ``holder_limits`` maps each held key to the producer lock table's holder
     limit (a very large int for a key taking unlimited holders), so a reader
-    compares ``len(holders) >= limit``. ``successor_of`` maps each early-started
-    dependent to its predecessor; both appear as holders of their shared keys in
-    ``held_by_task``.
+    compares ``len(holders) >= limit``. ``holder_roles`` splits each held key's
+    holders into writers and sealed holders exactly as the producer's count does
+    (plans/start-on-queued-work-prd.md section 5.1), and ``built_on`` lists each
+    task's edges. ``successor_of`` maps a task built on exactly one attempt by a
+    dependency edge to that attempt's task. ``start_first_queue`` lists the
+    restored holds that wait for a start, in the order the start-first phase
+    tries them; a member the next pass's gates refuse is still listed.
 
     Frozen means no field can be reassigned. The mappings are plain dicts that
     validation copies from its input, so a snapshot never aliases its producer's
@@ -140,11 +176,14 @@ class SchedulerStateSnapshot(BaseModel):
     pin_reservations: Mapping[str, ParkRecord] = Field(default_factory=dict)
     effective_priorities: Mapping[str, str] = Field(default_factory=dict)
     pin_queue: tuple[PinQueueEntry, ...] = ()
+    start_first_queue: tuple[StartFirstEntry, ...] = ()
     overrides: Mapping[str, OverrideRecord] = Field(default_factory=dict)
     current_holders: Mapping[str, str] = Field(default_factory=dict)
     held_by_task: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)
     holder_limits: Mapping[str, int] = Field(default_factory=dict)
     successor_of: Mapping[str, str] = Field(default_factory=dict)
+    holder_roles: Mapping[str, HolderRoles] = Field(default_factory=dict)
+    built_on: Mapping[str, tuple[BuiltOnRecord, ...]] = Field(default_factory=dict)
     lock_depth: StrictInt | None = None
     is_paused: bool = False
     pause_reason: str | None = None

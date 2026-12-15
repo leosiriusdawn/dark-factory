@@ -11,6 +11,7 @@ import pytest
 from shared.secret_env import (
     agent_subprocess_env,
     is_secret_env_name,
+    redact_secret_env_values,
     secret_env_values,
     without_account_pool,
 )
@@ -227,3 +228,60 @@ class TestSecretEnvValues:
 
     def test_no_secrets_yields_nothing(self):
         assert secret_env_values(ORDINARY_ENV) == {}
+
+
+class TestRedactSecretEnvValues:
+    def test_masks_every_secret_named_value_and_keeps_the_rest(self):
+        env = {
+            'ANTHROPIC_API_KEY': 'sk-canary-test',
+            'OPENAI_PLAN_PROXY_KEY': 'plan-proxy-secret',
+            'X_TOKEN': 'tok-test',
+            'CLAUDE_OAUTH_TOKEN_A': 'pool-a-secret',
+            'FOO': 'bar',
+            'ANTHROPIC_BASE_URL': 'http://localhost:4000',
+            'PYTHON_KEYRING_BACKEND': 'keyring.backends.null.Keyring',
+        }
+
+        assert redact_secret_env_values(env) == {
+            'ANTHROPIC_API_KEY': '<redacted:ANTHROPIC_API_KEY>',
+            'OPENAI_PLAN_PROXY_KEY': '<redacted:OPENAI_PLAN_PROXY_KEY>',
+            'X_TOKEN': '<redacted:X_TOKEN>',
+            'CLAUDE_OAUTH_TOKEN_A': '<redacted:CLAUDE_OAUTH_TOKEN_A>',
+            'FOO': 'bar',
+            'ANTHROPIC_BASE_URL': 'http://localhost:4000',
+            'PYTHON_KEYRING_BACKEND': 'keyring.backends.null.Keyring',
+        }
+
+    def test_masks_at_every_depth_of_a_per_role_map(self):
+        role_env = {
+            'implementer': {'ANTHROPIC_API_KEY': 'sk-canary-test', 'FOO': 'bar'},
+            'judge': {'ANTHROPIC_AUTH_TOKEN': 'judge-secret'},
+        }
+
+        assert redact_secret_env_values(role_env) == {
+            'implementer': {'ANTHROPIC_API_KEY': '<redacted:ANTHROPIC_API_KEY>', 'FOO': 'bar'},
+            'judge': {'ANTHROPIC_AUTH_TOKEN': '<redacted:ANTHROPIC_AUTH_TOKEN>'},
+        }
+
+    def test_masks_a_secret_named_key_holding_a_map_whole(self):
+        assert redact_secret_env_values({'NESTED_TOKEN': {'a': 'b'}}) == {
+            'NESTED_TOKEN': '<redacted:NESTED_TOKEN>',
+        }
+
+    @pytest.mark.parametrize(
+        'value',
+        ['sk-canary-test', 42, ['ANTHROPIC_API_KEY', 'sk-canary-test'], None],
+        ids=['str', 'int', 'list', 'none'],
+    )
+    def test_non_mapping_values_pass_through(self, value):
+        assert redact_secret_env_values(value) is value
+
+    def test_returns_a_new_object_and_leaves_the_input_unmutated(self):
+        role_env = {'implementer': {'ANTHROPIC_API_KEY': 'sk-canary-test'}}
+        snapshot = {'implementer': dict(role_env['implementer'])}
+
+        redacted = redact_secret_env_values(role_env)
+
+        assert redacted is not role_env
+        assert redacted['implementer'] is not role_env['implementer']
+        assert role_env == snapshot

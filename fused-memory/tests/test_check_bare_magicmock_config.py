@@ -26,9 +26,8 @@ from shared.testing_ceiling_anchors import (
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_xdist_groups import single_xdist_group
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # Load the checker script via importlib to avoid sys.path pollution.
 # fused-memory/scripts/ is not on PYTHONPATH per pyproject.toml (pythonpath=['src']).
@@ -1282,12 +1281,11 @@ def _timeout_seconds(marker: pytest.Mark | None) -> float | None:
 
 
 def test_only_the_repo_wide_scans_run_under_their_own_ceiling(request):
-    """The scan classes' items resolve the repo-scan ceiling; this module's unit tests resolve the family's.
+    """The scan classes' items resolve the repo-scan ceiling; this module's unit tests run at the default.
 
     Reads get_closest_marker on the collected items, which is what pytest-timeout
-    reads. The unit tests carry the family ceiling through module-level membership
-    in the task-role whole-tree guard family. Family rationale:
-    shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
+    reads. Enrolment in the whole-tree guard family sets no timeout, and only the
+    scan classes sweep the repo, so the unit tests carry no timeout mark at all.
     """
     scan_classes = (
         TestAllScannedTestDirsClean,
@@ -1310,10 +1308,9 @@ def test_only_the_repo_wide_scans_run_under_their_own_ceiling(request):
         'on a scan test REPLACES it.'
     )
     own = _timeout_seconds(request.node.get_closest_marker('timeout'))
-    assert own == WHOLE_TREE_SCAN_TEST_TIMEOUT, (
-        f"this module's unit tests resolve a {own}s timeout mark, not the "
-        f'{WHOLE_TREE_SCAN_TEST_TIMEOUT}s whole-tree guard family ceiling its module-level '
-        'pytestmark binds; bind the repo-scan ceiling on the scan classes only.'
+    assert own is None, (
+        f"this module's unit tests resolve a {own}s timeout mark; they run at the "
+        'ordinary default. Bind the repo-scan ceiling on the scan classes only.'
     )
 
 
@@ -2546,8 +2543,9 @@ class TestWallClockDeadlineBaselineIntegrity:
     checker's ``_lint_cli.py::apply_debt_budget`` makes it at every lint call site (and
     TestAllScannedTestDirsClean runs that lint over every scanned dir), so a
     removal reds the owning package's lint_command naming the edit (task 6202).
-    What a per-file lint cannot see is a debt file that no longer exists, which
-    is why the existence test stays.
+    A debt row whose file is gone is reported by the package lint of the directory
+    that held it (the checker's ``DEBT_AUDITS``, task 11478); the existence test
+    stays as the whole-baseline backstop for rows outside every scanned directory.
     """
 
     def test_every_debt_entry_resolves_to_an_existing_file(self):
@@ -2595,7 +2593,9 @@ class TestTimingDependenceBaselineIntegrity:
     ``_timing_dependence_debt.py::TIMING_DEPENDENCE_DEBT``. There is no literal
     expected-paths set: at some 400 entries it would only restate the baseline
     (INV-5), and each file's exact count is enforced by the lint's own budget at
-    every call site.
+    every call site. A row whose file is gone is reported by the package lint of
+    the directory that held it; the existence test stays as the whole-baseline
+    backstop for rows outside every scanned directory.
 
     Known gap: ``repo_test_scan`` reads TestAllScannedTestDirsClean._SCANNED_DIRS,
     which omits client-feed/tests although the dark-factory-orchestrator.yaml

@@ -1294,7 +1294,8 @@ async def _run_cold_shadow_verify(
         # (i) WHY IT IS NEEDED.  Task 3018 promoted
         #     `reap_orphaned_merge_worktrees` from a startup-only sweep to a
         #     steady-state one fired from the merge worker's heartbeat, which
-        #     turned RESOURCE_AUDIT_WORKTREE_GRACE_SECS from a *detection*
+        #     turned the worktree grace (LaneTimingBudgets.worktree_grace_secs)
+        #     from a *detection*
         #     threshold into a *destruction* deadline.  This throwaway tree is
         #     neither registered in `_owned_merge_worktrees` (so the reap's
         #     owned-ledger skip misses it) nor touched by

@@ -43,11 +43,10 @@ from pathlib import Path
 import pytest
 from _fm_helpers import lease_isolated_monkeypatch, load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import QueueConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'bake_off_storage_shape.py'
 
@@ -4434,8 +4433,10 @@ class _FakeConfig(types.SimpleNamespace):
         return copy.deepcopy(self) if deep else copy.copy(self)
 
 
-def _driver_config() -> _FakeConfig:
+def _driver_config(recon_dir: Path) -> _FakeConfig:
     return _FakeConfig(
+        reconciliation=types.SimpleNamespace(data_dir=str(recon_dir)),
+        taskmaster=None,
         mem0=types.SimpleNamespace(
             collection_prefix='fused',  # the DEFAULT — nothing under it is reapable
             qdrant_url='http://localhost:6333',
@@ -4456,7 +4457,13 @@ def _driver_config() -> _FakeConfig:
 
 
 class _FakeMem0:
-    """The Mem0Backend surface the driver touches, and nothing else."""
+    """The Mem0Backend surface the driver touches, and nothing else.
+
+    Built by the ``Mem0Backend`` seam of ``maintenance_stores``, so the one a
+    run constructs is the ``stores.mem0`` the driver is handed.
+    """
+
+    instances: list = []
 
     def __init__(
         self,
@@ -4490,6 +4497,7 @@ class _FakeMem0:
         self._add_ticks = add_ticks
         self._add_calls = 0
         self._stored: dict[str, list[dict]] = {}
+        type(self).instances.append(self)
 
     async def add(self, content, scope, metadata=None):
         self.persist_history_at_add.append(
@@ -4544,21 +4552,17 @@ class _FakeMem0:
 
 
 class _FakeMemoryService:
-    """Stand-in for MemoryService with the surface the driver actually uses."""
+    """Stand-in for MemoryService with the surface the driver actually uses.
+
+    Like the real service it exposes no backend: the driver reaches the Mem0
+    double through the stores ``maintenance_stores`` yields.
+    """
 
     instances: list = []
-    search_raises_on: int | None = None
-    add_returns_no_id_on: int | None = None
-    add_ticks: int = 1
 
-    def __init__(self, config):
+    def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
-        self.mem0 = _FakeMem0(
-            config=config,
-            search_raises_on=type(self).search_raises_on,
-            add_returns_no_id_on=type(self).add_returns_no_id_on,
-            add_ticks=type(self).add_ticks,
-        )
+        self.write_journal = write_journal
         self.initialized = False
         self.closed = False
         # `config` is held by REFERENCE, so reading `config.queue.data_dir`
@@ -4575,6 +4579,7 @@ class _FakeMemoryService:
 
     async def close(self):
         self.closed = True
+        await self.write_journal.close()
 
 
 class _DropRecorder:
@@ -4593,6 +4598,7 @@ class _DropRecorder:
 
 def _install_driver_doubles(
     monkeypatch,
+    tmp_path,
     *,
     search_raises_on: int | None = None,
     add_returns_no_id_on: int | None = None,
@@ -4611,11 +4617,21 @@ def _install_driver_doubles(
     import fused_memory.services.memory_service as service_mod
 
     _FakeMemoryService.instances = []
-    _FakeMemoryService.search_raises_on = search_raises_on
-    _FakeMemoryService.add_returns_no_id_on = add_returns_no_id_on
-    _FakeMemoryService.add_ticks = add_ticks
-    monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', _driver_config)
+    _FakeMem0.instances = []
+    monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _driver_config(tmp_path / 'recon'))
     monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
+    # maintenance_stores builds the backends it injects and yields them as the
+    # stores; the Mem0 double is built there, from the config it is handed.
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
+    monkeypatch.setattr(
+        'fused_memory.maintenance._utils.Mem0Backend',
+        lambda config: _FakeMem0(
+            config=config,
+            search_raises_on=search_raises_on,
+            add_returns_no_id_on=add_returns_no_id_on,
+            add_ticks=add_ticks,
+        ),
+    )
     drops = _DropRecorder()
     monkeypatch.setattr(_mod(), 'drop_collections', drops)
     return drops
@@ -4649,6 +4665,11 @@ class _DriverRun:
 
     report: dict
     services: tuple[_FakeMemoryService, ...]
+    mem0s: tuple[_FakeMem0, ...]
+    #: (callable name, the backend it was handed) for every seed/fetch/run call.
+    arm_backends: tuple[tuple[str, object], ...]
+    #: What each ``resolve_guard_threshold`` call was handed.
+    guard_reads: tuple[object, ...]
     drop_calls: tuple[tuple[str, ...], ...]
     leases_at_drop: tuple[list[dict], ...]
     leases_at_seed: tuple[list[dict], ...]
@@ -4662,6 +4683,10 @@ class _DriverRun:
     @property
     def service(self) -> _FakeMemoryService:
         return self.services[-1]
+
+    @property
+    def mem0(self) -> _FakeMem0:
+        return self.mem0s[-1]
 
     @property
     def dropped(self) -> set[str]:
@@ -4680,21 +4705,33 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
     acquisitions: list[str] = []
     probe_hits: list[dict[str, list[str]]] = []
     injection_loads: list[tuple] = []
+    arm_backends: list[tuple[str, object]] = []
+    guard_reads: list[object] = []
     # Resolved before `_record_resolve` is installed, so the observers' own
     # reaper reads never enter `acquisitions`.
     reaper = mod.load_cleanup_script()
     with lease_isolated_monkeypatch(reaper, directory / 'leases') as (mp, lease_dirs):
-        drops = _install_driver_doubles(mp)
+        drops = _install_driver_doubles(mp, directory)
         resolve, seed_arm, fetch_arm = mod.load_cleanup_script, mod.seed_arm, mod.fetch_arm
+        run_arm, resolve_guard = mod.run_arm, mod.resolve_guard_threshold
         mkdtemp, load_injections = tempfile.mkdtemp, mod.load_regrowth_injections
 
         def _drop_and_look(*args, **kwargs):
             leases_at_drop.append(reaper.live_leases())
             return drops(*args, **kwargs)
 
-        async def _seed_and_look(*args, **kwargs):
+        async def _seed_and_look(backend, *args, **kwargs):
             leases_at_seed.append(reaper.live_leases())
-            return await seed_arm(*args, **kwargs)
+            arm_backends.append(('seed_arm', backend))
+            return await seed_arm(backend, *args, **kwargs)
+
+        async def _record_run_arm(backend, *args, **kwargs):
+            arm_backends.append(('run_arm', backend))
+            return await run_arm(backend, *args, **kwargs)
+
+        def _record_guard_read(service=None):
+            guard_reads.append(service)
+            return resolve_guard(service)
 
         def _record_resolve():
             acquisitions.append('reaper')
@@ -4705,6 +4742,7 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
             return mkdtemp(*args, **kwargs)
 
         async def _capture_probe_hits(backend, seeded, queries, probes, **kwargs):
+            arm_backends.append(('fetch_arm', backend))
             fetched = await fetch_arm(backend, seeded, queries, probes, **kwargs)
             probe_hits.append({
                 cluster_id: [hit.record.record_id for hit in hits]
@@ -4721,14 +4759,19 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
         mp.setattr(mod, 'load_cleanup_script', _record_resolve)
         mp.setattr(tempfile, 'mkdtemp', _record_mkdtemp)
         mp.setattr(mod, 'fetch_arm', _capture_probe_hits)
+        mp.setattr(mod, 'run_arm', _record_run_arm)
+        mp.setattr(mod, 'resolve_guard_threshold', _record_guard_read)
         mp.setattr(mod, 'load_regrowth_injections', _record_injection_load)
-        caller_config = _driver_config()
+        caller_config = _driver_config(directory / 'recon')
 
         report = asyncio.run(mod.run_bake_off(config=caller_config, **run_kwargs))
 
         return _DriverRun(
             report=report,
             services=tuple(_FakeMemoryService.instances),
+            mem0s=tuple(_FakeMem0.instances),
+            arm_backends=tuple(arm_backends),
+            guard_reads=tuple(guard_reads),
             drop_calls=tuple(tuple(call) for call in drops.calls),
             leases_at_drop=tuple(leases_at_drop),
             leases_at_seed=tuple(leases_at_seed),
@@ -4791,10 +4834,10 @@ class TestTheRecordedDriverRun:
         """Every wiring test reads the same run, so a test that mutated what
         it was handed would change what the next one reads."""
         small_run.report['arms'].clear()
-        small_run.service.mem0.searches.clear()
+        small_run.mem0.searches.clear()
 
         assert _small_run_record.report['arms']
-        assert _small_run_record.service.mem0.searches
+        assert _small_run_record.mem0.searches
 
 
 class TestEphemeralCollectionIdentity:
@@ -4953,11 +4996,11 @@ class TestRunBakeOffWiring:
         assert small_run.leases_after == []
 
     @pytest.mark.asyncio
-    async def test_the_lease_is_released_when_the_run_raises(self, monkeypatch):
+    async def test_the_lease_is_released_when_the_run_raises(self, monkeypatch, tmp_path):
         """A failed bake-off must not hold the cron off — the case a TTL
         would exist to bound, and the reason none is needed."""
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         reaper = mod.load_cleanup_script()
 
         async def _initialize_explodes(self):
@@ -5000,12 +5043,21 @@ class TestRunBakeOffWiring:
     def test_it_seeds_exactly_three_collections_for_six_arms(self, six_arm_run):
         mod = _mod()
 
-        service = six_arm_run.service
         assert len(six_arm_run.services) == 1
-        assert sorted(service.mem0._stored) == sorted(
+        assert len(six_arm_run.mem0s) == 1
+        assert sorted(six_arm_run.mem0._stored) == sorted(
             mod.arm_project_id(shape, suffix='utest') for shape in mod.ARM_SHAPES
         )
         assert list(six_arm_run.report['arms']) == list(mod.ARM_VARIANTS)
+
+    def test_the_arms_use_the_stores_mem0_and_the_guard_reads_its_service(self, small_run):
+        """The driver holds the backend ``maintenance_stores`` yielded; it never
+        reaches through the service, which exposes none."""
+        assert {name for name, _backend in small_run.arm_backends} == {
+            'seed_arm', 'fetch_arm', 'run_arm',
+        }
+        assert all(backend is small_run.mem0 for _name, backend in small_run.arm_backends)
+        assert small_run.guard_reads == (small_run.service,)
 
     def test_the_ephemeral_prefix_is_set_on_the_config_not_just_the_project_id(
         self, small_run,
@@ -5026,7 +5078,7 @@ class TestRunBakeOffWiring:
         assert config.embedder.providers.openai.api_key is None
 
     def test_it_never_attaches_to_the_shared_durable_write_queue(
-        self, small_run, six_arm_run,
+        self, small_run, six_arm_run, tmp_path,
     ):
         """The data-loss guard in bake_off_storage_shape.py::run_bake_off.
 
@@ -5044,7 +5096,7 @@ class TestRunBakeOffWiring:
         one existed, which is what `_driver_config`'s shared queue path was
         put there for.
         """
-        shared = _driver_config().queue.data_dir
+        shared = _driver_config(tmp_path / 'recon').queue.data_dir
         runs = (small_run, six_arm_run)
 
         # Read at `initialize()`, not after the run: the repoint has to have
@@ -5079,7 +5131,7 @@ class TestRunBakeOffWiring:
         assert attached[0] != attached[1]
 
     @pytest.mark.asyncio
-    async def test_a_failed_initialize_still_tears_the_run_down(self, monkeypatch):
+    async def test_a_failed_initialize_still_tears_the_run_down(self, monkeypatch, tmp_path):
         """The queue temp dir and the service were acquired OUTSIDE the
         `try:`/`finally:` that cleans them up, so the one failure mode the
         temp dir exists for — `initialize()` raising, which is exactly what an
@@ -5098,7 +5150,7 @@ class TestRunBakeOffWiring:
         path too.
         """
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
 
         async def _initialize_explodes(self):
             raise RuntimeError('qdrant unreachable')
@@ -5146,7 +5198,7 @@ class TestRunBakeOffWiring:
         failure would mask the one that is."""
         mod = _mod()
 
-        snapshots = small_run.service.mem0.persist_history_at_add
+        snapshots = small_run.mem0.persist_history_at_add
         # Every seeded project, the two INJECTED passes included: they go
         # through the same `seed_arm`, so a persisting instance there is the
         # same contended write, in a collection nobody was watching.
@@ -5162,7 +5214,7 @@ class TestRunBakeOffWiring:
         slab = mod.load_distractor_slab()[:_SMALL_RUN['distractor_limit']]
         slab_contents = {d.content for d in slab}
 
-        added = small_run.service.mem0.added
+        added = small_run.mem0.added
         by_project: dict[str, set[str]] = {}
         for project_id, content in added:
             by_project.setdefault(project_id, set()).add(content)
@@ -5184,7 +5236,7 @@ class TestRunBakeOffWiring:
         wall clock is set by the throttler rather than the experiment."""
         mod = _mod()
 
-        mem0 = small_run.service.mem0
+        mem0 = small_run.mem0
         smallest_arm = min(
             len(bucket) for bucket in mem0._stored.values()
         )
@@ -5213,14 +5265,14 @@ class TestRunBakeOffWiring:
         """
         mod = _mod()
 
-        mem0 = small_run.service.mem0
+        mem0 = small_run.mem0
         per_arm = len(mem0.searches) / len(mod.ARM_SHAPES)
         assert per_arm > 1  # there is something to overlap, so this can fail
         assert mem0.max_search_inflight == 1
 
     @pytest.mark.asyncio
     async def test_a_failed_seed_leaves_no_write_in_flight_past_teardown(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """An orphan write can recreate the collection teardown just dropped.
 
@@ -5240,13 +5292,13 @@ class TestRunBakeOffWiring:
         """
         mod = _mod()
         drops = _install_driver_doubles(
-            monkeypatch, add_returns_no_id_on=1, add_ticks=5,
+            monkeypatch, tmp_path, add_returns_no_id_on=1, add_ticks=5,
         )
 
         with pytest.raises(mod.SeedingError):
             await mod.run_bake_off(**_SMALL_RUN)
 
-        mem0 = _FakeMemoryService.instances[-1].mem0
+        mem0 = _FakeMem0.instances[-1]
         assert mem0.inflight == 0, (
             f'{mem0.inflight} seeding write(s) still in flight when teardown '
             f'dropped the collections'
@@ -5265,7 +5317,7 @@ class TestRunBakeOffWiring:
         pays for six arms' worth of embeddings to answer a four-arm question."""
         mod = _mod()
 
-        searches = small_run.service.mem0.searches
+        searches = small_run.mem0.searches
         issued = [(project_id, query) for project_id, query, _ in searches]
         assert len(issued) == len(set(issued))          # no query issued twice
         # One project per seeded corpus, the two injected passes included:
@@ -5292,7 +5344,7 @@ class TestRunBakeOffWiring:
         own (server/tools.py:1556 runs production's pre-check at limit=5)."""
         mod = _mod()
 
-        limits = {limit for _, _, limit in small_run.service.mem0.searches}
+        limits = {limit for _, _, limit in small_run.mem0.searches}
         assert mod.GUARD_FETCH_LIMIT == mod.GUARD_TOP_K + 1     # the FLOOR
         assert mod.guard_fetch_limit(set()) == mod.GUARD_TOP_K
         assert mod.guard_fetch_limit({'a', 'b', 'c'}) == mod.GUARD_TOP_K + 3
@@ -5345,12 +5397,12 @@ class TestRunBakeOffWiring:
 
     @pytest.mark.asyncio
     async def test_the_collections_are_dropped_even_when_a_query_raises(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """The failure that leaks is the mid-run one; a `finally` is the only
         thing that reaches it."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch, search_raises_on=2)
+        drops = _install_driver_doubles(monkeypatch, tmp_path, search_raises_on=2)
         expected = set(mod.ephemeral_collections(suffix='utest').values())
 
         with pytest.raises(RuntimeError, match='qdrant went away'):
@@ -5381,12 +5433,12 @@ class TestRunBakeOffWiring:
 
     @pytest.mark.asyncio
     async def test_a_second_run_does_not_re_audit_the_same_alpha_fixture(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """cluster_limit does not shrink the audit: it sweeps the whole alpha
         fixture, so every run of the same fixture would otherwise repay it."""
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         calls = _count_detector_calls(monkeypatch, mod)
 
         first = await mod.run_bake_off(**_SIX_ARM_RUN)
@@ -5478,7 +5530,7 @@ class TestRunBakeOffRegrowthWiring:
     def test_the_default_run_seeds_both_injected_passes(self, small_run):
         mod = _mod()
 
-        seeded_projects = set(small_run.service.mem0._stored)
+        seeded_projects = set(small_run.mem0._stored)
         assert seeded_projects == {
             mod.arm_project_id(shape, suffix='utest') for shape in mod.ARM_SHAPES
         } | {
@@ -5544,10 +5596,10 @@ class TestRunBakeOffRegrowthWiring:
 
     @pytest.mark.asyncio
     async def test_the_injected_collections_are_dropped_when_a_query_raises(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch, search_raises_on=2)
+        drops = _install_driver_doubles(monkeypatch, tmp_path, search_raises_on=2)
         expected = set(
             mod.ephemeral_collections(suffix='utest').values()
         ) | _regrowth_collection_names(mod, suffix='utest')
@@ -5569,7 +5621,7 @@ class TestRunBakeOffRegrowthWiring:
 
         assert six_arm_run.injection_loads == ()
         assert six_arm_run.dropped.isdisjoint(passes)
-        assert set(six_arm_run.service.mem0._stored) == {
+        assert set(six_arm_run.mem0._stored) == {
             mod.arm_project_id(shape, suffix='utest') for shape in mod.ARM_SHAPES
         }
         assert report['regrowth'] is None
@@ -5578,7 +5630,7 @@ class TestRunBakeOffRegrowthWiring:
 
     @pytest.mark.asyncio
     async def test_a_subset_that_retains_no_injection_is_not_published_as_probed(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """The live and replay paths must decide this from the SAME value.
 
@@ -5598,7 +5650,7 @@ class TestRunBakeOffRegrowthWiring:
         test is unreachable through it.
         """
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         monkeypatch.setattr(mod, 'load_regrowth_injections', lambda *a, **k: [])
         monkeypatch.setattr(
             mod, 'cross_validate_regrowth_injections', lambda **k: None,
@@ -5612,7 +5664,7 @@ class TestRunBakeOffRegrowthWiring:
         assert report['protocol']['regrowth_injections_measured'] == 0
         # And nothing was seeded or reaped for a pass that measured nothing.
         assert drops.dropped.isdisjoint(passes)
-        assert set(_FakeMemoryService.instances[-1].mem0._stored) == {
+        assert set(_FakeMem0.instances[-1]._stored) == {
             mod.arm_project_id(shape, suffix='utest') for shape in mod.ARM_SHAPES
         }
 
@@ -9035,7 +9087,7 @@ def _record_main_leg(extra_argv: tuple[str, ...], directory: Path) -> _MainLeg:
     json_out = directory / 'report.json'
     reaper = mod.load_cleanup_script()
     with lease_isolated_monkeypatch(reaper, directory / 'leases') as (mp, lease_dirs):
-        _install_driver_doubles(mp)
+        _install_driver_doubles(mp, directory)
         real = mod.run_bake_off
 
         async def _spy(**kwargs):
@@ -9086,7 +9138,7 @@ class TestMain:
         """Ordering matters as much as the code: a fixture checked AFTER
         seeding would leave three live collections behind on every typo."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         json_out, md_out = tmp_path / 'report.json', tmp_path / 'report.md'
 
         code = mod.main([
@@ -9108,7 +9160,7 @@ class TestMain:
         a claim pointing at a missing cluster surfaces deep in the metrics as
         a silently-zero recall indistinguishable from a retrieval miss."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         bad_claims = tmp_path / 'claims.jsonl'
         bad_claims.write_text(json.dumps({
             'claim_id': 'ghost-01', 'cluster_id': 'no-such-cluster',
@@ -9131,7 +9183,7 @@ class TestMain:
         self, monkeypatch, tmp_path, capsys,
     ):
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
 
         code = mod.main([
             '--query-set', str(tmp_path / 'absent.jsonl'),

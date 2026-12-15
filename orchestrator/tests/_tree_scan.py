@@ -5,8 +5,8 @@ A guard module declares its :class:`TreeAnalysis` objects in a module-level
 ``TREE_ANALYSES`` and takes the session ``tree_pass`` fixture
 (``conftest.py::tree_pass``).  The fixture discovers every analysis requested by
 the collected items and runs them all in one pass, its files shared out across
-a few worker processes (``_tree_pass_workers.py``); :meth:`TreePass.run` is the
-same pass in this process.  Either way each file is read and parsed at most
+worker processes (``_tree_pass_workers.py``); :meth:`TreePass.run` is the same
+pass in this process.  Either way each file is read and parsed at most
 once, lazily, by one process, handed to every interested extractor, and
 dropped before the next, so at most one tree is ever live per process.
 Extractors return immutable, AST-free facts; anything else is recorded as a
@@ -34,6 +34,7 @@ REPO_ROOT = TESTS_DIR.parents[1]
 
 TREE_PASS_FIXTURE = 'tree_pass'
 TREE_PASS_XDIST_GROUP = 'whole_tree_pass'
+TREE_PASS_BUILDER_MODULE = 'test_tree_pass_build.py'
 
 
 def python_files(*roots: Path, exclude_parts: frozenset[str] = frozenset()) -> tuple[Path, ...]:
@@ -208,7 +209,7 @@ def _require_plain_fact(fact: object, analysis_name: str) -> None:
         for item in fact:
             _require_plain_fact(item, analysis_name)
         return
-    if dataclasses.is_dataclass(fact) and not isinstance(fact, type) and _is_frozen(fact):
+    if dataclasses.is_dataclass(fact) and not isinstance(fact, type) and is_frozen_dataclass(fact):
         for field in dataclasses.fields(fact):
             _require_plain_fact(getattr(fact, field.name), analysis_name)
         return
@@ -220,7 +221,7 @@ def _require_plain_fact(fact: object, analysis_name: str) -> None:
     )
 
 
-def _is_frozen(dataclass_instance: object) -> bool:
+def is_frozen_dataclass(dataclass_instance: object) -> bool:
     params = getattr(type(dataclass_instance), '__dataclass_params__', None)
     return params is not None and params.frozen
 
@@ -296,10 +297,6 @@ class FileListing:
 
     file_sets: Mapping[TreeAnalysis[Any], frozenset[Path]]
     failures: Mapping[TreeAnalysis[Any], tuple[ListingFailure, ...]]
-
-    @property
-    def union(self) -> frozenset[Path]:
-        return frozenset().union(*self.file_sets.values())
 
 
 def list_files(analyses: Iterable[TreeAnalysis[Any]]) -> FileListing:
@@ -421,3 +418,18 @@ def declared_analyses(modules: Iterable[ModuleType]) -> tuple[TreeAnalysis[Any],
 def analyses_requested_by(items: Iterable[object]) -> tuple[TreeAnalysis[Any], ...]:
     """The ``TREE_ANALYSES`` of every module with an item requesting the tree pass."""
     return declared_analyses(modules_requesting_the_pass(items))
+
+
+def builder_first(items: Iterable[T]) -> list[T]:
+    """*items* with every item of the builder module first, every other item in its original order.
+
+    Under ``--dist loadgroup`` xdist sends a group's items to its worker in
+    collection order, so the builder, first in collection, runs first in the
+    shared pass's group and is the one item billed the pass.
+    """
+    return sorted(items, key=lambda item: not _is_the_builder(item))
+
+
+def _is_the_builder(item: object) -> bool:
+    path = getattr(item, 'path', None)
+    return isinstance(path, PurePath) and path.name == TREE_PASS_BUILDER_MODULE

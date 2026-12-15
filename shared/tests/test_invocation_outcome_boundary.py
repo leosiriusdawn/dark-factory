@@ -512,8 +512,9 @@ class TestB3CapHitDrivesAccountCapped:
 
 @pytest.mark.asyncio
 class TestB3BackendWindowCapLeavesAccountAvailable:
-    """Consumer side (two-way): a codex or gemini CapHit record leaves the
-    leased Claude account AVAILABLE; the loop sleeps, then succeeds on it.
+    """Consumer side (two-way): a codex or gemini CapHit record leaves every
+    Claude account AVAILABLE; the loop sleeps holding no pool account, then
+    succeeds.
 
     codex bills the ChatGPT login and gemini a Google account. Neither ever
     spends the leased Claude token, so their cap is the backend's own window:
@@ -526,7 +527,7 @@ class TestB3BackendWindowCapLeavesAccountAvailable:
         _BACKEND_WINDOW_CAP_HIT_RECORDS,
         ids=[r['id'] for r in _BACKEND_WINDOW_CAP_HIT_RECORDS],
     )
-    async def test_backend_window_cap_record_waits_on_the_same_account(self, record):
+    async def test_backend_window_cap_record_waits_without_a_pool_account(self, record):
         gate = make_boundary_gate(['acct-0', 'acct-1'])
         cli = scripted_cli(
             agent_result_from_record(record),
@@ -543,7 +544,7 @@ class TestB3BackendWindowCapLeavesAccountAvailable:
 
         assert result.success is True
         assert mock_sleep.await_count == 1
-        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-acct-0'] * 2
+        assert [c['oauth_token'] for c in cli.calls] == [None] * 2
         assert gate.capped_account_names == ()
         assert gate.active_account_name == 'acct-0'
 
@@ -885,11 +886,10 @@ class TestB8SighupUncaps:
 # own usage-gate-probe-<name>-<pid> dir (producer/isolation side, fully
 # deterministic), and _run_probe injects that account's own token as
 # CLAUDE_CODE_OAUTH_TOKEN into the probe subprocess env alongside its own
-# CLAUDE_CONFIG_DIR (consumer side, the precedence MECHANISM). The live
-# env-vs-config-dir precedence OBSERVATION itself is delegated to the
-# existing guarded MUST-OBSERVE test in test_usage_gate.py (task 2139),
-# which requires a real claude CLI + a live OAuth account and is therefore
-# not re-run here -- see this task's plan design_decisions.
+# CLAUDE_CONFIG_DIR (consumer side). That env token is the probe's only
+# credential: nothing writes one into the probe dir (task 6062), so the live
+# env-vs-config-dir precedence observation task 2139 made has no subject and
+# is run nowhere.
 # ---------------------------------------------------------------------------
 
 
@@ -921,10 +921,9 @@ async def _capture_probe_envs(gate: UsageGate, accts: list[AccountState]) -> lis
 
 
 class TestB9ProbeDirIsolationAndEnvPrecedence:
-    """Deterministic isolation (producer) + env-injection mechanism
-    (consumer) halves of B9; the live env-vs-config-dir precedence
-    observation is delegated to
-    test_usage_gate.TestProbeEnvTokenPrecedenceGuard (task 2139)."""
+    """Deterministic isolation (producer) + env-injection (consumer) halves
+    of B9. There is no live half: the probe dir holds no credential for the
+    env token to take precedence over."""
 
     def test_probe_config_dirs_keyed_by_name_with_distinct_paths(self):
         gate = make_boundary_gate(['acct-a', 'acct-b'])

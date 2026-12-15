@@ -5,7 +5,7 @@ Reifies the merger loop's implicit speculation state machine — previously
 five loop-locals (``spec_base``, ``prefetched``, ``held_spec_permit``,
 ``pending_spec_base``, ``pending_predecessor``) threaded through
 ``_merger_loop`` — into a single :class:`SpeculationController` object with
-EXPLICIT permit-ownership-transfer semantics. ``exited_via_sentinel`` stays a
+EXPLICIT permit-ownership-transfer semantics. ``exited_for_shutdown`` stays a
 ``_merger_loop`` local (it governs finally-block sentinel forwarding,
 orthogonal to permit/speculation state) and is NOT owned by this class.
 
@@ -289,14 +289,14 @@ class LiveTip:
 
 
 def fresh_dequeue_offer(
-    newest_build: LiveTip | None, dead: Container[str], frozen_tip: LiveTip | None,
+    newest_build: LiveTip | None, dead: Container[str], live_tip: LiveTip | None,
 ) -> LiveTip | None:
     """The base offered to a fresh dequeue (task 10851): the merger's newest
-    build awaiting dispatch, else *frozen_tip*. A build whose commit is empty
-    or *dead* offers nothing, so the request never stacks beside it on an
-    older tip, where no dispatch-time check would re-merge it."""
+    build awaiting dispatch, else *live_tip*, the newest live frontier entry
+    (task 11002). A build whose commit is empty or *dead* offers nothing, so
+    the request never stacks beside it on an older tip."""
     if newest_build is None:
-        return frozen_tip
+        return live_tip
     if not newest_build.sha or newest_build.sha in dead:
         return None
     return newest_build

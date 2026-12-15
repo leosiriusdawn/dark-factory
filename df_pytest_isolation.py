@@ -314,6 +314,9 @@ LITERALS rather than an import of
 stdlib watchdog and the bash script duplicate it; all four mirrors are pinned
 together by
 ``tests/scripts/test_orchestrator_watchdog.py::test_fleet_deploy_clock_path_matches_across_tiers``.
+
+The one first-party import is ``df_test_environment``, a root sibling under the
+same constraint that every conftest already imports.
 """
 
 from __future__ import annotations
@@ -338,6 +341,8 @@ from types import ModuleType
 from typing import Any, NamedTuple, assert_never
 
 import pytest
+
+from df_test_environment import masked_git_config
 
 # ---------------------------------------------------------------------------
 # Shared test-support plumbing for the liveness pins below
@@ -704,7 +709,7 @@ def deploy_clock_snapshot(
 # tests/scripts/test_restart_all_orchestrators.py and
 # tests/scripts/test_watchdog_state.py, which assert against THESE
 # objects rather than against strings of their own.
-PYTEST_SESSION_TOKEN_ENV = 'DF_PYTEST_SESSION_TOKEN'
+PYTEST_SESSION_TOKEN_ENV = 'DF_PYTEST_SESSION_ID'
 CLOCK_PROVENANCE_SOURCE_KEY = 'source'
 CLOCK_PROVENANCE_SESSION_KEY = 'pytest_session'
 
@@ -947,7 +952,7 @@ def deploy_clock_change_report(
     :attr:`~ClockVerdict.FALSIFIED`, under its own CONCURRENT-session headline
     and remedy (task 5282).  It is not a warning because the writing run may be
     killed before its own teardown reports anything, and because a nested
-    session or a test that sets ``$DF_PYTEST_SESSION_TOKEN`` itself stamps a
+    session or a test that sets ``$DF_PYTEST_SESSION_ID`` itself stamps a
     foreign token from inside this run.  Every xdist worker of one run shares
     one token (:func:`run_session_token`), so "foreign" means a writer outside
     this pytest invocation.
@@ -1785,8 +1790,13 @@ def run_in_new_session_while_progressing(
 
     Callers pass ``shared/src/shared/testing_own_time.py::OwnTimeClock``, the
     child's own time, so time the child spends queued for a CPU on a loaded
-    host is never read as a stall. It is injected rather than imported because
-    of this module's stdlib-only import constraint (module docstring).
+    host is never read as a stall. A child that does its work in descendants,
+    such as a shell script, needs
+    ``shared/src/shared/testing_own_time.py::ProcessTreeOwnTimeClock``
+    instead: a parent waiting on a descendant queued for a CPU is not itself
+    queued, so ``OwnTimeClock`` counts that wait as the parent's own time. The
+    clock is injected rather than imported because of this module's
+    stdlib-only import constraint (module docstring).
 
     Raises ``TimeoutExpired`` (``timeout == stall_timeout``, partial output
     attached) on a stall; an exception from *progress* or *stall_clock* stops
@@ -2065,7 +2075,14 @@ def wait_pid_gone(pid: int, *, timeout: float = 3.0) -> bool:
 # tags its descendants with no per-spawner change. Same mechanism and same
 # "the defect class is a spawner that forgets" reasoning as 3797's clock
 # redirect.
-LEAK_TOKEN_ENV = 'DF_PYTEST_LEAK_TOKEN'
+LEAK_TOKEN_ENV = 'DF_PYTEST_LEAK_TAG'
+
+# Every per-session marker this module's guards stamp into os.environ before any
+# test runs. A guard whose marker a test cannot see is blind, so the secret-env
+# scrub (shared/src/shared/pytest_secret_env.py) must leave each one in place;
+# shared/tests and orchestrator/tests check that over this tuple, which is where
+# a new marker joins.
+ISOLATION_ENV_MARKERS: tuple[str, ...] = (PYTEST_SESSION_TOKEN_ENV, LEAK_TOKEN_ENV)
 
 # The one script whose survivors are worth failing a run over.
 DRAIN_SCRIPT_CMDLINE_MARKER = 'restart-all-orchestrators.sh'
@@ -2219,7 +2236,7 @@ def leaked_drain_process_reason(leaks: list[tuple[int, str]]) -> str | None:
     return (
         f'this test run LEAKED {len(leaks)} drain-script process(es) (task 3798):\n'
         f'{listed}\n'
-        'Each carries this session\'s own DF_PYTEST_LEAK_TOKEN, so they are '
+        f'Each carries this session\'s own {LEAK_TOKEN_ENV}, so they are '
         'provably ours — not a concurrent worktree\'s run and not a genuine '
         'machine-operated --drain.\n'
         'Mechanism: a spawn whose timeout kill did not reach the process group. '
@@ -2928,7 +2945,7 @@ def _df_no_synthetic_heartbeats_in_live_fleet():
 
     DETECT-ONLY — it names the file and does NOT delete it, diverging from its
     sibling :func:`_df_no_leaked_drain_processes`, which reaps what it reports.
-    That guard can safely reap because its per-session ``DF_PYTEST_LEAK_TOKEN``
+    That guard can safely reap because its per-session ``DF_PYTEST_LEAK_TAG``
     proves a match belongs to THIS session.  A FILENAME carries no such token.
     ``data/fleet/`` is machine-global and cross-project, and
     ``merge_verify_breadth: "full"`` means several worktrees run this suite
@@ -3006,7 +3023,7 @@ def git_redirect_env(env: Iterable[str]) -> list[str]:
 
 
 @pytest.fixture(autouse=True)
-def _df_git_env_hermetic():
+def _df_git_env_hermetic(pytestconfig: pytest.Config):
     """FIFTH DEFENCE — a leaked ``GIT_DIR`` can never redirect a test's git.
 
     Incident 2026-08-31.  ``git -C <path>`` READS as "act on <path>", but ``-C``
@@ -3045,16 +3062,25 @@ def _df_git_env_hermetic():
     a test that deliberately sets ``GIT_DIR`` for its own subprocess still sees
     it, and a leak is contained to the test that produced it instead of being
     silently repaired (which would hide the leaker from task 4966's hunt).
+
+    Under DF_TEST_EMPTY_HOME=1 the session's masked ``GIT_CONFIG_GLOBAL`` and
+    ``GIT_CONFIG_SYSTEM`` (``df_test_environment.py::masked_git_config``) are put
+    back after each scrub, so the mask holds across every test boundary
+    (plans/verify-result-cache-prd-a7-per-test.md A7.7, row 47).  With the switch
+    off the mapping is empty and nothing changes.
     """
+    masked = masked_git_config(pytestconfig)
     saved = {key: os.environ[key] for key in git_redirect_env(os.environ)}
     for key in saved:
         del os.environ[key]
+    os.environ.update(masked)
     try:
         yield
     finally:
         for key in git_redirect_env(os.environ):
             del os.environ[key]
         os.environ.update(saved)
+        os.environ.update(masked)
 
 
 # ---------------------------------------------------------------------------

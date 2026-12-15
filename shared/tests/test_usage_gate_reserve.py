@@ -27,6 +27,7 @@ from _usage_gate_test_helpers import (
 )
 
 from shared.account_reserve import (
+    ReserveConfig,
     ReserveRefusal,
     ReserveState,
     WorkClass,
@@ -38,8 +39,12 @@ from shared.config_models import UsageCapConfig
 from shared.cost_store import CostStore
 from shared.invocation_outcome import OK, AuthFailed, CapHit
 from shared.testing import make_gate_mock
+from shared.testing_fake_clock import FakeClock as FakeMonotonic
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.usage_gate import AccountLease, AccountState, InvokeSlot, PoolFrozen, UsageGate
+from shared.wait_ledger import TimeLedger, bound_ledger
+
+pytestmark = pytest.mark.medium
 
 ACCOUNTS = ('max-d', 'max-e', 'max-f', 'max-g', 'max-b', 'max-c', 'max-h')
 RESERVE = 'max-h'
@@ -412,6 +417,55 @@ class TestAttachCostStore:
         assert details['release_at'] is None
 
 
+class TestInvalidateReserveIf:
+    """A caller-supplied check can make an active reserve inert for this process (PRD §6.2 inv. 3)."""
+
+    async def test_a_problem_makes_the_reserve_inert_and_is_recorded(
+        self, tmp_path: Path
+    ) -> None:
+        gate = make_reserve_gate(tmp_path, clock=FakeClock())
+        seen: list[str] = []
+
+        def problem(config: ReserveConfig) -> str:
+            seen.append(config.account)
+            return 'bad tier'
+
+        assert gate.invalidate_reserve_if(problem) == 'bad tier'
+        assert seen == [RESERVE]
+        assert gate.reserve_state is ReserveState.INVALID
+
+        cap_all_but(gate, RESERVE)
+        assert gate.reserve_refusal(LOW) is None
+        assert leased_name(gate, work_class=LOW) == RESERVE
+
+        store = make_mock_cost_store()
+        gate.attach_cost_store(store)
+        [(account_name, details)] = await events(store, 'reserve_config')
+        assert account_name == ''
+        assert details['state'] == 'invalid'
+        assert details['reason'] == 'bad tier'
+
+    def test_no_problem_leaves_the_reserve_active(self, tmp_path: Path) -> None:
+        gate = make_reserve_gate(tmp_path, clock=FakeClock())
+
+        assert gate.invalidate_reserve_if(lambda config: None) is None
+        assert gate.reserve_state is ReserveState.ACTIVE
+        cap_all_but(gate, RESERVE)
+        assert gate.reserve_refusal(LOW) == ReserveRefusal(RESERVE, RELEASE_AT)
+
+    def test_without_a_block_the_check_is_never_asked(self, tmp_path: Path) -> None:
+        gate = make_reserve_gate(tmp_path, block=None, clock=FakeClock())
+        asked: list[ReserveConfig] = []
+
+        def problem(config: ReserveConfig) -> str:
+            asked.append(config)
+            return 'bad tier'
+
+        assert gate.invalidate_reserve_if(problem) is None
+        assert asked == []
+        assert gate.reserve_state is None
+
+
 class TestReserveAccountUnavailable:
     """B12 (event): the reserve failing authentication is recorded, once."""
 
@@ -683,6 +737,20 @@ class TestReserveWait:
         [(_, started)] = await events(store, 'reserve_wait_started')
         assert started['kind'] == 'background'
         assert started['unclassified'] is True
+        await cancel(waiter)
+
+    async def test_the_wait_is_a_limit_wait_on_the_bound_ledger(self, tmp_path: Path) -> None:
+        gate, _ = refused_state(tmp_path)
+        monotonic = FakeMonotonic()
+        ledger = TimeLedger(monotonic)
+
+        with bound_ledger(ledger):
+            waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
+        await let_run()
+        monotonic.advance(30)
+
+        assert gate.reserve_waiters == 1
+        assert (ledger.waited(), ledger.active()) == (30, 0)
         await cancel(waiter)
 
 

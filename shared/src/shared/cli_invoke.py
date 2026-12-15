@@ -14,15 +14,19 @@ import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
+from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard
 
+from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.claude_executable import ClaudeLaunchSurface, claude_executable, override_var
 from shared.cost_store import CapReason
 from shared.proc_group import (
+    LeaderPidfd,
+    open_leader_pidfd,
+    sigterm_process_group,
     snapshot_process_group,
     spawn_group_leader,
     terminate_process_group,
@@ -36,6 +40,21 @@ from shared.secret_env import (
     is_secret_env_name,
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
+from shared.transcript_fields import (
+    SYNTHETIC_MODEL_SENTINEL,
+    is_list,
+    is_non_empty_str,
+    record_field,
+)
+from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
+from shared.wait_ledger import SpanKind, waiting
+from shared.watchdog_bounds import (
+    KillRegime,
+    WatchdogKill,
+    render_kill_stderr,
+    require_non_negative_bound,
+    require_startup_extension_covers_grace,
+)
 
 # VllmBridge depends on aiohttp, which is not installed in every consumer
 # environment (e.g. dashboard's venv).  Tolerate ImportError so that callers
@@ -49,6 +68,7 @@ if TYPE_CHECKING:
     from shared.account_reserve import WorkClassSource
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
+    from shared.invocation_outcome import InvocationOutcome
     from shared.usage_gate import PoolFrozen, UsageGate
     from shared.vllm_bridge import VllmBridge
 else:
@@ -61,12 +81,72 @@ logger = logging.getLogger(__name__)
 
 _CAP_HIT_COOLDOWN_SECS = 5.0
 _MAX_CAP_COOLDOWN_SECS = 300.0
-# The backends that spend the leased Claude OAuth token, so only their caps are
-# a Claude account's caps: claude via CLAUDE_CODE_OAUTH_TOKEN, pi via
-# ANTHROPIC_OAUTH_TOKEN (orchestrator/src/orchestrator/agents/invoke.py::_invoke_pi).
-# codex bills the ChatGPT login and gemini a Google account; a cap there is the
-# backend's own window, waited out without touching the account pool.
+# The backends that spend the leased Claude OAuth token, so only their caps and
+# their auth rejections (401/403) are a Claude account's: claude via
+# CLAUDE_CODE_OAUTH_TOKEN, pi via ANTHROPIC_OAUTH_TOKEN
+# (orchestrator/src/orchestrator/agents/invoke.py::_invoke_pi). codex, gemini,
+# zcode and mimo bill their own credentials (the ChatGPT login, a Google
+# account, a Z.ai key, a MiMo key); a cap there is the backend's own window,
+# waited out without touching the account pool, and a 401/403 there is
+# returned terminally. The backend is necessary but not sufficient:
+# _spends_leased_account is the single attribution test.
 ACCOUNT_POOL_BACKENDS = frozenset({'claude', 'pi'})
+
+
+def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bool:
+    """Whether this invocation authenticates with the leased pool account, so its caps and 401/403s are that account's.
+
+    A claude invocation sent to an explicit endpoint (``endpoint=``, or an
+    AGENT_ENDPOINT_VARS key in ``env_overrides``) presents that endpoint's
+    credential, not the leased account's. pi is never route-checked: it
+    presents the leased token as ANTHROPIC_OAUTH_TOKEN and is not known to
+    honour the endpoint variables, so its verdicts stay the account's.
+    """
+    if backend != 'claude':
+        return backend in ACCOUNT_POOL_BACKENDS
+    return invoke_kwargs.get('endpoint') is None and AGENT_ENDPOINT_VARS.isdisjoint(
+        invoke_kwargs.get('env_overrides') or {},
+    )
+
+
+@dataclass
+class _UnleasedSlot:
+    """The slot an invocation that spends no pool account runs in.
+
+    It leases nothing and presents no token, so the pool has nothing to learn
+    from it: no verdict settles a pool account, and no failure is a pool
+    account's cap. Its account name is empty, as on the ungated path: no pool
+    account was spent, and the invocation's backend says whose credential was.
+    Its spend is still the run's, so entering checks the gate's session budget
+    and ``confirm`` adds its cost to the gate's tally. Like ``InvokeSlot`` it
+    carries one verdict: once ``confirm`` or ``report`` has run, a later
+    ``confirm`` adds nothing, so a completion arm may confirm unconditionally.
+    """
+
+    gate: UsageGate = field(repr=False)
+    account_name: str = ''
+    token: None = None
+    lease: None = None
+    _settled: bool = field(default=False, init=False, repr=False)
+
+    @classmethod
+    def within_session_budget(cls, gate: UsageGate) -> contextlib.nullcontext[_UnleasedSlot]:
+        gate.check_session_budget()
+        return contextlib.nullcontext(cls(gate))
+
+    def confirm(self, cost_usd: float = 0.0) -> None:
+        if self._settled:
+            return
+        self._settled = True
+        self.gate.on_agent_complete(cost_usd)
+
+    def report(self, outcome: InvocationOutcome) -> None:
+        self._settled = True
+
+    def detect_cap_hit(self, stderr: str, output: str, backend: str = 'claude') -> bool:
+        return False
+
+
 # Bounded retry budget for a pre-turn CLI rejection (task 3143 / esc-3118-1):
 # the CLI exited on argument validation before contacting the API, so nothing
 # was billed and no work was lost — a free retry.  ONE is deliberate: any
@@ -123,7 +203,7 @@ _WATCHDOG_WORKING_POLL_SECS = 60.0
 # the working-regime poll is 60s, so a poll-relative yardstick would mask a 5s
 # read that already indicates a badly saturated executor.
 _WATCHDOG_SLOW_READ_WARN_SECS = 1.0
-_DEFAULT_CAP_WAIT_SANITY_SECS = 14 * 86400  # 14 days: outer sanity bound for patient cap waits
+DEFAULT_CAP_WAIT_SANITY_SECS = 14 * 86400  # 14 days: outer sanity bound for patient cap waits
 _CAP_WAIT_LOG_INTERVAL_SECS = 600.0  # emit at most one cap_wait log per ~10 min
 
 CAP_HIT_RESUME_PROMPT = (
@@ -356,7 +436,8 @@ class AgentResult:
       ``shared.process_cost.derive_process_cost`` and is never the session's
       running total; ``cost_basis`` says how it was obtained
     - ``duration_ms``: wall-clock time in milliseconds
-    - ``turns``: number of agentic turns (0 if not tracked)
+    - ``turns``: the CLI's ``num_turns``, not the ``--max-turns`` quantity; see
+      ``agentic_turns`` (0 if not tracked)
     - ``session_id``: provider session identifier for resumption
     - ``structured_output``: parsed JSON output if an output schema was requested
     - ``subtype``: provider-specific result subtype (e.g. ``"success"``, ``"error"``)
@@ -407,7 +488,8 @@ class AgentResult:
       captured by ``snapshot_process_group(pgid)`` at the top of the
       ``TimeoutError`` handler in ``run_cli_subprocess`` — i.e. while the wedged
       children are still alive and their ``/proc`` entries are readable.
-      Empty string when the invocation did not time out.  Persisted by
+      Empty string when the invocation did not time out.  Surfaced, head-capped,
+      in ``classify_agent_failure``'s ``diagnostic_detail``, and persisted by
       ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._capture_zero_output_evidence``
       to the path
       ``orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path``
@@ -446,6 +528,9 @@ class AgentResult:
       ``invoke_with_cap_retry`` was about to make, so this is the last
       attempt's result returned unretried.  Never a success: every attempt
       that triggers a retry was already judged unusable.
+    - ``bridge_settings``: the vLLM bridge's settings when this invocation went through
+      it (stamped by ``_invoke_claude``); None when the CLI reached its
+      endpoint directly.
     """
 
     success: bool
@@ -487,6 +572,10 @@ class AgentResult:
     distinct from the caller-supplied lineage alias (``opus``/``sonnet``) that
     callers record as ``model`` — that alias names the routing choice, this
     names the version that answered."""
+    agentic_turns: int | None = None
+    """The model round-trips this process made, the quantity ``--max-turns``
+    bounds; None when unknown. Definition:
+    ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
     cost_basis: ProcessCostBasis = ProcessCostBasis.REPORTED
     """How ``cost_usd`` was obtained: the CLI's own figure, the delta over the
     resumed session's prior total, or the priced usage block."""
@@ -501,6 +590,7 @@ class AgentResult:
     """Per-invocation MCP servers the caller required that the session's
     transcript shows never registered. Stamped by the orchestrator; empty means
     none missing or not checked."""
+    bridge_settings: BridgeSettings | None = None
 
 
 # The ``AgentResult.subtype`` the Claude CLI stamps when its own
@@ -604,9 +694,41 @@ def count_transcript_turns(
     return _assistant_turn_count(records)
 
 
+def startup_complete_for_session(config_dir: Path, session_id: str) -> bool | None:
+    """Has the CLI finished starting up for *session_id*, whether or not turn 1 has landed?
+
+    SESSION-TRANSCRIPT-MATERIALIZED (``docs/startup-completion-artifact-matrix.md`` §4):
+    True once the transcript holds any record, False while it holds none, and
+    None when it cannot be located or read. A truncated file parses to ``[]``,
+    so it answers False, not None.
+    """
+    records = read_transcript_records(config_dir, session_id)
+    if records is None:
+        return None
+    return len(records) >= 1
+
+
 def _assistant_turn_count(records: list[dict]) -> int:
     """The number of assistant turns in parsed *records*."""
     return sum(1 for r in records if _is_assistant_turn(r))
+
+
+def _agentic_turns_or_warn(
+    records: list[dict], *, since: datetime, session_id: str | None
+) -> int | None:
+    """``count_agentic_turns`` over *records*, logging a WARNING when it is unknown.
+
+    Every consumer drops an unknown count silently (the cap-kill turn fallback
+    and turn-cap saturation both skip it), so a CLI record-format change that
+    leaves every count unknown is loud only here.
+    """
+    agentic_turns = count_agentic_turns(records, since=since)
+    if agentic_turns is None:
+        logger.warning(
+            f'agentic_turns unknown for session {session_id}: '
+            f'{describe_uncountable_record(records)}'
+        )
+    return agentic_turns
 
 
 def note_unreadable_transcript(
@@ -744,9 +866,9 @@ _BACKGROUND_REAP_TOOLS = frozenset(
     {'BashOutput', 'KillShell', 'KillBash', 'TaskOutput', 'TaskStop'}
 )
 
-# The four tools of the ``mcp__verdict-tools__`` server
-# (``orchestrator/src/orchestrator/mcp/verdict_tools.py:175-233``; prefix
-# registered at ``orchestrator/src/orchestrator/agents/roles.py:23``).  Calling
+# The three tools of the ``mcp__verdict-tools__`` server
+# (``orchestrator/src/orchestrator/mcp/verdict_tools.py::create_server``; prefix
+# registered at ``orchestrator/src/orchestrator/agents/roles.py::_FAMILY_TOOL_PREFIXES``).  Calling
 # one writes the role's whole deliverable to ``verdicts/<role>.json``, so the
 # session is by construction not waiting on anything (task 3639).  The set is
 # explicit rather than a ``submit_*`` prefix rule: ``submit_task`` is called
@@ -755,7 +877,7 @@ _BACKGROUND_REAP_TOOLS = frozenset(
 # ``confirm_plan`` is excluded on the same reasoning.
 _TERMINAL_SUBMISSION_TOOLS = frozenset({
     'submit_review_verdict', 'submit_completion_verdict',
-    'submit_triage', 'submit_merge_disposition',
+    'submit_merge_disposition',
 })
 
 
@@ -802,48 +924,12 @@ def _is_usable_token(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and len(value) >= _MIN_BG_TOKEN_LEN
 
 
-_FieldT = TypeVar('_FieldT')
-
-
-def _record_field(
-    record: object,
-    key: str,
-    accepts: Callable[[object], TypeGuard[_FieldT]],
-) -> _FieldT | None:
-    """Return *record*'s *key* field, tolerating both transcript nestings.
-
-    The real CLI shape nests fields under ``record['message'][key]``; a flat
-    ``record[key]`` is also accepted (older records and the ``nested=False``
-    half of the detectors' parametrized fixtures).  The nested value wins when
-    *accepts* it, else the flat one; anything else — a non-dict record, a
-    missing key, a value *accepts* rejects — yields None rather than raising.
-
-    SOLE expression of that tolerance rule (task 3639): ``_content_blocks`` and
-    ``detect_transcript_model_id`` both route through here, so a future CLI
-    nesting change is a one-line fix in one place.
-    """
-    if not isinstance(record, dict):
-        return None
-    message = record.get('message')
-    if isinstance(message, dict) and accepts(nested := message.get(key)):
-        return nested
-    flat = record.get(key)
-    return flat if accepts(flat) else None
-
-
-def _is_list(value: object) -> TypeGuard[list]:
-    return isinstance(value, list)
-
-
-def _is_non_empty_str(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and bool(value)
-
-
 def _content_blocks(record: object) -> list:
-    """Return *record*'s content blocks (via ``_record_field``), or an empty
-    list when it carries none.  Shared by ``_iter_result_texts`` and
+    """Return *record*'s content blocks (via
+    ``shared.transcript_fields.record_field``), or an empty list when it
+    carries none.  Shared by ``_iter_result_texts`` and
     ``detect_ended_awaiting_background``'s event walk."""
-    return _record_field(record, 'content', _is_list) or []
+    return record_field(record, 'content', is_list) or []
 
 
 def _iter_result_texts(record: dict):
@@ -998,7 +1084,7 @@ def _delivered_notification_texts(record: dict) -> list[str] | None:
         origin = record.get('origin')
         if not (isinstance(origin, dict) and origin.get('kind') == _TASK_NOTIFICATION):
             return None
-        text = _record_field(record, 'content', _is_non_empty_str)
+        text = record_field(record, 'content', is_non_empty_str)
         if text is not None:
             return [text]
         return [
@@ -1218,17 +1304,13 @@ def detect_ended_awaiting_background(records: list[dict]) -> bool:
     return final_event is _BackgroundEvent.LAUNCH
 
 
-# The CLI writes this in place of a model name on records it synthesised
-# itself rather than received from a model.
-_SYNTHETIC_MODEL_SENTINEL = '<synthetic>'
-
-
 def detect_transcript_model_id(records: list[dict]) -> str | None:
     """Return the exact model id the CLI actually served, from *records*.
 
-    Reads the non-empty string ``model`` field (via ``_record_field``) of each
-    ``type == 'assistant'`` record, skipping malformed records rather than
-    raising, and discards :data:`_SYNTHETIC_MODEL_SENTINEL` as absent.
+    Reads the non-empty string ``model`` field (via
+    ``shared.transcript_fields.record_field``) of each ``type == 'assistant'``
+    record, skipping malformed records rather than raising, and discards
+    :data:`shared.transcript_fields.SYNTHETIC_MODEL_SENTINEL` as absent.
 
     Returns the LAST surviving id, or None when no record carries one.  Last
     over first because a run that fails over or is downgraded mid-flight ends
@@ -1241,8 +1323,8 @@ def detect_transcript_model_id(records: list[dict]) -> str | None:
     for record in records:
         if not isinstance(record, dict) or record.get('type') != 'assistant':
             continue
-        model = _record_field(record, 'model', _is_non_empty_str)
-        if model is not None and model != _SYNTHETIC_MODEL_SENTINEL:
+        model = record_field(record, 'model', is_non_empty_str)
+        if model is not None and model != SYNTHETIC_MODEL_SENTINEL:
             found = model
     return found
 
@@ -1877,6 +1959,8 @@ class AgentFailureKind(enum.StrEnum):
 
 _REFUSAL_STOP_REASON = 'refusal'
 
+_DIAGNOSTIC_PROC_TREE_CHARS = 4000
+
 
 @dataclass
 class AgentFailureClass:
@@ -1965,8 +2049,9 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        the retry loop already gave up on — and the deferral matches
        ``classify_invocation``'s ModelNotFound > ServerError ranking, INV-5).
     8. ``result.api_error_status`` set, OR the outcome is ``AuthFailed`` →
-       ``API_ERROR`` (status code in the summary; 401/403 are failed over by
-       ``invoke_with_cap_retry``'s ``AuthFailed`` branch, other 4xx/429 are
+       ``API_ERROR`` (status code in the summary; a pool backend's 401/403
+       are failed over by ``invoke_with_cap_retry``'s ``AuthFailed`` branch;
+       any other backend's is returned terminally; other 4xx/429 are
        not transient — see ``scheduler.py::is_transient_api_requeue``).
        ``AuthFailed`` ({401, 403}) is a
        strict subset of "api_error_status is not None", so the ``OR`` never
@@ -2010,7 +2095,8 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
 
     ``diagnostic_detail`` always includes: subtype, turns, cost_usd,
     duration_ms, timed_out, transcript_turns, api_error_status, output
-    length, last 500 chars of stdout output, and last 500 chars of stderr.
+    length, last 500 chars of stdout output, and last 500 chars of stderr;
+    and proc_tree (head-capped) when the run was killed.
     """
     # Lazy (function-local) import — see the identical note in
     # invoke_with_cap_retry: a module-top import here would create a
@@ -2037,6 +2123,11 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
     unregistered = sorted(result.unregistered_mcp_servers)
     if unregistered:
         diagnostic_detail += f'\nunregistered_mcp_servers={unregistered}'
+    if result.proc_tree:
+        diagnostic_detail += f'\nproc_tree:\n{result.proc_tree[:_DIAGNOSTIC_PROC_TREE_CHARS]}'
+        dropped = len(result.proc_tree) - _DIAGNOSTIC_PROC_TREE_CHARS
+        if dropped > 0:
+            diagnostic_detail += f'\n… [proc_tree truncated: {dropped} more chars]'
 
     if isinstance(outcome, OK):
         return AgentFailureClass(
@@ -2115,7 +2206,12 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
         # the transcript-authoritative signal and a productive/wedge
         # distinction so a killed-but-productive run (reify-4827) is never
         # reported as indistinguishable from a genuine no-progress wedge.
-        if result.transcript_turns:
+        if result.transcript_turns is None:
+            progress_desc = (
+                'an unreadable transcript (turn count unknown — treated as a wedge, '
+                'no progress proven)'
+            )
+        elif result.transcript_turns > 0:
             progress_desc = f'{result.transcript_turns} transcript turns (productive; not a wedge)'
         else:
             progress_desc = 'no transcript turns (wedge — no progress made)'
@@ -2231,11 +2327,13 @@ def classify_cap_kill(
 
     The CLI subtype is authoritative and is checked first, ungated on
     ``success`` (a schema-salvaged run is reported successful yet was still
-    ended at the turn ceiling).  The numeric comparison against *budget_usd* /
-    *max_turns* is only a fallback for a FAILED run whose subtype is
-    inconclusive: a healthy run that spends its whole budget or uses its last
-    turn finished on its own terms.  When both fallbacks fire, budget is
-    reported.  A None ceiling disables its fallback, and so does any
+    ended at the turn ceiling).  The numeric comparison of ``cost_usd`` with
+    *budget_usd* and of ``agentic_turns`` (the quantity ``--max-turns``
+    bounds, never the CLI's ``turns``) with *max_turns* is only a fallback for
+    a FAILED run whose subtype is inconclusive: a healthy run that spends its
+    whole budget or uses its last turn finished on its own terms.  When both
+    fallbacks fire, budget is reported.  A None ceiling or an unknown
+    ``agentic_turns`` disables its fallback, and so does any
     *backend* other than ``'claude'``: the others enforce neither ceiling
     natively (see ``orchestrator/src/orchestrator/agents/invoke.py``), so no
     ceiling can have ended their runs.  Total — never raises.
@@ -2247,7 +2345,11 @@ def classify_cap_kill(
         return None
     if budget_usd is not None and result.cost_usd >= budget_usd:
         return CapReason.BUDGET
-    if max_turns is not None and result.turns >= max_turns:
+    if (
+        max_turns is not None
+        and result.agentic_turns is not None
+        and result.agentic_turns >= max_turns
+    ):
         return CapReason.TURNS
     return None
 
@@ -2311,6 +2413,23 @@ def _reset_for_fresh_retry(invoke_kwargs: dict[str, Any], original_prompt: str) 
         invoke_kwargs['session_id'] = str(uuid.uuid4())
 
 
+def _dispatched_session_id(invoke_kwargs: Mapping[str, Any]) -> str | None:
+    """The session the next attempt runs, or None when it carries no id.
+
+    Mirrors ``build_claude_argv``: ``--resume <resume_session_id>`` wins over
+    ``--session-id <session_id>``.
+    """
+    return invoke_kwargs.get('resume_session_id') or invoke_kwargs.get('session_id') or None
+
+
+def _announce_session_start(
+    on_session_start: Callable[[str], None] | None, invoke_kwargs: Mapping[str, Any],
+) -> None:
+    session_id = _dispatched_session_id(invoke_kwargs)
+    if on_session_start is not None and session_id is not None:
+        on_session_start(session_id)
+
+
 async def _consult_prompt_builder(
     build_prompt: PromptBuilder, invoke_kwargs: dict[str, Any], label: str,
 ) -> bool:
@@ -2362,6 +2481,10 @@ class SubprocessResult:
     normal-exit and timeout paths, or None when unavailable; carried verbatim
     into ``AgentResult.model_id``.  Distinct from the caller's lineage alias
     passed in as ``run_cli_subprocess``'s ``model``."""
+    agentic_turns: int | None = None
+    """The model round-trips this process made, the quantity ``--max-turns``
+    bounds; None when unknown. Definition:
+    ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
 
 
 ArgvWrapper = Callable[[list[str]], list[str]]
@@ -2375,6 +2498,11 @@ class TranscriptWatch:
     and a transcript re-read. ``None`` selects the flat kill of the process
     group that every other backend gets. So ``TranscriptWatch()``, with no
     session to read, is how a caller asks for the claude kill on its own.
+
+    ``server_error_startup_grace_secs`` is opt-in: set above
+    ``startup_grace_secs``, it replaces that as the pre-turn-1 bound once the
+    transcript proves startup completed (C5); None, or a value equal to the
+    grace, keeps today's behaviour.
     """
 
     session_id: str | None = None
@@ -2382,6 +2510,38 @@ class TranscriptWatch:
     startup_grace_secs: float = 120.0
     working_idle_secs: float | None = None
     absolute_cap_secs: float | None = None
+    server_error_startup_grace_secs: float | None = None
+
+    def __post_init__(self) -> None:
+        require_non_negative_bound('TranscriptWatch.startup_grace_secs', self.startup_grace_secs)
+        require_non_negative_bound('TranscriptWatch.working_idle_secs', self.working_idle_secs)
+        require_non_negative_bound('TranscriptWatch.absolute_cap_secs', self.absolute_cap_secs)
+        require_non_negative_bound(
+            'TranscriptWatch.server_error_startup_grace_secs', self.server_error_startup_grace_secs
+        )
+        require_startup_extension_covers_grace(
+            'TranscriptWatch',
+            startup_grace_secs=self.startup_grace_secs,
+            server_error_startup_grace_secs=self.server_error_startup_grace_secs,
+        )
+
+    @property
+    def effective_startup_extension_secs(self) -> float | None:
+        """The extension a proven start gets, or None when it would not move the kill later.
+
+        An extension equal to the grace is off, as the orchestrator's
+        ``timeouts.server_error_startup_grace_secs`` documents: the kill keeps
+        its time and its ``startup_grace`` name, and no predicate read is paid.
+        """
+        extension = self.server_error_startup_grace_secs
+        return extension if extension is not None and extension > self.startup_grace_secs else None
+
+    def startup_bound(self, *, startup_complete: bool | None) -> tuple[KillRegime, float]:
+        """The pre-turn-1 kill bound in force, given the startup-completion verdict."""
+        extension = self.effective_startup_extension_secs
+        if startup_complete is True and extension is not None:
+            return KillRegime.SERVER_ERROR_STARTUP_GRACE, extension
+        return KillRegime.STARTUP_GRACE, self.startup_grace_secs
 
 
 class CliRunner(Protocol):
@@ -2402,17 +2562,67 @@ class CliRunner(Protocol):
     ) -> SubprocessResult: ...
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class _DispatchedAttempt:
-    """What the cost row records about one dispatched attempt.
+    """What one dispatched attempt's invocations row records about it.
 
-    Built fresh at each dispatch, so after the retry loop it describes the
-    attempt whose result is returned: no field can outlive its attempt.
+    Each dispatched attempt gets one frozen record and exactly one row, and
+    the row describes that attempt alone, so no field can outlive its attempt:
+    even the ceilings it is classified against are the ones it ran under.
     """
 
     started_at: str
     completed_at: str
-    unattributed_cap: bool = False
+    account_name: str
+    budget_usd: float | None
+    max_turns: int | None
+    account_capped: bool = False
+
+
+async def _save_attempt_row(
+    cost_store: CostStore,
+    *,
+    result: AgentResult,
+    attempt: _DispatchedAttempt,
+    run_id: str,
+    task_id: str,
+    project_id: str,
+    model: str,
+    role: str,
+    backend: str,
+) -> None:
+    """Write *attempt*'s invocations row; a store failure is logged, never raised."""
+    # 'account' outranks a ceiling reason: a usage cap ends the run before any
+    # configured ceiling could have been reached.  `model` stays
+    # the caller's lineage alias so existing GROUP BY model consumers
+    # (dashboard/src/dashboard/data/model_role.py, orchestrator digest) are
+    # unaffected; the exact served version goes in `model_id` beside it.
+    ceiling_reason = classify_cap_kill(
+        result, budget_usd=attempt.budget_usd, max_turns=attempt.max_turns, backend=backend,
+    )
+    capped_reason = CapReason.ACCOUNT if attempt.account_capped else ceiling_reason
+    try:
+        await cost_store.save_invocation(
+            run_id=run_id,
+            task_id=task_id or None,
+            project_id=project_id,
+            account_name=attempt.account_name,
+            model=model,
+            role=role,
+            cost_usd=result.cost_usd,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            cache_read_tokens=result.cache_read_tokens,
+            cache_create_tokens=result.cache_create_tokens,
+            duration_ms=result.duration_ms,
+            capped=capped_reason is not None,
+            capped_reason=capped_reason,
+            model_id=result.model_id,
+            started_at=attempt.started_at,
+            completed_at=attempt.completed_at,
+        )
+    except Exception:
+        logger.warning('Failed to save invocation cost', exc_info=True)
 
 
 async def invoke_with_cap_retry(
@@ -2425,7 +2635,7 @@ async def invoke_with_cap_retry(
     task_id: str = '',
     project_id: str = '',
     role: str = '',
-    cap_wait_sanity_secs: float | None = _DEFAULT_CAP_WAIT_SANITY_SECS,
+    cap_wait_sanity_secs: float | None = DEFAULT_CAP_WAIT_SANITY_SECS,
     max_cap_retries: int | None = None,
     rebuild_prompt: PromptBuilder | None = None,
     resume_delivers_prompt: bool = False,
@@ -2435,6 +2645,7 @@ async def invoke_with_cap_retry(
     backend: str = 'claude',
     park_on_frozen_pool: bool = True,
     work_class: WorkClassSource | None = None,
+    on_session_start: Callable[[str], None] | None = None,
     **invoke_kwargs,
 ) -> AgentResult:
     """Invoke an agent, retrying on usage-cap hits with account failover.
@@ -2475,7 +2686,7 @@ async def invoke_with_cap_retry(
     measured from call start.  It bounds the cap-retry loop and, through the
     time left on it, the gate's park on a pool with no admissible account.
     Once it is spent ``AllAccountsCappedException`` is raised so the caller
-    can escalate.  Defaults to 14 days (``_DEFAULT_CAP_WAIT_SANITY_SECS``).
+    can escalate.  Defaults to 14 days (``DEFAULT_CAP_WAIT_SANITY_SECS``).
     Pass ``None`` to wait indefinitely.  A caller that must not wait that
     long passes its own bound, and names and justifies it beside the call.
     A caller-side ``asyncio.wait_for`` is no substitute, because it cannot
@@ -2498,6 +2709,14 @@ async def invoke_with_cap_retry(
     to park and lets ``PoolFrozen`` propagate unconverted, for a caller that
     must defer rather than wait and must tell a cap from rejected
     credentials, which will not clear at a reset (task 6042).
+
+    An invocation that spends no pool account (``_spends_leased_account``)
+    takes no pool slot: it never parks on, leases from or waits behind the
+    pool, and is dispatched with ``oauth_token=None``. Its own backend's cap
+    window is still waited out within *cap_wait_sanity_secs*. It still counts
+    toward and is stopped by ``usage_cap.session_budget_usd``: the gate's
+    budget check runs before each of its dispatches, and its confirmed cost
+    joins the gate's tally.
 
     *work_class* is the caller's class for the allowance reserve
     (plans/allowance-reserve-by-account-prd.md §6.1): a ``WorkClass`` or a
@@ -2559,10 +2778,18 @@ async def invoke_with_cap_retry(
     honours a preset ``resume_session_id`` (crash recovery); every cap-hit
     re-dispatch is fresh.
 
-    *label* identifies the caller in log messages (e.g. "Module tagging",
-    "Task 7 [implementer]").
+    *on_session_start*, when given, is called synchronously immediately
+    before EVERY dispatched attempt, with the session that attempt runs
+    (``resume_session_id``, else ``session_id``, as read at dispatch).  It is
+    never called while the call waits in the gate, and it is skipped for an
+    attempt that carries no session id.  An exception from it propagates, and
+    that attempt is not dispatched.
 
-    When *cost_store* is provided, invocations are recorded via
+    *label* identifies the caller in log messages (e.g. "Review checkpoint
+    [<review_id>]", "Task 7 [implementer]").
+
+    When *cost_store* is provided, every dispatched attempt, including a
+    superseded one and one followed by a raise, is recorded as its own row via
     ``save_invocation()`` only.  Account events belong to the gate, which
     writes them to its own cost store, so give the gate the same store
     (``shared/src/shared/usage_gate.py::UsageGate._write_cost_event``).
@@ -2714,6 +2941,47 @@ async def invoke_with_cap_retry(
     # Re-dispatches consult the caller's builder; the first dispatch does not.
     dispatches = 0
     retry_aborted = False
+    # True from a dispatch until its row is written: before a cap cooldown,
+    # before the next dispatch, or in the `finally` that every exit, raising
+    # or not, passes through.
+    row_owed = False
+
+    def _record_dispatch(started_at: str) -> _DispatchedAttempt:
+        """The attempt dispatched at *started_at*; its row is owed from now."""
+        nonlocal row_owed
+        row_owed = True
+        return _DispatchedAttempt(
+            started_at=started_at,
+            completed_at=datetime.now(UTC).isoformat(),
+            account_name=account_name,
+            budget_usd=invoke_kwargs.get('max_budget_usd'),
+            max_turns=invoke_kwargs.get('max_turns'),
+        )
+
+    async def _write_owed_row() -> None:
+        """Write the last dispatched attempt's row, once."""
+        nonlocal row_owed
+        if not row_owed:
+            return
+        row_owed = False
+        if cost_store:
+            await _save_attempt_row(
+                cost_store,
+                result=result,
+                attempt=attempt,
+                run_id=run_id,
+                task_id=task_id,
+                project_id=project_id,
+                model=model,
+                role=role,
+                backend=backend,
+            )
+
+    async def _cool_down(secs: float) -> None:
+        """Wait out a cap, a limit wait, with the capped attempt's spend already in the store."""
+        await _write_owed_row()
+        with waiting(SpanKind.LIMIT_WAIT):
+            await asyncio.sleep(secs)
 
     # Default to Claude-specific invocation when no invoke_fn was provided
     invoke: Callable[..., Awaitable[AgentResult]] = invoke_fn or invoke_claude_agent
@@ -2750,84 +3018,9 @@ async def invoke_with_cap_retry(
     # exception to that rule: the CLI exited before contacting the API, so
     # there is no session to preserve and _reset_for_fresh_retry's switch to a
     # fresh invocation discards nothing.
-    if not usage_gate:
-        while True:
-            if (
-                dispatches
-                and rebuild_prompt is not None
-                and not await _consult_prompt_builder(rebuild_prompt, invoke_kwargs, label)
-            ):
-                retry_aborted = True
-                break
-            started_at = datetime.now(UTC).isoformat()
-            result = await invoke(
-                **invoke_kwargs,
-                config_dir=config_dir.path if config_dir else None,
-            )
-            dispatches += 1
-            attempt = _DispatchedAttempt(started_at, datetime.now(UTC).isoformat())
-            if not _should_retry_cli_input_rejected(result, cli_input_rejected_retries):
-                break
-            cli_input_rejected_retries += 1
-            logger.warning(
-                f'{label}: CLI rejected the invocation before any model turn '
-                f'(no prompt reached the CLI) — retrying fresh '
-                f'({cli_input_rejected_retries}/{_MAX_CLI_INPUT_REJECTED_RETRIES}). '
-                f'Cause: {_cli_input_rejection_cause(result.stderr)}',
-            )
-            _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-    else:
-        # Derive this invocation's cap scope once (PRD task β, write half of
-        # boundary B1): the invoked model when it is a scoped-cap model, else
-        # None (the general scope). Scoped ONLY for the claude backend
-        # (decision 7 "claude-backend scope only"): a non-claude backend
-        # (codex/gemini) never touches the OAuth account pool's model-scoped
-        # caps, satisfying B8 (account-level caps are scoped separately, by
-        # ACCOUNT_POOL_BACKENDS). Lazy import mirrors the invocation_outcome
-        # import below to avoid the usage_gate<->cli_invoke cycle.
-        # getattr(...,'_config',None) is None for a spec'd MagicMock gate and
-        # scope_for(m, <no config>) is None, so every existing mock-based suite
-        # derives scope None → byte-equivalent.
-        from shared.usage_gate import PoolFrozen, scope_for
-
-        _cfg = getattr(usage_gate, '_config', None)
-        scope = scope_for(model, _cfg) if (backend == 'claude' and _cfg is not None) else None
-        while True:
-            # An exit stack rather than `async with invoke_slot(...) as slot`, so
-            # the handler below covers slot ENTRY only and the body keeps its
-            # indentation and its break/continue release semantics.
-            async with contextlib.AsyncExitStack() as slot_exit:
-                park_allowance = (
-                    None if cap_wait_deadline is None
-                    else max(0.0, cap_wait_deadline - time.monotonic())
-                )
-                slot_kwargs = {} if work_class is None else {'work_class': work_class}
-                try:
-                    slot = await slot_exit.enter_async_context(
-                        usage_gate.invoke_slot(
-                            scope=scope,
-                            park=park_on_frozen_pool,
-                            max_wait_secs=park_allowance,
-                            **slot_kwargs,
-                        ),
-                    )
-                except PoolFrozen as frozen:
-                    if not park_on_frozen_pool:
-                        raise
-                    elapsed = time.monotonic() - retry_start
-                    why = (
-                        f'patience spent after {elapsed:.1f}s parked: {frozen}'
-                        if frozen.reserved_account is not None
-                        else f'cap-wait sanity bound ({cap_wait_sanity_secs}s) spent parked '
-                        f'after {elapsed:.1f}s: {frozen}'
-                    )
-                    raise _cap_patience_spent(
-                        why, consecutive_cap_hits, elapsed, pool_frozen=frozen,
-                    ) from frozen
-                # Consulted inside the acquired slot, after any cooldown or
-                # park, and before attribution and credentials: a declined
-                # retry keeps the last attempt's account, writes nothing, and
-                # leaves the unsettled slot for __aexit__ to release.
+    try:
+        if not usage_gate:
+            while True:
                 if (
                     dispatches
                     and rebuild_prompt is not None
@@ -2835,666 +3028,729 @@ async def invoke_with_cap_retry(
                 ):
                     retry_aborted = True
                     break
-                # slot.account_name is derived from slot.lease — the SAME
-                # account slot.token came from (task W4-δ, PRD §7.4). This
-                # is what makes the attribution below (and the save_invocation
-                # call at the bottom of this function) name the account
-                # actually invoked, not a differently-phased one (finding 3 /
-                # boundary test B5).
-                account_name = slot.account_name
-
-                if config_dir and slot.token:
-                    config_dir.write_credentials(slot.token)
-
+                if config_dir:
+                    config_dir.recreate_if_missing()
+                await _write_owed_row()
+                _announce_session_start(on_session_start, invoke_kwargs)
                 started_at = datetime.now(UTC).isoformat()
-                logger.info(f'{label}: dispatching on account {account_name!r}')
                 result = await invoke(
                     **invoke_kwargs,
-                    oauth_token=slot.token,
                     config_dir=config_dir.path if config_dir else None,
                 )
                 dispatches += 1
-                attempt = _DispatchedAttempt(started_at, datetime.now(UTC).isoformat())
-
-                # Lazy (function-local) import: invocation_outcome.py imports
-                # shared.cli_invoke at module top (for is_zero_output_timeout),
-                # so a module-top import here would create a circular import.
-                # Importing inside the loop body runs after both modules are
-                # fully loaded, breaking the cycle at negligible cost (the
-                # module is already in sys.modules).
-                from shared.invocation_outcome import (
-                    AuthFailed,
-                    CapHit,
-                    CliLocalError,
-                    ModelNotFound,
-                    ServerError,
-                    ZeroOutputWedge,
-                    classify_invocation,
+                attempt = _record_dispatch(started_at)
+                if not _should_retry_cli_input_rejected(result, cli_input_rejected_retries):
+                    break
+                cli_input_rejected_retries += 1
+                logger.warning(
+                    f'{label}: CLI rejected the invocation before any model turn '
+                    f'(no prompt reached the CLI) — retrying fresh '
+                    f'({cli_input_rejected_retries}/{_MAX_CLI_INPUT_REJECTED_RETRIES}). '
+                    f'Cause: {_cli_input_rejection_cause(result.stderr)}',
                 )
+                _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+        else:
+            # Derive this invocation's cap scope once (PRD task β, write half of
+            # boundary B1): the invoked model when it is a scoped-cap model, else
+            # None (the general scope). Scoped ONLY for the claude backend
+            # (decision 7 "claude-backend scope only"): a non-claude backend
+            # (codex/gemini) never touches the OAuth account pool's model-scoped
+            # caps, satisfying B8 (account-level caps are scoped separately, by
+            # _spends_leased_account). Lazy import mirrors the invocation_outcome
+            # import below to avoid the usage_gate<->cli_invoke cycle.
+            # getattr(...,'_config',None) is None for a spec'd MagicMock gate and
+            # scope_for(m, <no config>) is None, so every existing mock-based suite
+            # derives scope None → byte-equivalent.
+            from shared.usage_gate import PoolFrozen, scope_for
 
-                outcome = classify_invocation(result, strict_confirm=True, backend=backend)
-
-                # Auth-failure routing (401/403): distinct from cap hits.
-                # Mark the account auth_failed and fail over; don't count
-                # toward consecutive_cap_hits so the cooldown doesn't compound.
-                # The narrow {401, 403} is load-bearing: 429 carries a real
-                # cap-message body ("You're out of extra usage · resets ...")
-                # that the cap-hit detector below already recognises, but if
-                # we route 429 here the slot.detect_cap_hit() call never runs,
-                # AllAccountsCappedException never fires, and the curator
-                # worker's cap-defer machinery silently never engages.
-                # classify_invocation mirrors this exact narrowing: AuthFailed
-                # is only returned for {401, 403} (see invocation_outcome.py).
-                # slot.report(outcome) applies the AUTH_FAILED transition and
-                # settles the slot atomically (task W4-ε) — always failover
-                # unconditionally; an unresolvable token means the account
-                # vanished/refreshed, so failing over is safe and
-                # self-terminating (no separate unattributed fall-through).
-                if isinstance(outcome, AuthFailed):
-                    slot.report(outcome)
-                    _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                    logger.warning(
-                        f'{label}: account {account_name} auth-failed '
-                        f'(HTTP {result.api_error_status}) — failing over',
+            _cfg = getattr(usage_gate, '_config', None)
+            scope = scope_for(model, _cfg) if (backend == 'claude' and _cfg is not None) else None
+            spends_leased_account = _spends_leased_account(backend, invoke_kwargs)
+            while True:
+                # An exit stack rather than `async with invoke_slot(...) as slot`, so
+                # the handler below covers slot ENTRY only and the body keeps its
+                # indentation and its break/continue release semantics.
+                async with contextlib.AsyncExitStack() as slot_exit:
+                    park_allowance = (
+                        None if cap_wait_deadline is None
+                        else max(0.0, cap_wait_deadline - time.monotonic())
                     )
-                    continue
-
-                # Model-not-found is TERMINAL: the requested model doesn't exist /
-                # isn't available to any account, so cross-account failover can
-                # only repeat the same zero-cost, near-instant failure on every
-                # other account.  Without this branch, the result falls through to
-                # the heuristic cap-hit safety net below (zero-cost/near-instant/
-                # ≤1-turn) which misclassifies it as a cap hit — cycling the
-                # entire pool through compounding cooldowns until
-                # AllAccountsCappedException fires (the "TRANSIENT → whole-pool
-                # churn" bug this branch exists to prevent).  slot.confirm settles
-                # the slot as a normal (zero-cost) completion — no account is
-                # marked capped/auth_failed — and the failed result is returned to
-                # the caller directly for genuine terminal handling.
-                if isinstance(outcome, ModelNotFound):
-                    logger.warning(
-                        f'{label}: model not found/available on account '
-                        f'{account_name} ({outcome.reason}) — terminal, no '
-                        f'cross-account failover',
-                    )
-                    slot.confirm(result.cost_usd)
-                    break
-
-                # Pre-turn CLI REJECTION (task 3143 / esc-3118-1): the prompt
-                # never reached the child's stdin, so the CLI exited on
-                # argument validation BEFORE contacting the API.  The agent was
-                # never asked anything, nothing was billed and no transcript
-                # exists — so this is a free retry, not an agent failure.
-                # Since task 3147 the TRANSIENT cause (a stalled event loop
-                # missing the child's stdin deadline) is structurally closed on
-                # both runners, so what reaches here should now be the
-                # deterministic family — for which the single retry is a
-                # backstop that buys one more attempt before escalating, not a
-                # fix.  See _MAX_CLI_INPUT_REJECTED_RETRIES.
-                #
-                # POSITIONING is load-bearing in two directions:
-                # - ABOVE the heuristic cap safety-net below: the CLI's stdin
-                #   wait is only 3s, so a fast-exit rejection lands inside that
-                #   net's `duration_ms < 5000` window.  Reaching it would
-                #   convert a local argument error into a SYNTHETIC CapHit and
-                #   churn the whole account pool through compounding cooldowns.
-                #   (The CliLocalError escape added with CLI_INPUT_REQUIRED_MARKERS
-                #   also covers this — defence in depth, not redundancy: this
-                #   branch retries, that escape merely declines to cap.)
-                # - BELOW the ModelNotFound/AuthFailed branches: those are
-                #   account- or model-scoped verdicts that must keep their own
-                #   terminal/failover handling.
-                #
-                # Retried FRESH, never resumed: no session was ever created, so
-                # there is nothing to resume, and reusing the prior attempt's
-                # pre-allocated session_id would hit the reify-3604 'Session ID
-                # ... is already in use' wedge.  _reset_for_fresh_retry
-                # regenerates it.
-                #
-                # slot.confirm settles the slot as a normal zero-cost
-                # completion (mirroring the ModelNotFound branch's shape): no
-                # account is marked capped or auth_failed, because nothing about
-                # the ACCOUNT failed.
-                if _should_retry_cli_input_rejected(result, cli_input_rejected_retries):
-                    cli_input_rejected_retries += 1
-                    slot.confirm(result.cost_usd)
-                    logger.warning(
-                        f'{label}: CLI rejected the invocation before any model turn '
-                        f'(no prompt reached the CLI) on account {account_name} — '
-                        f'retrying fresh '
-                        f'({cli_input_rejected_retries}/{_MAX_CLI_INPUT_REJECTED_RETRIES}). '
-                        f'Cause: {_cli_input_rejection_cause(result.stderr)}',
-                    )
-                    _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                    continue
-
-                # Wedge guard: a full-timeout CLI call (timed_out=True with zero
-                # turns and zero cost) means the subprocess never executed any
-                # agentic work.  Its provider-side session is orphaned; re-resuming
-                # it just perpetuates the same hang (observed:
-                # esc-task-curator-3/-5/-6, session
-                # c5d446f5-6339-4291-81d6-1d26b5e2f199, 2026-05-27).  Without this
-                # guard, the cap-hit branch below would re-set
-                # invoke_kwargs['resume_session_id'] = result.session_id from the
-                # wedge's session_id, perpetuating the wedge across every retry.
-                # Analogous to the fused_memory/reconciliation/agent_loop.py:368
-                # "clear stale session id" defence, applied at the cap-retry layer.
-                #
-                # NOTE — cap-as-wedge edge case: if a genuine rate-cap manifests as
-                # a full-timeout zero-output result (no stderr cap-pattern, but the
-                # account is capped), this branch fires before detect_cap_hit and
-                # retries fresh without incrementing consecutive_cap_hits or applying
-                # exponential cooldown.  This is intentional: the fresh retry against
-                # the still-capped account will produce a fast (sub-5 s) zero-cost
-                # response whose cap-pattern IS detectable, so cap accounting resumes
-                # on the very next iteration.  At most one extra full-timeout
-                # (~configured_timeout_ms) is incurred before the cap is re-detected.
-                if isinstance(outcome, ZeroOutputWedge) and invoke_kwargs.get('resume_session_id'):
-                    logger.warning(
-                        f'{label}: zero-output timed-out invocation '
-                        f'(duration_ms={result.duration_ms}) — clearing wedged '
-                        f'resume_session_id={invoke_kwargs["resume_session_id"]} '
-                        f'before retry',
-                    )
-                    _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                    continue  # __aexit__ releases probe slot
-
-                if isinstance(outcome, CapHit) and backend not in ACCOUNT_POOL_BACKENDS:
-                    slot.confirm(result.cost_usd)
-                    consecutive_cap_hits += 1
-                    wait = _backend_window_wait_secs(
-                        outcome.resets_at, consecutive_cap_hits, datetime.now(UTC),
-                    )
-                    _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                    logger.warning(
-                        f'{label}: {backend} cap hit ({outcome.reason}; resets_at='
-                        f'{outcome.resets_at}) is not a Claude account cap — sleeping '
-                        f'{wait:.0f}s then retrying fresh on account {account_name}',
-                    )
-                    now = time.monotonic()
-                    _check_cap_wait(now, now - retry_start, wait, consecutive_cap_hits)
-                    await asyncio.sleep(wait)
-                    continue
-
-                if (
-                    backend in ACCOUNT_POOL_BACKENDS
-                    and not result.success
-                    and slot.detect_cap_hit(result.stderr, result.output, backend=backend)
-                ):
-                    consecutive_cap_hits += 1
-                    full_cycles = (consecutive_cap_hits - 1) // num_accounts
-                    cooldown = min(
-                        _CAP_HIT_COOLDOWN_SECS * (2**full_cycles),
-                        _MAX_CAP_COOLDOWN_SECS,
-                    )
-
-                    acct_name = usage_gate.active_account_name
-
-                    # ------------------------------------------------------------------
-                    # MEASURED 2026-08-01 (task 3454, claude CLI 2.1.220), and
-                    # RE-MEASURED to a verdict 2026-08-05 (task 3484, CLI
-                    # 2.1.222).
-                    #
-                    # MECHANISM (confirmed empirically, and it reframes the
-                    # question).  Claude CLI sessions are LOCAL JSONL transcripts
-                    # at <config_dir>/projects/<cwd-slug>/<session_id>.jsonl — not
-                    # server-side, account-scoped objects.  `--resume` replays that
-                    # local file.  So what governs a cross-account resume is
-                    # TRANSCRIPT REACHABILITY, not OAuth identity.  Observed: a
-                    # session started on one account wrote
-                    # .../projects/-tmp/<sid>.jsonl (slug from cwd=/tmp) under the
-                    # EFFECTIVE config dir — the ambient CLAUDE_CONFIG_DIR, since
-                    # invoke_claude_agent inherits os.environ when config_dir is
-                    # None — and NOT under ~/.claude.  A resume issued on a
-                    # DIFFERENT account appended its turn to that same file
-                    # (12 -> 20 records), i.e. the resume attached locally across
-                    # the account switch.
-                    #
-                    # The retry loop below keeps that reachable on purpose: it
-                    # reuses ONE TaskConfigDir across rotations and rewrites
-                    # .credentials.json in place (see the write_credentials call
-                    # further down), passing the same config_dir.path every
-                    # attempt.  The guard below ENFORCES that invariant instead of
-                    # assuming it.
-                    #
-                    # VERDICT (2026-08-05, task 3484): a cross-account resume
-                    # DOES PRESERVE conversation context.  Measured
-                    # 20:04:11–20:05:15Z on claude CLI 2.1.222 with accounts
-                    # CLAUDE_OAUTH_TOKEN_F (r1 — starts the session) ->
-                    # CLAUDE_OAUTH_TOKEN_C (r2 — issues the --resume), both
-                    # probed healthy 6 minutes earlier.  3 valid runs, 0 void,
-                    # 3 distinct r1 sessions:
-                    #   6a259899-315b-4cd3-94cd-8448c982daaf
-                    #   75f9c167-7e91-4743-995e-5d943fac2326
-                    #   362bb71e-0489-4f61-b930-0cf772982d04
-                    # In every one: transcript present after r1 (11 records);
-                    # r2 succeeded on the OTHER account (subtype='success',
-                    # empty stderr) and answered "ZEPPELIN" — the codeword
-                    # planted in r1; and the same-account control PASSED in the
-                    # same pytest process, so the harness was sound while the
-                    # cross-account result was taken.  The transcripts confirm
-                    # the mechanism above carried it: r2 appended to r1's own
-                    # local file (11 -> 19 records), r2's turn and its answer
-                    # among the appended records.
-                    # Full record, with the verbatim per-run evidence and the
-                    # pre-1 gate: plans/cross-account-resume-measurement.md.
-                    #
-                    # CONSEQUENCE: the resume below is doing what it intends,
-                    # and the reachability guard that follows is load-bearing
-                    # for the OTHER failure mode — a transcript that is GONE,
-                    # not an account that changed.
-                    #
-                    # SCOPE of the claim: this is a property of the CURRENT
-                    # mechanism (local transcript + --resume) on CLI 2.1.222,
-                    # not a guarantee from the API.  If a future CLI moves
-                    # sessions server-side and scopes them per account, the
-                    # answer can change with it.  The regression guard is
-                    # tests/test_cli_invoke_integration.py::TestCrossAccountResume
-                    # — re-run it after a CLI upgrade that touches session
-                    # handling (needs `-m integration`, which pyproject
-                    # deselects by default, and two simultaneously-uncapped
-                    # accounts aimed at via CROSS_ACCOUNT_RESUME_TOKENS).
-                    #
-                    # THE 2026-08-01 ROUND (task 3454), kept because it is why
-                    # the skip guard exists.  Same-account control PASSED
-                    # (CLAUDE_OAUTH_TOKEN_B, r1
-                    # sid=8e4d1819-db90-4b69-8f42-f8ef09facd52, 12 records,
-                    # codeword recalled).  The single cross-account attempt
-                    # (A=CLAUDE_OAUTH_TOKEN_B, B=CLAUDE_OAUTH_TOKEN_C, r1
-                    # sid=eeec059e-be5d-413d-bae7-15274dd758c3, transcript
-                    # PRESENT after r1, 12 records) did NOT recall the codeword
-                    # — but it was VOID, not negative: r2's transcript turn is
-                    # literally "You've hit your weekly limit · resets Aug 5,
-                    # 11am", i.e. account B was CAPPED and no model turn ever
-                    # ran.  It read as context loss only because the test
-                    # module's skip guard matched "you've hit your usage" while
-                    # the real text is "you've hit your weekly limit".  Task
-                    # 3483 closed that gap — the corpus now lives single-homed
-                    # in tests/_capacity_skip.py, pinned against this exact
-                    # string and cross-checked against
-                    # invocation_outcome.classify_invocation so the two cannot
-                    # drift apart again.  A capped account SKIPS, and task 3484
-                    # added a second void class (verdict='void_error') so a
-                    # budget abort or API error cannot masquerade as context
-                    # loss either.
-                    # ------------------------------------------------------------------
-                    # Resume the capped session on the next account if possible.
-                    #
-                    # A session is resumable only if its transcript is actually
-                    # REACHABLE: Claude CLI sessions are local JSONL files at
-                    # <config_dir>/projects/*/<session_id>.jsonl (see
-                    # _resolve_transcript_path), and --resume replays that file.
-                    # Resuming a session whose transcript is gone (cleaned-up
-                    # TaskConfigDir, a different config dir, a swept temp dir)
-                    # starts an effectively EMPTY session, and the agent then
-                    # restarts on CAP_HIT_RESUME_PROMPT with no context to
-                    # continue from — silent context loss.  Mirrors the
-                    # orchestrator's own resume-eligibility guard
-                    # (harness.py, 'no_transcript').
-                    #
-                    # ...but reachability is NECESSARY, not SUFFICIENT (task
-                    # 4274).  A session capped before it made any tool call has
-                    # a perfectly reachable transcript holding only a statement
-                    # of intent, and resuming it injects CAP_HIT_RESUME_PROMPT
-                    # ("continue where you left off") pointing at nowhere — a
-                    # continuity claim the transcript does not support, and a
-                    # retry spent re-deriving context that never existed.
-                    #
-                    # That failure mode was NAMED by legibility census
-                    # 2026-08-16 §1.2 (session 4396db7a), but 4274 does NOT
-                    # close that finding and must not be read as closing it.
-                    # The census specimen was an Agent-tool SUB-AGENT kill: its
-                    # parent's transcript — the only one reachable here — carries
-                    # the Task/Agent tool_use that spawned it, so the guard below
-                    # returns True on it by construction (see
-                    # detect_resumable_progress's SCOPE note for the
-                    # measurement).  Census §4 explicitly declined to file a task
-                    # for 1.2 and left the remedy with task 2561's runner-side
-                    # persistence protocol.  What 4274 covers is the adjacent
-                    # class: a TOP-LEVEL session capped before its first tool
-                    # call.  So
-                    # eligibility asks TWO questions: can I reach the transcript,
-                    # AND does it record work to continue
-                    # (resumable_progress_for_session)?  That second guard only
-                    # ever downgrades resume -> fresh and a wrong downgrade
-                    # DISCARDS REAL WORK, so it fires only on affirmatively
-                    # proven emptiness; every ambiguity resumes.
-                    #
-                    # config_dir is None -> resume as today: without a concrete
-                    # directory there is no correct place to glob (the process
-                    # default ~/.claude would be wrong for any caller under an
-                    # isolated CLAUDE_CONFIG_DIR), so both vetoes are scoped to
-                    # "we have a directory and can PROVE the transcript is not
-                    # in it / carries nothing".
-                    #
-                    # resume_or_fresh carries the REASON, not just the verdict:
-                    # it is interpolated into both cap-hit warnings below, so a
-                    # fresh retry that dropped context is distinguishable in the
-                    # logs from one that never had a session to keep.  The
-                    # 'resuming'/'fresh' prefix stays first so existing log
-                    # greps keep matching.
-                    if not result.session_id:
-                        _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                        resume_or_fresh = 'fresh (no session_id)'
-                    elif not resume_on_cap_hit:
-                        _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                        resume_or_fresh = 'fresh (caller opted out of cap-hit resume)'
-                    elif config_dir is not None and not transcript_exists(
-                        config_dir.path, result.session_id
+                    slot_kwargs = {} if work_class is None else {'work_class': work_class}
+                    try:
+                        slot = await slot_exit.enter_async_context(
+                            usage_gate.invoke_slot(
+                                scope=scope,
+                                park=park_on_frozen_pool,
+                                max_wait_secs=park_allowance,
+                                **slot_kwargs,
+                            )
+                            if spends_leased_account
+                            else _UnleasedSlot.within_session_budget(usage_gate),
+                        )
+                    except PoolFrozen as frozen:
+                        if not park_on_frozen_pool:
+                            raise
+                        elapsed = time.monotonic() - retry_start
+                        why = (
+                            f'patience spent after {elapsed:.1f}s parked: {frozen}'
+                            if frozen.reserved_account is not None
+                            else f'cap-wait sanity bound ({cap_wait_sanity_secs}s) spent parked '
+                            f'after {elapsed:.1f}s: {frozen}'
+                        )
+                        raise _cap_patience_spent(
+                            why, consecutive_cap_hits, elapsed, pool_frozen=frozen,
+                        ) from frozen
+                    # Consulted inside the acquired slot, after any cooldown or
+                    # park, and before attribution: a declined retry keeps the
+                    # last attempt's account and leaves the unsettled slot for
+                    # __aexit__ to release.
+                    if (
+                        dispatches
+                        and rebuild_prompt is not None
+                        and not await _consult_prompt_builder(rebuild_prompt, invoke_kwargs, label)
                     ):
+                        retry_aborted = True
+                        break
+                    # slot.account_name is derived from slot.lease — the SAME
+                    # account slot.token came from (task W4-δ, PRD §7.4). This
+                    # is what makes the attribution below (and this attempt's
+                    # invocations row) name the account actually invoked, not a
+                    # differently-phased one (finding 3 / boundary test B5).
+                    account_name = slot.account_name
+
+                    if config_dir:
+                        config_dir.recreate_if_missing()
+
+                    await _write_owed_row()
+                    logger.info(f'{label}: dispatching on account {account_name!r}')
+                    _announce_session_start(on_session_start, invoke_kwargs)
+                    started_at = datetime.now(UTC).isoformat()
+                    result = await invoke(
+                        **invoke_kwargs,
+                        oauth_token=slot.token,
+                        config_dir=config_dir.path if config_dir else None,
+                    )
+                    dispatches += 1
+                    attempt = _record_dispatch(started_at)
+
+                    # Lazy (function-local) import: invocation_outcome.py imports
+                    # shared.cli_invoke at module top (for is_zero_output_timeout),
+                    # so a module-top import here would create a circular import.
+                    # Importing inside the loop body runs after both modules are
+                    # fully loaded, breaking the cycle at negligible cost (the
+                    # module is already in sys.modules).
+                    from shared.invocation_outcome import (
+                        AuthFailed,
+                        CapHit,
+                        CliLocalError,
+                        ModelNotFound,
+                        ServerError,
+                        ZeroOutputWedge,
+                        classify_invocation,
+                    )
+
+                    outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+
+                    # Auth-failure routing (401/403): distinct from cap hits.
+                    # Mark the account auth_failed and fail over; don't count
+                    # toward consecutive_cap_hits so the cooldown doesn't compound.
+                    # The narrow {401, 403} is load-bearing: 429 carries a real
+                    # cap-message body ("You're out of extra usage · resets ...")
+                    # that the cap-hit detector below already recognises, but if
+                    # we route 429 here the slot.detect_cap_hit() call never runs,
+                    # AllAccountsCappedException never fires, and the curator
+                    # worker's cap-defer machinery silently never engages.
+                    # classify_invocation mirrors this exact narrowing: AuthFailed
+                    # is only returned for {401, 403} (see invocation_outcome.py).
+                    # slot.report(outcome) applies the AUTH_FAILED transition and
+                    # settles the slot atomically (task W4-ε) — always failover
+                    # unconditionally; an unresolvable token means the account
+                    # vanished/refreshed, so failing over is safe and
+                    # self-terminating (no separate unattributed fall-through).
+                    # A 401/403 is the account's only when the invocation spent it
+                    # (see _spends_leased_account); otherwise it rejects another
+                    # credential and is returned terminally, like ModelNotFound.
+                    if isinstance(outcome, AuthFailed):
+                        if not spends_leased_account:
+                            logger.warning(
+                                f'{label}: {backend} rejected a credential other than the leased '
+                                f"account's (HTTP {result.api_error_status}) — not a Claude account "
+                                f'auth failure; terminal, account {account_name} left in service',
+                            )
+                            slot.confirm(result.cost_usd)
+                            break
+                        slot.report(outcome)
+                        _reset_for_fresh_retry(invoke_kwargs, original_prompt)
                         logger.warning(
-                            f'{label}: capped session {result.session_id} has no transcript '
-                            f'under {config_dir.path} — retrying FRESH instead of resuming '
-                            f'into an empty session (context from this attempt is lost)',
+                            f'{label}: account {account_name} auth-failed '
+                            f'(HTTP {result.api_error_status}) — failing over',
+                        )
+                        continue
+
+                    # Model-not-found is TERMINAL: the requested model doesn't exist /
+                    # isn't available to any account, so cross-account failover can
+                    # only repeat the same zero-cost, near-instant failure on every
+                    # other account.  Without this branch, the result falls through to
+                    # the heuristic cap-hit safety net below (zero-cost/near-instant/
+                    # ≤1-turn) which misclassifies it as a cap hit — cycling the
+                    # entire pool through compounding cooldowns until
+                    # AllAccountsCappedException fires (the "TRANSIENT → whole-pool
+                    # churn" bug this branch exists to prevent).  slot.confirm settles
+                    # the slot as a normal (zero-cost) completion — no account is
+                    # marked capped/auth_failed — and the failed result is returned to
+                    # the caller directly for genuine terminal handling.
+                    if isinstance(outcome, ModelNotFound):
+                        logger.warning(
+                            f'{label}: model not found/available on account '
+                            f'{account_name} ({outcome.reason}) — terminal, no '
+                            f'cross-account failover',
+                        )
+                        slot.confirm(result.cost_usd)
+                        break
+
+                    # Pre-turn CLI REJECTION (task 3143 / esc-3118-1): the prompt
+                    # never reached the child's stdin, so the CLI exited on
+                    # argument validation BEFORE contacting the API.  The agent was
+                    # never asked anything, nothing was billed and no transcript
+                    # exists — so this is a free retry, not an agent failure.
+                    # Since task 3147 the TRANSIENT cause (a stalled event loop
+                    # missing the child's stdin deadline) is structurally closed on
+                    # both runners, so what reaches here should now be the
+                    # deterministic family — for which the single retry is a
+                    # backstop that buys one more attempt before escalating, not a
+                    # fix.  See _MAX_CLI_INPUT_REJECTED_RETRIES.
+                    #
+                    # POSITIONING is load-bearing in two directions:
+                    # - ABOVE the heuristic cap safety-net below: the CLI's stdin
+                    #   wait is only 3s, so a fast-exit rejection lands inside that
+                    #   net's `duration_ms < 5000` window.  Reaching it would
+                    #   convert a local argument error into a SYNTHETIC CapHit and
+                    #   churn the whole account pool through compounding cooldowns.
+                    #   (The CliLocalError escape added with CLI_INPUT_REQUIRED_MARKERS
+                    #   also covers this — defence in depth, not redundancy: this
+                    #   branch retries, that escape merely declines to cap.)
+                    # - BELOW the ModelNotFound/AuthFailed branches: those are
+                    #   account- or model-scoped verdicts that must keep their own
+                    #   terminal/failover handling.
+                    #
+                    # Retried FRESH, never resumed: no session was ever created, so
+                    # there is nothing to resume, and reusing the prior attempt's
+                    # pre-allocated session_id would hit the reify-3604 'Session ID
+                    # ... is already in use' wedge.  _reset_for_fresh_retry
+                    # regenerates it.
+                    #
+                    # slot.confirm settles the slot as a normal zero-cost
+                    # completion (mirroring the ModelNotFound branch's shape): no
+                    # account is marked capped or auth_failed, because nothing about
+                    # the ACCOUNT failed.
+                    if _should_retry_cli_input_rejected(result, cli_input_rejected_retries):
+                        cli_input_rejected_retries += 1
+                        slot.confirm(result.cost_usd)
+                        logger.warning(
+                            f'{label}: CLI rejected the invocation before any model turn '
+                            f'(no prompt reached the CLI) on account {account_name} — '
+                            f'retrying fresh '
+                            f'({cli_input_rejected_retries}/{_MAX_CLI_INPUT_REJECTED_RETRIES}). '
+                            f'Cause: {_cli_input_rejection_cause(result.stderr)}',
                         )
                         _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                        resume_or_fresh = 'fresh (transcript unreachable)'
-                    elif config_dir is not None and not resumable_progress_for_session(
-                        config_dir.path, result.session_id
+                        continue
+
+                    # Wedge guard: a full-timeout CLI call (timed_out=True with zero
+                    # turns and zero cost) means the subprocess never executed any
+                    # agentic work.  Its provider-side session is orphaned; re-resuming
+                    # it just perpetuates the same hang (observed:
+                    # esc-task-curator-3/-5/-6, session
+                    # c5d446f5-6339-4291-81d6-1d26b5e2f199, 2026-05-27).  Without this
+                    # guard, the cap-hit branch below would re-set
+                    # invoke_kwargs['resume_session_id'] = result.session_id from the
+                    # wedge's session_id, perpetuating the wedge across every retry.
+                    # Analogous to the fused_memory/reconciliation/agent_loop.py:368
+                    # "clear stale session id" defence, applied at the cap-retry layer.
+                    #
+                    # NOTE — cap-as-wedge edge case: if a genuine rate-cap manifests as
+                    # a full-timeout zero-output result (no stderr cap-pattern, but the
+                    # account is capped), this branch fires before detect_cap_hit and
+                    # retries fresh without incrementing consecutive_cap_hits or applying
+                    # exponential cooldown.  This is intentional: the fresh retry against
+                    # the still-capped account will produce a fast (sub-5 s) zero-cost
+                    # response whose cap-pattern IS detectable, so cap accounting resumes
+                    # on the very next iteration.  At most one extra full-timeout
+                    # (~configured_timeout_ms) is incurred before the cap is re-detected.
+                    if isinstance(outcome, ZeroOutputWedge) and invoke_kwargs.get('resume_session_id'):
+                        logger.warning(
+                            f'{label}: zero-output timed-out invocation '
+                            f'(duration_ms={result.duration_ms}) — clearing wedged '
+                            f'resume_session_id={invoke_kwargs["resume_session_id"]} '
+                            f'before retry',
+                        )
+                        _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+                        continue  # __aexit__ releases probe slot
+
+                    if isinstance(outcome, CapHit) and not spends_leased_account:
+                        slot.confirm(result.cost_usd)
+                        attempt = replace(attempt, account_capped=True)
+                        consecutive_cap_hits += 1
+                        wait = _backend_window_wait_secs(
+                            outcome.resets_at, consecutive_cap_hits, datetime.now(UTC),
+                        )
+                        _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+                        logger.warning(
+                            f'{label}: {backend} cap hit ({outcome.reason}; resets_at='
+                            f"{outcome.resets_at}) is not the leased Claude account's cap — "
+                            f'sleeping {wait:.0f}s then retrying fresh on account {account_name}',
+                        )
+                        now = time.monotonic()
+                        _check_cap_wait(now, now - retry_start, wait, consecutive_cap_hits)
+                        await _cool_down(wait)
+                        continue
+
+                    if (
+                        spends_leased_account
+                        and not result.success
+                        and slot.detect_cap_hit(result.stderr, result.output, backend=backend)
                     ):
-                        logger.warning(
-                            f'{label}: capped session {result.session_id} recorded no work '
-                            f'to continue (no tool calls, at most one assistant turn) — '
-                            f'retrying FRESH instead of resuming, because '
-                            f'CAP_HIT_RESUME_PROMPT would tell the agent to continue from '
-                            f'nowhere',
-                        )
-                        _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                        resume_or_fresh = 'fresh (no resumable progress)'
-                    else:
-                        prior = next_resume_prior(
-                            armed_session_id=invoke_kwargs.get('resume_session_id'),
-                            armed_prior_usd=invoke_kwargs.get('resume_prior_total_cost_usd'),
-                            result_session_id=result.session_id,
-                            result_reported_total_usd=result.reported_total_cost_usd,
-                        )
-                        if prior is None:
-                            invoke_kwargs.pop('resume_prior_total_cost_usd', None)
-                        else:
-                            invoke_kwargs['resume_prior_total_cost_usd'] = prior
-                        invoke_kwargs['resume_session_id'] = result.session_id
-                        invoke_kwargs['prompt'] = CAP_HIT_RESUME_PROMPT
-                        # Distinguish a VERIFIED resume from an unverified one:
-                        # with no config_dir the transcript was never checked,
-                        # so claiming 'transcript present' would be a false
-                        # statement in the log.
-                        resume_or_fresh = (
-                            'resuming (transcript unchecked — no config dir)'
-                            if config_dir is None
-                            else 'resuming (transcript present)'
+                        attempt = replace(attempt, account_capped=True)
+                        consecutive_cap_hits += 1
+                        full_cycles = (consecutive_cap_hits - 1) // num_accounts
+                        cooldown = min(
+                            _CAP_HIT_COOLDOWN_SECS * (2**full_cycles),
+                            _MAX_CAP_COOLDOWN_SECS,
                         )
 
-                    if acct_name:
-                        logger.warning(
-                            f'{label}: cap hit ({consecutive_cap_hits} consecutive), '
-                            f'sleeping {cooldown:.0f}s then {resume_or_fresh} on account {acct_name}',
-                        )
-                    else:
-                        logger.warning(
-                            f'{label}: cap hit on all accounts ({consecutive_cap_hits} consecutive), '
-                            f'sleeping {cooldown:.0f}s then waiting for reset ({resume_or_fresh})',
-                        )
+                        acct_name = usage_gate.active_account_name
 
-                    # Guard + periodic log: raise on 14-day sanity bound, emit throttled JSON.
-                    now = time.monotonic()
-                    elapsed = now - retry_start
-                    _check_cap_wait(now, elapsed, cooldown, consecutive_cap_hits)
-
-                    await asyncio.sleep(cooldown)
-                    continue
-
-                # Heuristic safety net: a zero-cost, near-instant, ≤1-turn result
-                # that wasn't caught by pattern matching is almost certainly a cap
-                # hit with an unrecognised message format.  Treat it as a cap hit so
-                # the retry loop can wait / fail over instead of silently returning a
-                # useless "success" to the caller.
-                if (
-                    backend in ACCOUNT_POOL_BACKENDS
-                    and not result.success  # is_error=true → success=False after fix 2
-                    and result.cost_usd == 0
-                    and result.turns <= 1
-                    and result.duration_ms < 5000
-                ):
-                    if isinstance(outcome, (CliLocalError, ServerError)):
-                        # Two different causes, one mechanism: a zero-cost instant
-                        # exit that we can POSITIVELY attribute to something other
-                        # than a cap must not be counted as a cap.
+                        # ------------------------------------------------------------------
+                        # MEASURED 2026-08-01 (task 3454, claude CLI 2.1.220), and
+                        # RE-MEASURED to a verdict 2026-08-05 (task 3484, CLI
+                        # 2.1.222).
                         #
-                        # CliLocalError — a recognised local CLI/usage error (e.g.
-                        # --session-id collision) exits zero-cost and instantly, but
-                        # it is NOT a usage cap.  Counting it as a cap loops forever
-                        # (reify-3604).  Falls through: on a resume, the
-                        # resume-rejection branch (is_resume_rejected) retries
-                        # fresh only when RESUME_REJECTED_MARKERS proves the CLI
-                        # refused the session; any other CliLocalError is returned
-                        # for normal verify/steward handling.
+                        # MECHANISM (confirmed empirically, and it reframes the
+                        # question).  Claude CLI sessions are LOCAL JSONL transcripts
+                        # at <config_dir>/projects/<cwd-slug>/<session_id>.jsonl — not
+                        # server-side, account-scoped objects.  `--resume` replays that
+                        # local file.  So what governs a cross-account resume is
+                        # TRANSCRIPT REACHABILITY, not OAuth identity.  Observed: a
+                        # session started on one account wrote
+                        # .../projects/-tmp/<sid>.jsonl (slug from cwd=/tmp) under the
+                        # EFFECTIVE config dir — the ambient CLAUDE_CONFIG_DIR, since
+                        # invoke_claude_agent inherits os.environ when config_dir is
+                        # None — and NOT under ~/.claude.  A resume issued on a
+                        # DIFFERENT account appended its turn to that same file
+                        # (12 -> 20 records), i.e. the resume attached locally across
+                        # the account switch.
                         #
-                        # ServerError — a fast 5xx (e.g. 529 Overloaded) has exactly
-                        # the same zero-cost / <=1-turn / sub-5s shape, so without
-                        # this escape the net marks a perfectly HEALTHY account
-                        # CAPPED and fails over pointlessly (2026-07-29 incident).
-                        # This escape is what prevents that.  It does NOT reach
-                        # the resume-rejection branch: the terminal ServerError
-                        # branch immediately below exits the loop first.
-                        if isinstance(outcome, ServerError):
-                            logger.warning(
-                                f'{label}: zero-cost instant exit is a server-side API '
-                                f'error (HTTP {outcome.status}), not a cap — not '
-                                f'counting as cap hit, not mutating account state',
-                            )
-                        else:
-                            logger.warning(
-                                f'{label}: zero-cost instant exit is a CLI error, not a cap '
-                                f'(stderr={result.stderr[:160]!r}) — not counting as cap hit',
-                            )
-                    else:
-                        logger.warning(
-                            f'{label}: suspicious zero-cost instant exit (turns={result.turns}, '
-                            f'duration={result.duration_ms}ms) — treating as cap hit. '
-                            f'Output: {result.output[:200]!r}',
-                        )
-                        # attributed must be captured BEFORE slot.report(): report()
-                        # bumps the account's generation, which would make the lease
-                        # read as stale even for the very account it just mutated.
-                        # slot.lease is None when the token was never resolved to an
-                        # account (mirrors InvokeSlot.report()'s own guard at the
-                        # lease_is_current call site) — treat that as unattributed
-                        # rather than passing None into lease_is_current.
-                        attributed = slot.lease is not None and usage_gate.lease_is_current(
-                            slot.lease
-                        )
-                        synthetic = CapHit(
-                            resets_at=None,
-                            reason=f'Heuristic cap: zero-cost instant exit — {result.output[:120]}',
-                        )
-                        slot.report(synthetic)
-                        if not attributed:
-                            logger.warning(
-                                f'{label}: heuristic cap suspected but no account could be marked '
-                                f'(token unresolved) — treating as normal failure',
-                            )
-                            attempt = replace(attempt, unattributed_cap=True)
-                        else:
-                            consecutive_cap_hits += 1
-                            full_cycles = (consecutive_cap_hits - 1) // num_accounts
-                            cooldown = min(
-                                _CAP_HIT_COOLDOWN_SECS * (2**full_cycles),
-                                _MAX_CAP_COOLDOWN_SECS,
-                            )
-                            # Cannot resume a session that never ran
+                        # The retry loop below keeps that reachable on purpose: it
+                        # reuses ONE TaskConfigDir across rotations, passing the same
+                        # config_dir.path every attempt, and only the per-call
+                        # CLAUDE_CODE_OAUTH_TOKEN changes.  The guard below ENFORCES
+                        # that invariant instead of assuming it.
+                        #
+                        # VERDICT (2026-08-05, task 3484): a cross-account resume
+                        # DOES PRESERVE conversation context.  Measured
+                        # 20:04:11–20:05:15Z on claude CLI 2.1.222 with accounts
+                        # CLAUDE_OAUTH_TOKEN_F (r1 — starts the session) ->
+                        # CLAUDE_OAUTH_TOKEN_C (r2 — issues the --resume), both
+                        # probed healthy 6 minutes earlier.  3 valid runs, 0 void,
+                        # 3 distinct r1 sessions:
+                        #   6a259899-315b-4cd3-94cd-8448c982daaf
+                        #   75f9c167-7e91-4743-995e-5d943fac2326
+                        #   362bb71e-0489-4f61-b930-0cf772982d04
+                        # In every one: transcript present after r1 (11 records);
+                        # r2 succeeded on the OTHER account (subtype='success',
+                        # empty stderr) and answered "ZEPPELIN" — the codeword
+                        # planted in r1; and the same-account control PASSED in the
+                        # same pytest process, so the harness was sound while the
+                        # cross-account result was taken.  The transcripts confirm
+                        # the mechanism above carried it: r2 appended to r1's own
+                        # local file (11 -> 19 records), r2's turn and its answer
+                        # among the appended records.
+                        # Full record, with the verbatim per-run evidence and the
+                        # pre-1 gate: plans/cross-account-resume-measurement.md.
+                        #
+                        # CONSEQUENCE: the resume below is doing what it intends,
+                        # and the reachability guard that follows is load-bearing
+                        # for the OTHER failure mode — a transcript that is GONE,
+                        # not an account that changed.
+                        #
+                        # SCOPE of the claim: this is a property of the CURRENT
+                        # mechanism (local transcript + --resume) on CLI 2.1.222,
+                        # not a guarantee from the API.  If a future CLI moves
+                        # sessions server-side and scopes them per account, the
+                        # answer can change with it.  The regression guard is
+                        # tests/test_cli_invoke_integration.py::TestCrossAccountResume
+                        # — re-run it after a CLI upgrade that touches session
+                        # handling (needs `-m integration`, which pyproject
+                        # deselects by default, and two simultaneously-uncapped
+                        # accounts aimed at via CROSS_ACCOUNT_RESUME_TOKENS).
+                        #
+                        # THE 2026-08-01 ROUND (task 3454), kept because it is why
+                        # the skip guard exists.  Same-account control PASSED
+                        # (CLAUDE_OAUTH_TOKEN_B, r1
+                        # sid=8e4d1819-db90-4b69-8f42-f8ef09facd52, 12 records,
+                        # codeword recalled).  The single cross-account attempt
+                        # (A=CLAUDE_OAUTH_TOKEN_B, B=CLAUDE_OAUTH_TOKEN_C, r1
+                        # sid=eeec059e-be5d-413d-bae7-15274dd758c3, transcript
+                        # PRESENT after r1, 12 records) did NOT recall the codeword
+                        # — but it was VOID, not negative: r2's transcript turn is
+                        # literally "You've hit your weekly limit · resets Aug 5,
+                        # 11am", i.e. account B was CAPPED and no model turn ever
+                        # ran.  It read as context loss only because the test
+                        # module's skip guard matched "you've hit your usage" while
+                        # the real text is "you've hit your weekly limit".  Task
+                        # 3483 closed that gap — the corpus now lives single-homed
+                        # in tests/_capacity_skip.py, pinned against this exact
+                        # string and cross-checked against
+                        # invocation_outcome.classify_invocation so the two cannot
+                        # drift apart again.  A capped account SKIPS, and task 3484
+                        # added a second void class (verdict='void_error') so a
+                        # budget abort or API error cannot masquerade as context
+                        # loss either.
+                        # ------------------------------------------------------------------
+                        # Resume the capped session on the next account if possible.
+                        #
+                        # A session is resumable only if its transcript is actually
+                        # REACHABLE: Claude CLI sessions are local JSONL files at
+                        # <config_dir>/projects/*/<session_id>.jsonl (see
+                        # _resolve_transcript_path), and --resume replays that file.
+                        # Resuming a session whose transcript is gone (cleaned-up
+                        # TaskConfigDir, a different config dir, a swept temp dir)
+                        # starts an effectively EMPTY session, and the agent then
+                        # restarts on CAP_HIT_RESUME_PROMPT with no context to
+                        # continue from — silent context loss.  Mirrors the
+                        # orchestrator's own resume-eligibility guard
+                        # (harness.py, 'no_transcript').
+                        #
+                        # ...but reachability is NECESSARY, not SUFFICIENT (task
+                        # 4274).  A session capped before it made any tool call has
+                        # a perfectly reachable transcript holding only a statement
+                        # of intent, and resuming it injects CAP_HIT_RESUME_PROMPT
+                        # ("continue where you left off") pointing at nowhere — a
+                        # continuity claim the transcript does not support, and a
+                        # retry spent re-deriving context that never existed.
+                        #
+                        # That failure mode was NAMED by legibility census
+                        # 2026-08-16 §1.2 (session 4396db7a), but 4274 does NOT
+                        # close that finding and must not be read as closing it.
+                        # The census specimen was an Agent-tool SUB-AGENT kill: its
+                        # parent's transcript — the only one reachable here — carries
+                        # the Task/Agent tool_use that spawned it, so the guard below
+                        # returns True on it by construction (see
+                        # detect_resumable_progress's SCOPE note for the
+                        # measurement).  Census §4 explicitly declined to file a task
+                        # for 1.2 and left the remedy with task 2561's runner-side
+                        # persistence protocol.  What 4274 covers is the adjacent
+                        # class: a TOP-LEVEL session capped before its first tool
+                        # call.  So
+                        # eligibility asks TWO questions: can I reach the transcript,
+                        # AND does it record work to continue
+                        # (resumable_progress_for_session)?  That second guard only
+                        # ever downgrades resume -> fresh and a wrong downgrade
+                        # DISCARDS REAL WORK, so it fires only on affirmatively
+                        # proven emptiness; every ambiguity resumes.
+                        #
+                        # config_dir is None -> resume as today: without a concrete
+                        # directory there is no correct place to glob (the process
+                        # default ~/.claude would be wrong for any caller under an
+                        # isolated CLAUDE_CONFIG_DIR), so both vetoes are scoped to
+                        # "we have a directory and can PROVE the transcript is not
+                        # in it / carries nothing".
+                        #
+                        # resume_or_fresh carries the REASON, not just the verdict:
+                        # it is interpolated into both cap-hit warnings below, so a
+                        # fresh retry that dropped context is distinguishable in the
+                        # logs from one that never had a session to keep.  The
+                        # 'resuming'/'fresh' prefix stays first so existing log
+                        # greps keep matching.
+                        if not result.session_id:
                             _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                            acct_name = usage_gate.active_account_name
+                            resume_or_fresh = 'fresh (no session_id)'
+                        elif not resume_on_cap_hit:
+                            _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+                            resume_or_fresh = 'fresh (caller opted out of cap-hit resume)'
+                        elif config_dir is not None and not transcript_exists(
+                            config_dir.path, result.session_id
+                        ):
                             logger.warning(
-                                f'{label}: sleeping {cooldown:.0f}s then retrying fresh on {acct_name or "next account"}',
+                                f'{label}: capped session {result.session_id} has no transcript '
+                                f'under {config_dir.path} — retrying FRESH instead of resuming '
+                                f'into an empty session (context from this attempt is lost)',
+                            )
+                            _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+                            resume_or_fresh = 'fresh (transcript unreachable)'
+                        elif config_dir is not None and not resumable_progress_for_session(
+                            config_dir.path, result.session_id
+                        ):
+                            logger.warning(
+                                f'{label}: capped session {result.session_id} recorded no work '
+                                f'to continue (no tool calls, at most one assistant turn) — '
+                                f'retrying FRESH instead of resuming, because '
+                                f'CAP_HIT_RESUME_PROMPT would tell the agent to continue from '
+                                f'nowhere',
+                            )
+                            _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+                            resume_or_fresh = 'fresh (no resumable progress)'
+                        else:
+                            prior = next_resume_prior(
+                                armed_session_id=invoke_kwargs.get('resume_session_id'),
+                                armed_prior_usd=invoke_kwargs.get('resume_prior_total_cost_usd'),
+                                result_session_id=result.session_id,
+                                result_reported_total_usd=result.reported_total_cost_usd,
+                            )
+                            if prior is None:
+                                invoke_kwargs.pop('resume_prior_total_cost_usd', None)
+                            else:
+                                invoke_kwargs['resume_prior_total_cost_usd'] = prior
+                            invoke_kwargs['resume_session_id'] = result.session_id
+                            invoke_kwargs['prompt'] = CAP_HIT_RESUME_PROMPT
+                            # Distinguish a VERIFIED resume from an unverified one:
+                            # with no config_dir the transcript was never checked,
+                            # so claiming 'transcript present' would be a false
+                            # statement in the log.
+                            resume_or_fresh = (
+                                'resuming (transcript unchecked — no config dir)'
+                                if config_dir is None
+                                else 'resuming (transcript present)'
                             )
 
-                            # Guard + periodic log: raise on 14-day sanity bound, emit throttled JSON.
-                            now = time.monotonic()
-                            elapsed = now - retry_start
-                            _check_cap_wait(now, elapsed, cooldown, consecutive_cap_hits)
+                        if acct_name:
+                            logger.warning(
+                                f'{label}: cap hit ({consecutive_cap_hits} consecutive), '
+                                f'sleeping {cooldown:.0f}s then {resume_or_fresh} on account {acct_name}',
+                            )
+                        else:
+                            logger.warning(
+                                f'{label}: cap hit on all accounts ({consecutive_cap_hits} consecutive), '
+                                f'sleeping {cooldown:.0f}s then waiting for reset ({resume_or_fresh})',
+                            )
 
-                            await asyncio.sleep(cooldown)
-                            continue
+                        # Guard + periodic log: raise on 14-day sanity bound, emit throttled JSON.
+                        now = time.monotonic()
+                        elapsed = now - retry_start
+                        _check_cap_wait(now, elapsed, cooldown, consecutive_cap_hits)
 
-                # Server-side API error is TERMINAL for this loop (task 3314,
-                # PRD decision 4).  Server errors are NOT account-scoped — the
-                # 2026-07-29 incident data showed the FRESHEST account carrying
-                # the HIGHEST failure rate — so cross-account failover only
-                # multiplies load on an already-degraded provider without ever
-                # finding a healthy account.  The failed result goes straight
-                # back to the caller, and the workflow/scheduler (PRD tasks
-                # γ/β) owns the requeue, with pacing.
-                #
-                # `slot.confirm` (mirroring the ModelNotFound terminal branch
-                # above) settles the slot as a normal completion WITHOUT any
-                # cap/auth transition: "no account mutation" means no phase
-                # change, not an unsettled slot.
-                #
-                # Placement is load-bearing in three directions:
-                # - AFTER slot.detect_cap_hit, so the loop's control flow
-                #   mirrors the sum type's CapHit > ServerError precedence
-                #   exactly and a 429/cap-body result keeps today's cap-and-
-                #   failover path byte-for-byte.
-                # - AFTER the heuristic net, which keeps that net's ServerError
-                #   escape live as defence-in-depth (it, not this break, is
-                #   what stops a fast 529 from marking a healthy account
-                #   CAPPED).
-                # - BEFORE the resume-rejection branch below
-                #   (is_resume_rejected), so a 5xx on a resume can never be
-                #   restarted on a new slot — an implicit failover the PRD
-                #   forbids.  That branch also declines any result without the
-                #   rejection marker (task 5579), so this ordering is defence
-                #   in depth.
-                #
-                # Note: because ServerError now outranks ZeroOutputWedge, the
-                # wedge resume-guard above no longer fires for a timed-out 5xx.
-                # This branch exits the loop instead, so the orphaned provider
-                # session is still never re-resumed (PRD decision 2's intent) —
-                # which is why is_zero_output_timeout itself stays deliberately
-                # shape-based and untouched.
-                #
-                # RESIDUAL GAP (deliberately not closed here): the result this
-                # branch returns still satisfies is_zero_output_timeout(), so
-                # workflow.py's zero-output hang circuit breaker — which keys on
-                # that predicate — still counts a 5xx-caused timeout toward
-                # consecutive_zero_output and can block the task as an
-                # infra_issue.  Making that consumer cause-aware is PRD task γ's
-                # job, not this loop's; the hazard is closed at the cap-retry
-                # layer only.
-                if isinstance(outcome, ServerError):
-                    logger.warning(
-                        f'{label}: server-side API error (HTTP {outcome.status}) on '
-                        f'account {account_name} — not account-scoped, no '
-                        f'cross-account failover; returning result to caller for '
-                        f'transient requeue',
-                    )
+                        await _cool_down(cooldown)
+                        continue
+
+                    # Heuristic safety net: a zero-cost, near-instant, ≤1-turn result
+                    # that wasn't caught by pattern matching is almost certainly a cap
+                    # hit with an unrecognised message format.  Treat it as a cap hit so
+                    # the retry loop can wait / fail over instead of silently returning a
+                    # useless "success" to the caller.
+                    if (
+                        spends_leased_account
+                        and not result.success  # is_error=true → success=False after fix 2
+                        and result.cost_usd == 0
+                        and result.turns <= 1
+                        and result.duration_ms < 5000
+                    ):
+                        if isinstance(outcome, (CliLocalError, ServerError)):
+                            # Two different causes, one mechanism: a zero-cost instant
+                            # exit that we can POSITIVELY attribute to something other
+                            # than a cap must not be counted as a cap.
+                            #
+                            # CliLocalError — a recognised local CLI/usage error (e.g.
+                            # --session-id collision) exits zero-cost and instantly, but
+                            # it is NOT a usage cap.  Counting it as a cap loops forever
+                            # (reify-3604).  Falls through: on a resume, the
+                            # resume-rejection branch (is_resume_rejected) retries
+                            # fresh only when RESUME_REJECTED_MARKERS proves the CLI
+                            # refused the session; any other CliLocalError is returned
+                            # for normal verify/steward handling.
+                            #
+                            # ServerError — a fast 5xx (e.g. 529 Overloaded) has exactly
+                            # the same zero-cost / <=1-turn / sub-5s shape, so without
+                            # this escape the net marks a perfectly HEALTHY account
+                            # CAPPED and fails over pointlessly (2026-07-29 incident).
+                            # This escape is what prevents that.  It does NOT reach
+                            # the resume-rejection branch: the terminal ServerError
+                            # branch immediately below exits the loop first.
+                            if isinstance(outcome, ServerError):
+                                logger.warning(
+                                    f'{label}: zero-cost instant exit is a server-side API '
+                                    f'error (HTTP {outcome.status}), not a cap — not '
+                                    f'counting as cap hit, not mutating account state',
+                                )
+                            else:
+                                logger.warning(
+                                    f'{label}: zero-cost instant exit is a CLI error, not a cap '
+                                    f'(stderr={result.stderr[:160]!r}) — not counting as cap hit',
+                                )
+                        else:
+                            logger.warning(
+                                f'{label}: suspicious zero-cost instant exit (turns={result.turns}, '
+                                f'duration={result.duration_ms}ms) — treating as cap hit. '
+                                f'Output: {result.output[:200]!r}',
+                            )
+                            # attributed must be captured BEFORE slot.report(): report()
+                            # bumps the account's generation, which would make the lease
+                            # read as stale even for the very account it just mutated.
+                            # slot.lease is None when the token was never resolved to an
+                            # account (mirrors InvokeSlot.report()'s own guard at the
+                            # lease_is_current call site) — treat that as unattributed
+                            # rather than passing None into lease_is_current.
+                            attributed = slot.lease is not None and usage_gate.lease_is_current(
+                                slot.lease
+                            )
+                            synthetic = CapHit(
+                                resets_at=None,
+                                reason=f'Heuristic cap: zero-cost instant exit — {result.output[:120]}',
+                            )
+                            slot.report(synthetic)
+                            attempt = replace(attempt, account_capped=True)
+                            if not attributed:
+                                logger.warning(
+                                    f'{label}: heuristic cap suspected but no account could be marked '
+                                    f'(token unresolved) — treating as normal failure',
+                                )
+                            else:
+                                consecutive_cap_hits += 1
+                                full_cycles = (consecutive_cap_hits - 1) // num_accounts
+                                cooldown = min(
+                                    _CAP_HIT_COOLDOWN_SECS * (2**full_cycles),
+                                    _MAX_CAP_COOLDOWN_SECS,
+                                )
+                                # Cannot resume a session that never ran
+                                _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+                                acct_name = usage_gate.active_account_name
+                                logger.warning(
+                                    f'{label}: sleeping {cooldown:.0f}s then retrying fresh on {acct_name or "next account"}',
+                                )
+
+                                # Guard + periodic log: raise on 14-day sanity bound, emit throttled JSON.
+                                now = time.monotonic()
+                                elapsed = now - retry_start
+                                _check_cap_wait(now, elapsed, cooldown, consecutive_cap_hits)
+
+                                await _cool_down(cooldown)
+                                continue
+
+                    # Server-side API error is TERMINAL for this loop (task 3314,
+                    # PRD decision 4).  Server errors are NOT account-scoped — the
+                    # 2026-07-29 incident data showed the FRESHEST account carrying
+                    # the HIGHEST failure rate — so cross-account failover only
+                    # multiplies load on an already-degraded provider without ever
+                    # finding a healthy account.  The failed result goes straight
+                    # back to the caller, and the workflow/scheduler (PRD tasks
+                    # γ/β) owns the requeue, with pacing.
+                    #
+                    # `slot.confirm` (mirroring the ModelNotFound terminal branch
+                    # above) settles the slot as a normal completion WITHOUT any
+                    # cap/auth transition: "no account mutation" means no phase
+                    # change, not an unsettled slot.
+                    #
+                    # Placement is load-bearing in three directions:
+                    # - AFTER slot.detect_cap_hit, so the loop's control flow
+                    #   mirrors the sum type's CapHit > ServerError precedence
+                    #   exactly and a 429/cap-body result keeps today's cap-and-
+                    #   failover path byte-for-byte.
+                    # - AFTER the heuristic net, which keeps that net's ServerError
+                    #   escape live as defence-in-depth (it, not this break, is
+                    #   what stops a fast 529 from marking a healthy account
+                    #   CAPPED).
+                    # - BEFORE the resume-rejection branch below
+                    #   (is_resume_rejected), so a 5xx on a resume can never be
+                    #   restarted on a new slot — an implicit failover the PRD
+                    #   forbids.  That branch also declines any result without the
+                    #   rejection marker (task 5579), so this ordering is defence
+                    #   in depth.
+                    #
+                    # Note: because ServerError now outranks ZeroOutputWedge, the
+                    # wedge resume-guard above no longer fires for a timed-out 5xx.
+                    # This branch exits the loop instead, so the orphaned provider
+                    # session is still never re-resumed (PRD decision 2's intent) —
+                    # which is why is_zero_output_timeout itself stays deliberately
+                    # shape-based and untouched.
+                    #
+                    # RESIDUAL GAP (deliberately not closed here): the result this
+                    # branch returns still satisfies is_zero_output_timeout(), so
+                    # workflow.py's zero-output hang circuit breaker — which keys on
+                    # that predicate — still counts a 5xx-caused timeout toward
+                    # consecutive_zero_output and can block the task as an
+                    # infra_issue.  Making that consumer cause-aware is PRD task γ's
+                    # job, not this loop's; the hazard is closed at the cap-retry
+                    # layer only.
+                    if isinstance(outcome, ServerError):
+                        logger.warning(
+                            f'{label}: server-side API error (HTTP {outcome.status}) on '
+                            f'account {account_name} — not account-scoped, no '
+                            f'cross-account failover; returning result to caller for '
+                            f'transient requeue',
+                        )
+                        slot.confirm(result.cost_usd)
+                        break
+
+                    # Progress-timeout guard (reify-4827, task 2360 fix #2): a
+                    # RESUMED invocation that hit the working-regime ceiling but
+                    # made real agentic progress (transcript_turns > 0) is
+                    # returned to the caller: the workflow gamma branch
+                    # (is_timed_out_with_progress) owns re-resuming this session
+                    # with its own continuation prompt.  Since task 5579 the
+                    # resume-rejection branch below (is_resume_rejected) declines
+                    # every timed-out result too, so this guard is defence in
+                    # depth plus a log line naming the γ hand-off, not the only
+                    # thing stopping a discard.  Mutually exclusive with the
+                    # ZeroOutputWedge guard above (transcript_turns 0 vs >0), so
+                    # zero-output wedges are unaffected and still take that
+                    # guard's fresh-fallback path.
+                    if invoke_kwargs.get('resume_session_id') and is_timed_out_with_progress(result):
+                        logger.warning(
+                            f'{label}: resumed invocation timed out WITH progress '
+                            f'(transcript_turns={result.transcript_turns}, '
+                            f'duration_ms={result.duration_ms}) — returning to '
+                            f'caller for γ re-resume instead of discarding into '
+                            f'a fresh retry',
+                        )
+                        slot.confirm(result.cost_usd)
+                        break
+
+                    # The resume-rejection branch: the CLI refused the armed
+                    # session before any model turn (is_resume_rejected), so
+                    # there is nothing to keep and the loop retries fresh.  Any
+                    # other resumed non-success did work and is returned below
+                    # like a fresh invocation's result (task 5579): treating it
+                    # as a rejection discarded completed runs.  Deliberately NOT
+                    # folded in with the cap-hit 'fresh (transcript unreachable)'
+                    # path above: that one is already visible as a cap_hit event.
+                    #
+                    # NOTE the armed id here is not necessarily the CALLER's:
+                    # after a cap hit this loop re-arms a resume of its own
+                    # (result.session_id), and that re-armed resume can land in
+                    # this branch too.  Record WHICH session each fallback lost
+                    # so the consumer can name it instead of guessing from a
+                    # pre-allocated id the fresh retry has already replaced.
+                    if invoke_kwargs.get('resume_session_id') and is_resume_rejected(result):
+                        resume_fallbacks += 1
+                        resume_fallback_session_ids.append(
+                            str(invoke_kwargs['resume_session_id']),
+                        )
+                        logger.warning(
+                            f'{label}: resume rejected by the CLI before any model turn '
+                            f'(session_id={invoke_kwargs["resume_session_id"]}) — retrying fresh. '
+                            f'Cause: {_resume_rejection_cause(result.stderr)}',
+                        )
+                        _reset_for_fresh_retry(invoke_kwargs, original_prompt)
+                        continue  # __aexit__ releases probe slot
+
+                    if invoke_kwargs.get('resume_session_id') and not result.success:
+                        logger.warning(
+                            f'{label}: resumed session {invoke_kwargs["resume_session_id"]} ended '
+                            f'non-success without a resume rejection (turns={result.turns}, '
+                            f'cost_usd={result.cost_usd}, subtype={result.subtype!r}, '
+                            f'ended_awaiting_background={result.ended_awaiting_background}) '
+                            f'— returned to the caller; no fresh retry',
+                        )
                     slot.confirm(result.cost_usd)
                     break
+    finally:
+        if retry_aborted:
+            result.retry_aborted = True
+            result.success = False
+        await _write_owed_row()
 
-                # Progress-timeout guard (reify-4827, task 2360 fix #2): a
-                # RESUMED invocation that hit the working-regime ceiling but
-                # made real agentic progress (transcript_turns > 0) is
-                # returned to the caller: the workflow gamma branch
-                # (is_timed_out_with_progress) owns re-resuming this session
-                # with its own continuation prompt.  Since task 5579 the
-                # resume-rejection branch below (is_resume_rejected) declines
-                # every timed-out result too, so this guard is defence in
-                # depth plus a log line naming the γ hand-off, not the only
-                # thing stopping a discard.  Mutually exclusive with the
-                # ZeroOutputWedge guard above (transcript_turns 0 vs >0), so
-                # zero-output wedges are unaffected and still take that
-                # guard's fresh-fallback path.
-                if invoke_kwargs.get('resume_session_id') and is_timed_out_with_progress(result):
-                    logger.warning(
-                        f'{label}: resumed invocation timed out WITH progress '
-                        f'(transcript_turns={result.transcript_turns}, '
-                        f'duration_ms={result.duration_ms}) — returning to '
-                        f'caller for γ re-resume instead of discarding into '
-                        f'a fresh retry',
-                    )
-                    slot.confirm(result.cost_usd)
-                    break
-
-                # The resume-rejection branch: the CLI refused the armed
-                # session before any model turn (is_resume_rejected), so
-                # there is nothing to keep and the loop retries fresh.  Any
-                # other resumed non-success did work and is returned below
-                # like a fresh invocation's result (task 5579): treating it
-                # as a rejection discarded completed runs.  Deliberately NOT
-                # folded in with the cap-hit 'fresh (transcript unreachable)'
-                # path above: that one is already visible as a cap_hit event.
-                #
-                # NOTE the armed id here is not necessarily the CALLER's:
-                # after a cap hit this loop re-arms a resume of its own
-                # (result.session_id), and that re-armed resume can land in
-                # this branch too.  Record WHICH session each fallback lost
-                # so the consumer can name it instead of guessing from a
-                # pre-allocated id the fresh retry has already replaced.
-                if invoke_kwargs.get('resume_session_id') and is_resume_rejected(result):
-                    resume_fallbacks += 1
-                    resume_fallback_session_ids.append(
-                        str(invoke_kwargs['resume_session_id']),
-                    )
-                    logger.warning(
-                        f'{label}: resume rejected by the CLI before any model turn '
-                        f'(session_id={invoke_kwargs["resume_session_id"]}) — retrying fresh. '
-                        f'Cause: {_resume_rejection_cause(result.stderr)}',
-                    )
-                    _reset_for_fresh_retry(invoke_kwargs, original_prompt)
-                    continue  # __aexit__ releases probe slot
-
-                if invoke_kwargs.get('resume_session_id') and not result.success:
-                    logger.warning(
-                        f'{label}: resumed session {invoke_kwargs["resume_session_id"]} ended '
-                        f'non-success without a resume rejection (turns={result.turns}, '
-                        f'cost_usd={result.cost_usd}, subtype={result.subtype!r}, '
-                        f'ended_awaiting_background={result.ended_awaiting_background}) '
-                        f'— returned to the caller; no fresh retry',
-                    )
-                slot.confirm(result.cost_usd)
-                break
-
-    if retry_aborted:
-        result.retry_aborted = True
-        result.success = False
     result.account_name = account_name
     result.resume_fallbacks = resume_fallbacks
     result.resume_fallback_session_ids = tuple(resume_fallback_session_ids)
-    # 'account' outranks a ceiling reason: an unattributed usage cap ends the
-    # run before any configured ceiling could have been reached.  `model` stays
-    # the caller's lineage alias so existing GROUP BY model consumers
-    # (dashboard/src/dashboard/data/model_role.py, orchestrator digest) are
-    # unaffected; the exact served version goes in `model_id` beside it.
-    ceiling_reason = classify_cap_kill(
-        result,
-        budget_usd=invoke_kwargs.get('max_budget_usd'),
-        max_turns=invoke_kwargs.get('max_turns'),
-        backend=backend,
-    )
-    capped_reason = CapReason.ACCOUNT if attempt.unattributed_cap else ceiling_reason
-    if cost_store:
-        try:
-            await cost_store.save_invocation(
-                run_id=run_id,
-                task_id=task_id or None,
-                project_id=project_id,
-                account_name=account_name,
-                model=model,
-                role=role,
-                cost_usd=result.cost_usd,
-                input_tokens=result.input_tokens,
-                output_tokens=result.output_tokens,
-                cache_read_tokens=result.cache_read_tokens,
-                cache_create_tokens=result.cache_create_tokens,
-                duration_ms=result.duration_ms,
-                capped=capped_reason is not None,
-                capped_reason=capped_reason,
-                model_id=result.model_id,
-                started_at=attempt.started_at,
-                completed_at=attempt.completed_at,
-            )
-        except Exception:
-            logger.warning('Failed to save invocation cost', exc_info=True)
     return result
 
 
@@ -3797,6 +4053,7 @@ async def _invoke_claude(
     resume_prior_total_cost_usd: float | None = None,
     *,
     endpoint: ClaudeEndpoint | None = None,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner,
 ) -> AgentResult:
     """Invoke Claude Code CLI."""
@@ -3849,13 +4106,14 @@ async def _invoke_claude(
     if endpoint is not None:
         env.pop(AGENT_CREDENTIAL_VAR, None)
         env.update(endpoint.env())
-    # Per-task config dir: credential file + session isolation
+    # Per-task config dir: session and transcript isolation
     if config_dir:
         env['CLAUDE_CONFIG_DIR'] = str(config_dir)
 
-    # Start a per-invocation vLLM bridge when ANTHROPIC_BASE_URL is set so that
-    # Claude CLI talks to the local bridge (which translates vLLM tool_use format)
-    # rather than the upstream endpoint directly.
+    # Start a per-invocation vLLM bridge for an ANTHROPIC_BASE_URL in
+    # env_overrides, unless the overrides turn it off, so that Claude CLI talks
+    # to the local bridge (which translates vLLM tool_use format) rather than
+    # the upstream endpoint directly: shared/src/shared/vllm_bridge_route.py::bridge_upstream.
     # NOTE: sentinel must be declared BEFORE the try block so the finally clause
     # has the variable in scope.  Instantiation and start() happen INSIDE the try
     # so that if start() raises mid-init (e.g. AppRunner setup succeeds but
@@ -3863,14 +4121,15 @@ async def _invoke_claude(
     # any partially-initialised AppRunner resources.
     bridge: VllmBridge | None = None
     try:
-        if env_overrides and env_overrides.get(ENDPOINT_BASE_URL_VAR):
+        upstream = bridge_upstream(env_overrides)
+        if upstream is not None:
             BridgeCls = VllmBridge
             if BridgeCls is None:
                 raise RuntimeError(
                     'ANTHROPIC_BASE_URL is set but aiohttp is not installed; '
                     'install dark-factory-shared with the vllm extras to use VllmBridge.'
                 )
-            bridge = BridgeCls(upstream_url=env_overrides[ENDPOINT_BASE_URL_VAR])
+            bridge = BridgeCls(upstream_url=upstream)
             await bridge.start()
             env[ENDPOINT_BASE_URL_VAR] = bridge.url
 
@@ -3892,13 +4151,17 @@ async def _invoke_claude(
                 startup_grace_secs=startup_grace_secs,
                 working_idle_secs=working_idle_secs,
                 absolute_cap_secs=absolute_cap_secs,
+                server_error_startup_grace_secs=server_error_startup_grace_secs,
             ),
         )
-        return parse_claude_output(
+        agent_result = parse_claude_output(
             result,
             resumed=bool(resume_session_id),
             prior_total_cost_usd=resume_prior_total_cost_usd,
         )
+        if bridge is not None:
+            return replace(agent_result, bridge_settings=bridge.settings)
+        return agent_result
     finally:
         for path in temp_files:
             Path(path).unlink(missing_ok=True)
@@ -3940,8 +4203,8 @@ def parse_claude_output(
 ) -> AgentResult:
     """Parse Claude Code JSON output into AgentResult.
 
-    timed_out, transcript_turns and model_id are propagated directly from
-    result on every return path.
+    timed_out, transcript_turns, model_id and agentic_turns are propagated
+    directly from result on every return path.
 
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
     actually spawned: a resumed process reports its session's running total,
@@ -3984,6 +4247,7 @@ def parse_claude_output(
             transcript_turns=result.transcript_turns,
             ended_awaiting_background=result.ended_awaiting_background,
             model_id=result.model_id,
+            agentic_turns=result.agentic_turns,
         )
 
     try:
@@ -4001,6 +4265,7 @@ def parse_claude_output(
             transcript_turns=result.transcript_turns,
             ended_awaiting_background=result.ended_awaiting_background,
             model_id=result.model_id,
+            agentic_turns=result.agentic_turns,
         )
 
     process_cost = derive_process_cost(
@@ -4096,6 +4361,7 @@ def parse_claude_output(
         proc_tree=result.proc_tree,
         transcript_turns=result.transcript_turns,
         model_id=result.model_id,
+        agentic_turns=result.agentic_turns,
         cost_basis=process_cost.basis,
         reported_total_cost_usd=process_cost.reported_total_usd,
         cost_delta_clamped=process_cost.delta_clamped,
@@ -4303,16 +4569,31 @@ def _warn_if_transcript_read_slow(read_secs: float, site: str, model: str) -> No
         )
 
 
+class _WatchdogKilled(TimeoutError):
+    """Carries the kill decision from the poll loop's raise site to the ``except TimeoutError`` handler."""
+
+    def __init__(self, kill: WatchdogKill) -> None:
+        super().__init__(kill.regime.value)
+        self.kill = kill
+
+
+async def _cancel_and_reap(task: asyncio.Task[Any]) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
 async def _kill_group_on_flat_timeout(
     proc: asyncio.subprocess.Process,
     pgid: int,
-    timeout_seconds: float | None,
+    kill: WatchdogKill,
     start_ms: int,
+    leader_pidfd: LeaderPidfd | None,
 ) -> SubprocessResult:
-    await terminate_process_group(proc, pgid)
+    await terminate_process_group(proc, pgid, leader_pidfd=leader_pidfd)
     return SubprocessResult(
         stdout='',
-        stderr=f'Process killed after {timeout_seconds}s timeout (SIGTERM+SIGKILL)',
+        stderr=render_kill_stderr(kill, sigkilled=True),
         returncode=1,
         duration_ms=int(time.monotonic() * 1000) - start_ms,
         timed_out=True,
@@ -4322,9 +4603,23 @@ async def _kill_group_on_flat_timeout(
 _CANCEL_KILL_GRACE_SECS = 5.0
 
 
-async def _terminate_cancelled_group(proc: asyncio.subprocess.Process) -> None:
+async def _terminate_cancelled_group(
+    proc: asyncio.subprocess.Process, leader_pidfd: LeaderPidfd | None = None
+) -> None:
     logger.warning(f'Subprocess cancelled — terminating process group for pid {proc.pid}')
-    await terminate_process_group(proc, proc.pid, grace_secs=_CANCEL_KILL_GRACE_SECS)
+    await terminate_process_group(
+        proc, proc.pid, grace_secs=_CANCEL_KILL_GRACE_SECS, leader_pidfd=leader_pidfd
+    )
+
+
+async def _read_startup_complete(config_dir: Path, session_id: str, model: str) -> bool | None:
+    """``startup_complete_for_session``, read OFF-LOOP per ``run_cli_subprocess``'s task-3925 INVARIANT block."""
+    read_started = time.monotonic()
+    verdict = await asyncio.to_thread(startup_complete_for_session, config_dir, session_id)
+    _warn_if_transcript_read_slow(
+        time.monotonic() - read_started, 'startup-completion predicate', model
+    )
+    return verdict
 
 
 async def run_cli_subprocess(
@@ -4340,6 +4635,9 @@ async def run_cli_subprocess(
     transcript: TranscriptWatch | None = None,
 ) -> SubprocessResult:
     """Run one agent CLI in its own process group and return what it produced.
+
+    A negative *timeout_seconds* raises ValueError before anything is
+    spawned, as a negative ``TranscriptWatch`` bound does at construction.
 
     *wrap_argv*, when set, is applied to *cmd* once, before anything else
     happens, so a raising wrap spawns nothing.  *env* is copied, never
@@ -4358,8 +4656,11 @@ async def run_cli_subprocess(
     ``TranscriptWatch`` turns on the two-regime liveness watchdog.  Its
     *working_idle_secs* / *absolute_cap_secs*, when BOTH set, extend the
     WORKING regime past *timeout_seconds* while the transcript keeps
-    advancing.
+    advancing.  Its *server_error_startup_grace_secs*, when set, extends the
+    STARTUP regime past *startup_grace_secs* for a session whose transcript
+    proves startup completed.
     """
+    require_non_negative_bound('timeout_seconds', timeout_seconds)
     argv = wrap_argv(cmd) if wrap_argv is not None else cmd
     watch = transcript if transcript is not None else TranscriptWatch()
     session_id = watch.session_id
@@ -4392,6 +4693,7 @@ async def run_cli_subprocess(
     # _materialize_stdin's docstring for the confirmed failure mode.
     # stdin_data is None must still yield stdin=None (inherited).
     stdin_file = _materialize_stdin(stdin_data) if stdin_data is not None else None
+    spawned_at = datetime.now(UTC)
     try:
         proc = await spawn_group_leader(
             *spawn_cmd,
@@ -4411,14 +4713,28 @@ async def run_cli_subprocess(
     # Capture pgid at spawn (pgid == pid under start_new_session).  Never
     # refresh via os.getpgid() later — the PID may be reused post-reap.
     pgid = proc.pid
+    # Held until every kill below has finished: it names the group itself, so
+    # a kill still reaches the group after a wrapper leader (bwrap) is reaped.
+    leader_pidfd_scope = contextlib.ExitStack()
+    leader_pidfd = leader_pidfd_scope.enter_context(open_leader_pidfd(proc))
 
     comm_task: asyncio.Task[tuple[bytes, bytes]] | None = None
+    watchdog_start = time.monotonic()
     try:
         try:
             # ── Two-regime liveness watchdog ────────────────────────────────
-            # STARTUP regime (pre-turn-1): if no assistant turn appears within
-            # startup_grace_secs, kill fast — catches from-source-build / uv /
-            # MCP-startup wedges.
+            # STARTUP regime (pre-turn-1): kill once startup_grace_secs has
+            # passed on an explicit 0-turn read — the transcript exists (the
+            # CLI reached session init) but holds no assistant record yet.  A
+            # wrapper still building from source or resolving uv writes no
+            # transcript, so count_transcript_turns returns None and this kill
+            # can never fire: such a wedge runs to the per-role ceiling, and
+            # note_unreadable_transcript logs it once past the grace.  Ruling:
+            # docs/startup-completion-artifact-matrix.md §1 F2 (task 5287).
+            # C5 extension: when the grace passes on a 0-turn read and the
+            # transcript holds any record, the bound moves to
+            # server_error_startup_grace_secs (plans/server-side-api-error-handling-prd.md
+            # §C5; docs/startup-completion-artifact-matrix.md §7).
             # WORKING regime (≥1 turn seen): liveness proven; only the absolute
             # ceiling (timeout_seconds) triggers a kill.
             #
@@ -4432,7 +4748,6 @@ async def run_cli_subprocess(
             # re-raises.  Existing tests that mock communicate(side_effect=
             # TimeoutError) land in `done` on the first poll, result() re-raises,
             # and the unchanged except-TimeoutError kill block runs as today.
-            watchdog_start = time.monotonic()
             seen_turn = False  # latched True once ≥1 assistant turn observed
             live_turns: int | None = None  # last non-None turn count read
             # WORKING-regime progress extension (task 2360): last observed
@@ -4450,6 +4765,8 @@ async def run_cli_subprocess(
             # Local, not a module global: two concurrent invocations in one process
             # must not silence each other.
             unreadable_escape_fired = False
+            # The pre-turn-1 bound in force; the C5 extension may replace it once.
+            startup_regime, startup_bound_secs = watch.startup_bound(startup_complete=None)
 
             # No `input=`: stdin was pre-materialized as a real fd before spawn
             # (task 3147), so communicate() performs reads only.  That also keeps
@@ -4458,14 +4775,15 @@ async def run_cli_subprocess(
             comm_task = asyncio.ensure_future(proc.communicate())
 
             # ── INVARIANT (task 3925): every transcript read below is OFF-LOOP ─
-            # THE authoritative statement of this invariant.  The four call
+            # THE authoritative statement of this invariant.  The five call
             # sites below point back here with one-liners instead of restating
             # it; keep it that way — duplicated prose drifts independently.
             #
-            # WHAT.  All four transcript reads in run_cli_subprocess (the two
-            # watchdog polls in this loop, the one-shot re-read in the
-            # except-TimeoutError handler, and the normal-exit read after it) go
-            # through `await asyncio.to_thread(...)`.
+            # WHAT.  All five transcript reads in run_cli_subprocess (the two
+            # watchdog polls in this loop, the startup-completion read at its
+            # startup-kill site, the one-shot re-read in the except-TimeoutError
+            # handler, and the normal-exit read after it) go through
+            # `await asyncio.to_thread(...)`.
             #
             # WHY.  Each is a blocking whole-file read — glob + open +
             # json.loads per line, 1.0-1.3 MB for a mature session — and the
@@ -4477,7 +4795,7 @@ async def run_cli_subprocess(
             # The deliberate COUNTER-example is the `archive_task_transcripts`
             # hook in workflow.py's `_invoke` finally, kept synchronous on
             # purpose: it is a WRITE whose in-flight transcripts a cancellation
-            # point would lose.  These four are side-effect-free READS, so that
+            # point would lose.  These five are side-effect-free READS, so that
             # argument does not transfer.
             #
             # HOW TO SPELL IT.  Bare positional reference —
@@ -4497,13 +4815,13 @@ async def run_cli_subprocess(
             # is the executor QUEUE DEPTH, not the read itself.  Two things bound
             # that.  (1) The direction is fail-SAFE: saturation DELAYS a kill and
             # can never manufacture a spurious one — the completion re-check
-            # after the two reads below closes the one window where a slow read
-            # could have turned a finished run into a reported timeout.  (2) It
-            # is observable rather than silent: every poll read is timed and
+            # after each in-loop read below closes the one window where a slow
+            # read could have turned a finished run into a reported timeout.  (2) It
+            # is observable rather than silent: every in-loop read is timed and
             # logged at warning past _WATCHDOG_SLOW_READ_WARN_SECS.  A dedicated
             # ThreadPoolExecutor for transcript reads was considered and NOT
             # adopted: a small private pool trades contention with unrelated
-            # offloads for contention among these four reads (the normal-exit one
+            # offloads for contention among these five reads (the normal-exit one
             # is paid by every completing agent) and adds a process-global pool
             # with no shutdown path.  Revisit if that warning ever fires.
             while True:
@@ -4520,17 +4838,17 @@ async def run_cli_subprocess(
                 # no longer fire — avoids a 0.0-poll tight-spin after grace expires.
                 # The kill is permanently non-actionable when:
                 #   • seen_turn: ≥1 assistant turn seen → working regime, never kills
-                #   • elapsed >= startup_grace_secs: grace already passed; the kill
-                #     check at the bottom of the loop fires on the first read that
-                #     returns live_turns==0, no early wake-up needed
+                #   • elapsed >= startup_bound_secs: the bound in force already
+                #     passed; the kill check at the bottom of the loop fires on the
+                #     first read that returns live_turns==0, no early wake-up needed
                 #   • not (config_dir and session_id): transcript cannot be read →
                 #     live_turns stays None → startup-kill requires live_turns==0 →
                 #     can never trigger
                 _grace_spent = (
-                    seen_turn or elapsed >= startup_grace_secs or not (config_dir and session_id)
+                    seen_turn or elapsed >= startup_bound_secs or not (config_dir and session_id)
                 )
                 time_to_grace = (
-                    float('inf') if _grace_spent else max(0.0, startup_grace_secs - elapsed)
+                    float('inf') if _grace_spent else max(0.0, startup_bound_secs - elapsed)
                 )
                 if extension_engaged:
                     # extension_engaged's own definition requires both params to
@@ -4668,10 +4986,12 @@ async def run_cli_subprocess(
                     seen_turn and working_idle_secs is not None and absolute_cap_secs is not None
                 )
 
-                # Startup-regime kill: explicit 0-turn read AND grace expired.
+                # Startup-regime kill: explicit 0-turn read AND grace expired —
+                # a run whose transcript materialised but shows no assistant
+                # turn.  A no-transcript (build/uv) wedge never reaches it.
                 # NEVER kill on None (unreadable transcript) — conservative degrade.
                 # That degrade is now LOGGED (note_unreadable_transcript, above)
-                # once the SAME startup_grace_secs bound this kill uses has
+                # once the SAME startup_grace_secs bound this kill starts from has
                 # passed: a role configured WITH config_dir and session_id is
                 # supposed to HAVE a transcript, so one still unreadable at the
                 # point we would have killed on an explicit 0 is a defect, not
@@ -4681,16 +5001,33 @@ async def run_cli_subprocess(
                 # 4003), during which this branch degraded to inert on every poll
                 # of every stage and said nothing.  The kill decision is unchanged;
                 # only its silence is.
-                if not seen_turn and live_turns == 0 and elapsed >= startup_grace_secs:
-                    logger.warning(
-                        f'Startup wedge detected after {elapsed:.1f}s '
-                        f'(grace={startup_grace_secs}s, turns=0): '
-                        f'model={model} — cancelling comm_task and killing'
-                    )
-                    comm_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await comm_task
-                    raise TimeoutError
+                if not seen_turn and live_turns == 0 and elapsed >= startup_bound_secs:
+                    if (
+                        startup_regime is KillRegime.STARTUP_GRACE
+                        and watch.effective_startup_extension_secs is not None
+                    ):
+                        # live_turns == 0 came from a read, which needs both.
+                        assert config_dir is not None and session_id is not None
+                        verdict = await _read_startup_complete(config_dir, session_id, model)
+                        # Completion re-check (task 3925), as after the poll reads.
+                        if comm_task.done():
+                            stdout, stderr = comm_task.result()
+                            break
+                        # The read took time; decide and attribute on the real elapsed.
+                        elapsed = time.monotonic() - watchdog_start
+                        startup_regime, startup_bound_secs = watch.startup_bound(
+                            startup_complete=verdict
+                        )
+                    if elapsed >= startup_bound_secs:
+                        logger.warning(
+                            f'Startup wedge detected after {elapsed:.1f}s '
+                            f'({startup_regime.value} bound={startup_bound_secs}s, turns=0): '
+                            f'model={model} — cancelling comm_task and killing'
+                        )
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(startup_regime, startup_bound_secs, elapsed)
+                        )
 
                 if extension_engaged:
                     # extension_engaged ⟹ seen_turn ⟹ last_progress_turns/
@@ -4716,20 +5053,22 @@ async def run_cli_subprocess(
                             f'last progress at {last_progress_turns} turns): '
                             f'model={model} — cancelling comm_task and killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(
+                                KillRegime.WORKING_IDLE, idle_bound, elapsed, idle_secs=idle_elapsed
+                            )
+                        )
 
                     if elapsed >= absolute_cap_secs:
                         logger.warning(
                             f'Working-regime absolute cap reached after {elapsed:.1f}s '
                             f'(cap={absolute_cap_secs}s): model={model} — killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(KillRegime.ABSOLUTE_CAP, absolute_cap_secs, elapsed)
+                        )
                 else:
                     # Absolute-ceiling kill — today's exact behavior.  Fires
                     # only when the extension is not engaged: either param is
@@ -4740,41 +5079,48 @@ async def run_cli_subprocess(
                             f'Absolute ceiling reached after {elapsed:.1f}s '
                             f'(ceiling={timeout_seconds}s): model={model} — killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(KillRegime.ROLE_CEILING, timeout_seconds, elapsed)
+                        )
 
-        except TimeoutError:
+        except TimeoutError as exc:
+            if isinstance(exc, _WatchdogKilled):
+                kill = exc.kill
+            else:
+                # Only a mocked communicate() raises bare: keep its meaning (the role ceiling).
+                kill = WatchdogKill(
+                    KillRegime.ROLE_CEILING, timeout_seconds, time.monotonic() - watchdog_start
+                )
             if transcript is None:
-                return await _kill_group_on_flat_timeout(proc, pgid, timeout_seconds, start_ms)
-            # Snapshot the process group FIRST — before terminate() — while the
+                return await _kill_group_on_flat_timeout(proc, pgid, kill, start_ms, leader_pidfd)
+            # Snapshot the process group FIRST — before the SIGTERM — while the
             # wedged children are still alive and their /proc entries readable.
             # This is the sole place where pgid is in scope and the group is
             # guaranteed live; after the kill the snapshot would be empty/stale.
             proc_tree = snapshot_process_group(pgid)
             # Graceful shutdown: SIGTERM first, then SIGKILL after grace period.
             # SIGTERM lets the Claude CLI flush its final JSON output to stdout
-            # (including session_id and token counts) before exiting.
+            # (including session_id and token counts) before exiting.  It goes
+            # to the whole group, so a wrapper leader that dies on TERM without
+            # forwarding it (bwrap) does not keep it from the CLI.
             _SIGTERM_GRACE_SECS = 5
-            # Try to capture final output — preserve existing stdout-capture
-            # optimisation before falling back to process-group kill.
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.terminate()  # SIGTERM to direct child for output flush
+            sigterm_process_group(proc, pgid, leader_pidfd=leader_pidfd)
             try:
                 stdout, stderr = await asyncio.wait_for(
                     proc.communicate(),
                     timeout=_SIGTERM_GRACE_SECS,
                 )
             except TimeoutError:
-                # Still alive after grace period — kill entire process group
-                # (bash → cargo → rustc grandchildren included).
-                await terminate_process_group(proc, pgid, grace_secs=_SIGTERM_GRACE_SECS)
+                # The pipes are still held after the grace period — kill the
+                # entire process group (bash → cargo → rustc grandchildren included).
+                await terminate_process_group(
+                    proc, pgid, grace_secs=_SIGTERM_GRACE_SECS, leader_pidfd=leader_pidfd
+                )
                 stdout_text = ''
-                stderr_text = f'Process killed after {timeout_seconds}s timeout (SIGTERM+SIGKILL)'
+                stderr_text = render_kill_stderr(kill, sigkilled=True)
                 logger.warning(
-                    f'Subprocess SIGKILLed after {timeout_seconds}s timeout: '
-                    f'model={model} pgid={pgid} — no stdout produced before kill'
+                    f'{stderr_text}: model={model} pgid={pgid} — no stdout produced before kill'
                 )
             else:
                 stdout_text = stdout.decode() if stdout else ''
@@ -4784,8 +5130,11 @@ async def run_cli_subprocess(
                         f'Agent produced {len(stdout_text)} bytes after SIGTERM '
                         f'(first 500): {stdout_text[:500]}'
                     )
-                stderr_text = (
-                    f'Process terminated after {timeout_seconds}s timeout (SIGTERM); ' + stderr_text
+                stderr_text = render_kill_stderr(kill, sigkilled=False, cli_stderr=stderr_text)
+                # The pipes closed, but a member that ignored TERM without
+                # holding them may still run: finish it.
+                await terminate_process_group(
+                    proc, pgid, grace_secs=_SIGTERM_GRACE_SECS, leader_pidfd=leader_pidfd
                 )
             duration_ms = int(time.monotonic() * 1000) - start_ms
             # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.
@@ -4794,7 +5143,7 @@ async def run_cli_subprocess(
             # `except asyncio.CancelledError:` below, which cancels comm_task and
             # reaps the process group — the same treatment a cancel landing
             # anywhere else in the outer try receives.  No new leak path.
-            # ONE read feeds both stamped signals, as on the normal-exit path.
+            # ONE read feeds every stamped signal, as on the normal-exit path.
             killed_records = (
                 await asyncio.to_thread(read_transcript_records, config_dir, session_id)
                 if (config_dir and session_id)
@@ -4813,6 +5162,13 @@ async def run_cli_subprocess(
                 model_id=(
                     None if killed_records is None else detect_transcript_model_id(killed_records)
                 ),
+                agentic_turns=(
+                    None
+                    if killed_records is None
+                    else _agentic_turns_or_warn(
+                        killed_records, since=spawned_at, session_id=session_id
+                    )
+                ),
             )
     except asyncio.CancelledError:
         # Orchestrator shutdown path: the awaiting task was cancelled. Kill the
@@ -4821,12 +5177,11 @@ async def run_cli_subprocess(
         # Also cancel comm_task (initialised to None above) so the communicate
         # coroutine is not left dangling after the process group is killed.
         if comm_task is not None and not comm_task.done():
-            comm_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await comm_task
-        if proc.returncode is None:
-            await _terminate_cancelled_group(proc)
+            await _cancel_and_reap(comm_task)
+        await _terminate_cancelled_group(proc, leader_pidfd=leader_pidfd)
         raise
+    finally:
+        leader_pidfd_scope.close()
 
     duration_ms = int(time.monotonic() * 1000) - start_ms
 
@@ -4849,8 +5204,8 @@ async def run_cli_subprocess(
         )
 
     # Re-read the on-disk transcript ONCE on the normal-exit path and derive
-    # ALL THREE signals from the same parsed records — no double file I/O (task
-    # 2761 amendment):
+    # every signal below from the same parsed records — no double file I/O
+    # (task 2761 amendment):
     #   • transcript_turns — the assistant-turn count surfaced in
     #     classify_agent_failure's diagnostic_detail.  Previously stamped only on
     #     the timeout path, so a normal-exit ENDED_AWAITING_BACKGROUND
@@ -4864,19 +5219,22 @@ async def run_cli_subprocess(
     #     success→failure downgrade.
     #   • model_id — the exact CLI-served model id, which the caller's alias
     #     cannot tell apart across versions.
+    #   • agentic_turns — the round-trips this process made, the quantity
+    #     --max-turns bounds (see shared.agentic_turns).
     # All fail safe when the transcript can't be located (records None →
-    # transcript_turns None, ended_awaiting_background False, model_id None).
-    # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.  This is
-    # the largest of the four reads: it parses the FULL record list, and every
-    # successful run pays it.
-    # Site-specific cancellation note: unlike the other three this read sits
+    # transcript_turns None, ended_awaiting_background False, model_id None,
+    # agentic_turns None).
+    # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop, which is
+    # the one place that counts the reads.  This is the largest of them: it
+    # parses the FULL record list, and every successful run pays it.
+    # Site-specific cancellation note: unlike the others this read sits
     # OUTSIDE both try blocks, so a CancelledError here is NOT caught by the
     # `except asyncio.CancelledError:` handler above and propagates directly.
     # That is safe and needs no asyncio.shield: comm_task has already completed
     # (proc.communicate() returned), so the child has exited and been reaped —
     # there is no process group left to orphan.  The only loss is the
-    # transcript_turns / ended_awaiting_background / model_id enrichment on a
-    # run that is being torn down anyway.
+    # transcript-derived enrichment above on a run that is being torn down
+    # anyway.
     transcript_records = (
         await asyncio.to_thread(read_transcript_records, config_dir, session_id)
         if (config_dir and session_id)
@@ -4886,10 +5244,14 @@ async def run_cli_subprocess(
         transcript_turns = None
         ended_awaiting_background = False
         model_id = None
+        agentic_turns = None
     else:
         transcript_turns = _assistant_turn_count(transcript_records)
         ended_awaiting_background = detect_ended_awaiting_background(transcript_records)
         model_id = detect_transcript_model_id(transcript_records)
+        agentic_turns = _agentic_turns_or_warn(
+            transcript_records, since=spawned_at, session_id=session_id
+        )
 
     return SubprocessResult(
         stdout=stdout.decode(),
@@ -4899,6 +5261,7 @@ async def run_cli_subprocess(
         transcript_turns=transcript_turns,
         ended_awaiting_background=ended_awaiting_background,
         model_id=model_id,
+        agentic_turns=agentic_turns,
     )
 
 
@@ -4932,6 +5295,7 @@ async def invoke_claude_agent(
     resume_prior_total_cost_usd: float | None = None,
     *,
     endpoint: ClaudeEndpoint | None = None,
+    server_error_startup_grace_secs: float | None = None,
     runner: CliRunner = run_cli_subprocess,
 ) -> AgentResult:
     """Invoke Claude Code CLI and return structured result.
@@ -4978,8 +5342,9 @@ async def invoke_claude_agent(
     with *resume_session_id* — when both are set, *resume_session_id* wins.
 
     *env_overrides*, when set, are merged into the subprocess environment.
-    Used to point Claude Code at a vLLM endpoint via ``ANTHROPIC_BASE_URL``,
-    which routes the child through a ``VllmBridge``.
+    Used to point Claude Code at an endpoint via ``ANTHROPIC_BASE_URL``, which
+    routes the child through a ``VllmBridge`` unless the overrides turn it off
+    (``shared/src/shared/vllm_bridge_route.py::bridge_upstream``).
 
     *endpoint*, when set, sends the child straight to that Anthropic-protocol
     endpoint (e.g. ``shared.cli_proxy.proxy_endpoint``), with no bridge and
@@ -5016,6 +5381,10 @@ async def invoke_claude_agent(
     whichever comes first.  Default ``None`` for both → no extension,
     *timeout_seconds* stays the hard wall (today's exact behavior).
 
+    *server_error_startup_grace_secs*, when set, lets a session whose
+    transcript proves startup completed outlive *startup_grace_secs* up to
+    this bound (C5); ``None`` leaves today's behaviour.
+
     *runner* spawns the CLI; tests inject one in place of
     ``run_cli_subprocess``.
     """
@@ -5048,5 +5417,6 @@ async def invoke_claude_agent(
         setting_sources=setting_sources,
         resume_prior_total_cost_usd=resume_prior_total_cost_usd,
         endpoint=endpoint,
+        server_error_startup_grace_secs=server_error_startup_grace_secs,
         runner=runner,
     )

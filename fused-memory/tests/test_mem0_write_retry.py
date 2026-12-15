@@ -23,6 +23,11 @@ from _mem0_intent_fixtures import (
     seed_mem0_intent,
 )
 
+from fused_memory.embedder.width import (
+    ContainerFamily,
+    EmbedderWidthMismatch,
+    EmbedderWidthUnverified,
+)
 from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
 from fused_memory.services.mem0_write_retry import (
     DEFAULT_MEM0_RETRY_POLICY,
@@ -35,6 +40,24 @@ from fused_memory.services.mem0_write_retry import (
     run_periodic_mem0_retry,
 )
 from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
+
+
+def _width_unverified() -> EmbedderWidthUnverified:
+    return EmbedderWidthUnverified(
+        family=ContainerFamily.QDRANT_MEM0,
+        container='fused_dark_factory',
+        configured=1536,
+        cause='ConnectError: qdrant down',
+    )
+
+
+def _width_mismatch() -> EmbedderWidthMismatch:
+    return EmbedderWidthMismatch(
+        family=ContainerFamily.QDRANT_MEM0,
+        container='fused_dark_factory',
+        configured=1536,
+        live=768,
+    )
 
 
 class TestClassifyTransientProviderFailure:
@@ -75,11 +98,26 @@ class TestClassifyTransientProviderFailure:
             ),
             ValueError('bad vector'),
             asyncio.CancelledError(),
+            _width_mismatch(),
         ],
-        ids=['write-budget-timeout', '401', '400', '429-text-only', 'value-error', 'cancelled'],
+        ids=[
+            'write-budget-timeout',
+            '401',
+            '400',
+            '429-text-only',
+            'value-error',
+            'cancelled',
+            'width-mismatch',
+        ],
     )
     def test_everything_else_is_not_transient(self, error):
         assert classify_transient_provider_failure(error) is None
+
+    @pytest.mark.defect('explore:20261212T175152:1')
+    def test_an_unverified_embedder_width_is_transient(self):
+        assert classify_transient_provider_failure(_width_unverified()) is (
+            TransientProviderFailure.WIDTH_UNVERIFIED
+        )
 
     @pytest.mark.parametrize('with_code', [True, False], ids=['type-and-code', 'type-only'])
     def test_exhausted_credits_are_billing_not_a_rate_limit(self, with_code):
@@ -107,6 +145,12 @@ class TestMem0RetryPolicy:
         for field in dataclasses.fields(self._POLICY):
             with pytest.raises(dataclasses.FrozenInstanceError):
                 setattr(self._POLICY, field.name, 1)
+
+    @pytest.mark.parametrize('name', [field.name for field in dataclasses.fields(Mem0RetryPolicy)])
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_every_field_must_be_positive(self, name, bad):
+        with pytest.raises(ValueError, match=rf'Mem0RetryPolicy\.{name} must be positive'):
+            dataclasses.replace(DEFAULT_MEM0_RETRY_POLICY, **{name: bad})
 
     def test_backoff_doubles_from_the_initial_delay_and_is_capped(self):
         now = datetime(2026, 10, 26, 12, 0, tzinfo=UTC)
@@ -315,10 +359,30 @@ class TestRetryDueMem0Intents:
         assert summary == Mem0RetryPassSummary(due=1, rescheduled=1)
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('explore:20261212T175152:1')
+    async def test_an_unverified_width_reschedules_instead_of_dead_lettering(self, journal):
+        intent_id, _ = await _seed_retrying(journal)
+
+        summary = await _run_pass(journal, _Reissue(_width_unverified()))
+
+        row = await mem0_intent_row(journal, intent_id)
+        assert row['status'] == 'retrying'
+        assert row['attempts'] == 2
+        assert row['reason'].startswith('width_unverified')
+        assert row['next_attempt_at'] == _PASS_POLICY.retry_at(
+            attempts=2, now=_NOW
+        ).isoformat(timespec='microseconds')
+        assert summary == Mem0RetryPassSummary(due=1, rescheduled=1)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'error',
-        [RuntimeError('qdrant schema mismatch'), TimeoutError('Mem0 add timed out')],
-        ids=['runtime-error', 'write-budget-timeout'],
+        [
+            RuntimeError('qdrant schema mismatch'),
+            TimeoutError('Mem0 add timed out'),
+            _width_mismatch(),
+        ],
+        ids=['runtime-error', 'write-budget-timeout', 'width-mismatch'],
     )
     async def test_a_non_transient_failure_dead_letters_loudly(
         self, journal, caplog, error

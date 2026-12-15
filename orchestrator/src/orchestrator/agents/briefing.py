@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterable, Mapping, Sequence
@@ -14,19 +15,31 @@ from typing import Any
 from escalation.models import Escalation
 from shared.briefing_queries import BriefingScope
 from shared.declared_checks import DeclaredChecks, declared_checks
+from shared.defects import PlanCheck
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, parse_item
 from shared.task_text_fingerprint import TaskTextDrift
 
+from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.base_staleness_briefing import render_base_staleness_section
 from orchestrator.agents.branch_history_guidance import BRANCH_HISTORY_HEADING
 from orchestrator.agents.defect_briefing import (
     format_closures_awaiting_ruling,
     format_declared_defects,
     format_defect_test_retirements,
 )
+from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 from orchestrator.agents.harness_guidance import WAIT_PATTERN_REMINDER
 from orchestrator.agents.landed_sha_searches import LandedShaSearches, already_merged_step
 from orchestrator.agents.memory_recall import MemoryRecall
 from orchestrator.agents.metadata_list_block import MetadataListBlock
+from orchestrator.agents.related_tasks import (
+    Caller,
+    DependencyFacts,
+    ReadFailed,
+    RelatedTaskReads,
+    dependency_refs,
+    render_dependency_line,
+)
 from orchestrator.agents.review_briefing import (
     ReviewSubject,
     amendment_scope_section,
@@ -40,6 +53,7 @@ from orchestrator.agents.steward_digest import (
     render_handled_digest,
 )
 from orchestrator.artifacts import format_issue_section
+from orchestrator.base_staleness import BaseStaleness
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_rulings import (
     Ruling,
@@ -295,6 +309,7 @@ unrecognised-kind fallback (which renders whichever of the union is present),
 so the two paths cannot drift. ``test_briefing.py`` pins the union against the
 live model's ``model_fields``, so a field added to ``_CheckFieldsBase`` and not
 added here fails there rather than vanishing silently from every prompt.
+``premise`` is the one cross-kind field, rendered by :func:`_delivered_check_premise`.
 """
 
 _DELIVERED_CHECK_LIST_FIELDS = {'paths': 'whole tree', 'args': 'none'}
@@ -412,7 +427,20 @@ def _delivered_check_bullet(check: dict) -> str:
             for name in group
             if name in check
         ]
+    premise = _delivered_check_premise(check)
+    if premise is not None:
+        fields.append(premise)
     return f'- name: `{check.get("name")}` — ' + ', '.join(fields)
+
+
+def _delivered_check_premise(check: dict) -> str | None:
+    """Render a check's dated premise, or its raw value when the stored premise is malformed."""
+    if 'premise' not in check:
+        return None
+    premise = check['premise']
+    if isinstance(premise, dict) and 'stated' in premise and 'as_of' in premise:
+        return f'premise: `{premise["stated"]}` (as of {premise["as_of"]})'
+    return f'premise: `{premise}`'
 
 
 def _delivered_check_field(check: dict, name: str) -> str:
@@ -465,6 +493,11 @@ def _caller_agent_id(task_id: str | None, role: str) -> str:
     return f'claude-task-{task_id}-{role}' if task_id else f'claude-{role}'
 
 
+def _caller(scope: BriefingScope, role: str) -> Caller:
+    """Who a dispatch about *scope* by *role* asks the task store as."""
+    return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+
+
 def _plan_scope(plan: dict, task_id: str | None) -> BriefingScope:
     """Scope a post-planning role from the plan it was handed.
 
@@ -491,12 +524,14 @@ class VerifyAttemptContext:
 
     ``attempt`` is the 1-based number of the verify attempt that just failed.
     ``prior_causes`` holds one entry per earlier failed attempt in the same
-    loop, oldest first.
+    loop, oldest first. ``base_staleness`` says how far the base that attempt
+    verified trails main, when it does.
     """
 
     attempt: int
     max_attempts: int
     prior_causes: tuple[PriorAttemptCause, ...] = ()
+    base_staleness: BaseStaleness | None = None
 
 
 def _format_prior_cause(attempt: int, prior: PriorAttemptCause) -> str:
@@ -596,6 +631,9 @@ class BriefingAssembler:
         self.config = config
         self.project_id = config.fused_memory.project_id
         self._memory_recall = MemoryRecall(config.fused_memory.url, self.project_id)
+        self._related_tasks = RelatedTaskReads(
+            self._memory_recall.call_tool, self.project_id, config.project_root,
+        )
 
     def _agent_identity(self, task_id: str | None, role: str) -> str:
         agent_id = _caller_agent_id(task_id, role)
@@ -614,10 +652,11 @@ class BriefingAssembler:
         include_files: bool = True,
     ) -> str:
         """The memory, identity and ``# Task`` header a task-scoped briefing opens with."""
+        dependencies = None
         if context is None:
-            context = await self._get_memory_context(BriefingScope.from_task(task), role)
+            context, dependencies = await self._task_context(task, role)
         identity = self._agent_identity(task.get('id'), role)
-        task_block = self._format_task(task, include_files=include_files)
+        task_block = self._format_task(task, include_files=include_files, dependencies=dependencies)
         return f'{context}\n\n{identity}\n\n# Task\n\n{task_block}'
 
     async def build_architect_prompt(
@@ -1051,6 +1090,16 @@ If the file holds no step content to restructure, do not invent steps: stop
 without calling `confirm_plan()` and the task will be re-planned.
 """
 
+    async def build_defect_plan_repair_prompt(
+        self,
+        task: dict,
+        check: PlanCheck,
+        context: str | None = None,
+    ) -> str:
+        """Architect pass that repairs a plan the declared-defect plan check refused."""
+        preamble = await self._task_preamble(task, 'architect', context)
+        return f'{preamble}\n\n{render_defect_plan_repair(check)}'
+
     async def build_replan_prompt(
         self,
         task: dict,
@@ -1160,7 +1209,7 @@ instead.
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'implementer')
+            context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'implementer')
 
@@ -1270,13 +1319,16 @@ Before writing any new code, walk the pending steps in plan order:
         *,
         rulings: Sequence[Ruling] = (),
         scope_drift: ScopeDriftReport | None = None,
+        findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> str:
-        """Build prompt for an amendment pass — implementer applies in-scope
-        review suggestions without re-planning.
+        """Build prompt for an amendment pass — implementer addresses review
+        findings without re-planning.
 
-        ``suggestions`` is the pre-filtered in-scope list (already restricted
-        to files inside ``locked_modules``). ``locked_modules`` is listed in
-        the prompt so the agent can self-check scope before editing.
+        ``suggestions`` holds the findings *findings* names. Suggestions arrive
+        pre-filtered to files inside ``locked_modules``; blocking issues arrive
+        unfiltered, so Scope Discipline rules 1 and 3 are their only scope
+        guard. ``locked_modules`` is listed in the prompt so the agent can
+        self-check scope before editing.
 
         The Scope Discipline block must stay true at EVERY ``lock_depth`` this
         orchestrator dispatches under, because one prompt string serves every
@@ -1295,6 +1347,8 @@ Before writing any new code, walk the pending steps in plan order:
 
         *rulings* are rendered by ``orchestrator/escalation_rulings.py`` for the EXECUTE audience.
 
+        *findings* also picks the wording that presents them.
+
         Rule 3 tells the agent not to file a scope request in this pass; one
         filed anyway is still applied at the pass boundary
         (``workflow.py::TaskWorkflow._amend``), so none is orphaned.
@@ -1305,7 +1359,7 @@ Before writing any new code, walk the pending steps in plan order:
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'implementer')
+            context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'implementer')
 
@@ -1339,10 +1393,7 @@ Before writing any new code, walk the pending steps in plan order:
 {scope_drift_section}# Amendment Pass
 
 The implementation for this task is complete and verification has passed.
-A code reviewer surfaced the suggestions below, all scoped to modules this
-task already holds locks for. Your job is to apply them as focused
-amendments — small edits that address each point without re-planning or
-expanding the task's concurrency footprint.
+{findings.intro}
 
 ## Plan Overview
 
@@ -1356,13 +1407,13 @@ This task holds locks for the following modules:
 {modules_list}
 
 1. Do NOT edit an existing file that is not covered above. CREATING a new
-   file IS allowed, and is the right move when a suggestion calls for one
+   file IS allowed, and is the right move when a {findings.noun} calls for one
    (say, extracting a shared test helper): a path that did not exist cannot
    collide with another task's concurrent edits. Where the entries above are
    themselves single files, a new file is necessarily outside that list —
    that is expected, and not something to escalate.
 2. Do NOT modify the plan (`.task/plan.json`) — it is frozen for this pass.
-3. If a suggestion requires EDITING an existing file not covered above,
+3. If a {findings.noun} requires EDITING an existing file not covered above,
    skip it and note the reason in your commit message — it will be
    re-surfaced by the next review cycle or escalated as a follow-up task.
    This pass never widens the task's scope, so do NOT call
@@ -1370,12 +1421,12 @@ This task holds locks for the following modules:
    guidance says.
 4. Prefix amendment commit messages with `amend:` so they're distinguishable
    from the main plan commits.
-5. Never rewrite a commit already on this branch, even when a suggestion
+5. Never rewrite a commit already on this branch, even when a {findings.noun}
    below asks you to amend, squash, reword or rebase one: answer it as your
    role instructions' "{BRANCH_HISTORY_HEADING}" section says, with a new
    `amend:` commit.
 
-## Suggestions to Address
+{findings.heading}
 
 {suggestions_body}
 
@@ -1384,8 +1435,7 @@ This task holds locks for the following modules:
 1. Read `.task/plan.json` and `.task/iterations.jsonl` to refresh context on
    what was already done.
 2. Run `git log --oneline -10` to see recent commits.
-3. Apply each in-scope suggestion above. Commit amendments with `amend:`
-   prefixes, grouping related fixes when sensible.
+3. {findings.action}
 4. Run verification for the touched files before finishing.
 {WAIT_PATTERN_REMINDER}
 """
@@ -1407,10 +1457,13 @@ This task holds locks for the following modules:
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'debugger')
+            context = await self._get_memory_context(scope, 'debugger', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'debugger')
         verify_attempt = _format_verify_attempt(attempt_context) if attempt_context else ''
+        base_staleness = render_base_staleness_section(
+            attempt_context.base_staleness if attempt_context else None,
+        )
         scope_drift_block = _format_scope_drift(scope_drift)
         scope_drift_section = f'{scope_drift_block}\n' if scope_drift_block else ''
 
@@ -1424,7 +1477,7 @@ This task holds locks for the following modules:
 **Task:** {plan.get('title', 'Unknown')}
 **Analysis:** {plan.get('analysis', 'N/A')}
 
-{verify_attempt}{scope_drift_section}# Failures
+{verify_attempt}{base_staleness}{scope_drift_section}# Failures
 
 ```
 {failures}
@@ -1523,13 +1576,14 @@ This task holds locks for the following modules:
         a ruling and the defect-test retirements; the task block already lists
         the declared defects.
         """
+        dependencies = None
         if context is None:
-            context = await self._get_memory_context(BriefingScope.from_task(subject.task), 'reviewer')
+            context, dependencies = await self._task_context(subject.task, 'reviewer')
         prompt = render_context_complete_review(
             reviewer_type=reviewer_type,
             subject=subject,
             context=context,
-            task_block=self._format_task(subject.task, include_test_strategy=True),
+            task_block=self._format_task(subject.task, include_test_strategy=True, dependencies=dependencies),
             amendment_suggestions=amendment_suggestions,
         )
         metadata = _task_metadata(subject.task)
@@ -1561,7 +1615,7 @@ This task holds locks for the following modules:
         """Build prompt for the completion judge agent."""
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'judge')
+            context = await self._get_memory_context(scope, 'judge', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'judge')
 
@@ -1696,7 +1750,7 @@ where the previous agent left off.
         prompt claims nothing about the plan's progress.
         """
         scope = _plan_scope(plan, task_id)
-        context = await self._get_memory_context(scope, 'implementer')
+        context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
         identity = self._agent_identity(scope.task_id, 'implementer')
         return f"""\
 {context}
@@ -1809,9 +1863,31 @@ Handle this escalation, then call `resolve_issue` with a summary.
             lines.append(f'- **Suggested action:** {escalation["suggested_action"]}')
         return chr(10).join(lines)
 
-    async def _get_memory_context(self, scope: BriefingScope, role: str) -> str:
-        """The ``# Context`` block for a dispatch about *scope* by *role*."""
-        return await self._memory_recall.context_block(scope, _caller_agent_id(scope.task_id, role))
+    async def _get_memory_context(
+        self, scope: BriefingScope, role: str, *, landed_paths: Sequence[str] = (),
+    ) -> str:
+        """The ``# Context`` block for a dispatch about *scope* by *role*, then its ``# Related tasks`` section.
+
+        *landed_paths* are the files whose recent landings the section lists;
+        only the plan-briefed roles pass them.
+        """
+        caller = _caller(scope, role)
+        context, related = await asyncio.gather(
+            self._memory_recall.context_block(scope, caller.agent_id),
+            self._related_tasks.related_section(landed_paths, caller),
+        )
+        return f'{context}\n\n{related}' if related else context
+
+    async def _task_context(
+        self, task: Mapping[str, Any], role: str,
+    ) -> tuple[str, DependencyFacts | ReadFailed | None]:
+        """The memory context for a task-scoped dispatch, read alongside the live facts of the task's dependencies."""
+        scope = BriefingScope.from_task(task)
+        context, dependencies = await asyncio.gather(
+            self._get_memory_context(scope, role),
+            self._related_tasks.dependency_facts(dependency_refs(task), _caller(scope, role)),
+        )
+        return context, dependencies
 
     def _format_prior_proposal(self, task: dict) -> str:
         """Format the most recent dry-run block-time proposal, if any.
@@ -1887,6 +1963,7 @@ A prior block-time investigation concluded the following; verify against the cur
     def _format_task(
         self, task: Mapping[str, Any], *,
         include_files: bool = True, include_test_strategy: bool = False,
+        dependencies: DependencyFacts | ReadFailed | None = None,
     ) -> str:
         """Format a task dict as readable text.
 
@@ -1902,6 +1979,8 @@ A prior block-time investigation concluded the following; verify against the cur
                 rendered. Only the context-complete reviewer passes it, so
                 ``review.reviewer_briefing`` stays the one switch that turns
                 that briefing change on and off (task 5369).
+            dependencies: The dependencies' live facts as read for this
+                dispatch; None (nothing read) prints the bare ids.
 
         Appends the task's own ``metadata.delivered_checks`` as a capability-gate
         section via :func:`_format_delivered_checks` (task 5359) — the gate
@@ -1948,10 +2027,9 @@ A prior block-time investigation concluded the following; verify against the cur
             lines.append(f'**Test strategy:** {task["testStrategy"]}')
         if include_files and metadata.get('files'):
             lines.append(f'**Files:** {", ".join(metadata["files"])}')
-        deps = task.get('dependencies', [])
-        if deps:
-            dep_ids = [str(d.get('id', d)) if isinstance(d, dict) else str(d) for d in deps]
-            lines.append(f'**Dependencies:** {", ".join(dep_ids)}')
+        dependency_line = render_dependency_line(dependency_refs(task), dependencies, self.project_id)
+        if dependency_line:
+            lines.append(dependency_line)
         body = '\n'.join(lines) if lines else json.dumps(dict(task), indent=2)
         blocks = (
             body,
