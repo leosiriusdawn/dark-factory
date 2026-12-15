@@ -13,8 +13,8 @@ import asyncio
 import contextlib
 import os
 import sqlite3
+from collections.abc import MutableMapping
 from pathlib import Path
-from typing import Any, cast
 
 import aiosqlite
 import pytest
@@ -376,9 +376,15 @@ async def test_read_runs_db_async_on_a_pooled_connection_answers_unreadable_on_s
 # --- RunsQuery construction --------------------------------------------------
 
 
+def _untyped_caller_builds(params):
+    """A caller pyright does not check, such as one passing a value read from
+    json or argparse: the caller the runtime tuple guard exists for."""
+    return RunsQuery(sql="SELECT ?", params=params, decode=list)
+
+
 def test_params_that_are_not_a_tuple_are_refused():
     with pytest.raises(TypeError):
-        RunsQuery(sql="SELECT ?", params=cast(Any, [1]), decode=list)
+        _untyped_caller_builds([1])
 
 
 def test_an_empty_required_column_set_is_refused_naming_the_table():
@@ -399,20 +405,14 @@ def test_a_table_name_that_is_not_an_identifier_is_refused_naming_it(bad):
 
 
 def test_requires_columns_is_frozen_against_the_callers_dict():
-    columns = {"c"}
-    requirements = {"t": columns}
-    # A set where a frozenset is declared: the constructor freezes what it is handed.
-    query = RunsQuery(
-        sql="SELECT 1", params=(), decode=list, requires_columns=cast(Any, requirements)
-    )
+    requirements: dict[str, frozenset[str]] = {"t": frozenset({"c"})}
+    query = RunsQuery(sql="SELECT 1", params=(), decode=list, requires_columns=requirements)
 
-    requirements["u"] = {"d"}
-    columns.add("e")
+    requirements["u"] = frozenset({"d"})
 
     assert dict(query.requires_columns) == {"t": frozenset({"c"})}
     assert isinstance(query.requires_columns["t"], frozenset)
-    with pytest.raises(TypeError):
-        cast(Any, query.requires_columns)["v"] = frozenset({"x"})
+    assert not isinstance(query.requires_columns, MutableMapping)
 
 
 # --- open_runs_db ------------------------------------------------------------

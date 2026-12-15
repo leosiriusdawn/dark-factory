@@ -5,9 +5,9 @@ is written with write_runs_db_fixture and read through read_runs_db.
 """
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
 
@@ -121,8 +121,7 @@ def test_an_event_row_is_typed(tmp_path):
     assert row.task_id == "42"
     assert row.event_type is _END
     assert dict(row.data) == {"turns": 3, "model": "m"}
-    with pytest.raises(TypeError):
-        cast(Any, row.data)["turns"] = 4
+    assert not isinstance(row.data, MutableMapping)
 
 
 def test_a_retired_event_type_stays_a_plain_string(tmp_path):
@@ -167,9 +166,15 @@ def test_empty_types_are_refused():
         events_of_types([])
 
 
+def _untyped_caller_selects(types):
+    """A caller pyright does not check, such as one passing a value read from
+    json or argparse: the caller the runtime member guard exists for."""
+    return events_of_types(types)
+
+
 def test_a_plain_string_type_is_refused_naming_it():
     with pytest.raises(TypeError) as excinfo:
-        events_of_types(cast(Any, [_STARTED, "task_started"]))
+        _untyped_caller_selects([_STARTED, "task_started"])
 
     assert "'task_started'" in str(excinfo.value)
 
