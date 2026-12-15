@@ -57,7 +57,6 @@ from escalation.abandon_children import (
     PreflightVerdict,
     Refused,
     UnverifiedCause,
-    WouldRefuse,
     cascade_task_ids,
     parse_abandon_dispositions,
     unverified,
@@ -606,7 +605,7 @@ def _abandon_preflight(
             cause=UnverifiedCause.RAISED,
             task_id=rec.task_id,
         )
-    if isinstance(verdict, Clear | Refused | WouldRefuse):
+    if isinstance(verdict, Clear | Refused):
         return verdict
     logger.warning('abandon pre-flight for %s answered %r, not a verdict', rec.id, verdict)
     return unverified(
@@ -2637,9 +2636,7 @@ def create_server(
         ``cancel_children_parent_terminal`` (dispositions on a head task already
         done or cancelled: use the late path, then ``close_only``) and
         ``cancel_children_unverified`` (the children could not be read; fails
-        closed). With ``cancel_children.enforce`` off an undispositioned abandon
-        proceeds, and the response carries the refusal it would have returned
-        as ``cancel_children_would_refuse``. The archived record keeps
+        closed). The archived record keeps
         ``children`` and ``superseded_by``, the audit of what was decided, and
         the harness cancels from them. With no orchestrator attached an abandon
         cancels nothing, and the response says so with ``task_status_effect:
@@ -3103,7 +3100,6 @@ def create_server(
         # the declared-pin gate and before queue.resolve, for the declared-pin gate's
         # reason: the head is archived before its members cascade, so a refusal
         # here is the last point at which nothing has been written.
-        preflight: PreflightVerdict | None = None
         if action == ABANDON_ACTION and rec.status == 'pending':
             preflight = _abandon_preflight(harness, rec, members, dispositions)
             if isinstance(preflight, Refused):
@@ -3176,8 +3172,6 @@ def create_server(
             workflow_disposition=effect.workflow_disposition,
             applied=resolve_outcome['applied'],
         )
-        if isinstance(preflight, WouldRefuse):
-            payload['cancel_children_would_refuse'] = dict(preflight.payload)
         if action == ABANDON_ACTION and harness is None:
             payload['task_status_effect'] = NO_ORCHESTRATOR_TASK_STATUS_EFFECT
         return _attach_related_pending(payload, esc)

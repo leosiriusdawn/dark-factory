@@ -1597,29 +1597,3 @@ class TestOverlayReloadNeverHalfApplies:
         assert result['applied'] == {}
         assert svc.config == before
 
-
-class TestCancelChildrenEnforceLeaf:
-    """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
-
-    ζ (task 8147) flipped it on in the tracked YAML, pinned by
-    tests/test_shipped_cancel_children_config.py; it is green-tier so a running server takes
-    the flip on reload rather than waiting for the next redeploy.
-    """
-
-    @pytest.mark.usefixtures('code_default_config')
-    def test_schema_default_is_observe_mode(self):
-        assert FusedMemoryConfig().cancel_children.enforce is False
-
-    def test_flip_is_applied_in_place_on_the_held_submodel(self):
-        live = FusedMemoryConfig()
-        held = live.cancel_children
-        fresh = FusedMemoryConfig()
-        object.__setattr__(fresh.cancel_children, 'enforce', True)
-
-        report = apply_reload(live, fresh)
-
-        assert report['reloaded'] is True, report['error']
-        assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
-        assert 'cancel_children.enforce' not in report['restart_required']
-        assert live.cancel_children is held
-        assert held.enforce is True

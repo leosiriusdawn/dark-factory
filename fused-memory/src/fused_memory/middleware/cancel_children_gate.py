@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 from shared.cancel_dispositions import (
     CANCEL_CHILDREN_SKILL,
@@ -64,9 +64,6 @@ from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.scope import known_project_roots_from_env, resolve_project_id
 
-if TYPE_CHECKING:
-    from fused_memory.config.schema import FusedMemoryConfig
-
 logger = logging.getLogger(__name__)
 
 _LIVE_STATUSES = sorted(status.value for status in ACTIVE)
@@ -104,11 +101,6 @@ def known_roots_reader(policy: KnownRootsSource | None) -> Callable[[], Mapping[
         return {resolve_project_id(root): root for root in known_project_roots_from_env()}
 
     return read
-
-
-def enforce_reader(config: FusedMemoryConfig | None) -> Callable[[], bool]:
-    """cancel_children.enforce, read on every call so a hot reload is observed."""
-    return lambda: config is not None and config.cancel_children.enforce
 
 
 def status_is_live(status: str | None) -> bool:
@@ -733,14 +725,6 @@ def _after_execution_hint(request: CancelRequest) -> str:
     )
 
 
-def _observed_hint(request: CancelRequest) -> str:
-    return (
-        f'Observe mode (cancel_children.enforce off): task {request.task_id} was cancelled '
-        'with the live children in undispositioned left without a disposition; with enforce '
-        f'on this cancel would be refused (see {CANCEL_CHILDREN_SKILL} {request.task_id}).'
-    )
-
-
 def _with_batch(
     request: CancelRequest, family: Family, stamped: Mapping[ChildKey, Stamped],
 ) -> CancelRequest:
@@ -921,18 +905,13 @@ class _Planned:
 
 @dataclass(frozen=True)
 class CancelPlan:
-    """What the gate did before the parent's own transition, and what that transition records.
-
-    prechecked_undispositioned is what the pre-check found nothing covering, which observe
-    mode lets through: the verifier's would-refuse row names it alongside its own finding.
-    """
+    """What the gate did before the parent's own transition, and what that transition records."""
 
     request: CancelRequest
     executed: tuple[Executed, ...]
     defaulted_keep: tuple[str, ...]
     already_terminal: tuple[str, ...]
     reports_children: bool
-    prechecked_undispositioned: frozenset[ChildKey] = frozenset()
 
     @property
     def cause(self) -> CancelDispositionEntryVariant | None:
@@ -1144,11 +1123,9 @@ class CancelChildrenGate:
         self,
         *,
         known_roots: Callable[[], Mapping[str, str]],
-        enforce: Callable[[], bool],
         journal: JournalRow,
     ) -> None:
         self._known_roots = known_roots
-        self._enforce = enforce
         self._journal = journal
         self._locks: dict[tuple[str, int], _KeyedLock] = {}
 
@@ -1234,7 +1211,7 @@ class CancelChildrenGate:
             children=await live_rows(reader, family, superseded_by=superseders, tag=tag),
             superseded_by=superseders,
             external_dependents_checked=family.external_dependents_checked,
-            enforce=self._enforce(),
+            enforce=True,
         )
         return view.model_dump(mode='json')
 
@@ -1265,9 +1242,7 @@ class CancelChildrenGate:
         family, stamped = await self._family_and_stamped(request, reader, parent)
         request = _with_batch(request, family, stamped)
         verdict = coverage(request, family, stamped=stamped.keys())
-        if not isinstance(verdict, Covered | Undispositioned) or (
-            isinstance(verdict, Undispositioned) and self._enforce()
-        ):
+        if not isinstance(verdict, Covered):
             return await self._refusal_payload(verdict, request, family, reader)
         executed = await _execute(
             _planned_writes(request, family, stamped), request, reader=reader, writer=writer,
@@ -1280,9 +1255,6 @@ class CancelChildrenGate:
             defaulted_keep=verdict.defaulted_keep,
             already_terminal=verdict.already_terminal,
             reports_children=bool(family.to_disposition) or request.names_children,
-            prechecked_undispositioned=(
-                verdict.uncovered if isinstance(verdict, Undispositioned) else frozenset()
-            ),
         )
         result = await transition(plan)
         if write_failure_reason(result) is not None:
@@ -1350,9 +1322,7 @@ class CancelChildrenGate:
 
     async def verify(self, plan: CancelPlan, reader: TaskBackendProtocol) -> dict[str, Any] | None:
         """The second enforcement point, under the parent's write lock: every live child,
-        read fresh, carries a covering entry or is named by the plan. In observe mode the
-        refusal it would return, naming what the pre-check let through as well, is
-        journalled as the one cancel_children_would_refuse row."""
+        read fresh, carries a covering entry or is named by the plan, or this is the refusal."""
         request = plan.request
         known_roots = self._known_roots()
         family = await enumerate_family(
@@ -1371,22 +1341,13 @@ class CancelChildrenGate:
                 key for key, stamp in stamped.items() if _stamp_covers(key, stamp, family)
             ]
             uncovered, defaulted_keep = _uncovered(family, request, dispositioned)
-        undispositioned = uncovered | plan.prechecked_undispositioned
-        if not undispositioned:
+        if not uncovered:
             return None
         family = await family_with_live_children(reader, family, request.tag)
-        verdict = Undispositioned(frozenset(undispositioned), _ordered_text(defaulted_keep))
-        enforce = self._enforce()
-        refusal = await self._undispositioned_payload(
-            verdict, request, family, reader, executed=plan.executed, observed=not enforce,
+        verdict = Undispositioned(frozenset(uncovered), _ordered_text(defaulted_keep))
+        return await self._undispositioned_payload(
+            verdict, request, family, reader, executed=plan.executed,
         )
-        if enforce:
-            return refusal
-        await self._journal(
-            'cancel_children_would_refuse', request.project_root, refusal,
-            agent_id=request.agent_id,
-        )
-        return None
 
     async def _refusal_payload(
         self,
@@ -1421,16 +1382,9 @@ class CancelChildrenGate:
         reader: TaskBackendProtocol,
         *,
         executed: tuple[Executed, ...],
-        observed: bool = False,
     ) -> dict[str, Any]:
-        """executed is what the executor ran before this refusal; observed marks the row an
-        observe-mode cancel journals instead of refusing, since that cancel goes ahead."""
-        if observed:
-            hint = _observed_hint(request)
-        elif executed:
-            hint = _after_execution_hint(request)
-        else:
-            hint = _undispositioned_hint(request)
+        """executed is what the executor ran before this refusal."""
+        hint = _after_execution_hint(request) if executed else _undispositioned_hint(request)
         written = executed_fields(executed) if executed else {}
         return _refusal(
             CancelChildrenRefusalCode.UNDISPOSITIONED,

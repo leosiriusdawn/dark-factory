@@ -1,9 +1,11 @@
 """Which tests execute each of rows 1-35 of plans/cancel-with-children-prd.md §6 (task 8147, ζ).
 
 A row ζ runs integrated lists ζ's test first, then the leaf test of the sibling that owns the
-row. Rows 36-47 belong to fused-memory/tests/test_cancel_children_holder_release.py (task 12854)
-and are outside this index. The existence check fails when a listed test is renamed or deleted,
-so no row loses its test silently.
+row. Task 8148 retired row 31's observe mode, so row 31 lists the tests proving a retired
+enforce setting no longer turns either gate off. Rows 36-47 belong to
+fused-memory/tests/test_cancel_children_holder_release.py (task 12854) and are outside this
+index. The existence check fails when a listed test is renamed or deleted, so no row loses its
+test silently.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ _ABANDON_E2E = 'fused-memory/tests/test_cancel_children_abandon_e2e.py'
 _GATE = 'fused-memory/tests/test_cancel_children_gate.py'
 _BACKSTOP = 'fused-memory/tests/reconciliation/test_cancel_backstop.py'
 _RESOLVE = 'escalation/tests/test_resolve_issue_cancel_children.py'
+_ABANDON_VERDICT = 'escalation/tests/test_abandon_children.py'
 _PREFLIGHT = 'orchestrator/tests/test_abandon_preflight.py'
 _DISPATCH = 'orchestrator/tests/test_harness_action_dispatch.py'
 _DISPOSITIONS = 'shared/tests/test_cancel_dispositions.py'
@@ -62,10 +65,7 @@ SECTION_6_ROWS: dict[int, tuple[str, ...]] = {
         f'{_BACKSTOP}::test_a_compliant_cancel_files_no_residue',
     ),
     16: (f'{_BACKSTOP}::test_a_bypassed_cancel_files_one_residue_record',),
-    17: (
-        f'{_E2E}::test_observe_mode_hands_an_undispositioned_cancel_to_the_backstop',
-        f'{_BACKSTOP}::test_a_review_followup_with_nothing_on_main_is_mooted_late',
-    ),
+    17: (f'{_BACKSTOP}::test_a_review_followup_with_nothing_on_main_is_mooted_late',),
     18: (f'{_BACKSTOP}::test_an_int_spawned_from_child_is_enumerated',),
     19: (f'{_BACKSTOP}::test_a_dead_orchestrator_blocks_dependents_and_still_files_the_record',),
     20: (
@@ -106,7 +106,6 @@ SECTION_6_ROWS: dict[int, tuple[str, ...]] = {
         'test_x_prefixed_unknown_key_silent_zero_warnings',
     ),
     27: (
-        f'{_E2E}::test_reloading_the_shipped_config_enforces_the_gate',
         f'{_E2E}::test_a_bare_cancel_under_enforcement_is_refused_and_nothing_is_swept',
         f'{_GATE}::test_a_bare_cancel_of_a_parent_with_live_children_is_undispositioned',
     ),
@@ -114,8 +113,9 @@ SECTION_6_ROWS: dict[int, tuple[str, ...]] = {
     29: (f'{_GATE}::test_a_concurrent_identical_retry_waits_and_replays',),
     30: (f'{_GATE}::test_a_large_family_is_capped_in_the_refusal_but_never_in_the_map',),
     31: (
-        f'{_E2E}::test_observe_mode_hands_an_undispositioned_cancel_to_the_backstop',
-        f'{_GATE}::test_observe_mode_allows_an_undispositioned_cancel_and_journals_it_once',
+        f'{_GATE}::test_a_reload_carrying_a_retired_cancel_children_setting_leaves_the_gate_enforcing',
+        f'{_ABANDON_VERDICT}::TestUndispositioned::'
+        'test_an_undispositioned_child_is_refused_whatever_the_view_says_of_enforce',
     ),
     32: (
         f'{_E2E}::test_a_compliant_cancel_through_the_tool_leaves_nothing_for_the_backstop',

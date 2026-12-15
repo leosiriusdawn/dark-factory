@@ -10074,10 +10074,8 @@ def create_mcp_server(
                 task's child), ``cancel_children_nested`` (fold/moot of a child
                 that has live children: cancel bottom-up),
                 ``cancel_children_execution_failed`` (``executed`` and ``failed``;
-                the task stays as it was, retry the same call). While the
-                fused-memory leaf ``cancel_children.enforce`` is false an
-                undispositioned cancel is allowed and journalled instead of
-                refused. Recipe: the ``/cancel-with-children`` skill.
+                the task stays as it was, retry the same call). Recipe: the
+                ``/cancel-with-children`` skill.
             superseded_by: Cancel only, single id only: the task id(s) replacing
                 this one, stamped as its ``metadata.superseded_by``; a live child
                 named here defaults to ``keep``. On a task already ``cancelled``
