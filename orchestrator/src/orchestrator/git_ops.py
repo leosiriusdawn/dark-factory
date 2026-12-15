@@ -4891,7 +4891,7 @@ class GitOps:
         Returns:
             True when the lane is a registered worktree afterwards (safe to
             proceed with the normal reuse path); False when the caller must
-            drop the assignment and fall through to the create-once
+            fall through, keeping the assignment, to the create-once
             self-heal/reattach path.
 
         NOTE: cannot reconstruct a fully-deleted ``.git/worktrees/<name>``
@@ -4914,7 +4914,7 @@ class GitOps:
             return True
         logger.warning(
             'acquire_warm_lane: git worktree repair could not restore lane %s '
-            'for branch %s (rc=%d: %s) — dropping assignment, routing to '
+            'for branch %s (rc=%d: %s) — keeping assignment, routing to '
             'create-once reattach',
             lane, branch_name, rc, err.strip(),
         )
@@ -8688,6 +8688,11 @@ class GitOps:
             # nonzero exit, `_repair_orphaned_reuse_lane` already returned
             # True above and this demote never runs at all.
             _orphan_confirmed_unregistered = False
+            # Create-once's γ reattach test (below): a leftover task/<id>
+            # branch is resumed when it carries commits beyond main, and a
+            # lane demoted from this task's own REUSE resumes its own branch
+            # whenever that branch exists — never re-creating it with -b.
+            resumes_branch = self._orphan_has_commits
             # route=REUSE_REPAIR (W11 eta): distinguishes the repaired-in-
             # place route from plain REUSE below — set only when the lane
             # WAS unregistered and `_repair_orphaned_reuse_lane` restored its
@@ -8697,9 +8702,9 @@ class GitOps:
                 if await self._repair_orphaned_reuse_lane(lane, branch_name):
                     route = AcquireRoute.REUSE_REPAIR
                 else:
-                    self.warm_lane_pool.drop_assignment(branch_name)
                     reused = False
                     _orphan_confirmed_unregistered = True
+                    resumes_branch = self._branch_exists
             # else: not reused, already registered, or repair restored the
             # registration in place — proceed (possibly still reused) below.
 
@@ -8814,21 +8819,21 @@ class GitOps:
                 await self._clear_foreign_meta_root(lane)
 
                 # ── γ reattach guard (create-once site) ──────────────────────
-                # If the leftover task/<id> branch still carries commits beyond
-                # main, attach the worktree to it (no -b) rather than letting
-                # the -b create collide ('branch already exists').  Route through
-                # _reuse_warm_lane after seeding — the REUSE tail (commit-WIP →
-                # rebase_onto_main → re-provision), NOT the shared create tail
-                # (gitignore/scrub/merge-base below).  Matches the disk-backstop
-                # reuse path so orphan commits are rebased onto current main.
+                # When `resumes_branch` (chosen above) says task/<id> is to be
+                # resumed, attach the worktree to it (no -b) rather than letting
+                # the -b create collide ('branch already exists').  Route
+                # through _reuse_warm_lane after seeding — the REUSE tail
+                # (commit-WIP → rebase_onto_main → re-provision), NOT the
+                # shared create tail (gitignore/scrub/merge-base below).
                 #
-                # _orphan_has_commits wraps the rev-parse --verify existence gate
-                # + _branch_has_commits_beyond_main (fail-safe True on git error).
-                if await self._orphan_has_commits(full_branch):
+                # _orphan_has_commits wraps _branch_exists +
+                # _branch_has_commits_beyond_main (fail-safe True on git error).
+                if await resumes_branch(full_branch):
                     logger.info(
-                        'acquire_warm_lane: reattach (create-once site) — '
-                        'orphan %s has commits; attaching lane %s without -b',
-                        full_branch, lane,
+                        'acquire_warm_lane: reattach (create-once site) — %s '
+                        'survives (demoted from this task\'s own reuse: %s); '
+                        'attaching lane %s without -b',
+                        full_branch, _orphan_confirmed_unregistered, lane,
                     )
                     route = AcquireRoute.CREATE_ONCE_REATTACH
                     _co_add_rc, _, _co_err = await _run(
@@ -8845,8 +8850,8 @@ class GitOps:
                         # escalates blocked+L1) while leaving full_branch intact.
                         raise RuntimeError(
                             f'acquire_warm_lane: refusing to reset {full_branch!r} '
-                            f'— it carries commits beyond {self.config.main_branch} '
-                            f'and cannot be safely re-attached to lane {lane} '
+                            f'— it survives with this task\'s work and cannot be '
+                            f'safely re-attached to lane {lane} '
                             f'(git worktree add failed: {_co_err.strip()!r}). '
                             f'This would destroy work. Inspect the branch and, '
                             f'once any wanted work is preserved, remove the other '
@@ -10335,10 +10340,18 @@ class GitOps:
         tip = await self.resolve_branch_sha(full_branch)
         return tip if tip and await self.is_ancestor(tip, base_ref) else None
 
+    async def _branch_exists(self, full_branch: str) -> bool:
+        """Whether *full_branch* resolves (``git rev-parse --verify``)."""
+        rc, _, _ = await _run(
+            ['git', 'rev-parse', '--verify', '--quiet', full_branch],
+            cwd=self.project_root,
+        )
+        return rc == 0
+
     async def _orphan_has_commits(self, full_branch: str) -> bool:
         """Whether *full_branch* exists AND carries commits beyond main.
 
-        Combines an explicit ``git rev-parse --verify`` existence gate with
+        Combines the :meth:`_branch_exists` gate with
         :meth:`_branch_has_commits_beyond_main`.  The existence gate is required
         because ``_branch_has_commits_beyond_main`` fail-safe-returns ``True``
         for a nonexistent branch (its ``rev-list`` errors, rc != 0 → True);
@@ -10354,11 +10367,7 @@ class GitOps:
         path and both sites in :meth:`acquire_warm_lane` — to avoid
         duplicating the two-step existence-then-probe gate.
         """
-        rp_rc, _, _ = await _run(
-            ['git', 'rev-parse', '--verify', '--quiet', full_branch],
-            cwd=self.project_root,
-        )
-        if rp_rc != 0:
+        if not await self._branch_exists(full_branch):
             return False  # branch does not exist — take the fresh path
         return await self._branch_has_commits_beyond_main(full_branch)
 

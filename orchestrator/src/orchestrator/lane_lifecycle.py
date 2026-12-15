@@ -111,8 +111,9 @@ class AcquireRoute(Enum):
     #: git_ops.py ~3070-3122 — ``git worktree add -b`` + seed on a
     #: non-registered lane.
     CREATE_ONCE_FRESH = 'create_once_fresh'
-    #: git_ops.py ~3020-3068 — orphan ``task/<id>`` branch has commits beyond
-    #: main; ``git worktree add`` (no ``-b``) + seed, then the reuse tail.
+    #: ``GitOps._route_acquired_lane`` — a surviving ``task/<id>`` branch,
+    #: either with commits beyond main or this task's own after an orphan
+    #: demote; ``git worktree add`` (no ``-b``) + seed, then the reuse tail.
     CREATE_ONCE_REATTACH = 'create_once_reattach'
     #: git_ops.py ~3132-3161 — already-registered lane whose
     #: ``.task-meta/<lane>/metadata.json`` names this task (post-restart backstop).
