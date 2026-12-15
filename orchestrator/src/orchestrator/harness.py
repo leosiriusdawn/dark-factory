@@ -10672,9 +10672,12 @@ class Harness:
             # ── A later start of a task with a ledger record (task 12591) ────
             # Asked before the re-cut gate, so an automatic re-cut executes
             # there in this dispatch. See orchestrator/queued_work_later_start.py.
+            # Bound to ``report`` so the finally records the requeue and
+            # arms the requeue cooldown, as for every other REQUEUED report.
             later_start = await self._ask_later_start(assignment)
             if later_start is not None:
-                return later_start
+                report = later_start
+                return report
 
             # ── Re-cut ruling gate (task 3154) ───────────────────────────────
             # Runs before the session-resume guard so a pre-ruling plan or
