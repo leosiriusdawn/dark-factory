@@ -36,6 +36,7 @@ from shared.task_statuses import TaskStatus
 __all__ = [
     'CALLER_ACTIONS',
     'CALLER_REASON_KINDS',
+    'CANCEL_REASON_KEY',
     'CANCEL_CHILDREN_SKILL',
     'CHILD_CANCELLING_ACTIONS',
     'DECISION_TABLE',
@@ -747,6 +748,9 @@ class CancelReasonKind(StrEnum):
     LEGACY = 'legacy'
 
 
+CANCEL_REASON_KEY: Final = 'cancel_reason'
+"""The metadata key holding a CancelReasonRecord, and the wire parameter carrying a reason."""
+
 CALLER_REASON_KINDS: Final = frozenset(set(CancelReasonKind) - {CancelReasonKind.LEGACY})
 TARGETED_REASON_KINDS: Final = frozenset(
     {CancelReasonKind.FOLDED_INTO, CancelReasonKind.DUPLICATE_OF}
@@ -819,7 +823,7 @@ class CancelReasonRefusalCode(StrEnum):
         return _camel_case(self.value)
 
 
-_REASON_FIELD: Final = 'cancel_reason'
+_REASON_FIELD: Final = CANCEL_REASON_KEY
 _ACCEPTED_KINDS: Final = sorted(kind.value for kind in CALLER_REASON_KINDS)
 def _reason_shape() -> str:
     targeted = ' and '.join(f"'{kind.value}'" for kind in sorted(TARGETED_REASON_KINDS))

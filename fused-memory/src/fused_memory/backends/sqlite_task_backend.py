@@ -35,6 +35,7 @@ from shared.async_sqlite_base import (
     apply_wal_pragmas,
     connect_daemon,
 )
+from shared.cancel_dispositions import CANCEL_REASON_KEY
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
@@ -4935,7 +4936,9 @@ def _assert_passthrough_only_keys(
             raise refusal(task_id)
 
 
-_STATUS_CLEARABLE_KEYS: frozenset[str] = frozenset({'deferral'}) | GATE_EPISODE_STAMP_KEYS
+_STATUS_CLEARABLE_KEYS: frozenset[str] = (
+    frozenset({'deferral', CANCEL_REASON_KEY}) | GATE_EPISODE_STAMP_KEYS
+)
 
 
 def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:

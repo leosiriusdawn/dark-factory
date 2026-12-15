@@ -9958,6 +9958,7 @@ def create_mcp_server(
         children: dict | None = None,
         superseded_by: list[int] | None = None,
         co_cancelled: list[int] | None = None,
+        cancel_reason: dict | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Update task status. Triggers targeted reconciliation for
@@ -10090,6 +10091,14 @@ def create_mcp_server(
             co_cancelled: Cancel only, single id only: live children this same act
                 cancels separately; they need no disposition and are stamped
                 ``co_cancelled``.
+            cancel_reason: Cancel only: why, as ``{'kind': ..., 'target'?: <id>,
+                'note'?: str}`` (folded_into and duplicate_of need ``target``;
+                superseded_by needs this call's ``superseded_by``). A batch applies it
+                to every id. Refusals: ``cancel_reason_required`` (none sent while
+                required), ``cancel_reason_invalid`` (with ``reason_code``, ``field``,
+                ``value``); both carry ``accepted_kinds``. The stored record is echoed
+                as ``cancel_reason``; no echo means none was written.
+                docs/task-authoring.md §9.
         """
         agent_id, _ = _resolve_identity(agent_id, None, ctx)
         if err := _reject_if_ticket_id('id', id):
@@ -10132,6 +10141,7 @@ def create_mcp_server(
             release_holder=release_holder,
             **_maybe_kwargs(
                 None, children=children, superseded_by=superseded_by, co_cancelled=co_cancelled,
+                cancel_reason=cancel_reason,
             ),
             **claimant_kwargs,
         )
@@ -11316,6 +11326,7 @@ def create_mcp_server(
         task_ids: str,
         target_status: str = 'pending',
         deferral: dict | None = None,
+        cancel_reason: dict | None = None,
         agent_id: str | None = None,
         manifest_root: str | None = None,
         ctx: Context | None = None,
@@ -11344,6 +11355,10 @@ def create_mcp_server(
                 hold, in the ``set_task_status`` ``deferral`` shape. Each id is
                 re-stamped with it (its ``deferred_at`` is kept) and the record
                 is echoed per id as ``deferral``.
+            cancel_reason: With ``target_status='cancelled'``: why, in the
+                ``set_task_status`` ``cancel_reason`` shape, applied to every id and
+                echoed per id. Refusals: ``cancel_reason_required``,
+                ``cancel_reason_invalid``. docs/task-authoring.md §9.
             agent_id: Which agent is committing (optional, auto-derived from
                 MCP context); a re-stamp records it as ``stamped_by``.
             manifest_root: Absolute path of a git worktree of
@@ -11514,6 +11529,7 @@ def create_mcp_server(
             project_root=project_root,
             agent_id=agent_id,
             deferral=deferral,
+            cancel_reason=cancel_reason,
             scope=StatusWriteScope.COMMIT_PLANNING,
         )
         if target_status == 'pending':

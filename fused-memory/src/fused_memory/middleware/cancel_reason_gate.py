@@ -13,14 +13,18 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from shared.cancel_dispositions import (
+    CANCEL_REASON_KEY,
+    CancelDispositionEntryVariant,
     CancelReason,
     CancelReasonInvalid,
     CancelReasonInvalidReason,
     CancelReasonRecord,
     cancel_reason_required_error,
     parse_cancel_reason,
+    reason_for_disposition,
     stamp_reason,
 )
+from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
@@ -28,7 +32,7 @@ from fused_memory.backends.task_backend_errors import TaskNotFoundError
 if TYPE_CHECKING:
     from fused_memory.config.schema import FusedMemoryConfig
 
-REASON_KEY: Final = 'cancel_reason'
+REASON_KEY: Final = CANCEL_REASON_KEY
 
 
 @dataclass(frozen=True)
@@ -82,15 +86,18 @@ async def corroborate(
     status: str,
     superseded_by: Sequence[int] | None,
     read_task: Callable[[str], Awaitable[object]],
+    cause: CancelDispositionEntryVariant | None = None,
 ) -> CancelReason | None | ReasonRefusal:
     """The row-independent checks, run once per call before the write lock.
 
     *task_id* is the caller's raw id argument (a CSV for a batch, whose every id the target
     may not be); *read_task* reads the target row and raises TaskNotFoundError when it does
-    not exist. None means the call carries no reason.
+    not exist. *cause* is the fold or moot entry the cancel-with-children executor stamps on
+    a child it cancels; with no reason supplied, the child's reason is derived from it.
+    None means the call carries no reason.
     """
     if raw is None:
-        return None
+        return None if cause is None else reason_for_disposition(cause)
     try:
         if status != TaskStatus.CANCELLED:
             raise CancelReasonInvalid(CancelReasonInvalidReason.STATUS_NOT_CANCELLED, 'status', status)
@@ -116,3 +123,11 @@ def plan_stamp(
     if reason is None:
         return required_refusal(task_id) if enforce else None
     return stamp_reason(reason, stamped_at=now, stamped_by=agent_id)
+
+
+def exit_clear_keys(*, old_status: str, new_status: str, stored_metadata: object) -> frozenset[str]:
+    """The reason a row leaving cancelled carries, cleared in the same status write."""
+    leaves_cancelled = old_status == TaskStatus.CANCELLED and new_status != TaskStatus.CANCELLED
+    if leaves_cancelled and REASON_KEY in (coerce_task_metadata(stored_metadata) or {}):
+        return frozenset({REASON_KEY})
+    return frozenset()

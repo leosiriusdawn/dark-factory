@@ -1644,6 +1644,7 @@ class TaskInterceptor:
             status=status,
             superseded_by=superseded_by,
             read_task=lambda target_id: tm.get_task(target_id, project_root, tag),
+            cause=_cancel_cause,
         )
         if isinstance(reason, cancel_reason_gate.ReasonRefusal):
             return await self._journal_cancel_reason_refusal(
@@ -1775,6 +1776,7 @@ class TaskInterceptor:
             await self._idempotency_record(client_op_id, 'set_task_status', result)
             return result
         request = parse_cancel_request(
+            needs_reason=cancelling and reason_missing and self._cancel_reason_enforce(),
             task_id=task_id,
             status=status,
             project_root=project_root,
@@ -2428,6 +2430,11 @@ class TaskInterceptor:
                         audit_fields=audit_fields,
                         clear_keys=deferral_write.clear_keys
                         | gate_stamp_lifecycle.terminal_crossing_clear_keys(
+                            old_status=old_status,
+                            new_status=status,
+                            stored_metadata=stored_metadata,
+                        )
+                        | cancel_reason_gate.exit_clear_keys(
                             old_status=old_status,
                             new_status=status,
                             stored_metadata=stored_metadata,

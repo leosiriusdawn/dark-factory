@@ -34,7 +34,11 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
-from shared.cancel_dispositions import CancelDispositionEntry, CancelReasonRecord
+from shared.cancel_dispositions import (
+    CANCEL_REASON_KEY,
+    CancelDispositionEntry,
+    CancelReasonRecord,
+)
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.early_start_mark import EARLY_START_METADATA_KEY, EarlyStartMark
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
@@ -1259,7 +1263,7 @@ register_metadata_submodel('deferral', DeferralRecord, cardinality='dict')
 register_metadata_submodel('cancel_dispositions', CancelDispositionEntry, cardinality='list')
 
 # cancel_reason: plans/cancel-with-children-prd.md, the task-8264 amendment.
-register_metadata_submodel('cancel_reason', CancelReasonRecord, cardinality='dict')
+register_metadata_submodel(CANCEL_REASON_KEY, CancelReasonRecord, cardinality='dict')
 
 # strand_converted: shared/src/shared/strand_conversion.py.
 register_metadata_submodel(STRAND_CONVERTED_METADATA_KEY, StrandConverted, cardinality='dict')
@@ -1800,7 +1804,7 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # (plans/cancel-with-children-prd.md, task-8264 amendment). Writers: the
         # status write and scripts/migrate_cancel_reasons.py, which also skips a row
         # already carrying one.
-        'cancel_reason',
+        CANCEL_REASON_KEY,
         # shared/src/shared/filing_origin.py: the follow-up parent edge reads it.
         FILED_FROM_PROJECT_KEY,
         # TaskWorkflow._note_unfiled_suggestions writes it additively (task 8031); shape: orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion.
