@@ -172,6 +172,7 @@ __all__ = [
     "VerifyRunner",
     "LocalRunner",
     "RemoteRunner",
+    "SshHealthProbe",
     "RemoteVerifySubcommand",
     "REMOTE_VERIFY_PROCESS_PATTERN",
     "remote_verify_process_pattern",
@@ -1163,6 +1164,18 @@ _SSH_BASE_OPTS = [
     '-o', f'ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}',
 ]
 
+
+@dataclass(frozen=True)
+class SshHealthProbe:
+    """The ``ssh <opts> <target> true`` reachability probe a RemoteRunner's health() runs."""
+
+    ssh_target: str
+
+    @property
+    def argv(self) -> tuple[str, ...]:
+        return ('ssh', *_SSH_BASE_OPTS, self.ssh_target, 'true')
+
+
 # Linux MAX_ARG_STRLEN less its NUL: the remote shell is handed the whole verify
 # command as one -c argument, so a shipped cache view is trimmed to fit it (task 9123).
 _MAX_REMOTE_COMMAND_BYTES = 131_072 - 1
@@ -1755,8 +1768,13 @@ class RemoteRunner:
         """The remote watchdog window every verify on this runner sends; None sends none."""
         return self._watchdog_heartbeat_timeout_secs
 
+    @property
+    def health_probe(self) -> SshHealthProbe:
+        """The reachability probe :meth:`health` runs against this runner's ssh host."""
+        return SshHealthProbe(self._ssh_host)
+
     async def health(self) -> bool:
-        """Best-effort health probe: ``ssh <host> true``.
+        """Best-effort health probe: runs :attr:`health_probe`'s argv.
 
         Returns True when rc == 0, False otherwise.  Never raises.
         BatchMode=yes prevents interactive password prompts; ConnectTimeout=10
@@ -1764,9 +1782,7 @@ class RemoteRunner:
         ServerAlive keepalive options (task 2362) bound a mid-session stall too.
         """
         try:
-            rc, _, _ = await self._run(
-                ['ssh', *_SSH_BASE_OPTS, self._ssh_host, 'true']
-            )
+            rc, _, _ = await self._run(list(self.health_probe.argv))
             return rc == 0
         except Exception:
             return False
