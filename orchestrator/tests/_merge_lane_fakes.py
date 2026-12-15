@@ -281,6 +281,7 @@ class ScopedVerifyCall:
     task_id: str | None
     worktree: Path
     module_configs: tuple[Any, ...]
+    task_files: tuple[str, ...] | None = None
 
 
 def passes(summary: str = 'fake verify passed') -> VerifyScript:
@@ -442,6 +443,7 @@ class FakeVerifier:
         task_id = options.get('task_id')
         self.verify_calls.append(ScopedVerifyCall(
             task_id=task_id, worktree=worktree, module_configs=tuple(module_configs),
+            task_files=tuple(task_files) if task_files is not None else None,
         ))
         self._note_entry(task_id)
         script = self.next_script(task_id)

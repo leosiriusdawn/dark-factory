@@ -4615,6 +4615,17 @@ def _apply_cargo_scope(
     )
 
 
+def _global_mode_line(task_files: list[str] | None) -> str:
+    """The global tail's mode line: it names the task files known but left unscoped."""
+    if not task_files:
+        return 'Verification mode: global (no scope info)'
+    noun = 'task file' if len(task_files) == 1 else 'task files'
+    return (
+        f'Verification mode: global ({len(task_files)} {noun} known; no module config, '
+        'Python fallback or cargo rewrite scopes them)'
+    )
+
+
 def _trivial_pass(reason: str) -> 'VerifyResult':
     """Build a VerifyResult that represents 'verify trivially passed'.
 
@@ -11821,7 +11832,7 @@ async def _run_scoped_verification_body(
             )
             return _merge_no_evidence_fail('empty_command_set')
 
-        logger.info('Verification mode: global (no scope info)')
+        logger.info(_global_mode_line(task_files))
         return await _execute(None, [None], _verify_alone)
     finally:
         _maybe_prune_archive(archive_root)
