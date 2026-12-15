@@ -336,6 +336,8 @@ def _public_group_arg_methods() -> set[str]:
 #
 # `foreign_hold` (task 13035) joined because it names the group's host-wide
 # hold; its row pins the refusal before any bind.
+#
+# `identity_holder` (task 13036) joined because it names the holder of that hold.
 _ALL_GROUP_ARG_SWEEP_CASES = [
     ('get_episode_by_uuid', ('ep1',), {'group_id': _PATH_SHAPED}),
     ('remove_episode', ('ep1',), {'group_id': _PATH_SHAPED}),
@@ -393,6 +395,7 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ('identity_lock', (), {'group_id': _PATH_SHAPED, 'timeout': None}),
     ('identity_lock_held', (), {'group_id': _PATH_SHAPED}),
     ('foreign_hold', (), {'group_id': _PATH_SHAPED}),
+    ('identity_holder', (), {'group_id': _PATH_SHAPED}),  # task 13036
 ]
 
 
