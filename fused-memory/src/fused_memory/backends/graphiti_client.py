@@ -1757,7 +1757,7 @@ class GraphitiBackend:
         graph does not (see :meth:`_ensure_indices`).
 
         The WHOLE sweep shares one provisioning budget, so a hung FalkorDB
-        delays ``initialize()`` by at most that budget rather than by one budget
+        delays :meth:`run_startup_maintenance` by at most that budget rather than by one budget
         per registered graph.  Graphs the sweep did not reach stay uncached and
         are provisioned by their first write.
         """
@@ -1773,6 +1773,24 @@ class GraphitiBackend:
                 self._index_provision_timeout,
             )
 
+    async def run_startup_maintenance(self) -> None:
+        """The server's graph startup maintenance, its only caller being server/main.py::run_server."""
+        self._require_driver()
+
+        # Provision the registered project graphs that already exist (PRD D6).
+        try:
+            await self.provision_registered_graphs()
+        except Exception:
+            logger.warning('Could not enumerate existing graphs for index setup', exc_info=True)
+
+        # Startup identity-integrity sweep (task 2210, W6-ε): dup-NODE alarm +
+        # one-shot dup-uuid-EDGE repair, per graph. A scan failure must never
+        # break server startup — this is a safety net, not a startup gate.
+        try:
+            await self._run_startup_identity_scan()
+        except Exception:
+            logger.warning('Startup identity-integrity scan failed', exc_info=True)
+
     async def _provision_existing_registered_graphs(self) -> None:
         for graph_name in await self._existing_registered_graphs():
             await self._ensure_indices(graph_name)
@@ -1784,19 +1802,15 @@ class GraphitiBackend:
     async def initialize(
         self,
         *,
-        skip_maintenance: bool = False,
         llm_client: LLMClient | None = None,
         embedder: EmbedderClient | None = None,
     ) -> None:
-        """Create FalkorDriver + Graphiti client from unified config.
+        """Create FalkorDriver + Graphiti client from unified config; write nothing to the graph.
 
-        skip_maintenance: when True, skip both startup maintenance blocks
-        (the registered-graph index provisioning sweep and the W6-ε startup
-        identity scan, which REPAIRS dup-uuid edges — a write). Default False
-        preserves current behavior. Intended for lean, read-only callers (e.g.
-        the ζ migrate_cross_graph_leak.py dry-run/census) that need a
-        driver/client-wired backend without mutating on init or contending
-        with a running service's maintenance sweep.
+        Graph startup maintenance (the index provisioning sweep and the
+        startup identity scan, whose dup-uuid edge repair writes) is
+        :meth:`run_startup_maintenance`, which only the server calls
+        (plans/fm-cross-process-identity-exclusion-prd.md ε).
 
         llm_client, embedder: when given, used instead of
         ``build_llm_client(cfg)`` and ``build_embedder(cfg)`` respectively, so a
@@ -1867,22 +1881,6 @@ class GraphitiBackend:
         )
 
         warn_on_shortfalls(await self.read_server_settings())
-
-        # Provision the registered project graphs that already exist (PRD D6).
-        if not skip_maintenance:
-            try:
-                await self.provision_registered_graphs()
-            except Exception:
-                logger.warning('Could not enumerate existing graphs for index setup', exc_info=True)
-
-        # Startup identity-integrity sweep (task 2210, W6-ε): dup-NODE alarm +
-        # one-shot dup-uuid-EDGE repair, per graph. A scan failure must never
-        # break backend startup — this is a safety net, not a startup gate.
-        if not skip_maintenance:
-            try:
-                await self._run_startup_identity_scan()
-            except Exception:
-                logger.warning('Startup identity-integrity scan failed', exc_info=True)
 
         endpoint = FalkorEndpoint.from_uri(falkor_cfg.uri)
         logger.info(f'GraphitiBackend initialized (FalkorDB {endpoint.host}:{endpoint.port})')
@@ -4137,16 +4135,15 @@ class GraphitiBackend:
         dup-uuid-EDGE repair (_repair_duplicate_edge_uuids). The scope rule's
         home is docs/prds/falkordb-index-provisioning.md D5. Each graph is
         processed best-effort: a failure on one graph is caught and logged,
-        never aborting the sweep over the rest — mirrors the initialize()
-        index-setup loop idiom (graphiti_client.py:378-385, try/except
-        Exception: logger.warning).
+        never aborting the sweep over the rest — the same try/except
+        Exception: logger.warning idiom as run_startup_maintenance().
 
-        Called from initialize() (itself wrapped in a try/except there) so a
-        total scan failure never breaks backend startup — this sweep is a
-        safety net, not a startup gate.
+        Called from run_startup_maintenance() (itself wrapped in a try/except
+        there) so a total scan failure never breaks server startup — this
+        sweep is a safety net, not a startup gate.
 
-        This runs synchronously on the initialize() critical path on every
-        boot (not just once), scanning every RELATES_TO edge and every
+        This runs synchronously on the server's startup critical path on
+        every boot (not just once), scanning every RELATES_TO edge and every
         Entity node grouping in every project graph — see the performance
         note on _repair_duplicate_edge_uuids. The aggregate elapsed_ms below,
         plus each sub-method's per-graph DEBUG timing log, make that cost

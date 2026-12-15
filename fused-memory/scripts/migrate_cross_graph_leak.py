@@ -933,19 +933,17 @@ async def open_graphiti(args: Any, config: Any) -> AsyncIterator[GraphitiBackend
     """Open the GraphitiBackend run() drives, branching on args.apply, and close it on exit.
 
     Dry-run (``args.apply`` False): the census/classify path only ever
-    READS (``list_graphs``, ``ro_query``) -- it never needs a full
-    ``MemoryService``, whose ``initialize()`` unconditionally runs the
-    W6-ε startup identity scan (a dup-uuid-edge REPAIR, i.e. a write) and
-    builds indices. Open a lean ``GraphitiBackend`` directly with
-    ``skip_maintenance=True`` so the default
-    ``python migrate_cross_graph_leak.py > manifest.json`` invocation no
-    longer mutates on startup or contends with a running service's own
-    maintenance sweep. The backend is yielded, and closed when the block
+    READS (``list_graphs``, ``ro_query``), so it needs no ``MemoryService``
+    and opens a lean ``GraphitiBackend`` directly. No ``initialize()``
+    writes the graph (graph startup maintenance is the server's, PRD ε of
+    plans/fm-cross-process-identity-exclusion-prd.md), so the default
+    ``python migrate_cross_graph_leak.py > manifest.json`` invocation never
+    mutates on startup. The backend is yielded, and closed when the block
     exits, and after a failed ``initialize`` too.
 
     Apply (``args.apply`` True): ``--apply`` legitimately mutates, so the
-    full ``MemoryService`` is opened, unskipped, by ``maintenance_stores``,
-    which also closes it; the graph backend it was built over is yielded.
+    full ``MemoryService`` is opened by ``maintenance_stores``, which also
+    closes it; the graph backend it was built over is yielded.
     """
     from fused_memory.backends.graphiti_client import GraphitiBackend
     from fused_memory.maintenance._utils import maintenance_stores
@@ -953,7 +951,7 @@ async def open_graphiti(args: Any, config: Any) -> AsyncIterator[GraphitiBackend
     if not args.apply:
         backend = GraphitiBackend(config)
         try:
-            await backend.initialize(skip_maintenance=True)
+            await backend.initialize()
             yield backend
         finally:
             await backend.close()

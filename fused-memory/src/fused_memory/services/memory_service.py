@@ -433,13 +433,13 @@ class MemoryService:
     async def initialize_for_reads(self) -> None:
         """Open only what search, count_memories_by_metadata and get_memories_by_metadata need.
 
-        Runs no Graphiti startup maintenance, starts no durable write queue and
-        opens the planned and declared link registries read-only, unless one is
-        already wired, which it keeps as initialize() does; a registry whose file
-        is absent stays None. It does NOT make the service
-        write-proof: mem0 writes would still reach Qdrant.
+        Opens no durable write queue store and opens the planned and declared
+        link registries read-only, unless one is already wired, which it keeps
+        as initialize() does; a registry whose file is absent stays None. Like
+        initialize(), it writes nothing to the graph. It does NOT make the
+        service write-proof: mem0 writes would still reach Qdrant.
         """
-        await self._graphiti.initialize(skip_maintenance=True)
+        await self._graphiti.initialize()
 
         if self.planned_episode_registry is None:
             self.planned_episode_registry = await self._open_planned_registry_read_only()
@@ -447,6 +447,11 @@ class MemoryService:
             self.declared_link_registry = await self._open_declared_link_registry_read_only()
 
         logger.info('MemoryService initialized for reads')
+
+    async def run_startup_maintenance(self) -> None:
+        """Run the graph's startup maintenance; the server's alone, called by run_server right after initialize(), so maintenance_service never runs it."""
+        await self._graphiti.run_startup_maintenance()
+        logger.info('MemoryService startup maintenance ran')
 
     async def start(self) -> None:
         """Start the durable queue's workers once wiring is done; a second call is a no-op."""

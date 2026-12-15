@@ -55,10 +55,14 @@ async def _seed_planned_registry(data_dir: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_graph_maintenance_is_skipped(svc):
+async def test_no_graph_maintenance_runs(svc):
+    graphiti = injected_backends(svc).graphiti
+    graphiti.run_startup_maintenance = AsyncMock()
+
     await svc.initialize_for_reads()
 
-    injected_backends(svc).graphiti.initialize.assert_awaited_once_with(skip_maintenance=True)
+    graphiti.initialize.assert_awaited_once_with()
+    graphiti.run_startup_maintenance.assert_not_awaited()
 
 
 @pytest.mark.asyncio
