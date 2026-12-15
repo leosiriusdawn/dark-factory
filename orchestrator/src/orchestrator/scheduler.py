@@ -144,6 +144,7 @@ from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.hold_history import HoldHistory
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.lock_table import (
+    Edge,
     ModuleLockTable,
     UncontestedAcquisition,
     one_holder_per_key,
@@ -1171,6 +1172,8 @@ class TaskAssignment:
     modules: list[str]
     restored_hold: RestoredHold | None = None
     """The restored hold this dispatch took over, as its claim left it (the keys from before the claim in ``under_claim``); None when it took over none. A put-back hands it to :meth:`Scheduler.put_back`."""
+    built_on: tuple[Edge, ...] = ()
+    """The edges the claim recorded for this start (plans/start-on-queued-work-prd.md 5.3); empty for an ordinary start."""
 
 
 @dataclass(frozen=True)
@@ -8213,6 +8216,7 @@ class Scheduler:
         await self._write_snapshot_best_effort()
         return TickOutcome(TaskAssignment(
             task_id=task_id, task=winner.task, modules=modules, restored_hold=winner.restored_hold,
+            built_on=self.lock_table.built_on_of(task_id),
         ))
 
     def _note_anchor_coverage(self, task_ids: list[str], readings: list[AnchorReading]) -> bool:
