@@ -264,16 +264,6 @@ def _load_defaults() -> dict[str, Any]:
         return load_yaml_file(p)
 
 
-def package_defaults_config() -> 'OrchestratorConfig':
-    """An OrchestratorConfig from the package defaults.yaml alone.
-
-    Hermetic: no project file, no ``ORCH_`` environment and no ``${VAR}``
-    expansion. A defaults.yaml value that names an environment variable takes
-    its field default instead.
-    """
-    return OrchestratorConfig.model_validate(_without_env_placeholders(_load_defaults()))
-
-
 def _without_env_placeholders(block: dict[str, Any]) -> dict[str, Any]:
     return {
         key: _without_env_placeholders(value) if isinstance(value, dict) else value
@@ -7479,6 +7469,31 @@ class OrchestratorConfig(BaseSettings):
         config_path = Path(os.environ.get('ORCH_CONFIG_PATH', '') or 'config.yaml')
         yaml_settings = YamlSettingsSource(settings_cls, config_path)
         return (init_settings, env_settings, yaml_settings, dotenv_settings)
+
+
+class _PackageDefaultsOnlyConfig(OrchestratorConfig):
+    """An OrchestratorConfig that reads its init arguments and nothing else."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
+
+
+def package_defaults_config() -> OrchestratorConfig:
+    """An OrchestratorConfig from the package defaults.yaml alone.
+
+    Hermetic: no project file, no ``ORCH_`` environment and no ``${VAR}``
+    expansion. A defaults.yaml value that names an environment variable takes
+    its field default instead.
+    """
+    return _PackageDefaultsOnlyConfig(**_without_env_placeholders(_load_defaults()))
 
 
 # ---------------------------------------------------------------------------
