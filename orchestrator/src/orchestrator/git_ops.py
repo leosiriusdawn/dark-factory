@@ -8442,62 +8442,14 @@ class GitOps:
         # in-memory slot, so GitOps must supply the branch (and title) up front.
         full_branch = f'{self.config.branch_prefix}{branch_name}'
 
+        # Task 4930: a fresh allocation never re-draws a lane this acquire
+        # already stole-and-failed on (_abort_lane_acquisition released it back
+        # to FREE), and still sees past it to any other FREE lane, so a lane a
+        # concurrent task freed mid-attempt beats evicting a live victim.
         acq = await self.warm_lane_pool.acquire_for(
-            branch_name, title=expected_title, branch=full_branch,
+            branch_name, exclude=steal_excluded,
+            title=expected_title, branch=full_branch,
         )
-        # Task 4930: veto a lane this acquire already stole-and-failed on.
-        # Counterpart to _try_reclaim_lane_for(exclude=...) and the half that
-        # makes the steal-path retry non-trivial: the failed attempt unwound
-        # through _abort_lane_acquisition, whose final pool.release(lane)
-        # returned the hostile lane to FREE — where it is the LOWEST-INDEX FREE
-        # lane and therefore exactly what acquire_for just handed back. Only a
-        # FRESH allocation is vetoed: a `reused` hit means the branch is already
-        # mapped to that lane, which is a live-requeue, not this retry loop
-        # re-picking it.
-        #
-        # The veto PROBES rather than giving up on free capacity. acquire_for
-        # only ever returns the lowest-index FREE lane, so a healthy lane that a
-        # concurrent task released during the previous (multi-second)
-        # provisioning attempt is invisible behind the excluded one. Vetoing
-        # straight to the steal path would then evict a live non-dispatched
-        # victim — or, with no eligible victim left, return STEAL_FAILED and
-        # burn the task's requeue cap — while a usable FREE lane sat idle.
-        # So each declined lane is HELD (kept ASSIGNED, with only its branch key
-        # dropped, so the next acquire_for is a fresh allocation that must look
-        # PAST it rather than taking the reuse fast path) until acquire_for
-        # either yields a non-excluded lane or reports exhaustion; the held
-        # lanes are then handed straight back. Bounded by |steal_excluded| + 1
-        # iterations (< _WARM_LANE_STEAL_MAX_ATTEMPTS), each consuming one FREE
-        # lane, so it always terminates. The pool itself stays a pure FREE/
-        # ASSIGNED state machine with no notion of per-acquire retry history —
-        # exclusion remains entirely in git_ops (design decision 3); an
-        # `exclude=` parameter on acquire_for would do this atomically and is
-        # the cleaner long-term shape, but lives in warm_lane_pool.py.
-        if acq is not None and not acq[1] and acq[0] in steal_excluded:
-            held: list[Path] = []
-            try:
-                while acq is not None and not acq[1] and acq[0] in steal_excluded:
-                    logger.info(
-                        'acquire_warm_lane: steal-retry — declining re-handed '
-                        'lane %s for %r (already failed this acquire); probing '
-                        'for another FREE lane',
-                        acq[0], branch_name,
-                    )
-                    held.append(acq[0])
-                    self.warm_lane_pool.drop_assignment(branch_name)
-                    acq = await self.warm_lane_pool.acquire_for(
-                        branch_name, title=expected_title, branch=full_branch,
-                    )
-            finally:
-                # Always give the held lanes back — they were only ever held to
-                # see past them, never used. Released AFTER the probe so the
-                # loop cannot be re-handed one it just declined. release() also
-                # drops every _assignments entry pointing at the lane, and the
-                # lane finally chosen is never among the held ones (a held lane
-                # is ASSIGNED and acquire_for only allocates a FREE one), so the
-                # winning branch → lane mapping survives intact.
-                for held_lane in held:
-                    await self.warm_lane_pool.release(held_lane)
         if acq is None:
             # Pool exhausted — try to reclaim a non-dispatched non-terminal lane
             # before falling back to EXHAUSTED (task 1933 safety valve).

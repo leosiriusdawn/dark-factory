@@ -353,10 +353,14 @@ class WarmLanePool:
         self,
         branch_name: str,
         *,
+        exclude: Collection[Path] = (),
         title: str | None = None,
         branch: str | None = None,
     ) -> tuple[Path, bool] | None:
         """Acquire a lane for *branch_name*, reusing the existing one if mapped.
+
+        *exclude* vetoes only a fresh allocation: a mapped *branch_name* is
+        reused even when its lane is excluded.
 
         Returns:
             ``(lane_path, reused)`` where *reused* is True when the pool
@@ -386,17 +390,12 @@ class WarmLanePool:
             # Reuse: if this branch is already mapped, return the same lane.
             if branch_name in self._assignments:
                 return self._assignments[branch_name], True
-            # Fresh: find the first FREE lane.
-            fresh_lane: Path | None = None
-            for lane, state in self._lanes.items():
-                if state == LaneState.FREE:
-                    self._lanes[lane] = LaneState.ASSIGNED
-                    self._assignments[branch_name] = lane
-                    fresh_lane = lane
-                    break
+            fresh_lane = self._first_free(frozenset(exclude))
             if fresh_lane is None:
                 # Exhausted
                 return None
+            self._lanes[fresh_lane] = LaneState.ASSIGNED
+            self._assignments[branch_name] = fresh_lane
         # Durable write-through for the FRESH allocation, outside the lock.
         self._note_assigned_durable(branch_name, fresh_lane, title=title, branch=branch)
         return fresh_lane, False
@@ -667,16 +666,6 @@ class WarmLanePool:
         self._assignments[task_id] = lane
         self._note_assigned_durable(task_id, lane, title=title, branch=branch)
 
-    def drop_assignment(self, branch_name: str) -> None:
-        """Remove the *branch_name* assignment without changing lane state.
-
-        Used when an identity guard rejects a reuse candidate: the lane stays
-        ASSIGNED (the caller resets it in-place), but the stale assignment is
-        cleared so the pool no longer considers this branch mapped to the lane.
-        Idempotent: silently ignored if *branch_name* has no assignment.
-        """
-        self._assignments.pop(branch_name, None)
-
     def restore_assignment(self, task_id: str, lane: Path) -> None:
         """Restore *task_id* → *lane* and mark the lane ASSIGNED.
 
@@ -688,7 +677,7 @@ class WarmLanePool:
         the lane before the original task is re-dispatched.
 
         Synchronous with no ``await``, so no lock is needed (mirrors
-        ``note_assignment``/``drop_assignment``); besides crash recovery it is
+        ``note_assignment``); besides crash recovery it is
         also called at runtime by the lane-checkout reconciler and by
         acquire-time branch settlement.
 
