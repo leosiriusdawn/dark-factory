@@ -178,9 +178,12 @@ def test_a_naive_bound_is_refused_naming_it(bound):
     naive = datetime(2026, 3, 1, 12, 0)
 
     with pytest.raises(ValueError) as excinfo:
-        events_of_types([_STARTED], **{bound: naive})
+        if bound == "since":
+            events_of_types([_STARTED], since=naive)
+        else:
+            events_of_types([_STARTED], until=naive)
 
-    assert str(naive) in str(excinfo.value) or repr(naive) in str(excinfo.value)
+    assert repr(naive) in str(excinfo.value)
 
 
 @pytest.mark.parametrize("limit", [0, -1])
