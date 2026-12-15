@@ -11,6 +11,7 @@ gives.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
@@ -36,6 +37,7 @@ from orchestrator.evals.shadow_judge_records import (
     save_judgement,
     swap_sampled,
 )
+from orchestrator.evals.shadow_judge_report import JUDGING_TITLE
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_scoring import CellVerdict
 
@@ -46,6 +48,7 @@ __all__ = [
     'candidate_line',
     'control_line',
     'default_fixture',
+    'judging_rows',
     'seat',
     'seed_judged_arm',
     'seed_judged_task',
@@ -180,3 +183,18 @@ def write_judgement(
     )
     save_judgement(record, candidate_cell.result_path)
     return record
+
+
+def judging_rows(text: str) -> dict[str, dict[str, str]]:
+    """The judging section's side-by-side table in *text*, each row keyed by its header, by candidate."""
+    lines = text.splitlines()
+    title = lines.index(JUDGING_TITLE)
+    start = next(index for index in range(title, len(lines)) if lines[index].startswith('candidate'))
+    header = re.split(r'\s{2,}', lines[start].strip())
+    rows = {}
+    for line in lines[start + 2:]:
+        if not line.strip():
+            break
+        cells = re.split(r'\s{2,}', line.strip())
+        rows[cells[0]] = dict(zip(header, cells, strict=True))
+    return rows

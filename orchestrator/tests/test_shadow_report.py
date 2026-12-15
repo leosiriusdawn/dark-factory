@@ -7,13 +7,12 @@ and real production invocations, all seeded through ``_shadow_report_seed``.
 from __future__ import annotations
 
 import json
-import re
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from _shadow_judge_seed import seat, seed_judged_task, write_judgement
+from _shadow_judge_seed import judging_rows, seat, seed_judged_task, write_judgement
 from _shadow_report_seed import (
     ALL_SETTLED_COLUMNS,
     ALL_SETTLED_TITLE,
@@ -965,20 +964,6 @@ def _judged_store(project: SeededProject) -> list[PairJudgement]:
     return _judge(_seed_judgeable(project))
 
 
-def _judging_rows(text: str) -> dict[str, dict[str, str]]:
-    lines = text.splitlines()
-    title = lines.index(JUDGING_TITLE)
-    start = next(index for index in range(title, len(lines)) if lines[index].startswith('candidate'))
-    header = re.split(r'\s{2,}', lines[start].strip())
-    rows = {}
-    for line in lines[start + 2:]:
-        if not line.strip():
-            break
-        cells = re.split(r'\s{2,}', line.strip())
-        rows[cells[0]] = dict(zip(header, cells, strict=True))
-    return rows
-
-
 @pytest.mark.asyncio
 async def test_the_implementer_report_prints_each_candidates_judge_tallies_and_agreement(project):
     seeded = _seed_judgeable(project)
@@ -988,7 +973,7 @@ async def test_the_implementer_report_prints_each_candidates_judge_tallies_and_a
     text = render_text(await _report(project))
 
     assert JUDGING_TITLE in text
-    rows = _judging_rows(text)
+    rows = judging_rows(text)
     assert (rows[CANDIDATE]['opus W/L/T/U'], rows[CANDIDATE]['sol W/L/T/U']) == ('3/0/0/0', '0/0/3/0')
     assert rows[CANDIDATE]['agree'] == '0/3 (0%)'
     assert (rows[OTHER_CANDIDATE]['opus W/L/T/U'], rows[OTHER_CANDIDATE]['sol W/L/T/U']) == ('0/3/0/0', '0/3/0/0')
