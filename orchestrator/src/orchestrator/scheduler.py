@@ -2325,6 +2325,10 @@ class Scheduler:
         """The register of task attempts the lock table's count reads (plans/start-on-queued-work-prd.md 5.2)."""
         return self._attempts
 
+    def built_on_of(self, task_id: str) -> tuple[Edge, ...]:
+        """The lock table's edges of *task_id*'s live attempt (``ModuleLockTable.built_on_of``); the settle's read of them. A READ."""
+        return self.lock_table.built_on_of(task_id)
+
     def _depends_on(self, dependent: str, dependency: str) -> bool:
         """Whether *dependent* depends on *dependency* through unfinished dependencies, as of the last pass's task records."""
         return self._unfinished_deps.depends_on(dependent, dependency)

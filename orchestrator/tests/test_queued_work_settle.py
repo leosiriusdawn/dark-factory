@@ -26,7 +26,6 @@ from _queued_work_settle_rig import (
 
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import StackBaseLedger
-from orchestrator.config import EarlyStartConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
 from orchestrator.lock_table import EdgeKind
@@ -314,18 +313,27 @@ class Settling:
             await self.task
 
 
-async def _until(condition: Callable[[], bool], *, turns: int = 2000) -> None:
-    for _ in range(turns):
-        if condition():
-            return
-        await asyncio.sleep(0)
-    raise AssertionError('the settle never reached the expected point')
+async def _until(condition: Callable[[], bool], *, within_secs: float = 120.0) -> None:
+    """Real time, not loop turns: each round of the settle runs real git subprocesses."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + within_secs
+    while not condition():
+        if loop.time() > deadline:
+            raise AssertionError('the settle never reached the expected point')
+        await asyncio.sleep(0.01)
 
 
 async def _settling(scene: SettleScene) -> Settling:
     settling = Settling(scene, VirtualWait(scene.clock))
     await settling.start()
     return settling
+
+
+async def _wait_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, enabled: bool) -> SettleScene:
+    """The module scene; with *enabled* False the switch is turned off once N has started (row 45)."""
+    scene = await build_settle_scene(tmp_path, monkeypatch)
+    monkeypatch.setattr(scene.config.early_start, 'enabled', enabled)
+    return scene
 
 
 def _waiting_rows(scene: SettleScene) -> list[dict]:
@@ -339,7 +347,7 @@ def _n_state(scene: SettleScene) -> AttemptState:
 @pytest.mark.parametrize('enabled', [True, False], ids=['switch-on', 'switch-off'])
 class TestTheWait:
     async def test_a_working_edge_keeps_the_task_working_and_moves_nothing(self, tmp_path, monkeypatch, enabled):
-        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
         scene.reopen('S')
         n_tip = await scene.tip(N)
 
@@ -355,7 +363,7 @@ class TestTheWait:
         await settling.stop()
 
     async def test_a_reseal_on_the_recorded_tip_seals_the_task_and_says_so_once(self, tmp_path, monkeypatch, enabled):
-        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
         scene.reopen('S')
         settling = await _settling(scene)
         await settling.waits(1)
@@ -382,7 +390,7 @@ class TestTheWait:
         await settling.stop()
 
     async def test_the_edge_ending_wakes_the_settle_before_the_poll(self, tmp_path, monkeypatch, enabled):
-        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
         settling = await _settling(scene)
         await settling.waits(1)
         assert _n_state(scene) is AttemptState.SEALED
@@ -398,7 +406,7 @@ class TestTheWait:
     async def test_with_no_change_the_settle_asks_again_each_poll_and_time_never_ends_the_wait(
         self, tmp_path, monkeypatch, enabled,
     ):
-        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
         settling = await _settling(scene)
         await settling.waits(1)
 
@@ -415,7 +423,7 @@ class TestTheWait:
         await settling.stop()
 
     async def test_the_poll_is_read_live(self, tmp_path, monkeypatch, enabled):
-        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        scene = await _wait_scene(tmp_path, monkeypatch, enabled=enabled)
         settling = await _settling(scene)
         await settling.waits(1)
 

@@ -19,11 +19,13 @@ asks again from the ledger.  Owner: task 12590.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from shared.early_start_mark import has_early_start_mark
@@ -45,18 +47,23 @@ from orchestrator.landed_question import (
 from orchestrator.lock_table import Edge
 
 if TYPE_CHECKING:
+    from orchestrator.config import OrchestratorConfig
     from orchestrator.git_ops import GitOps
+    from orchestrator.ref_ledger import GitRunner
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     'EdgeAnswer',
     'EdgeState',
+    'QueuedWorkSettle',
+    'Settled',
     'SettleEntry',
     'SettleEntryState',
     'answer_edges',
     'built_on_start',
     'read_settle_entry',
+    'wait_for_change_or_timeout',
 ]
 
 #: merge_finalized states that put a task's work on main.
@@ -290,3 +297,174 @@ async def answer_edges(
         )
         for edge in edges
     ])
+
+
+class SettleAttempts(SettleRegister, Protocol):
+    @property
+    def moment(self) -> int: ...
+
+    def current(self, task_id: str) -> AttemptId | None: ...
+
+    def seal(self, attempt: AttemptId) -> None: ...
+
+    def work(self, attempt: AttemptId) -> None: ...
+
+    def wait_for_change(self, after: int) -> Awaitable[int]: ...
+
+
+class SettleScheduler(Protocol):
+    @property
+    def attempts(self) -> SettleAttempts: ...
+
+    def built_on_of(self, task_id: str) -> tuple[Edge, ...]: ...
+
+
+class SettleEvents(DispatchedRows, LandingRows, Protocol):
+    def emit(self, event_type: EventType, *, task_id: str | None = ..., data: dict | None = ...) -> Any: ...
+
+
+#: Waits for *change* at most *timeout* seconds; True when it came first.  It cancels *change* otherwise.
+WaitPort = Callable[[Awaitable[int], float], Awaitable[bool]]
+
+
+async def wait_for_change_or_timeout(change: Awaitable[int], timeout: float) -> bool:
+    """The production wait port: the register's change notification, bounded by *timeout* seconds."""
+    try:
+        await asyncio.wait_for(change, timeout)
+    except TimeoutError:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class Settled:
+    """The task's own commits are on main and its record is dropped: the merge phase runs from its top."""
+
+    edges: tuple[EdgeAnswer, ...]
+    restacks: int
+    waited_secs: float
+    conflict_resolved: bool
+    verify_rerun: bool
+
+
+#: The answers that let the task wait sealed: every edge live and in order.
+_IN_ORDER = frozenset({EdgeState.LIVE_IN_ORDER})
+#: The answers that leave something to wait for.
+_WAITING = frozenset({EdgeState.LIVE_WORKING, EdgeState.LIVE_IN_ORDER, EdgeState.LIVE_RESUBMITTED, EdgeState.UNKNOWN})
+
+
+class QueuedWorkSettle:
+    """One settle of *task_id* at merge entry (PRD 5.6): ask, act, wait; then settle onto main."""
+
+    def __init__(
+        self,
+        task_id: str,
+        entry: SettleEntry,
+        *,
+        worktree: Path,
+        git_ops: GitOps,
+        run: GitRunner,
+        scheduler: SettleScheduler,
+        events: SettleEvents,
+        escalations: object | None,
+        config: OrchestratorConfig,
+        verify: Callable[[], Awaitable[bool]],
+        merger: Callable[..., Awaitable[Any]],
+        wait: WaitPort = wait_for_change_or_timeout,
+        leave_pre_enqueue_window: Callable[[], None],
+        monotonic: Callable[[], float],
+    ) -> None:
+        self._task_id = task_id
+        self._entry = entry
+        self._worktree = worktree
+        self._git_ops = git_ops
+        self._run = run
+        self._scheduler = scheduler
+        self._events = events
+        self._escalations = escalations
+        self._config = config
+        self._verify = verify
+        self._merger = merger
+        self._wait = wait
+        self._leave_pre_enqueue_window = leave_pre_enqueue_window
+        self._monotonic = monotonic
+        self._waited_secs = 0.0
+        self._announced_waiting = False
+        self._left_window = False
+
+    @property
+    def _register(self) -> SettleAttempts:
+        return self._scheduler.attempts
+
+    def _own_attempt(self) -> AttemptId:
+        attempt = self._register.current(self._task_id)
+        if attempt is None:
+            raise RuntimeError(f'task {self._task_id} settles with no live attempt')
+        return attempt
+
+    async def _ask(self, built_at: int) -> tuple[EdgeAnswer, ...]:
+        return await answer_edges(
+            self._entry,
+            git_ops=self._git_ops,
+            start=built_on_start(self._events, self._task_id, self._entry.base),
+            landings=self._events,
+            register=self._register,
+            built_on=self._scheduler.built_on_of(self._task_id),
+            built_at=built_at,
+        )
+
+    async def run(self) -> Settled:
+        attempt = self._own_attempt()
+        built_at = attempt.serial
+        while True:
+            moment = self._register.moment
+            answers = await self._ask(built_at)
+            if not any(answer.state in _WAITING for answer in answers):
+                return await self._onto_main(attempt, answers)
+            quiet = self._register.moment == moment
+            self._hold(attempt, answers)
+            if quiet:
+                # Only the settle's own move changed the register since it asked: that is no news.
+                moment = self._register.moment
+            await self._wait_once(moment)
+
+    def _hold(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> None:
+        """Sealed only while every edge is live and in order (PRD 5.2); working otherwise."""
+        if all(answer.state in _IN_ORDER for answer in answers):
+            self._register.seal(attempt)
+            self._announce_waiting(answers)
+        else:
+            self._register.work(attempt)
+
+    def _announce_waiting(self, answers: tuple[EdgeAnswer, ...]) -> None:
+        if self._announced_waiting:
+            return
+        self._announced_waiting = True
+        self._events.emit(EventType.early_start_waiting, task_id=self._task_id, data={
+            'attempts': [
+                {
+                    'task_id': answer.edge.task,
+                    'serial': answer.attempt.serial if answer.attempt is not None else None,
+                    'kind': answer.edge.kind.value,
+                    'tip': answer.edge.tip,
+                }
+                for answer in answers
+            ],
+        })
+
+    async def _wait_once(self, moment: int) -> None:
+        """Until the register changes after *moment*, or ``early_start.settle_poll_secs`` (read live) pass."""
+        if not self._left_window:
+            self._left_window = True
+            self._leave_pre_enqueue_window()
+        began = self._monotonic()
+        try:
+            await self._wait(self._register.wait_for_change(moment), self._config.early_start.settle_poll_secs)
+        finally:
+            self._waited_secs += self._monotonic() - began
+
+    async def _onto_main(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> Settled:
+        self._register.work(attempt)
+        return Settled(
+            edges=answers, restacks=0, waited_secs=self._waited_secs, conflict_resolved=False, verify_rerun=False,
+        )

@@ -1362,3 +1362,18 @@ class EventType(StrEnum):
     # tip}], detail: str}; reason is a
     # orchestrator/src/orchestrator/queued_work_launch.py::LaunchRefusal value.
     early_start_base_refused = 'early_start_base_refused'
+    # The settle at merge entry (plans/start-on-queued-work-prd.md 5.6),
+    # written by orchestrator/src/orchestrator/queued_work_settle.py.
+    # early_start_waiting — a task first sealed while waiting at merge entry
+    # for every attempt it is built on to land.  Payload: {attempts:
+    # [{task_id, serial, kind, tip}]}, the live attempts it waits on.
+    early_start_waiting = 'early_start_waiting'
+    # early_start_settled — a task's own commits were replayed onto main and
+    # its stack-base record dropped.  Payload: {edges: [{task_id, kind,
+    # outcome}], restacks: int, waited_secs: float, conflict_resolved: bool,
+    # verify_rerun: bool}; outcome is landed_as_built_on, landed_changed or cut.
+    early_start_settled = 'early_start_settled'
+    # early_start_returned — a dependency a task was built on dropped out, so
+    # the task returns to pending with its branch and record (an uncounted
+    # requeue).  Payload: {dependency: task_id, tip: sha}.
+    early_start_returned = 'early_start_returned'
