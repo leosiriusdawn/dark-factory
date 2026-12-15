@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 import cost_class_baseline as ccb
 import pytest
+from markdown_tables import markdown_tables
 from suite_census_evidence import ARCHIVED_JUNIT
 from suite_census_fixtures import git_tree, junit_xml, write_gz
 
@@ -417,15 +418,7 @@ JSON_PATH = 'data/x/cost-class-baseline-2026-12-05.json'
 
 def _tables(text: str) -> dict[str, list[list[str]]]:
     """Each markdown table's body rows, keyed by its header's first cell."""
-    tables: dict[str, list[list[str]]] = {}
-    block: list[list[str]] = []
-    for line in [*text.splitlines(), '']:
-        if line.startswith('|'):
-            block.append([cell.strip() for cell in line.strip().strip('|').split('|')])
-        elif block:
-            tables[block[0][0]] = block[2:]
-            block = []
-    return tables
+    return {table.header[0]: table.body for table in markdown_tables(text)}
 
 
 @pytest.fixture(scope='module')
@@ -483,6 +476,15 @@ class TestRenderSummary:
         text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND, json_path=JSON_PATH)
         assert f'`{JSON_PATH}`' in text
         assert str(ccb.BASELINE_RELPATH) not in text
+
+
+class TestMarkdownTable:
+    def test_markdown_table_escapes_pipes_and_writes_a_separator_row(self):
+        assert ccb.markdown_table(['a', 'b|c'], [[1, 'x|y']]) == '\n'.join([
+            '| a | b\\|c |',
+            '| --- | --- |',
+            '| 1 | x\\|y |',
+        ])
 
 
 class TestRefusal:

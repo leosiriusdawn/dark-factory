@@ -269,8 +269,11 @@ Notable growth becomes a finding, one per verify module:
 - Its seconds are the summed notable growth. Its severity is therefore `low`
   below 30 s, `medium` from 30 s and `high` from 300 s.
 - Its tests are the grown cells' costliest tests now.
-- At most 3 are filed per 144 hours, largest growth first. That window is
-  shorter than the week, so each weekly run finds it open.
+- At most 3 are filed per 144 hours, largest growth first. The window
+  bounds reviewer load. A not-due pass also files carried growth, so a
+  weekly run may find the window shut when carried growth was filed
+  mid-week. Its growth is then carried, and filed when the window reopens.
+  Nothing is lost, but filing can lag by days.
 - A finding whose every carrying task is done is filed again, with
   `x_supersedes_task` naming the newest of those tasks. The weekly
   re-measurement is the re-verification that contract §8 step 1c asks for.
@@ -278,11 +281,15 @@ Notable growth becomes a finding, one per verify module:
 
 A module's growth is measured from the newest baseline at which its growth
 settled: filed, keyed by a task, or dropped by the curator
-(`FilingState.settled`, contract §13). Growth not yet settled is recorded
-with its base date in
+(`FilingState.settled`, contract §13). A dropped finding's key lapses one
+filing window (144 h) after the drop. The drop settles only the growth the
+curator saw. Growth measured later, while the drop still stands, reads "not
+yet filed", so it is carried and filed once the drop lapses rather than
+muted. Growth not yet settled is recorded with its base date in
 `<main checkout>/data/cost_class_baseline/unsettled-growth.json`. That covers
-growth over the cap, a shut window, an unanswered lookup, a ticket still open
-or freed for resubmission, and a filing that did not start. Such growth is
+growth over the cap, a shut window, a standing drop of earlier growth, an
+unanswered lookup, a ticket still open or freed for resubmission, and a
+filing that did not start. Such growth is
 offered again on every lane pass until it settles. At the next due run it is
 compared from its base, and the week's `.md` shows it in a "Growth not yet
 settled, since <date>" section.
@@ -290,7 +297,8 @@ settled, since <date>" section.
 A run that offered growth and could not file it exits 3: the filing did not
 start or raised, or the task server did not answer the key lookup. So a
 lasting failure reaches the lane's red path. Exit 2 still means the cadence
-could not run.
+could not run. Exit 4 means the filing was answered but the growth not yet
+settled could not be rewritten to `unsettled-growth.json`.
 
 Since task 8398 moved `large` and `host` off the gate, the gate's junit no
 longer times them. Their weekly cells therefore read zero until the offline

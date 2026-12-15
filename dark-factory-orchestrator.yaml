@@ -1989,8 +1989,9 @@ git:
     # and otherwise exits at once, unless growth from an earlier run is not yet settled,
     # which it offers again. A due run writes the week's baseline and its growth since the
     # previous one under the main checkout's data/cost_class_baseline/, files notable
-    # growth per docs/quality-findings-contract.md §13, and exits 2 when it could not run
-    # and 3 when it could not file growth it offered. Details: docs/test-cost-classes.md,
+    # growth per docs/quality-findings-contract.md §13, and exits 2 when it could not run,
+    # 3 when it could not file growth it offered, and 4 when it filed but could not record
+    # which growth is still unsettled. Details: docs/test-cost-classes.md,
     # "The weekly cadence".
     - name: cost-class-cadence
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/cost_class_cadence.py --every-days 7 --config dark-factory-orchestrator.yaml'

@@ -66,20 +66,41 @@ class Instrument(StrEnum):
         return _INSTRUMENT_FACTS[self].refiles_done
 
     @property
+    def drops_lapse(self) -> bool:
+        """Whether a dropped key is forgotten once a filing interval has passed since the drop, so a later
+        measurement may file it; until then a row an earlier attempt dropped is not yet filed, not settled."""
+        return _INSTRUMENT_FACTS[self].drops_lapse
+
+    @property
+    def spec_doc(self) -> str:
+        """The repo-relative path of the instrument's spec."""
+        return _INSTRUMENT_FACTS[self].spec_doc
+
+    @property
     def spec(self) -> str:
-        return _INSTRUMENT_FACTS[self].spec
+        """The spec as a filed task cites it: the doc, then its section when one is named."""
+        facts = _INSTRUMENT_FACTS[self]
+        return facts.spec_doc if facts.spec_section is None else f'{facts.spec_doc} {facts.spec_section}'
 
 
 class _InstrumentFacts(NamedTuple):
     refiles_done: bool
-    spec: str
+    drops_lapse: bool
+    spec_doc: str
+    spec_section: str | None = None
 
 
-_VERIFY_CACHE_SPEC = 'plans/verify-result-cache-prd-a7-per-test.md A7.4'
+_VERIFY_CACHE_SPEC_DOC = 'plans/verify-result-cache-prd-a7-per-test.md'
 _INSTRUMENT_FACTS = {
-    Instrument.REPORT: _InstrumentFacts(refiles_done=False, spec=_VERIFY_CACHE_SPEC),
-    Instrument.CENSUS: _InstrumentFacts(refiles_done=False, spec=_VERIFY_CACHE_SPEC),
-    Instrument.COST_CLASS_CADENCE: _InstrumentFacts(refiles_done=True, spec='docs/test-cost-classes.md'),
+    Instrument.REPORT: _InstrumentFacts(
+        refiles_done=False, drops_lapse=False, spec_doc=_VERIFY_CACHE_SPEC_DOC, spec_section='A7.4',
+    ),
+    Instrument.CENSUS: _InstrumentFacts(
+        refiles_done=False, drops_lapse=False, spec_doc=_VERIFY_CACHE_SPEC_DOC, spec_section='A7.4',
+    ),
+    Instrument.COST_CLASS_CADENCE: _InstrumentFacts(
+        refiles_done=True, drops_lapse=True, spec_doc='docs/test-cost-classes.md',
+    ),
 }
 
 
@@ -599,16 +620,23 @@ async def file_rows(
     keyed = _checked(rows, cap, since_last_filing_hours, run)
     with _sole_attempt(run):
         record = read_run_record(run.project_root, run.instrument)
-        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
+        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap, run.instrument.drops_lapse)
+        record = _without_lapsed_drops(record, window)
         async with open_mcp_client() as client:
             server = _TaskServer.for_run(client, base_url, run)
             lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
             if lookup.failure is None:
                 filed, record = await _file(server, keyed, record, lookup.found, window, run)
             else:
-                filed = _unanswered(keyed, record, lookup.failure)
+                filed = _unanswered(keyed, record, lookup.failure, window)
         _write_record(run, replace(record, last_attempt=_attempt_record(run, filed, lookup.calls, window)))
     return filed
+
+
+def _without_lapsed_drops(record: RunRecord, window: _Window) -> RunRecord:
+    """*record* without the keys whose drop has lapsed, which a later measurement may file again."""
+    kept = {key: entry for key, entry in record.dropped.items() if not window.drop_has_lapsed(entry)}
+    return replace(record, dropped=kept)
 
 
 @contextmanager
@@ -653,7 +681,8 @@ async def _file(
     if refiles_done:
         ledger.forget_filed_as_done(found)
     standing = {
-        key: _standing(key, row, _keeper(found.get(key, ()), refiles_done), ledger) for key, row in keyed.items()
+        key: _standing(key, row, _keeper(found.get(key, ()), refiles_done), ledger, window)
+        for key, row in keyed.items()
     }
     selected = window.select([key for key, outcome in standing.items() if outcome is None], keyed)
     submissions = {key: _submission(keyed[key], key, run, _superseded(found.get(key, ()))) for key in selected}
@@ -792,25 +821,65 @@ class _Lookup:
 
 
 async def _look_up(server: _TaskServer, keys: Sequence[str]) -> _Lookup:
-    """The tasks carrying each key, from one find_tasks_by_metadata per key (a probe when none)."""
-    queries: list[tuple[str | None, dict[str, Any]]] = (
-        [(key, {'key': KEY_FIELD, 'value': key}) for key in keys]
-        or [(None, {'key': KEY_FIELD, 'limit': 1})]
-    )
-    answers = await server.call_each('find_tasks_by_metadata', [query for _key, query in queries])
-    found: dict[str, tuple[_Carrier, ...]] = {}
-    failures: list[str] = []
-    for (key, _query), answer in zip(queries, answers, strict=True):
+    """The tasks carrying each key, from every page of its find_tasks_by_metadata (one unpaged probe when none)."""
+    if not keys:
+        answer = await server.call('find_tasks_by_metadata', {'key': KEY_FIELD, 'limit': 1})
+        _carriers, failure = _found_carriers(answer)
+        return _Lookup({}, int(answer.delivered), _unanswered_lookups([failure] if failure else [], 1))
+    reads, calls = await _read_every_page(server, keys)
+    found = {read.key: read.carriers for read in reads if read.carriers and read.failure is None}
+    failures = [read.failure for read in reads if read.failure is not None]
+    return _Lookup(found, calls, _unanswered_lookups(failures, len(keys)))
+
+
+def _unanswered_lookups(failures: Sequence[str], asked: int) -> str | None:
+    if not failures:
+        return None
+    return f'{asked - len(failures)} of {asked} lookups answered; first unanswered: {failures[0]}'
+
+
+class _KeyPages(NamedTuple):
+    """One key's lookup so far: its carriers in page order, whether the server has more, and why it failed."""
+
+    key: str
+    carriers: tuple[_Carrier, ...] = ()
+    more: bool = True
+    failure: str | None = None
+
+    def next_query(self) -> dict[str, Any]:
+        return {'key': KEY_FIELD, 'value': self.key, 'offset': len(self.carriers)}
+
+    def after(self, answer: _Answer) -> _KeyPages:
         carriers, failure = _found_carriers(answer)
         if failure is not None:
-            failures.append(failure)
-        elif carriers and key is not None:
-            found[key] = carriers
-    calls = sum(answer.delivered for answer in answers)
-    if failures:
-        answered = len(queries) - len(failures)
-        return _Lookup(found, calls, f'{answered} of {len(queries)} lookups answered; first unanswered: {failures[0]}')
-    return _Lookup(found, calls, None)
+            return self._replace(more=False, failure=failure)
+        more = _has_more(answer.reply)
+        if more and not carriers:
+            return self._replace(more=False, failure=(
+                f'find_tasks_by_metadata for {self.key} said has_more at offset {len(self.carriers)} '
+                'but returned no task'
+            ))
+        return self._replace(carriers=self.carriers + carriers, more=more)
+
+
+async def _read_every_page(server: _TaskServer, keys: Sequence[str]) -> tuple[tuple[_KeyPages, ...], int]:
+    """Each key's lookup read to its last page, in the order of *keys*, and how many answers were delivered."""
+    reads = {key: _KeyPages(key) for key in keys}
+    calls = 0
+    unread = list(keys)
+    while unread:
+        answers = await server.call_each('find_tasks_by_metadata', [reads[key].next_query() for key in unread])
+        calls += sum(answer.delivered for answer in answers)
+        for key, answer in zip(unread, answers, strict=True):
+            reads[key] = reads[key].after(answer)
+        unread = [key for key in unread if reads[key].more]
+    return tuple(reads.values()), calls
+
+
+def _has_more(reply: dict | None) -> bool:
+    """Whether a lookup reply's pagination says more carriers follow; a malformed pagination says not."""
+    pagination = None if reply is None else reply.get('pagination')
+    return isinstance(pagination, dict) and pagination.get('has_more') is True
 
 
 def _found_carriers(answer: _Answer) -> tuple[tuple[_Carrier, ...], str | None]:
@@ -842,16 +911,17 @@ def _keeper(carriers: Sequence[_Carrier], refiles_done: bool) -> str | None:
 
 
 def _superseded(carriers: Sequence[_Carrier]) -> str | None:
-    """The newest done task a re-filed key supersedes: the lookup lists carriers by ascending task id."""
+    """The newest done task a re-filed key supersedes: the lookup's pages, read in full, list carriers by
+    ascending task id."""
     done = [carrier.task_id for carrier in carriers if carrier.status is TaskStatus.DONE]
     return done[-1] if done else None
 
 
-def _unanswered(keyed: Mapping[str, DefectRow], record: RunRecord, failure: str) -> Filed:
+def _unanswered(keyed: Mapping[str, DefectRow], record: RunRecord, failure: str, window: _Window) -> Filed:
     """What the record alone says of each row, when the task server did not answer the lookup."""
     ledger = _Ledger(dict(record.tickets), dict(record.dropped))
     outcomes = tuple(
-        _standing(key, row, None, ledger) or RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
+        _standing(key, row, None, ledger, window) or RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
         for key, row in keyed.items()
     )
     return Filed(outcomes, server_answered=False, lookup_failure=failure, submitted=0)
@@ -908,7 +978,9 @@ class _Ledger:
         return RunRecord(last_filing_at, last_attempt, dict(self.tickets), dict(self.dropped))
 
 
-def _standing(key: str, row: DefectRow, keeper: str | None, ledger: _Ledger) -> RowOutcome | None:
+def _standing(
+    key: str, row: DefectRow, keeper: str | None, ledger: _Ledger, window: _Window,
+) -> RowOutcome | None:
     """The row's outcome before any submission, or None when it may be filed; *keeper* is the task keying it."""
     if keeper is not None:
         return RowOutcome(row, key, FilingState.ALREADY_KEYED, task_id=keeper)
@@ -917,7 +989,7 @@ def _standing(key: str, row: DefectRow, keeper: str | None, ledger: _Ledger) -> 
         return settled.outcome(row, key)
     dropped = ledger.dropped.get(key)
     if dropped is not None:
-        return RowOutcome(row, key, FilingState.DROPPED, ticket=dropped.ticket, reason=dropped.reason)
+        return _under_drop(row, key, dropped, settled, window)
     entry = ledger.tickets.get(key)
     if entry is not None and entry.ticket is not None:
         reason = settled.reason if settled is not None else None
@@ -927,22 +999,51 @@ def _standing(key: str, row: DefectRow, keeper: str | None, ledger: _Ledger) -> 
     return None
 
 
+def _under_drop(
+    row: DefectRow, key: str, drop: DroppedEntry, settled: _Settlement | None, window: _Window,
+) -> RowOutcome:
+    """DROPPED when the drop is final or this attempt recorded it. A lapsing drop an earlier attempt recorded
+    leaves the row not yet filed, since the curator dropped an earlier measurement: it waits for the lapse."""
+    lapses_at = window.drop_lapses_at(drop)
+    if lapses_at is None or (settled is not None and settled.state is FilingState.DROPPED):
+        return RowOutcome(row, key, FilingState.DROPPED, ticket=drop.ticket, reason=drop.reason)
+    return RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=(
+        f'ticket {drop.ticket} was {drop.status} ({drop.reason}) at {_iso(drop.at)}; '
+        f'the key may be filed again from {_iso(lapses_at)}'
+    ))
+
+
 @dataclass(frozen=True)
 class _Window:
+    """One attempt's filing limits: at most *cap* submissions per filing interval, and, when *drops_lapse*, a
+    dropped key held back for one interval after its drop."""
+
     last_filing_at: datetime | None
     at: datetime
     since_last_filing_hours: float
     cap: int
+    drops_lapse: bool
+
+    def _interval_after(self, moment: datetime) -> datetime:
+        return moment + timedelta(hours=self.since_last_filing_hours)
 
     @property
     def reopens_at(self) -> datetime | None:
-        if self.last_filing_at is None:
-            return None
-        return self.last_filing_at + timedelta(hours=self.since_last_filing_hours)
+        return None if self.last_filing_at is None else self._interval_after(self.last_filing_at)
 
     @property
     def is_open(self) -> bool:
-        return self.reopens_at is None or self.at >= self.reopens_at
+        return self.last_filing_at is None or self.a_full_interval_has_passed_since(self.last_filing_at)
+
+    def a_full_interval_has_passed_since(self, moment: datetime) -> bool:
+        return self._interval_after(moment) <= self.at
+
+    def drop_lapses_at(self, drop: DroppedEntry) -> datetime | None:
+        """When the dropped key may be filed again; None when drops never lapse."""
+        return self._interval_after(drop.at) if self.drops_lapse else None
+
+    def drop_has_lapsed(self, drop: DroppedEntry) -> bool:
+        return self.drops_lapse and self.a_full_interval_has_passed_since(drop.at)
 
     def select(self, fileable: Sequence[str], keyed: Mapping[str, DefectRow]) -> tuple[str, ...]:
         """Up to the cap of *fileable*, largest summed test time first, while the window is open."""
