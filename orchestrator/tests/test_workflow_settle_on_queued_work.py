@@ -9,6 +9,7 @@ requests really land on main.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -301,4 +302,130 @@ class TestABlockedSettle:
             assert filed, scene.escalations.get_by_task('N')
             assert await scene.tip('N') == n_tip
             assert await ledger_of(scene.git_ops).read('task/N') == record
+            assert _requests_of(scene, 'N') == []
+
+
+async def _resubmit(scene: BoundaryScene, task_id: str, request: asyncio.Future, commits: dict[str, str]) -> asyncio.Future:
+    """*task_id*'s request is answered failed, it commits *commits* and submits again: its attempt reseals on a new tip."""
+    await scene.launch.answer(request, ok=False)
+    await scene.launch.commit(task_id, commits)
+    return scene.launch.open_request(task_id)
+
+
+def _first_enqueue_times(scene: BoundaryScene, task_id: str) -> set[str]:
+    return {
+        stamped
+        for written in scene.launch.mcp.metadata_written(task_id)
+        if (stamped := (written.get('retry_ledger') or {}).get('merge_first_enqueued_at'))
+    }
+
+
+@dataclass
+class _AtDebugger:
+    """What held when N's debugger was called: N's attempt state and whether N had submitted."""
+
+    states: list[AttemptState | None] = field(default_factory=list)
+    requests: list[int] = field(default_factory=list)
+
+
+def _watch_debugger(scene: BoundaryScene) -> _AtDebugger:
+    seen = _AtDebugger()
+
+    def on_call(call: AgentCall) -> None:
+        if call.task_id == 'N' and call.role == 'debugger':
+            seen.states.append(_attempt_state(scene, 'N'))
+            seen.requests.append(len(_requests_of(scene, 'N')))
+
+    scene.agents.on_call = on_call
+    return seen
+
+
+def _reviewed_after_debugger(scene: BoundaryScene, task_id: str) -> bool:
+    calls = [call for call in scene.agents.calls if call.task_id == task_id]
+    debugger = max(index for index, call in enumerate(calls) if call.role == 'debugger')
+    return any(
+        call.role.startswith('reviewer') and call.head != calls[debugger].head for call in calls[debugger + 1:]
+    )
+
+
+class TestRow28TheWayBackToTheDebugLoop:
+    """Row 28, PRD 5.6 step 5: a red verify at the settle sends the task back to its debug loop, not out of its slot."""
+
+    async def test_a_red_verify_after_a_restack_goes_back_to_the_debugger_then_settles_and_lands(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            scene.verify.script['N'] = [True, False]
+            at_debugger = _watch_debugger(scene)
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            stamped = _first_enqueue_times(scene, 'N')
+
+            s_request = await _resubmit(scene, 'S', s_request, {'s.txt': 's again\n'})
+            await scene.until(lambda: bool(at_debugger.states), label='N goes back to its debugger', slot=n_slot)
+            await scene.until(
+                lambda: _attempt_state(scene, 'N') is AttemptState.SEALED and _at_merge_entry(scene, 'N'),
+                label='N waits again at merge entry', slot=n_slot,
+            )
+            assert _requests_of(scene, 'N') == []
+            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's again\n'}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert at_debugger.states == [AttemptState.WORKING]
+            assert at_debugger.requests == [0]
+            assert _reviewed_after_debugger(scene, 'N')
+            assert await _on_main(scene, 'f.py') == _text(l1='s', l10='n')
+            [n_request] = _requests_of(scene, 'N')
+            assert n_request.submitted_by_settle is True
+            assert _first_enqueue_times(scene, 'N') == stamped and len(stamped) == 1
+
+    async def test_a_red_verify_after_the_replay_goes_back_and_the_later_submission_is_the_settles(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            scene.verify.script['N'] = [True, False]
+            at_debugger = _watch_debugger(scene)
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            stamped = _first_enqueue_times(scene, 'N')
+
+            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert at_debugger.states == [AttemptState.WORKING]
+            assert at_debugger.requests == [0]
+            assert _reviewed_after_debugger(scene, 'N')
+            assert await _on_main(scene, 'f.py') == _text(l1='s', l10='n')
+            [n_request] = _requests_of(scene, 'N')
+            assert n_request.submitted_by_settle is True
+            assert _first_enqueue_times(scene, 'N') == stamped and len(stamped) == 1
+
+    @pytest.mark.mocks_dry_run_unblock
+    async def test_a_verify_budget_spent_on_the_way_back_blocks_n_as_verification_attempts_exhausted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            scene.verify.script['N'] = [True] + [False] * 20
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+
+            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
+            assert 'debugger' in scene.agents.roles('N')
+            assert any(
+                'Verification attempts exhausted' in esc.summary for esc in scene.escalations.get_by_task('N')
+            ), scene.escalations.get_by_task('N')
             assert _requests_of(scene, 'N') == []

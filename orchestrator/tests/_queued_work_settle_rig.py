@@ -576,6 +576,10 @@ async def boundary_scene(
     verify = ScriptedTaskVerify()
     monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', agents)
     monkeypatch.setattr('orchestrator.workflow.run_scoped_verification', verify)
+    # A scripted red is the task's own: main is never probed for it.
+    monkeypatch.setattr(
+        'orchestrator.workflow.verify_failure_is_preexisting_on_main', AsyncMock(return_value=(False, '')),
+    )
     launch.harness._task_verify_dispatcher = verify
     # As start-up wires it, so a resolution wakes the workflow waiting on it.
     launch.escalations.set_resolve_callback(launch.harness._on_escalation_resolved)
