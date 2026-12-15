@@ -29,7 +29,7 @@ Covers:
   step-1:  the pure ``_RECOVERY`` half — the new action, the four rows, the
            table invariant, anti-churn/idempotence, and the ``leave_reason``
            contract.
-  step-3:  the applier in LOG MODE (the shipped default) — no status write,
+  step-3:  the applier in LOG MODE (selected by a yaml that sets false) — no status write,
            disposition and emission byte-identical to pre-3539.
   step-5:  the applier in ENFORCE mode — one ``blocked`` write, no
            ``done_provenance``, no escalation, fail-open, idempotent.
@@ -292,10 +292,10 @@ class TestConvertToBlockedTable:
 
 
 # ---------------------------------------------------------------------------
-# step-3 — the applier in LOG MODE (the shipped default)
+# step-3 — the applier in LOG MODE (selected by a yaml that sets false)
 #
 # A recovery row that has NEVER written a status before must be OBSERVED
-# before it is enforced, so `convert_to_blocked_enforce` ships False and the
+# before it is enforced, so `convert_to_blocked_enforce` shipped False and the
 # applier merely LOGS the conversion it would perform.  The contract of log
 # mode is therefore ZERO observable change from pre-3539: the same (absent)
 # writes, the same return value, and — the part that is not free — the same
@@ -402,7 +402,7 @@ def applier_harness(tmp_path, mock_orch_config):
     # fail-open guard swallows — hiding whatever this suite meant to assert.
     h.config.recovery_emission = RecoveryEmissionConfig()
     h.config.stranded_blocked_escalate_enabled = False
-    # THE flag under test, pinned at its shipped default.  Set explicitly
+    # THE flag under test, pinned to log mode.  Set explicitly
     # (never left to the fixture) because ``mock_orch_config`` is a spec'd
     # MagicMock: an unset bool field reads back as a truthy MagicMock, which
     # would silently run every test in this class in ENFORCE mode.  Same
@@ -452,11 +452,11 @@ class TestConvertToBlockedEnforceFlag:
     """
 
     @pytest.mark.usefixtures("code_default_config")
-    def test_the_code_default_is_observe_only(self) -> None:
-        """The CODE default is log mode; a project config may opt into enforce."""
+    def test_the_code_default_is_enforce(self) -> None:
+        """The CODE default is enforce; a yaml setting `false` selects log mode."""
         from orchestrator.config import OrchestratorConfig
 
-        assert OrchestratorConfig().convert_to_blocked_enforce is False
+        assert OrchestratorConfig().convert_to_blocked_enforce is True
 
 
 @pytest.mark.asyncio
