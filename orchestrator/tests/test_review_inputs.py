@@ -2,18 +2,22 @@
 
 Every test drives ``orchestrator/review_inputs.py`` against real git
 repositories under ``tmp_path``: the subject is git's own answer, so a fake
-would only test the fake.
+would only test the fake. The one exception needs one git call to fail while
+its sibling is still running, which no real repository does on demand; it
+puts a stub ``git`` first on ``PATH``, so the real spawn, kill and reap of
+each child still run.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from orchestrator import review_inputs
 from orchestrator.agents.review_briefing import ChangedFile, ReviewConvention
 from orchestrator.review_inputs import (
     collect_review_change,
@@ -22,13 +26,6 @@ from orchestrator.review_inputs import (
 )
 
 pytestmark = pytest.mark.medium
-
-
-class _Result:
-    def __init__(self, ok: bool, stdout: str, stderr: str):
-        self.ok = ok
-        self.stdout = stdout
-        self.stderr = stderr
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -49,6 +46,43 @@ def _commit(repo: Path, files: dict[str, str | bytes], message: str) -> str:
     _git(repo, 'add', '-A')
     _git(repo, 'commit', '-q', '-m', message)
     return _git(repo, 'rev-parse', 'HEAD')
+
+
+def _stub_git_failing_diff_beside_blocked_numstat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> Path:
+    """Put a stub ``git`` first on ``PATH``; return the file its ``--numstat`` call writes its pid to.
+
+    The ``--numstat`` call records its pid and then blocks. The plain diff
+    meets it on a FIFO first and only then fails with ``boom``, so the
+    failure always lands while its sibling's child is alive.
+    """
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    fifo = tmp_path / 'met'
+    os.mkfifo(fifo)
+    pid_file = tmp_path / 'numstat.pid'
+    met, pid = shlex.quote(str(fifo)), shlex.quote(str(pid_file))
+    stub = bin_dir / 'git'
+    stub.write_text(
+        '#!/bin/sh\n'
+        'case "$*" in\n'
+        f'  *--numstat*) echo $$ > {pid}; echo > {met}; exec sleep 60 ;;\n'
+        f'  *) read line < {met}; echo boom >&2; exit 1 ;;\n'
+        'esac\n'
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    return pid_file
+
+
+def _reaped(pid: int) -> bool:
+    """Whether *pid* is gone: a killed child nobody waited for is a zombie, and still answers."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 @pytest.fixture
@@ -133,28 +167,17 @@ class TestCollectReviewChange:
         assert git_stderr in str(raised.value)
 
     @pytest.mark.defect('followup:14084:review-inputs-gather-leak')
-    async def test_a_failing_diff_leaves_no_sibling_git_task_running(
-        self, repo: Path, monkeypatch: pytest.MonkeyPatch,
+    async def test_a_failing_diff_kills_and_reaps_the_sibling_git(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        release = asyncio.Event()
-        sibling_started = asyncio.Event()
-
-        async def fake_run_git(cmd, **_kwargs):
-            if '--numstat' in cmd:
-                sibling_started.set()
-                await release.wait()
-                return _Result(True, '', '')
-            await sibling_started.wait()
-            return _Result(False, '', 'boom')
-
-        monkeypatch.setattr(review_inputs, 'run_git', fake_run_git)
+        numstat_pid_file = _stub_git_failing_diff_beside_blocked_numstat(monkeypatch, tmp_path)
         before = asyncio.all_tasks()
 
         with pytest.raises(RuntimeError, match='boom'):
-            await collect_review_change(repo, 'abc')
+            await collect_review_change(tmp_path, 'abc')
 
-        leaked = asyncio.all_tasks() - before
-        assert not leaked
+        assert asyncio.all_tasks() - before == set()
+        assert _reaped(int(numstat_pid_file.read_text()))
 
 
 class TestLoadReviewConventions:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 
 import yaml
@@ -29,13 +29,23 @@ _GIT_TIMEOUT_SECS = 120.0
 
 
 async def collect_review_change(checkout: Path, base: str) -> ReviewChange:
-    """The change ``<base>...HEAD`` in *checkout*: its diff and every path it touches."""
+    """The change ``<base>...HEAD`` in *checkout*: its diff and every path it touches.
+
+    The two git calls run concurrently. When one fails, the other is
+    cancelled and its child killed and reaped before the failure is raised.
+    """
     span = f'{base}...HEAD'
-    diff, numstat = await _all_or_cancel_siblings(
-        _git_output(checkout, base, ['git', 'diff', '--no-renames', span]),
-        _git_output(checkout, base, ['git', 'diff', '--no-renames', '--numstat', '-z', span]),
-    )
-    return ReviewChange(base_sha=base, diff=diff, files=_parse_numstat(numstat))
+    try:
+        async with asyncio.TaskGroup() as group:
+            diff = group.create_task(
+                _git_output(checkout, base, ['git', 'diff', '--no-renames', span]),
+            )
+            numstat = group.create_task(
+                _git_output(checkout, base, ['git', 'diff', '--no-renames', '--numstat', '-z', span]),
+            )
+    except ExceptionGroup as failed:
+        raise failed.exceptions[0] from None
+    return ReviewChange(base_sha=base, diff=diff.result(), files=_parse_numstat(numstat.result()))
 
 
 def load_review_conventions(path: Path) -> tuple[ReviewConvention, ...]:
@@ -93,29 +103,6 @@ def _conventions_or_none(path: Path) -> tuple[ReviewConvention, ...]:
     except ValueError as exc:
         logger.warning('Reviewing without project conventions: %s', exc)
         return ()
-
-
-async def _all_or_cancel_siblings(*coros: Coroutine[object, object, str]) -> list[str]:
-    """Await *coros* concurrently; on the first failure cancel and drain the rest.
-
-    A bare ``asyncio.gather`` raises the first error but leaves the sibling
-    running, so the caller would see the exception while a git child and its
-    task were still live. Here no task started by this call outlives it.
-    """
-    tasks = [asyncio.ensure_future(c) for c in coros]
-    try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        for task in tasks:
-            if task.done() and not task.cancelled():
-                exc = task.exception()
-                if exc is not None:
-                    raise exc
-        return [task.result() for task in tasks]
-    finally:
-        pending = [t for t in tasks if not t.done()]
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _git_output(checkout: Path, base: str, cmd: list[str]) -> str:
