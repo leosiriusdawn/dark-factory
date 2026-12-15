@@ -45,6 +45,7 @@ from orchestrator.merge_lane import (
     QueuedBranch,
     is_merge_worker_shutdown,
 )
+from orchestrator.merge_lane.halt import AdmissionHalt
 from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.verify import merge_verify_command_budget_secs
 
@@ -223,6 +224,42 @@ async def test_halt_and_resume_are_idempotent_and_leave_lane_halts_alone(
     assert lane.snapshot()['restart_drain'] == {
         'admission_halted': False, 'admission_halt_reason': None, 'verifies_in_flight': [],
     }
+
+
+async def test_the_admission_halt_names_its_holder_and_keeps_its_start_across_re_halts(
+    scene: _Scene,
+) -> None:
+    """The halt says who holds it, why, and since when admission stopped (task 6451).
+
+    A re-halt while halted takes the latest reason and holder but keeps the
+    start, so a heartbeat re-asserting the drain does not hide how long the
+    queue has admitted nothing. A fresh halt after a resume restamps.
+    """
+    clock = healthy_verify_clock()
+    lane = make_lane(scene.git_ops, clock=clock)
+    assert lane.admission_halt is None
+
+    t0 = clock.time
+    lane.halt_admission('first reason', holder='sweep A')
+    clock.time += 30
+    lane.halt_admission('second reason', holder='sweep B')
+
+    assert lane.admission_halt == AdmissionHalt(
+        reason='second reason', holder='sweep B', since_ts=t0,
+    )
+    assert lane.admission_halt.to_wire() == {
+        'reason': 'second reason', 'holder': 'sweep B', 'since_ts': t0,
+    }
+    assert lane.snapshot()['restart_drain']['admission_halt_reason'] == 'second reason'
+
+    lane.resume_admission()
+    assert lane.admission_halt is None
+
+    clock.time += 60
+    lane.halt_admission('third')
+    assert lane.admission_halt == AdmissionHalt(
+        reason='third', holder=None, since_ts=clock.time,
+    )
 
 
 # ─── A train verifies inline in the merger, with no in-flight entry ─────────
