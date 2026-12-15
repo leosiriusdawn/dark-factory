@@ -56,6 +56,13 @@ def _request_fields(**overrides: object) -> dict[str, object]:
     return fields
 
 
+def _request() -> DrainRequest:
+    """The record ``_request_fields()`` reads as, typed for direct use."""
+    return DrainRequest(
+        unit=UNIT, invocation_id=INVOCATION, sweep_pid=SWEEP_PID, requested_ts=REQUESTED_TS,
+    )
+
+
 def _write_request(tmp_path: Path, payload: object) -> Path:
     path = drain_request_path(tmp_path, UNIT)
     path.write_text(json.dumps(payload))
@@ -301,7 +308,7 @@ class TestDrainRequestHolder:
     def test_the_holder_names_the_sweep_pid_and_the_invocation_it_targets(self) -> None:
         """A halt's holder identifies the sweep process and the incarnation it
         targets, so an operator reading get_merge_halt_status can find it."""
-        holder = DrainRequest(**_request_fields()).holder
+        holder = _request().holder
 
         assert str(SWEEP_PID) in holder
         assert INVOCATION in holder
@@ -381,7 +388,7 @@ class TestDrainParticipant:
 
         await self._participant(tmp_path, lane, []).on_heartbeat_pass()
 
-        assert lane.halt_holders == [DrainRequest(**_request_fields()).holder]
+        assert lane.halt_holders == [_request().holder]
 
     async def test_the_acknowledgement_is_read_back_from_the_lane(self, tmp_path: Path) -> None:
         lane = _FakeLane(obeys=False)

@@ -244,12 +244,10 @@ async def test_the_admission_halt_names_its_holder_and_keeps_its_start_across_re
     clock.time += 30
     lane.halt_admission('second reason', holder='sweep B')
 
-    assert lane.admission_halt == AdmissionHalt(
-        reason='second reason', holder='sweep B', since_ts=t0,
-    )
-    assert lane.admission_halt.to_wire() == {
-        'reason': 'second reason', 'holder': 'sweep B', 'since_ts': t0,
-    }
+    halt = lane.admission_halt
+    assert halt == AdmissionHalt(reason='second reason', holder='sweep B', since_ts=t0)
+    assert halt is not None
+    assert halt.to_wire() == {'reason': 'second reason', 'holder': 'sweep B', 'since_ts': t0}
     assert lane.snapshot()['restart_drain']['admission_halt_reason'] == 'second reason'
 
     lane.resume_admission()
