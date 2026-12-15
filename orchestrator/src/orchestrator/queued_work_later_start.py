@@ -1,0 +1,272 @@
+"""A later start of a task with a ledger record (plans/start-on-queued-work-prd.md 5.8, "A later start").
+
+A task that goes back to pending keeps its branch, its stack-base record and
+its early-start mark: a restart, a refused or abandoned start, a requeue.  At
+its next start, before the launch re-stacks it, it asks of each DEPENDENCY
+edge its old record names where that work is:
+
+- landed (either way), or its task's CURRENT attempt is sealed (after a
+  restart, its recovered request): covered, the new base covers it;
+- not landed and its task is done or cancelled: it will never land, so the
+  task is re-cut fresh off main by an automatic ruling
+  (``recut_ruling.py::built_on_dependency_ruling``);
+- not landed and its task is unfinished and unsealed: the start waits (an
+  uncounted requeue);
+- unreadable: unknown (an uncounted requeue).
+
+LOCK edges are never asked: the claim rebuilds them from the keys held now.
+An entry that is not stacked proceeds untouched (invariant 12).  The landed
+question is T6's (``queued_work_settle.py``), so the settle and the later
+start cannot disagree on whether work landed.  The harness asks this through
+``harness.py::Harness._ask_later_start`` just before the re-cut ruling gate.
+
+Ports are narrow protocols: this module never imports the harness, the
+workflow or the scheduler.
+
+INV-15 (a), restored: the edges a later start asks are restored from the
+stack-base ledger (``branch_stack.py::StackBaseLedger.edges_of`` of the
+branch's recorded base), and the first-enqueue time from
+``metadata.retry_ledger.merge_first_enqueued_at``
+(``queued_work_launch.py::first_enqueued_at``), which an executed re-cut
+clears (``recut_ruling.py::first_enqueue_cleared``).  Rows 34 and 36 in
+``orchestrator/tests/test_restart_start_on_queued_work.py`` restart through a
+fresh scheduler.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING, Protocol
+
+from shared.task_statuses import TaskStatus
+
+from orchestrator.attempt_register import AttemptState, AttemptView
+from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger
+from orchestrator.landed_question import LandedAnswer, answer_landed_question
+from orchestrator.queued_work_settle import (
+    DispatchedRows,
+    LandingRows,
+    SettleEntry,
+    SettleEntryState,
+    built_on_start,
+    read_settle_entry,
+    recorded_landings,
+)
+from orchestrator.requeue_cause import RequeueCause
+
+if TYPE_CHECKING:
+    from orchestrator.git_ops import GitOps
+    from orchestrator.ref_ledger import GitRunner
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    'DependencyAnswer',
+    'LaterStartRequeue',
+    'LaterStartVerdict',
+    'Proceed',
+    'Recut',
+    'Requeue',
+    'ask_later_start',
+    'dependency_answer',
+    'dependency_edges_to_ask',
+    'later_start_verdict',
+    'requeue_cause_of',
+]
+
+
+class DependencyAnswer(StrEnum):
+    COVERED = 'covered'
+    NEVER_LANDS = 'never_lands'
+    WAITS = 'waits'
+    UNKNOWN = 'unknown'
+
+
+class LaterStartRequeue(StrEnum):
+    UNKNOWN = 'unknown'
+    DEPENDENCY_UNSEALED = 'dependency_unsealed'
+
+
+_REQUEUE_CAUSES: Mapping[LaterStartRequeue, RequeueCause] = {
+    LaterStartRequeue.UNKNOWN: RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN,
+    LaterStartRequeue.DEPENDENCY_UNSEALED: RequeueCause.QUEUED_WORK_LATER_START_WAITS,
+}
+
+
+def requeue_cause_of(reason: LaterStartRequeue) -> RequeueCause:
+    """The (uncounted) requeue cause a later start's requeue carries."""
+    return _REQUEUE_CAUSES[reason]
+
+
+@dataclass(frozen=True)
+class Proceed:
+    """Start: nothing the old record names stands in the way."""
+
+
+@dataclass(frozen=True)
+class Recut:
+    """Re-cut the task fresh off main: *edge*'s work will never land."""
+
+    edge: BaseEdge
+
+
+@dataclass(frozen=True)
+class Requeue:
+    """Do not start now: back to pending, uncounted."""
+
+    reason: LaterStartRequeue
+    detail: str = ''
+
+
+LaterStartVerdict = Proceed | Recut | Requeue
+
+_FINISHED: frozenset[str] = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED})
+
+
+def dependency_answer(
+    landed: LandedAnswer, attempt_state: AttemptState | None, status: str | None,
+) -> DependencyAnswer:
+    """One dependency edge's answer, from the landed question, its task's current attempt state and its status (None: unreadable)."""
+    if landed in (LandedAnswer.LANDED_AS_BUILT_ON, LandedAnswer.LANDED_CHANGED):
+        return DependencyAnswer.COVERED
+    if landed is LandedAnswer.UNKNOWN:
+        return DependencyAnswer.UNKNOWN
+    if attempt_state is AttemptState.SEALED:
+        return DependencyAnswer.COVERED
+    if status is None:
+        return DependencyAnswer.UNKNOWN
+    if status in _FINISHED:
+        return DependencyAnswer.NEVER_LANDS
+    return DependencyAnswer.WAITS
+
+
+def later_start_verdict(answers: Iterable[tuple[BaseEdge, DependencyAnswer]]) -> LaterStartVerdict:
+    """Any edge that never lands re-cuts (the first by task id); else any unknown, then any waiting, requeues; else proceed."""
+    ordered = sorted(answers, key=lambda pair: pair[0].task)
+    never = [edge for edge, answer in ordered if answer is DependencyAnswer.NEVER_LANDS]
+    if never:
+        return Recut(never[0])
+    for answer, reason in (
+        (DependencyAnswer.UNKNOWN, LaterStartRequeue.UNKNOWN),
+        (DependencyAnswer.WAITS, LaterStartRequeue.DEPENDENCY_UNSEALED),
+    ):
+        tasks = [edge.task for edge, given in ordered if given is answer]
+        if tasks:
+            return Requeue(reason, f'dependencies {", ".join(tasks)} answer {answer.value}')
+    return Proceed()
+
+
+def dependency_edges_to_ask(entry: SettleEntry) -> tuple[BaseEdge, ...] | Requeue:
+    """The DEPENDENCY edges of a STACKED entry, by task id; an UNREADABLE entry answers Requeue(UNKNOWN); any other asks none."""
+    if entry.state is SettleEntryState.UNREADABLE:
+        return Requeue(LaterStartRequeue.UNKNOWN, entry.detail)
+    if entry.state is not SettleEntryState.STACKED:
+        return ()
+    return tuple(sorted(
+        (edge for edge in entry.edges if edge.kind is EdgeKind.DEPENDENCY), key=lambda edge: edge.task,
+    ))
+
+
+class LaterStartScheduler(Protocol):
+    """What the later start reads of the scheduler; ``Scheduler`` is one."""
+
+    @property
+    def attempts(self) -> AttemptView: ...
+
+    async def get_statuses(
+        self, ids: list[str] | None = ...,
+    ) -> tuple[dict[str, str], Exception | None]: ...
+
+
+class LaterStartRows(DispatchedRows, LandingRows, Protocol):
+    """The event-store rows the landed question reads: the start that built the task, and each edge task's landing."""
+
+
+async def ask_later_start(
+    task_id: str,
+    *,
+    marked: bool,
+    git_ops: GitOps,
+    run: GitRunner,
+    scheduler: LaterStartScheduler,
+    rows: LaterStartRows | None,
+) -> LaterStartVerdict:
+    """Ask PRD 5.8's later-start question of *task_id*'s branch. Never raises.
+
+    A failure to read the ledger answers as the settle's entry does
+    (``queued_work_settle.py::classify_settle_entry``): unknown for a task
+    carrying the early-start mark (*marked*), proceed for one without.  With
+    no *rows* every dependency edge answers unknown.
+    """
+    full_branch = f'{git_ops.config.branch_prefix}{task_id}'
+    try:
+        entry = await read_settle_entry(StackBaseLedger(git_ops.project_root, run), full_branch, marked=marked)
+    except Exception as exc:
+        logger.warning('Task %s: reading its stack-base record at a later start raised', task_id, exc_info=True)
+        if marked:
+            return Requeue(LaterStartRequeue.UNKNOWN, f'the stack-base record of {full_branch} is unreadable: {exc!r}')
+        return Proceed()
+    edges = dependency_edges_to_ask(entry)
+    if isinstance(edges, Requeue) or not edges:
+        return edges if isinstance(edges, Requeue) else Proceed()
+    statuses = await _statuses(scheduler, [edge.task for edge in edges])
+    answers = [
+        (edge, await _answer(task_id, edge, entry, git_ops=git_ops, scheduler=scheduler, rows=rows, statuses=statuses))
+        for edge in edges
+    ]
+    return later_start_verdict(answers)
+
+
+async def _statuses(scheduler: LaterStartScheduler, ids: Sequence[str]) -> Mapping[str, str]:
+    """The edge tasks' statuses in one read; empty (every status unreadable) when the read fails."""
+    try:
+        statuses, error = await scheduler.get_statuses(list(ids))
+    except Exception:
+        logger.warning('Reading the statuses of dependencies %s at a later start raised', list(ids), exc_info=True)
+        return {}
+    if error is not None:
+        logger.warning('Reading the statuses of dependencies %s at a later start failed: %r', list(ids), error)
+        return {}
+    return statuses
+
+
+async def _answer(
+    task_id: str,
+    edge: BaseEdge,
+    entry: SettleEntry,
+    *,
+    git_ops: GitOps,
+    scheduler: LaterStartScheduler,
+    rows: LaterStartRows | None,
+    statuses: Mapping[str, str],
+) -> DependencyAnswer:
+    if rows is None:
+        logger.warning('Task %s: no event store, so dependency %s answers unknown at a later start', task_id, edge.task)
+        return DependencyAnswer.UNKNOWN
+    try:
+        start = built_on_start(rows, task_id, entry.base)
+        if start is None:
+            logger.warning(
+                'Task %s: no early_start_dispatched row names base %s; dependency %s answers unknown',
+                task_id, entry.base, edge.task,
+            )
+            return DependencyAnswer.UNKNOWN
+        landings = recorded_landings(rows, edge.task)
+        landed = await answer_landed_question(git_ops, tip=edge.tip, start=start, landings=landings)
+    except Exception:
+        logger.warning(
+            'Task %s: asking whether dependency %s landed raised; it answers unknown', task_id, edge.task,
+            exc_info=True,
+        )
+        return DependencyAnswer.UNKNOWN
+    attempt = scheduler.attempts.current(edge.task)
+    state = None if attempt is None else scheduler.attempts.state(attempt)
+    answer = dependency_answer(landed.answer, state, statuses.get(edge.task))
+    logger.info(
+        'Task %s later start: dependency %s is %s (landed %s, attempt %s, status %s)',
+        task_id, edge.task, answer.value, landed.answer.value, state, statuses.get(edge.task),
+    )
+    return answer

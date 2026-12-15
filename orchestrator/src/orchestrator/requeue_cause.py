@@ -74,6 +74,12 @@ class RequeueCause(StrEnum):
     QUEUED_WORK_RESTACK_CONFLICT = 'queued_work_restack_conflict'
     """The settle at merge entry could not re-stack the task: its own commits conflict with the new base, or the tips no longer merge (plans/start-on-queued-work-prd.md 5.6)."""
 
+    QUEUED_WORK_LATER_START_UNKNOWN = 'queued_work_later_start_unknown'
+    """A later start could not tell where a dependency its branch is built on stands (plans/start-on-queued-work-prd.md 5.8)."""
+
+    QUEUED_WORK_LATER_START_WAITS = 'queued_work_later_start_waits'
+    """A later start found a dependency its branch is built on neither landed nor sealed (plans/start-on-queued-work-prd.md 5.8)."""
+
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""
 
@@ -92,4 +98,6 @@ UNCOUNTED_REQUEUE_CAUSES: frozenset[RequeueCause] = frozenset({
     RequeueCause.QUEUED_WORK_START_ABANDONED,
     RequeueCause.QUEUED_WORK_RETURNED,
     RequeueCause.QUEUED_WORK_RESTACK_CONFLICT,
+    RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN,
+    RequeueCause.QUEUED_WORK_LATER_START_WAITS,
 })
