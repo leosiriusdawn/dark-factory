@@ -12,12 +12,9 @@ plan 1's reader, loaded from the blob main shipped just before β
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import subprocess
-import sys
-import uuid
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -26,6 +23,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _declared_link_graph_writes import graph_write_service, run_enqueued_write
+from _fm_helpers import load_script_module
 from _routing_graph import backend_over, entity_edge, name_graph
 from _task_facts_store import TaskFactsStore
 from mcp.server.fastmcp import FastMCP
@@ -292,16 +290,7 @@ def _plan_ones_reader(tmp_path: Path) -> ModuleType:
     ).stdout
     source = tmp_path / 'plan_one_live_task_status.py'
     source.write_text(blob)
-    name = f'plan_one_live_task_status_{uuid.uuid4().hex}'
-    spec = importlib.util.spec_from_file_location(name, source)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        del sys.modules[name]
-    return module
+    return load_script_module(source, mod_name='plan_one_live_task_status')
 
 
 class TestB12PlanOnesReaderReadsANewReply:
