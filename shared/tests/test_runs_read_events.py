@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -121,7 +122,7 @@ def test_an_event_row_is_typed(tmp_path):
     assert row.event_type is _END
     assert dict(row.data) == {"turns": 3, "model": "m"}
     with pytest.raises(TypeError):
-        row.data["turns"] = 4  # type: ignore[index]
+        cast(Any, row.data)["turns"] = 4
 
 
 def test_a_retired_event_type_stays_a_plain_string(tmp_path):
@@ -168,7 +169,7 @@ def test_empty_types_are_refused():
 
 def test_a_plain_string_type_is_refused_naming_it():
     with pytest.raises(TypeError) as excinfo:
-        events_of_types([_STARTED, "task_started"])  # type: ignore[list-item]
+        events_of_types(cast(Any, [_STARTED, "task_started"]))
 
     assert "'task_started'" in str(excinfo.value)
 

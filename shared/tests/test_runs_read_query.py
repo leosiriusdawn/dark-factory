@@ -14,6 +14,7 @@ import contextlib
 import os
 import sqlite3
 from pathlib import Path
+from typing import Any, cast
 
 import aiosqlite
 import pytest
@@ -377,7 +378,7 @@ async def test_read_runs_db_async_on_a_pooled_connection_answers_unreadable_on_s
 
 def test_params_that_are_not_a_tuple_are_refused():
     with pytest.raises(TypeError):
-        RunsQuery(sql="SELECT ?", params=[1], decode=list)  # type: ignore[arg-type]
+        RunsQuery(sql="SELECT ?", params=cast(Any, [1]), decode=list)
 
 
 def test_an_empty_required_column_set_is_refused_naming_the_table():
@@ -401,7 +402,9 @@ def test_requires_columns_is_frozen_against_the_callers_dict():
     columns = {"c"}
     requirements = {"t": columns}
     # A set where a frozenset is declared: the constructor freezes what it is handed.
-    query = RunsQuery(sql="SELECT 1", params=(), decode=list, requires_columns=requirements)  # type: ignore[arg-type]
+    query = RunsQuery(
+        sql="SELECT 1", params=(), decode=list, requires_columns=cast(Any, requirements)
+    )
 
     requirements["u"] = {"d"}
     columns.add("e")
@@ -409,7 +412,7 @@ def test_requires_columns_is_frozen_against_the_callers_dict():
     assert dict(query.requires_columns) == {"t": frozenset({"c"})}
     assert isinstance(query.requires_columns["t"], frozenset)
     with pytest.raises(TypeError):
-        query.requires_columns["v"] = frozenset({"x"})  # type: ignore[index]
+        cast(Any, query.requires_columns)["v"] = frozenset({"x"})
 
 
 # --- open_runs_db ------------------------------------------------------------
