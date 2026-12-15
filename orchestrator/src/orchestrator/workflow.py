@@ -296,6 +296,8 @@ from orchestrator.queued_work_settle import (
     SettleEntry,
     SettleEntryState,
     SettleScheduler,
+    SettleVerifyRed,
+    VerifyRed,
     read_settle_entry,
     wait_for_change_or_timeout,
 )
@@ -3597,165 +3599,9 @@ class TaskWorkflow:
             if _r is not None:
                 return _r
             # Normal path: EXECUTE + VERIFY + REVIEW loop (with escalation retry)
-            while True:
-                if (refused := await self._hand_off_lane_plan()) is not None:
-                    return refused
-                outcome = await self._execute_verify_review_loop()
-                if outcome == WorkflowOutcome.ESCALATED:
-                    # Read before the steward can act: a record pending when the
-                    # round ended answers it, however early it is resolved.
-                    ended_round = {e.id for e in self._check_escalations() if _is_gating_escalation(e)}
-                    self._enter_phase(WorkflowState.ESCALATED)
-                    await self._ensure_steward_started()
-                    logger.info(f'Task {self.task_id}: waiting for escalation resolution')
-                    try:
-                        carried = await self._wait_for_resolution()
-                    except _HumanHandoff as handoff:
-                        return await self._mark_blocked(
-                            handoff.block_reason,
-                            detail=_format_reescalation_detail(handoff.escalations),
-                            skip_escalation=True,
-                        )
-                    # If branch is already on main AND has genuine prior
-                    # implementation work (e.g. steward merged during
-                    # resolution), skip re-implementation — proceed to
-                    # MERGE which will detect already_merged. A raw
-                    # is_ancestor check alone is NOT enough: an empty
-                    # branch's tip IS main's HEAD, so is_ancestor trivially
-                    # passes and would wrongly skip resume, leaving the
-                    # branch un-implemented (task 2504). wt_head is passed
-                    # for the SHA-primary has-work signal — this path holds
-                    # a reliable post-execution HEAD, so an empty branch
-                    # correctly resolves has_work=False and resume proceeds.
-                    _, wt_head_raw, _ = await _run(
-                        ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
-                    )
-                    wt_head = wt_head_raw.strip()
-                    esc_main_sha = await self.git_ops.get_main_sha()
-                    if await self._branch_work_landed_on_main(
-                        wt_head, esc_main_sha, wt_head=wt_head,
-                    ):
-                        logger.info(
-                            'Task %s: branch already on main after '
-                            'escalation resolution — skipping '
-                            're-implementation', self.task_id,
-                        )
-                        break
-
-                    # Honor steward terminal decisions BEFORE resuming the
-                    # implementer.  The steward may have set the task to
-                    # done / cancelled / deferred / blocked while resolving
-                    # the L0 (e.g. queued a follow-up task that is now the
-                    # durable fix and deferred this one onto it).  Without
-                    # this guard the resume loop keeps invoking the
-                    # implementer/debugger until verify-attempt budget
-                    # exhausts — burning $7-8 per cycle on a task the
-                    # steward already decided to park.  Mirrors the inline
-                    # returns inside _mark_blocked (~L3125–3168) but
-                    # bypasses it so we do NOT file an L1 for what is an
-                    # intentional steward terminal decision.
-                    #
-                    # The guard itself lives in
-                    # _honour_steward_terminal_decision — ONE copy shared with
-                    # _handle_merge_gate_escalations, which needs the identical
-                    # (and identically ORDER-SENSITIVE) logic.  See that
-                    # method's docstring for why 'done' must be tested before
-                    # WORKFLOW_PRESERVE_STATUSES.
-                    _terminal = await self._honour_steward_terminal_decision(
-                        context='during escalation resolution',
-                    )
-                    if _terminal is not None:
-                        return _terminal
-
-                    # Fix 2 — anti-thrash guard for repeated infra-issue
-                    # resumes on the same root cause.  Status is confirmed
-                    # non-terminal here (Fix 1 guard above), so it's safe
-                    # to count this as a real resume attempt.  At
-                    # threshold the helper short-circuits to BLOCKED + L1
-                    # so a human can intervene rather than the orchestrator
-                    # dispatching the implementer/debugger again.
-                    thrash_outcome = await self._check_infra_resume_thrash()
-                    if thrash_outcome is not None:
-                        return thrash_outcome
-
-                    # Fold any steward-granted scope expansion (task 2505)
-                    # into plan.files/metadata.files/locks BEFORE resuming
-                    # the implementer — otherwise the grant lives only as
-                    # free-text resolution prose and the resumed
-                    # implementer's briefing/_task_files never reflect the
-                    # expanded scope. granted_files is read from resolved
-                    # escalation records, not from the prose in `carried`.
-                    grants = await self._collect_granted_files(
-                        answering=ended_round | {item.escalation_id for item in carried if item.answered_this_round},
-                    )
-                    if grants.granted:
-                        plan = self._adopt_live_plan()
-                        current_files = plan.get('files', [])
-                        new_files = current_files + grants.to_fold(plan)
-                        # Fire whenever the grant actually WIDENS the file
-                        # set — not only on a module-set change. A
-                        # same-package sibling grant leaves the module set
-                        # unchanged yet still must reach plan.files /
-                        # metadata.files / _task_files, so route every real
-                        # widen through _set_task_scope. (Task 2505 reviewer
-                        # regression: the old `set(new_modules) !=
-                        # set(self.modules)` gate silently dropped a
-                        # same-module grant — plan.files was never widened.)
-                        # _set_task_scope only runs on a real widen; when it
-                        # reports the scope NOT applied (a genuine
-                        # cross-module lock conflict) we requeue.
-                        if new_files != current_files and not (
-                            scope := await self._set_task_scope(new_files)
-                        ).applied:
-                            # Lock conflict on a genuine cross-module
-                            # expansion: the scheduler already requeued the
-                            # task to pending and persisted
-                            # metadata.files=new_files on its own (plan.json
-                            # was widened to match by _set_task_scope before
-                            # the conflict was detected). Do NOT resume the
-                            # implementer under a lock a sibling task still
-                            # holds — requeue and let this task redispatch
-                            # once the lock frees.
-                            # _requeue_on_lock_conflict re-derives the
-                            # missing modules from new_files (α-strip via
-                            # derive_modules, task 2373 amendment) on the
-                            # same basis as the real conflict detection in
-                            # _reconcile_scope_locks — a directory-shaped
-                            # grant entry must not manufacture a phantom
-                            # subtree module in the diagnostic.
-                            return await self._requeue_on_lock_conflict(
-                                scope, new_files, 'scope_grant_lock_conflict',
-                                'Scope grant',
-                            )
-
-                    if (refused := await self._hand_off_lane_plan()) is not None:
-                        return refused
-                    # Resume with resolution context
-                    logger.info(f'Task {self.task_id}: resuming after escalation resolution')
-                    async def build_resume_prompt(
-                        scope_drift: ScopeDriftReport | None,
-                        carried: tuple[CarriedResolution, ...] = carried,
-                    ) -> str:
-                        assert self.worktree is not None
-                        return await self.briefing.build_resume_prompt(
-                            self.task, self._live_plan(),
-                            render_issue_context(
-                                [e for e in self._check_escalations() if is_queue_handoff(e)],
-                                carried,
-                            ),
-                            render_carried_resolutions(carried), self.worktree,
-                            scope_drift=scope_drift,
-                        )
-
-                    await self._invoke_writer(
-                        IMPLEMENTER, build_resume_prompt,
-                        boundary=ScopeBoundary.ESCALATION_RESUME,
-                        iteration=self.metrics.execute_iterations,
-                    )
-                    continue
-                if outcome != WorkflowOutcome.DONE:
-                    return outcome
-                break
+            outcome = await self._execute_verify_review_with_escalations()
+            if outcome != WorkflowOutcome.DONE:
+                return outcome
 
             # MERGE + SUCCESS/finalise tail — extracted into _merge_and_finalise
             # (task 2795) so the merge-retry resume guard can reuse it. Always
@@ -4305,6 +4151,175 @@ class TaskWorkflow:
             )
         )
 
+    async def _execute_verify_review_with_escalations(self) -> WorkflowOutcome:
+        """EXECUTE, VERIFY+DEBUGFIX and REVIEW, waiting out and resuming after each gating escalation.
+
+        DONE once the branch is ready for the merge phase; any other outcome
+        is terminal for the dispatch. ``_drive`` calls it before its merge
+        tail, and the way back from the settle at merge entry calls it again
+        (plans/start-on-queued-work-prd.md 5.6 step 5): on that re-entry every
+        plan step is done, so EXECUTE runs no iteration and the debugger
+        works the red verify under the ordinary verify budget.
+        """
+        assert self.worktree is not None
+        while True:
+            if (refused := await self._hand_off_lane_plan()) is not None:
+                return refused
+            outcome = await self._execute_verify_review_loop()
+            if outcome == WorkflowOutcome.ESCALATED:
+                # Read before the steward can act: a record pending when the
+                # round ended answers it, however early it is resolved.
+                ended_round = {e.id for e in self._check_escalations() if _is_gating_escalation(e)}
+                self._enter_phase(WorkflowState.ESCALATED)
+                await self._ensure_steward_started()
+                logger.info(f'Task {self.task_id}: waiting for escalation resolution')
+                try:
+                    carried = await self._wait_for_resolution()
+                except _HumanHandoff as handoff:
+                    return await self._mark_blocked(
+                        handoff.block_reason,
+                        detail=_format_reescalation_detail(handoff.escalations),
+                        skip_escalation=True,
+                    )
+                # If branch is already on main AND has genuine prior
+                # implementation work (e.g. steward merged during
+                # resolution), skip re-implementation — proceed to
+                # MERGE which will detect already_merged. A raw
+                # is_ancestor check alone is NOT enough: an empty
+                # branch's tip IS main's HEAD, so is_ancestor trivially
+                # passes and would wrongly skip resume, leaving the
+                # branch un-implemented (task 2504). wt_head is passed
+                # for the SHA-primary has-work signal — this path holds
+                # a reliable post-execution HEAD, so an empty branch
+                # correctly resolves has_work=False and resume proceeds.
+                _, wt_head_raw, _ = await _run(
+                    ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
+                )
+                wt_head = wt_head_raw.strip()
+                esc_main_sha = await self.git_ops.get_main_sha()
+                if await self._branch_work_landed_on_main(
+                    wt_head, esc_main_sha, wt_head=wt_head,
+                ):
+                    logger.info(
+                        'Task %s: branch already on main after '
+                        'escalation resolution — skipping '
+                        're-implementation', self.task_id,
+                    )
+                    return WorkflowOutcome.DONE
+
+                # Honor steward terminal decisions BEFORE resuming the
+                # implementer.  The steward may have set the task to
+                # done / cancelled / deferred / blocked while resolving
+                # the L0 (e.g. queued a follow-up task that is now the
+                # durable fix and deferred this one onto it).  Without
+                # this guard the resume loop keeps invoking the
+                # implementer/debugger until verify-attempt budget
+                # exhausts — burning $7-8 per cycle on a task the
+                # steward already decided to park.  Mirrors the inline
+                # returns inside _mark_blocked (~L3125–3168) but
+                # bypasses it so we do NOT file an L1 for what is an
+                # intentional steward terminal decision.
+                #
+                # The guard itself lives in
+                # _honour_steward_terminal_decision — ONE copy shared with
+                # _handle_merge_gate_escalations, which needs the identical
+                # (and identically ORDER-SENSITIVE) logic.  See that
+                # method's docstring for why 'done' must be tested before
+                # WORKFLOW_PRESERVE_STATUSES.
+                _terminal = await self._honour_steward_terminal_decision(
+                    context='during escalation resolution',
+                )
+                if _terminal is not None:
+                    return _terminal
+
+                # Fix 2 — anti-thrash guard for repeated infra-issue
+                # resumes on the same root cause.  Status is confirmed
+                # non-terminal here (Fix 1 guard above), so it's safe
+                # to count this as a real resume attempt.  At
+                # threshold the helper short-circuits to BLOCKED + L1
+                # so a human can intervene rather than the orchestrator
+                # dispatching the implementer/debugger again.
+                thrash_outcome = await self._check_infra_resume_thrash()
+                if thrash_outcome is not None:
+                    return thrash_outcome
+
+                # Fold any steward-granted scope expansion (task 2505)
+                # into plan.files/metadata.files/locks BEFORE resuming
+                # the implementer — otherwise the grant lives only as
+                # free-text resolution prose and the resumed
+                # implementer's briefing/_task_files never reflect the
+                # expanded scope. granted_files is read from resolved
+                # escalation records, not from the prose in `carried`.
+                grants = await self._collect_granted_files(
+                    answering=ended_round | {item.escalation_id for item in carried if item.answered_this_round},
+                )
+                if grants.granted:
+                    plan = self._adopt_live_plan()
+                    current_files = plan.get('files', [])
+                    new_files = current_files + grants.to_fold(plan)
+                    # Fire whenever the grant actually WIDENS the file
+                    # set — not only on a module-set change. A
+                    # same-package sibling grant leaves the module set
+                    # unchanged yet still must reach plan.files /
+                    # metadata.files / _task_files, so route every real
+                    # widen through _set_task_scope. (Task 2505 reviewer
+                    # regression: the old `set(new_modules) !=
+                    # set(self.modules)` gate silently dropped a
+                    # same-module grant — plan.files was never widened.)
+                    # _set_task_scope only runs on a real widen; when it
+                    # reports the scope NOT applied (a genuine
+                    # cross-module lock conflict) we requeue.
+                    if new_files != current_files and not (
+                        scope := await self._set_task_scope(new_files)
+                    ).applied:
+                        # Lock conflict on a genuine cross-module
+                        # expansion: the scheduler already requeued the
+                        # task to pending and persisted
+                        # metadata.files=new_files on its own (plan.json
+                        # was widened to match by _set_task_scope before
+                        # the conflict was detected). Do NOT resume the
+                        # implementer under a lock a sibling task still
+                        # holds — requeue and let this task redispatch
+                        # once the lock frees.
+                        # _requeue_on_lock_conflict re-derives the
+                        # missing modules from new_files (α-strip via
+                        # derive_modules, task 2373 amendment) on the
+                        # same basis as the real conflict detection in
+                        # _reconcile_scope_locks — a directory-shaped
+                        # grant entry must not manufacture a phantom
+                        # subtree module in the diagnostic.
+                        return await self._requeue_on_lock_conflict(
+                            scope, new_files, 'scope_grant_lock_conflict',
+                            'Scope grant',
+                        )
+
+                if (refused := await self._hand_off_lane_plan()) is not None:
+                    return refused
+                # Resume with resolution context
+                logger.info(f'Task {self.task_id}: resuming after escalation resolution')
+                async def build_resume_prompt(
+                    scope_drift: ScopeDriftReport | None,
+                    carried: tuple[CarriedResolution, ...] = carried,
+                ) -> str:
+                    assert self.worktree is not None
+                    return await self.briefing.build_resume_prompt(
+                        self.task, self._live_plan(),
+                        render_issue_context(
+                            [e for e in self._check_escalations() if is_queue_handoff(e)],
+                            carried,
+                        ),
+                        render_carried_resolutions(carried), self.worktree,
+                        scope_drift=scope_drift,
+                    )
+
+                await self._invoke_writer(
+                    IMPLEMENTER, build_resume_prompt,
+                    boundary=ScopeBoundary.ESCALATION_RESUME,
+                    iteration=self.metrics.execute_iterations,
+                )
+                continue
+            return outcome
+
     async def _merge_and_finalise(
         self, branch_name: str, *, repair_first: MergeOutcome | None = None,
     ) -> WorkflowOutcome:
@@ -4332,7 +4347,17 @@ class TaskWorkflow:
         reviewed = await self._reviewed_tip()
         # MERGE (skip for eval mode — no merge into main)
         if not self._worktree_external:
-            _merge_result = await self._run_merge_phase(branch_name, repair_first=repair_first)
+            while True:
+                try:
+                    _merge_result = await self._run_merge_phase(branch_name, repair_first=repair_first)
+                except SettleVerifyRed as red:
+                    _back = await self._back_from_settle_to_debug_loop(red)
+                    if _back != WorkflowOutcome.DONE:
+                        return _back
+                    repair_first = None
+                    reviewed = await self._reviewed_tip()
+                    continue
+                break
             if _merge_result in _BRANCH_FINAL_MERGE_OUTCOMES:
                 await self._flush_deferred_suggestions(reviewed)
             if _merge_result is not None:
@@ -4369,6 +4394,20 @@ class TaskWorkflow:
                     f'(non-fatal): {e}'
                 )
         return outcome
+
+    async def _back_from_settle_to_debug_loop(self, red: SettleVerifyRed) -> WorkflowOutcome:
+        """The way back from the settle at merge entry (plans/start-on-queued-work-prd.md 5.6 step 5).
+
+        The task does not submit: its attempt stays working, the steward of
+        the merge phase is stopped, and the execute-verify-review loop runs
+        again (no EXECUTE iteration, the debugger under the ordinary verify
+        budget, a review of its change). DONE sends the caller back to the
+        top of the merge phase, where the task settles again; its first-enqueue
+        time was stamped at the first merge entry and is kept.
+        """
+        logger.info('Task %s: %s; back to the debug loop', self.task_id, red)
+        await self._stop_and_clear_steward()
+        return await self._execute_verify_review_with_escalations()
 
     async def _reviewed_tip(self) -> ReviewedTip:
         """The head the final review passed and its fork point, read before the merge: once the branch lands, main contains the head."""
@@ -5113,6 +5152,13 @@ class TaskWorkflow:
             )
         if isinstance(verdict, Blocked):
             return await self._mark_blocked(verdict.reason, detail=verdict.reason, merge_phase=True)
+        if isinstance(verdict, VerifyRed):
+            # After the replay the record is gone, so the next merge entry
+            # reads no settle; its first submission is still the settle's.
+            if not verdict.after_restack:
+                self._settle_submission_owed = True
+            await self._leave_pre_enqueue_window()
+            raise SettleVerifyRed(verdict)
         return await self._mark_blocked(f'The settle at merge entry ended {verdict!r}', merge_phase=True)
 
     async def _settle_wait(self, change: Awaitable[int], timeout: float) -> bool:

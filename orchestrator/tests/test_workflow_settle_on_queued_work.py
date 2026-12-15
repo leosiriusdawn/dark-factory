@@ -358,7 +358,8 @@ class TestRow28TheWayBackToTheDebugLoop:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
-            scene.verify.script['N'] = [True, False]
+            # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
+            scene.verify.script['N'] = [True, False, False]
             at_debugger = _watch_debugger(scene)
             n_slot = scene.start(pending('N', 'f.py'))
             await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
@@ -390,7 +391,8 @@ class TestRow28TheWayBackToTheDebugLoop:
             await _seed(scene, 'f.py')
             s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
             scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
-            scene.verify.script['N'] = [True, False]
+            # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
+            scene.verify.script['N'] = [True, False, False]
             at_debugger = _watch_debugger(scene)
             n_slot = scene.start(pending('N', 'f.py'))
             await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)

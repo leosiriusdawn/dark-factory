@@ -84,6 +84,7 @@ __all__ = [
     'Returned',
     'SettleVerdict',
     'Settled',
+    'SettleVerifyRed',
     'VerifyRed',
     'SettleEntry',
     'SettleEntryState',
@@ -456,6 +457,20 @@ class VerifyRed:
     after_restack: bool
 
 
+class SettleVerifyRed(Exception):
+    """The merge phase's way back to the debug loop on a :class:`VerifyRed` verdict (PRD 5.6 step 5).
+
+    Raised only by the workflow's settle call site and caught by its merge
+    tail, which re-enters the execute-verify-review loop and then the merge
+    phase from its top; so the way back exists only for a task that settles.
+    """
+
+    def __init__(self, verdict: VerifyRed) -> None:
+        stage = 'a re-stack' if verdict.after_restack else 'the replay onto main'
+        super().__init__(f'the verify after {stage} at merge entry is red')
+        self.verdict = verdict
+
+
 @dataclass(frozen=True)
 class Blocked:
     """The settle cannot go on: the task is blocked with an escalation naming *reason*."""
@@ -552,6 +567,8 @@ class QueuedWorkSettle:
         self._restacks = 0
         self._cut: list[EdgeAnswer] = []
         self._start: BuiltOnStart | None = None
+        #: The register moment the task was last built on its edges (a re-stack); None for its claim.
+        self._built_at: int | None = None
         self._wall_clock = wall_clock
         self._unknown_streak = 0
         self._filed_unknown = False
@@ -590,6 +607,9 @@ class QueuedWorkSettle:
 
     async def run(self) -> SettleVerdict:
         """Settle the task; its alarms are closed however the settle ends, a cancelled slot included."""
+        # A later merge entry (after the way back to the debug loop) wrote its
+        # pre-enqueue stamps again: the first wait of this run leaves them.
+        self._left_window = False
         try:
             return await self._settle()
         finally:
@@ -597,7 +617,7 @@ class QueuedWorkSettle:
 
     async def _settle(self) -> SettleVerdict:
         attempt = self._own_attempt()
-        built_at = attempt.serial
+        built_at = attempt.serial if self._built_at is None else self._built_at
         while True:
             moment = self._register.moment
             answers = await self._ask(built_at)
@@ -738,7 +758,7 @@ class QueuedWorkSettle:
         self._entry = SettleEntry(SettleEntryState.STACKED, built.commit, built.edges)
         self._start = BuiltOnStart(built.main, now)
         self._scheduler.keep_edges(self._task_id, [answer.attempt for answer in live if answer.attempt is not None])
-        built_at = self._register.moment
+        built_at = self._built_at = self._register.moment
         if not await self._verify():
             return VerifyRed(after_restack=True)
         return built_at

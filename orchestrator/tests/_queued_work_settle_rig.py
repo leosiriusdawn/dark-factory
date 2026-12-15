@@ -321,7 +321,7 @@ class ScriptedAgents:
 
     The architect plans one impl step over the files of ``work[task]``; the
     implementer commits ``work[task]`` and marks its steps done; the debugger
-    commits ``fixes[task]`` (a file of its own by default); every reviewer
+    commits ``fixes[task]`` (a file of its own, numbered per call, by default); every reviewer
     passes; the merger writes ``resolutions[task]`` to each conflicted path of
     a paused replay and stages it, or declines when the task has none.
     """
@@ -354,7 +354,10 @@ class ScriptedAgents:
         if role == 'implementer':
             return await self._implement(task_id, cwd)
         if role == 'debugger':
-            await commit_files(cwd, self.fixes.get(task_id) or {f'{task_id.lower()}-fix.txt': 'fixed\n'}, f'{task_id}: fix')
+            # Numbered by default, so a second fix is a commit too.
+            fixed = len([call for call in self.calls if call.task_id == task_id and call.role == 'debugger'])
+            fix = self.fixes.get(task_id) or {f'{task_id.lower()}-fix.txt': f'fixed {fixed}\n'}
+            await commit_files(cwd, fix, f'{task_id}: fix')
             return AgentResult(success=True, output='Fixed', cost_usd=0.1)
         if role.startswith('reviewer'):
             return self._review(role, cwd, str(kwargs.get('session_id') or 'sid'))
