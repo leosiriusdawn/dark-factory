@@ -27,6 +27,7 @@ from _queued_work_settle_rig import (
     own_file,
 )
 from _stacked_repo import commit_files, git
+from escalation.models import Escalation
 
 from orchestrator import queued_work_settle
 from orchestrator.attempt_register import AttemptState
@@ -37,6 +38,7 @@ from orchestrator.git_ops import _run
 from orchestrator.lock_table import EdgeKind
 from orchestrator.own_work_replay import OwnWorkReplay, ReplayOutcome
 from orchestrator.queued_work_settle import (
+    SETTLE_AGENT_ROLE,
     SETTLE_BLOCK_REASON_PREFIX,
     Blocked,
     EdgeAnswer,
@@ -51,10 +53,12 @@ from orchestrator.queued_work_settle import (
     VerifyRed,
     answer_edges,
     built_on_start,
+    close_settle_alarms,
     read_settle_entry,
 )
 from orchestrator.ref_ledger import GitRunner
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.workflow import _is_gating_escalation
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
@@ -872,3 +876,141 @@ class TestThePausedReplay:
         assert isinstance(verdict, Blocked)
         assert 'injected abort failure' in verdict.reason
         assert _S_FILE in verdict.reason
+
+
+def _alarms(scene: SettleScene, *, status: str | None = 'pending', category: str | None = None) -> list[Escalation]:
+    return [
+        esc for esc in scene.escalations.get_by_task(N, status=status, agent_role=SETTLE_AGENT_ROLE)
+        if category is None or esc.category == category
+    ]
+
+
+def _alerting(scene: SettleScene, monkeypatch: pytest.MonkeyPatch, *, alert_secs: float = 600.0) -> None:
+    monkeypatch.setattr(scene.config.early_start, 'merge_entry_alert_secs', alert_secs)
+
+
+class TestTheWaitAlarm:
+    async def test_a_long_wait_files_one_non_gating_escalation_that_closes_when_the_wait_ends(
+        self, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        _alerting(scene, monkeypatch)
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        await settling.wait.elapse()
+        await settling.waits(2)
+        assert _alarms(scene) == []
+
+        for asked in range(3, 6):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+
+        [alarm] = _alarms(scene)
+        assert alarm.level == 1
+        assert alarm.severity == 'blocking'
+        assert alarm.category == 'merge_request_stuck'
+        assert not _is_gating_escalation(alarm)
+        for task_id in ('S1', 'S2'):
+            assert f'task {task_id} attempt {scene.attempt(task_id).serial}' in alarm.detail
+
+        for task_id in ('S1', 'S2'):
+            await scene.land_as_built_on(task_id)
+            scene.end(task_id)
+        assert settling.task is not None
+        verdict = await asyncio.wait_for(settling.task, timeout=120)
+
+        assert isinstance(verdict, Settled)
+        assert _alarms(scene) == []
+        [closed] = _alarms(scene, status=None)
+        assert closed.id == alarm.id and closed.status == 'resolved'
+
+    async def test_a_cancelled_settle_closes_its_wait_alarm(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        _alerting(scene, monkeypatch, alert_secs=300.0)
+        settling = await _settling(scene)
+        await settling.waits(1)
+        await settling.wait.elapse()
+        await settling.waits(2)
+        assert len(_alarms(scene)) == 1
+
+        await settling.stop()
+
+        assert _alarms(scene) == []
+        assert [esc.status for esc in _alarms(scene, status=None)] == ['resolved']
+
+
+class TestTheUnknownStreakAlarm:
+    async def test_unknown_rounds_in_a_row_file_one_escalation_and_nothing_moves(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        n_tip = await scene.tip(N)
+        await scene.land_as_built_on('S')
+
+        def raising(*_args, **_kwargs):
+            raise RuntimeError('injected read failure')
+
+        monkeypatch.setattr(scene.store, 'latest_merge_finalized', raising)
+        settling = await _settling(scene)
+        await settling.waits(1)
+        for asked in range(2, 6):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+
+        [alarm] = _alarms(scene)
+        assert alarm.category == 'landing_detector_git_error'
+        assert alarm.level == 1 and alarm.severity == 'blocking'
+        assert not _is_gating_escalation(alarm)
+        assert 'injected read failure' in alarm.detail
+        assert settling.task is not None and not settling.task.done()
+        assert await scene.tip(N) == n_tip
+        assert settling.verify.calls == 0
+        await settling.stop()
+        assert _alarms(scene) == []
+
+    async def test_a_known_round_resets_the_streak(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        real = scene.store.latest_merge_finalized
+        faulty = {'on': True}
+
+        def flaky(*args, **kwargs):
+            if faulty['on']:
+                raise RuntimeError('injected read failure')
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(scene.store, 'latest_merge_finalized', flaky)
+        settling = await _settling(scene)
+        await settling.waits(1)
+        await settling.wait.elapse()
+        await settling.waits(2)
+        faulty['on'] = False
+        await settling.wait.elapse()
+        await settling.waits(3)
+        faulty['on'] = True
+        for asked in range(4, 6):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+
+        assert _alarms(scene) == []
+        await settling.stop()
+
+
+class TestCloseSettleAlarms:
+    async def test_it_resolves_every_pending_alarm_of_the_settle(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch)
+        queue = scene.escalations
+        for task_id, category in (('N', 'merge_request_stuck'), ('M', 'landing_detector_git_error')):
+            queue.submit(Escalation(
+                id=queue.make_id(task_id), task_id=task_id, agent_role=SETTLE_AGENT_ROLE, severity='blocking',
+                category=category, summary='left from before a restart', level=1,
+            ))
+        other = Escalation(
+            id=queue.make_id('N'), task_id='N', agent_role='someone-else', severity='blocking',
+            category='merge_request_stuck', summary='not the settle', level=1,
+        )
+        queue.submit(other)
+
+        closed = close_settle_alarms(queue)
+
+        assert len(closed) == 2
+        assert [esc.id for esc in queue.get_pending()] == [other.id]
+        assert close_settle_alarms(None) == []

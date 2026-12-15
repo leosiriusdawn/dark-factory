@@ -37,7 +37,7 @@ def test_the_code_default():
     """One test on purpose: T10 of ``plans/start-on-queued-work-prd.md`` turns ``enabled`` on by changing this one value."""
     assert OrchestratorConfig().early_start == EarlyStartConfig(
         enabled=False,
-        merge_entry_alert_secs=43200,
+        merge_entry_alert_secs=129600,
         unknown_streak_alert=3,
         requeue_streak_alert=3,
         settle_poll_secs=300,
@@ -57,7 +57,7 @@ def test_a_yaml_stanza_overrides_the_named_leaves_only(tmp_path: Path):
     early_start = load_config(config_file).early_start
 
     assert early_start == EarlyStartConfig(enabled=True, unknown_streak_alert=7)
-    assert early_start.merge_entry_alert_secs == 43200
+    assert early_start.merge_entry_alert_secs == 129600
 
 
 def test_a_reload_applies_to_the_live_config():
