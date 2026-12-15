@@ -189,7 +189,7 @@ from orchestrator.worktree_hooks_arm import arm_worktree_hooks
 from orchestrator.worktree_identity import (
     identities_match,
     read_worktree_title,
-    worktree_holds_task,
+    worktree_records_another_task,
 )
 
 logger = logging.getLogger(__name__)
@@ -8269,11 +8269,11 @@ class GitOps:
 
         **Identity guard**:
             An in-memory map hit is judged by task id
-            (:func:`worktree_holds_task`), never by title, so a retitled task
-            resumes its own lane.  A lane whose metadata records ANOTHER task
-            is routed as a registered-lane acquisition, which keeps this
-            task's commits.  The disk backstop's *expected_title* check is
-            task 5493's to migrate.
+            (:func:`worktree_records_another_task`), never by title, so a
+            retitled task resumes its own lane.  A lane whose metadata
+            records ANOTHER task is routed as a registered-lane acquisition,
+            which keeps this task's commits.  The disk backstop's
+            *expected_title* check is task 5493's to migrate.
 
         **Prior occupant's interrupted operation** (task 10991):
             Before routing, every acquire moves any rebase, merge, cherry-pick
@@ -8665,7 +8665,7 @@ class GitOps:
             # Moved aside on every route, before any of them touches the lane.
             await asyncio.to_thread(rebase_recovery.quarantine_interrupted_operation, lane)
 
-            if reused and not worktree_holds_task(lane, branch_name):
+            if reused and worktree_records_another_task(lane, branch_name):
                 logger.warning(
                     'acquire_warm_lane: lane %s records another task than %s; '
                     'routing it as a registered-lane acquisition',

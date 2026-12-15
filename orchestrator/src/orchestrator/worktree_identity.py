@@ -10,11 +10,12 @@ cycle-safe because ``artifacts.py`` imports only :mod:`orchestrator.config`
 this module, so ``worktree_identity -> artifacts -> config`` is a DAG.
 
 A worktree's identity is the task id its lane root records:
-:func:`worktree_holds_task`.  A title is display text that retitles change,
-so it never decides identity.
+:func:`worktree_records_another_task`.  A title is display text that
+retitles change, so it never decides identity.
 
 :func:`identities_match` and :func:`read_worktree_title` remain only for the
-title-compare sites task 5493 will migrate onto :func:`worktree_holds_task`.
+title-compare sites task 5493 will migrate onto
+:func:`worktree_records_another_task`.
 """
 
 from __future__ import annotations
@@ -81,14 +82,15 @@ def read_worktree_title(worktree: Path) -> str | None:
     return None
 
 
-def worktree_holds_task(worktree: Path, task_id: str) -> bool:
-    """Whether *worktree*'s lane root records *task_id*, or records no task id.
+def worktree_records_another_task(worktree: Path, task_id: str) -> bool:
+    """Whether *worktree*'s lane root records a task id other than *task_id*.
 
     A task's id is never reissued (sqlite ``id_counters``), while its title is
     display text that a premise correction, a ruling or ``update_task`` can
-    change; so the title is never consulted.  An unrecorded id fails open: it
-    cannot disprove ownership.
+    change; so the title is never consulted.  A lane that records no task id
+    answers ``False``: it is no evidence of another owner, and no evidence of
+    *task_id*'s ownership either.
     """
     meta_root = TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
     recorded = TaskArtifacts.read_lane_task_id(meta_root)
-    return recorded is None or recorded == task_id
+    return recorded is not None and recorded != task_id

@@ -101,8 +101,8 @@ class AcquireRoute(Enum):
     canonical durable edge each one takes.
     """
 
-    #: ``GitOps._route_acquired_lane`` — in-memory map hit on a lane holding
-    #: this task (``worktree_identity.py::worktree_holds_task``).
+    #: ``GitOps._route_acquired_lane`` — in-memory map hit on a lane recording
+    #: no other task (``worktree_identity.py::worktree_records_another_task``).
     REUSE = 'reuse'
     #: git_ops.py ~2882-2892,2906 — reused lane whose worktree registration
     #: was restored in place by ``_repair_orphaned_reuse_lane`` (task 2097)

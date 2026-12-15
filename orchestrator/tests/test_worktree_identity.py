@@ -1,4 +1,4 @@
-"""Tests for worktree_identity: worktree_holds_task's id-keyed identity, and
+"""Tests for worktree_identity: worktree_records_another_task's id-keyed identity, and
 read_worktree_title's new-then-old `.task-meta` resolution (W11 epsilon1
 regression).
 
@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.worktree_identity import read_worktree_title, worktree_holds_task
+from orchestrator.worktree_identity import read_worktree_title, worktree_records_another_task
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -83,33 +83,33 @@ def _write_lane_metadata(worktree: Path, metadata: dict) -> None:
     _write_json(meta_root / 'metadata.json', metadata)
 
 
-class TestWorktreeHoldsTask:
-    """`worktree_holds_task(worktree, task_id)` keys identity on the task id
-    the lane-root metadata.json records, never on the title."""
+class TestWorktreeRecordsAnotherTask:
+    """`worktree_records_another_task(worktree, task_id)` keys identity on the
+    task id the lane-root metadata.json records, never on the title."""
 
-    def test_same_task_id_holds_whatever_the_title(self, tmp_path: Path):
+    def test_same_task_id_is_not_another_whatever_the_title(self, tmp_path: Path):
         worktree = _lane(tmp_path)
         TaskArtifacts.for_task(worktree, 'A').init('A', 'A title nobody matches', 'd')
 
-        assert worktree_holds_task(worktree, 'A') is True
+        assert worktree_records_another_task(worktree, 'A') is False
 
-    def test_another_task_id_does_not_hold(self, tmp_path: Path):
+    def test_another_task_id_is_another_task(self, tmp_path: Path):
         worktree = _lane(tmp_path)
         TaskArtifacts.for_task(worktree, 'B').init('B', 'Same title', 'd')
 
-        assert worktree_holds_task(worktree, 'A') is False
+        assert worktree_records_another_task(worktree, 'A') is True
 
-    def test_no_metadata_fails_open(self, tmp_path: Path):
-        assert worktree_holds_task(_lane(tmp_path), 'A') is True
+    def test_no_metadata_records_no_other_task(self, tmp_path: Path):
+        assert worktree_records_another_task(_lane(tmp_path), 'A') is False
 
-    def test_metadata_without_task_id_fails_open(self, tmp_path: Path):
+    def test_metadata_without_task_id_records_no_other_task(self, tmp_path: Path):
         worktree = _lane(tmp_path)
         _write_lane_metadata(worktree, {'title': 'Untitled lane'})
 
-        assert worktree_holds_task(worktree, 'A') is True
+        assert worktree_records_another_task(worktree, 'A') is False
 
     def test_int_task_id_matches_its_string_form(self, tmp_path: Path):
         worktree = _lane(tmp_path)
         _write_lane_metadata(worktree, {'task_id': 42, 'title': 'Numeric'})
 
-        assert worktree_holds_task(worktree, '42') is True
+        assert worktree_records_another_task(worktree, '42') is False
