@@ -20,8 +20,15 @@ class Schedulers:
         return scheduler
 
     async def aclose(self) -> None:
+        """Close every owned Scheduler, even when an earlier close raises."""
+        errors: list[Exception] = []
         for scheduler in self._owned:
-            await scheduler.aclose()
+            try:
+                await scheduler.aclose()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise ExceptionGroup('closing owned Schedulers failed', errors)
 
 
 @pytest_asyncio.fixture

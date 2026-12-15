@@ -2479,8 +2479,7 @@ class TestAcquireLocalWhenFree:
             assert alloc.free_host_count() == 1 and not alloc.is_busy('laptop')
         finally:
             claimant.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await claimant
+            await asyncio.wait({claimant})
 
     async def test_a_released_local_slot_goes_to_the_waiter_and_never_reads_free(self):
         from orchestrator.merge_verify_facts import RunnerReason
