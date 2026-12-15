@@ -2,12 +2,16 @@
 
 The pool maps task A to _lane-0. Acquiring for A again must resume A's lane
 whatever its title now says: a task's identity is its id, and a retitle must
-not reset task/A, wipe its plan or drop its WIP. Every acquire ends with the
-pool's assignment map and the durable lane record agreeing on the lane.
+not reset task/A, wipe its plan or drop its WIP. When the lane's worktree
+registration is lost beyond repair, the acquire is demoted to the create-once
+route, which must still keep A mapped and reattach A's own branch. Every
+acquire ends with the pool's assignment map and the durable lane record
+agreeing on the lane.
 """
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
 
 import pytest
@@ -24,6 +28,7 @@ from _warm_lane_scenes import (
     holding,
     warm_pool_config,
 )
+from _worktree_registrations import lane_admin_dir
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.git_ops import WorktreeInfo
@@ -100,4 +105,29 @@ async def test_lane_recording_another_task_keeps_this_tasks_commits(
     _assert_branch_contains(held.repo, 'task/A', committed)
     assert _lane_task_id(lane) != 'B'
     assert 'route=reset_in_place_reattach edge=' in route_log.text
+    assert_map_matches_record(git_ops, 'A', info)
+
+
+async def test_orphan_demoted_lane_keeps_map_entry(held: HeldLane):
+    git_ops = holding(warm_pool_config(), held, 'A')
+    committed = commit(held.lane, 'work on task/A', {'committed.txt': 'committed work\n'})
+    shutil.rmtree(lane_admin_dir(held.lane))
+
+    info = await git_ops.acquire_warm_lane('A', held.main_tip)
+
+    assert isinstance(info, WorktreeInfo), f'an orphaned lane must be rebuilt, got {info!r}'
+    assert info.path == held.lane
+    _assert_branch_contains(held.repo, 'task/A', committed)
+    assert git(info.path, 'rev-parse', '--abbrev-ref', 'HEAD') == 'task/A'
+    assert_map_matches_record(git_ops, 'A', info)
+
+
+async def test_orphan_demoted_lane_with_branch_at_main_reattaches_its_own_branch(held: HeldLane):
+    git_ops = holding(warm_pool_config(), held, 'A')
+    shutil.rmtree(lane_admin_dir(held.lane))
+
+    info = await git_ops.acquire_warm_lane('A', held.main_tip)
+
+    assert isinstance(info, WorktreeInfo), f'task/A at main must be reattached, got {info!r}'
+    assert git(info.path, 'rev-parse', '--abbrev-ref', 'HEAD') == 'task/A'
     assert_map_matches_record(git_ops, 'A', info)
