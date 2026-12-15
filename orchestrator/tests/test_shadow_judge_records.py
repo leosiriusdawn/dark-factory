@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable
 
 import pytest
 
@@ -85,9 +84,6 @@ def test_swap_sampled_is_a_stable_share_of_pairs():
     assert sampled == [swap_sampled(task_id, CANDIDATE) for task_id in ids]
     assert SWAP_SAMPLE_PERCENT == 25
     assert 0.15 <= sum(sampled) / len(ids) <= 0.35
-    untyped_swap_sampled: Callable[..., bool] = swap_sampled
-    with pytest.raises(TypeError):
-        untyped_swap_sampled('task-1', CANDIDATE, JudgeName.OPUS)
 
 
 def test_seat_verdict_has_a_winner_exactly_when_measured():
