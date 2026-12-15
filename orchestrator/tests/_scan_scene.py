@@ -7,12 +7,15 @@ scene's repo, so a scanned member's tree is its own ``*.txt`` files over the
 root. ``red_on`` makes a verified tree red with a readable failing test,
 ``red_leg_on`` red on a lint or type-check leg alone, and ``fails_where``
 makes a scanned tree fail a check (the test by default), all keyed on the
-names' files.
+names' files. ``red_of`` makes a tree red with several readable failing ids,
+or red in the global test command (``global_unit``), wherever a ``holding`` or
+``holding_all`` test selects it. ``answers_by_tree`` answers each scanned tree
+from a table keyed by control tree name or member task name.
 """
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 from _batch_state_scene import Running, running
@@ -22,6 +25,7 @@ from _merge_lane_fakes import (
     TreeAnswer,
     TreeKeyedVerifier,
     TreeScanRunner,
+    TreeTest,
     TreeVerdict,
     passes,
     pinned_batch_size,
@@ -35,16 +39,28 @@ from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMem
 from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
 from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_evidence import (
+    GLOBAL_MODULE,
+    Leg,
+    UnitOutcome,
+    UnitTier,
+    VerifyUnit,
+    module_leg_name,
+)
 
 __all__ = [
     'T',
     'absent_on_root',
+    'answers_by_tree',
     'fails_where',
+    'holding',
+    'holding_all',
     'observations',
     'recorded_rates',
     'red_leg_on',
+    'red_of',
     'red_on',
+    'red_result',
     'scan_on',
     'scan_rows',
     'scan_runner',
@@ -65,23 +81,43 @@ def scan_on(size: int = 4) -> MergeEvidenceConfig:
     return pinned_batch_size(size, scan='on')
 
 
-def _red_result(test_id: str, files: frozenset[str]) -> VerifyResult:
-    """A red whose failing test is readable: in the output, by module, and its module's test leg ran red."""
+def red_result(*test_ids: str, global_unit: bool = False) -> VerifyResult:
+    """A red whose failing tests are readable: in the output and by module, the module's test leg ran red.
+
+    With *global_unit* the module is the global test command's, so the red is never complete.
+    """
+    module = GLOBAL_MODULE if global_unit else _MODULE
     return VerifyResult(
-        passed=False, test_output=f'FAILED {test_id} - AssertionError\n', lint_output='', type_output='',
-        summary=f'red: {sorted(files)}', category='test',
-        failing_test_ids=[test_id], failing_test_ids_by_module={_MODULE: [test_id]},
-        units=(VerifyUnit(module_leg_name(_MODULE, Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+        passed=False, test_output=''.join(f'FAILED {test_id} - AssertionError\n' for test_id in test_ids),
+        lint_output='', type_output='', summary=f'red: {", ".join(test_ids)}', category='test',
+        failing_test_ids=list(test_ids), failing_test_ids_by_module={module: list(test_ids)},
+        units=(VerifyUnit(
+            module_leg_name(None if global_unit else module, Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED,
+        ),),
     )
+
+
+def holding(*names: str) -> TreeTest:
+    """A tree holding one of *names*' files."""
+    files = frozenset(f'{name}.txt' for name in names)
+    return lambda tree: bool(tree & files)
+
+
+def holding_all(*names: str) -> TreeTest:
+    """A tree holding every one of *names*' files."""
+    files = frozenset(f'{name}.txt' for name in names)
+    return lambda tree: files <= tree
+
+
+def red_of(*test_ids: str, where: TreeTest, global_unit: bool = False) -> TreeVerdict:
+    """``red_result(*test_ids)`` for any verified tree *where* selects; green otherwise."""
+    red = red_result(*test_ids, global_unit=global_unit)
+    return lambda files: red if where(files) else passes().result
 
 
 def red_on(test_id: str, *names: str) -> TreeVerdict:
     """Red on *test_id* for any verified tree holding one of *names*' files; green otherwise."""
-    red_files = frozenset(f'{name}.txt' for name in names)
-
-    def verdict(files: frozenset[str]) -> VerifyResult:
-        return _red_result(test_id, files) if files & red_files else passes().result
-    return verdict
+    return red_of(test_id, where=holding(*names))
 
 
 def _leg_red_result(leg: Leg, files: frozenset[str]) -> VerifyResult:
@@ -116,6 +152,14 @@ def fails_where(*names: str, check: Check = _T_CHECK) -> ScanAnswer:
         red = files is not None and bool(files & red_files)
         return TreeAnswer(statuses={check: CheckStatus.FAIL} if red and check in checks else {})
     return answer
+
+
+def answers_by_tree(table: Mapping[str, TreeAnswer], request_ids: Mapping[str, str]) -> ScanAnswer:
+    """Each scanned tree answers as *table* names it, by control tree name (``root``, ``base``, ``tip``)
+    or by member task name (*request_ids* maps a task name to its request id); any other tree passes."""
+    by_tree = {request_ids.get(name, name): said for name, said in table.items()}
+    passing = TreeAnswer(statuses={})
+    return lambda tree, files, checks: by_tree.get(tree, passing)
 
 
 def absent_on_root(*names: str, check: Check = _T_CHECK) -> ScanAnswer:

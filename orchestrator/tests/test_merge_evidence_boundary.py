@@ -41,7 +41,6 @@ from _scan_scene import (
     T,
     answers_by_tree,
     holding,
-    holding_all,
     red_of,
     red_result,
     scan_on,
@@ -130,14 +129,14 @@ class ScanRow:
     """One section 7 row of a red batch S, B1, B2, B3 on main, scanned through the lane.
 
     ``answers`` gives each scanned tree's answer by control name or member task
-    name (every other tree passes); ``red`` is the batch tree's red. The
+    name (every other tree passes); ``red`` makes each test's verdicts. The
     expectations name members by task: ``blocked`` (convicted, with the check
     named in its reason), ``cleared`` and ``new`` (landing with that kind),
     ``alone`` (every one verifying alone in the batch's red set).
     """
 
     answers: Mapping[str, TreeAnswer]
-    red: TreeVerdict
+    red: Callable[[], TreeVerdict]
     blocked: Mapping[str, str] = dataclasses.field(default_factory=dict)
     cleared: tuple[str, ...] = ()
     new: tuple[str, ...] = ()
@@ -147,11 +146,14 @@ class ScanRow:
     remote: bool = False
 
 
-def _red(*names: str) -> TreeVerdict:
-    return red_of(T, where=holding(*names))
+def _red(*names: str) -> Callable[[], TreeVerdict]:
+    """Red on T wherever a tree holds one of *names*' files."""
+    return lambda: red_of(T, where=holding(*names))
 
 
-_TOGETHER = red_of(T, where=holding_all(*_BATCH))
+def _first_red(*test_ids: str) -> Callable[[], TreeVerdict]:
+    """Red on *test_ids* for the batch's own verify only: the red its members make together."""
+    return lambda: first_verdict(red_result(*test_ids), lambda files: passes().result)
 
 _SCAN_ROWS = [
     pytest.param(ScanRow(
@@ -166,7 +168,7 @@ _SCAN_ROWS = [
     ), id='row7_a_flaky_failure_beside_a_culprit'),
     pytest.param(ScanRow(
         answers={'tip': _says({_T: FAIL}), 'B1': _says({_T: FAIL}, confirm={_T: PASS})},
-        red=_TOGETHER, alone=_BATCH,
+        red=_first_red(T), alone=_BATCH,
     ), id='row8_a_flaky_failure_and_no_culprit'),
     pytest.param(ScanRow(
         answers={
@@ -177,26 +179,26 @@ _SCAN_ROWS = [
     ), id='row9_a_test_the_culprit_brought'),
     pytest.param(ScanRow(
         answers={'root': _says({_T: ERROR}), 'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL})},
-        red=_TOGETHER, alone=_BATCH,
+        red=_first_red(T), alone=_BATCH,
     ), id='row10_a_test_that_cannot_run_on_the_root'),
     pytest.param(ScanRow(
         answers={'root': _says({_T: FAIL}), 'tip': _says({_T: FAIL})},
-        red=first_verdict(red_result(T), lambda files: passes().result),
+        red=_first_red(T),
         new=_BATCH, probe=True,
     ), id='row13_main_is_red'),
     pytest.param(ScanRow(
-        answers={'tip': _says({_T: PASS})}, red=_TOGETHER, alone=_BATCH, trees=('root', 'tip'), remote=True,
+        answers={'tip': _says({_T: PASS})}, red=_first_red(T), alone=_BATCH, trees=('root', 'tip'), remote=True,
     ), id='row16_nothing_reproduces'),
     pytest.param(ScanRow(
-        answers={'tip': _says({_T: FAIL})}, red=_TOGETHER, alone=_BATCH,
+        answers={'tip': _says({_T: FAIL})}, red=_first_red(T), alone=_BATCH,
     ), id='row17_fails_only_together'),
     pytest.param(ScanRow(
         answers={'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL})},
-        red=red_of(T, where=holding('B2'), global_unit=True), blocked={'B2': T}, new=('S', 'B1', 'B3'),
+        red=lambda: red_of(T, where=holding('B2'), global_unit=True), blocked={'B2': T}, new=('S', 'B1', 'B3'),
     ), id='row18_an_owner_with_no_module'),
     pytest.param(ScanRow(
         answers={'tip': _says({_T: ERROR, _U: FAIL}), 'B2': _says({_U: FAIL})},
-        red=red_of(T, U, where=holding_all(*_BATCH)), blocked={'B2': U}, alone=('S', 'B1', 'B3'),
+        red=_first_red(T, U), blocked={'B2': U}, alone=('S', 'B1', 'B3'),
     ), id='row19_an_id_nobody_can_map'),
     pytest.param(ScanRow(
         answers={'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL}), 'B3': _says({}, problem=TreeProblem.MERGE_FAILED)},
@@ -216,10 +218,11 @@ class TestUnstackedScanVerdicts:
         reqs = await _requests(scene, *_BATCH)
         ids = _ids(reqs)
         runner = TreeScanRunner(answers_by_tree(row.answers, ids), repo=scene.config.project_root)
-        verifier = TreeKeyedVerifier(row.red)
+        red = row.red()
+        verifier = TreeKeyedVerifier(red)
         observe: list[Callable[[], object]] = [lambda: None]
         remotes = (
-            [ObservingRemote('laptop', scene.config.project_root, verdict=row.red, observe=lambda: observe[0]())]
+            [ObservingRemote('laptop', scene.config.project_root, verdict=red, observe=lambda: observe[0]())]
             if row.remote else []
         )
         async with scanning(scene, verifier, runner, remote_runners=remotes) as run:
@@ -272,7 +275,7 @@ class TestRow25:
         runner = TreeScanRunner(
             answers_by_tree({'tip': _says({_T: FAIL}), 'M5': _says({_T: FAIL})}, ids), repo=scene.config.project_root,
         )
-        async with scanning(scene, TreeKeyedVerifier(_red('M5')), runner, merge_evidence=settings) as run:
+        async with scanning(scene, TreeKeyedVerifier(_red('M5')()), runner, merge_evidence=settings) as run:
             run.put(*reqs.values())
             statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
 
@@ -298,7 +301,7 @@ class TestRow43:
             answers_by_tree({'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL})}, _ids(reqs)),
             repo=scene.config.project_root,
         )
-        async with scanning(scene, TreeKeyedVerifier(_red('B2')), runner) as run:
+        async with scanning(scene, TreeKeyedVerifier(_red('B2')()), runner) as run:
             run.put(*reqs.values())
             outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
 
