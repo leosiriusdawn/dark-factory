@@ -11,6 +11,10 @@ first parked write that lands releases every other.
 A due write of a group another process holds is DEFERRED instead: left
 unclaimed, or returned to the queue when it loses the race at the identity
 lock, holding no slot and spending no attempt (services/foreign_hold_deferrals.py).
+
+start() stamps the folder's ``queue_meta`` table with the process that serves
+it (services/queue_served_stamp.py), which :meth:`DurableWriteQueue.served`
+reads back.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ from shared.write_queue_statuses import CLAIMABLE
 from fused_memory.attempt_budget import AttemptBudgetOverrun, AttemptBudgetPolicy
 from fused_memory.backends.identity_lock import ForeignHoldDeferred
 from fused_memory.services.foreign_hold_deferrals import ForeignHoldDeferrals, ForeignHoldGate
+from fused_memory.services.queue_served_stamp import SERVED_BY_KEY, ServedStamp
 from fused_memory.services.queued_writes import (
     QueueCallback,
     QueueDecodeError,
@@ -153,6 +158,8 @@ _CREATE_INDEX = """\
 CREATE INDEX IF NOT EXISTS idx_wq_status_group
     ON write_queue (status, group_id, next_retry_at);
 """
+
+_CREATE_META = 'CREATE TABLE IF NOT EXISTS queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'
 
 
 # -- Data class ---------------------------------------------------------------
@@ -457,15 +464,18 @@ class DurableWriteQueue:
         # that might reference it.
         async with self._access.write() as db:
             await db.execute(_CREATE_TABLE)
+            await db.execute(_CREATE_META)
         await self._migrate()
         async with self._access.write() as db:
             await db.execute(_CREATE_INDEX)
         logger.info('DurableWriteQueue initialized at %s', db_path)
 
     async def start(self) -> None:
-        """Recover in_flight rows to pending and start workers; idempotent.
+        """Write the served stamp, then recover in_flight rows to pending and start workers; idempotent.
 
-        The one call that flips in_flight rows to pending (INV-6: a row's status
+        Only the first, real start stamps: the stamp names this process, the
+        folder's realpath and the clock's instant, and a failure to capture it
+        raises.  It is the one call that flips in_flight rows to pending (INV-6: a row's status
         matches its liveness, so it is reset only under the process that will
         run it) and starts workers.  Before it, enqueue, enqueue_batch and
         replay_dead only persist and return ids.  Concurrent calls serialize,
@@ -480,6 +490,16 @@ class DurableWriteQueue:
                 )
             if self._started:
                 return
+            stamp = await asyncio.to_thread(
+                ServedStamp.capture, self._data_dir,
+                served_at=datetime.fromtimestamp(self._clock(), UTC),
+            )
+            async with self._require_access().write() as db:
+                await db.execute(
+                    'INSERT INTO queue_meta (key, value) VALUES (?, ?) '
+                    'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+                    (SERVED_BY_KEY, stamp.to_json()),
+                )
             await self._recover_in_flight()
             self._started = True
             await self._start_workers_for_pending_groups()
@@ -487,6 +507,13 @@ class DurableWriteQueue:
     @property
     def started(self) -> bool:
         return self._started
+
+    async def served(self) -> ServedStamp | None:
+        """The stamp of the last process that started this folder's queue, or None; needs initialize(), not start()."""
+        row = await self._require_access().read_one(
+            'SELECT value FROM queue_meta WHERE key = ?', (SERVED_BY_KEY,),
+        )
+        return None if row is None else ServedStamp.from_json(row[0])
 
     async def _migrate(self) -> None:
         """Add columns that post-date a DB's creation.
