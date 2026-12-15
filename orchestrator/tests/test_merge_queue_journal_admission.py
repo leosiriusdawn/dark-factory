@@ -379,6 +379,7 @@ async def test_an_operator_merge_cancel_of_an_mcp_submitted_request_abandons_the
     """
     from escalation.queue import EscalationQueue
     from escalation.server import create_server
+    from fastmcp.tools.function_tool import FunctionTool
 
     store_path = tmp_path / 'data' / 'merge_queue.json'
     store = MergeQueueStore(store_path)
@@ -391,15 +392,20 @@ async def test_an_operator_merge_cancel_of_an_mcp_submitted_request_abandons_the
         harness=types.SimpleNamespace(git_ops=git_ops, _merge_worker=None),
     )
 
-    submitted = await (await server.get_tool('merge_request')).fn(
-        task_id='206', branch='206', worktree=str(worktree), wait_secs=0,
+    async def call_tool(name: str, **kwargs: Any) -> Any:
+        tool = await server.get_tool(name)
+        assert isinstance(tool, FunctionTool), tool
+        return await tool.fn(**kwargs)
+
+    submitted = await call_tool(
+        'merge_request', task_id='206', branch='206', worktree=str(worktree), wait_secs=0,
     )
 
     assert submitted['status'] == 'queued', submitted
     request_id = submitted['request_id']
     assert [record.request_id for record in store.load()] == [request_id]
 
-    cancelled = await (await server.get_tool('merge_cancel')).fn(request_id=request_id)
+    cancelled = await call_tool('merge_cancel', request_id=request_id)
     await asyncio.sleep(0)
 
     assert cancelled['cancelled'] is True, cancelled
