@@ -6,6 +6,17 @@ reads it through ``AttemptView``.  Merge requests move attempts:
 :class:`MergeRequestAttempts` observes the in-flight merge registry for the
 scheduler, which applies :func:`note_request_opened` and
 :func:`note_request_closed`.
+
+INV-15 (b), rebuilt (plans/start-on-queued-work-prd.md 5.8): at a restart
+attempts are rebuilt, one per restored hold, from the rows those holds are
+restored from (the journalled recovered merge requests and the rejoin stamps
+in task metadata), before the hold's keys are counted.  The hold of a journalled recovered request gives a sealed
+``RECOVERED_REQUEST`` attempt; a rejoin stamp gives a working
+``REJOIN_STAMP`` attempt
+(``recovered_merge_holds.py::RecoveredMergeHolds.restore`` and
+``::RecoveredMergeHolds.restore_from_stamps``).  Every other attempt has
+ended with the process.  Test: row 35,
+``orchestrator/tests/test_recovered_merge_holds.py::TestRow35TwoRecoveredHoldersOfOneKey``.
 """
 
 from __future__ import annotations
