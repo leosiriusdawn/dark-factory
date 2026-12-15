@@ -1,16 +1,21 @@
 """The run-event and merge-outcome vocabularies were moved into shared, not changed.
 
 Task 9766 moved ``EventType`` out of orchestrator/src/orchestrator/event_store.py
-into shared/src/shared/run_events.py. The snapshot below was taken from the
-definition before the move. Each recorded member must still exist with the same
+into shared/src/shared/run_events.py, and ``OutcomeKind`` with its non-terminal
+set out of orchestrator/src/orchestrator/merge_lane/types.py into
+shared/src/shared/merge_outcomes.py. The snapshots below were taken from the
+definitions before the move. Each recorded member must still exist with the same
 name and value; members added later are allowed, so a task that adds one only
-edits the source file. shared tests may not import orchestrator, so the check
-that the orchestrator binds these same objects lives in
+edits the source file. The non-terminal set changes only by a deliberate
+decision, so it is pinned exactly, together with the ``is_terminal`` split it
+drives. shared tests may not import orchestrator, so the check that the
+orchestrator binds these same objects lives in
 orchestrator/tests/test_shared_run_vocabulary.py.
 """
 
 from __future__ import annotations
 
+from shared.merge_outcomes import NON_TERMINAL_OUTCOMES, OutcomeKind
 from shared.run_events import EventType
 
 # Recorded at main a4a96f5a3e, before task 9766 moved the enum.
@@ -182,6 +187,43 @@ _EVENT_TYPES_BEFORE_THE_MOVE: frozenset[str] = frozenset({
 })
 
 
+# Recorded at main a4a96f5a3e, before task 9766 moved the enum and its non-terminal set.
+_OUTCOME_KINDS_BEFORE_THE_MOVE: frozenset[str] = frozenset({
+    'abandoned_verify_timeouts',
+    'advance_failed',
+    'already_merged',
+    'cas_exhausted',
+    'cas_retry',
+    'conflict',
+    'degenerate_branch',
+    'done',
+    'dropped_plan_targets',
+    'gate_retry',
+    'main_health_red',
+    'merge_failed',
+    'plan_files_already_landed',
+    'plan_files_cross_repo',
+    'plan_files_narrowed',
+    'plan_files_not_touched',
+    'plan_files_unmeasured',
+    'post_merge_equivalence_failed',
+    'post_merge_generation_chained',
+    'post_merge_pyright_broken',
+    'screen_failed',
+    'train_incomplete',
+    'train_partial_flip',
+    'train_rebase_conflict',
+    'unknown_branch',
+    'verify_failed',
+})
+_NON_TERMINAL_BEFORE_THE_MOVE: frozenset[str] = frozenset({
+    'cas_retry',
+    'gate_retry',
+    'plan_files_narrowed',
+    'post_merge_generation_chained',
+})
+
+
 def test_every_event_type_recorded_before_the_move_is_unchanged() -> None:
     missing = sorted(v for v in _EVENT_TYPES_BEFORE_THE_MOVE if v not in EventType.__members__)
     revalued = sorted(
@@ -197,3 +239,29 @@ def test_every_event_type_recorded_before_the_move_is_unchanged() -> None:
 def test_event_type_names_equal_values() -> None:
     mismatched = sorted(f'{m.name}={m.value}' for m in EventType if m.name != m.value)
     assert not mismatched, f'EventType members whose name is not their value: {mismatched}'
+
+
+def test_every_outcome_kind_recorded_before_the_move_is_unchanged() -> None:
+    missing = sorted(v for v in _OUTCOME_KINDS_BEFORE_THE_MOVE if v not in OutcomeKind.__members__)
+    revalued = sorted(
+        f'{v} -> {OutcomeKind[v].value}'
+        for v in _OUTCOME_KINDS_BEFORE_THE_MOVE
+        if v in OutcomeKind.__members__ and OutcomeKind[v].value != v
+    )
+    assert not missing and not revalued, (
+        f'OutcomeKind members missing since the move: {missing}; re-valued: {revalued}'
+    )
+
+
+def test_non_terminal_outcomes_unchanged_by_the_move() -> None:
+    recorded = {OutcomeKind(v) for v in _NON_TERMINAL_BEFORE_THE_MOVE}
+    assert recorded == NON_TERMINAL_OUTCOMES
+
+
+def test_is_terminal_is_false_exactly_for_the_non_terminal_set() -> None:
+    disagreeing = sorted(
+        m.value for m in OutcomeKind if m.is_terminal is not (m not in NON_TERMINAL_OUTCOMES)
+    )
+    assert not disagreeing, (
+        f'OutcomeKind.is_terminal disagrees with NON_TERMINAL_OUTCOMES for: {disagreeing}'
+    )
