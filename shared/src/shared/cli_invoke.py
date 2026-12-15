@@ -4575,6 +4575,16 @@ async def _terminate_cancelled_group(
     )
 
 
+async def _read_startup_complete(config_dir: Path, session_id: str, model: str) -> bool | None:
+    """``startup_complete_for_session``, read OFF-LOOP per ``run_cli_subprocess``'s task-3925 INVARIANT block."""
+    read_started = time.monotonic()
+    verdict = await asyncio.to_thread(startup_complete_for_session, config_dir, session_id)
+    _warn_if_transcript_read_slow(
+        time.monotonic() - read_started, 'startup-completion predicate', model
+    )
+    return verdict
+
+
 async def run_cli_subprocess(
     cmd: list[str],
     cwd: Path,
@@ -4609,7 +4619,9 @@ async def run_cli_subprocess(
     ``TranscriptWatch`` turns on the two-regime liveness watchdog.  Its
     *working_idle_secs* / *absolute_cap_secs*, when BOTH set, extend the
     WORKING regime past *timeout_seconds* while the transcript keeps
-    advancing.
+    advancing.  Its *server_error_startup_grace_secs*, when set, extends the
+    STARTUP regime past *startup_grace_secs* for a session whose transcript
+    proves startup completed.
     """
     require_non_negative_bound('timeout_seconds', timeout_seconds)
     argv = wrap_argv(cmd) if wrap_argv is not None else cmd
@@ -4682,6 +4694,10 @@ async def run_cli_subprocess(
             # can never fire: such a wedge runs to the per-role ceiling, and
             # note_unreadable_transcript logs it once past the grace.  Ruling:
             # docs/startup-completion-artifact-matrix.md §1 F2 (task 5287).
+            # C5 extension: when the grace passes on a 0-turn read and the
+            # transcript holds any record, the bound moves to
+            # server_error_startup_grace_secs (plans/server-side-api-error-handling-prd.md
+            # §C5; docs/startup-completion-artifact-matrix.md §7).
             # WORKING regime (≥1 turn seen): liveness proven; only the absolute
             # ceiling (timeout_seconds) triggers a kill.
             #
@@ -4712,6 +4728,8 @@ async def run_cli_subprocess(
             # Local, not a module global: two concurrent invocations in one process
             # must not silence each other.
             unreadable_escape_fired = False
+            # The pre-turn-1 bound in force; the C5 extension may replace it once.
+            startup_regime, startup_bound_secs = watch.startup_bound(startup_complete=None)
 
             # No `input=`: stdin was pre-materialized as a real fd before spawn
             # (task 3147), so communicate() performs reads only.  That also keeps
@@ -4720,14 +4738,15 @@ async def run_cli_subprocess(
             comm_task = asyncio.ensure_future(proc.communicate())
 
             # ── INVARIANT (task 3925): every transcript read below is OFF-LOOP ─
-            # THE authoritative statement of this invariant.  The four call
+            # THE authoritative statement of this invariant.  The five call
             # sites below point back here with one-liners instead of restating
             # it; keep it that way — duplicated prose drifts independently.
             #
-            # WHAT.  All four transcript reads in run_cli_subprocess (the two
-            # watchdog polls in this loop, the one-shot re-read in the
-            # except-TimeoutError handler, and the normal-exit read after it) go
-            # through `await asyncio.to_thread(...)`.
+            # WHAT.  All five transcript reads in run_cli_subprocess (the two
+            # watchdog polls in this loop, the startup-completion read at its
+            # startup-kill site, the one-shot re-read in the except-TimeoutError
+            # handler, and the normal-exit read after it) go through
+            # `await asyncio.to_thread(...)`.
             #
             # WHY.  Each is a blocking whole-file read — glob + open +
             # json.loads per line, 1.0-1.3 MB for a mature session — and the
@@ -4739,7 +4758,7 @@ async def run_cli_subprocess(
             # The deliberate COUNTER-example is the `archive_task_transcripts`
             # hook in workflow.py's `_invoke` finally, kept synchronous on
             # purpose: it is a WRITE whose in-flight transcripts a cancellation
-            # point would lose.  These four are side-effect-free READS, so that
+            # point would lose.  These five are side-effect-free READS, so that
             # argument does not transfer.
             #
             # HOW TO SPELL IT.  Bare positional reference —
@@ -4765,7 +4784,7 @@ async def run_cli_subprocess(
             # logged at warning past _WATCHDOG_SLOW_READ_WARN_SECS.  A dedicated
             # ThreadPoolExecutor for transcript reads was considered and NOT
             # adopted: a small private pool trades contention with unrelated
-            # offloads for contention among these four reads (the normal-exit one
+            # offloads for contention among these five reads (the normal-exit one
             # is paid by every completing agent) and adds a process-global pool
             # with no shutdown path.  Revisit if that warning ever fires.
             while True:
@@ -4782,17 +4801,17 @@ async def run_cli_subprocess(
                 # no longer fire — avoids a 0.0-poll tight-spin after grace expires.
                 # The kill is permanently non-actionable when:
                 #   • seen_turn: ≥1 assistant turn seen → working regime, never kills
-                #   • elapsed >= startup_grace_secs: grace already passed; the kill
-                #     check at the bottom of the loop fires on the first read that
-                #     returns live_turns==0, no early wake-up needed
+                #   • elapsed >= startup_bound_secs: the bound in force already
+                #     passed; the kill check at the bottom of the loop fires on the
+                #     first read that returns live_turns==0, no early wake-up needed
                 #   • not (config_dir and session_id): transcript cannot be read →
                 #     live_turns stays None → startup-kill requires live_turns==0 →
                 #     can never trigger
                 _grace_spent = (
-                    seen_turn or elapsed >= startup_grace_secs or not (config_dir and session_id)
+                    seen_turn or elapsed >= startup_bound_secs or not (config_dir and session_id)
                 )
                 time_to_grace = (
-                    float('inf') if _grace_spent else max(0.0, startup_grace_secs - elapsed)
+                    float('inf') if _grace_spent else max(0.0, startup_bound_secs - elapsed)
                 )
                 if extension_engaged:
                     # extension_engaged's own definition requires both params to
@@ -4935,7 +4954,7 @@ async def run_cli_subprocess(
                 # turn.  A no-transcript (build/uv) wedge never reaches it.
                 # NEVER kill on None (unreadable transcript) — conservative degrade.
                 # That degrade is now LOGGED (note_unreadable_transcript, above)
-                # once the SAME startup_grace_secs bound this kill uses has
+                # once the SAME startup_grace_secs bound this kill starts from has
                 # passed: a role configured WITH config_dir and session_id is
                 # supposed to HAVE a transcript, so one still unreadable at the
                 # point we would have killed on an explicit 0 is a defect, not
@@ -4945,16 +4964,31 @@ async def run_cli_subprocess(
                 # 4003), during which this branch degraded to inert on every poll
                 # of every stage and said nothing.  The kill decision is unchanged;
                 # only its silence is.
-                if not seen_turn and live_turns == 0 and elapsed >= startup_grace_secs:
-                    logger.warning(
-                        f'Startup wedge detected after {elapsed:.1f}s '
-                        f'(grace={startup_grace_secs}s, turns=0): '
-                        f'model={model} — cancelling comm_task and killing'
-                    )
-                    await _cancel_and_reap(comm_task)
-                    raise _WatchdogKilled(
-                        WatchdogKill(KillRegime.STARTUP_GRACE, startup_grace_secs, elapsed)
-                    )
+                if not seen_turn and live_turns == 0 and elapsed >= startup_bound_secs:
+                    if (
+                        startup_regime is KillRegime.STARTUP_GRACE
+                        and watch.server_error_startup_grace_secs is not None
+                    ):
+                        # live_turns == 0 came from a read, which needs both.
+                        assert config_dir is not None and session_id is not None
+                        verdict = await _read_startup_complete(config_dir, session_id, model)
+                        # Completion re-check (task 3925), as after the poll reads.
+                        if comm_task.done():
+                            stdout, stderr = comm_task.result()
+                            break
+                        startup_regime, startup_bound_secs = watch.startup_bound(
+                            startup_complete=verdict
+                        )
+                    if elapsed >= startup_bound_secs:
+                        logger.warning(
+                            f'Startup wedge detected after {elapsed:.1f}s '
+                            f'({startup_regime.value} bound={startup_bound_secs}s, turns=0): '
+                            f'model={model} — cancelling comm_task and killing'
+                        )
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(startup_regime, startup_bound_secs, elapsed)
+                        )
 
                 if extension_engaged:
                     # extension_engaged ⟹ seen_turn ⟹ last_progress_turns/

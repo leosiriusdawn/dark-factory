@@ -115,7 +115,7 @@ def _hanging_proc(*, sigterm_flush: tuple[bytes, bytes] | None = None) -> MagicM
     """
     calls = 0
 
-    async def communicate(input=None):  # noqa: A002
+    async def communicate(input=None):
         nonlocal calls
         calls += 1
         if calls == 1:
