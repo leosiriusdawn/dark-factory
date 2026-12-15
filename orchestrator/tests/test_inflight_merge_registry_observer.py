@@ -13,7 +13,6 @@ import pytest
 
 from orchestrator.merge_lane.types import InFlightMergeRegistry, WaiterRecord
 
-
 pytestmark = pytest.mark.asyncio
 
 
