@@ -7,10 +7,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from orchestrator.config import ModuleConfig
+import pytest
+from _verify_artifact_fixtures import registry_config
+
+from orchestrator.config import MergeScreenConfig, ModuleConfig
 from orchestrator.verify_cmd import parse_config_command, render
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_plan import (
+    NO_SCREEN,
     PlannedRun,
     ScopeKind,
     VerifyPlan,
@@ -18,6 +22,7 @@ from orchestrator.verify_plan import (
     executed_module_prefixes,
     module_of,
     planned_run_leg,
+    with_demanded_modules,
 )
 
 ALPHA = ModuleConfig('alpha', test_command='pytest alpha/tests', lint_command='ruff check alpha', type_check_command=None)
@@ -129,3 +134,42 @@ def test_a_production_file_under_the_never_cached_prefix_runs_its_full_suite() -
     assert run.scope_kind is ScopeKind.FULL_SUITE
     assert run.cmd is not None
     assert render(run.cmd) == render(parse_config_command(GUARDS_TEST_COMMAND))
+
+
+SCREENS = [
+    pytest.param(MergeScreenConfig(), id='kill-switch'),
+    pytest.param(MergeScreenConfig(manifest='scripts/merge_screen.yaml'), id='screen-set'),
+]
+
+
+@pytest.mark.parametrize('merge_screen', SCREENS)
+def test_a_production_diff_demands_the_never_cached_module(merge_screen: MergeScreenConfig) -> None:
+    config = registry_config(MODULES, merge_screen=merge_screen)
+
+    assert with_demanded_modules(config, [ALPHA], [ALPHA_SOURCE], 'task', NO_SCREEN) == [ALPHA, GUARDS]
+
+
+@pytest.mark.parametrize('merge_screen', SCREENS)
+def test_a_test_only_diff_demands_no_never_cached_module(merge_screen: MergeScreenConfig) -> None:
+    config = registry_config(MODULES, merge_screen=merge_screen)
+
+    assert with_demanded_modules(config, [ALPHA], ['alpha/tests/test_core.py'], 'task', NO_SCREEN) == [ALPHA]
+
+
+def test_the_merge_role_demands_no_never_cached_module() -> None:
+    config = registry_config(MODULES, merge_screen=MergeScreenConfig())
+
+    assert with_demanded_modules(config, [ALPHA], [ALPHA_SOURCE], 'merge', NO_SCREEN) == [ALPHA]
+
+
+def test_the_never_cached_demand_is_idempotent() -> None:
+    config = registry_config(MODULES, merge_screen=MergeScreenConfig())
+    once = with_demanded_modules(config, [ALPHA], [ALPHA_SOURCE], 'task', NO_SCREEN)
+
+    assert with_demanded_modules(config, once, [ALPHA_SOURCE], 'task', NO_SCREEN) == once
+
+
+def test_source_no_module_owns_keeps_the_fan_out() -> None:
+    config = registry_config(MODULES, merge_screen=MergeScreenConfig())
+
+    assert with_demanded_modules(config, [], ['loose.py'], 'task', NO_SCREEN) == []
