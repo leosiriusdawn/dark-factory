@@ -8,16 +8,32 @@ injected runner.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
-from _queued_work_settle_rig import N_BRANCH, N, SettleScene, build_settle_scene
+from _queued_work_settle_rig import (
+    N_BRANCH,
+    N,
+    ScriptedMerger,
+    ScriptedVerify,
+    SettleScene,
+    VirtualWait,
+    build_settle_scene,
+)
 
+from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import StackBaseLedger
+from orchestrator.config import EarlyStartConfig
+from orchestrator.event_store import EventType
+from orchestrator.git_ops import _run
 from orchestrator.lock_table import EdgeKind
 from orchestrator.queued_work_settle import (
     EdgeAnswer,
     EdgeState,
+    QueuedWorkSettle,
     SettleEntry,
     SettleEntryState,
     answer_edges,
@@ -250,3 +266,162 @@ class TestUnknown:
         assert start is not None
         assert start.main_tip == scene.main_at_start
         assert start.at > 0
+
+
+_POLL = 300.0
+
+
+@dataclass
+class Settling:
+    """One settle of N on the scene, run as a task, with its ports."""
+
+    scene: SettleScene
+    wait: VirtualWait
+    verify: ScriptedVerify = field(default_factory=ScriptedVerify)
+    merger: ScriptedMerger = field(default_factory=ScriptedMerger)
+    windows_left: list[float] = field(default_factory=list)
+    task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        entry = await _entry(self.scene)
+        settle = QueuedWorkSettle(
+            N,
+            entry,
+            worktree=self.scene.n_worktree,
+            git_ops=self.scene.git_ops,
+            run=_run,
+            scheduler=self.scene.rig.scheduler,
+            events=self.scene.store,
+            escalations=self.scene.escalations,
+            config=self.scene.config,
+            verify=self.verify,
+            merger=self.merger,
+            wait=self.wait,
+            leave_pre_enqueue_window=lambda: self.windows_left.append(self.scene.clock.now),
+            monotonic=self.scene.clock,
+        )
+        self.task = asyncio.create_task(settle.run())
+
+    async def waits(self, count: int) -> None:
+        """Until the settle has begun its *count*-th wait (it is waiting now)."""
+        await _until(lambda: len(self.wait.timeouts) >= count and self.wait.waiting.is_set())
+        assert len(self.wait.timeouts) == count, self.wait.timeouts
+
+    async def stop(self) -> None:
+        assert self.task is not None
+        self.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await self.task
+
+
+async def _until(condition: Callable[[], bool], *, turns: int = 2000) -> None:
+    for _ in range(turns):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError('the settle never reached the expected point')
+
+
+async def _settling(scene: SettleScene) -> Settling:
+    settling = Settling(scene, VirtualWait(scene.clock))
+    await settling.start()
+    return settling
+
+
+def _waiting_rows(scene: SettleScene) -> list[dict]:
+    return [row['data'] for row in scene.store.fetch_events_by_type(EventType.early_start_waiting) if row['task_id'] == N]
+
+
+def _n_state(scene: SettleScene) -> AttemptState:
+    return scene.register.state(scene.attempt(N))
+
+
+@pytest.mark.parametrize('enabled', [True, False], ids=['switch-on', 'switch-off'])
+class TestTheWait:
+    async def test_a_working_edge_keeps_the_task_working_and_moves_nothing(self, tmp_path, monkeypatch, enabled):
+        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        scene.reopen('S')
+        n_tip = await scene.tip(N)
+
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        assert _n_state(scene) is AttemptState.WORKING
+        assert settling.verify.calls == 0
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).base == scene.base
+        assert _waiting_rows(scene) == []
+        assert settling.windows_left == [scene.clock.now]
+        await settling.stop()
+
+    async def test_a_reseal_on_the_recorded_tip_seals_the_task_and_says_so_once(self, tmp_path, monkeypatch, enabled):
+        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        scene.reopen('S')
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        await scene.reseal('S', new_tip=False)
+        await settling.waits(2)
+
+        assert _n_state(scene) is AttemptState.SEALED
+        s_attempt = scene.attempt('S')
+        assert _waiting_rows(scene) == [{
+            'attempts': [{'task_id': 'S', 'serial': s_attempt.serial, 'kind': 'lock', 'tip': scene.edges[0].tip}],
+        }]
+        assert scene.clock.now == 1000.0
+
+        scene.reopen('S')
+        await settling.waits(3)
+        assert _n_state(scene) is AttemptState.WORKING
+        await scene.reseal('S', new_tip=False)
+        await settling.waits(4)
+
+        assert _n_state(scene) is AttemptState.SEALED
+        assert len(_waiting_rows(scene)) == 1
+        assert settling.verify.calls == 0
+        await settling.stop()
+
+    async def test_the_edge_ending_wakes_the_settle_before_the_poll(self, tmp_path, monkeypatch, enabled):
+        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        settling = await _settling(scene)
+        await settling.waits(1)
+        assert _n_state(scene) is AttemptState.SEALED
+
+        await scene.land_as_built_on('S')
+        scene.end('S')
+        assert settling.task is not None
+        await asyncio.wait_for(settling.task, timeout=60)
+
+        assert scene.clock.now == 1000.0
+        assert settling.wait.timeouts == [_POLL]
+
+    async def test_with_no_change_the_settle_asks_again_each_poll_and_time_never_ends_the_wait(
+        self, tmp_path, monkeypatch, enabled,
+    ):
+        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        for asked in range(2, 6):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+
+        assert scene.clock.now == 1000.0 + 4 * _POLL
+        assert settling.wait.timeouts == [_POLL] * 5
+        assert _n_state(scene) is AttemptState.SEALED
+        assert len(_waiting_rows(scene)) == 1
+        assert settling.verify.calls == 0
+        assert len(settling.windows_left) == 1
+        await settling.stop()
+
+    async def test_the_poll_is_read_live(self, tmp_path, monkeypatch, enabled):
+        scene = await build_settle_scene(tmp_path, monkeypatch, early_start=EarlyStartConfig(enabled=enabled))
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        monkeypatch.setattr(scene.config.early_start, 'settle_poll_secs', 60.0)
+        await settling.wait.elapse()
+        await settling.waits(2)
+
+        assert settling.wait.timeouts == [_POLL, 60.0]
+        await settling.stop()
