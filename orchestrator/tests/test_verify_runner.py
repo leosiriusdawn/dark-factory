@@ -56,6 +56,7 @@ from orchestrator.verify_runner import (
     LocalRunner,
     MergeVerifySpec,
     RemoteRunner,
+    SshHealthProbe,
     UnscopedTypecheckSpec,
     VerifyCommand,
     VerifyRunner,
@@ -3910,6 +3911,39 @@ class TestRemoteRunnerConstruction:
         # health() must never raise
         result = await runner.health()
         assert result is False
+
+    async def test_health_probe_names_the_ssh_host(self):
+        runner = gated_remote_runner(
+            name='laptop',
+            ssh_host='laptop.local',
+            git_remote='laptop',
+            cwd='/repo',
+            run=self._make_fake_run([]),
+        )
+        assert runner.health_probe == SshHealthProbe('laptop.local')
+
+    async def test_health_runs_exactly_the_public_probe_argv(self):
+        fake_run = self._make_fake_run([(0, '', '')])
+        runner = gated_remote_runner(
+            name='laptop',
+            ssh_host='laptop.local',
+            git_remote='laptop',
+            cwd='/repo',
+            run=fake_run,
+        )
+        await runner.health()
+        assert fake_run.calls == [list(runner.health_probe.argv)]
+
+
+class TestSshHealthProbe:
+    def test_argv_is_a_tuple_from_ssh_to_the_target_and_true(self):
+        argv = SshHealthProbe('h').argv
+        assert isinstance(argv, tuple)
+        assert argv[0] == 'ssh'
+        assert argv[-2:] == ('h', 'true')
+
+    def test_probe_is_frozen(self):
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, SshHealthProbe('h'), 'ssh_target', 'other')
 
 
 # ---------------------------------------------------------------------------
