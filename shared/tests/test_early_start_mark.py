@@ -10,6 +10,7 @@ import pytest
 from shared.early_start_mark import (
     EARLY_START_METADATA_KEY,
     EarlyStartMark,
+    dropped_early_start_mark,
     early_start_mark,
     has_early_start_mark,
 )
@@ -73,3 +74,25 @@ def test_a_malformed_mark_is_warned_as_a_malformed_slice(malformed: object) -> N
     assert slice_codes
     assert 'unknown_key' not in slice_codes
     assert set(slice_codes) <= {'invalid_submodel', 'wrong_cardinality'}
+
+
+def test_a_dropped_mark_says_the_record_is_gone() -> None:
+    assert dropped_early_start_mark() == {'ledger_record': False}
+
+
+def test_a_dropped_mark_passes_an_enforcing_write_boundary() -> None:
+    metadata, warnings = parse_metadata(
+        {EARLY_START_METADATA_KEY: dropped_early_start_mark()}, direction='write', enforce=True,
+    )
+
+    assert warnings == []
+    assert metadata.model_extra is not None
+    mark = metadata.model_extra[EARLY_START_METADATA_KEY]
+    assert isinstance(mark, EarlyStartMark)
+    assert mark.ledger_record is False
+
+
+def test_the_reader_answers_false_for_a_dropped_mark() -> None:
+    assert has_early_start_mark({EARLY_START_METADATA_KEY: dropped_early_start_mark()}) is False
+    metadata, _ = parse_metadata({EARLY_START_METADATA_KEY: dropped_early_start_mark()}, direction='read')
+    assert has_early_start_mark(metadata.model_extra) is False
