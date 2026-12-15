@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from shared.cli_invoke import CliRunner, run_cli_subprocess
 
@@ -68,6 +68,7 @@ __all__ = [
     'JudgingPopulation',
     'JudgingRun',
     'PopulationJudgements',
+    'SeatsFactory',
     'blinded_case',
     'judging_population',
     'judging_seats',
@@ -180,6 +181,12 @@ def _require_same_base(candidate: ShadowCell, control: ShadowCell) -> None:
             f'{control.cell_id!r} disagree on base_sha ({candidate.base_sha!r} vs {control.base_sha!r}), '
             f'so their diffs are not from the same tree'
         )
+
+
+class SeatsFactory(Protocol):
+    """What builds a run's two judges over the campaign's usage gate: :func:`judging_seats` in production."""
+
+    def __call__(self, *, usage_gate: UsageGate | None = None) -> Mapping[JudgeName, PairwiseJudge]: ...
 
 
 def judging_seats(

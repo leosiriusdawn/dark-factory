@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import _landed_test_rig as landed_rig
 import pytest
@@ -53,6 +54,8 @@ from shared.project_layout import runs_db
 from orchestrator.cli import main
 from orchestrator.config import ShadowEvalConfig
 from orchestrator.evals import shadow_judging
+from orchestrator.evals.cli import JudgeSeatsHook
+from orchestrator.evals.judge import PairwiseJudge
 from orchestrator.evals.landed_test_records import ArmRecord, ArmUnmeasured, landed_tests_path
 from orchestrator.evals.landed_test_report import build_landed_test_report
 from orchestrator.evals.shadow_judge_records import (
@@ -67,6 +70,9 @@ from orchestrator.evals.shadow_judge_report import build_judging_report
 from orchestrator.evals.shadow_report import UnsupportedShapeError
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_types import ReferenceKind
+
+if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
 
 
 @pytest.fixture
@@ -407,8 +413,9 @@ def test_landed_tests_refuses_a_project_with_no_runs_db_and_leaves_it_without_on
 _JUDGED_TASKS = ('8101', '8102')
 
 
-def _judge(*args: str) -> Result:
-    return CliRunner().invoke(main, ['eval-shadow', 'judge', *args])
+def _judge(seats: _RecordingSeats, *args: str) -> Result:
+    """The command run with every judge built by *seats*, through the hook the command reads."""
+    return CliRunner().invoke(main, ['eval-shadow', 'judge', *args], obj=JudgeSeatsHook(seats))
 
 
 def _complete_seat(cell: ShadowCell, judge: JudgeName, winner: Side | None) -> SeatJudgement:
@@ -441,7 +448,7 @@ def _seed_judgements(project: SeededProject, *, sol_unmeasured: bool = False) ->
 
 
 class _RecordingSeats:
-    """Stands in for judging_seats: the real seats over a recording invoke that always answers A."""
+    """A seats factory: the real seats over a recording invoke that always answers A, and the gates it was given."""
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -454,27 +461,22 @@ class _RecordingSeats:
     async def runner(self, cmd: list[str], cwd: Path, env: dict[str, str], **kwargs: Any) -> SubprocessResult:
         return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
 
-    def __call__(self, *, usage_gate: object = None, **_: Any) -> object:
+    def __call__(self, *, usage_gate: UsageGate | None = None) -> Mapping[JudgeName, PairwiseJudge]:
         self.usage_gates.append(usage_gate)
-        return _REAL_JUDGING_SEATS(usage_gate=None, invoke=self.invoke, cli_runner=self.runner)
-
-
-_REAL_JUDGING_SEATS = shadow_judging.judging_seats
+        return shadow_judging.judging_seats(usage_gate=None, invoke=self.invoke, cli_runner=self.runner)
 
 
 @pytest.fixture
-def seats(monkeypatch) -> _RecordingSeats:
+def seats() -> _RecordingSeats:
     """No test here reaches a real judge: every seat the command builds answers through a recording invoke."""
-    recording = _RecordingSeats()
-    monkeypatch.setattr(shadow_judging, 'judging_seats', recording)
-    return recording
+    return _RecordingSeats()
 
 
 def test_judge_report_only_prints_each_candidate_against_the_control(project, tmp_path, seats):
     _seed_judgements(project)
     config = str(write_config(tmp_path, project.project_root, 3))
 
-    result = _judge('--config', config, '--report-only', '--control', CONTROL)
+    result = _judge(seats, '--config', config, '--report-only', '--control', CONTROL)
 
     assert result.exit_code == 0, result.output
     rows = judging_rows(result.stdout)
@@ -494,7 +496,7 @@ def test_judge_defaults_to_shadow_eval_control(project, tmp_path, seats):
         usage_cap={'enabled': False},
     )
 
-    result = _judge('--config', str(config))
+    result = _judge(seats, '--config', str(config))
 
     assert result.exit_code == 0, result.output
     assert 'judge: judged 2 pair(s)' in result.stderr
@@ -510,7 +512,7 @@ def test_judge_defaults_to_shadow_eval_control(project, tmp_path, seats):
 def test_judge_refuses_when_no_control_is_configured_or_given(project, tmp_path, seats):
     seeded = [seed_judged_task(project, task_id) for task_id in _JUDGED_TASKS]
 
-    result = _judge('--config', str(write_config(tmp_path, project.project_root, 3)))
+    result = _judge(seats, '--config', str(write_config(tmp_path, project.project_root, 3)))
 
     assert result.exit_code != 0
     assert 'shadow_eval.control' in result.output and '--control' in result.output
@@ -528,7 +530,7 @@ def test_judge_json_form_is_the_reports_dict(project, tmp_path, seats):
     assert len(population.skipped) == 1
     config = str(write_config(tmp_path, project.project_root, 3))
 
-    result = _judge('--config', config, '--report-only', '--control', CONTROL, '--json')
+    result = _judge(seats, '--config', config, '--report-only', '--control', CONTROL, '--json')
 
     assert result.exit_code == 0, result.output
     expected = build_judging_report(records, skipped=population.skipped).to_dict()
@@ -539,8 +541,8 @@ def test_judge_with_an_unmeasured_verdict_exits_1_in_both_forms(project, tmp_pat
     _seed_judgements(project, sol_unmeasured=True)
     config = str(write_config(tmp_path, project.project_root, 3))
 
-    text = _judge('--config', config, '--report-only', '--control', CONTROL)
-    as_json = _judge('--config', config, '--report-only', '--control', CONTROL, '--json')
+    text = _judge(seats, '--config', config, '--report-only', '--control', CONTROL)
+    as_json = _judge(seats, '--config', config, '--report-only', '--control', CONTROL, '--json')
 
     assert text.exit_code == 1, text.output
     assert 'unmeasured verdicts: 1' in text.stdout
@@ -560,8 +562,8 @@ def test_judge_report_only_names_an_unjudged_pair_and_exits_1_in_both_forms(proj
     )
     config = str(write_config(tmp_path, project.project_root, 3))
 
-    text = _judge('--config', config, '--report-only', '--control', CONTROL)
-    as_json = _judge('--config', config, '--report-only', '--control', CONTROL, '--json')
+    text = _judge(seats, '--config', config, '--report-only', '--control', CONTROL)
+    as_json = _judge(seats, '--config', config, '--report-only', '--control', CONTROL, '--json')
 
     assert text.exit_code == 1, text.output
     assert as_json.exit_code == 1, as_json.output
@@ -579,7 +581,7 @@ def test_judge_with_an_empty_population_runs_no_judge_and_reports_no_lines(proje
         seed_judged_task(project, task_id, candidates=())
     config = str(write_config(tmp_path, project.project_root, 3, usage_cap={'enabled': False}))
 
-    result = _judge('--config', config, '--control', CONTROL, '--json')
+    result = _judge(seats, '--config', config, '--control', CONTROL, '--json')
 
     assert result.exit_code == 0, result.output
     data = json.loads(result.stdout)
@@ -591,14 +593,14 @@ def test_judge_with_an_empty_population_runs_no_judge_and_reports_no_lines(proje
 def test_judge_refuses_a_zero_task_limit_as_a_usage_error(project, tmp_path, seats):
     config = str(write_config(tmp_path, project.project_root, 3))
 
-    result = _judge('--config', config, '--control', CONTROL, '--limit-tasks', '0')
+    result = _judge(seats, '--config', config, '--control', CONTROL, '--limit-tasks', '0')
 
     assert result.exit_code == 2
     assert 'Invalid value' in result.output
 
 
 def test_judge_refuses_a_project_with_no_runs_db_and_leaves_it_without_one(tmp_path, seats):
-    result = _judge('--config', str(write_config(tmp_path, tmp_path, 3)), '--report-only', '--control', CONTROL)
+    result = _judge(seats, '--config', str(write_config(tmp_path, tmp_path, 3)), '--report-only', '--control', CONTROL)
 
     assert result.exit_code == 1
     assert str(runs_db(tmp_path)) in result.output
