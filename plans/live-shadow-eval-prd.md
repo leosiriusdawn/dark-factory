@@ -974,9 +974,11 @@ class ShadowCoordinator:
                  runner: ShadowRunner, clock: Callable[[], datetime], seed: int) -> None: ...
 
     def should_open(self, task: dict, shape: str) -> OpenDecision:
-        """Pure. Returns OpenDecision(open: bool, reason: str). Reasons are a closed
-        vocabulary: sampled_out | no_credentials | isolation_unavailable | budget_exhausted |
-        credits_exhausted | host_saturated | shape_disabled | already_open."""
+        """Pure. Returns OpenDecision(open: bool, reason: str) for the shape's block.
+        Reasons are a closed vocabulary: sampled_out | isolation_unavailable |
+        budget_exhausted | host_saturated | shape_disabled | already_open. The arm reasons
+        no_credentials and credits_exhausted are reported per arm by the open path, not
+        here."""
 
     async def on_phase(self, task_id: str, phase: str, entering: bool) -> list[str]:
         """Harness-side hook: called for every phase_enter/phase_exit. Opens cells whose
@@ -1014,15 +1016,19 @@ cell with the exception class in `reason`).
 >   in `deps` has no default.
 > - **`on_phase(task, phase: WorkflowState, entering)`** takes the task record, because the
 >   open decision needs the stratum and `branch_base_sha`.
-> - **`should_open` is async:** it gathers a store snapshot, one `BlockInputs` for the block
->   and one `ArmInputs` per candidate. The pure parts are
->   `shadow_open_policy.py::decide_block` and `shadow_open_policy.py::decide_arm` (task 11756).
+> - **`should_open(task, shape)` is async:** it reads one store snapshot into one
+>   `BlockInputs` and returns the block decision, `shadow_open_policy.py::decide_block`. The
+>   open path, `shadow_eval.py::ShadowCoordinator._open_block`, also reads one `ArmInputs`
+>   per arm once the block is admitted, for `shadow_open_policy.py::decide_arm`, which
+>   reports `no_credentials` and `credits_exhausted` per arm (task 11756).
 >   Two skip reasons were added: `unknown_candidate` and `no_base_sha`. A resolver that raises is still `unknown_candidate`, logged at ERROR, and
 >   its skip carries `resolver_error`.
 > - **A block's snapshot, decision and inserts share one lock** per coordinator, so a block's
 >   decision and its inserts are atomic: a concurrent opener of the same block reads it as
 >   already open (task 11756). The daily cap still counts dollars already spent, so runs in
->   flight can overshoot it by their own cost until the budget storm guard pauses.
+>   flight can overshoot it by their own cost until the budget storm guard pauses. Skips and
+>   `shadow_cell_opened` events are emitted after the lock is released. A cell already
+>   inserted is still announced and driven when a later arm's insert raises.
 > - **A runner has three stages:** `ShadowRunner.prepare`, `run`, `release`. So `opened` and
 >   `running` are real states. `release` is called exactly once for every worktree that
 >   `prepare` returned, on every exit.
