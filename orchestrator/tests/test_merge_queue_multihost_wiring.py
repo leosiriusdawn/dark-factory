@@ -39,7 +39,13 @@ from orchestrator.merge_lane.types import QueuedBranch, RecoveryEvidence
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_runner import HostAllocator, HostLease, RemoteRunner, RunnerUnavailable
+from orchestrator.verify_runner import (
+    HostAllocator,
+    HostLease,
+    RemoteRunner,
+    RunnerUnavailable,
+    SshHealthProbe,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -1618,14 +1624,15 @@ class TestAlarmVerifyHostUnreachable:
     """
 
     def _call(
-        self, eq, host, reason, *, streak=3, duration_s=120.0, ssh_target=None, event_store=None,
+        self, eq, host, reason, *, streak=3, duration_s=120.0,
+        probe: SshHealthProbe | None = None, event_store=None,
     ):
         from orchestrator.merge_lane.liveness import _alarm_verify_host_unreachable
         _alarm_verify_host_unreachable(
             eq, host, reason,
             streak=streak,
             duration_s=duration_s,
-            ssh_target=ssh_target,
+            probe=probe,
             event_store=event_store,
         )
 
@@ -1738,13 +1745,6 @@ class TestAlarmVerifyHostUnreachable:
         in the 2026-07-24 incident, so a reader probing the name probes the
         wrong target (task 5290 amend).
         """
-        eq = _FakeEscalationQueue(open_l1=False)
-        self._call(eq, 'laptop', 'ssh: connect timed out', ssh_target='leo-laptop')
-        detail = eq.submitted[0].detail
-        [probe] = [
-            line.removeprefix('Health probe: ')
-            for line in detail.splitlines() if line.startswith('Health probe: ')
-        ]
         calls: list[list[str]] = []
 
         async def _run(argv, *, cwd=None):
@@ -1754,24 +1754,31 @@ class TestAlarmVerifyHostUnreachable:
         runner = gated_remote_runner(
             name='laptop', ssh_host='leo-laptop', git_remote='laptop', cwd='/repo', run=_run,
         )
+        eq = _FakeEscalationQueue(open_l1=False)
+        self._call(eq, 'laptop', 'ssh: connect timed out', probe=runner.health_probe)
+        detail = eq.submitted[0].detail
+        [probe_line] = [
+            line.removeprefix('Health probe: ')
+            for line in detail.splitlines() if line.startswith('Health probe: ')
+        ]
         assert await runner.health() is True
 
         assert 'SSH target: leo-laptop\n' in detail
-        assert calls == [shlex.split(probe)]
+        assert calls == [shlex.split(probe_line)]
 
     def test_unknown_ssh_target_is_stated_not_guessed(self):
-        """A runner missing from the verify_runners config gets no probe aimed at its name."""
+        """A host the allocator holds no RemoteRunner for gets no probe aimed at its name."""
         eq = _FakeEscalationQueue(open_l1=False)
-        self._call(eq, 'laptop', 'ssh: connect timed out', ssh_target=None)
+        self._call(eq, 'laptop', 'ssh: connect timed out', probe=None)
         detail = eq.submitted[0].detail
-        assert "SSH target: unknown ('laptop' is not in the verify_runners config)" in detail
+        assert "SSH target: unknown (the host allocator holds no RemoteRunner for 'laptop')" in detail
         assert 'Health probe:' not in detail
         assert 'laptop true' not in detail
 
     def test_event_names_the_ssh_target(self):
         eq = _FakeEscalationQueue(open_l1=False)
         es = _FakeEventStore()
-        self._call(eq, 'laptop', 'err', ssh_target='leo-laptop', event_store=es)
+        self._call(eq, 'laptop', 'err', probe=SshHealthProbe('leo-laptop'), event_store=es)
         [event] = es.emitted
         assert event['data']['ssh_target'] == 'leo-laptop'
 

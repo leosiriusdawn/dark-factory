@@ -13,12 +13,13 @@ zero-argument resolver the way the worker hands over its live allocator.
 from __future__ import annotations
 
 import logging
+import shlex
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from _gate_fixtures import TEST_DEPLOYED_SHA
+from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _merge_lane_fakes import FakeClock
 from escalation.queue import EscalationQueue
 
@@ -866,3 +867,35 @@ async def test_an_operator_clear_during_the_readmission_read_is_not_undone(gated
 
     assert not gated.quarantine.is_quarantined(_HOST)
     assert gated.handed_out() == _HOST
+
+
+# ---------------------------------------------------------------------------
+# (k) The ssh target an L1 names is the held RemoteRunner's (task 7753)
+# ---------------------------------------------------------------------------
+
+_SSH_TARGET = 'leo-laptop'
+
+
+async def _answer_ssh_unreadably(argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+    return 0, 'not a reap stamp', ''
+
+
+def _over_a_remote_runner(scene: _Scene) -> RemoteRunner:
+    """Put *scene* over a real RemoteRunner whose ssh target is not its name; no config is adopted."""
+    runner = gated_remote_runner(
+        name=_HOST, ssh_host=_SSH_TARGET, git_remote=_HOST, cwd=scene.tmp_path,
+        run=_answer_ssh_unreadably,
+    )
+    scene.allocator = scene.quarantine.allocator_over([runner])
+    return runner
+
+
+def test_the_unreachable_l1_names_the_probe_of_the_held_remote_runner(scene: _Scene) -> None:
+    runner = _over_a_remote_runner(scene)
+
+    for _ in range(3):
+        scene.bench()
+
+    [l1] = scene.open_l1s()
+    assert f'SSH target: {_SSH_TARGET}\n' in l1.detail
+    assert f'Health probe: {shlex.join(runner.health_probe.argv)}\n' in l1.detail
