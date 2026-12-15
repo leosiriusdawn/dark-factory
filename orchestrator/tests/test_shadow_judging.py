@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _eval_reader_doubles import pairwise_sections
 from _eval_refusal import answered, refused_agent_result
 from _shadow_judge_seed import (
     CANDIDATE,
@@ -154,8 +155,6 @@ def test_population_refuses_a_pair_whose_cells_disagree_on_base(tmp_path):
 # The run: both seats, the hash-fixed order, the swap re-judge, resumable records.
 # ---------------------------------------------------------------------------
 
-_A_HEADING = "## Agent A's implementation"
-_B_HEADING = "## Agent B's implementation"
 _CREDENTIALS = ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN')
 
 
@@ -190,10 +189,6 @@ def _task_of(call: dict[str, Any]) -> str:
     match = re.search(r'Title of task (\d+)', call['prompt'])
     assert match is not None, call['prompt'][:300]
     return match.group(1)
-
-
-def _section_a(prompt: str) -> str:
-    return prompt.split(_A_HEADING, 1)[1].split(_B_HEADING, 1)[0]
 
 
 async def _run(project, judges: _Judges, **kwargs: Any):
@@ -294,7 +289,7 @@ async def test_each_pair_is_judged_by_both_seats_in_the_hash_fixed_order(tmp_pat
         for call in calls:
             task_id = _task_of(call)
             first = candidate_first(task_id, CANDIDATE, judge)
-            assert (candidate_line(task_id, 0) in _section_a(call['prompt'])) is first
+            assert (candidate_line(task_id, 0) in pairwise_sections(call['prompt'])[0]) is first
             [cell] = project.store.find_shadow_cells(ShadowCellQuery(PROJECT_ID, task_id=task_id, candidate=CANDIDATE))
             judged = _record(cell).seat(judge)
             assert judged is not None
@@ -315,7 +310,7 @@ async def test_a_swap_sampled_pair_is_rejudged_in_the_opposite_order_by_each_jud
     for judge, backend in ((JudgeName.OPUS, 'claude'), (JudgeName.SOL, 'codex')):
         on_sampled = [call for call in judges.backend(backend) if _task_of(call) == sampled]
         assert len(on_sampled) == 2
-        shown_first = {candidate_line(sampled, 0) in _section_a(call['prompt']) for call in on_sampled}
+        shown_first = {candidate_line(sampled, 0) in pairwise_sections(call['prompt'])[0] for call in on_sampled}
         assert shown_first == {True, False}
         assert len([call for call in judges.backend(backend) if _task_of(call) == unsampled]) == 1
         sampled_seat = _record(cells[sampled]).seat(judge)

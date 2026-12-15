@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _eval_reader_doubles import RecordingRunner, pairwise_sections
 from _eval_refusal import answered, refused_agent_result
-from shared.cli_invoke import AgentResult, SubprocessResult, no_mcp_servers_config
+from shared.cli_invoke import AgentResult, no_mcp_servers_config
 
 from orchestrator.evals import judge
 from orchestrator.evals.configs import CODEX_SOL_MODEL
@@ -34,8 +35,6 @@ pytestmark = pytest.mark.medium
 
 BRIEF = JudgeBrief(system_prompt='SYSTEM-PROMPT', criteria='CLOSING-CRITERIA')
 CASE = PairwiseCase('TASK-NAME', 'TASK-DESCRIPTION', '+DIFF-OF-A', '+DIFF-OF-B', plan='PLAN-TEXT')
-_A_HEADING = "## Agent A's implementation"
-_B_HEADING = "## Agent B's implementation"
 
 
 def _recording_invoke(*results: AgentResult) -> tuple[Callable[..., Awaitable[AgentResult]], list[dict[str, Any]]]:
@@ -49,27 +48,12 @@ def _recording_invoke(*results: AgentResult) -> tuple[Callable[..., Awaitable[Ag
     return invoke, calls
 
 
-class _RecordingRunner:
-    def __init__(self) -> None:
-        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    async def __call__(self, cmd, cwd, env, **kwargs: Any) -> SubprocessResult:
-        self.calls.append(((cmd, cwd, env), kwargs))
-        return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
-
-
-def _sections(prompt: str) -> tuple[str, str]:
-    after_a = prompt.split(_A_HEADING, 1)[1]
-    section_a, section_b = after_a.split(_B_HEADING, 1)
-    return section_a, section_b
-
-
 def test_pairwise_prompt_shows_the_task_the_plan_and_both_diffs_under_a_and_b():
     prompt = pairwise_prompt(CASE, BRIEF)
 
     for text in ('TASK-NAME', 'TASK-DESCRIPTION', 'PLAN-TEXT', 'CLOSING-CRITERIA'):
         assert text in prompt
-    section_a, section_b = _sections(prompt)
+    section_a, section_b = pairwise_sections(prompt)
     assert '+DIFF-OF-A' in section_a and '+DIFF-OF-B' not in section_a
     assert '+DIFF-OF-B' in section_b
 
@@ -125,7 +109,7 @@ async def test_claude_judge_dispatches_opus_with_no_tools_no_mcp_and_the_schema(
 
 @pytest.mark.asyncio
 async def test_codex_judge_runs_sol_on_the_chatgpt_login_in_an_empty_repo():
-    inner = _RecordingRunner()
+    inner = RecordingRunner()
     seen: list[tuple[bool, int]] = []
     prose = AgentResult(
         success=True, structured_output=None, output='{"winner": "tie", "confidence": 0.4, "reasoning": "same"}',
@@ -168,7 +152,7 @@ async def test_a_codex_seat_whose_empty_repo_cannot_be_made_is_unmeasured_at_the
     monkeypatch.setenv('PATH', f'{bin_dir}:/usr/bin:/bin')
     invoke, calls = _recording_invoke(answered({'winner': 'A', 'confidence': 0.5, 'reasoning': 'r'}))
 
-    outcome = await CodexJudge(model=CODEX_SOL_MODEL, effort='xhigh', invoke=invoke, cli_runner=_RecordingRunner()).answer(
+    outcome = await CodexJudge(model=CODEX_SOL_MODEL, effort='xhigh', invoke=invoke, cli_runner=RecordingRunner()).answer(
         'PROMPT', 'SYSTEM', label='a pairwise judgement',
     )
 
@@ -184,7 +168,7 @@ def _claude_seat(invoke: Callable[..., Awaitable[AgentResult]]) -> ClaudeJudge:
 
 
 def _codex_seat(invoke: Callable[..., Awaitable[AgentResult]]) -> CodexJudge:
-    return CodexJudge(model=CODEX_SOL_MODEL, effort='xhigh', invoke=invoke, cli_runner=_RecordingRunner())
+    return CodexJudge(model=CODEX_SOL_MODEL, effort='xhigh', invoke=invoke, cli_runner=RecordingRunner())
 
 
 @pytest.mark.asyncio
@@ -214,7 +198,7 @@ async def test_run_judge_still_reports_the_winner_in_config_terms(monkeypatch):
         {'id': 't', 'name': 't', 'pre_task_commit': 'BASE'},
     )
 
-    section_a, _section_b = _sections(calls[0]['prompt'])
+    section_a, _section_b = pairwise_sections(calls[0]['prompt'])
     assert '+b' in section_a
     assert (verdict.config_a, verdict.config_b) == ('X', 'Y')
     assert verdict.winner == 'B'

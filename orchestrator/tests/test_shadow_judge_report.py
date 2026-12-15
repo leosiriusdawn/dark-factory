@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 import pytest
-from _shadow_judge_seed import CANDIDATE, CONTROL, OTHER_CANDIDATE, task_ids
+from _shadow_judge_seed import CANDIDATE, CONTROL, OTHER_CANDIDATE, judging_rows, task_ids
 
 from orchestrator.evals.measurement import MeasurementStage, Unmeasured, UnmeasuredCause
 from orchestrator.evals.paired_stats import bootstrap_mean_ci
@@ -47,10 +47,13 @@ def _verdict(winner: Side | None, *, first: bool = True) -> SeatVerdict:
 def _judged(
     task_id: str, opus: Side | None, sol: Side | None, *, candidate: str = CANDIDATE,
     candidate_verdict: CellVerdict = CellVerdict.USABLE,
-    opus_swap: Side | None | str = 'none', sol_swap: Side | None | str = 'none',
+    opus_swap: Side | None = None, opus_swap_unmeasured: bool = False,
+    sol_swap: Side | None = None, sol_swap_unmeasured: bool = False,
 ) -> PairJudgement:
-    def seat(judge: JudgeName, winner: Side | None, swap: Side | None | str) -> SeatJudgement:
-        check = None if swap == 'none' else _verdict(swap if isinstance(swap, Side) else None, first=False)
+    """The pair's record; a seat has a swap check when its *_swap* names a winner, or unmeasured when *_swap_unmeasured*."""
+
+    def seat(judge: JudgeName, winner: Side | None, swap: Side | None, swap_unmeasured: bool) -> SeatJudgement:
+        check = _verdict(swap, first=False) if swap is not None or swap_unmeasured else None
         return SeatJudgement(judge, _verdict(winner), swap_check=check)
 
     return PairJudgement(
@@ -58,7 +61,10 @@ def _judged(
         control_cell_id=f'cell-control-{task_id}', candidate=candidate, control=CONTROL,
         candidate_tip='a' * 40, control_tip='b' * 40, candidate_verdict=candidate_verdict,
         control_verdict=CellVerdict.USABLE,
-        seats=(seat(JudgeName.OPUS, opus, opus_swap), seat(JudgeName.SOL, sol, sol_swap)),
+        seats=(
+            seat(JudgeName.OPUS, opus, opus_swap, opus_swap_unmeasured),
+            seat(JudgeName.SOL, sol, sol_swap, sol_swap_unmeasured),
+        ),
     )
 
 
@@ -83,19 +89,6 @@ def _second_candidate_records() -> list[PairJudgement]:
 def _line(report, candidate: str = CANDIDATE):
     [line] = [line for line in report.lines if line.candidate == candidate]
     return line
-
-
-def _rows(text: str, title: str) -> dict[str, dict[str, str]]:
-    lines = text.splitlines()
-    start = lines.index(title)
-    header = re.split(r'\s{2,}', lines[start + 1].strip())
-    rows = {}
-    for line in lines[start + 3:]:
-        if not line.strip():
-            break
-        cells = re.split(r'\s{2,}', line.strip())
-        rows[cells[0]] = dict(zip(header, cells, strict=True))
-    return rows
 
 
 def test_wins_losses_ties_and_unmeasured_are_tallied_per_candidate_per_judge():
@@ -187,7 +180,7 @@ def test_render_text_shows_the_two_judges_side_by_side():
     assert lines[0] == JUDGING_TITLE
     header = next(line for line in lines if line.startswith('candidate'))
     assert tuple(re.split(r'\s{2,}', header.strip())) == COLUMNS
-    rows = _table(text)
+    rows = judging_rows(text)
     assert rows[CANDIDATE]['opus W/L/T/U'] == '10/0/0/0'
     assert rows[CANDIDATE]['sol W/L/T/U'] == '10/0/0/0'
     assert rows[CANDIDATE]['agree'].startswith('10/10')
@@ -195,7 +188,7 @@ def test_render_text_shows_the_two_judges_side_by_side():
     assert rows[OTHER_CANDIDATE]['opus win [95% CI]'].startswith('0.00')
     for row in rows.values():
         assert 'opus:UNRELIABLE' in row['tags']
-    both = _rows(text, BOTH_PASSED_TITLE)
+    both = judging_rows(text, BOTH_PASSED_TITLE)
     assert set(both) == {CANDIDATE, OTHER_CANDIDATE}
     assert tuple(both[CANDIDATE]) == COLUMNS
     assert 'Blind side-by-side judging (task 11771)' in text
@@ -204,18 +197,6 @@ def test_render_text_shows_the_two_judges_side_by_side():
     opus_swap_line = next(line for line in lines if line.startswith('swap check opus:'))
     for figure in ('10 checked', '2 flips', '1 shifts', '20%', 'UNRELIABLE'):
         assert figure in opus_swap_line
-
-
-def _table(text: str) -> dict[str, dict[str, str]]:
-    lines = text.splitlines()
-    start = next(index for index, line in enumerate(lines) if line.startswith('candidate'))
-    rows = {}
-    for line in lines[start + 2:]:
-        if not line.strip():
-            break
-        cells = re.split(r'\s{2,}', line.strip())
-        rows[cells[0]] = dict(zip(COLUMNS, cells, strict=True))
-    return rows
 
 
 def test_incomplete_when_any_verdict_is_unmeasured_or_a_record_is_unreadable(tmp_path):

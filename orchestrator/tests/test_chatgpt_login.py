@@ -4,28 +4,18 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Any
 
 import pytest
-from shared.cli_invoke import SubprocessResult
+from _eval_reader_doubles import RecordingRunner
 
 from orchestrator.evals.chatgpt_login import chatgpt_login_runner, init_empty_repo
 
 pytestmark = pytest.mark.medium
 
 
-class _RecordingRunner:
-    def __init__(self) -> None:
-        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    async def __call__(self, cmd, cwd, env, **kwargs: Any) -> SubprocessResult:
-        self.calls.append(((cmd, cwd, env), kwargs))
-        return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
-
-
 @pytest.mark.asyncio
 async def test_chatgpt_login_runner_drops_only_the_codex_credentials_and_forwards_the_rest():
-    inner = _RecordingRunner()
+    inner = RecordingRunner()
     env = {'OPENAI_API_KEY': 'k1', 'CODEX_API_KEY': 'k2', 'CODEX_ACCESS_TOKEN': 'k3', 'HOME': '/home/x'}
 
     await chatgpt_login_runner(inner)(

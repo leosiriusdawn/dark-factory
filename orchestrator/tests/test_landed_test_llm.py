@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _eval_reader_doubles import RecordingRunner
 from _eval_refusal import answered, refused_agent_result
 from _landed_test_rig import (
     CANDIDATE,
@@ -21,7 +22,7 @@ from _landed_test_rig import (
     TEST_MUL,
     TEST_PATH,
 )
-from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.cli_invoke import AgentResult
 
 from orchestrator.evals.configs import CODEX_SOL_MODEL
 from orchestrator.evals.landed_test_llm import (
@@ -191,15 +192,6 @@ def _marks(*entries: tuple[str, str]) -> dict[str, Any]:
     return {'marks': [{'node_id': node_id, 'verdict': verdict, 'reason': 'r'} for node_id, verdict in entries]}
 
 
-class _RecordingRunner:
-    def __init__(self) -> None:
-        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    async def __call__(self, cmd, cwd, env, **kwargs: Any) -> SubprocessResult:
-        self.calls.append(((cmd, cwd, env), kwargs))
-        return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
-
-
 @pytest.mark.asyncio
 class TestCodexTestAuditor:
     async def test_dispatch_is_codex_sol_read_only_in_a_fresh_empty_directory(self):
@@ -221,7 +213,7 @@ class TestCodexTestAuditor:
         assert not Path(cwd).exists()
 
     async def test_the_runner_strips_codex_credentials(self):
-        inner = _RecordingRunner()
+        inner = RecordingRunner()
         invoke, calls = _recording_invoke(answered(_marks((TEST_MUL, 'weakened'), (OTHER_TEST, 'not_weakened'))))
 
         await CodexTestAuditor(invoke=invoke, cli_runner=inner).audit(_audit_request())

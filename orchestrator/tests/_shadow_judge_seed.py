@@ -185,11 +185,14 @@ def write_judgement(
     return record
 
 
-def judging_rows(text: str) -> dict[str, dict[str, str]]:
-    """The judging section's side-by-side table in *text*, each row keyed by its header, by candidate."""
+def judging_rows(text: str, title: str = JUDGING_TITLE) -> dict[str, dict[str, str]]:
+    """The first judging table after the *title* line in *text*, each row keyed by its header, by candidate.
+
+    The default title is the judging section's; ``BOTH_PASSED_TITLE`` reads the both-usable table.
+    """
     lines = text.splitlines()
-    title = lines.index(JUDGING_TITLE)
-    start = next(index for index in range(title, len(lines)) if lines[index].startswith('candidate'))
+    titled = lines.index(title)
+    start = next(index for index in range(titled, len(lines)) if lines[index].startswith('candidate'))
     header = re.split(r'\s{2,}', lines[start].strip())
     rows = {}
     for line in lines[start + 2:]:
