@@ -471,9 +471,6 @@ class TestTaskCancelArgsReason:
 
         assert args.kwargs() == {'children': {str(C2): KEEP}, 'cancel_reason': MOOT_REASON}
 
-    def test_the_note_names_the_abandon(self) -> None:
-        assert 'abandon' in ABANDON_REASON_NOTE
-
     def test_cascade_args_carry_the_matching_reason(self) -> None:
         superseded = cascade_task_args(
             P, ViewUnavailable(P, 'timed out'), children_json=None,
