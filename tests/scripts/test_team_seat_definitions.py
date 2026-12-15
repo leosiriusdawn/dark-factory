@@ -12,8 +12,10 @@ are the lockstep check that keeps the copies equal and carrying the ruled names.
 from __future__ import annotations
 
 import pathlib
+from typing import Any
 
 import pytest
+from markdown_frontmatter import read_frontmatter
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -36,25 +38,20 @@ RULED_DENIES = (
 )
 
 
-def _frontmatter(path: pathlib.Path) -> dict[str, str]:
-    lines = path.read_text().splitlines()
-    assert lines and lines[0] == "---", f"{path} must open with a `---` frontmatter block"
-    closing = lines.index("---", 1)
-    fields = {}
-    for line in lines[1:closing]:
-        key, separator, value = line.partition(":")
-        if separator:
-            fields[key.strip()] = value.strip().strip('"')
-    return fields
-
-
-def _deny_list(fields: dict[str, str]) -> tuple[str, ...]:
-    raw = fields.get("disallowedTools", "")
+def _deny_list(filename: str, fields: dict[str, Any]) -> tuple[str, ...]:
+    raw = fields.get("disallowedTools")
+    assert raw is not None, f"{filename} declares no `disallowedTools`"
+    # The comma-separated string is the spelling verified against the CLI; a YAML
+    # list is a different shape the seat definitions have not been tested with.
+    assert isinstance(raw, str), (
+        f"{filename}: `disallowedTools` must be one comma-separated string, got a "
+        f"{type(raw).__name__} ({raw!r})"
+    )
     return tuple(entry.strip() for entry in raw.split(",") if entry.strip())
 
 
-def _definitions() -> dict[str, dict[str, str]]:
-    return {path.name: _frontmatter(path) for path in sorted(AGENTS_DIR.glob("team-*.md"))}
+def _definitions() -> dict[str, dict[str, Any]]:
+    return {path.name: read_frontmatter(path) for path in sorted(AGENTS_DIR.glob("team-*.md"))}
 
 
 def test_every_effort_level_has_a_seat_type_named_for_it():
@@ -76,9 +73,9 @@ def test_every_effort_level_has_a_seat_type_named_for_it():
 
 def test_every_seat_type_declares_the_same_deny_list():
     definitions = _definitions()
-    lists = {filename: _deny_list(fields) for filename, fields in definitions.items()}
+    lists = {filename: _deny_list(filename, fields) for filename, fields in definitions.items()}
     for filename, denies in lists.items():
-        assert denies, f"{filename} declares no `disallowedTools`"
+        assert denies, f"{filename} declares an empty `disallowedTools`"
     reference_file, reference = next(iter(lists.items()))
     for filename, denies in lists.items():
         assert denies == reference, (
@@ -89,7 +86,7 @@ def test_every_seat_type_declares_the_same_deny_list():
 
 def test_the_deny_list_carries_the_ruled_tools():
     for filename, fields in _definitions().items():
-        denies = _deny_list(fields)
+        denies = _deny_list(filename, fields)
         missing = [name for name in RULED_DENIES if name not in denies]
         assert not missing, (
             f"{filename} deny list {denies} lacks the ruled names {missing}; Skill and "
