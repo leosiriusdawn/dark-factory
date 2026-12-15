@@ -57,7 +57,7 @@ from shared.cost_store import CostStore
 from shared.declared_checks import declared_checks
 from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
-from shared.early_start_mark import has_early_start_mark
+from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark, has_early_start_mark
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
@@ -291,6 +291,7 @@ from orchestrator.plan_descope import (
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.queued_work_settle import (
     Blocked,
+    NotStacked,
     QueuedWorkSettle,
     Requeued,
     Returned,
@@ -5112,7 +5113,7 @@ class TaskWorkflow:
         A read that raises is an unreadable read: the settle applies, as an
         unknown round, only to a task carrying the early-start mark.
         """
-        metadata = self.task.get('metadata')
+        metadata = self._early_start_metadata()
         try:
             return await read_settle_entry(
                 StackBaseLedger(self.git_ops.project_root, _run),
@@ -5125,6 +5126,20 @@ class TaskWorkflow:
                 return SettleEntry(SettleEntryState.UNREADABLE, detail=detail)
             logger.warning('%s; the task carries no early-start mark, so its merge phase is today\'s', detail)
             return SettleEntry(SettleEntryState.NOT_STACKED, detail=detail)
+
+    def _early_start_metadata(self) -> Mapping[str, Any] | None:
+        """The task's metadata, carrying the early-start mark once this run's launch has written it.
+
+        The claimed row predates the mark the launch writes to the store
+        (queued_work_launch.py::QueuedWorkLaunch._announce), so a task started
+        on queued work in this run would otherwise read as unmarked, and an
+        unreadable record as today's merge phase.
+        """
+        metadata = self.task.get('metadata')
+        launched = self.queued_work_launch is not None and self.queued_work_launch.started is not None
+        if not launched or has_early_start_mark(metadata):
+            return metadata
+        return {**(metadata if isinstance(metadata, Mapping) else {}), EARLY_START_METADATA_KEY: early_start_mark()}
 
     async def _whole_branch_rebase_withheld(self, site: str) -> bool:
         """Whether *site* must not rebase the whole branch: its stack-base record is present or unreadable.
@@ -5144,7 +5159,7 @@ class TaskWorkflow:
             record = StackBaseRead(StackRecordState.UNREADABLE, detail=repr(exc))
         if record.state is StackRecordState.ABSENT:
             return False
-        if record.state is StackRecordState.UNREADABLE and not has_early_start_mark(self.task.get('metadata')):
+        if record.state is StackRecordState.UNREADABLE and not has_early_start_mark(self._early_start_metadata()):
             logger.warning(
                 'Task %s: the stack-base record of %s is unreadable (%s); the task carries no early-start '
                 'mark, so %s rebases the whole branch as before', self.task_id, branch, record.detail, site,
@@ -5169,7 +5184,7 @@ class TaskWorkflow:
             )
         if self._settle is None:
             self._settle = QueuedWorkSettle(
-                self.task_id, entry,
+                self.task_id, entry, read_entry=self._read_settle_entry,
                 worktree=self.worktree, git_ops=self.git_ops, run=_run,
                 scheduler=scheduler, events=self.event_store,
                 escalations=self.escalation_queue, config=self.config,
@@ -5178,6 +5193,11 @@ class TaskWorkflow:
                 monotonic=time.monotonic,
             )
         verdict = await self._settle.run()
+        if isinstance(verdict, NotStacked):
+            # Read again, the ledger names no edge: today's merge phase, with no
+            # submission mark and no base-commit update.
+            self._settle = None
+            return None
         if isinstance(verdict, Settled):
             main = await self.git_ops.get_main_sha()
             if self.artifacts is not None:

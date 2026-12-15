@@ -79,6 +79,7 @@ __all__ = [
     'UNKNOWN_CATEGORY',
     'WAIT_CATEGORY',
     'Blocked',
+    'NotStacked',
     'QueuedWorkSettle',
     'Requeued',
     'Returned',
@@ -311,7 +312,13 @@ async def answer_edges(
     *built_on* is the lock table's edges of the settling attempt; *built_at*
     the register moment it was built on them (its claim, or its last
     re-stack).  No *start* answers every edge UNKNOWN.
+
+    Raises ValueError for an entry that is not STACKED: edges are asked only
+    of a stacked entry, so an entry with no edges never reads as "nothing to
+    wait for".
     """
+    if entry.state is not SettleEntryState.STACKED:
+        raise ValueError(f'the edges of a {entry.state} settle entry cannot be asked: {entry.detail or "no detail"}')
     edges = sorted(entry.edges, key=lambda edge: edge.task)
     if start is None:
         return tuple(
@@ -493,7 +500,14 @@ class Returned:
     edge: BaseEdge
 
 
-SettleVerdict = Settled | VerifyRed | Blocked | Requeued | Returned
+@dataclass(frozen=True)
+class NotStacked:
+    """The ledger, read again after an unreadable entry, names no edge: today's merge phase applies, as read_settle_entry decides at merge entry."""
+
+    detail: str = ''
+
+
+SettleVerdict = Settled | VerifyRed | Blocked | Requeued | Returned | NotStacked
 
 
 #: The answers that let the task wait sealed: every edge live and in order.
@@ -533,6 +547,7 @@ class QueuedWorkSettle:
         task_id: str,
         entry: SettleEntry,
         *,
+        read_entry: Callable[[], Awaitable[SettleEntry]],
         worktree: Path,
         git_ops: GitOps,
         run: GitRunner,
@@ -549,6 +564,7 @@ class QueuedWorkSettle:
     ) -> None:
         self._task_id = task_id
         self._entry = entry
+        self._read_entry = read_entry
         self._worktree = worktree
         self._git_ops = git_ops
         self._run = run
@@ -620,6 +636,21 @@ class QueuedWorkSettle:
         built_at = attempt.serial if self._built_at is None else self._built_at
         while True:
             moment = self._register.moment
+            if self._entry.state is SettleEntryState.UNREADABLE:
+                entry = await self._read_entry()
+                if entry.state is SettleEntryState.NOT_STACKED:
+                    return NotStacked(entry.detail)
+                if entry.state is SettleEntryState.UNREADABLE:
+                    # An unknown round: nothing moves and nothing is asked.  No
+                    # wait alarm either: it names the live attempts waited on,
+                    # and none are known.
+                    self._note_unknown(entry.detail)
+                    self._register.work(attempt)
+                    # The settle's own move is no news.
+                    await self._wait_once(self._register.moment)
+                    continue
+                # STACKED: adopt it; its start is read from its base.
+                self._entry = entry
             answers = await self._ask(built_at)
             dropped_dependency = _dropped_dependency(answers)
             if dropped_dependency is not None:
