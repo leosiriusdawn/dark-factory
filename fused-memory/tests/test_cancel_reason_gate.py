@@ -25,6 +25,9 @@ from shared.cancel_dispositions import (
     reason_record_to_json,
 )
 
+from fused_memory.config.reload import apply_reload
+from fused_memory.config.schema import FusedMemoryConfig
+
 pytestmark = pytest.mark.medium
 
 _CANCELLER = 'claude-task-8264-tester'
@@ -253,6 +256,29 @@ async def test_with_enforcement_off_a_supplied_reason_is_still_checked_and_stamp
     assert (await _metadata(stack, stamped))['cancel_reason'] == valid['cancel_reason']
 
 
+@pytest.mark.asyncio
+async def test_a_live_reload_of_the_leaf_binds_the_next_cancel(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    before, during, after = [await stack.seed('pending', name) for name in 'BDA']
+
+    def reload_enforce(enforce: bool) -> None:
+        fresh = FusedMemoryConfig()
+        fresh.cancel_reason.enforce = enforce
+        apply_reload(stack.config, fresh)
+
+    landed_off = await _cancel(stack, before)
+    reload_enforce(True)
+    refused_on = await _cancel(stack, during)
+    reload_enforce(False)
+    landed_again = await _cancel(stack, after)
+
+    assert landed_off.get('error') is None, landed_off
+    _assert_required(refused_on, during)
+    await _assert_untouched(stack, during)
+    assert landed_again.get('error') is None, landed_again
+    assert (await stack.read(after))['status'] == 'cancelled'
+
+
 # --- the children gate: refused before any child write -----------------------------
 
 
@@ -422,6 +448,37 @@ async def test_a_reopen_keeps_a_pre_gate_free_text_cancel_reason(stack: Stack) -
     task = await stack.read(task_id)
     assert task['status'] == 'pending'
     assert (task.get('metadata') or {})['cancel_reason'] == text
+
+
+@pytest.mark.asyncio
+async def test_a_reasoned_cancel_of_a_reopened_row_moves_its_free_text_aside(stack: Stack) -> None:
+    text = 'subsumed by #8949 (gui-backend nu)'
+    task_id = await stack.seed('cancelled', 'T', {'cancel_reason': text})
+    await stack.interceptor.set_task_status(
+        task_id, 'pending', stack.root, reopen_reason='still needed', agent_id=_CANCELLER,
+    )
+
+    result = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
+
+    assert result.get('error') is None, result
+    metadata = await _metadata(stack, task_id)
+    assert metadata['x_cancel_reason'] == text
+    assert metadata['cancel_reason'] == result['cancel_reason']
+    assert parse_reason_record(metadata['cancel_reason']).kind is CancelReasonKind.MOOT
+
+
+@pytest.mark.asyncio
+async def test_a_reasoned_cancel_that_would_overwrite_free_text_is_refused(stack: Stack) -> None:
+    seeded = {'cancel_reason': 'free text', 'x_cancel_reason': 'other text'}
+    task_id = await stack.seed('pending', 'T', seeded)
+
+    result = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
+
+    _assert_invalid(result, 'stored_reason_unmovable')
+    assert result['field'] == 'metadata.x_cancel_reason'
+    task = await stack.read(task_id)
+    assert task['status'] == 'pending'
+    assert {key: task['metadata'][key] for key in seeded} == seeded
 
 # --- the MCP surface ----------------------------------------------------------------------
 

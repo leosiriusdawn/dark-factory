@@ -770,6 +770,7 @@ class CancelReasonInvalidReason(StrEnum):
     TARGET_NOT_FOUND = 'target_not_found'
     TARGET_CANCELLED = 'target_cancelled'
     STATUS_NOT_CANCELLED = 'status_not_cancelled'
+    STORED_REASON_UNMOVABLE = 'stored_reason_unmovable'
 
 
 def _misfit_field(
@@ -967,6 +968,44 @@ def reason_record_to_json(record: CancelReasonRecord) -> dict[str, Any]:
 def parse_reason_record(raw: object) -> CancelReasonRecord:
     """A stored metadata.cancel_reason as its record; a malformed one raises ValidationError."""
     return CancelReasonRecord.model_validate(raw)
+
+
+def is_reason_record(raw: object) -> bool:
+    try:
+        parse_reason_record(raw)
+    except ValidationError:
+        return False
+    return True
+
+
+PRESERVED_TEXT_KEY: Final = 'x_cancel_reason'
+"""Where a pre-gate free-text metadata.cancel_reason moves, so a record can take its key."""
+
+
+def preserved_text_fields(stored_metadata: Mapping[str, Any]) -> dict[str, str]:
+    """What a write stamping a record over *stored_metadata* must also carry so its old reason
+    survives: nothing for an absent reason or a record, ``{x_cancel_reason: text}`` for a
+    pre-gate free-text one.
+
+    Raises CancelReasonInvalid (STORED_REASON_UNMOVABLE) when the old reason cannot move:
+    x_cancel_reason already holds other text, or the stored value is neither text nor a record.
+    """
+    if CANCEL_REASON_KEY not in stored_metadata:
+        return {}
+    stored = stored_metadata[CANCEL_REASON_KEY]
+    if isinstance(stored, str):
+        if stored_metadata.get(PRESERVED_TEXT_KEY, stored) == stored:
+            return {PRESERVED_TEXT_KEY: stored}
+        blocking_key = PRESERVED_TEXT_KEY
+    elif is_reason_record(stored):
+        return {}
+    else:
+        blocking_key = CANCEL_REASON_KEY
+    raise CancelReasonInvalid(
+        CancelReasonInvalidReason.STORED_REASON_UNMOVABLE,
+        f'metadata.{blocking_key}',
+        stored_metadata[blocking_key],
+    )
 
 
 class ChildRelation(StrEnum):

@@ -12,18 +12,18 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
-from pydantic import ValidationError
 from shared.cancel_dispositions import (
     CANCEL_REASON_KEY,
     CancelDispositionEntryVariant,
     CancelReason,
     CancelReasonInvalid,
     CancelReasonInvalidReason,
-    CancelReasonRecord,
     cancel_reason_required_error,
+    is_reason_record,
     parse_cancel_reason,
-    parse_reason_record,
+    preserved_text_fields,
     reason_for_disposition,
+    reason_record_to_json,
     stamp_reason,
 )
 from shared.task_metadata_wire import coerce_task_metadata
@@ -112,6 +112,17 @@ async def corroborate(
     return reason
 
 
+@dataclass(frozen=True)
+class ReasonStamp:
+    """What a transition into cancelled writes: the record, and the old free text moved aside."""
+
+    record: Mapping[str, Any]
+    preserved: Mapping[str, str]
+
+    def audit_fields(self) -> dict[str, Any]:
+        return {**self.preserved, REASON_KEY: dict(self.record)}
+
+
 def plan_stamp(
     reason: CancelReason | None,
     *,
@@ -119,30 +130,33 @@ def plan_stamp(
     agent_id: str | None,
     now: datetime,
     enforce: bool,
-) -> ReasonRefusal | CancelReasonRecord | None:
-    """For a transition INTO cancelled: the record to stamp, a refusal, or None (no reason,
-    enforcement off)."""
+    stored_metadata: object,
+) -> ReasonRefusal | ReasonStamp | None:
+    """For a transition INTO cancelled: what to stamp, a refusal, or None (no reason,
+    enforcement off). *enforce* is the call's one reading of cancel_reason.enforce.
+
+    A pre-gate free-text cancel_reason the row still holds moves to x_cancel_reason in the
+    same write (shared.cancel_dispositions::preserved_text_fields); a row where it cannot move
+    is refused rather than overwritten.
+    """
     if reason is None:
         return required_refusal(task_id) if enforce else None
-    return stamp_reason(reason, stamped_at=now, stamped_by=agent_id)
+    try:
+        preserved = preserved_text_fields(coerce_task_metadata(stored_metadata) or {})
+    except CancelReasonInvalid as exc:
+        return ReasonRefusal(exc.to_error_dict(task_id=task_id))
+    record = stamp_reason(reason, stamped_at=now, stamped_by=agent_id)
+    return ReasonStamp(record=reason_record_to_json(record), preserved=preserved)
 
 
 def exit_clear_keys(*, old_status: str, new_status: str, stored_metadata: object) -> frozenset[str]:
     """The reason record a row leaving cancelled carries, cleared in the same status write.
 
-    Only a value that parses as a record is cleared: a pre-gate free-text cancel_reason is the
-    row's only copy of its old reason, and a status write never removes it.
+    Only a value that parses as a record is cleared. A pre-gate free-text cancel_reason stays
+    through the reopen; the next reasoned cancel moves it to x_cancel_reason (plan_stamp).
     """
     leaves_cancelled = old_status == TaskStatus.CANCELLED and new_status != TaskStatus.CANCELLED
     stored = coerce_task_metadata(stored_metadata) or {}
-    if leaves_cancelled and REASON_KEY in stored and _is_reason_record(stored[REASON_KEY]):
+    if leaves_cancelled and REASON_KEY in stored and is_reason_record(stored[REASON_KEY]):
         return frozenset({REASON_KEY})
     return frozenset()
-
-
-def _is_reason_record(raw: object) -> bool:
-    try:
-        parse_reason_record(raw)
-    except ValidationError:
-        return False
-    return True

@@ -68,6 +68,7 @@ from shared.cancel_dispositions import (
     parse_entries,
     parse_reason_record,
     parse_superseded_by,
+    preserved_text_fields,
     qualified_task_ref,
     reason_for_disposition,
     reason_record_to_json,
@@ -1672,6 +1673,47 @@ def test_legacy_keys_on_a_caller_kind_are_rejected():
         parse_reason_record(
             {'kind': 'moot', 'legacy_keys': ['x_cancel_reason'], 'stamped_at': NOW.isoformat()}
         )
+
+
+_STAMPED_RECORD = reason_record_to_json(
+    stamp_reason(CancelReason(kind=CancelReasonKind.MOOT), **_REASON_STAMP)
+)
+
+
+@pytest.mark.parametrize(
+    ('stored', 'preserved'),
+    [
+        pytest.param({}, {}, id='no-reason'),
+        pytest.param({'cancel_reason': _STAMPED_RECORD}, {}, id='record'),
+        pytest.param({'cancel_reason': 'text'}, {'x_cancel_reason': 'text'}, id='free-text'),
+        pytest.param(
+            {'cancel_reason': 'text', 'x_cancel_reason': 'text'},
+            {'x_cancel_reason': 'text'},
+            id='free-text-already-preserved',
+        ),
+    ],
+)
+def test_preserved_text_fields_move_only_free_text_aside(stored, preserved):
+    assert preserved_text_fields(stored) == preserved
+
+
+@pytest.mark.parametrize(
+    ('stored', 'field'),
+    [
+        pytest.param(
+            {'cancel_reason': 'text', 'x_cancel_reason': 'other'},
+            'metadata.x_cancel_reason',
+            id='preserved-key-holds-other-text',
+        ),
+        pytest.param({'cancel_reason': {'why': 'x'}}, 'metadata.cancel_reason', id='malformed'),
+    ],
+)
+def test_preserved_text_fields_refuse_a_reason_that_cannot_move(stored, field):
+    with pytest.raises(CancelReasonInvalid) as raised:
+        preserved_text_fields(stored)
+
+    assert raised.value.reason_code is CancelReasonInvalidReason.STORED_REASON_UNMOVABLE
+    assert raised.value.field == field
 
 
 def test_the_rules_name_cancel_reason_and_every_caller_kind_but_never_legacy():

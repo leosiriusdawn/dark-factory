@@ -4,8 +4,9 @@ Contract: plans/cancel-with-children-prd.md, the task-8264 amendment. The record
 ``{kind: 'legacy', legacy_keys: [...]}``: it points at the reason-ish keys the row already
 carries, which stay in place, and guesses no more specific kind. A pre-gate free-text
 cancel_reason is moved to x_cancel_reason in the same write, so the record can take its key; a
-row that already holds x_cancel_reason too, or whose cancel_reason mapping does not parse, is
-reported, never rewritten. Dry run by default; ``--apply`` writes.
+row whose x_cancel_reason already holds other text, or whose cancel_reason mapping does not
+parse, is reported, never rewritten. That rule is shared.cancel_dispositions::preserved_text_fields,
+which a reasoned cancel of a reopened row follows too. Dry run by default; ``--apply`` writes.
 
     uv run --project shared python scripts/migrate_cancel_reasons.py [--project-root ROOT] [--apply]
 """
@@ -30,18 +31,18 @@ from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
 from deferral_store import StoreUnreachable
 from orchestrator_projects import ProjectTarget
 from project_report import UnreadableProject
-from pydantic import ValidationError
 from shared.cancel_dispositions import (
     CANCEL_REASON_KEY,
+    PRESERVED_TEXT_KEY,
+    CancelReasonInvalid,
     legacy_reason,
-    parse_reason_record,
+    preserved_text_fields,
     reason_record_to_json,
 )
 from shared.mcp_session import SyncMcpSession
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
 
-PRESERVED_TEXT_KEY: Final = 'x_cancel_reason'
 LEGACY_REASON_KEYS: Final = frozenset({
     PRESERVED_TEXT_KEY,
     'cancellation_reason',
@@ -136,12 +137,11 @@ class LegacyStamp:
     """One row's write: the keys its legacy record names, and any free text moved aside."""
 
     legacy_keys: tuple[str, ...]
-    moved_text: str | None = None
+    moved: Mapping[str, str] = field(default_factory=dict)
 
     def metadata(self, *, now: datetime) -> dict[str, Any]:
         record = legacy_reason(legacy_keys=self.legacy_keys, stamped_at=now, stamped_by=MIGRATION_AGENT_ID)
-        moved = {} if self.moved_text is None else {PRESERVED_TEXT_KEY: self.moved_text}
-        return {**moved, CANCEL_REASON_KEY: reason_record_to_json(record)}
+        return {**self.moved, CANCEL_REASON_KEY: reason_record_to_json(record)}
 
 
 @dataclass(frozen=True)
@@ -159,18 +159,15 @@ def _legacy_keys(metadata: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(LEGACY_REASON_KEYS.intersection(metadata)))
 
 
-def _free_text_stamp(metadata: Mapping[str, Any], text: str) -> LegacyStamp | str:
-    if PRESERVED_TEXT_KEY in metadata:
-        return f'free-text cancel_reason, and {PRESERVED_TEXT_KEY} already holds other text'
-    return LegacyStamp(tuple(sorted({*_legacy_keys(metadata), PRESERVED_TEXT_KEY})), moved_text=text)
-
-
-def _record_problem(raw: object) -> str | None:
+def _row_outcome(metadata: Mapping[str, Any]) -> LegacyStamp | str | None:
+    """The row's legacy stamp, the problem reported instead, or None for a row already stamped."""
     try:
-        parse_reason_record(raw)
-    except ValidationError as exc:
-        return f'{exc.error_count()} error(s): {exc.errors()[0]["msg"]}'
-    return None
+        moved = preserved_text_fields(metadata)
+    except CancelReasonInvalid as exc:
+        return str(exc)
+    if CANCEL_REASON_KEY in metadata and not moved:
+        return None
+    return LegacyStamp(tuple(sorted({*_legacy_keys(metadata), *moved})), moved=moved)
 
 
 def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], dict[str, str], list[str]]:
@@ -181,13 +178,7 @@ def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], dic
         if row.metadata is None:
             unreadable.append(row.task_id)
             continue
-        raw = row.metadata.get(CANCEL_REASON_KEY)
-        if CANCEL_REASON_KEY not in row.metadata:
-            outcome: LegacyStamp | str | None = LegacyStamp(_legacy_keys(row.metadata))
-        elif isinstance(raw, str):
-            outcome = _free_text_stamp(row.metadata, raw)
-        else:
-            outcome = _record_problem(raw)
+        outcome = _row_outcome(row.metadata)
         if isinstance(outcome, LegacyStamp):
             to_stamp[row.task_id] = outcome
         elif outcome is not None:
@@ -228,7 +219,7 @@ def _report_lines(report: ProjectReport) -> list[str]:
     lines = [f'{verb} legacy ({len(done)}): {_ids(done)}']
     counts = Counter(key for legacy_stamp in report.to_stamp.values() for key in legacy_stamp.legacy_keys)
     lines += [f'  {key}: {count}' for key, count in sorted(counts.items())]
-    moved = [task_id for task_id, legacy_stamp in report.to_stamp.items() if legacy_stamp.moved_text is not None]
+    moved = [task_id for task_id, legacy_stamp in report.to_stamp.items() if legacy_stamp.moved]
     if moved:
         lines.append(f'  free-text cancel_reason moved to {PRESERVED_TEXT_KEY}: {_ids(moved)}')
     lines += [f'invalid cancel_reason, not written: {task_id}: {why}' for task_id, why in sorted(report.invalid.items())]
