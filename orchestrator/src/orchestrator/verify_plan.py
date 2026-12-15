@@ -1336,17 +1336,29 @@ def with_demanded_modules(
 ) -> list[ModuleConfig]:
     """*module_configs* widened by every registered module the verify plan demands: the one home of the task-role module set.
 
-    Two sources demand a module: the consumers of a touched behavioural
-    artifact (:func:`with_artifact_consumer_modules`), and the registered
-    modules holding runnable ids of *screen*, the attempt's one
-    :func:`task_screen` evaluation (``plans/merge-pre-verify-screen-prd.md``
-    decision 2, task 7920). The screen side asks the same
-    :func:`_task_screen_applies` that :func:`derive_verify_plan` consults, so
-    the executor and the planner agree by construction. Merge role and the
-    kill switch leave the artifact widening unchanged. Idempotent, so a
-    boundary may resolve it once and the executor's own call is then a no-op.
+    Three sources demand a module: the consumers of a touched behavioural
+    artifact (:func:`with_artifact_consumer_modules`); at role='task', every
+    registered never-cached module when the diff touches production code
+    under a passed module, whatever the screen (docs/task-role-pytest-floor.md);
+    and the registered modules holding runnable ids of *screen*, the
+    attempt's one :func:`task_screen` evaluation
+    (``plans/merge-pre-verify-screen-prd.md`` decision 2, task 7920). The
+    screen side asks the same :func:`_task_screen_applies` that
+    :func:`derive_verify_plan` consults, so the executor and the planner
+    agree by construction. Merge role adds no module; the kill switch adds
+    no screen module. Idempotent, so a boundary may resolve it once and the
+    executor's own call is then a no-op.
     """
     widened = with_artifact_consumer_modules(config, module_configs, existing_files, role)
+    if role == 'task' and _first_production_file(existing_files, widened) is not None:
+        present = {mc.prefix for mc in widened}
+        widened = [
+            *widened,
+            *(
+                mc for mc in config.module_configs_or_empty.values()
+                if _runs_on_every_production_diff(mc) and mc.prefix not in present
+            ),
+        ]
     if not _task_screen_applies(existing_files, widened, config, role):
         return widened
     runnable = screen.node_ids_by_module

@@ -11298,10 +11298,11 @@ async def _run_scoped_verification_body(
         _content_cache: dict[str, str | None] = {}
         screen: verify_plan.TaskScreen | None = None
         if task_files:
-            # Tasks 5296 and 7920: the task-role module set is widened by the
-            # registered modules the plan demands, the consumers of a touched
-            # behavioural artifact and the modules holding runnable merge
-            # screen ids (verify_plan.py::with_demanded_modules). Idempotent:
+            # Tasks 5296, 7920 and 9592: the task-role module set is widened by
+            # the registered modules the plan demands, the consumers of a
+            # touched behavioural artifact, the never-cached legs on a
+            # production diff, and the modules holding runnable merge screen
+            # ids (verify_plan.py::with_demanded_modules). Idempotent:
             # the remote task leg already receives the widened set from
             # task_verify_dispatch.py::TaskVerifyDispatcher._scope_of. The
             # screen is evaluated once per attempt, on a worker thread, and
@@ -11317,7 +11318,7 @@ async def _run_scoped_verification_body(
             if added:
                 logger.info(
                     'Verification scope: adding %d module(s) the plan demands '
-                    '(behavioural-artifact consumers, merge screen): %s',
+                    '(behavioural-artifact consumers, never-cached legs, merge screen): %s',
                     len(added), ', '.join(added),
                 )
             module_configs = widened_modules
