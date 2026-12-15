@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 from shared.merge_rejoin_record import RejoinStamp
 from shared.task_statuses import TaskStatus
 
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.event_store import EventType
 from orchestrator.module_charter import derive_modules
 from orchestrator.restored_hold import RestoredHold, RestoredHoldKind
@@ -59,6 +60,7 @@ class _RequestOwner:
     request_id: str
 
     kind = RestoredHoldKind.RECOVERED_REQUEST
+    attempt_origin: AttemptOrigin | None = AttemptOrigin.RECOVERED_REQUEST
     waiting_since = None
 
 
@@ -67,6 +69,7 @@ class _StampOwner:
     stamp: RejoinStamp
 
     kind = RestoredHoldKind.WAITING_FOR_START
+    attempt_origin: AttemptOrigin | None = None
 
     @property
     def request_id(self) -> str:
@@ -119,7 +122,7 @@ class HoldTasks(Protocol):
     ) -> tuple[dict[str, str], Exception | None]: ...
     def restore_hold(
         self, task_id: str, modules: list[str], /, *, reason: str, kind: RestoredHoldKind,
-        waiting_since: datetime | None = ...,
+        attempt_origin: AttemptOrigin | None, waiting_since: datetime | None = ...,
     ) -> UncontestedAcquisition: ...
     def restored_hold(self, tid: str, /) -> RestoredHold | None: ...
     def mark_restored_hold_waiting(self, task_id: str, since: datetime, /) -> bool: ...
@@ -362,7 +365,8 @@ class RecoveredMergeHolds:
 
     def _take(self, tid: str, owner: _Owner, keys: list[str], reason: LockRestoreReason) -> bool:
         acquisition = self._tasks.restore_hold(
-            tid, keys, reason=reason, kind=owner.kind, waiting_since=owner.waiting_since,
+            tid, keys, reason=reason, kind=owner.kind, attempt_origin=owner.attempt_origin,
+            waiting_since=owner.waiting_since,
         )
         if acquisition.acquired:
             self._owners[tid] = owner

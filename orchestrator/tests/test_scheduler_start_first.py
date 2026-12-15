@@ -26,6 +26,7 @@ from shared.testing_reserve import (
     reserve_gate,
 )
 
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.main_health_fix_owner import SIGNATURE_KEY
@@ -78,7 +79,8 @@ class _Rig(NamedTuple):
         """Give *tid* a restored hold on its own file that waits for a start since *waiting_since*."""
         acquisition = self.scheduler.restore_hold(
             tid, sorted(self.keys(tid)), reason='rejoin_stamp',
-            kind=RestoredHoldKind.WAITING_FOR_START, waiting_since=waiting_since,
+            kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
+            waiting_since=waiting_since,
         )
         assert acquisition.contested == ()
         return frozenset(acquisition.acquired)
@@ -179,7 +181,7 @@ class TestAMemberStartsAheadOfEverything:
         rig.overrides.set_override(rig.root, '10', pinned=True)
         rig.scheduler.restore_hold(
             '90', sorted(rig.keys('90')), reason='recovered_merge',
-            kind=RestoredHoldKind.RECOVERED_REQUEST,
+            kind=RestoredHoldKind.RECOVERED_REQUEST, attempt_origin=AttemptOrigin.RECOVERED_REQUEST,
         )
         rig.scheduler.finish_startup()
 
@@ -437,7 +439,7 @@ class TestTheSnapshotListsTheMembers:
         rig.member('90', _T0)
         rig.scheduler.restore_hold(
             '92', sorted(rig.keys('92')), reason='recovered_merge',
-            kind=RestoredHoldKind.RECOVERED_REQUEST,
+            kind=RestoredHoldKind.RECOVERED_REQUEST, attempt_origin=AttemptOrigin.RECOVERED_REQUEST,
         )
         rig.scheduler.finish_startup()
 

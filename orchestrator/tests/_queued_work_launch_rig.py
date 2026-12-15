@@ -29,6 +29,7 @@ from _scheduler_owner import Schedulers
 from _stacked_repo import commit_files, git, make_repo, rev_parse
 from escalation.queue import EscalationQueue
 
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import (
     EarlyStartConfig,
     GitConfig,
@@ -168,6 +169,7 @@ class LaunchRig:
         else:
             taken = self.scheduler.restore_hold(
                 task_id, list(files), reason='test', kind=RestoredHoldKind.RECOVERED_REQUEST,
+                attempt_origin=AttemptOrigin.RECOVERED_REQUEST,
             )
             assert taken.acquired, taken
         await self.commit(task_id, commits)

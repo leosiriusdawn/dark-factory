@@ -9419,7 +9419,7 @@ class Scheduler:
 
     def restore_hold(
         self, task_id: str, modules: list[str], *, reason: str, kind: RestoredHoldKind,
-        waiting_since: datetime | None = None,
+        attempt_origin: AttemptOrigin | None, waiting_since: datetime | None = None,
     ) -> UncontestedAcquisition:
         """Re-take, for a task no workflow runs, every free key of *modules*; name the rest.
 
@@ -9433,13 +9433,27 @@ class Scheduler:
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
         A *kind* that waits for a start needs *waiting_since*, any other kind
         refuses one; an invalid pair raises before any key is taken.
+
+        The hold is an attempt of origin *attempt_origin* (None: no attempt),
+        created BEFORE its keys are counted, so the count reads the requester
+        in the column its attempt state picks: a sealed requester does not
+        count a sealed holder (plans/start-on-queued-work-prd.md 5.1, 5.8).
+        That attempt is ended again when nothing was taken.
         """
         restored_hold = RestoredHold(kind, waiting_since=waiting_since)
-        result = self.lock_table.acquire_uncontested(task_id, modules)
+        created: AttemptId | None = None
+        if attempt_origin is not None and self._attempts.current(task_id) is None:
+            created = self._attempts.create(task_id, attempt_origin)
+        try:
+            result = self.lock_table.acquire_uncontested(task_id, modules)
+        except BaseException:
+            if created is not None:
+                self._attempts.end(created)
+            raise
+        if not result.acquired and created is not None:
+            self._attempts.end(created)
         if result.acquired:
             self._restored_holds[task_id] = restored_hold
-            if kind is RestoredHoldKind.RECOVERED_REQUEST and self._attempts.current(task_id) is None:
-                self._attempts.create(task_id, AttemptOrigin.RECOVERED_REQUEST)
             self._emit_lock_event(
                 EventType.lock_acquired,
                 task_id=task_id,

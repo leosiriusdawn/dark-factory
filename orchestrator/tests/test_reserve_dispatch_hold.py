@@ -382,7 +382,7 @@ class TestTheRunLoop:
             scheduler = board.scheduler
             acquisition = scheduler.restore_hold(
                 'L', derive_modules(['rejoin_L.py'], scheduler.config.lock_depth, task_id='L'),
-                reason='rejoin_stamp', kind=RestoredHoldKind.WAITING_FOR_START,
+                reason='rejoin_stamp', kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
                 waiting_since=datetime(2026, 12, 1, tzinfo=UTC),
             )
             assert acquisition.contested == ()

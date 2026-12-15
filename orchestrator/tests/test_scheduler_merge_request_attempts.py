@@ -14,7 +14,7 @@ from _queued_work_rig import build_rig, dispatch, pending
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 
-from orchestrator.attempt_register import AttemptState
+from orchestrator.attempt_register import AttemptOrigin, AttemptState
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.restored_hold import RestoredHoldKind
 
@@ -32,6 +32,7 @@ def _state(rig, task_id: str) -> AttemptState | None:
 def _restore_recovered_request(rig, task_id: str, *keys: str) -> None:
     result = rig.scheduler.restore_hold(
         task_id, list(keys), reason='recovered merge request', kind=RestoredHoldKind.RECOVERED_REQUEST,
+        attempt_origin=AttemptOrigin.RECOVERED_REQUEST,
     )
     assert result.acquired
 
@@ -83,7 +84,8 @@ async def test_a_hold_waiting_for_a_start_gets_no_attempt(schedulers: Schedulers
     rig = build_rig(schedulers, tmp_path, monkeypatch)
 
     result = rig.scheduler.restore_hold(
-        'S', ['f.py'], reason='rejoin stamp', kind=RestoredHoldKind.WAITING_FOR_START, waiting_since=SINCE,
+        'S', ['f.py'], reason='rejoin stamp', kind=RestoredHoldKind.WAITING_FOR_START, attempt_origin=None,
+        waiting_since=SINCE,
     )
 
     assert result.acquired
