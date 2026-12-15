@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
-from types import UnionType
+from types import MappingProxyType, UnionType
 from typing import Annotated, Any, Literal, NamedTuple, Union, get_args, get_origin
 
 import yaml
@@ -4406,6 +4406,13 @@ _SampleRate = Annotated[float, Field(ge=0.0, le=1.0)]
 _CandidateName = Annotated[str, Field(min_length=1)]
 
 
+# The one home of the shadow_eval keys task 11756 retired, and why.
+_RETIRED_SHADOW_EVAL_KEYS: Mapping[str, str] = MappingProxyType({
+    'max_concurrent': 'PRD decision 7: a sampled task runs its whole slate at once; cells take no slots',
+    'candidate_sample_rates': 'PRD decision 8: one draw per task against sample_rate',
+})
+
+
 class ShadowEvalConfig(BaseModel):
     """Live paired shadow eval (plans/live-shadow-eval-prd.md C6), under ``shadow_eval:``.
 
@@ -4480,6 +4487,19 @@ class ShadowEvalConfig(BaseModel):
             "cell is ended as stuck; never shorter than production_work_limit_secs."
         ),
     )
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_retired_keys(cls, data: Any) -> Any:
+        """Refuse a retired key by name; ``extra='ignore'`` would drop it silently."""
+        if isinstance(data, Mapping):
+            for key, reason in _RETIRED_SHADOW_EVAL_KEYS.items():
+                if key in data:
+                    raise ValueError(
+                        f'shadow_eval.{key} was retired ({reason}, '
+                        f'plans/live-shadow-eval-prd.md); delete it from the config'
+                    )
+        return data
 
     @model_validator(mode='after')
     def _listed_candidates_only(self) -> 'ShadowEvalConfig':
