@@ -156,6 +156,26 @@ _REFUSAL_OF_TRIAL: Mapping[RestackTrialOutcome, LaunchRefusal] = {
 }
 
 
+class BranchNotPutBack(RuntimeError):
+    """A launch abandoned after its worktree was made could not move the branch back off the base."""
+
+    def __init__(self, full_branch: str, tip: str, detail: str) -> None:
+        super().__init__(
+            f'{full_branch} stays on a base its stack-base record does not name; moving it back to '
+            f'{tip} failed: {detail}',
+        )
+
+
+@dataclass(frozen=True)
+class _PreparedBase:
+    """Steps 1-4's result: the *target* to stack on, the *main* it was built from, its *edges*, and the branch's tip before the launch."""
+
+    target: StackTarget
+    main: str
+    edges: tuple[BaseEdge, ...]
+    branch_tip: str | None
+
+
 class QueuedWorkStartAbandoned(Exception):
     """The start on queued work was abandoned before its first agent ran."""
 
@@ -290,28 +310,30 @@ class QueuedWorkLaunch:
         return self._git_ops.project_root
 
     async def make_worktree(self, create: Callable[[StackTarget], Awaitable[_Worktree]]) -> _Worktree:
-        target, main, edges = await self._prepare_base()
+        prepared = await self._prepare_base()
+        target, edges = prepared.target, prepared.edges
         try:
             info = await create(target)
         except StackRecordUnconfirmed as exc:
+            await self._put_branch_back(prepared.branch_tip or prepared.main)
             self._abandon(LaunchRefusal.LEDGER_FAILED, edges, str(exc))
         except RestackConflict as exc:
             self._abandon(LaunchRefusal.REPLAY_CONFLICTS, edges, str(exc))
-        started = QueuedWorkStart(self._task_id, target.commit, main, edges)
+        started = QueuedWorkStart(self._task_id, target.commit, prepared.main, edges)
         await self._confirm_recorded(started)
         await self._announce(started)
         self.started = started
         return info
 
-    async def _prepare_base(self) -> tuple[StackTarget, str, tuple[BaseEdge, ...]]:
-        """Steps 1-4: the target to stack on, the main it was built from, and its edges; git that cannot run abandons."""
+    async def _prepare_base(self) -> _PreparedBase:
+        """Steps 1-4; git that cannot run abandons."""
         try:
             tips = await self._read_tips()
             built = await self._build(tips)
             target = StackTarget(f'{self._full_branch}+queued-work', built.commit)
             edges = tuple(tip.edge for tip in built.tips)
-            await self._try_own_commits(target, edges)
-            return target, built.main, edges
+            branch_tip = await self._try_own_commits(target, edges)
+            return _PreparedBase(target, built.main, edges, branch_tip)
         except OSError as exc:
             self._abandon(LaunchRefusal.GIT_FAILED, (), f'git could not run: {exc}')
 
@@ -357,13 +379,14 @@ class QueuedWorkLaunch:
             self._abandon(_REFUSAL_OF_BASE[built.reason], tuple(tip.edge for tip in built.tips), built.detail)
         return built
 
-    async def _try_own_commits(self, target: StackTarget, edges: tuple[BaseEdge, ...]) -> None:
-        """Step 4: a task that already has a stacked branch must replay onto the base cleanly."""
-        if await self._git_ops.resolve_branch_sha(self._full_branch) is None:
-            return
+    async def _try_own_commits(self, target: StackTarget, edges: tuple[BaseEdge, ...]) -> str | None:
+        """Step 4: a task that already has a stacked branch must replay onto the base cleanly; the branch's tip, None with no branch."""
+        branch_tip = await self._git_ops.resolve_branch_sha(self._full_branch)
+        if branch_tip is None:
+            return None
         record = await self._git_ops.stack_base_read(self._full_branch)
         if record.state is StackRecordState.ABSENT:
-            return
+            return branch_tip
         trial = await self._git_ops.restack_trial(self._full_branch, target)
         if trial.outcome is not RestackTrialOutcome.CLEAN:
             conflicts = ', '.join(trial.conflicted_paths)
@@ -371,6 +394,25 @@ class QueuedWorkLaunch:
                 _REFUSAL_OF_TRIAL[trial.outcome], edges,
                 trial.detail or f'{self._full_branch} conflicts with the base in {conflicts}',
             )
+        return branch_tip
+
+    async def _put_branch_back(self, tip: str) -> None:
+        """Move the branch back to *tip*, where it was before the launch, or to main when it had none.
+
+        A branch left on a base its record does not name would hand the
+        built-on work, unrecorded, to the task's next start.  A local change
+        the move would overwrite stops it (``reset --keep``), and so does any
+        git failure: :class:`BranchNotPutBack` then blocks the task.
+        """
+        rc, porcelain, err = await self._run(['git', 'worktree', 'list', '--porcelain'], cwd=self._repo)
+        if rc == 0:
+            worktree = _worktrees_by_branch(porcelain).get(f'refs/heads/{self._full_branch}')
+            rc, _, err = await (
+                self._run(['git', 'reset', '--keep', tip], cwd=worktree) if worktree is not None
+                else self._run(['git', 'branch', '--force', self._full_branch, tip], cwd=self._repo)
+            )
+        if rc != 0:
+            raise BranchNotPutBack(self._full_branch, tip, err.strip() or f'exit {rc}')
 
     async def _confirm_recorded(self, started: QueuedWorkStart) -> None:
         """Step 6: the branch's record names the base, and the base's edges are the claim's."""

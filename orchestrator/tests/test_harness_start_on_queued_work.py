@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 from _dispatch_base_scene import is_ancestor
-from _git_fault_shim import answer_git
+from _git_fault_shim import answer_git, fail_git
 from _queued_work_launch_rig import AgentView, LaunchRig, SlotRun, build_launch_rig, pending
 from _stacked_repo import (
     add_worktree,
@@ -383,6 +383,85 @@ class TestRow41OwnCommitsThatDoNotReplay:
         base, _ = await _base_and_edges(rig, 'N')
         assert await rev_parse(rig.repo, f'{view.head}^') == base
         assert (view.cwd / 'n.txt').read_text() == 'n\n'
+
+
+class TestRow41OwnCommitsWithNoRecord:
+    async def test_an_unrecorded_branch_whose_commits_conflict_with_the_base_abandons_at_the_create(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        n_worktree = await add_worktree(rig.git_ops, 'N', 'main')
+        n_tip = await commit_files(n_worktree, {'f.py': 'n\n'}, 'N: own work')
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+
+        refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'replay_conflicts')
+
+        assert _tip_rows(refused) == {('S', LOCK, await rig.tip('S'))}
+        assert await rig.tip('N') == n_tip
+        assert await rev_parse(n_worktree, 'HEAD') == n_tip
+        assert await git(n_worktree, 'status', '--porcelain', '--untracked-files=no') == ''
+
+
+class TestATipThatDoesNotResolve:
+    async def test_the_start_is_abandoned_as_a_fault(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch, refusal_streak_pause=1)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        assignment = await rig.claim(pending('N', 'f.py'))
+        assert assignment is not None and assignment.task_id == 'N'
+        fail_git(monkeypatch, tmp_path / 'shim' / 'bin', 'rev-parse --verify refs/heads/task/S')
+
+        refused = _assert_abandoned(rig, await rig.run_slot(assignment), 'N', 'tip_unreadable')
+
+        assert refused['tips'] == []
+        assert len(_paused_events(rig)) == 1
+
+
+UNCONFIRMED_RECORD_KEEPS_THE_BASE = 'review:12589:bf1610242136'
+
+
+class TestAnAbandonAfterTheWorktreeIsMade:
+    """Steps 5 and 6 fail once N's worktree exists; a later ordinary start of N still runs on main alone."""
+
+    @staticmethod
+    async def _lands(rig: LaunchRig, task_id: str) -> None:
+        rig.scheduler.release(task_id)
+        del rig.queued[task_id]
+        _past_the_requeue_cooldown(rig)
+
+    async def _assert_a_later_ordinary_start_runs_on_main(self, rig: LaunchRig, s_tip: str) -> None:
+        await self._lands(rig, 'S')
+        view = _seen((await rig.launch(pending('N', 'f.py'))).agent.view)
+        assert view.head == await rig.main()
+        assert not is_ancestor(rig.repo, s_tip, view.head)
+
+    @pytest.mark.defect(UNCONFIRMED_RECORD_KEEPS_THE_BASE)
+    async def test_a_branch_record_that_does_not_confirm_puts_the_branch_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        s_tip = await rig.tip('S')
+        with pytest.MonkeyPatch.context() as faults:
+            fail_git_calls_starting(faults, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base/')
+            refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'ledger_failed')
+
+        assert _tip_rows(refused) == {('S', LOCK, s_tip)}
+        assert await rig.tip('N') == await rig.main()
+        await self._assert_a_later_ordinary_start_runs_on_main(rig, s_tip)
+
+    async def test_a_read_back_that_does_not_name_the_claims_edges_abandons(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        s_tip = await rig.tip('S')
+        with pytest.MonkeyPatch.context() as faults:
+            fail_git(faults, tmp_path / 'shim' / 'bin', 'for-each-ref*refs/dark-factory/stack-base-edges/*', after=1, times=1)
+            refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'ledger_failed')
+
+        assert _tip_rows(refused) == {('S', LOCK, s_tip)}
+        assert 'read unreadable' in refused['detail']
+        await self._assert_a_later_ordinary_start_runs_on_main(rig, s_tip)
 
 
 class TestATransientRefusal:
