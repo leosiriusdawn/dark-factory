@@ -42,6 +42,7 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_runner import MergeVerifySpec
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -224,7 +225,7 @@ class _HeadHost:
         self.name = name
         self._scripts = collections.deque(scripts)
         self.calls: list[str] = []
-        self.specs: list[Any] = []
+        self.specs: list[MergeVerifySpec] = []
 
     async def health(self) -> bool:
         return True
@@ -235,7 +236,7 @@ class _HeadHost:
     async def cancel_verify(self) -> int:
         return 0
 
-    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+    async def run_merge_verify(self, merge_sha: str, spec: MergeVerifySpec) -> VerifyResult:
         self.calls.append(merge_sha)
         self.specs.append(spec)
         script = self._scripts.popleft() if self._scripts else _host_passes
@@ -403,17 +404,6 @@ async def test_the_gate_reverify_carries_the_first_verifys_task_files_and_module
     assert gate.module_configs == first.module_configs != ()
 
 
-_SPEC_SCOPE_FIELDS = (
-    'task_files', 'merge_verify_breadth', 'merge_verify_workspace',
-    'verify_commands', 'global_verify_command', 'scope_cargo',
-)
-
-
-def _scope_of(spec: Any) -> dict[str, Any]:
-    """The fields of verify_runner.py::MergeVerifySpec that decide what the host verifies."""
-    return {field: getattr(spec, field) for field in _SPEC_SCOPE_FIELDS}
-
-
 async def test_a_remote_gate_ships_the_first_verifys_scope(remote_scene: _Scene) -> None:
     """Reify's shape: no module configs, the task files declared on the request."""
     request = await _single(remote_scene, 'gate', task_files=['gate.txt', 'declared.py'])
@@ -427,7 +417,7 @@ async def test_a_remote_gate_ships_the_first_verifys_scope(remote_scene: _Scene)
 
     assert outcome.status == 'done', outcome
     first, gate = host.specs
-    assert _scope_of(gate) == _scope_of(first)
+    assert gate == first
     assert gate.task_files == ('gate.txt', 'declared.py')
 
 
