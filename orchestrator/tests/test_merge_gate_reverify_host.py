@@ -213,8 +213,9 @@ class _HeadHost:
 
     Not a ``RemoteRunner``, so ``VerifyRunnerPool.dispatch`` calls it with
     ``(merge_sha, spec)`` alone and skips the INV-2 code sync. Each
-    ``run_merge_verify`` call keeps its merge SHA in ``calls`` and plays the
-    next of *scripts*, passing once they run out.
+    ``run_merge_verify`` call keeps its merge SHA in ``calls`` and the
+    ``MergeVerifySpec`` it was shipped in ``specs``, and plays the next of
+    *scripts*, passing once they run out.
     """
 
     is_local: ClassVar[bool] = False
@@ -223,6 +224,7 @@ class _HeadHost:
         self.name = name
         self._scripts = collections.deque(scripts)
         self.calls: list[str] = []
+        self.specs: list[Any] = []
 
     async def health(self) -> bool:
         return True
@@ -235,6 +237,7 @@ class _HeadHost:
 
     async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
         self.calls.append(merge_sha)
+        self.specs.append(spec)
         script = self._scripts.popleft() if self._scripts else _host_passes
         return await script(self)
 
@@ -398,6 +401,54 @@ async def test_the_gate_reverify_carries_the_first_verifys_task_files_and_module
     first, gate = verifier.verify_calls
     assert gate.task_files == first.task_files == ('gate.txt', 'declared.py')
     assert gate.module_configs == first.module_configs != ()
+
+
+_SPEC_SCOPE_FIELDS = (
+    'task_files', 'merge_verify_breadth', 'merge_verify_workspace',
+    'verify_commands', 'global_verify_command', 'scope_cargo',
+)
+
+
+def _scope_of(spec: Any) -> dict[str, Any]:
+    """The fields of verify_runner.py::MergeVerifySpec that decide what the host verifies."""
+    return {field: getattr(spec, field) for field in _SPEC_SCOPE_FIELDS}
+
+
+async def test_a_remote_gate_ships_the_first_verifys_scope(remote_scene: _Scene) -> None:
+    """Reify's shape: no module configs, the task files declared on the request."""
+    request = await _single(remote_scene, 'gate', task_files=['gate.txt', 'declared.py'])
+    host = _moves_main_then_gates(remote_scene)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(
+        remote_scene.git_ops, queue, verifier=FakeVerifier(), remote_runners=[host],
+    )
+
+    outcome = await merge_through_lane(lane, queue, request)
+
+    assert outcome.status == 'done', outcome
+    first, gate = host.specs
+    assert _scope_of(gate) == _scope_of(first)
+    assert gate.task_files == ('gate.txt', 'declared.py')
+
+
+async def test_a_derived_gate_scope_is_the_branchs_files_not_the_drift(
+    remote_scene: _Scene,
+) -> None:
+    """A request carrying no task files has its scope derived once, on the
+    dispatching host, from the merge worktree's ``main...HEAD``
+    (post_merge_verify.py::_PostMergeVerify._task_files). After the rebase onto
+    drift that is still the branch's own files: the drift is never in it."""
+    request = await _single(remote_scene, 'gate')
+    host = _moves_main_then_gates(remote_scene)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(
+        remote_scene.git_ops, queue, verifier=FakeVerifier(), remote_runners=[host],
+    )
+
+    outcome = await merge_through_lane(lane, queue, request)
+
+    assert outcome.status == 'done', outcome
+    assert [spec.task_files for spec in host.specs] == [('gate.txt',), ('gate.txt',)]
 
 
 # ─── A declared history leg stays local whatever the head holds ─────────────
