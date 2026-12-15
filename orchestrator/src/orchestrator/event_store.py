@@ -1374,6 +1374,12 @@ class EventType(StrEnum):
     # defect_keep_check — the keep-ratchet over proven defect tests (leaf η).
     defect_keep_check = 'defect_keep_check'
 
+    # Starts on queued work (plans/start-on-queued-work-prd.md 5.4, 5.5).
+    # early_start_paused — starts on queued work paused after faults in a row,
+    # across tasks.  Payload: {streak: int, threshold: int, reasons: [str]},
+    # each reason one abandoned start's refusal, oldest first.
+    early_start_paused = 'early_start_paused'
+
 
 def cli_resume_failed_data(
     *,

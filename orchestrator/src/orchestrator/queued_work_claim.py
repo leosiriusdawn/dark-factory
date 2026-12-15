@@ -9,7 +9,9 @@
   :class:`RememberedRefusals`; :class:`RequeueStreaks`, the storm escape's
   count; and :class:`StormEscapes`, the escape with its escalation;
 - :func:`storm_escape_l1`, the escalation a storm escape files, and the
-  sentinel it is filed under.
+  sentinel it is filed under;
+- :class:`RefusalStreakPause`, the feature's self-pause after faults in a
+  row, with :func:`pause_l1` and :func:`pause_sentinel`.
 
 Nothing here reads the lock table, the register or the task store: the
 scheduler passes in what each call needs, and the escalation queue is reached
@@ -36,12 +38,15 @@ __all__ = [
     'ClaimFacts',
     'PlannedEdge',
     'QueuedWorkRefusal',
+    'RefusalStreakPause',
     'RememberedRefusals',
     'RequeueStreaks',
     'SealedHolder',
     'StormEscapes',
     'UnfinishedDependency',
     'dependency_start_refusal',
+    'pause_l1',
+    'pause_sentinel',
     'plan_built_on',
     'storm_escape_l1',
     'storm_escape_sentinel',
@@ -65,6 +70,7 @@ class QueuedWorkRefusal(StrEnum):
     STORM_ESCAPE = 'storm_escape'
     REMEMBERED_REFUSAL = 'remembered_refusal'
     EARLY_START_OFF = 'early_start_off'
+    EARLY_START_PAUSED = 'early_start_paused'
 
 
 @dataclass(frozen=True)
@@ -121,6 +127,7 @@ class ClaimFacts:
     escaped: bool = False
     requester_sealed: bool = False
     switch_on: bool = True
+    paused: bool = False
 
     def __post_init__(self) -> None:
         named = [holder.attempt.task_id for holder in self.sealed_holders]
@@ -142,8 +149,8 @@ def plan_built_on(
     unfinished dependency must be sealed, and gets a DEPENDENCY edge; each
     other sealed holder gets a LOCK edge.  Nothing it is built on may lead
     back to it (invariant 14).  A start built on anything is refused while
-    the switch reads off at the claim, ahead of any other reason, and for a
-    train member, a task already holding keys, an escaped task, and a set of
+    the switch reads off at the claim, ahead of any other reason, then while
+    the feature is paused after faults in a row, and for a train member, a task already holding keys, an escaped task, and a set of
     attempts *remembered* as refused; an ordinary start never is.
     """
     if facts.requester_sealed:
@@ -165,6 +172,8 @@ def plan_built_on(
         return plan
     if not facts.switch_on:
         return QueuedWorkRefusal.EARLY_START_OFF
+    if facts.paused:
+        return QueuedWorkRefusal.EARLY_START_PAUSED
     if facts.train_member:
         return QueuedWorkRefusal.TRAIN_MEMBER
     if facts.holds_keys:
@@ -418,4 +427,87 @@ def storm_escape_l1(task_id: str, streak: int) -> SentinelL1:
             'or at a restart (plans/start-on-queued-work-prd.md 5.4).'
         ),
         suggested_action='find_why_its_starts_on_queued_work_keep_going_back_to_pending',
+    )
+
+
+class RefusalStreakPause:
+    """The feature's self-pause: starts on queued work abandoned for a fault, in a row across tasks (PRD 5.4).
+
+    The first time the row reaches its threshold, starts on queued work pause
+    with one escalation and one event; ordinary starts go on.  A launched start
+    restarts the row; an expected refusal does not move it.  The pause ends
+    when a pass or a claim sees the switch off, and at a restart, which drops
+    it (PRD 5.8): :meth:`resolve_orphaned` closes what the previous process
+    left open.  *escalate*, *resolve* and *emit_paused* are the scheduler's.
+    """
+
+    _RESUMED = 'early_start.enabled was seen off, which ends the pause (plans/start-on-queued-work-prd.md 5.4).'
+    _ORPHANED = (
+        'A restart dropped the pause of starts on queued work, which is kept in memory only '
+        '(plans/start-on-queued-work-prd.md 5.8).'
+    )
+
+    def __init__(
+        self,
+        *,
+        escalate: Callable[[SentinelL1], None],
+        resolve: Callable[[str, str], None],
+        emit_paused: Callable[[int, int, tuple[str, ...]], None],
+    ) -> None:
+        self._escalate = escalate
+        self._resolve = resolve
+        self._emit_paused = emit_paused
+        self._reasons: list[str] = []
+        self._paused = False
+
+    def fault(self, reason: StrEnum, threshold: int) -> None:
+        """Count one start abandoned for a fault; pause at *threshold*, once."""
+        self._reasons.append(reason.value)
+        if self._paused or len(self._reasons) < threshold:
+            return
+        self._paused = True
+        reasons = tuple(self._reasons)
+        self._emit_paused(len(reasons), threshold, reasons)
+        self._escalate(pause_l1(len(reasons), reasons))
+
+    def launched(self) -> None:
+        self._reasons.clear()
+
+    def paused_given(self, enabled: bool) -> bool:
+        """Whether starts on queued work are paused, once *enabled* is seen; seeing it off resumes."""
+        if not enabled:
+            self._reasons.clear()
+            if self._paused:
+                self._paused = False
+                self._resolve(pause_sentinel(), self._RESUMED)
+        return self._paused
+
+    def resolve_orphaned(self, open_sentinels: Iterable[str]) -> None:
+        """Resolve the open pause escalation among *open_sentinels* while this process is not paused."""
+        if pause_sentinel() in open_sentinels and not self._paused:
+            self._resolve(pause_sentinel(), self._ORPHANED)
+
+
+_PAUSE_SENTINEL = '__queued_work_paused__'
+
+
+def pause_sentinel() -> str:
+    """The sentinel of the self-pause's escalation: one per project."""
+    return _PAUSE_SENTINEL
+
+
+def pause_l1(streak: int, reasons: tuple[str, ...]) -> SentinelL1:
+    """The escalation filed when *streak* starts on queued work in a row were abandoned for a fault (PRD 5.4)."""
+    return SentinelL1(
+        sentinel=pause_sentinel(),
+        category='infra_issue',
+        summary=f'Starts on queued work paused after {streak} abandoned for a fault in a row',
+        detail=(
+            f'The last {streak} starts on queued work were abandoned for a fault: '
+            f'{", ".join(reasons)}.  Every task is now offered only ordinary starts.  '
+            'To resume, switch early_start.enabled off for at least one scheduler pass, '
+            'then on again, or restart the orchestrator '
+            '(plans/start-on-queued-work-prd.md 5.4).'
+        ),
+        suggested_action='find_the_fault_then_switch_early_start_off_for_a_pass_and_on_again',
     )

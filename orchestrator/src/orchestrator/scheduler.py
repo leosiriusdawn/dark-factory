@@ -173,6 +173,7 @@ from orchestrator.queued_work_claim import (
     BuiltOnPlan,
     ClaimFacts,
     QueuedWorkRefusal,
+    RefusalStreakPause,
     RememberedRefusals,
     SealedHolder,
     StormEscapes,
@@ -1743,6 +1744,11 @@ class Scheduler:
         self._storm_escapes = StormEscapes(
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+        )
+        self._queued_work_pause = RefusalStreakPause(
+            escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+            emit_paused=self._emit_queued_work_paused,
         )
         self._queued_work_refusals: dict[str, QueuedWorkRefusal] = {}
         self._tip_checks = TipChecks(
@@ -7234,6 +7240,7 @@ class Scheduler:
         WARNING, so no task starts on a sealed dependency this pass.  Always
         continues.
         """
+        self._queued_work_pause.paused_given(self.config.early_start.enabled)
         if not self.config.early_start.enabled:
             return _CONTINUE
         try:
@@ -8530,6 +8537,7 @@ class Scheduler:
             escaped=self._storm_escapes.escaped(task_id),
             requester_sealed=self.lock_table.counts_as_sealed(task_id),
             switch_on=self.config.early_start.enabled,
+            paused=self._queued_work_pause.paused_given(self.config.early_start.enabled),
         )
         return plan_built_on(
             facts,
@@ -8605,6 +8613,26 @@ class Scheduler:
             moment=self._attempts.moment,
             retry_at=None if retry_after_secs is None else self._time_source() + retry_after_secs,
         )
+
+    def note_queued_work_fault(self, task_id: str, reason: enum.StrEnum) -> None:
+        """*task_id*'s start on queued work was abandoned for a fault; enough in a row pause the feature (PRD 5.4).
+
+        The threshold is read live, so a reload applies on the next fault.
+        Caller: T5's abandon (orchestrator/src/orchestrator/queued_work_launch.py).
+        """
+        logger.warning('Task %s start on queued work abandoned for a fault: %s', task_id, reason.value)
+        self._queued_work_pause.fault(reason, self.config.early_start.refusal_streak_pause)
+
+    def note_queued_work_launched(self) -> None:
+        """A start on queued work was launched, which restarts the row of faults."""
+        self._queued_work_pause.launched()
+
+    def _emit_queued_work_paused(self, streak: int, threshold: int, reasons: tuple[str, ...]) -> None:
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.early_start_paused,
+                data={'streak': streak, 'threshold': threshold, 'reasons': list(reasons)},
+            )
 
     def _unclaim(self, task_id: str) -> list[str]:
         """Undo a :meth:`_claim` that never became a dispatch: free its keys and its started mark; returns the keys withdrawn.
@@ -10542,15 +10570,18 @@ class Scheduler:
         ``seed_from_event_store`` is itself seed-once and fail-soft, which is
         what keeps this call safe under the idempotence promise above.
 
-        It also resolves each storm-escape escalation the previous process
-        left open, since a restart drops every storm escape
+        It also resolves each storm-escape escalation, and the pause of starts
+        on queued work, the previous process left open, since a restart drops
+        every storm escape and the pause
         (plans/start-on-queued-work-prd.md 5.8); one whose task this
         scheduler holds escaped is kept, so a second call changes nothing.
         """
         self._started = True
         if self.event_store:
             self._hold_history.seed_from_event_store(self.event_store)
-        self._storm_escapes.resolve_orphaned(open_sentinel_l1s(self.escalation_queue))
+        open_sentinels = open_sentinel_l1s(self.escalation_queue)
+        self._storm_escapes.resolve_orphaned(open_sentinels)
+        self._queued_work_pause.resolve_orphaned(open_sentinels)
 
     async def seed_first_eligible(self) -> None:
         """Start-up step: seed the first-eligible table once per project, before the first tick.
