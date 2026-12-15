@@ -206,6 +206,7 @@ def wire_classes() -> tuple[type, ...]:
     """
     from shared.junit_cases import CaseTimingTable, JunitCase
 
+    from orchestrator.attempt_summary import AttemptSummary
     from orchestrator.flake_ledger import FailureEvidence, FlakeSuppression
     from orchestrator.leg_outcomes import LegOutcomes
     from orchestrator.leg_timings import LegCaseTimings
@@ -246,6 +247,7 @@ def wire_classes() -> tuple[type, ...]:
         JunitCase,
         LegOutcomes,
         NodeExecution,
+        AttemptSummary,
     )
 
 

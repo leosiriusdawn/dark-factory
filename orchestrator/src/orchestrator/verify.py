@@ -84,6 +84,7 @@ from orchestrator import (
     verify_plan,
     verify_tests_only_selection,
 )
+from orchestrator.attempt_summary import AttemptSummary
 from orchestrator.build_canon import resolve_leg_launcher_reaping_stamped
 from orchestrator.cargo_scope import (
     discover_workspace_crates,
@@ -5976,6 +5977,9 @@ class VerifyResult:
     # None from a host predating the field, or junit reports that were written and none parsed.
     # Consumed and dropped by orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._recorded.
     leg_outcomes: tuple[LegOutcomes, ...] | None = field(default=None, compare=False)
+    # Task 14087: each module's census-shaped attempt summary record, attached on the task path
+    # by run_verification; archived on a green by verify_runner.py::RemoteRunner._archive_attempt_summaries.
+    attempt_summaries: tuple[AttemptSummary, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
     # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md

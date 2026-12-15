@@ -64,6 +64,7 @@ from typing import (
 from shared.git_async import run_git
 
 from orchestrator import flake_ledger, verify, verify_outcome_store
+from orchestrator.attempt_summary import attempt_summaries_from_wire
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -546,7 +547,8 @@ def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
     Generic ``VerifyResult(**d)`` for every field but the nested wire fields
-    ``flake_suppression``, ``cache_report``, ``case_timings`` and ``leg_outcomes``, each rebuilt typed by
+    ``flake_suppression``, ``cache_report``, ``case_timings``, ``leg_outcomes`` and
+    ``attempt_summaries``, each rebuilt typed by
     its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
@@ -557,7 +559,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    None of the four rebuilds raises: a malformed sub-payload degrades to
+    None of the five rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
@@ -587,6 +589,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_outcomes = d.get('leg_outcomes')
         if raw_outcomes is not None:
             d = {**d, 'leg_outcomes': leg_outcomes_from_wire(raw_outcomes)}
+        raw_summaries = d.get('attempt_summaries')
+        if raw_summaries is not None:
+            d = {**d, 'attempt_summaries': attempt_summaries_from_wire(raw_summaries)}
     return VerifyResult(**d)
 
 
