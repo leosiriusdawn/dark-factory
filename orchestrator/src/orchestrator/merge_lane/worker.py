@@ -6325,13 +6325,14 @@ class SpeculativeMergeWorker:
         registry MERGING with *outcome* (merge-queue-reliability PRD scope-4
         kappa-b / task 2435).
 
-        Replaces the deleted ``self._inflight_req`` field-based check used by
-        :meth:`stop` and the merger loop's outer ``finally``. Reads only the
-        registry / ``_live_items`` — never a per-iteration local — so it is
-        safe both cross-coroutine (:meth:`stop` cannot see the merger loop's
-        local ``req``) and from the merger loop's own outer ``finally``
-        (where the per-iteration ``req`` local may be unbound if the loop
-        never iterated).
+        :meth:`stop`'s backstop for a merger loop that has not exited within
+        its wait. Reads only the registry / ``_live_items``, since :meth:`stop`
+        cannot see the merger loop's locals. Resolve-only, never retire: the
+        merger may still be mid-iteration on the request, and the verifier's
+        dispatch-time re-merge also holds a request at MERGING; a retire here
+        would turn their later transition out of MERGING into an
+        illegal-transition alarm. The merger's own exits end what they hold
+        through :meth:`_end_merging_requests` (task 7494).
 
         A request only ever sits at registry MERGING while the merger loop
         holds it mid-processing — between the dequeue-time
@@ -6353,6 +6354,29 @@ class SpeculativeMergeWorker:
                 and not obj.result.done()
             ):
                 obj.result.set_result(outcome)
+
+    def _end_merging_requests(
+        self, outcome: MergeOutcome, held: Iterable[MergeRequest | None],
+    ) -> None:
+        """End each request in *held* still at registry MERGING: resolve it
+        with *outcome* unless it is already decided, and retire it either way.
+
+        The merger loop's outer ``finally`` only, once that loop has exited
+        (task 7494). The merger loop is what moves a request out of its
+        MERGING, so nothing will move these again; left registered, each
+        stays listed 'merging' with a live waiter for the life of the
+        process, counted in depth and the restart drain and refused by
+        ``merge_cancel``. *held* is what that loop itself holds, not a
+        registry scan, because a verifier dispatch-time re-merge also holds a
+        request at MERGING and moves it on afterwards
+        (:meth:`_resolve_merging_requests` says why that must not be retired).
+        """
+        for req in held:
+            if (
+                req is not None
+                and self._lifecycle.current(req.request_id) == ItemLifecycleState.MERGING
+            ):
+                self._resolve_or_drop_abandoned(req, outcome)
 
     # ── β host allocator ──────────────────────────────────────────────────
 
@@ -11138,8 +11162,9 @@ class SpeculativeMergeWorker:
         """Whether a dequeued train must not start its merge; True means skip it.
 
         Stopping: nothing is done here, because :meth:`_merger_loop`'s outer
-        finally resolves the train, still MERGING, as shutdown-blocked via
-        :meth:`_resolve_merging_requests` (task 12944). Admission halted: the
+        finally resolves the train, still MERGING, as shutdown-blocked and
+        retires it via :meth:`_end_merging_requests` (tasks 12944, 7494).
+        Admission halted: the
         train is stood down (:meth:`_stand_down_train`).
         """
         if not self._running:
@@ -11601,12 +11626,19 @@ class SpeculativeMergeWorker:
         # True) this is False, so the stray put(None) that would silently kill the
         # surviving verifier is suppressed.
         exited_for_shutdown: bool = False
+        # The request this iteration holds at registry MERGING, until it hands
+        # it on (task 7494).  Only the merger's own exits end it: after the
+        # hand-off the verifier owns the request, and its dispatch-time
+        # re-merge can put it back at MERGING while this iteration still
+        # awaits, so the registry state alone does not say who holds it.
+        merging: MergeRequest | None = None
 
         try:
             while self._running:
                 # Get next request: use pre-fetched (speculative) item if available,
                 # otherwise acquire from the lane-priority pick system.
                 req = self._speculation_controller.take_prefetched()
+                merging = req
                 if req is not None:
                     # MQ-invariants eta (task 1992): arm the request-liveness
                     # ledger NOW rather than only at the shared hook below.  A
@@ -11667,6 +11699,7 @@ class SpeculativeMergeWorker:
                     if req is None:
                         exited_for_shutdown = True
                         break  # shutdown return
+                    merging = req
                     # ATTACH to the pending base or the offered base, else
                     # FALLBACK to main: see SpeculationController.on_dequeue.
                     attached = self._speculation_controller.on_dequeue(
@@ -12081,10 +12114,12 @@ class SpeculativeMergeWorker:
                         req.request_id, ItemLifecycleState.MERGING,
                         ItemLifecycleState.AWAITING_VERIFY, live_obj=_real_item,
                     )
-                    # Item is now owned by the verifier — the registry hop
-                    # above is what the except clauses below (and stop()/
-                    # _resolve_merging_requests) now read to see that (task
-                    # 2435 kappa-b: self._inflight_req field deleted).
+                    # Item is now owned by the verifier: the except clauses
+                    # below and the outer finally must leave it alone, even if
+                    # a dispatch-time re-merge puts it back at MERGING while
+                    # this iteration awaits (task 7494).  Every other hand-off
+                    # above is followed by `continue`, which resets `merging`.
+                    merging = None
 
                     decided_base = await self._await_dispatch_decision(req) if held else None
                     look_ahead = await self._look_ahead(req, decided_base or merge_commit)
@@ -12109,29 +12144,20 @@ class SpeculativeMergeWorker:
                                 merge_result_local.merge_worktree
                             )
                     merge_result_local = None
-                    # MQ-reliability kappa-b (task 2435): registry gate
-                    # replaces the deleted self._inflight_req field check.
-                    # `req` is safely bound here (this except is nested
-                    # inside the same loop iteration, after `req` is
-                    # assigned) — MUST check the registry state too, not just
-                    # `not req.result.done()`: the post-handoff speculative
-                    # look-ahead shares this try, so after a successful
-                    # hand-off (MERGING -> AWAITING_VERIFY above) this must
-                    # be False, or an already-handed-off, verifier-owned
-                    # request would be wrongly resolved as 'blocked' here.
+                    # End the request only while this iteration still holds
+                    # it at MERGING: the post-handoff look-ahead shares this
+                    # try, and once handed off the request is the verifier's.
+                    # Resolve unless the waiter abandoned it, and retire it
+                    # either way, or the registry lists it 'merging' for the
+                    # life of the process (task 7494; specimen mr-58422f18).
                     if (
-                        self._lifecycle.current(req.request_id) == ItemLifecycleState.MERGING
-                        and not req.result.done()
+                        merging is not None
+                        and self._lifecycle.current(merging.request_id) == ItemLifecycleState.MERGING
                     ):
-                        req.result.set_result(
-                            MergeOutcome(
-                                'blocked',
-                                reason=(
-                                    f'{WORKTREE_MISSING_REASON_PREFIX}: '
-                                    f'{exc.path}'
-                                ),
-                            )
-                        )
+                        self._resolve_or_drop_abandoned(merging, MergeOutcome(
+                            'blocked',
+                            reason=f'{WORKTREE_MISSING_REASON_PREFIX}: {exc.path}',
+                        ))
                     # Release any speculation permit held for a prefetched item
                     # that failed before being put on the verifier queue.
                     self._speculation_controller.on_abort()
@@ -12156,39 +12182,32 @@ class SpeculativeMergeWorker:
                                 merge_result_local.merge_worktree
                             )
                     merge_result_local = None
-                    # MQ-reliability kappa-b (task 2435): registry gate
-                    # replaces the deleted self._inflight_req field check —
-                    # see the identical rationale in the WorktreeMissing
-                    # except clause above (post-handoff look-ahead shares
-                    # this try, so a bare `not req.result.done()` would
-                    # wrongly resolve an already-handed-off request).
+                    # Same gate and exit as the WorktreeMissing clause above.
                     if (
-                        self._lifecycle.current(req.request_id) == ItemLifecycleState.MERGING
-                        and not req.result.done()
+                        merging is not None
+                        and self._lifecycle.current(merging.request_id) == ItemLifecycleState.MERGING
                     ):
-                        req.result.set_result(
-                            MergeOutcome('blocked', reason=f'Merger error: {exc}')
+                        self._resolve_or_drop_abandoned(
+                            merging, MergeOutcome('blocked', reason=f'Merger error: {exc}'),
                         )
                     # Release any speculation permit held for a prefetched item
                     # that failed before being put on the verifier queue.
                     self._speculation_controller.on_abort()
         finally:
+            # What this loop holds at MERGING: its iteration's request before
+            # the hand-off, and a look-ahead it popped but has not consumed.
+            # Read before on_shutdown() clears the prefetched slot.
+            held = (merging, self._speculation_controller.prefetched)
             # Release any speculation permit still held (and clear all
             # speculation state) — covers BaseException paths (e.g.
             # CancelledError) that bypass the inner except clauses, as well
             # as the ordinary shutdown-sentinel break above (task 1993).
             self._speculation_controller.on_shutdown()
-            # Resolve any in-flight request not yet handed to the verifier.
-            # Covers BaseException paths (e.g. CancelledError) that bypass
-            # the inner except clause above. MQ-reliability kappa-b (task
-            # 2435): routed through the shared registry scan rather than a
-            # `req.request_id` check — unlike the inner except clauses
-            # above, `req` may be UNBOUND here (this outer finally also
-            # fires if `while self._running:` was never entered), so this
-            # cannot use the per-iteration local the way the inner except
-            # clauses do; _resolve_merging_requests scans _live_items
-            # instead (same helper stop() uses).
-            self._resolve_merging_requests(_shutdown_outcome())
+            # End every request this loop still holds mid-processing, on the
+            # crash and cancel paths and on a clean exit alike: the loop that
+            # owns them has exited, so nothing will move them again (task
+            # 7494).  A restarted merger never sees them.
+            self._end_merging_requests(_shutdown_outcome(), held)
             # Send shutdown sentinel ONLY when the merger is genuinely shutting down:
             # either (a) stop() set _running=False, or (b) the loop broke cleanly via
             # a shutdown return from _acquire_next_request (exited_for_shutdown).
