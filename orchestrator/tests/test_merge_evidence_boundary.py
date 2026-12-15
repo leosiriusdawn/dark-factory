@@ -29,6 +29,7 @@ from _batch_state_scene import (
 from _merge_intake_fixtures import INTAKE_GIT
 from _merge_lane_fakes import (
     RestartScene,
+    ScanAnswer,
     TreeAnswer,
     TreeKeyedRemote,
     TreeKeyedVerifier,
@@ -40,12 +41,14 @@ from _merge_lane_fakes import (
 from _scan_scene import (
     T,
     answers_by_tree,
+    fails_where,
     holding,
     red_of,
     red_result,
     scan_on,
     scan_rows,
     scanning,
+    stacked,
 )
 from shared.merge_evidence import Check, CheckKind
 
@@ -313,3 +316,124 @@ class TestRow43:
         assert chain_items(scene, 'B2') == []
         landed = _landed_kinds(scene, reqs)
         assert {name: landed[name] for name in ('S', 'B1', 'B3')} == dict.fromkeys(('S', 'B1', 'B3'), 'cleared')
+
+
+_HEAD, _STACKED = ('A1', 'A2'), ('B1', 'B2')
+
+
+def _per_scan(runner: TreeScanRunner, *answers: ScanAnswer) -> None:
+    """*runner* answers its n-th scan with the n-th of *answers*."""
+    runner.answer = lambda tree, files, checks: answers[len(runner.runs) - 1](tree, files, checks)
+
+
+def _scan_count(scene: RestartScene) -> Callable[[], int]:
+    return lambda: len(scan_rows(scene))
+
+
+class TestStackedScans:
+    """Rows 11, 12, 14 and 15: a red batch B1, B2 built on the unlanded head A1, A2, scanned with a base."""
+
+    async def test_row11_the_work_ahead_fails_and_every_member_is_released(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=2)
+        reqs = await _requests(scene, *_HEAD, *_STACKED)
+        verifier = TreeKeyedVerifier(_first_red(T)())
+        runner = TreeScanRunner(fails_where('A2'), repo=scene.config.project_root)
+        async with stacked(
+            scene, [reqs[n] for n in _HEAD], [reqs[n] for n in _STACKED], verifier, runner,
+            head_verdict=lambda files: passes().result,
+        ) as ahead:
+            await ahead.run.run.until(lambda: _scan_count(scene)() == 1, label='the stacked scan applied')
+            ahead.release_head.set()
+            statuses = {name: (await ahead.run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == dict.fromkeys(reqs, 'done')
+        (scan,) = scan_rows(scene)
+        assert (scan['outcome'], scan['verdict']['outcome'], scan['probe']) == ('applied', 'control_failed', False)
+        assert [tree['tree'] for tree in scan['trees']] == ['root', 'base', 'tip']
+        assert batch_rows(scene, 'cleared') == [] and batch_rows(scene, 'blocked') == []
+        assert {name: kind for name, kind in _landed_kinds(scene, reqs).items() if name in _STACKED} == {
+            'B1': 'new', 'B2': 'new',
+        }
+
+    async def test_row12_a_request_released_twice_verifies_alone(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=2)
+        reqs = await _requests(scene, *_HEAD, *_STACKED)
+        ids = _ids(reqs)
+        verifier = TreeKeyedVerifier(_red('B2')())
+        runner = TreeScanRunner(fails_where('A2'), repo=scene.config.project_root)
+        _per_scan(runner, fails_where('A2'), answers_by_tree({
+            'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL}), 'B1': _says({}, problem=TreeProblem.MERGE_FAILED),
+        }, ids))
+        b1_alone = lambda: [  # noqa: E731
+            files for owner, files, _seen in verifier.calls if owner == 'B1' and 'B2.txt' not in files
+        ]
+        async with stacked(
+            scene, [reqs[n] for n in _HEAD], [reqs[n] for n in _STACKED], verifier, runner,
+            head_verdict=lambda files: passes().result,
+        ) as ahead:
+            verifier.observe = lambda: ahead.run.lane.batch_state.alone_reason(ids['B1'])
+            await ahead.run.run.until(lambda: bool(b1_alone()), label="B1's verify alone")
+            ahead.release_head.set()
+            statuses = {name: (await ahead.run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == {'A1': 'done', 'A2': 'done', 'B1': 'done', 'B2': 'blocked'}
+        assert [row['verdict']['outcome'] for row in scan_rows(scene)] == ['control_failed', 'attributed']
+        (b1_verify,) = [seen for owner, files, seen in verifier.calls if owner == 'B1' and 'B2.txt' not in files]
+        assert b1_verify is not None
+        assert (b1_verify.reason.value, b1_verify.red_set) == ('released_twice', None)
+        assert chain_items(scene, 'B1')[-1] == 1
+
+    async def test_row14_part_of_the_failure_is_the_bases(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=2)
+        reqs = await _requests(scene, *_HEAD, *_STACKED)
+        ids = _ids(reqs)
+        verifier = TreeKeyedVerifier(_first_red(T, U)())
+        runner = TreeScanRunner(answers_by_tree({
+            'base': _says({_T: FAIL}), 'tip': _says({_T: FAIL, _U: FAIL}), 'B2': _says({_U: FAIL}),
+        }, ids), repo=scene.config.project_root)
+        async with stacked(
+            scene, [reqs[n] for n in _HEAD], [reqs[n] for n in _STACKED], verifier, runner,
+            head_verdict=lambda files: passes().result,
+        ) as ahead:
+            await ahead.run.run.until(lambda: _scan_count(scene)() == 1, label='the stacked scan applied')
+            ahead.release_head.set()
+            outcomes = {name: await ahead.run.run.outcome(request) for name, request in reqs.items()}
+
+        assert {name: out.status for name, out in outcomes.items()} == {
+            'A1': 'done', 'A2': 'done', 'B1': 'done', 'B2': 'blocked',
+        }
+        assert f'{ids["B2"]} failed {U}' in outcomes['B2'].reason
+        assert batch_rows(scene, 'cleared') == []
+        assert _landed_kinds(scene, reqs)['B1'] == 'new'
+
+    async def test_row15_a_stacked_culprit_is_blocked_from_the_root_plus_itself(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=2)
+        reqs = await _requests(scene, *_HEAD, *_STACKED)
+        ids = _ids(reqs)
+        seen: dict[str, frozenset[str] | None] = {}
+        first = answers_by_tree({'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL})}, ids)
+
+        def stacked_scan(tree: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeAnswer:
+            seen[tree] = files
+            return first(tree, files, checks)
+        runner = TreeScanRunner(stacked_scan, repo=scene.config.project_root)
+        _per_scan(runner, stacked_scan, fails_where('A2'))
+        verifier = TreeKeyedVerifier(_red('A2', 'B2')())
+        async with stacked(
+            scene, [reqs[n] for n in _HEAD], [reqs[n] for n in _STACKED], verifier, runner,
+            head_verdict=_red('A2')(),
+        ) as ahead:
+            await ahead.run.run.until(lambda: _scan_count(scene)() == 1, label='the stacked scan applied')
+            ahead.release_head.set()
+            outcomes = {name: await ahead.run.run.outcome(request) for name, request in reqs.items()}
+
+        assert {name: out.status for name, out in outcomes.items()} == {
+            'A1': 'done', 'A2': 'blocked', 'B1': 'done', 'B2': 'blocked',
+        }
+        assert outcomes['B2'].block_category is MergeBlockCategory.POST_MERGE_VERIFY
+        assert f'{ids["B2"]} failed {T}' in outcomes['B2'].reason
+        assert chain_items(scene, 'B2') == []
+        root = seen['root']
+        assert root is not None
+        assert seen[ids['B2']] == root | {'B2.txt'}
+        assert [row['verdict']['outcome'] for row in scan_rows(scene)] == ['attributed', 'attributed']
