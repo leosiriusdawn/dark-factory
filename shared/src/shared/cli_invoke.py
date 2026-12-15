@@ -4991,6 +4991,8 @@ async def run_cli_subprocess(
                         if comm_task.done():
                             stdout, stderr = comm_task.result()
                             break
+                        # The read took time; decide and attribute on the real elapsed.
+                        elapsed = time.monotonic() - watchdog_start
                         startup_regime, startup_bound_secs = watch.startup_bound(
                             startup_complete=verdict
                         )

@@ -12,6 +12,7 @@ destination per row.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -111,6 +112,7 @@ class TestStartupCompleteForSession:
 
 _GRACE_SECS = 0.05
 _EXTENSION_SECS = 0.2
+_SLOW_PREDICATE_READ_SECS = 0.3
 
 
 async def _watch_row(
@@ -197,6 +199,27 @@ class TestBoundaryRow13:
 
         assert parse_kill_stderr(result.stderr)[1:3] == ('startup_grace', '0.05s')
         predicate.assert_not_called()
+
+    async def test_a_kill_after_a_slow_predicate_read_names_its_real_elapsed_time(
+        self, tmp_path: Path,
+    ) -> None:
+        def slow_false_verdict(config_dir: Path, session_id: str) -> bool:
+            time.sleep(_SLOW_PREDICATE_READ_SECS)
+            return False
+
+        with patch(
+            'shared.cli_invoke.startup_complete_for_session', side_effect=slow_false_verdict,
+        ):
+            result = await _watch_row(
+                _ROWS_BY_ID['healthy_pre_first_token_5rec'], tmp_path,
+                timeout_seconds=30.0, server_error_startup_grace_secs=_EXTENSION_SECS,
+            )
+
+        elapsed, regime, bound, _ = parse_kill_stderr(result.stderr)
+        assert (regime, bound) == ('startup_grace', '0.05s')
+        assert elapsed + ELAPSED_ROUNDING_SECS >= _GRACE_SECS + _SLOW_PREDICATE_READ_SECS, (
+            f'the kill names {elapsed}s, omitting the {_SLOW_PREDICATE_READ_SECS}s predicate read'
+        )
 
     @pytest.mark.parametrize(
         'row_id',
