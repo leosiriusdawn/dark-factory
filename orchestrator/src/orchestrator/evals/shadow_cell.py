@@ -3,7 +3,7 @@
 A cell is prepared as a detached eval worktree at the cell's base with its
 fixture beside it in a directory of the cell's own, and released by removing
 that whole directory. Before that, a workflow cell's final tip is kept under a
-bookkeeping ref and its diff beside its result. A runner refuses a cell of a
+bookkeeping ref and its diff and fixture beside its result. A runner refuses a cell of a
 shape it does not run, and charges a subscription cell the credits of its
 candidate's own tokens.
 """
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,7 @@ __all__ = [
     'ShapeNotWired',
     'cell_diff_path',
     'cell_fixture_path',
+    'cell_kept_fixture_path',
     'charged_credits',
     'keep_cell_tip',
     'open_cell_worktree',
@@ -47,6 +49,7 @@ logger = logging.getLogger(__name__)
 _FIXTURE_NAME = 'fixture.json'
 _WORKTREE_GLOB = 'run-*'
 _DIFF_SUFFIX = '.diff'
+_KEPT_FIXTURE_SUFFIX = '.fixture.json'
 
 CELL_TIP_REF_NAMESPACE = 'refs/dark-factory/shadow-cell-tips/'
 """Where each workflow cell's final tip is kept, outside ``refs/heads`` so no branch listing sees it."""
@@ -106,20 +109,27 @@ def cell_diff_path(result_path: Path) -> Path:
     return result_path.with_suffix(_DIFF_SUFFIX)
 
 
+def cell_kept_fixture_path(result_path: Path) -> Path:
+    """Where a cell's fixture is kept: beside its result, named after it."""
+    return result_path.with_suffix(_KEPT_FIXTURE_SUFFIX)
+
+
 async def keep_cell_tip(
     project_root: Path, worktree: Path, cell_id: str, base_sha: str, result_path: Path,
 ) -> str:
-    """Keep *worktree*'s final tip under the cell's ref and its diff from *base_sha* beside the result.
+    """Keep *worktree*'s final tip under the cell's ref, and its diff from *base_sha* and fixture beside the result.
 
     Returns the tip sha. The ref is written last, so a ref exists only once
-    the cell's diff does and its tip sha is returned for the row. Nothing
-    prunes the ref or the diff: they outlive the worktree so the campaign's
-    ruling can read what each cell produced.
+    the cell's diff and fixture do and its tip sha is returned for the row.
+    A missing fixture raises ``OSError``. Nothing prunes the ref, the diff or
+    the fixture: they outlive the worktree so the campaign's ruling, and the
+    side-by-side judging, can read what each cell was handed and produced.
     """
     tip = (await _git(worktree, 'rev-parse', '--verify', 'HEAD')).strip()
     diff = cell_diff_path(result_path)
     diff.parent.mkdir(parents=True, exist_ok=True)
     await _git(project_root, 'diff', f'--output={diff}', base_sha, tip)
+    shutil.copyfile(cell_fixture_path(worktree), cell_kept_fixture_path(result_path))
     await _git(project_root, 'update-ref', f'{CELL_TIP_REF_NAMESPACE}{cell_id}', tip)
     return tip
 
