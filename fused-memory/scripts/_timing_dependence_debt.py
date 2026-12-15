@@ -31,6 +31,8 @@
 # 1,881 in 443.  Task 11733 removed that sleep, and with it that file's entry.
 # Task 10941 deleted the per-workflow claimant heartbeat loop and its reaper, and
 # with them test_workflow_claimant.py's entry and one _orch_helpers.py site.
+# Task 5741 moved _drain_leaked_tasks' literal wait out of conftest.py into
+# orchestrator/tests/_leaked_task_drain.py, so conftest.py dropped from 3 to 2.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -105,7 +107,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_workflow_resume_attribution.py': 4,
     'orchestrator/tests/_orch_helpers.py': 2,
     'orchestrator/tests/_task_verify_integration_rig.py': 3,
-    'orchestrator/tests/conftest.py': 3,
+    'orchestrator/tests/conftest.py': 2,
     'orchestrator/tests/test_decision_cli_write.py': 3,
     'orchestrator/tests/test_eval_bootstrap_smoke.py': 3,
     'orchestrator/tests/test_harness_lifecycle_registry.py': 3,
