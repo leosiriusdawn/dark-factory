@@ -174,7 +174,8 @@ and every exit from `deferred` removes the record in the same write. See §9
 "Deferring a task".
 
 **`cancelled` carries a reason.** A cancel names its `cancel_reason`, and
-leaving `cancelled` removes it in the same write. See §9 "Retiring a task".
+leaving `cancelled` removes a stamped record in the same write. See §9
+"Retiring a task".
 
 Load-bearing enforcement of who may perform which transition lives in
 fused-memory's `TaskInterceptor`, keyed by actor class — for example, a
@@ -2346,8 +2347,12 @@ project's store, where a bare id names a different task.
 task"); its shapes live in `shared/src/shared/cancel_dispositions.py`
 (`CancelReason`, `CancelReasonRecord`). Its writer is the status write that
 enters `cancelled`, plus `scripts/migrate_cancel_reasons.py`, which stamps
-the `legacy` kind on cancelled rows filed before the gate. Authors pass it
-as the `cancel_reason` argument, never through `update_task`.
+the `legacy` kind on cancelled rows filed before the gate. A pre-gate
+free-text `cancel_reason` moves to `x_cancel_reason` in the write that stamps
+a record, whether the migration's or a later cancel's. A row whose
+`x_cancel_reason` already holds other text is reported by the migration, and
+refused by a cancel (`stored_reason_unmovable`); neither writes it. Authors
+pass it as the `cancel_reason` argument, never through `update_task`.
 
 `declared_scope` is the size a task declared when it was filed. It is a
 registered submodel (`shared/src/shared/declared_scope.py::DeclaredScope`,
@@ -3192,14 +3197,16 @@ The kinds:
 - Every kind takes an optional `note` (at most 500 characters).
 - `legacy` is written only by `scripts/migrate_cancel_reasons.py`, pointing
   at the old reason keys a pre-gate row carries (`legacy_keys`); a caller
-  sending it is refused.
+  sending it is refused. A free-text `cancel_reason` on such a row moves to
+  `x_cancel_reason`, which `legacy_keys` then names (§8).
 
 A malformed reason is refused `cancel_reason_invalid`, with `reason_code`,
 `field` and `value`; a missing one, while required, is refused
 `cancel_reason_required`. Both carry `accepted_kinds` and write nothing. A
 landed reason is stamped as `metadata.cancel_reason` (with `stamped_at` and
 `stamped_by`) and echoed as `cancel_reason`: no echo means none was written.
-Reopening a cancelled task clears it. Children the cancel-with-children gate
+Reopening a cancelled task clears a stamped record; a pre-gate free-text
+reason stays until the next cancel moves it aside (§8). Children the cancel-with-children gate
 folds or moots get a reason derived from their disposition. A missing reason
 is refused only while fused-memory's `cancel_reason.enforce` leaf is on. It
 ships off until every orchestrator runs callers that pass a reason, and
