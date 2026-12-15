@@ -1,4 +1,4 @@
-"""A note's declared links are found by the lookup tool (task 12464, PRD C2 rows B1, B5, B7).
+"""A note's declared links are found by the lookup tool and survive update_memory (plans/fused-recall-relations-and-routes-prd.md C2, rows B1, B5, B7 and B15).
 
 Through ``create_mcp_server`` tool calls on a real ``MemoryService`` whose Mem0
 double is ``server/notes_store_harness.py::NotesStore``.
@@ -126,3 +126,40 @@ async def test_a_write_triage_attach_child_keeps_its_links(mock_config, service,
     assert child['metadata']['parent_id'] == canonical_id
     assert child['metadata']['task_link_relations'] == {_REF: 'blocker'}
     assert child['metadata']['file_links'] == [_PATH]
+
+
+class TestB15UpdateMemoryCannotTouchLinks:
+    _FORGED = f'{_PROJECT_ID}:1'
+
+    async def _update(self, server, memory_id: str, **arguments: Any) -> None:
+        updated = await server._tool_manager.call_tool('update_memory', {
+            'memory_id': memory_id, 'store': 'mem0', 'project_id': _PROJECT_ID,
+            'agent_id': 'recon-stage-12467', **arguments,
+        })
+        assert updated.get('status') == 'updated', updated
+
+    async def _assert_links_unchanged(self, server, memory_id: str) -> None:
+        [found] = await _found(server, {'task_links': _REF})
+        assert found['id'] == memory_id
+        assert found['metadata']['topic'] == 'cgl-omega'
+        assert found['metadata']['task_link_relations'] == {_REF: 'blocker'}
+        assert found['metadata']['file_links'] == [_PATH]
+        assert await _found(server, {'task_links': self._FORGED}) == []
+
+    @pytest.mark.asyncio
+    async def test_a_merge_patch_naming_a_link_key_changes_no_link(self, service, journal):
+        server = create_mcp_server(service, write_journal=journal)
+        [memory_id] = (await _add_memory(server))['memory_ids']
+
+        await self._update(server, memory_id, metadata_patch={'task_links': [self._FORGED], 'topic': 'cgl-omega'})
+
+        await self._assert_links_unchanged(server, memory_id)
+
+    @pytest.mark.asyncio
+    async def test_a_replace_omitting_the_link_keys_keeps_every_link(self, service, journal):
+        server = create_mcp_server(service, write_journal=journal)
+        [memory_id] = (await _add_memory(server))['memory_ids']
+
+        await self._update(server, memory_id, metadata_mode='replace', metadata_patch={'topic': 'cgl-omega'})
+
+        await self._assert_links_unchanged(server, memory_id)
