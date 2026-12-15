@@ -149,6 +149,31 @@ class TestRow10TheFirstStartBuiltOnASealedHolder:
         assert Blocker('f.py', 'N', HELD) in rig.scheduler.lock_table.blockers('L', ['f.py'])
 
 
+class TestTheAssignmentCarriesTheClaimsEdges:
+    """The harness hands T5's launch exactly what the claim decided (plans/start-on-queued-work-prd.md 5.5)."""
+
+    async def test_a_start_built_on_a_sealed_holder_carries_its_lock_edge(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('S', 'f.py')
+        offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
+
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == 'N'
+        assert assignment.built_on == rig.scheduler.lock_table.built_on_of('N')
+        [edge] = assignment.built_on
+        assert edge.kind is LOCK
+        assert edge.built_on == rig.scheduler.attempts.current('S')
+
+    async def test_an_ordinary_start_carries_no_edges(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        offer(rig.scheduler, pending('N', 'f.py'))
+
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.built_on == ()
+
+
 class TestRow11APinBuiltOnASealedHolder:
     async def test_the_pin_starts_and_reserves_nothing(self, tmp_path, monkeypatch):
         rig = build_rig(tmp_path, monkeypatch, pinned=('P',))
