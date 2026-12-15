@@ -1,0 +1,243 @@
+"""shared.runs_read against the real runs.db producers (S22 beta, contract C5, INV-13).
+
+The read model lives in shared and cannot import the orchestrator's DDL, so the
+guard against drift is here, producer-side: one tmp runs.db is written through
+the real EventStore, RunStore, CostStore and flake ledger, and every exported
+query constructor of shared.runs_read must answer Read over it with typed
+values. Every query must also answer Read over the fleet's schema floor
+(orchestrator/tests/fixtures/runs_db_schema_floor.sql), and the fixture
+writer's (column, declared type) pairs must be a subset of the real store's.
+
+A query module added under shared.runs_read must add its constructors' rows
+to ``_ROWS``; an exported constructor with no row fails
+``test_every_exported_query_constructor_has_a_row``.
+
+Sync on purpose: orchestrator's pytest-asyncio mode is strict, so CostStore is
+driven with asyncio.run.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib
+import inspect
+import pkgutil
+import sqlite3
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Generic, TypeVar, get_origin, get_type_hints
+
+import pytest
+import shared.runs_read
+from shared.cost_store import CostStore
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow, events_of_types
+from shared.runs_read.fixture import write_runs_db_fixture
+from shared.runs_read.query import Read, RunsQuery, read_runs_db
+from shared.runs_read.task_results import TaskResultRow, task_results_in_window
+
+from orchestrator.event_store import EventStore
+from orchestrator.flake_ledger import (
+    FlakeCallSite,
+    FlakeSuppression,
+    FlakeVerdict,
+    ensure_schema,
+    record_flake_occurrence,
+)
+from orchestrator.run_reports import TaskReport
+from orchestrator.run_store import RunStore
+from orchestrator.workflow_types import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
+
+_FLOOR = Path(__file__).resolve().parent / "fixtures" / "runs_db_schema_floor.sql"
+_RUN_ID = "run-c"
+_PROJECT = "project-c"
+_TASK = "4242"
+_LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
+_EMITTED = (EventType.task_started, EventType.task_completed)
+
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class _Row(Generic[T]):
+    """One exported constructor: how to build its query, and what the real store must answer.
+
+    Generic so pyright checks that each row's *check_real* takes the value its
+    *build* query decodes to; only the ``_ROWS`` table erases it to Any.
+    """
+
+    build: Callable[[], RunsQuery[T]]
+    check_real: Callable[[T], None]
+
+
+def _check_events(rows: list[EventRow]) -> None:
+    assert [r.event_type for r in rows] == list(_EMITTED)
+    assert all(isinstance(r.event_type, EventType) for r in rows)
+    assert all(r.run_id == _RUN_ID and r.task_id == _TASK for r in rows)
+    assert all(r.timestamp.tzinfo is not None for r in rows)
+    assert dict(rows[1].data) == {"outcome": "done"}
+
+
+def _check_task_results(rows: list[TaskResultRow]) -> None:
+    (row,) = rows
+    assert isinstance(row, TaskResultRow)
+    assert (row.run_id, row.task_id, row.project_id) == (_RUN_ID, _TASK, _PROJECT)
+    assert row.outcome == "done"
+    assert row.completed_at.tzinfo is not None
+
+
+_ROWS: dict[str, _Row[Any]] = {
+    "shared.runs_read.events.events_of_types": _Row(
+        build=lambda: events_of_types(_EMITTED),
+        check_real=_check_events,
+    ),
+    "shared.runs_read.task_results.task_results_in_window": _Row(
+        build=lambda: task_results_in_window(since=_LONG_AGO),
+        check_real=_check_task_results,
+    ),
+}
+
+
+def _return_hint(fn: Callable[..., object]) -> object:
+    """typing.get_type_hints of *fn*'s RETURN annotation alone.
+
+    A parameter annotated with a TYPE_CHECKING-only name (query.py's
+    aiosqlite.Connection) is unresolvable at runtime; resolving every
+    annotation would raise NameError on it, so only the return one is resolved.
+    """
+
+    def probe() -> None: ...
+
+    probe.__annotations__ = {"return": fn.__annotations__.get("return")}
+    return get_type_hints(probe, globalns=vars(sys.modules[fn.__module__])).get("return")
+
+
+def _exported_query_constructors() -> set[str]:
+    found: set[str] = set()
+    for info in pkgutil.iter_modules(shared.runs_read.__path__):
+        module = importlib.import_module(f"shared.runs_read.{info.name}")
+        for name, obj in vars(module).items():
+            if name.startswith("_") or not inspect.isfunction(obj):
+                continue
+            if obj.__module__ != module.__name__:
+                continue
+            if get_origin(_return_hint(obj)) is RunsQuery:
+                found.add(f"{module.__name__}.{obj.__qualname__}")
+    return found
+
+
+def _write_through_the_real_producers(db: Path) -> Path:
+    now = datetime.now(UTC).isoformat()
+
+    events = EventStore(db, _RUN_ID)
+    assert events.emit(EventType.task_started, task_id=_TASK) is not None
+    assert events.emit(EventType.task_completed, task_id=_TASK, data={"outcome": "done"}) is not None
+
+    runs = RunStore(db)
+    runs.start_run(_RUN_ID, _PROJECT, now)
+    runs.save_task_result(
+        _RUN_ID,
+        TaskReport(_TASK, "contract task", WorkflowOutcome.DONE, completed_at=now),
+        _PROJECT,
+    )
+
+    async def write_costs() -> None:
+        store = CostStore(db)
+        await store.open()
+        try:
+            await store.save_invocation(
+                run_id=_RUN_ID, task_id=_TASK, project_id=_PROJECT,
+                account_name="max-c", model="opus", role="implementer", cost_usd=0.5,
+                input_tokens=1, output_tokens=2, cache_read_tokens=3, cache_create_tokens=4,
+                duration_ms=10, capped=False, started_at=now, completed_at=now,
+            )
+            await store.save_account_event(
+                account_name="max-c", event_type="cap_hit", project_id=_PROJECT,
+                run_id=_RUN_ID, details="{}", created_at=now,
+            )
+        finally:
+            await store.close()
+
+    asyncio.run(write_costs())
+
+    ensure_schema(db)
+    record_flake_occurrence(
+        db,
+        _PROJECT,
+        FlakeSuppression(
+            verdict=FlakeVerdict.passes_in_isolation,
+            test_ids=("tests/test_a.py::test_one",),
+            observed_at=now,
+            call_site=FlakeCallSite.merge_gate,
+            runner="local",
+            psi_cpu_some10=None,
+            unconfirmable_reason=None,
+        ),
+        merge_sha=None,
+        task_id=_TASK,
+    )
+    return db
+
+
+@pytest.fixture
+def real_store(tmp_path: Path) -> Path:
+    return _write_through_the_real_producers(tmp_path / "real" / "runs.db")
+
+
+@pytest.fixture
+def floor_store(tmp_path: Path) -> Path:
+    db = tmp_path / "floor" / "runs.db"
+    db.parent.mkdir()
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.executescript(_FLOOR.read_text())
+    return db
+
+
+def _columns(db: Path, table: str) -> set[tuple[str, str]]:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return {(row[1], row[2]) for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def test_every_exported_query_constructor_has_a_row():
+    exported = _exported_query_constructors()
+
+    assert exported, "found no exported RunsQuery constructor in shared.runs_read"
+    assert not exported - set(_ROWS), f"exported constructors with no row: {sorted(exported - set(_ROWS))}"
+    assert not set(_ROWS) - exported, f"rows naming no exported constructor: {sorted(set(_ROWS) - exported)}"
+
+
+@pytest.mark.parametrize("name", sorted(_ROWS))
+def test_every_query_reads_the_real_producers_store_with_typed_values(real_store, name):
+    result = read_runs_db(real_store, _ROWS[name].build())
+
+    assert isinstance(result, Read), result
+    _ROWS[name].check_real(result.value)
+
+
+@pytest.mark.parametrize("name", sorted(_ROWS))
+def test_every_query_reads_the_schema_floor(floor_store, name):
+    result = read_runs_db(floor_store, _ROWS[name].build())
+
+    assert isinstance(result, Read), result
+
+
+def test_the_fixture_writers_columns_are_the_real_stores(real_store, tmp_path):
+    fixture = write_runs_db_fixture(tmp_path / "fixture" / "runs.db")
+    with contextlib.closing(sqlite3.connect(fixture)) as conn:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+
+    assert tables
+    for table in tables:
+        extra = _columns(fixture, table) - _columns(real_store, table)
+        assert not extra, f"fixture {table} has (column, type) pairs the real store lacks: {sorted(extra)}"

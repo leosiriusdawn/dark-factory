@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from shared.sqlite_readonly import connect_readonly
+from shared.tasks_db_readonly import connect_readonly
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_test_schedule.run_reason_code import RUN_REASONS_FIELD
