@@ -39,6 +39,7 @@ from orchestrator.queued_work_settle import (
     EdgeState,
     QueuedWorkSettle,
     Requeued,
+    Returned,
     Settled,
     SettleEntry,
     SettleEntryState,
@@ -715,4 +716,45 @@ class TestTheRestack:
         base, edges = await _base_edges(scene)
         assert base is not None and base != scene.base
         assert edges == frozenset({BaseEdge('S', new_tip, BaseEdgeKind.LOCK)})
+        assert settling.verify.calls == 1
+
+
+def _returned_rows(scene: SettleScene) -> list[dict]:
+    return [row['data'] for row in scene.store.fetch_events_by_type(EventType.early_start_returned) if row['task_id'] == N]
+
+
+class TestADependencyThatDropsOut:
+    @pytest.mark.parametrize(
+        'built_on',
+        [(('P', DEPENDENCY),), (('S', LOCK), ('P', DEPENDENCY))],
+        ids=['alone', 'beside-a-live-lock-edge'],
+    )
+    async def test_the_task_returns_with_its_branch_and_record(self, tmp_path, monkeypatch, built_on):
+        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=built_on)
+        n_tip, p_tip = await scene.tip(N), await scene.tip('P')
+        noted = _uncounted_requeues(scene, monkeypatch)
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        scene.end('P')
+        assert settling.task is not None
+        verdict = await asyncio.wait_for(settling.task, timeout=120)
+
+        assert verdict == Returned(BaseEdge('P', p_tip, BaseEdgeKind.DEPENDENCY))
+        assert _returned_rows(scene) == [{'dependency': 'P', 'tip': p_tip}]
+        assert noted == [N]
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).base == scene.base
+        assert settling.verify.calls == 0
+        assert _settled_rows(scene) == []
+
+    async def test_a_dependency_that_landed_changed_is_not_a_return(self, tmp_path, monkeypatch):
+        scene = await build_settle_scene(tmp_path, monkeypatch, built_on=(('P', DEPENDENCY),))
+        await scene.land_changed('P')
+        scene.end('P')
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled)
+        assert _returned_rows(scene) == []
         assert settling.verify.calls == 1
