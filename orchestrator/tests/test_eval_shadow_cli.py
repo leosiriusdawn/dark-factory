@@ -55,9 +55,17 @@ from orchestrator.config import ShadowEvalConfig
 from orchestrator.evals import shadow_judging
 from orchestrator.evals.landed_test_records import ArmRecord, ArmUnmeasured, landed_tests_path
 from orchestrator.evals.landed_test_report import build_landed_test_report
-from orchestrator.evals.shadow_judge_records import JudgeName, PairJudgement, Side, judgements_path
+from orchestrator.evals.shadow_judge_records import (
+    JudgeName,
+    PairJudgement,
+    SeatJudgement,
+    Side,
+    judgements_path,
+    swap_sampled,
+)
 from orchestrator.evals.shadow_judge_report import build_judging_report
 from orchestrator.evals.shadow_report import UnsupportedShapeError
+from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_types import ReferenceKind
 
 
@@ -403,8 +411,14 @@ def _judge(*args: str) -> Result:
     return CliRunner().invoke(main, ['eval-shadow', 'judge', *args])
 
 
+def _complete_seat(cell: ShadowCell, judge: JudgeName, winner: Side | None) -> SeatJudgement:
+    """*judge*'s seat naming *winner*, with the agreeing swap check a complete record needs when sampled."""
+    sampled = winner is not None and swap_sampled(cell.task_id, cell.candidate)
+    return seat(cell, judge, winner, swap=winner if sampled else None)
+
+
 def _seed_judgements(project: SeededProject, *, sol_unmeasured: bool = False) -> list[PairJudgement]:
-    """CANDIDATE and OTHER_CANDIDATE judged against CONTROL on two tasks.
+    """CANDIDATE and OTHER_CANDIDATE judged against CONTROL on two tasks, every record complete.
 
     Opus prefers CANDIDATE and sol calls it a tie; both prefer the control
     over OTHER_CANDIDATE, unless *sol_unmeasured*, when sol's verdict on
@@ -413,14 +427,15 @@ def _seed_judgements(project: SeededProject, *, sol_unmeasured: bool = False) ->
     records = []
     for index, task_id in enumerate(_JUDGED_TASKS):
         control, arms = seed_judged_task(project, task_id)
+        candidate, other = arms[CANDIDATE], arms[OTHER_CANDIDATE]
         records.append(write_judgement(
-            arms[CANDIDATE], control,
-            seat(arms[CANDIDATE], JudgeName.OPUS, Side.CANDIDATE), seat(arms[CANDIDATE], JudgeName.SOL, Side.TIE),
+            candidate, control,
+            _complete_seat(candidate, JudgeName.OPUS, Side.CANDIDATE), _complete_seat(candidate, JudgeName.SOL, Side.TIE),
         ))
         sol = None if sol_unmeasured and index == 0 else Side.CONTROL
         records.append(write_judgement(
-            arms[OTHER_CANDIDATE], control,
-            seat(arms[OTHER_CANDIDATE], JudgeName.OPUS, Side.CONTROL), seat(arms[OTHER_CANDIDATE], JudgeName.SOL, sol),
+            other, control,
+            _complete_seat(other, JudgeName.OPUS, Side.CONTROL), _complete_seat(other, JudgeName.SOL, sol),
         ))
     return records
 
@@ -470,6 +485,7 @@ def test_judge_report_only_prints_each_candidate_against_the_control(project, tm
     assert seats.calls == []
 
 
+@pytest.mark.medium  # the codex seat's empty repo is a real `git init`
 def test_judge_defaults_to_shadow_eval_control(project, tmp_path, seats):
     seeded = [seed_judged_task(project, task_id, candidates=(CANDIDATE,)) for task_id in _JUDGED_TASKS]
     config = write_config(
@@ -484,8 +500,9 @@ def test_judge_defaults_to_shadow_eval_control(project, tmp_path, seats):
     assert 'judge: judged 2 pair(s)' in result.stderr
     assert seats.calls and len(seats.usage_gates) == 1
     for _control, arms in seeded:
-        assert arms[CANDIDATE].result_path is not None
-        assert judgements_path(arms[CANDIDATE].result_path).is_file()
+        result_path = arms[CANDIDATE].result_path
+        assert result_path is not None
+        assert judgements_path(result_path).is_file()
     row = judging_rows(result.stdout)[CANDIDATE]
     assert (row['control'], row['tasks']) == (CONTROL, '2')
 
