@@ -76,6 +76,7 @@ from fused_memory.backends.graph_access import (
 )
 from fused_memory.backends.identity_holds import Holder, default_namespace
 from fused_memory.backends.identity_lock import (
+    IdentityLockBusy,
     foreign_hold,
     held_here,
     hold_groups,
@@ -1627,7 +1628,8 @@ class GraphitiBackend:
     ) -> AsyncIterator[None]:
         """:meth:`identity_locks` under the caller class's bound, read live from ``config.identity_lock``.
 
-        INTERACTIVE (MCP tools, reconciliation) waits ``acquire_timeout_seconds``;
+        INTERACTIVE (MCP tools, reconciliation, the server's startup dup-uuid
+        edge repair) waits ``acquire_timeout_seconds``;
         MAINTENANCE (the maintenance/cross_graph_move.py moves, and the raw
         maintenance sites once δ of plans/fm-cross-process-identity-exclusion-prd.md
         puts them under the lock) waits ``maintenance_acquire_timeout_seconds``
@@ -3425,16 +3427,11 @@ class GraphitiBackend:
         dup-uuid-group count are logged at DEBUG so this cost is observable;
         see also _run_startup_identity_scan's aggregate elapsed_ms.
 
-        Concurrency note: the repair takes no identity lock today, so its
-        writes are NOT serialized against another process's concurrent
-        initialize(); ε of plans/fm-cross-process-identity-exclusion-prd.md
-        puts it under one. The race is accepted as safe meanwhile: each racing writer targets the same
-        ID(e) with its own fresh uuid4, so the last SET simply wins — the
-        per-uuid uniqueness postcondition still holds either way. The only
-        cost is harmless churn (an extra re-mint) and the possibility that
-        `superseded_edge_uuid` ends up recording whichever writer's original
-        `old_uuid` lost the race, which is acceptable for an audit-only
-        property.
+        Concurrency note: its caller, _run_startup_identity_scan, runs it
+        under the graph's INTERACTIVE identity lock (ε of
+        plans/fm-cross-process-identity-exclusion-prd.md), so it is
+        serialized against every process's identity writes. A graph held
+        elsewhere is skipped, and repaired at the next start.
 
         Deleted-graph note: detection is read over GRAPH.RO_QUERY, so a graph
         deleted after the startup scan listed it is refused rather than
@@ -4149,10 +4146,19 @@ class GraphitiBackend:
         plus each sub-method's per-graph DEBUG timing log, make that cost
         observable so a startup slowdown can be diagnosed without guessing.
 
+        The dup-uuid repair runs under the graph's INTERACTIVE identity lock;
+        a graph another holder keeps past ``acquire_timeout_seconds`` is
+        skipped with a ``startup_identity_repair_skipped`` WARNING naming the
+        holder, and repaired at the next start. The read-only dup-name alarm
+        takes no lock.
+
         Returns:
             Aggregate stats dict:
             - graphs_scanned: graphs attempted (counted whether or not that
               graph's scan/repair completed cleanly).
+            - graphs_skipped: graphs whose repair was skipped because another
+              holder kept the graph's identity lock; each is repaired at the
+              next start.
             - dup_name_groups: total duplicated names found across all graphs
               (sum of len(...) of each graph's _scan_duplicate_entity_names
               result).
@@ -4164,7 +4170,7 @@ class GraphitiBackend:
         """
         graphs = await self._existing_registered_graphs()
         stats: dict[str, int | float] = {
-            'graphs_scanned': 0, 'dup_name_groups': 0, 'edges_repaired': 0,
+            'graphs_scanned': 0, 'graphs_skipped': 0, 'dup_name_groups': 0, 'edges_repaired': 0,
         }
         start = time.monotonic()
         for graph_name in graphs:
@@ -4172,8 +4178,17 @@ class GraphitiBackend:
             try:
                 duplicates = await self._scan_duplicate_entity_names(graph_name)
                 stats['dup_name_groups'] += len(duplicates)
-                repaired = await self._repair_duplicate_edge_uuids(graph_name)
+                async with self.bounded_identity_locks((graph_name,), caller=IdentityCaller.INTERACTIVE):
+                    repaired = await self._repair_duplicate_edge_uuids(graph_name)
                 stats['edges_repaired'] += repaired
+            except IdentityLockBusy as exc:
+                stats['graphs_skipped'] += 1
+                logger.warning('startup_identity_repair_skipped: %s', json.dumps({
+                    'group': graph_name,
+                    'holder_pid': exc.holder_pid,
+                    'pid': os.getpid(),
+                    'waited_s': exc.waited_s,
+                }, sort_keys=True))
             except Exception:
                 logger.warning(
                     'Startup identity-integrity scan failed for graph %r',
@@ -4181,10 +4196,10 @@ class GraphitiBackend:
                 )
         stats['elapsed_ms'] = (time.monotonic() - start) * 1000
         logger.info(
-            'startup identity scan complete: graphs_scanned=%d dup_name_groups=%d '
-            'edges_repaired=%d elapsed_ms=%.1f',
-            stats['graphs_scanned'], stats['dup_name_groups'], stats['edges_repaired'],
-            stats['elapsed_ms'],
+            'startup identity scan complete: graphs_scanned=%d graphs_skipped=%d '
+            'dup_name_groups=%d edges_repaired=%d elapsed_ms=%.1f',
+            stats['graphs_scanned'], stats['graphs_skipped'], stats['dup_name_groups'],
+            stats['edges_repaired'], stats['elapsed_ms'],
         )
         return stats
 
