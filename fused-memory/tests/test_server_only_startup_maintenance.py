@@ -13,6 +13,7 @@ methods ran. Row 16, the 6293 tripwire, lives with the other openings in
 
 from __future__ import annotations
 
+import ast
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -20,6 +21,7 @@ import pytest
 from _falkor_index_doubles import LIVE_HEADER, rows_for
 from _graph_access_fake import fake_falkordb
 from _offline_graphiti import connect_offline
+from _run_server_ast import run_server_ast
 
 from fused_memory.backends import graphiti_client
 from fused_memory.backends.falkor_indices import expected_index_set, plan_index_statements
@@ -127,3 +129,46 @@ class TestOnlyTheServerMaintainsTheGraph:
         assert index_writes == _index_plan()
         assert len(recorder.repair_writes()) == 1
         assert any(_DUP_UUID_DETECTION in r for r in recorder.reads)
+
+
+def _is_await_of_memory_service(stmt: ast.stmt, method: str) -> bool:
+    """Is *stmt* the bare statement ``await memory_service.<method>()``?"""
+    if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Await)):
+        return False
+    call = stmt.value.value
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == method
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == 'memory_service'
+    )
+
+
+def _top_level_index(body: list[ast.stmt], method: str) -> int:
+    found = [i for i, stmt in enumerate(body) if _is_await_of_memory_service(stmt, method)]
+    assert len(found) == 1, (
+        f'expected one top-level `await memory_service.{method}()` in run_server, found {len(found)}'
+    )
+    return found[0]
+
+
+def test_run_server_runs_startup_maintenance_right_after_initialize():
+    """D10: the server maintains the graph as the statement after initialize(), not in start().
+
+    Reconciliation, the interceptor and the summary rebuild all start after
+    initialize() and before start(), so immediate adjacency places the
+    maintenance ahead of every one of them.
+    """
+    body = run_server_ast().body
+    opened = _top_level_index(body, 'initialize')
+    started = _top_level_index(body, 'start')
+
+    following = body[opened + 1]
+    assert _is_await_of_memory_service(following, 'run_startup_maintenance'), (
+        'the statement after `await memory_service.initialize()` is '
+        f'{ast.unparse(following)!r}, not `await memory_service.run_startup_maintenance()`'
+    )
+    assert opened + 1 < started, (
+        f'run_startup_maintenance must precede {ast.unparse(body[started])!r}'
+    )
