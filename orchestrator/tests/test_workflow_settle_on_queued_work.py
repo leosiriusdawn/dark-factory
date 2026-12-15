@@ -15,13 +15,14 @@ import pytest
 from _dispatch_base_scene import is_ancestor
 from _queued_work_rig import pending
 from _queued_work_settle_rig import AgentCall, BoundaryScene, boundary_scene
-from _stacked_repo import git, ledger_of
+from _stacked_repo import commit_files, git, ledger_of
 from _workflow_helpers import submit_blocking_l0
 from escalation.models import Escalation
 
 from orchestrator.attempt_register import AttemptState
 from orchestrator.branch_stack import StackRecordState
 from orchestrator.event_store import EventType
+from orchestrator.scheduler import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
@@ -151,3 +152,153 @@ class TestRow29AGatingEscalationAtMergeEntry:
             report = await asyncio.wait_for(n_slot, 60)
 
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+
+
+_TEN = tuple(f'line {number}' for number in range(1, 11))
+
+
+def _text(**lines: str) -> str:
+    """Ten lines, with ``l<n>=...`` replacing line *n*, so two tasks can change one file apart."""
+    text = list(_TEN)
+    for name, value in lines.items():
+        text[int(name[1:]) - 1] = value
+    return '\n'.join(text) + '\n'
+
+
+async def _seed(scene: BoundaryScene, *files: str) -> None:
+    await commit_files(scene.git_ops.project_root, {name: _text() for name in files}, 'seed')
+
+
+async def _on_main(scene: BoundaryScene, path: str) -> str:
+    return (await git(scene.git_ops.project_root, 'show', f'main:{path}')) + '\n'
+
+
+class TestRow18TheWorkLandedChanged:
+    async def test_n_verifies_once_more_then_submits_and_lands(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s'), 's.txt': 's\n'})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            verifies = scene.verify.count('N')
+
+            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert scene.verify.count('N') == verifies + 1
+            assert await _on_main(scene, 'f.py') == _text(l1='s', l10='n')
+            [settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'N']
+            assert settled['edges'] == [{'task_id': 'S', 'kind': 'lock', 'outcome': 'landed_changed'}]
+
+
+class TestRow22TheWorkBuiltOnWasCancelled:
+    async def test_n_replays_without_s_verifies_and_lands_and_s_keeps_its_commits(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            s_tip = await scene.tip('S')
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            verifies = scene.verify.count('N')
+
+            scene.end('S')
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert scene.verify.count('N') == verifies + 1
+            assert await _on_main(scene, 'f.py') == _text(l10='n')
+            assert not is_ancestor(scene.git_ops.project_root, s_tip, await scene.main())
+            assert await scene.tip('S') == s_tip
+
+
+class TestRow42OneCancelledOneQueued:
+    async def test_n_restacks_onto_main_and_s2_waits_and_lands_after_s2(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py', 'g.py')
+            await scene.launch.queue('S1', ('f.py',), {'f.py': _text(l1='s1')})
+            s1_tip = await scene.tip('S1')
+            s2_request = await scene.queue_in_lane('S2', {'g.py': _text(l1='s2')}, files=('g.py',))
+            scene.agents.work['N'] = {'f.py': _text(l1='s1', l10='n'), 'g.py': _text(l1='s2', l10='n')}
+            n_slot = scene.start(pending('N', 'f.py', 'g.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            verifies = scene.verify.count('N')
+
+            scene.end('S1')
+            await scene.until(lambda: scene.verify.count('N') > verifies, label='N re-stacks and verifies', slot=n_slot)
+            await scene.until(
+                lambda: _attempt_state(scene, 'N') is AttemptState.SEALED, label='N waits again', slot=n_slot,
+            )
+            assert _requests_of(scene, 'N') == []
+            await scene.land(s2_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert await _on_main(scene, 'f.py') == _text(l10='n')
+            assert await _on_main(scene, 'g.py') == _text(l1='s2', l10='n')
+            assert not is_ancestor(scene.git_ops.project_root, s1_tip, await scene.main())
+            assert min(_row_ids(scene, EventType.merge_finalized, 'S2')) < min(_row_ids(scene, EventType.merge_queued, 'N'))
+
+
+class TestRow23ADependencyDropsOut:
+    async def test_n_returns_to_pending_uncounted_with_its_branch_and_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await scene.launch.queue('P', ('p.py',), {'p.py': 'p\n'})
+            scene.agents.work['N'] = {'n.py': 'n\n'}
+            n_task = pending('N', 'n.py')
+            n_task['dependencies'] = ['P']
+            n_slot = scene.start(n_task)
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            n_tip = await scene.tip('N')
+            record = await ledger_of(scene.git_ops).read('task/N')
+
+            scene.end('P')
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.REQUEUED, report
+            assert report.counts_against_requeue_cap is False
+            assert report.requeue_cause.value == 'queued_work_returned'
+            pending_writes = [w for w in scene.launch.status_writes if w.task_id == 'N' and w.status == 'pending']
+            assert pending_writes and all(write.held for write in pending_writes)
+            assert not scene.scheduler.lock_table.is_held('N')
+            assert scene.scheduler.requeue_history('N')[-1].lane is RequeueLane.NON_COUNTING
+            assert scene.store.fetch_events_by_type(EventType.zero_progress_requeue) == []
+            [returned] = [row['data'] for row in scene.events(EventType.early_start_returned) if row['task_id'] == 'N']
+            assert returned['dependency'] == 'P'
+            assert await scene.tip('N') == n_tip
+            assert await ledger_of(scene.git_ops).read('task/N') == record
+
+
+@pytest.mark.mocks_dry_run_unblock
+class TestABlockedSettle:
+    async def test_a_declined_conflict_blocks_n_naming_the_paths_and_leaves_its_branch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            n_tip = await scene.tip('N')
+            record = await ledger_of(scene.git_ops).read('task/N')
+
+            await scene.land_changed('S', {'f.py': _text(l1='s', l10='x')}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
+            filed = [esc for esc in scene.escalations.get_by_task('N') if 'f.py' in f'{esc.summary} {esc.detail}']
+            assert filed, scene.escalations.get_by_task('N')
+            assert await scene.tip('N') == n_tip
+            assert await ledger_of(scene.git_ops).read('task/N') == record
+            assert _requests_of(scene, 'N') == []

@@ -498,6 +498,29 @@ class BoundaryScene:
         self.lane_verifier.held[request.task_id].set()
         return await self.lane.outcome(request)
 
+    async def land_changed(self, task_id: str, writes: Mapping[str, str], request: asyncio.Future) -> str:
+        """Land *task_id*'s work changed, by hand, on a moved main, as the lane re-applies it; answer its *request*.
+
+        Main takes an unrelated commit, then one writing *writes*; the
+        merge_finalized row names that commit, as the lane writes it.  Only
+        before anything has landed through the lane, whose landings leave the
+        main checkout's working tree behind.
+        """
+        root = self.git_ops.project_root
+        await commit_files(root, {f'before-{task_id.lower()}.txt': 'main moves\n'}, f'main moves before {task_id}')
+        merge_sha = await commit_files(root, dict(writes), f'land task/{task_id} changed')
+        self.store.emit(EventType.merge_finalized, task_id=task_id, data={
+            'request_id': f'req-{task_id}', 'branch': f'task/{task_id}', 'state': 'done', 'merge_sha': merge_sha,
+        })
+        await self.launch.answer(request, ok=True)
+        return merge_sha
+
+    def end(self, task_id: str) -> None:
+        """*task_id*'s attempt ends without landing (it was cancelled)."""
+        attempt = self.register.current(task_id)
+        assert attempt is not None, task_id
+        self.register.end(attempt)
+
     def start(self, task: dict) -> asyncio.Task[TaskReport | None]:
         """Claim *task* and run its slot to its end in the background."""
 
@@ -546,6 +569,9 @@ async def boundary_scene(
 ) -> AsyncIterator[BoundaryScene]:
     """The boundary scene (module docstring), its lane running for the body of the block."""
     launch = await build_launch_rig(tmp_path, monkeypatch, settle_poll_secs=settle_poll_secs)
+    # As this repo's own root .gitignore does: what a workflow leaves under
+    # <worktree>/.task is never committed (GitOps.commit relies on it).
+    await commit_files(launch.git_ops.project_root, {'.gitignore': '.task/\n'}, 'ignore .task/')
     agents = ScriptedAgents()
     verify = ScriptedTaskVerify()
     monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', agents)
