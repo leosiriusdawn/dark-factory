@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import sqlite3
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _batch_state_scene import (
+    HoldingTreeVerifier,
     Running,
     batch_rows,
     chain_items,
@@ -25,9 +28,11 @@ from _batch_state_scene import (
     first_verdict,
     observation_ids,
     task_request,
+    tree_tips,
 )
 from _merge_intake_fixtures import INTAKE_GIT
 from _merge_lane_fakes import (
+    RecordingEscalations,
     RestartScene,
     ScanAnswer,
     TreeAnswer,
@@ -36,9 +41,11 @@ from _merge_lane_fakes import (
     TreeScanRunner,
     TreeVerdict,
     healthy_verify_clock,
+    make_lane,
     no_tree,
     passes,
     pinned_batch_size,
+    running_lane,
     times_out,
 )
 from _scan_scene import (
@@ -46,6 +53,7 @@ from _scan_scene import (
     answers_by_tree,
     fails_where,
     holding,
+    holding_all,
     observations,
     red_of,
     red_result,
@@ -55,15 +63,19 @@ from _scan_scene import (
     stacked,
 )
 from shared.merge_evidence import Check, CheckKind
+from shared.task_metadata import RetryLedger
 
-from orchestrator.event_store import EventType
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeRequest
-from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem
+from orchestrator.merge_lane.batch_state import ESCALATION_TASK_ID
+from orchestrator.merge_lane.culprit_scan import CheckStatus, FailureEvidence, TreeProblem, TreeRun
+from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import DiskGuardOutcome, MergeBlockCategory
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 from orchestrator.verify_runner import UNSCOPED_TYPECHECK_FAILED_CATEGORY
+from orchestrator.workflow import evaluate_merge_thrash
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -747,3 +759,276 @@ class TestRow47:
         assert {name: kind for name, kind in _landed_kinds(scene, reqs).items() if name in ('C1', 'C2')} == {
             'C1': 'new', 'C2': 'new',
         }
+
+
+_FILES_OF_S_AND_L = frozenset({'S.txt', 'L.txt'})
+
+
+class TestRow31:
+    """Row 31: a link whose reservation expired, picked before the verdict and named culprit, is decided by its own verify."""
+
+    async def test_the_scan_does_not_resolve_a_link_its_own_verify_holds(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=2)
+        deep = scene.config.merge_deep.model_copy(update={'chain_reservation_timeout_secs': 60.0})
+        scene = dataclasses.replace(scene, config=scene.config.model_copy(update={'merge_deep': deep}))
+        reqs = await _requests(scene, 'S', 'L')
+        ids = _ids(reqs)
+        batch_entered, release_batch = asyncio.Event(), asyncio.Event()
+        laptop = TreeKeyedRemote(
+            'laptop', scene.config.project_root, verdict=red_of(T, where=holding_all('S', 'L')),
+            hold=holding_all('S', 'L'), release=release_batch, entered=batch_entered,
+        )
+        own = HoldingTreeVerifier(_green, hold=lambda files: files & _FILES_OF_S_AND_L == {'L.txt'})
+        runner = TreeScanRunner(
+            answers_by_tree({'tip': _says({_T: FAIL}), 'L': _says({_T: FAIL})}, ids), repo=scene.config.project_root,
+        )
+        async with scanning(
+            scene, own, runner, speculation_depth=2, remote_runners=[laptop], merge_evidence=scan_on(2),
+        ) as run:
+            run.put(*reqs.values())
+            await run.run.reaches(batch_entered, label="the batch's verify held", unresolved=reqs.values())
+            await run.run.until(
+                lambda: run.lane.snapshot()['chain_reservations'] == [], label='the reservation expired',
+                unresolved=reqs.values(),
+            )
+            await run.run.reaches(own.entered, label="L's own verify held", unresolved=reqs.values())
+            release_batch.set()
+            await run.run.until(lambda: len(scan_rows(scene)) == 1, label='the scan applied', unresolved=[reqs['L']])
+            own.release.set()
+            outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
+            pending_after = dict(run.lane.batch_state.pending_convictions())
+
+        (scan,) = scan_rows(scene)
+        assert scan['verdict']['members'][ids['L']] == 'culprit'
+        assert {name: out.status for name, out in outcomes.items()} == {'S': 'done', 'L': 'done'}
+        for change in ('blocked', 'convicted'):
+            assert ids['L'] not in {row['request_id'] for row in batch_rows(scene, change)}, change
+        assert ids['L'] not in pending_after
+        assert _landed_kinds(scene, reqs)['L'] == 'new'
+
+
+_GREEN_FIVE = ('S', 'B1', 'B2', 'B3', 'B4')
+
+
+class TestRow35:
+    """Row 35: a green batch of 5 whose landing walk stops after 2 clears the other 3, and they land as cleared."""
+
+    async def test_the_three_unlanded_are_cleared_at_the_tips_the_batch_merged(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=5, advance_fails_at=3)
+        reqs = await _requests(scene, *_GREEN_FIVE)
+        async with scanning(scene, TreeKeyedVerifier(_green), None, merge_evidence=pinned_batch_size(5)) as run:
+            run.put(*reqs.values())
+            statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == dict.fromkeys(_GREEN_FIVE, 'done')
+        assert chain_items(scene, 'S')[0] == 5
+        tips = tree_tips(scene, 'S')
+        unlanded = ('B2', 'B3', 'B4')
+        assert [(row['request_id'], row['tip']) for row in batch_rows(scene, 'cleared')] == [
+            (reqs[name].request_id, tips[reqs[name].request_id]) for name in unlanded
+        ]
+        assert _landed_kinds(scene, reqs) == {
+            'S': 'new', 'B1': 'new', **dict.fromkeys(unlanded, 'cleared'),
+        }
+
+
+class CheckpointReadFailsOnceStore(EventStore):
+    """An events db whose first read of the newest batch-state checkpoint raises, as a locked or corrupt db does."""
+
+    def __init__(self, db_path: Path, run_id: str) -> None:
+        super().__init__(db_path, run_id)
+        self.failed_reads = 0
+
+    def fetch_newest(self, event_type: EventType) -> dict | None:
+        if event_type is EventType.merge_batch_state_checkpoint and self.failed_reads == 0:
+            self.failed_reads += 1
+            raise sqlite3.OperationalError('database disk image is malformed')
+        return super().fetch_newest(event_type)
+
+
+def _rebuilds(scene: RestartScene) -> list[dict[str, Any]]:
+    rows = scene.events('reader').fetch_events_after([EventType.merge_batch_state_rebuild], 0, 1000)
+    return [row['data'] for row in rows]
+
+
+class TestRow41:
+    """Row 41, the read that raises: the state starts empty, one L1 is filed, and the next start rebuilds."""
+
+    async def test_a_rebuild_whose_read_raises_starts_empty_and_batching_continues(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path)
+        store = CheckpointReadFailsOnceStore(scene.events_db, 'first')
+        escalations = RecordingEscalations()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        lane = make_lane(
+            scene.git_ops, queue, event_store=store, merge_store=MergeQueueStore(scene.journal),
+            merge_evidence=scene.config.merge_evidence, escalation_queue=escalations,
+            verifier=TreeKeyedVerifier(_green),
+        )
+        request = await task_request(scene, 'X')
+        async with running_lane(lane) as run:
+            await run.until(lambda: lane.snapshot()['evidence']['rebuilt_ok'] is not None, label='the rebuild ran')
+            evidence = lane.snapshot()['evidence']
+            state = (dict(lane.batch_state.pending_convictions()), lane.batch_state.open_scans())
+            queue.put_nowait(request)
+            status = (await run.outcome(request)).status
+
+        assert store.failed_reads == 1
+        assert evidence['rebuilt_ok'] is False
+        assert state == ({}, ())
+        assert status == 'done'
+        (failed,) = _rebuilds(scene)
+        assert (failed['ok'], failed['reason']) == (False, 'read_failed')
+        assert len([e for e in escalations.filed if e.level == 1 and e.task_id == ESCALATION_TASK_ID]) == 1
+
+        restarted, _queue, _recovered = await scene.restarted(run_id='second', verifier=TreeKeyedVerifier(_green))
+        async with running_lane(restarted) as run:
+            await run.until(lambda: restarted.snapshot()['evidence']['rebuilt_ok'] is not None, label='rebuilt again')
+
+        (_failed, again) = _rebuilds(scene)
+        assert (again['ok'], again['reason']) == (True, None)
+        assert again['checkpoint_age_secs'] is not None
+
+
+class EvidenceOfTheCheckRunner(TreeScanRunner):
+    """A ``TreeScanRunner`` whose failing tree's evidence names the failing check and not the tree,
+    as a real tree's test output names the test and not the request."""
+
+    async def run(self, scan: Any, *, tree_budget_secs: float, concurrency: int) -> tuple[TreeRun, ...]:
+        runs = await super().run(scan, tree_budget_secs=tree_budget_secs, concurrency=concurrency)
+        return tuple(_without_the_tree(run) for run in runs)
+
+
+def _without_the_tree(run: TreeRun) -> TreeRun:
+    if run.failure is None:
+        return run
+    failure = FailureEvidence(
+        category=run.failure.category,
+        cause_hint=(run.failure.cause_hint or '').removeprefix(f'{run.tree}: '),
+        report=run.failure.report.removeprefix(f'{run.tree} '),
+    )
+    return dataclasses.replace(run, failure=failure)
+
+
+def _again(request: MergeRequest) -> MergeRequest:
+    """*request*'s branch submitted again by its task: a new request at the same tip."""
+    return dataclasses.replace(
+        request, request_id=f'mr-{uuid.uuid4().hex[:8]}', result=asyncio.get_running_loop().create_future(),
+    )
+
+
+class TestRow42:
+    """Row 42: three scans convicting one branch for the same test at the same tip count three on the thrash ladder."""
+
+    async def test_three_convictions_count_three(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=2)
+        partners = await _requests(scene, 'P1', 'P2', 'P3')
+        culprit = await task_request(scene, 'X')
+        runner = EvidenceOfTheCheckRunner(fails_where('X'), repo=scene.config.project_root)
+        convicted: list[MergeRequest] = []
+        outcomes = []
+        async with scanning(scene, TreeKeyedVerifier(_red('X')()), runner, merge_evidence=scan_on(2)) as run:
+            for partner in partners.values():
+                attempt = culprit if not convicted else _again(culprit)
+                convicted.append(attempt)
+                run.put(partner, attempt)
+                outcomes.append(await run.run.outcome(attempt))
+                assert (await run.run.outcome(partner)).status == 'done', partner.task_id
+
+        assert [out.status for out in outcomes] == ['blocked'] * 3
+        assert {row['request_id'] for row in batch_rows(scene, 'convicted')} == {r.request_id for r in convicted}
+        tips = {
+            member['tip'] for row in batch_rows(scene, 'scan_begun') for member in row['scan']['members']
+            if member['request_id'] in {r.request_id for r in convicted}
+        }
+        assert len(tips) == 1
+        ledger, previous = RetryLedger(), None
+        for out in outcomes:
+            signature = RetryLedger.compute_merge_outcome_signature(
+                out.failure_category, out.failure_cause_hint, out.reason,
+            )
+            verdict = evaluate_merge_thrash(ledger, previous, signature, threshold=4)
+            assert not verdict.escalate
+            ledger, previous = verdict.ledger, signature
+        assert ledger.consecutive_merge_thrash == 3
+
+
+class TestRow45:
+    """Row 45: with chain_cap 0 every waiting request is dispatched alone, and each verdict writes its observation row."""
+
+    async def test_the_kill_switch_sends_every_request_alone(self, tmp_path: Path) -> None:
+        names = ('S', 'B1', 'B2')
+        scene = deep_scene(tmp_path, chain_cap=0)
+        reqs = await _requests(scene, *names)
+        verifier = HoldingTreeVerifier(_green, hold=lambda files: files == {'S.txt'})
+        async with scanning(scene, verifier, None) as run:
+            run.put(*reqs.values())
+            await run.run.reaches(verifier.entered, label="S's verify held", unresolved=reqs.values())
+            await run.run.until(
+                lambda: {entry['task_id'] for entry in run.lane.snapshot()['entries']} >= set(names),
+                label='every request waiting', unresolved=reqs.values(),
+            )
+            verifier.release.set()
+            statuses = {name: (await run.run.outcome(request)).status for name, request in reqs.items()}
+
+        assert statuses == dict.fromkeys(names, 'done')
+        for name in names:
+            assert chain_items(scene, name) == [1], name
+            assert len(observations(scene, name)) == 1, name
+
+
+_AWAITING_DISPATCH = ('awaiting_verify', 'awaiting_host')
+
+
+def _state_of(run: Running, task_id: str) -> str | None:
+    return next((entry['state'] for entry in run.lane.snapshot()['entries'] if entry['task_id'] == task_id), None)
+
+
+class TestRow49:
+    """Row 49: a conviction pending while the merger waits for a permit is not batched.
+
+    During the scan X verifies alone on the only host, and Y, arriving after
+    X's batch was built, is taken as X's look-ahead: it holds the only
+    speculation permit waiting for that host, so the merger's next look-ahead
+    waits for a permit. The scan ends there: the conviction is
+    pending until the permit frees, and the culprit is never verified.
+    """
+
+    async def test_a_pending_conviction_is_applied_once_the_permit_frees(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path)
+        reqs = await _requests(scene, *_BATCH)
+        ahead = await _requests(scene, 'X', 'Y')
+        runner = TreeScanRunner(
+            answers_by_tree({'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL})}, _ids(reqs)),
+            repo=scene.config.project_root,
+        )
+        runner.hold = asyncio.Event()
+        verifier = HoldingTreeVerifier(_red('B2')(), hold=holding('X'))
+        culprit = reqs['B2'].request_id
+        async with scanning(scene, verifier, runner) as run:
+            run.put(*reqs.values())
+            await run.run.reaches(runner.entered, label='the scan under way', unresolved=reqs.values())
+            run.put(ahead['X'])
+            await run.run.reaches(verifier.entered, label="X's verify holds the only host", unresolved=ahead.values())
+            run.put(ahead['Y'])
+            await run.run.until(
+                lambda: _state_of(run, 'Y') in _AWAITING_DISPATCH, label='Y holds the permit, waiting for the host',
+                unresolved=ahead.values(),
+            )
+            runner.hold.set()
+            await run.run.until(
+                lambda: culprit in run.lane.batch_state.pending_convictions(),
+                label='the conviction pending', unresolved=[reqs['B2']],
+            )
+            trees_while_pending = len(verifier.calls)
+            verifier.release.set()
+            outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
+            ahead_statuses = {name: (await run.run.outcome(request)).status for name, request in ahead.items()}
+
+        assert trees_while_pending == 1
+        assert {name: out.status for name, out in outcomes.items()} == {
+            'S': 'done', 'B1': 'done', 'B2': 'blocked', 'B3': 'done',
+        }
+        assert ahead_statuses == {'X': 'done', 'Y': 'done'}
+        assert outcomes['B2'].block_category is MergeBlockCategory.POST_MERGE_VERIFY
+        assert chain_items(scene, 'B2') == []
+        assert not any('B2.txt' in files for _owner, files, _seen in verifier.calls[1:])
