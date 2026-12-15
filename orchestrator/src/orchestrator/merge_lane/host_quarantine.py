@@ -47,16 +47,11 @@ from orchestrator.merge_lane.types import (
 from orchestrator.remote_gate import GateIdentityPair
 from orchestrator.verify_host_power import BatteryPolicy, HostPowerGate
 from orchestrator.verify_hosts import build_remote_runners
-from orchestrator.verify_runner import HostAllocator, RunnerUnavailable
+from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, SshHealthProbe
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
 _Allocator = TypeVar('_Allocator', bound=HostAllocator)
-
-
-def _ssh_targets_by_runner(config: OrchestratorConfig) -> Mapping[str, str]:
-    """``{runner name: ssh_host}`` of *config*'s enabled verify runners."""
-    return {r.name: r.ssh_host for r in config.enabled_verify_runners}
 
 
 class HostQuarantine:
@@ -142,9 +137,6 @@ class HostQuarantine:
         # defaults keep bare-worker tests green).
         self._unreachable_escalate_after_n: int = 3
         self._unreachable_escalate_after_secs: float = 600.0
-        # {runner name: configured ssh_host}, the target the unreachability
-        # alarm names (task 5290); set alongside the knobs above.
-        self._runner_ssh_targets: Mapping[str, str] = {}
         # Task 9050: the battery admission gate, set by adopt_config; None
         # reads no battery, so bare-worker tests keep today's behaviour.
         self._power_gate: HostPowerGate | None = None
@@ -203,7 +195,7 @@ class HostQuarantine:
         return build_remote_runners(config, cwd, deployed_sha=self._deployed_sha)
 
     def adopt_config(self, config: OrchestratorConfig) -> None:
-        """Adopt *config*'s alarm thresholds, the ssh targets the alarm names, and the battery gate.
+        """Adopt *config*'s alarm thresholds and the battery gate.
 
         The worker calls it when it builds its allocator, so operator config
         drives production while the ``__init__`` defaults keep bare-worker
@@ -213,7 +205,6 @@ class HostQuarantine:
         self._unreachable_escalate_after_secs = (
             config.verify_host_unreachable_escalate_after_secs
         )
-        self._runner_ssh_targets = _ssh_targets_by_runner(config)
         self._power_gate = HostPowerGate(BatteryPolicy.of(config.verify_host_battery))
 
     # ── reads ────────────────────────────────────────────────────────────
@@ -230,6 +221,11 @@ class HostQuarantine:
         """
         allocator = self._allocator()
         return allocator if isinstance(allocator, HostAllocator) else None
+
+    def _health_probe(self, host: str) -> SshHealthProbe | None:
+        """The health probe of the RemoteRunner the live allocator holds for *host*, else None."""
+        allocator = self._host_allocator()
+        return allocator.health_probe(host) if allocator is not None else None
 
     def is_quarantined(self, name: str) -> bool:
         """Whether *name* is out of the verify pool, for any reason."""
@@ -439,7 +435,7 @@ class HostQuarantine:
             entry.reason,
             streak=entry.streak,
             duration_s=duration_s,
-            ssh_target=self._runner_ssh_targets.get(host),
+            probe=self._health_probe(host),
             event_store=self._event_store(),
         )
 
@@ -1050,9 +1046,10 @@ class HostQuarantine:
         for name in allocator.host_names:
             runner = allocator.remote_runner(name)
             if runner is not None and self._is_admitted(allocator, name):
+                probe = allocator.health_probe(name)
                 self._gate_reaper_watch.observe(
                     name, await runner.reap_idle_gates(),
-                    launched_at=now, ssh_target=self._runner_ssh_targets.get(name),
+                    launched_at=now, ssh_target=probe.ssh_target if probe is not None else None,
                 )
 
 
