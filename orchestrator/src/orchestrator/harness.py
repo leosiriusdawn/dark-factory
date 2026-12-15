@@ -9813,6 +9813,14 @@ class Harness:
         dispatch. The questions live in orchestrator/queued_work_later_start.py.
         """
         task_id = assignment.task_id
+        # A ruling still to execute (a restart resolution's or a human's)
+        # already discards the record, plan and session: the gate below
+        # executes or refuses it, so there is nothing left to ask. Not
+        # carries_recut_ruling: key presence stays true after any re-cut.
+        if recut_ruling.read_recut_ruling(assignment.task).state in (
+            recut_ruling.RecutState.PENDING, recut_ruling.RecutState.MALFORMED,
+        ):
+            return None
         metadata = coerce_task_metadata(assignment.task.get('metadata'))
         verdict = await queued_work_later_start.ask_later_start(
             task_id, marked=has_early_start_mark(metadata), git_ops=self.git_ops, run=_run,
@@ -10661,6 +10669,18 @@ class Harness:
             assert current is not None, '_run_slot must be scheduled as a Task'
             self._workflow_slot_tasks[assignment.task_id] = current
 
+            # ── A later start of a task with a ledger record (task 12591) ────
+            # Asked before the re-cut gate, so an automatic re-cut executes
+            # there in this dispatch. See orchestrator/queued_work_later_start.py.
+            # Bound to ``report`` so the finally records the requeue and
+            # arms the requeue cooldown, as for every other REQUEUED report.
+            # Asked before the recovery pops below, so a requeue leaves the
+            # recovered plan and session for the next dispatch.
+            later_start = await self._ask_later_start(assignment)
+            if later_start is not None:
+                report = later_start
+                return report
+
             recovered_plan = self._recovered_plans.pop(assignment.task_id, None)
             recovered_session = self._recovered_sessions.pop(assignment.task_id, None)
             recovered_config_dir = self._recovered_session_config_dirs.pop(
@@ -10668,16 +10688,6 @@ class Harness:
             )
             # Drop any preserved-worktree marker once the slot picks the task up.
             self._preserved_worktrees.discard(assignment.task_id)
-
-            # ── A later start of a task with a ledger record (task 12591) ────
-            # Asked before the re-cut gate, so an automatic re-cut executes
-            # there in this dispatch. See orchestrator/queued_work_later_start.py.
-            # Bound to ``report`` so the finally records the requeue and
-            # arms the requeue cooldown, as for every other REQUEUED report.
-            later_start = await self._ask_later_start(assignment)
-            if later_start is not None:
-                report = later_start
-                return report
 
             # ── Re-cut ruling gate (task 3154) ───────────────────────────────
             # Runs before the session-resume guard so a pre-ruling plan or

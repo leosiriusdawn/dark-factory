@@ -238,6 +238,34 @@ class TestRow36ADependencyThatWillNeverLand:
         assert again is not None and again.task_id == 'D'
 
 
+class TestARulingStillToExecute:
+    @pytest.mark.defect('review:12591:35b819ed78d0')
+    async def test_a_pending_ruling_is_executed_and_not_requeued_by_an_unknown_landing(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig, d_tip, p_tip = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
+        rig.queued['P'] = _cancelled('P', 'p.py')
+        ruling = {'ruling_id': 'operator-restart-recut-1', 'ruled_at': '2026-12-15T00:00:00+00:00'}
+        task = _interrupted('D', 'd.py', on=('P',), **{RECUT_RULING_KEY: ruling})
+        assignment = await rig.claim(task)
+        assert assignment is not None and assignment.task_id == 'D'
+
+        with pytest.MonkeyPatch.context() as faults:
+            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+            run = await rig.run_slot(assignment)
+
+        assert run.report is None or run.report.outcome != WorkflowOutcome.REQUEUED
+        view = _seen(run.agent.view)
+        written = rig.mcp.metadata_written('D')
+        assert not any(RECUT_RULING_KEY in w for w in written), 'the human ruling was overwritten'
+        [executed] = [w for w in written if RECUT_EXECUTED_KEY in w]
+        assert executed[RECUT_EXECUTED_KEY]['ruling_id'] == ruling['ruling_id']
+        parked = executed[RECUT_EXECUTED_KEY]['parked_branch']
+        assert parked and await rig.git_ops.is_ancestor(d_tip, await rev_parse(rig.repo, parked))
+        assert await rig.git_ops.is_ancestor(await rig.main(), view.head)
+        assert not await rig.git_ops.is_ancestor(p_tip, view.head)
+
+
 class TestALockEdgeIsNeverAsked:
     async def test_a_holder_cancelled_since_does_not_recut_the_task(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

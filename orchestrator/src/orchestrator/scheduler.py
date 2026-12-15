@@ -9738,7 +9738,8 @@ class Scheduler:
         (:meth:`record_requeue`) breaks the row; the starts between these
         requeues do not.
         Callers: this file's widening refused only by sealed attempts
-        (:meth:`handle_blast_radius_expansion`), T5's abandon and T6's return.
+        (:meth:`handle_blast_radius_expansion`), T5's abandon, T6's return
+        and T7's later start (``harness.py::Harness._ask_later_start``).
         """
         self._storm_escapes.note(task_id, self.config.early_start.requeue_streak_alert)
 
