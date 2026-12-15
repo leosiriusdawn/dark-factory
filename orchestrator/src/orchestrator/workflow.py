@@ -5173,14 +5173,17 @@ class TaskWorkflow:
         return True
 
     async def _run_settle(self, entry: SettleEntry) -> WorkflowOutcome | None:
-        """Settle the task at merge entry (PRD 5.6); None once its own commits are on main and the merge phase goes on."""
+        """Settle the task at merge entry (PRD 5.6); None once its own commits are on main and the merge phase goes on.
+
+        A settle block exits the slot, so it uses the non-merge-phase status write.
+        """
         assert self.worktree is not None
         scheduler = self.scheduler
         if self.event_store is None or not isinstance(scheduler, SettleScheduler):
             return await self._mark_blocked(
                 'The settle at merge entry stopped: this workflow has no event store or no attempt register '
                 'to tell where the work this task is built on is',
-                merge_phase=True,
+                dry_run_spawn=DryRunSpawn.NEVER,
             )
         if self._settle is None:
             self._settle = QueuedWorkSettle(
@@ -5218,7 +5221,7 @@ class TaskWorkflow:
                 api_error_status=None, requeue_cause=verdict.cause, counts_against_requeue_cap=False,
             )
         if isinstance(verdict, Blocked):
-            return await self._mark_blocked(verdict.reason, detail=verdict.reason, merge_phase=True)
+            return await self._mark_blocked(verdict.reason, detail=verdict.reason, dry_run_spawn=DryRunSpawn.NEVER)
         if isinstance(verdict, VerifyRed):
             # After the replay the record is gone, so the next merge entry
             # reads no settle; its first submission is still the settle's.
@@ -5226,7 +5229,7 @@ class TaskWorkflow:
                 self._settle_submission_owed = True
             await self._leave_pre_enqueue_window()
             raise SettleVerifyRed(verdict)
-        return await self._mark_blocked(f'The settle at merge entry ended {verdict!r}', merge_phase=True)
+        return await self._mark_blocked(f'The settle at merge entry ended {verdict!r}', dry_run_spawn=DryRunSpawn.NEVER)
 
     async def _settle_wait(self, change: Awaitable[int], timeout: float) -> bool:
         """The settle's wait port: the register's change or *timeout*, ended early by a soft cancel."""
