@@ -10,12 +10,15 @@ makes a scanned tree fail a check (the test by default), all keyed on the
 names' files. ``red_of`` makes a tree red with several readable failing ids,
 or red in the global test command (``global_unit``), wherever a ``holding`` or
 ``holding_all`` test selects it. ``answers_by_tree`` answers each scanned tree
-from a table keyed by control tree name or member task name.
+from a table keyed by control tree name or member task name. ``stacked``
+runs a batch built on an unlanded head whose own verify is held on a remote.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Mapping
+import dataclasses
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 from _batch_state_scene import Running, running
@@ -23,6 +26,7 @@ from _merge_lane_fakes import (
     RestartScene,
     ScanAnswer,
     TreeAnswer,
+    TreeKeyedRemote,
     TreeKeyedVerifier,
     TreeScanRunner,
     TreeTest,
@@ -34,6 +38,7 @@ from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeRun
 from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
@@ -49,6 +54,7 @@ from orchestrator.verify_evidence import (
 )
 
 __all__ = [
+    'Stacked',
     'T',
     'absent_on_root',
     'answers_by_tree',
@@ -66,6 +72,7 @@ __all__ = [
     'scan_runner',
     'scanning',
     'seed_scanned_trees',
+    'stacked',
 ]
 
 #: The failing test of every scene here.
@@ -188,6 +195,50 @@ async def scanning(
         **lane_kwargs,
     ) as run:
         yield run
+
+
+@dataclasses.dataclass(frozen=True)
+class Stacked:
+    """A running ``stacked`` lane, and the event that releases its head's held verify."""
+
+    run: Running
+    release_head: asyncio.Event
+
+
+def _files(requests: Sequence[MergeRequest]) -> frozenset[str]:
+    return frozenset(f'{request.task_id}.txt' for request in requests)
+
+
+@contextlib.asynccontextmanager
+async def stacked(
+    scene: RestartScene, head: Sequence[MergeRequest], batch: Sequence[MergeRequest],
+    verifier: TreeKeyedVerifier, runner: TreeScanRunner | None, *, head_verdict: TreeVerdict, **lane_kwargs: Any,
+) -> AsyncIterator[Stacked]:
+    """A scanning lane over *scene* where *batch* is built on the unlanded *head*, yielded once *batch* has verified.
+
+    The head verifies with *head_verdict* on the remote ``ahead-host``, held
+    until ``release_head`` is set; the batch, chained on it (speculation depth
+    2, ``scan_on(len(batch))`` unless *lane_kwargs* name ``merge_evidence``),
+    verifies on the local host with *verifier*.
+    """
+    head_files, batch_files = _files(head), _files(batch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    remote = TreeKeyedRemote(
+        'ahead-host', scene.config.project_root, verdict=head_verdict,
+        hold=lambda files: head_files <= files and not files & batch_files, release=release, entered=entered,
+    )
+    settings = lane_kwargs.pop('merge_evidence', scan_on(len(batch)))
+    waiting = (*head, *batch)
+    async with scanning(
+        scene, verifier, runner, merge_evidence=settings, speculation_depth=2, remote_runners=[remote], **lane_kwargs,
+    ) as run:
+        run.put(*waiting)
+        await run.run.reaches(entered, label="the head's verify held on the remote", unresolved=waiting)
+        await run.run.until(
+            lambda: any(batch_files <= files for _owner, files, _seen in verifier.calls),
+            label='the stacked batch verified locally', unresolved=waiting,
+        )
+        yield Stacked(run, release)
 
 
 def scan_rows(scene: RestartScene) -> list[dict[str, Any]]:

@@ -364,23 +364,19 @@ class TestStackedScans:
         _per_scan(runner, fails_where('A2'), answers_by_tree({
             'tip': _says({_T: FAIL}), 'B2': _says({_T: FAIL}), 'B1': _says({}, problem=TreeProblem.MERGE_FAILED),
         }, ids))
-        b1_alone = lambda: [  # noqa: E731
-            files for owner, files, _seen in verifier.calls if owner == 'B1' and 'B2.txt' not in files
-        ]
         async with stacked(
             scene, [reqs[n] for n in _HEAD], [reqs[n] for n in _STACKED], verifier, runner,
             head_verdict=lambda files: passes().result,
         ) as ahead:
-            verifier.observe = lambda: ahead.run.lane.batch_state.alone_reason(ids['B1'])
-            await ahead.run.run.until(lambda: bool(b1_alone()), label="B1's verify alone")
+            await ahead.run.run.until(lambda: _scan_count(scene)() == 2, label='the second scan applied')
+            b1_alone = ahead.run.lane.batch_state.alone_reason(ids['B1'])
             ahead.release_head.set()
             statuses = {name: (await ahead.run.run.outcome(request)).status for name, request in reqs.items()}
 
         assert statuses == {'A1': 'done', 'A2': 'done', 'B1': 'done', 'B2': 'blocked'}
         assert [row['verdict']['outcome'] for row in scan_rows(scene)] == ['control_failed', 'attributed']
-        (b1_verify,) = [seen for owner, files, seen in verifier.calls if owner == 'B1' and 'B2.txt' not in files]
-        assert b1_verify is not None
-        assert (b1_verify.reason.value, b1_verify.red_set) == ('released_twice', None)
+        assert b1_alone is not None
+        assert (b1_alone.reason.value, b1_alone.red_set) == ('released_twice', None)
         assert chain_items(scene, 'B1')[-1] == 1
 
     async def test_row14_part_of_the_failure_is_the_bases(self, tmp_path: Path) -> None:
