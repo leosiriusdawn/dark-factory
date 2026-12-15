@@ -101,6 +101,7 @@ from orchestrator.merge_lane.reverify_gate_decision import GateClearance
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     DiskGuardOutcome,
+    InflightEntry,
     InflightVerifyResult,
     LaneTimingBudgets,
     MergeOutcome,
@@ -958,6 +959,24 @@ async def verifies() -> AsyncIterator[VerifyTasks]:
     made = VerifyTasks()
     yield made
     await made.close()
+
+
+def inflight_entry(item: SpeculativeItem, *, verify_task: VerifyTask | None) -> InflightEntry:
+    """An in-flight entry for *item*, holding no lease or merge worktree.
+
+    verify_task=verifies.pending() → a verify that never completes, so the
+        entry is frozen and its verify is alive; the ``verifies`` fixture
+        cancels it at teardown.
+    verify_task=None → a passthrough entry, excluded from the frozen prefix by
+        §5.3 definition.
+    """
+    return InflightEntry(
+        item=item,
+        lease=None,
+        verify_task=verify_task,
+        merge_wt=None,
+        was_speculative=False,
+    )
 
 
 class RecordingEscalations:

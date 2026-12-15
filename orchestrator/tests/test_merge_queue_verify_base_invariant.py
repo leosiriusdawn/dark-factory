@@ -45,7 +45,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import VerifyTask, VerifyTasks, lane_scene_config
+from _merge_lane_fakes import VerifyTasks, inflight_entry, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
 from test_merge_queue_two_layer_integration import _make_merged_item
 
@@ -188,21 +188,6 @@ def _mark_recovery(item: SpeculativeItem) -> SpeculativeItem:
     return dataclasses.replace(item, remerge_base=RemergeBase(None, RemergeReason.NO_TIP))
 
 
-def _make_inflight_entry(
-    item: SpeculativeItem,
-    *,
-    verify_task: VerifyTask | None,
-) -> InflightEntry:
-    """Build an InflightEntry for unit tests (``verifies.pending()`` → frozen)."""
-    return InflightEntry(
-        item=item,
-        lease=None,
-        verify_task=verify_task,
-        merge_wt=None,
-        was_speculative=False,
-    )
-
-
 def _install_frozen_head(
     worker: SpeculativeMergeWorker, config: OrchestratorConfig, git_repo: Path,
     verifies: VerifyTasks, *, task_id: str, base_sha: str, merge_commit: str,
@@ -219,7 +204,7 @@ def _install_frozen_head(
         config=config, git_repo=git_repo,
     )
     worker._register_item(
-        _make_inflight_entry(head_item, verify_task=verifies.pending()),
+        inflight_entry(head_item, verify_task=verifies.pending()),
         initial=ItemLifecycleState.FINALIZING,
     )
     return head_item
@@ -280,7 +265,7 @@ class TestVerifyBaseIsNotAnInvariant:
             't-drift', base_sha='deadbeef', merge_commit='c1',
             config=config, git_repo=git_repo,
         )
-        worker._inflight.append(_make_inflight_entry(item, verify_task=verifies.pending()))
+        worker._inflight.append(inflight_entry(item, verify_task=verifies.pending()))
         worker._intake.note_main_sha(main_sha)
 
         assert worker.two_layer_invariants(main_sha) == []
@@ -306,8 +291,8 @@ class TestVerifyBaseIsNotAnInvariant:
             config=config, git_repo=git_repo,
         )
         worker._inflight.extend([
-            _make_inflight_entry(item_0, verify_task=verifies.pending()),
-            _make_inflight_entry(item_1, verify_task=verifies.pending()),
+            inflight_entry(item_0, verify_task=verifies.pending()),
+            inflight_entry(item_1, verify_task=verifies.pending()),
         ])
 
         violations = worker.two_layer_invariants(main_sha)
@@ -348,7 +333,7 @@ class TestRemergeCarveOutAfterTheSplit:
             't-tail', base_sha='C1', merge_commit='C2', config=config, git_repo=git_repo,
         )
         worker._inflight.extend(
-            _make_inflight_entry(i, verify_task=verifies.pending()) for i in (head, middle, tail)
+            inflight_entry(i, verify_task=verifies.pending()) for i in (head, middle, tail)
         )
         return middle, tail
 
@@ -494,7 +479,7 @@ class TestDispatchRefreshesLastKnownMainSha:
             't-head', base_sha=new_main, merge_commit='c-head',
             config=config, git_repo=git_repo,
         )
-        worker._inflight.append(_make_inflight_entry(head_item, verify_task=verifies.pending()))
+        worker._inflight.append(inflight_entry(head_item, verify_task=verifies.pending()))
 
         assert worker.snapshot()['two_layer_invariants'] == [], (
             'a stale last_known_main_sha must not make a non-dead head a violation'
@@ -586,7 +571,7 @@ class TestNoOverCorrectionRegressionLock:
             config=config, git_repo=git_repo,
         )
         worker._inflight.extend(
-            _make_inflight_entry(i, verify_task=verifies.pending()) for i in (item_0, item_1, item_2)
+            inflight_entry(i, verify_task=verifies.pending()) for i in (item_0, item_1, item_2)
         )
         worker._intake.note_main_sha(real_main)
 
@@ -884,7 +869,7 @@ class TestReanchorDivergenceAtTheWorker:
         )
         worker._inflight.append(
             dataclasses.replace(
-                _make_inflight_entry(owner, verify_task=verifies.pending()),
+                inflight_entry(owner, verify_task=verifies.pending()),
                 status=InflightStatus.REQUEUED,
             ),
         )
