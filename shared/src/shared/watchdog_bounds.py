@@ -1,4 +1,4 @@
-"""Kill-bound vocabulary for ``shared/src/shared/cli_invoke.py::run_cli_subprocess``'s liveness watchdog.
+"""Kill-bound vocabulary for ``shared/src/shared/cli_invoke.py::run_cli_subprocess``'s liveness watchdog, and the invariant that its server-error startup extension never undercuts the startup grace.
 
 It is also the single home of the stderr wording a watchdog kill surfaces.
 """
@@ -8,7 +8,13 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 
-__all__ = ['KillRegime', 'WatchdogKill', 'render_kill_stderr', 'require_non_negative_bound']
+__all__ = [
+    'KillRegime',
+    'WatchdogKill',
+    'render_kill_stderr',
+    'require_non_negative_bound',
+    'require_startup_extension_covers_grace',
+]
 
 
 def require_non_negative_bound(label: str, value: float | None) -> None:
@@ -19,11 +25,24 @@ def require_non_negative_bound(label: str, value: float | None) -> None:
         )
 
 
+def require_startup_extension_covers_grace(
+    label: str, *, startup_grace_secs: float, server_error_startup_grace_secs: float | None
+) -> None:
+    """Raise ValueError unless the server-error extension is unset (None) or at least the startup grace."""
+    if server_error_startup_grace_secs is not None and server_error_startup_grace_secs < startup_grace_secs:
+        raise ValueError(
+            f'{label}: server_error_startup_grace_secs ({server_error_startup_grace_secs}) '
+            f'is below startup_grace_secs ({startup_grace_secs}); the server-error '
+            f'extension may only move a pre-turn-1 kill later'
+        )
+
+
 class KillRegime(enum.StrEnum):
     STARTUP_GRACE = 'startup_grace'
     WORKING_IDLE = 'working_idle'
     ABSOLUTE_CAP = 'absolute_cap'
     ROLE_CEILING = 'role_ceiling'
+    SERVER_ERROR_STARTUP_GRACE = 'server_error_startup_grace'
 
 
 @dataclass(frozen=True)
