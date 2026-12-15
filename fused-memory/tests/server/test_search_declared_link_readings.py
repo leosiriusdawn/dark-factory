@@ -1,4 +1,4 @@
-"""A reader sees a declared relation's live reading through the MCP tools (plans/fused-recall-relations-and-routes-prd.md C3, rows B9 and B13).
+"""A reader sees a declared relation's live reading through the MCP tools (plans/fused-recall-relations-and-routes-prd.md C3, rows B9, B10, B11 and B13).
 
 A real task store, a real ``MemoryService`` over the Mem0 notes double or a
 routed graph, a real ``WriteJournal`` where the journal row is read, and the
@@ -95,6 +95,65 @@ class TestB9ADeclaredFixReadsLive:
         assert '(declared fix: fix landed)' in rendered, rendered
         first_search, _ = await search_rows(journal)
         assert first_search['result_summary']['readings'] == {'fix not landed': 1}
+
+
+async def _write_note(server: FastMCP, content: str, **arguments: Any) -> str:
+    written = await _call(
+        server, 'add_memory', content=content, category='observations_and_summaries',
+        agent_id='claude-task-12467', **arguments,
+    )
+    assert 'error' not in written, written
+    [memory_id] = written['memory_ids']
+    return memory_id
+
+
+class TestB10ABlockerOnACancelledTask:
+    @pytest.mark.asyncio
+    async def test_reads_blocker_withdrawn_in_the_reply_and_the_briefing(
+        self, store: TaskFactsStore, mock_config, build_memory_service, journal,
+    ):
+        task_id = await store.add('Unpark the merge lane', status='cancelled')
+        server = _server(store, build_memory_service(mock_config, mem0=NotesStore(), write_journal=journal), journal)
+        memory_id = await _write_note(
+            server, 'The merge lane stays parked behind verify.',
+            entities=[{'id': int(task_id), 'relation': 'blocker'}],
+        )
+
+        reply = await _call(server, 'search', query='merge lane', stores=['mem0'])
+
+        assert _entry(reply, task_id)['links'] == [
+            {'result_id': memory_id, 'binding': 'structural', 'relation': 'blocker', 'reading': 'blocker withdrawn'},
+        ]
+        facts = reported_task_facts(reply)
+        assert facts is not None
+        rendered = render_live_task_status(facts, project_id=PROJECT, own_task_id=None)
+        assert '(declared blocker: blocker withdrawn)' in rendered, rendered
+
+
+class TestB11PerResultTies:
+    @pytest.mark.asyncio
+    async def test_a_declared_and_a_mentioned_result_each_keep_their_own_tie(
+        self, store: TaskFactsStore, mock_config, build_memory_service, journal,
+    ):
+        task_id = await store.add('Unpark the merge lane')
+        server = _server(store, build_memory_service(mock_config, mem0=NotesStore(), write_journal=journal), journal)
+        declared = await _write_note(
+            server, 'The merge lane stays parked behind verify.',
+            entities=[{'id': int(task_id), 'relation': 'fix'}],
+        )
+        mentioned = await _write_note(server, f'Task {task_id} is pending')
+
+        reply = await _call(server, 'search', query='merge lane', stores=['mem0'])
+
+        entry = _entry(reply, task_id)
+        assert entry['binding'] == 'structural'
+        assert entry['links'] == [
+            {'result_id': declared, 'binding': 'structural', 'relation': 'fix', 'reading': 'fix not landed'},
+            {'result_id': mentioned, 'binding': 'mentioned', 'relation': None, 'reading': None},
+        ]
+        assert [link['result_id'] for link in entry['links']] == [
+            result_id for result_id in entry['result_ids'] if result_id in {declared, mentioned}
+        ]
 
 
 async def _graph_search(store: TaskFactsStore, service: Any, backend: Any) -> dict[str, Any]:
