@@ -162,3 +162,14 @@ def test_an_existing_path_is_refused(tmp_path):
 
     assert str(db) in str(excinfo.value)
     assert db.read_bytes() == b"precious"
+
+
+def test_an_events_row_without_event_type_fails_and_leaves_no_file(tmp_path):
+    db = tmp_path / "runs.db"
+
+    for _ in range(2):
+        with pytest.raises(sqlite3.IntegrityError) as excinfo:
+            write_runs_db_fixture(db, events=[{}])
+
+        assert "event_type" in str(excinfo.value)
+        assert not db.exists()

@@ -28,7 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, get_origin, get_type_hints
+from typing import Any, Generic, TypeVar, get_origin, get_type_hints
 
 import pytest
 import shared.runs_read
@@ -61,12 +61,19 @@ _LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
 _EMITTED = (EventType.task_started, EventType.task_completed)
 
 
-@dataclass(frozen=True)
-class _Row:
-    """One exported constructor: how to build its query, and what the real store must answer."""
+T = TypeVar("T")
 
-    build: Callable[[], RunsQuery[Any]]
-    check_real: Callable[[Any], None]
+
+@dataclass(frozen=True)
+class _Row(Generic[T]):
+    """One exported constructor: how to build its query, and what the real store must answer.
+
+    Generic so pyright checks that each row's *check_real* takes the value its
+    *build* query decodes to; only the ``_ROWS`` table erases it to Any.
+    """
+
+    build: Callable[[], RunsQuery[T]]
+    check_real: Callable[[T], None]
 
 
 def _check_events(rows: list[EventRow]) -> None:
@@ -85,7 +92,7 @@ def _check_task_results(rows: list[TaskResultRow]) -> None:
     assert row.completed_at.tzinfo is not None
 
 
-_ROWS: dict[str, _Row] = {
+_ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.events.events_of_types": _Row(
         build=lambda: events_of_types(_EMITTED),
         check_real=_check_events,

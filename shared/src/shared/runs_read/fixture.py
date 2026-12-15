@@ -2,7 +2,8 @@
 
 :func:`write_runs_db_fixture` creates the five tables the read model queries
 (events, task_results, runs, invocations, account_events) and inserts the
-given rows, defaulting every NOT NULL column a row omits.
+given rows, defaulting the NOT NULL columns a row omits, except
+events.event_type, which every events row must give.
 
 The DDL here is a CHECKED COPY of the producers' current schemas:
 
@@ -187,11 +188,14 @@ def write_runs_db_fixture(
     """Create a runs.db at *path* holding the given rows; return its path.
 
     Each row maps column names to values. An omitted NOT NULL column gets a
-    default (event timestamps are distinct, ascending, aware UTC). An
-    ``event_type`` may be an ``EventType`` member or a plain str; a Mapping
-    ``data`` is stored as JSON, a str verbatim. A column the table lacks
-    raises ValueError before anything is written; an existing *path* raises
-    FileExistsError.
+    default (event timestamps are distinct, ascending, aware UTC), except
+    events.event_type, which has none: an events row without it fails the
+    insert with sqlite3.IntegrityError. An ``event_type`` may be an
+    ``EventType`` member or a plain str; a Mapping ``data`` is stored as
+    JSON, a str verbatim. A column the table lacks raises ValueError before
+    anything is written; an existing *path* raises FileExistsError. A write
+    that fails part-way removes *path* before re-raising, so a retry on the
+    same path sees the real error again rather than FileExistsError.
     """
     target = Path(path)
     if target.exists():
@@ -223,6 +227,9 @@ def write_runs_db_fixture(
                     f"INSERT INTO {table} ({names}) VALUES ({marks})", tuple(row.values())
                 )
         conn.execute("COMMIT")
-    finally:
+    except BaseException:
         conn.close()
+        target.unlink(missing_ok=True)
+        raise
+    conn.close()
     return target
