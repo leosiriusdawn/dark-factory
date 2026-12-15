@@ -686,7 +686,7 @@ class TestRunVerificationColdFirstUse:
         Worktree has NO .task/ dir — filesystem heuristic would say "warm" — but
         is_merge_verify=True forces is_cold=True, and the merge-verify cold budget
         (7200) wins over the general cold (5400).  Fails until step-6 threads
-        is_merge_verify into the _resolve_verify_timeout call.
+        is_merge_verify into the verify_budget.resolve_verify_timeout call.
         """
         from orchestrator.verify import run_verification
         # No .task/ — filesystem says warm, is_merge_verify overrides it.

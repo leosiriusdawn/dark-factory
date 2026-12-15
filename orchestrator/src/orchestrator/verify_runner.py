@@ -677,7 +677,7 @@ def _module_config_from_command(vc: VerifyCommand, spec: MergeVerifySpec) -> Mod
 
     cold_timeout_secs: the 0.0 wire sentinel (emitted by build_merge_verify_spec when
     neither merge_verify_cold_command_timeout_secs nor verify_cold_command_timeout_secs
-    is set) maps back to None so that _resolve_verify_timeout falls through the cold
+    is set) maps back to None so that verify_budget.resolve_verify_timeout falls through the cold
     cascade (module→top-level→warm) exactly as a real local merge run does, instead of
     returning 0.0 and triggering an immediate asyncio.wait_for(..., timeout=0.0)
     TimeoutError.  Positive cold timeouts map verbatim.

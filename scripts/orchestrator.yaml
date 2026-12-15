@@ -575,7 +575,7 @@ type_check_command: "uv run --project shared pyright scripts/"
 # GATED by tests/scripts/test_scripts_module_config.py::
 # test_scripts_module_carries_its_own_measured_verify_budget (this value:
 # declared / measurement-derived floor / strictly below the root ceiling /
-# honoured by the real verify._resolve_verify_timeout resolver), by
+# honoured by the real verify_budget.resolve_verify_timeout resolver), by
 # test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling
 # (point (5) above), and, for the CEILING FLOOR below, by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.

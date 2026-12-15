@@ -573,7 +573,7 @@ def _capture_verify_timeouts(monkeypatch) -> list[float]:
         (:func:`_scene_verifier`), not here.  The conftest autouse
         ``_mock_merge_queue_verification`` replaces the module-level name with
         a passed=True stub for every test in the suite, and that stub sits
-        ABOVE ``run_verification`` — i.e. above ``_resolve_verify_timeout``.
+        ABOVE ``run_verification`` — i.e. above ``verify_budget.resolve_verify_timeout``.
         Without the injection the recorder is never called at all and the
         assertion passes on an empty list.  (Hence the ``assert captured``
         vacuity guard every caller carries.)
@@ -1995,7 +1995,7 @@ def _scene_verifier(verdict, real_local: bool, log: list[dict]) -> VerifyPort:
     the caller's content-keyed callable, recording every call on *log*
     (which becomes ``scene.verdicts``); ``real_local=`` injects the REAL
     ``verify.run_scoped_verification`` so the whole stack beneath it — down to
-    ``verify._resolve_verify_timeout``, which is the only reason that arm
+    ``verify_budget.resolve_verify_timeout``, which is the only reason that arm
     exists — genuinely runs.
 
     Every other seam leaves the production port in place, which is what keeps
@@ -2054,7 +2054,7 @@ async def _make_gate_scene(
         the real ``run_post_merge_verify``, its real ``LocalRunner``, and —
         through the INJECTED port (:func:`_scene_verifier`) — the real
         ``run_scoped_verification`` → ``run_verification``.  The ONLY seam that
-        reaches ``verify._resolve_verify_timeout``, so the only one a BUDGET
+        reaches ``verify_budget.resolve_verify_timeout``, so the only one a BUDGET
         claim can be made at.  The caller supplies the recorder
         (:func:`_capture_verify_timeouts`); *script* is ignored on this arm
         (the verdict is whatever the real stack produces — a pass, since the
@@ -2410,7 +2410,7 @@ class TestRow11TimeoutMargin:
         """(a) Every command in a 16-item tip verify gets the 7200 s cold budget.
 
         The resolution being pinned is
-        ``verify._resolve_verify_timeout``'s cascade **step 0**: with
+        ``verify_budget.resolve_verify_timeout``'s cascade **step 0**: with
         ``is_merge_verify=True`` (which ``run_scoped_verification`` also forces
         ``is_cold=True`` for, merge worktrees having no warm cargo cache and no
         ``.task/`` marker to detect one by) the merge-specific knob wins BEFORE

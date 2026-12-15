@@ -13,16 +13,16 @@ operator-tunable, and a restated value is the copy that drifts.
 
 `verify_command_timeout_secs` bounds each leg on its own: the test, lint and
 type commands are each timed against the whole budget, never summed
-(`orchestrator/src/orchestrator/verify.py::_resolve_verify_timeout`, applied per
+(`orchestrator/src/orchestrator/verify_budget.py::resolve_verify_timeout`, applied per
 command by `verify.py::run_verification`).
 
 ## (b) The cold cascade
 
 A module that leaves `verify_cold_command_timeout_secs` unset does NOT get its
-warm budget on a cold verify. `verify.py::_resolve_verify_timeout` resolves a
+warm budget on a cold verify. `verify_budget.py::resolve_verify_timeout` resolves a
 cold verify in this order:
 
-1. on a merge verify (always cold, `is_merge_verify=True`),
+1. on a merge verify (always cold, `merge_cold=True`),
    `merge_verify_cold_command_timeout_secs`, shipped by
    `orchestrator/src/orchestrator/defaults.yaml` and invisible to a reader of
    the root config alone; it wins even over a module's own cold key;

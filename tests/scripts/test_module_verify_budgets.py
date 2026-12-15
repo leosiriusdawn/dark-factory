@@ -4,7 +4,7 @@ Task 3473. ``verify_command_timeout_secs`` is a PER-COMMAND budget, and
 ``verify.run_full_verification`` ``asyncio.gather``s over
 ``module_configs.values()`` — so each module's budget is genuinely independent
 of every other module's and of the repo root's. A module that declares none
-does NOT get something "inherit-ish": per ``verify._resolve_verify_timeout``'s
+does NOT get something "inherit-ish": per ``verify_budget.resolve_verify_timeout``'s
 cascade it is a hard fall-through to ``config.verify_command_timeout_secs``,
 the whole-fleet ceiling — an OPERATOR-TUNABLE value (3600s warm when this guard
 was written; raised since, see ``RULED_INTERIM_BUDGET_EXCEPTIONS``) sized for
@@ -129,7 +129,7 @@ from orchestrator.verify_plan import FileKind, classify_file
 from shared.governed_exceptions import Debt, TicketRef, governed_exceptions
 from shared.testing_ceiling_anchors import longest_spelled_ceiling, min_leg_budget_for_ceiling
 
-from orchestrator import verify
+from orchestrator import verify_budget
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -477,14 +477,14 @@ def test_module_carries_its_own_measured_verify_budget(
 
     Six assertions, one contract per module:
 
-    (a) DECLARED AT ALL. Otherwise ``verify._resolve_verify_timeout`` falls
+    (a) DECLARED AT ALL. Otherwise ``verify_budget.resolve_verify_timeout`` falls
         hard through to the repo-root whole-fleet ceiling — a budget sized for
         nine suites chained into one shell command, applied to one suite.
     (b) At least ``min_budget(W)``, ~2x the worst measured run.
     (c) STRICTLY below the repo-root warm ceiling: a real narrowing rather
         than a relabelling. A per-module budget at or above the global one
         surfaces a hang no sooner than the fleet ceiling already would.
-    (d) ``verify._resolve_verify_timeout`` actually honours it warm —
+    (d) ``verify_budget.resolve_verify_timeout`` actually honours it warm —
         exercising the REAL precedence mechanism rather than restating it, so
         the assertion cannot drift from the code that implements it.
     (e) It survives the PRODUCTION plan->execution bridge. That bridge uses
@@ -493,7 +493,7 @@ def test_module_carries_its_own_measured_verify_budget(
         — precisely the shape where a per-module knob gets silently dropped by
         a future field addition.
     (f) A COLD verify does NOT get this warm value. Per
-        ``_resolve_verify_timeout``'s cascade an unset module cold knob falls
+        ``verify_budget.resolve_verify_timeout``'s cascade an unset module cold knob falls
         through to ``config.verify_cold_command_timeout_secs``, NOT to the
         module's warm budget. This is exactly the misreading the sibling guard
         was written to make un-silent, and it is folded in here so every
@@ -511,11 +511,11 @@ def test_module_carries_its_own_measured_verify_budget(
         ``orchestrator/orchestrator.yaml``'s provenance block. Every other
         prefix keeps the fall-through contract in full.
 
-    (f) COVERS THE TASK/BACKGROUND COLD LANE ONLY. ``_resolve_verify_timeout``
+    (f) COVERS THE TASK/BACKGROUND COLD LANE ONLY. ``verify_budget.resolve_verify_timeout``
         has TWO cold lanes and its cold track tries
         ``merge_verify_cold_command_timeout_secs`` FIRST, ahead of any module
         knob. So for ``orchestrator`` the declared 10800 is returned at
-        ``is_merge_verify=False`` and SHADOWED at ``is_merge_verify=True``,
+        ``merge_cold=False`` and SHADOWED at ``merge_cold=True``,
         which resolves to 7200 — equal to its warm budget, on the strictly
         costlier path. That carve-out is asserted below rather than merely
         described, so closing it (or forgetting it) turns a test red. Closing
@@ -575,7 +575,7 @@ def test_module_carries_its_own_measured_verify_budget(
         f'{prefix}/orchestrator.yaml declares no verify_command_timeout_secs '
         f'(task 3473), so this module silently inherits the repo-root '
         f'whole-fleet ceiling. That is not an "inherit-ish" default: '
-        f'verify._resolve_verify_timeout falls HARD through to '
+        f'verify_budget.resolve_verify_timeout falls HARD through to '
         f'config.verify_command_timeout_secs, the budget sized for nine '
         f'subprojects chained into ONE shell command, applied to a suite whose '
         f'own worst measured run is {worst}s. A hang here would surface after '
@@ -709,9 +709,9 @@ def test_module_carries_its_own_measured_verify_budget(
         )
 
     # (d) The REAL precedence mechanism honours it, warm.
-    resolved = verify._resolve_verify_timeout(root_config, mc, is_cold=False)
+    resolved = verify_budget.resolve_verify_timeout(root_config, mc, is_cold=False, merge_cold=False)
     assert resolved == mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout returned {resolved} for a warm verify of '
+        f'verify_budget.resolve_verify_timeout returned {resolved} for a warm verify of '
         f'{prefix}, not the declared module budget '
         f'{mc.verify_command_timeout_secs} (task 3473) — the per-module '
         f'override is not reaching the code path that enforces it'
@@ -742,7 +742,7 @@ def test_module_carries_its_own_measured_verify_budget(
     cold_declaration = RULED_COLD_BUDGET_DECLARATIONS.get(prefix)
     # The fleet's EFFECTIVE cold ceiling. An unset root cold knob is not the
     # absence of a ceiling: the cascade's step 3 falls through to the root WARM
-    # budget (verify._resolve_verify_timeout), so that is the figure a module
+    # budget (verify_budget.resolve_verify_timeout), so that is the figure a module
     # declaration must still clear. Reading it as None would both make the
     # floor below vacuous and raise TypeError on the comparison.
     root_cold_ceiling = (
@@ -764,11 +764,11 @@ def test_module_carries_its_own_measured_verify_budget(
         # proves the cascade's step 1 is actually reached: a number present in
         # the config but shadowed by the cascade would satisfy a yaml-only
         # check while the cold lane still ran on the root ceiling.
-        resolved_declared = verify._resolve_verify_timeout(
-            root_config, mc, is_cold=True, is_merge_verify=False
+        resolved_declared = verify_budget.resolve_verify_timeout(
+            root_config, mc, is_cold=True, merge_cold=False
         )
         assert resolved_declared == declared_cold, (
-            f'_resolve_verify_timeout(is_cold=True) returned '
+            f'verify_budget.resolve_verify_timeout(is_cold=True) returned '
             f'{resolved_declared} for {prefix}, not its DECLARED '
             f'verify_cold_command_timeout_secs={declared_cold}. The value is '
             f'in the yaml but the cascade is not reaching it, so the cold lane '
@@ -780,12 +780,12 @@ def test_module_carries_its_own_measured_verify_budget(
         # so on a cold MERGE verify this module's declaration is shadowed. The
         # yaml block says so; this asserts it, so the prose cannot drift from
         # the resolver and a future closing of the lane cannot land silently.
-        merge_cold = verify._resolve_verify_timeout(
-            root_config, mc, is_cold=True, is_merge_verify=True,
+        merge_cold = verify_budget.resolve_verify_timeout(
+            root_config, mc, is_cold=True, merge_cold=True,
         )
         root_merge_cold = root_config.merge_verify_cold_command_timeout_secs
         assert merge_cold == root_merge_cold, (
-            f'_resolve_verify_timeout(is_cold=True, is_merge_verify=True) '
+            f'verify_budget.resolve_verify_timeout(is_cold=True, merge_cold=True) '
             f'returned {merge_cold} for {prefix}, not the repo-root '
             f'merge_verify_cold_command_timeout_secs={root_merge_cold}. The '
             f'cold MERGE lane is a documented carve-out (esc-3353-20): the '
@@ -835,17 +835,17 @@ def test_module_carries_its_own_measured_verify_budget(
         f'note must be updated together, not just this line'
     )
     root_cold = root_config.verify_cold_command_timeout_secs
-    resolved_cold = verify._resolve_verify_timeout(
-        root_config, mc, is_cold=True, is_merge_verify=False
+    resolved_cold = verify_budget.resolve_verify_timeout(
+        root_config, mc, is_cold=True, merge_cold=False
     )
     assert resolved_cold == root_cold, (
-        f'_resolve_verify_timeout(is_cold=True) returned {resolved_cold} for '
+        f'verify_budget.resolve_verify_timeout(is_cold=True) returned {resolved_cold} for '
         f'{prefix}, not the repo-root verify_cold_command_timeout_secs='
         f'{root_cold} (task 3473). The module leaves its own cold knob UNSET '
         f'deliberately, so a cold verify must fall through to the root ceiling'
     )
     assert resolved_cold != mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout(is_cold=True) returned {prefix}\'s WARM '
+        f'verify_budget.resolve_verify_timeout(is_cold=True) returned {prefix}\'s WARM '
         f'budget ({mc.verify_command_timeout_secs}) rather than falling '
         f'through to the root cold ceiling (task 3473) — this is precisely the '
         f'misreading assertion (f) exists to make un-silent: an unset cold '
@@ -1074,7 +1074,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
         assert mc.verify_command_timeout_secs is not None, (
             f'{prefix}/orchestrator.yaml defines a test_command but declares no '
             f'verify_command_timeout_secs (task 3473), so it silently inherits '
-            f'the repo-root whole-fleet ceiling — verify._resolve_verify_timeout '
+            f'the repo-root whole-fleet ceiling — verify_budget.resolve_verify_timeout '
             f'falls HARD through to config.verify_command_timeout_secs. Either '
             f'MEASURE this module\'s verbatim test_command and declare a budget '
             f'(see any of the six closed by task 3473 for the provenance shape), '

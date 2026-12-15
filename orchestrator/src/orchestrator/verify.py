@@ -77,6 +77,7 @@ from orchestrator import (
     narrow_gate_delta,
     narrow_gate_plan,
     remote_gate,
+    verify_budget,
     verify_evidence,
     verify_fallback_floor,
     verify_outcome_store,
@@ -8096,71 +8097,17 @@ def _mark_verify_warm(worktree: Path, module_prefix: str | None = None) -> None:
     logger.debug('verify warm marker set: %s', marker_path)
 
 
-def _resolve_verify_timeout(
-    config: OrchestratorConfig,
-    module_config: ModuleConfig | None,
-    *,
-    is_cold: bool,
-    is_merge_verify: bool = False,
-) -> float:
-    """Return the effective per-command verify timeout.
-
-    When *is_cold* is False (warm cache), the warm timeout is returned:
-    ``module_config.verify_command_timeout_secs`` takes precedence over
-    ``config.verify_command_timeout_secs``.
-
-    When *is_cold* is True (first verify in a fresh worktree), the cold
-    timeout is resolved via the cascade:
-      0. ``config.merge_verify_cold_command_timeout_secs`` (if set AND
-         *is_merge_verify* is True) — merge-verify-specific cold budget;
-         wins before the per-module and general cold knobs.
-      1. ``module_config.verify_cold_command_timeout_secs`` (if set)
-      2. ``config.verify_cold_command_timeout_secs`` (if set)
-      3. The warm timeout computed above (fallback when cold knob is unset
-         at every level — preserves existing behaviour for deployments that
-         don't configure the cold window).
-
-    *is_merge_verify* only affects the cold track; for warm resolves (or
-    when ``config.merge_verify_cold_command_timeout_secs`` is None) the
-    resolver falls through to the existing cascade unchanged.
-    """
-    # Warm track: module override wins over top-level.
-    warm: float
-    if module_config is not None and module_config.verify_command_timeout_secs is not None:
-        warm = module_config.verify_command_timeout_secs
-    else:
-        warm = config.verify_command_timeout_secs
-
-    if not is_cold:
-        return warm
-
-    # Cold track: merge-verify budget wins first, then cascade module → top → warm.
-    if is_merge_verify and config.merge_verify_cold_command_timeout_secs is not None:
-        return config.merge_verify_cold_command_timeout_secs
-    if module_config is not None and module_config.verify_cold_command_timeout_secs is not None:
-        return module_config.verify_cold_command_timeout_secs
-    if config.verify_cold_command_timeout_secs is not None:
-        return config.verify_cold_command_timeout_secs
-    return warm
-
-
 def merge_verify_command_budget_secs(
     config: OrchestratorConfig, module_configs: list[ModuleConfig],
 ) -> float:
     """The longest per-command timeout a merge verify of *module_configs* can be granted.
 
-    The max of :func:`_resolve_verify_timeout`'s warm and merge-cold resolutions
-    over the global fallback and every module the merge verify covers, so it is
-    never shorter than the command timeout that would actually kill the verify.
+    :func:`orchestrator.verify_budget.merge_verify_command_budget_secs` over the
+    global fallback and every module the merge verify covers.
     Consumer: the restart drain's in-flight deadlines (task 5371).
     """
-    covered: list[ModuleConfig | None] = [
-        None, *verify_plan.effective_merge_module_configs(config, module_configs),
-    ]
-    return max(
-        _resolve_verify_timeout(config, module, is_cold=is_cold, is_merge_verify=True)
-        for module in covered
-        for is_cold in (False, True)
+    return verify_budget.merge_verify_command_budget_secs(
+        config, [None, *verify_plan.effective_merge_module_configs(config, module_configs)],
     )
 
 
@@ -8589,7 +8536,7 @@ async def _provision_main_tip_worktree(
     return await _preprovision_shared_venv(
         worktree, config,
         verify_env=_resolve_verify_env(config, None, role=role),
-        timeout=_resolve_verify_timeout(config, None, is_cold=False),
+        timeout=verify_budget.resolve_verify_timeout(config, None, is_cold=False, merge_cold=False),
     )
 
 
@@ -8868,12 +8815,12 @@ async def run_verification(
         is_cold = _is_verify_cold(worktree, module_prefix)
     else:
         is_cold = False
-    timeout = _resolve_verify_timeout(config, module_config, is_cold=is_cold, is_merge_verify=is_merge_verify)
+    timeout = verify_budget.resolve_verify_timeout(config, module_config, is_cold=is_cold, merge_cold=is_merge_verify)
     if max_retries is None:
         max_retries = config.verify_timeout_retries
 
     if is_cold:
-        warm_timeout = _resolve_verify_timeout(config, module_config, is_cold=False)
+        warm_timeout = verify_budget.resolve_verify_timeout(config, module_config, is_cold=False, merge_cold=False)
         if timeout != warm_timeout:
             logger.info(
                 'Cold-cache verify: using %ds timeout (warm would be %ds)',
@@ -9285,7 +9232,7 @@ async def run_verification(
                         run_one=_run_one_segment,
                         worktree=worktree,
                         # The single value run_verification already resolved via
-                        # _resolve_verify_timeout governs the WHOLE segmented run,
+                        # verify_budget.resolve_verify_timeout governs the WHOLE segmented run,
                         # preserving today's total wall-clock contract exactly.
                         budget_secs=timeout,
                     )
@@ -10846,7 +10793,7 @@ async def _replay_plan(
     if is_merge_verify or any(_is_verify_cold(worktree, None if mc is None else mc.prefix) for mc in executed):
         await _preprovision_shared_venv(
             worktree, config, verify_env=_resolve_verify_env(config, None, role=role),
-            timeout=_resolve_verify_timeout(config, None, is_cold=True, is_merge_verify=is_merge_verify),
+            timeout=verify_budget.resolve_verify_timeout(config, None, is_cold=True, merge_cold=is_merge_verify),
         )
     return await plan_replay(
         worktree, plan, executed, config=config, role=role, access=joined,

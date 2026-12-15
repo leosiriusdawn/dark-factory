@@ -5094,7 +5094,7 @@ class OrchestratorConfig(BaseSettings):
     # builds into one merge worktree.  Defaults False to preserve the existing
     # scoped/fan-out behaviour for multi-subproject projects.
     # Per-command timeout for cold merge-verify runs.  Applied by
-    # _resolve_verify_timeout when is_merge_verify=True and is_cold=True,
+    # verify_budget.resolve_verify_timeout when merge_cold=True and is_cold=True,
     # BEFORE the module.cold → config.cold → warm cascade.  When None, the
     # resolver falls back to verify_cold_command_timeout_secs then warm
     # (byte-identical to behaviour before task 1603).

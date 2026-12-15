@@ -214,7 +214,7 @@ TASK_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
     'verify_cold_command_timeout_secs': Classified(Fidelity.TASK_NEUTRAL, _FAILS_CLOSED_TIMEOUT),
     'merge_verify_cold_command_timeout_secs': Classified(
         Fidelity.TASK_NEUTRAL,
-        f'{_FAILS_CLOSED_TIMEOUT} verify.py::_resolve_verify_timeout takes it only for a merge verify.',
+        f'{_FAILS_CLOSED_TIMEOUT} verify_budget.py::resolve_verify_timeout takes it only for a merge verify.',
     ),
 })
 
