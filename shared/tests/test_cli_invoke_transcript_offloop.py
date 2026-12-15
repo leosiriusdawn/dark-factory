@@ -61,38 +61,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _transcript_fixtures import assistant_record, confirmed_bash_launch
+from _watchdog_fakes import make_watchdog_proc
 
 from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
 
 pytestmark = pytest.mark.medium
 
 # ── Fake process builders ───────────────────────────────────────────────────
-# Copied in spirit from TestRunSubprocessWatchdog._make_hanging_proc
-# (in shared/tests/test_cli_invoke.py) so this file stands alone, matching how
-# test_cli_invoke_background.py / test_cli_invoke_sandbox_wrap.py each carry
-# their own fixtures rather than importing across test modules.
-
-
-def _make_hanging_proc():
-    """Return (proc, call_count) whose communicate() hangs on call 1 and raises
-    TimeoutError on call 2 (the post-SIGTERM retry) → SIGKILL branch."""
-    call_count = [0]
-
-    async def communicate_side_effect(input=None):
-        call_count[0] += 1
-        if call_count[0] == 1:
-            # Hang until the watchdog cancels comm_task — CancelledError lands here.
-            await asyncio.Event().wait()
-        raise TimeoutError
-
-    proc = MagicMock()
-    proc.communicate = communicate_side_effect
-    proc.terminate = MagicMock()
-    proc.kill = MagicMock()
-    proc.wait = AsyncMock()
-    proc.returncode = None
-    proc.pid = 12345
-    return proc, call_count
+# The hanging (watchdog-kill) proc is the shared one in _watchdog_fakes.py;
+# the builders below are specific to this file's reads.
 
 
 def _make_delayed_success_proc(
@@ -275,7 +252,7 @@ class TestStartupRegimePollOffLoop:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = _make_hanging_proc()
+        proc = make_watchdog_proc()
         ticks = [0]
         deltas: list[int] = []
         slept = [False]
@@ -423,7 +400,7 @@ class TestStartupCompletionReadOffLoop:
         loop_ident = threading.get_ident()
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
-        proc, _ = _make_hanging_proc()
+        proc = make_watchdog_proc()
         recorded: list[int] = []
 
         with (
@@ -479,7 +456,7 @@ class TestTimeoutPathRereadOffLoop:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = _make_hanging_proc()
+        proc = make_watchdog_proc()
         handler_reads: list[int] = []
         records = [{'type': 'assistant', 'message': {'model': 'claude-sonnet-5'}}] * 7
 
@@ -533,7 +510,7 @@ class TestTimeoutPathRereadOffLoop:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = _make_hanging_proc()
+        proc = make_watchdog_proc()
         recorded: list[int] = []
 
         with (

@@ -11,14 +11,13 @@ destination per row.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import startup_completion_fixtures as scf
+from _watchdog_fakes import ELAPSED_ROUNDING_SECS, make_watchdog_proc, parse_kill_stderr
 
 from shared.cli_invoke import (
     AgentFailureKind,
@@ -94,44 +93,8 @@ class TestStartupCompleteForSession:
         assert verdict is scf.evaluate_startup_completion_predicate(config_dir, session_id)
 
 
-_KILL_STDERR_RE = re.compile(r'after (\d+\.\d)s: (\w+) timeout \(bound=([^),]+)')
-_ELAPSED_ROUNDING_SECS = 0.05
 _GRACE_SECS = 0.05
 _EXTENSION_SECS = 0.2
-
-
-def _named_kill(stderr: str) -> tuple[float, str, str]:
-    """The (elapsed, regime, bound) a ``render_kill_stderr`` line names."""
-    match = _KILL_STDERR_RE.search(stderr)
-    assert match is not None, f'stderr names no attributed watchdog kill: {stderr!r}'
-    return float(match.group(1)), match.group(2), match.group(3)
-
-
-def _hanging_proc(*, sigterm_flush: tuple[bytes, bytes] | None = None) -> MagicMock:
-    """A CLI whose communicate() hangs until the watchdog cancels it.
-
-    The post-SIGTERM call returns *sigterm_flush*, or raises TimeoutError
-    when it is None, which sends the watchdog down its SIGKILL branch.
-    """
-    calls = 0
-
-    async def communicate(input=None):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            await asyncio.Event().wait()
-        if sigterm_flush is None:
-            raise TimeoutError
-        return sigterm_flush
-
-    proc = MagicMock()
-    proc.communicate = communicate
-    proc.terminate = MagicMock()
-    proc.kill = MagicMock()
-    proc.wait = AsyncMock()
-    proc.returncode = None
-    proc.pid = 12345
-    return proc
 
 
 async def _watch_row(
@@ -148,7 +111,7 @@ async def _watch_row(
     startup-completion read both hit the same real tree.
     """
     config_dir, session_id = scf.materialize_config_dir(row, tmp_path / row['id'])
-    child = proc if proc is not None else _hanging_proc()
+    child = proc if proc is not None else make_watchdog_proc()
     with (
         patch('shared.cli_invoke.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
         patch('shared.cli_invoke.terminate_process_group', AsyncMock()),
@@ -179,9 +142,9 @@ class TestBoundaryRow13:
 
         assert result.timed_out is True
         assert result.transcript_turns == 0
-        elapsed, regime, bound = _named_kill(result.stderr)
+        elapsed, regime, bound, _ = parse_kill_stderr(result.stderr)
         assert (regime, bound) == ('server_error_startup_grace', '0.2s')
-        assert elapsed + _ELAPSED_ROUNDING_SECS >= _EXTENSION_SECS, (
+        assert elapsed + ELAPSED_ROUNDING_SECS >= _EXTENSION_SECS, (
             f'killed at {elapsed}s, before the {_EXTENSION_SECS}s extension'
         )
 
@@ -193,7 +156,7 @@ class TestBoundaryRow13:
             timeout_seconds=30.0, server_error_startup_grace_secs=_EXTENSION_SECS,
         )
 
-        assert _named_kill(result.stderr)[1:] == ('startup_grace', '0.05s')
+        assert parse_kill_stderr(result.stderr)[1:3] == ('startup_grace', '0.05s')
 
     async def test_a_started_run_without_an_extension_is_killed_at_the_grace(
         self, tmp_path: Path,
@@ -203,7 +166,7 @@ class TestBoundaryRow13:
             timeout_seconds=30.0, server_error_startup_grace_secs=None,
         )
 
-        assert _named_kill(result.stderr)[1:] == ('startup_grace', '0.05s')
+        assert parse_kill_stderr(result.stderr)[1:3] == ('startup_grace', '0.05s')
 
     @pytest.mark.parametrize(
         'row_id',
@@ -221,7 +184,7 @@ class TestBoundaryRow13:
             timeout_seconds=0.6, server_error_startup_grace_secs=_EXTENSION_SECS,
         )
 
-        assert _named_kill(result.stderr)[1:] == ('role_ceiling', '0.6s')
+        assert parse_kill_stderr(result.stderr)[1:3] == ('role_ceiling', '0.6s')
 
     async def test_the_extension_never_outlives_the_role_ceiling(self, tmp_path: Path) -> None:
         result = await _watch_row(
@@ -229,7 +192,7 @@ class TestBoundaryRow13:
             timeout_seconds=0.4, server_error_startup_grace_secs=0.9,
         )
 
-        assert _named_kill(result.stderr)[1:] == ('role_ceiling', '0.4s')
+        assert parse_kill_stderr(result.stderr)[1:3] == ('role_ceiling', '0.4s')
 
     async def test_a_sigterm_flushed_529_at_the_extended_bound_classifies_as_an_api_error(
         self, tmp_path: Path,
@@ -243,7 +206,7 @@ class TestBoundaryRow13:
 
         result = await _watch_row(
             row, tmp_path, timeout_seconds=30.0, server_error_startup_grace_secs=_EXTENSION_SECS,
-            proc=_hanging_proc(sigterm_flush=(flushed_result, b'')),
+            proc=make_watchdog_proc(flush=(flushed_result, b'')),
         )
 
         agent = parse_claude_output(result)
@@ -251,4 +214,4 @@ class TestBoundaryRow13:
         assert agent.api_error_status == 529
         assert agent.transcript_turns == 0
         assert classify_agent_failure(agent).kind is AgentFailureKind.API_ERROR
-        assert _named_kill(result.stderr)[1] == 'server_error_startup_grace'
+        assert parse_kill_stderr(result.stderr)[1] == 'server_error_startup_grace'
