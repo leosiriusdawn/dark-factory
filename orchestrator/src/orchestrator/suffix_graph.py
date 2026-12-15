@@ -254,9 +254,15 @@ class SuffixConflictTracker:
     def _lane_holding(self, req: MergeRequest) -> str | None:
         """The lane whose buffer holds *req* now (identity match), or None.
 
-        Read at the moment of use: during a bounce's rebase await another
-        request can be relaned into a different buffer or taken out of the
-        buffers altogether (task 7494).
+        Read at the moment of use (task 7494).  The bounce runs on the merger
+        task and awaits a rebase per item; during that await two removers on
+        other coroutines can take a request out of the buffers: the verifier
+        task's deep-chain walk
+        (``orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.take_buffered``)
+        and ``stop()``'s ``MergeIntake.drain_lanes_for_shutdown``.  A relane
+        (``MergeIntake.relane_waiting``) changes only ``req.lane``: the
+        request stays in the buffer it sits in until the merger re-buckets it
+        at its next pick, so it is found there, whatever ``req.lane`` says.
         """
         buffers = self._lane_buffers()
         for lane in MERGE_LANES:
@@ -270,10 +276,11 @@ class SuffixConflictTracker:
         """Divert *req* out of the lane holding it now, retire it from the
         caller's lifecycle registry, and resolve it blocked; return the ordinal.
 
-        The lane is looked up at call time, not taken from the bounce's
-        pre-loop index: an await may have relaned *req* since.  When no lane
-        buffer holds *req* any more, whoever took it out owns it, so return
-        None without retiring or resolving anything (task 7494).
+        The lane is looked up at call time by identity, through
+        :meth:`_lane_holding`, not taken from the bounce's pre-loop index or
+        from ``req.lane``.  When no lane buffer holds *req* any more, whoever
+        took it out during an earlier await owns it, so return None without
+        retiring or resolving anything (task 7494).
 
         Its reason never repeats, not even across a restart (guard and why:
         ``orchestrator/tests/test_merge_queue_bounce.py::TestBounceEscalationsNeverFeedTheThrashLadder``).
@@ -614,12 +621,14 @@ class SuffixConflictTracker:
 
         1. Skip :class:`GroupMergeRequest` items (trains keep their existing
            TRAIN_REBASE_CONFLICT path), requests a deep chain reserves, and
-           requests no lane buffer holds any more.  An earlier item's rebase
-           await can take a request out of the buffers (the merger's pop, a
-           cancel drop); its new owner has it, so it is neither rebased,
-           counted, retired nor resolved here.  A request relaned during
-           that await is still in a buffer and is bounced from its new lane
-           (task 7494).
+           requests no lane buffer holds any more.  During an earlier item's
+           rebase await, the verifier task's deep-chain walk
+           (``MergeIntake.take_buffered``) or ``stop()``'s
+           ``MergeIntake.drain_lanes_for_shutdown`` can take a request out of
+           the buffers; its new owner has it, so it is neither rebased,
+           counted, retired nor resolved here.  A relane during that await
+           changes only ``req.lane``, so the request is bounced from the
+           buffer it still occupies (task 7494; :meth:`_lane_holding`).
         2. Emit a structured ``needs_rebase`` log line.
         3. Bump the bounce registry; if the count exceeds
            ``merge_pool.bounce_cap`` (read now, so a reload retunes it) → escalate via :meth:`_escalate` (ordinal-bearing reason) WITHOUT
@@ -670,8 +679,9 @@ class SuffixConflictTracker:
         frozen_tip = self._frozen_prefix_tip(main_sha)
 
         # A rid → MergeRequest index over all lane buffers, used only to find
-        # the request object.  Its lane is read when the request is used: an
-        # earlier item's rebase await can relane or remove it (task 7494).
+        # the request object.  Its buffer is looked up when the request is
+        # used: an earlier item's rebase await can let another coroutine take
+        # it out of the buffers (task 7494; _lane_holding names who).
         rid_to_req: dict[str, MergeRequest] = {}
         for lane in MERGE_LANES:
             for req in self._lane_buffers()[lane]:

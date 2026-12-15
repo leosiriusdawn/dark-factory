@@ -803,11 +803,19 @@ class TestTrackerBounceWithoutWorker:
 
 
 @pytest.mark.asyncio
-class TestTheBounceReadsTheLaneAtUse:
+class TestTheBounceFindsTheBufferAtUse:
     """The bounce awaits a rebase per conflicting item; during one item's await
-    another item can be relaned into a different buffer or leave the buffers
-    altogether (task 7494).  The bounce must use the lane a request is in when
-    it acts on it, and leave alone a request no buffer holds any more.
+    another coroutine can take another item out of the buffers (the verifier's
+    deep-chain walk through ``MergeIntake.take_buffered``, or ``stop()``'s
+    drain), and a relane can change its ``lane`` (task 7494).  The bounce must
+    act on the buffer that holds a request when it uses it, and leave alone a
+    request no buffer holds any more.
+
+    The dropped case reproduces the real hazard: on the pre-fix code
+    ``.remove(req)`` raised ValueError.  The relaned case is a regression
+    guard: ``MergeIntake.relane_waiting`` sets only ``req.lane`` and the merger
+    re-buckets it at its next pick, so the request is bounced from the buffer
+    it still occupies, not from the lane it names.
 
     The graph's ``conflicts_with_main`` is a frozenset, so the order the two
     requests are visited in is not fixed: the fake rebase acts on whichever
@@ -853,7 +861,7 @@ class TestTheBounceReadsTheLaneAtUse:
 
         return calls, _rebase
 
-    async def test_a_request_relaned_during_an_earlier_rebase_is_bounced_from_its_new_lane(
+    async def test_a_request_relaned_during_an_earlier_rebase_is_bounced_from_the_buffer_it_occupies(
         self, git_ops, config, git_repo, tmp_path,
     ):
         first, second, buffers, retired, tracker = self._two_conflicting(
@@ -861,10 +869,9 @@ class TestTheBounceReadsTheLaneAtUse:
         )
 
         def _relane(req):
-            # merge_relane's effect once the move between buffers is made.
-            buffers['normal'].remove(req)
+            # All MergeIntake.relane_waiting does: the request stays in
+            # buffers['normal'] until the merger's next pick re-buckets it.
             req.lane = 'high'
-            buffers['high'].append(req)
 
         _calls, rebase = self._rebase_that_first_moves_the_other((first, second), _relane)
         git_ops.rebase_onto_main = rebase
