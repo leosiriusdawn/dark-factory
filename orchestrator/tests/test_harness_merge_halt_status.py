@@ -14,7 +14,6 @@ module: it reads harness privates, which the merge-lane ratchet
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from pathlib import Path
@@ -22,40 +21,20 @@ from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
+from _fleet_drain_fixtures import INVOCATION, request_drain, withdraw_drain
+from _fleet_drain_fixtures import fleet_dir as fleet_dir
 from _startup_harness import harness_with_real_merge_worker, merge_lane_harness_factory
+from escalation.models import Escalation
 
 from orchestrator.harness import Harness
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
-
-UNIT = 'orchestrator-dark-factory.service'
-INVOCATION = 'caaef715c93445dbb0c1cc608a9f4ef8'
-
-
-@pytest.fixture
-def fleet_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    fleet = tmp_path / 'fleet'
-    fleet.mkdir()
-    monkeypatch.setenv('ORCH_FLEET_DIR', str(fleet))
-    monkeypatch.setenv('ORCH_UNIT', UNIT)
-    monkeypatch.setenv('INVOCATION_ID', INVOCATION)
-    return fleet
 
 
 @pytest_asyncio.fixture
 async def harness(tmp_path: Path, fleet_dir: Path) -> Harness:
     """A Harness holding a real merge worker, built after *fleet_dir* set the unit's environment."""
     return await harness_with_real_merge_worker(merge_lane_harness_factory(tmp_path), MagicMock())
-
-
-def _request_drain(fleet_dir: Path) -> int:
-    """Write this unit's drain request as the restart sweep does; its requested_ts."""
-    requested_ts = int(time.time())
-    (fleet_dir / f'{UNIT}.drain.json').write_text(json.dumps({
-        'unit': UNIT, 'invocation_id': INVOCATION,
-        'sweep_pid': os.getpid(), 'requested_ts': requested_ts,
-    }))
-    return requested_ts
 
 
 async def _heartbeat(h: Harness) -> None:
@@ -73,7 +52,7 @@ async def test_an_unhalted_queue_reports_neither_halt(harness: Harness) -> None:
 async def test_a_drain_halt_reads_as_halted_and_names_its_holder(
     harness: Harness, fleet_dir: Path,
 ) -> None:
-    requested_ts = _request_drain(fleet_dir)
+    requested_ts = request_drain(fleet_dir)
     await _heartbeat(harness)
 
     status = harness.get_merge_halt_status()
@@ -91,7 +70,7 @@ async def test_a_drain_halt_reads_as_halted_and_names_its_holder(
 async def test_unhalt_names_the_admission_halt_and_leaves_it_in_force(
     harness: Harness, fleet_dir: Path,
 ) -> None:
-    _request_drain(fleet_dir)
+    request_drain(fleet_dir)
     await _heartbeat(harness)
     admission = harness.get_merge_halt_status()['admission_halt']
 
@@ -105,11 +84,52 @@ async def test_unhalt_names_the_admission_halt_and_leaves_it_in_force(
     assert (after['halted'], after['admission_halt']) == (True, admission)
 
 
+async def test_unhalt_names_an_admission_halt_with_no_holder_as_unattributed(
+    harness: Harness,
+) -> None:
+    worker = harness._merge_worker
+    assert worker is not None
+    worker.halt_admission('admission halted with no holder named')
+
+    answer = harness.force_unhalt_merge_queue('operator')
+
+    assert answer['unhalted'] is False
+    assert answer['admission_halt']['holder'] is None
+    assert 'an unattributed holder' in answer['reason']
+    assert 'admission halted with no holder named' in answer['reason']
+
+
+async def test_the_active_owner_refusal_still_reports_the_admission_halt(
+    harness: Harness, fleet_dir: Path,
+) -> None:
+    queue = harness._escalation_queue
+    worker = harness._merge_worker
+    assert queue is not None and worker is not None
+    owner = Escalation(
+        id=queue.make_id('4242'), task_id='4242', agent_role='orchestrator',
+        severity='blocking', category='wip_conflict', summary='lane halt owner', level=1,
+    )
+    queue.submit(owner)
+    worker.halt_for_wip('wip conflict')
+    worker.set_halt_owner(owner.id)
+    request_drain(fleet_dir)
+    await _heartbeat(harness)
+    admission = harness.get_merge_halt_status()['admission_halt']
+    assert admission is not None
+
+    answer = harness.force_unhalt_merge_queue('operator')
+
+    assert (answer['unhalted'], answer['owner_esc_id']) == (False, owner.id)
+    assert answer['admission_halt'] == admission
+    after = harness.get_merge_halt_status()
+    assert (after['lane_halted'], after['owner_esc_id']) == (True, owner.id)
+
+
 async def test_unhalt_lifts_an_ownerless_lane_halt_and_reports_the_admission_halt_still_holding(
     harness: Harness, fleet_dir: Path,
 ) -> None:
     harness.halt_merge_queue('operator halt')
-    _request_drain(fleet_dir)
+    request_drain(fleet_dir)
     await _heartbeat(harness)
     before = harness.get_merge_halt_status()
     assert (before['lane_halted'], before['halted']) == (True, True)
@@ -127,11 +147,11 @@ async def test_unhalt_lifts_an_ownerless_lane_halt_and_reports_the_admission_hal
 async def test_withdrawing_the_drain_request_clears_the_reported_halt(
     harness: Harness, fleet_dir: Path,
 ) -> None:
-    _request_drain(fleet_dir)
+    request_drain(fleet_dir)
     await _heartbeat(harness)
     assert harness.get_merge_halt_status()['halted'] is True
 
-    (fleet_dir / f'{UNIT}.drain.json').unlink()
+    withdraw_drain(fleet_dir)
     await _heartbeat(harness)
 
     status = harness.get_merge_halt_status()
