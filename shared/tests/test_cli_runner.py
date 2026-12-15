@@ -178,6 +178,11 @@ class TestNegativeBounds:
                 lambda: TranscriptWatch(absolute_cap_secs=-450.0), 'absolute_cap_secs',
                 id='absolute_cap_secs',
             ),
+            pytest.param(
+                lambda: TranscriptWatch(server_error_startup_grace_secs=-450.0),
+                'server_error_startup_grace_secs',
+                id='server_error_startup_grace_secs',
+            ),
         ],
     )
     def test_transcript_watch_rejects_a_negative_bound(
