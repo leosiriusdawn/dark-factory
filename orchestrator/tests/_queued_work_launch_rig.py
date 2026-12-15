@@ -279,6 +279,7 @@ __all__ = [
     'AgentView',
     'FirstAgentCall',
     'LaunchRig',
+    'SlotRun',
     'StatusWrite',
     'build_launch_rig',
     'pending',

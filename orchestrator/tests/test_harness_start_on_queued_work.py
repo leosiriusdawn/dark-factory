@@ -12,11 +12,22 @@ from pathlib import Path
 
 import pytest
 from _dispatch_base_scene import is_ancestor
-from _queued_work_launch_rig import AgentView, LaunchRig, build_launch_rig, pending
-from _stacked_repo import ledger_of
+from _queued_work_launch_rig import AgentView, LaunchRig, SlotRun, build_launch_rig, pending
+from _stacked_repo import (
+    add_worktree,
+    commit_files,
+    fail_git_calls_starting,
+    git,
+    ledger_of,
+    rev_parse,
+)
 from shared.early_start_mark import early_start_mark
 
 from orchestrator.event_store import EventType
+from orchestrator.queued_work_claim import QueuedWorkRefusal, pause_sentinel
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.scheduler import RequeueLane
+from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
@@ -191,3 +202,182 @@ class TestTheBrief:
         view = _seen((await rig.launch(pending('N', 'g.py'))).agent.view)
 
         assert view.prompt == 'Do the task.'
+
+
+# ---------------------------------------------------------------------------
+# The abandon path: invariant 9 and rows 13, 14, 41 and 44.
+# ---------------------------------------------------------------------------
+
+
+def _tip_rows(data: dict) -> set[tuple[str, str, str]]:
+    return {(tip['task_id'], tip['kind'], tip['tip']) for tip in data['tips']}
+
+
+def _paused_events(rig: LaunchRig) -> list[dict]:
+    return [event['data'] for event in rig.store.fetch_events_by_type(EventType.early_start_paused)]
+
+
+def _pause_escalations(rig: LaunchRig) -> list:
+    return [esc for esc in rig.escalations.get_pending() if esc.task_id == pause_sentinel()]
+
+
+def _assert_abandoned(rig: LaunchRig, run: SlotRun, task_id: str, reason: str) -> dict:
+    """Invariant 9: an abandoned start requeues uncounted, before any agent, and leaves nothing held."""
+    report = run.report
+    assert report is not None
+    assert report.outcome == WorkflowOutcome.REQUEUED
+    assert report.counts_against_requeue_cap is False
+    assert report.requeue_cause is RequeueCause.QUEUED_WORK_START_ABANDONED
+    assert run.agent.view is None
+    pending_writes = [write for write in rig.status_writes if write.task_id == task_id and write.status == 'pending']
+    assert pending_writes and all(write.held for write in pending_writes)
+    assert not rig.scheduler.lock_table.is_held(task_id)
+    assert rig.scheduler.attempts.current(task_id) is None
+    assert rig.scheduler.requeue_history(task_id)[-1].lane is RequeueLane.NON_COUNTING
+    assert rig.store.fetch_events_by_type(EventType.zero_progress_requeue) == []
+    [refused] = [
+        event['data'] for event in rig.store.fetch_events_by_type(EventType.early_start_base_refused)
+        if event['task_id'] == task_id
+    ]
+    assert refused['reason'] == reason
+    assert set(refused) == {'reason', 'tips', 'detail'}
+    return refused
+
+
+class TestRow13TipsThatDoNotMerge:
+    async def test_the_start_is_abandoned_and_refused_until_a_tip_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        s1_request = await rig.queue('S1', ('f.py',), {'f.py': 's1\n', 'c.txt': 'one\n'})
+        await rig.queue('S2', ('g.py',), {'g.py': 's2\n', 'c.txt': 'two\n'})
+        s1_tip, s2_tip = await rig.tip('S1'), await rig.tip('S2')
+        n = pending('N', 'f.py', 'g.py')
+
+        refused = _assert_abandoned(rig, await rig.launch(n), 'N', 'tips_do_not_merge')
+
+        assert _tip_rows(refused) == {('S1', LOCK, s1_tip), ('S2', LOCK, s2_tip)}
+        assert await rig.claim(n) is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
+
+        await rig.answer(s1_request, ok=True)
+        rig.open_request('S1')
+
+        assignment = await rig.claim(n)
+        assert assignment is not None and assignment.task_id == 'N'
+
+
+class TestRow14AHolderThatIsNoLongerSealed:
+    async def test_the_start_is_abandoned_with_nothing_remembered_and_no_fault(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch, refusal_streak_pause=1)
+        request = await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        n = pending('N', 'f.py')
+        assignment = await rig.claim(n)
+        assert assignment is not None and assignment.task_id == 'N'
+        await rig.answer(request, ok=False)
+
+        _assert_abandoned(rig, await rig.run_slot(assignment), 'N', 'not_sealed')
+
+        assert _paused_events(rig) == []
+        rig.open_request('S')
+        again = await rig.claim(n)
+        assert again is not None and again.task_id == 'N'
+
+
+class TestRow41OwnCommitsThatDoNotReplay:
+    async def _scene(self, rig: LaunchRig, *, conflicting: bool) -> tuple[str, str, Path]:
+        """task/N sits on an old base that rewrites f.py, with a ledger record; sealed S also rewrites f.py."""
+        old = await add_worktree(rig.git_ops, 'OLD', 'main')
+        old_base = await commit_files(old, {'f.py': 'old\n'}, 'old base')
+        n_worktree = await add_worktree(rig.git_ops, 'N', old_base)
+        own = {'f.py': 'n\n'} if conflicting else {'n.txt': 'n\n'}
+        n_tip = await commit_files(n_worktree, own, 'N: own work')
+        await ledger_of(rig.git_ops).record('task/N', old_base)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        return old_base, n_tip, n_worktree
+
+    async def test_a_conflicting_replay_abandons_the_start_and_moves_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        old_base, n_tip, n_worktree = await self._scene(rig, conflicting=True)
+        worktrees = await git(rig.repo, 'worktree', 'list', '--porcelain')
+
+        refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'replay_conflicts')
+
+        assert _tip_rows(refused) == {('S', LOCK, await rig.tip('S'))}
+        assert await rig.tip('N') == n_tip
+        assert await ledger_of(rig.git_ops).base_of('task/N') == old_base
+        assert await rev_parse(n_worktree, 'HEAD') == n_tip
+        assert await git(rig.repo, 'worktree', 'list', '--porcelain') == worktrees
+        assert await rig.claim(pending('N', 'f.py')) is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
+
+    async def test_the_trial_cuts_at_the_recorded_base_so_own_commits_alone_replay(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch)
+        await self._scene(rig, conflicting=False)
+
+        view = _seen((await rig.launch(pending('N', 'f.py'))).agent.view)
+
+        base, _ = await _base_and_edges(rig, 'N')
+        assert await rev_parse(rig.repo, f'{view.head}^') == base
+        assert (view.cwd / 'n.txt').read_text() == 'n\n'
+
+
+class TestATransientRefusal:
+    async def test_a_dirty_holder_worktree_refuses_until_the_settle_poll_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch, settle_poll_secs=300.0)
+        await rig.queue('S', ('f.py',), {'f.py': 's\n'})
+        (rig.git_ops.worktree_base / 'S' / 'f.py').write_text('uncommitted\n')
+        n = pending('N', 'f.py')
+
+        refused = _assert_abandoned(rig, await rig.launch(n), 'N', 'worktree_dirty')
+
+        assert _tip_rows(refused) == {('S', LOCK, await rig.tip('S'))}
+        assert await rig.claim(n) is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
+        rig.clock.now += 301.0
+        assignment = await rig.claim(n)
+        assert assignment is not None and assignment.task_id == 'N'
+
+
+class TestRow44FaultsInARowPauseTheFeature:
+    async def _ledger_fault(self, rig: LaunchRig, holder: str, key: str, task_id: str) -> None:
+        await rig.queue(holder, (key,), {key: f'{holder}\n'})
+        _assert_abandoned(rig, await rig.launch(pending(task_id, key)), task_id, 'ledger_failed')
+
+    async def test_two_ledger_faults_pause_with_one_escalation_and_ordinary_starts_go_on(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch, refusal_streak_pause=2)
+        fail_git_calls_starting(monkeypatch, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base-edges/')
+
+        await self._ledger_fault(rig, 'S1', 'f.py', 'N1')
+        await self._ledger_fault(rig, 'S2', 'g.py', 'N2')
+
+        assert len(_paused_events(rig)) == 1
+        assert len(_pause_escalations(rig)) == 1
+        ordinary = await rig.claim(pending('O', 'h.py'))
+        assert ordinary is not None and ordinary.task_id == 'O'
+
+    async def test_an_expected_refusal_between_two_faults_does_not_stop_the_pause(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(tmp_path, monkeypatch, refusal_streak_pause=2)
+        await rig.queue('C1', ('c1.py',), {'c1.py': 'c1\n', 'c.txt': 'one\n'})
+        await rig.queue('C2', ('c2.py',), {'c2.py': 'c2\n', 'c.txt': 'two\n'})
+        fail_git_calls_starting(monkeypatch, tmp_path / 'shim', 'update-ref refs/dark-factory/stack-base-edges/')
+
+        await self._ledger_fault(rig, 'S1', 'f.py', 'N1')
+        _assert_abandoned(rig, await rig.launch(pending('NC', 'c1.py', 'c2.py')), 'NC', 'tips_do_not_merge')
+        assert _paused_events(rig) == []
+        await self._ledger_fault(rig, 'S2', 'g.py', 'N2')
+
+        assert len(_paused_events(rig)) == 1
+        assert len(_pause_escalations(rig)) == 1
