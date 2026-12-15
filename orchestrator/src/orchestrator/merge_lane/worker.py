@@ -137,7 +137,7 @@ from orchestrator.merge_lane.gates import (
     _run_unscoped_typechecks,
 )
 from orchestrator.merge_lane.git_read import second_parents
-from orchestrator.merge_lane.halt import HaltState
+from orchestrator.merge_lane.halt import AdmissionHalt, HaltState
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
@@ -5286,7 +5286,7 @@ class SpeculativeMergeWorker:
         # Restart-drain admission halt (task 5371): while set, no new merge or
         # verify starts and nothing in flight is aborted. Never an escalation
         # halt — see halt_admission.
-        self._admission_halt_reason: str | None = None
+        self._admission_halt: AdmissionHalt | None = None
         # When each item last entered a _RESTAMPED_STATES state, restamped as
         # each of a train's inline verifies starts: where the restart drain
         # measures a verify's deadline from.
@@ -8796,9 +8796,14 @@ class SpeculativeMergeWorker:
     @property
     def is_admission_halted(self) -> bool:
         """True while :meth:`halt_admission` holds new merges and verifies back."""
-        return self._admission_halt_reason is not None
+        return self._admission_halt is not None
 
-    def halt_admission(self, reason: str) -> None:
+    @property
+    def admission_halt(self) -> AdmissionHalt | None:
+        """The admission halt in force -- why, who holds it, since when -- or None."""
+        return self._admission_halt
+
+    def halt_admission(self, reason: str, *, holder: str | None = None) -> None:
         """Start no new merge or verify; let everything in flight finish (task 5371).
 
         The restart drain's stage A. The merger picks nothing and a merged
@@ -8808,19 +8813,27 @@ class SpeculativeMergeWorker:
         reverses it. No coalesce train forms, and one that has not started is
         dissolved rather than left for a restart to drop; the merger is woken
         to do that. Idempotent.
+
+        The halt is recorded as an :class:`AdmissionHalt` (task 6451).
+        *holder* is display text naming whoever halts, None meaning
+        unattributed. ``since_ts`` is stamped when admission stops; a re-halt
+        while halted takes the new reason and holder but keeps it, so a
+        re-asserted halt still shows how long admission has been stopped.
         """
-        was_halted = self.is_admission_halted
-        self._admission_halt_reason = reason
-        if not was_halted:
-            logger.warning('Merge admission halted: %s', reason)
-            self._resume_signal.set()
+        current = self._admission_halt
+        if current is not None:
+            self._admission_halt = dataclasses.replace(current, reason=reason, holder=holder)
+            return
+        self._admission_halt = AdmissionHalt(reason, holder, since_ts=self._clock.now())
+        logger.warning('Merge admission halted: %s (holder: %s)', reason, holder)
+        self._resume_signal.set()
 
     def resume_admission(self) -> None:
         """Reverse :meth:`halt_admission` and wake the merger. Idempotent."""
-        if self._admission_halt_reason is None:
+        if self._admission_halt is None:
             return
-        logger.info('Merge admission resumed (was halted: %s)', self._admission_halt_reason)
-        self._admission_halt_reason = None
+        logger.info('Merge admission resumed (was halted: %s)', self._admission_halt.reason)
+        self._admission_halt = None
         self._resume_signal.set()
 
     def _note_verify_started(self, request_id: str) -> None:
@@ -9452,7 +9465,9 @@ class SpeculativeMergeWorker:
             # halt state and every merge verify a restart would kill.
             'restart_drain': {
                 'admission_halted': self.is_admission_halted,
-                'admission_halt_reason': self._admission_halt_reason,
+                'admission_halt_reason': (
+                    None if self._admission_halt is None else self._admission_halt.reason
+                ),
                 'verifies_in_flight': [v.to_wire() for v in self._verifies_in_flight(now)],
             },
             # 3275 additive key: per-host slot state + quarantine class.
