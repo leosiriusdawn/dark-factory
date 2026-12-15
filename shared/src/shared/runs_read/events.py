@@ -9,11 +9,11 @@ import json
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from types import MappingProxyType
 
 from shared.run_events import EventType
-from shared.runs_read.query import RunsQuery
+from shared.runs_read.query import RunsQuery, producer_timestamp, require_aware
 
 _EVENT_TYPE_VALUES = frozenset(member.value for member in EventType)
 
@@ -33,16 +33,6 @@ class EventRow:
     task_id: str | None
     event_type: EventType | str
     data: Mapping[str, object]
-
-
-def _require_aware(name: str, value: datetime | None) -> None:
-    if value is not None and value.utcoffset() is None:
-        raise ValueError(f"{name} must be timezone-aware, got naive {value!r}")
-
-
-def _bound(value: datetime) -> str:
-    """*value* in the producer's spelling: ``datetime.now(UTC).isoformat()``."""
-    return value.astimezone(UTC).isoformat()
 
 
 def _event_type(value: str) -> EventType | str:
@@ -93,8 +83,13 @@ def events_of_types(
     for member in chosen:
         if not isinstance(member, EventType):
             raise TypeError(f"events_of_types takes EventType members, got {member!r}")
-    _require_aware("since", since)
-    _require_aware("until", until)
+    require_aware("since", since)
+    require_aware("until", until)
+    if isinstance(task_ids, str):
+        raise TypeError(
+            f"task_ids must be a collection of task ids, got the str {task_ids!r}; "
+            f"pass [{task_ids!r}] for one task"
+        )
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be at least 1, got {limit!r}")
 
@@ -102,10 +97,10 @@ def events_of_types(
     params: list[object] = [member.value for member in chosen]
     if since is not None:
         clauses.append("timestamp >= ?")
-        params.append(_bound(since))
+        params.append(producer_timestamp(since))
     if until is not None:
         clauses.append("timestamp < ?")
-        params.append(_bound(until))
+        params.append(producer_timestamp(until))
     if task_ids is not None:
         ids = list(task_ids)
         clauses.append(f"task_id IN ({', '.join('?' for _ in ids)})")

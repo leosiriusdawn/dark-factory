@@ -155,7 +155,7 @@ def test_a_payload_that_is_not_an_object_names_the_row(tmp_path):
     with pytest.raises(ValueError) as excinfo:
         read_runs_db(db, events_of_types([_STARTED]))
 
-    assert "1" in str(excinfo.value)
+    assert "events row 1:" in str(excinfo.value)
 
 
 # --- construction ------------------------------------------------------------
@@ -177,6 +177,19 @@ def test_a_plain_string_type_is_refused_naming_it():
         _untyped_caller_selects([_STARTED, "task_started"])
 
     assert "'task_started'" in str(excinfo.value)
+
+
+def _untyped_caller_filters(task_ids):
+    """A caller pyright cannot protect: a str IS a Collection[str], so a lone
+    task id passed bare type-checks and would split into its characters."""
+    return events_of_types([_STARTED], task_ids=task_ids)
+
+
+def test_a_plain_string_task_ids_is_refused_naming_it():
+    with pytest.raises(TypeError) as excinfo:
+        _untyped_caller_filters("4242")
+
+    assert "'4242'" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("bound", ["since", "until"])

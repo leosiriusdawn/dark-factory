@@ -33,6 +33,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Generic, TypeVar
@@ -88,6 +89,23 @@ class SchemaTooOld(Exception):
         super().__init__(f"schema older than {table}.{column}")
 
 
+def require_aware(name: str, value: datetime | None) -> None:
+    """Refuse a naive window bound, naming the parameter *name* and the value."""
+    if value is not None and value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware, got naive {value!r}")
+
+
+def producer_timestamp(value: datetime) -> str:
+    """*value* in the producers' spelling: ``datetime.now(UTC).isoformat()``.
+
+    runs.db timestamps are TEXT written by that call, so a window query
+    compares them lexicographically; that is correct only when the bound is
+    spelled the same way (UTC, ``+00:00``). Every windowed query builds its
+    bounds here, so a change to the producers' spelling has one home.
+    """
+    return value.astimezone(UTC).isoformat()
+
+
 def _no_requirements() -> Mapping[str, frozenset[str]]:
     return MappingProxyType({})
 
@@ -119,6 +137,11 @@ class RunsQuery(Generic[T]):
             if not isinstance(table, str) or not _IDENTIFIER.fullmatch(table):
                 raise ValueError(
                     f"requires_columns table {table!r} is not an SQL identifier"
+                )
+            if isinstance(columns, str):
+                raise TypeError(
+                    f"requires_columns for table {table!r} must be a collection of "
+                    f"column names, got the str {columns!r}"
                 )
             column_set = frozenset(columns)
             if not column_set:
@@ -203,6 +226,11 @@ def _fetch(conn: sqlite3.Connection, query: RunsQuery[T]) -> tuple[RunsQuery[T],
     return variant, rows
 
 
+def _unreadable(path: Path, exc: Exception) -> Unreadable:
+    """The C5 three-state mapping of a failed read: one home for both executors."""
+    return Unreadable(path, str(exc), type(exc).__name__)
+
+
 def open_runs_db(path: str | Path) -> sqlite3.Connection:
     """Open a runs.db strictly read-only, or refuse with runs.db remedy prose."""
     return connect_ro(path, store=SqliteStore.RUNS)
@@ -228,15 +256,13 @@ def read_runs_db(path: str | Path, query: RunsQuery[T]) -> ReadResult[T]:
     except TaskDbUnreadable as exc:
         if exc.reason is TaskDbProblem.ABSENT:
             return Absent(exc.path)
-        return Unreadable(exc.path, str(exc), type(exc).__name__)
+        return _unreadable(exc.path, exc)
     except (sqlite3.Error, OSError) as exc:
-        return Unreadable(resolved, str(exc), type(exc).__name__)
+        return _unreadable(resolved, exc)
     try:
         variant, rows = _fetch(conn, query)
-    except SchemaTooOld as exc:
-        return Unreadable(resolved, str(exc), type(exc).__name__)
-    except (sqlite3.Error, OSError) as exc:
-        return Unreadable(resolved, str(exc), type(exc).__name__)
+    except (SchemaTooOld, sqlite3.Error, OSError) as exc:
+        return _unreadable(resolved, exc)
     finally:
         conn.close()
     return Read(variant.decode(rows))
@@ -280,8 +306,6 @@ async def read_runs_db_async(
     resolved = Path(path).resolve()
     try:
         variant, rows = await _fetch_async(conn, query)
-    except SchemaTooOld as exc:
-        return Unreadable(resolved, str(exc), type(exc).__name__)
-    except (sqlite3.Error, OSError) as exc:
-        return Unreadable(resolved, str(exc), type(exc).__name__)
+    except (SchemaTooOld, sqlite3.Error, OSError) as exc:
+        return _unreadable(resolved, exc)
     return Read(variant.decode(rows))

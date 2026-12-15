@@ -18,9 +18,9 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 
-from shared.runs_read.query import RunsQuery
+from shared.runs_read.query import RunsQuery, producer_timestamp, require_aware
 from shared.task_transitions import WORKFLOW_OUTCOMES
 
 COUNTED_OUTCOMES: frozenset[str] = frozenset(
@@ -66,11 +66,6 @@ _COLUMNS_BEFORE_CHARTER = (
 )
 
 
-def _require_aware(name: str, value: datetime | None) -> None:
-    if value is not None and value.utcoffset() is None:
-        raise ValueError(f"{name} must be timezone-aware, got naive {value!r}")
-
-
 def _decode_task_results(rows: Sequence[sqlite3.Row]) -> list[TaskResultRow]:
     return [
         TaskResultRow(
@@ -110,13 +105,13 @@ def task_results_in_window(
     (WORKFLOW_OUTCOMES - COUNTED_OUTCOMES) are dropped; any other outcome,
     including one outside the vocabulary, is kept.
     """
-    _require_aware("since", since)
-    _require_aware("until", until)
+    require_aware("since", since)
+    require_aware("until", until)
     clauses = ["completed_at IS NOT NULL", "completed_at != ''", "completed_at >= ?"]
-    params: list[object] = [since.astimezone(UTC).isoformat()]
+    params: list[object] = [producer_timestamp(since)]
     if until is not None:
         clauses.append("completed_at < ?")
-        params.append(until.astimezone(UTC).isoformat())
+        params.append(producer_timestamp(until))
     if project_id is not None:
         clauses.append("project_id = ?")
         params.append(project_id)

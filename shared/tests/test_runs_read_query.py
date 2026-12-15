@@ -373,6 +373,21 @@ async def test_read_runs_db_async_on_a_pooled_connection_answers_unreadable_on_s
     assert result == Unreadable(db.resolve(), "schema older than t.c", "SchemaTooOld")
 
 
+async def test_read_runs_db_async_on_a_pooled_connection_answers_unreadable_on_a_missing_table(
+    tmp_path,
+):
+    db = _make_db(tmp_path / "runs.db")
+    query = RunsQuery(sql="SELECT * FROM nope", params=(), decode=list)
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        result = await read_runs_db_async(conn, query, path=db)
+
+    assert isinstance(result, Unreadable), result
+    assert result.path == db.resolve()
+    assert result.error_type == "OperationalError"
+    assert "no such table" in result.reason
+
+
 # --- RunsQuery construction --------------------------------------------------
 
 
@@ -385,6 +400,20 @@ def _untyped_caller_builds(params):
 def test_params_that_are_not_a_tuple_are_refused():
     with pytest.raises(TypeError):
         _untyped_caller_builds([1])
+
+
+def _untyped_caller_requires(columns):
+    """A caller pyright does not check: a bare str column set would otherwise
+    freeze into a set of its characters."""
+    return RunsQuery(sql="SELECT 1", params=(), decode=list, requires_columns={"t": columns})
+
+
+def test_a_plain_string_column_set_is_refused_naming_it():
+    with pytest.raises(TypeError) as excinfo:
+        _untyped_caller_requires("charter_class")
+
+    assert "'charter_class'" in str(excinfo.value)
+    assert "'t'" in str(excinfo.value)
 
 
 def test_an_empty_required_column_set_is_refused_naming_the_table():
