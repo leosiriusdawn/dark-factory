@@ -323,12 +323,15 @@ class ScriptedAgents:
     implementer commits ``work[task]`` and marks its steps done; the debugger
     commits ``fixes[task]`` (a file of its own, numbered per call, by default); every reviewer
     passes; the merger writes ``resolutions[task]`` to each conflicted path of
-    a paused replay and stages it, or declines when the task has none.
+    a paused replay and stages it, or declines when the task has none.  A task
+    in ``blocking_dependencies`` has its first architect report a blocking
+    dependency on the task named there instead of planning.
     """
 
     work: dict[str, dict[str, str]] = field(default_factory=dict)
     fixes: dict[str, dict[str, str]] = field(default_factory=dict)
     resolutions: dict[str, str] = field(default_factory=dict)
+    blocking_dependencies: dict[str, str] = field(default_factory=dict)
     calls: list[AgentCall] = field(default_factory=list)
     #: Called with each call once it is recorded, before the role acts.
     on_call: Callable[[AgentCall], None] | None = None
@@ -349,6 +352,8 @@ class ScriptedAgents:
         ))
         if self.on_call is not None:
             self.on_call(self.calls[-1])
+        if role == 'architect' and task_id in self.blocking_dependencies:
+            return self._report_blocking_dependency(cwd, self.blocking_dependencies.pop(task_id))
         if role == 'architect':
             return self._plan(task_id, cwd)
         if role == 'implementer':
@@ -376,6 +381,13 @@ class ScriptedAgents:
             '_schema_version': 1,
         }, indent=2) + '\n')
         return AgentResult(success=True, output='Planned', cost_usd=0.1)
+
+    def _report_blocking_dependency(self, cwd: Path, dependency: str) -> AgentResult:
+        path = agent_side_artifacts(cwd).artifact_path('blocking_dependency.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'depends_on_task_id': dependency, 'reason': 'scripted'}) + '\n')
+        # Turns enough that the workflow reads a run that worked, not a transient glitch to retry.
+        return AgentResult(success=True, output='Blocked on a dependency', cost_usd=0.1, turns=10)
 
     async def _implement(self, task_id: str, cwd: Path) -> AgentResult:
         artifacts = agent_side_artifacts(cwd)
@@ -455,6 +467,8 @@ class BoundaryScene:
     merge_queue: asyncio.Queue
     registry: InFlightMergeRegistry
     requests: list[MergeRequest] = field(default_factory=list)
+    #: Outcomes answered, in order, to a task's next requests in place of the lane's.
+    answers: dict[str, list[MergeOutcome]] = field(default_factory=dict)
 
     @property
     def scheduler(self) -> Scheduler:
@@ -561,6 +575,11 @@ class BoundaryScene:
             await asyncio.sleep(0.02)
 
 
+def conflict_answer(details: str) -> MergeOutcome:
+    """The lane's answer to a request whose merge into main conflicts, for :attr:`BoundaryScene.answers`."""
+    return MergeOutcome('conflict', conflict_details=details)
+
+
 #: How the boundary scene's paused-replay brief starts, so a test can tell which builder briefed the merger.
 PAUSED_REPLAY_BRIEF = 'BRIEF FOR A PAUSED REPLAY'
 
@@ -601,12 +620,16 @@ async def boundary_scene(
         setattr(launch.harness.briefing, build, AsyncMock(return_value='Do the task.'))
     launch.harness.briefing.build_paused_replay_prompt = AsyncMock(side_effect=_paused_replay_brief)
     requests: list[MergeRequest] = []
+    answers: dict[str, list[MergeOutcome]] = {}
     queue = launch.harness._merge_queue
     put = queue.put_nowait
 
     def recording_put(item: Any) -> None:
         if isinstance(item, MergeRequest):
             requests.append(item)
+            if answers.get(item.task_id):
+                item.result.set_result(answers[item.task_id].pop(0))
+                return
         put(item)
 
     monkeypatch.setattr(queue, 'put_nowait', recording_put)
@@ -619,6 +642,7 @@ async def boundary_scene(
         yield BoundaryScene(
             launch=launch, agents=agents, verify=verify, lane_verifier=lane_verifier, lane=run,
             merge_queue=queue, registry=launch.harness._merge_inflight_registry, requests=requests,
+            answers=answers,
         )
 
 
@@ -638,6 +662,7 @@ __all__ = [
     'VirtualWait',
     'boundary_scene',
     'build_settle_scene',
+    'conflict_answer',
     'key_of',
     'own_file',
 ]

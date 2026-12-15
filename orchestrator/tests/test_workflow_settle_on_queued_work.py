@@ -9,22 +9,38 @@ requests really land on main.
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _dispatch_base_scene import is_ancestor
 from _queued_work_rig import pending
-from _queued_work_settle_rig import PAUSED_REPLAY_BRIEF, AgentCall, BoundaryScene, boundary_scene
+from _queued_work_settle_rig import (
+    PAUSED_REPLAY_BRIEF,
+    AgentCall,
+    BoundaryScene,
+    boundary_scene,
+    conflict_answer,
+)
 from _stacked_repo import commit_files, git, ledger_of
 from _workflow_helpers import submit_blocking_l0
 from escalation.models import Escalation
 
+from orchestrator import workflow as workflow_module
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.attempt_register import AttemptState
-from orchestrator.branch_stack import StackRecordState
+from orchestrator.branch_stack import (
+    BASE_EDGES_REF_NAMESPACE,
+    STACK_BASE_REF_NAMESPACE,
+    STACKED_ON_UNLANDED_BASE_REASON_PREFIX,
+    StackBaseLedger,
+    StackRecordState,
+)
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.queued_work_settle import SettleEntry
 from orchestrator.scheduler import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
 
@@ -510,3 +526,166 @@ class TestThePausedReplayBrief:
             assert text in prompt, text
         for forbidden in ('git merge', 'git rebase --abort', 'whole branch'):
             assert forbidden in prompt, f'the brief names what it forbids: {forbidden}'
+
+
+def _record_now(scene: BoundaryScene, task_id: str) -> str:
+    """*task_id*'s stack-base record as it stands, read synchronously (from an agent-call hook)."""
+    return subprocess.run(
+        ['git', 'for-each-ref', '--format=%(objectname)', f'{STACK_BASE_REF_NAMESPACE}task/{task_id}'],
+        cwd=scene.git_ops.project_root, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def _move_main_now(scene: BoundaryScene) -> None:
+    """Main takes an empty commit, synchronously (from an agent-call hook)."""
+    subprocess.run(
+        ['git', '-c', 'user.email=test@test.com', '-c', 'user.name=Test', 'commit', '--allow-empty', '-m', 'main moves'],
+        cwd=scene.git_ops.project_root, capture_output=True, check=True,
+    )
+
+
+@dataclass
+class _LateRecord:
+    """A branch's stack-base record as a late write leaves it: written again just after the merge-entry read."""
+
+    base: str | None = None
+    tip_at_read: str | None = None
+
+
+def _write_record_late(
+    scene: BoundaryScene, monkeypatch: pytest.MonkeyPatch, task_id: str, *, drop_edges: bool = False,
+) -> _LateRecord:
+    """*task_id*'s first merge-entry read sees no record; the record is written back right after it.
+
+    With *drop_edges* the edges of its base are gone too, so the record it
+    reaches the lane with names no edge.
+    """
+    late = _LateRecord()
+    branch = f'task/{task_id}'
+    real = workflow_module.read_settle_entry
+
+    async def read_then_write(ledger: StackBaseLedger, full_branch: str, **kwargs: Any) -> SettleEntry:
+        if full_branch != branch or late.base is not None:
+            return await real(ledger, full_branch, **kwargs)
+        stack = ledger_of(scene.git_ops)
+        late.base = (await stack.read(branch)).base
+        assert late.base is not None, f'{branch} was not built on queued work'
+        await stack.forget(branch)
+        if drop_edges:
+            root = scene.git_ops.project_root
+            refs = await git(root, 'for-each-ref', '--format=%(refname)', f'{BASE_EDGES_REF_NAMESPACE}{late.base}/')
+            for ref in refs.split():
+                await git(root, 'update-ref', '-d', ref)
+        entry = await real(ledger, full_branch, **kwargs)
+        await stack.record(branch, late.base)
+        late.tip_at_read = await scene.tip(task_id)
+        return entry
+
+    monkeypatch.setattr(workflow_module, 'read_settle_entry', read_then_write)
+    return late
+
+
+class TestRow32TheBackstop:
+    """Row 32, PRD 5.8 first paragraph: a branch that reaches the lane still built on unlanded work settles in its slot."""
+
+    async def test_the_lanes_refusal_files_no_escalation_and_n_settles_resubmits_and_lands(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
+            scene.agents.work['N'] = {'f.py': 's\nn\n'}
+            late = _write_record_late(scene, monkeypatch, 'N')
+            n_slot = scene.start(pending('N', 'f.py'))
+
+            await scene.until(
+                lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')),
+                label='N settles after the lane refuses its branch', slot=n_slot,
+            )
+            [refused] = _requests_of(scene, 'N')
+            answer = refused.result.result()
+            assert answer.status == 'blocked' and answer.reason.startswith(STACKED_ON_UNLANDED_BASE_REASON_PREFIX), answer
+            assert refused.submitted_by_settle is False
+            assert scene.escalations.get_by_task('N') == []
+
+            await scene.land_changed('S', {'f.py': 's\n'}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert scene.escalations.get_by_task('N') == []
+            assert await _on_main(scene, 'f.py') == 's\nn\n'
+            assert late.base is not None and not is_ancestor(scene.git_ops.project_root, late.base, await scene.main())
+            [_, settled] = _requests_of(scene, 'N')
+            assert settled.submitted_by_settle is True
+            assert (await ledger_of(scene.git_ops).read('task/N')).state is StackRecordState.ABSENT
+
+    @pytest.mark.mocks_dry_run_unblock
+    async def test_a_record_naming_no_edge_keeps_todays_blocked_handling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
+            scene.agents.work['N'] = {'f.py': 's\nn\n'}
+            _write_record_late(scene, monkeypatch, 'N', drop_edges=True)
+
+            report = await asyncio.wait_for(scene.start(pending('N', 'f.py')), 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
+            filed = scene.escalations.get_by_task('N')
+            assert any(STACKED_ON_UNLANDED_BASE_REASON_PREFIX in f'{esc.summary} {esc.detail}' for esc in filed), filed
+            assert len(_requests_of(scene, 'N')) == 1
+            assert _row_ids(scene, EventType.early_start_waiting, 'N') == []
+
+
+class TestNoWholeBranchRebaseWhileARecordIsPresent:
+    """While N's branch has a record, the settle's replay is the only replay of its own commits."""
+
+    async def test_the_architects_blocking_dependency_recovery_leaves_the_tip_and_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
+            scene.agents.work['N'] = {'f.py': 's\nn\n'}
+            scene.agents.blocking_dependencies['N'] = 'D'
+            get_status = scene.scheduler.get_status
+
+            async def d_is_done(task_id: str, *args: Any, **kwargs: Any) -> str | None:
+                return 'done' if task_id == 'D' else await get_status(task_id, *args, **kwargs)
+
+            monkeypatch.setattr(scene.scheduler, 'get_status', d_is_done)
+            at_architect: list[tuple[str, str]] = []
+
+            def on_call(call: AgentCall) -> None:
+                if call.task_id == 'N' and call.role == 'architect':
+                    at_architect.append((call.head, _record_now(scene, 'N')))
+                    if len(at_architect) == 1:
+                        _move_main_now(scene)
+
+            scene.agents.on_call = on_call
+            n_slot = scene.start(pending('N', 'f.py'))
+            await scene.until(lambda: len(at_architect) == 2, label='N plans again after the recovery', slot=n_slot)
+
+            assert at_architect[1] == at_architect[0], 'the recovery rebased the whole branch'
+            assert at_architect[0][1], 'N was built on queued work'
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+            await scene.land_changed('S', {'f.py': 's\n'}, s_request)
+            report = await asyncio.wait_for(n_slot, 60)
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert await _on_main(scene, 'f.py') == 's\nn\n'
+
+    @pytest.mark.mocks_dry_run_unblock
+    async def test_the_conflict_path_of_a_resubmission_leaves_the_tip_and_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(tmp_path, monkeypatch) as scene:
+            await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
+            scene.agents.work['N'] = {'f.py': 's\nn\n'}
+            late = _write_record_late(scene, monkeypatch, 'N')
+            scene.answers['N'] = [conflict_answer('f.py conflicts with main')]
+
+            report = await asyncio.wait_for(scene.start(pending('N', 'f.py')), 60)
+
+            assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
+            [merger] = _merger_calls(scene, 'N')
+            assert merger.head == late.tip_at_read, 'the conflict path rebased the whole branch'
+            assert await scene.tip('N') == late.tip_at_read
+            assert (await ledger_of(scene.git_ops).read('task/N')).base == late.base
