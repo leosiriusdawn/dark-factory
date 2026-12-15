@@ -772,25 +772,15 @@ def file_or_fold_l1(
 # read path applies unchanged here (the scan is the same one), and it grows
 # with LIFETIME escalation count rather than with the pending set.
 #
-# THE WRITE, which deliberately stays on the caller's thread.  `queue.submit`
-# fires `_notify_callback` (queue.py, inside `submit`), wired in production to
-# `harness.py::Harness._on_escalation`, whose body is
-# `self._escalation_events.get(task_id).set()` over a
-# `dict[str, asyncio.Event]` built in `Harness.__init__`.  `asyncio.Event.set()`
-# is NOT thread-safe: called from a worker thread it reaches `loop.call_soon`
-# with no self-pipe write, so the waiting workflow/steward's wake-up is delayed
-# indefinitely, and under `loop.set_debug(True)` it raises `RuntimeError` —
-# which `submit`'s own `except Exception` around the callback swallows to a
-# WARNING.  That is a SILENTLY dropped workflow wake-up, i.e. a stranded
-# blocked task, on the hottest path in the system.  The same argument covers
-# `submit_resolved`, `attach_dedupe_child` and `add_members_to_l2`.
-#
-# Moving the write therefore needs that wake made thread-safe FIRST.  The
-# pattern already exists one method away — `harness.py::_schedule_coro_threadsafe`
-# solves exactly this problem for the coroutine half, `_on_escalation_resolved`
-# — but has never been applied to the `event.set()` half, and doing so is a
-# change to the orchestrator harness's hot callback with its own tests.  Its
-# own task.
+# THE WRITE, which stays on the caller's thread for now.  `queue.submit`
+# fires the queue's notify callback, wired in production to
+# `harness.py::Harness._on_escalation`, which sets an `asyncio.Event` and is
+# safe only on the loop's thread.  The harness registers it with `deliver_on`
+# its loop (`escalation/src/escalation/callback_delivery.py`), so a submit
+# from a worker thread posts the wake to the loop rather than running it on
+# that thread.  That premise for keeping the write here is gone; hopping the
+# write off the loop is a separate behaviour change with its own cost
+# analysis, filed as a follow-up of task 9157, not done here.
 #
 # What the yield point between the two halves costs here is ONE missed fold: a
 # same-key sibling submitted in the window mints its own pending record instead

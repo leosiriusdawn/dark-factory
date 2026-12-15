@@ -13689,8 +13689,11 @@ class Harness:
 
         queue_dir = escalation_queue_dir(self.config.project_root)
         self._escalation_queue = EscalationQueue(queue_dir)  # type: ignore[possibly-unbound]
-        self._escalation_queue.set_notify_callback(self._on_escalation)
-        self._escalation_queue.set_resolve_callback(self._on_escalation_resolved)
+        # Both callbacks set asyncio.Events, so they run on this loop even when
+        # the escalation server's threadpool tools fire them.
+        loop = asyncio.get_running_loop()
+        self._escalation_queue.set_notify_callback(self._on_escalation, deliver_on=loop)
+        self._escalation_queue.set_resolve_callback(self._on_escalation_resolved, deliver_on=loop)
 
         # Late-bind the shared provenance-conflict sink (task 2677) now that
         # the real queue exists — self._provenance_conflict_sink was
@@ -17389,15 +17392,12 @@ class Harness:
     def _schedule_coro_threadsafe(self, coro, *, label: str) -> None:
         """Schedule *coro* on the orchestrator event loop from any thread.
 
-        ``_on_escalation_resolved`` can fire on EITHER thread:
-          - in-loop, for callers like the watcher supervisor or unit tests
-            that drive ``queue.resolve()`` from within the running loop; or
-          - off-loop, when the sync escalation MCP tool ``resolve_issue`` runs
-            on a FastMCP threadpool worker — there is no running loop in that
-            thread, so a bare ``asyncio.create_task`` raises ``RuntimeError:
-            no running event loop`` (the 2026-05-29 reify failure: the
-            cascade-unblock flip was dropped AND, had it been wired, the
-            scheduler auto-resume would have been too).
+        The escalation callbacks already arrive on the loop: the harness
+        registers them with the queue's ``deliver_on``
+        (``escalation/src/escalation/callback_delivery.py``).  The off-loop
+        branch below serves this method's other callers, and registrants
+        without a loop (tests); there a bare ``asyncio.create_task`` would
+        raise ``RuntimeError: no running event loop``.
 
         On-loop: ``create_task`` + register in ``_background_tasks`` so callers
         awaiting that set still observe the work (preserves the cascade unit
