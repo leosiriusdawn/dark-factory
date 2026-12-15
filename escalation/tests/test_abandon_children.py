@@ -31,7 +31,6 @@ from escalation.abandon_children import (
     TaskCancelArgs,
     UnverifiedCause,
     ViewUnavailable,
-    WouldRefuse,
     cascade_layers,
     cascade_task_args,
     cascade_task_ids,
@@ -203,7 +202,7 @@ def _map(*keys: int) -> AbandonDispositions:
 def _verdict(
     *views: CancelChildrenView | ViewUnavailable,
     dispositions: AbandonDispositions | None = None,
-) -> Clear | Refused | WouldRefuse:
+) -> Clear | Refused:
     return preflight_verdict(
         {view.task_id: view for view in views},
         head=P,
@@ -221,7 +220,7 @@ def _refused(verdict: object, code: CancelChildrenRefusalCode) -> dict[str, Any]
 
 
 class TestUndispositioned:
-    def test_an_uncovered_live_child_refuses_under_enforce(self) -> None:
+    def test_an_uncovered_live_child_refuses(self) -> None:
         row = child_row(C2)
 
         payload = _refused(_verdict(family_view(P, row)), CancelChildrenRefusalCode.UNDISPOSITIONED)
@@ -276,11 +275,10 @@ class TestUndispositioned:
 
 
 class TestUnknown:
-    @pytest.mark.parametrize('enforce', [True, False])
-    def test_a_key_no_cascade_parent_lists_refuses(self, enforce: bool) -> None:
+    def test_a_key_no_cascade_parent_lists_refuses(self) -> None:
         rows = (child_row(C2),)
 
-        verdict = _verdict(family_view(P, *rows, enforce=enforce), dispositions=_map(C2, 999))
+        verdict = _verdict(family_view(P, *rows), dispositions=_map(C2, 999))
 
         payload = _refused(verdict, CancelChildrenRefusalCode.UNKNOWN)
         assert payload['task_id'] == str(P)

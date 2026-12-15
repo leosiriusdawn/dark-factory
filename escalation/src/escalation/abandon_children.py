@@ -47,7 +47,6 @@ __all__ = [
     'TaskCancelArgs',
     'UnverifiedCause',
     'ViewUnavailable',
-    'WouldRefuse',
     'cascade_layers',
     'cascade_task_args',
     'cascade_task_ids',
@@ -160,14 +159,7 @@ class Refused:
     payload: Mapping[str, Any]
 
 
-@dataclass(frozen=True)
-class WouldRefuse:
-    """Observe mode: the abandon proceeds, reporting the refusal enforce would return."""
-
-    payload: Mapping[str, Any]
-
-
-PreflightVerdict = Clear | Refused | WouldRefuse
+PreflightVerdict = Clear | Refused
 
 
 def _refusal(
@@ -282,7 +274,7 @@ def _unknown(
 
 def _undispositioned(
     parent: CancelChildrenView, dispositions: AbandonDispositions, cascade: frozenset[int]
-) -> Refused | WouldRefuse | None:
+) -> Refused | None:
     defaulted_keep = [
         row.key for row in parent.children
         if row.named_superseder and row.key not in dispositions.child_keys
@@ -304,7 +296,7 @@ def _undispositioned(
         external_dependents_checked=parent.external_dependents_checked,
         skill=CANCEL_CHILDREN_SKILL,
     )
-    return Refused(payload) if parent.enforce else WouldRefuse(payload)
+    return Refused(payload)
 
 
 def preflight_verdict(
@@ -316,8 +308,7 @@ def preflight_verdict(
 ) -> PreflightVerdict:
     """Whether the gate would refuse the abandon's cancels: one verdict, first refusal wins.
 
-    cascade is every task the abandon cancels, head included; each must have a view. Only
-    undispositioned follows the view's enforce flag, as it does at the gate.
+    cascade is every task the abandon cancels, head included; each must have a view.
     """
     read: dict[int, CancelChildrenView] = {}
     for task in sorted(cascade):
