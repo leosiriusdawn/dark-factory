@@ -17,7 +17,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from shared.cli_invoke import AgentFailureKind, AgentResult, classify_agent_failure
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_result import AgentResult
 
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.server_error_failure import is_server_error_failure

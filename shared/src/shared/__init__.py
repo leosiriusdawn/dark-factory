@@ -16,6 +16,12 @@ if TYPE_CHECKING:
     # (Python executes a package's __init__ before any submodule), dragging
     # pydantic, yaml, aiosqlite, dotenv and aiohttp into stdlib-only consumers
     # such as `shared.locking` and `shared.task_claimant`.
+    from shared.agent_failure import (
+        AgentFailureClass,
+        AgentFailureKind,
+        build_failure_message,
+        classify_agent_failure,
+    )
     from shared.agent_result import AgentVerdict, extract_agent_verdict
     from shared.async_sqlite_base import (
         AsyncSqliteBase,
@@ -30,15 +36,9 @@ if TYPE_CHECKING:
         CAP_HIT_RESUME_PROMPT,
         CRASH_RECOVERY_RESUME_PROMPT,
         PROGRESS_TIMEOUT_RESUME_PROMPT,
-        AgentFailureClass,
-        AgentFailureKind,
-        AgentResult,
         AllAccountsCappedException,
         PromptBuilder,
         TranscriptEvidence,
-        build_failure_message,
-        classify_agent_failure,
-        classify_cap_kill,
         claude_binary_spec,
         count_transcript_turns,
         detect_ended_awaiting_background,
@@ -47,10 +47,6 @@ if TYPE_CHECKING:
         ended_awaiting_background_for_session,
         invoke_claude_agent,
         invoke_with_cap_retry,
-        is_cli_invocation_rejected,
-        is_server_error_status,
-        is_timed_out_with_progress,
-        is_zero_output_timeout,
         note_unreadable_transcript,
         read_transcript_records,
         require_non_blank_prompt,
@@ -60,6 +56,15 @@ if TYPE_CHECKING:
         transcript_evidence_for_session,
         transcript_exists,
         transcript_model_id_for_session,
+    )
+    from shared.cli_result import (
+        AgentResult,
+        CliSubtype,
+        classify_cap_kill,
+        is_cli_invocation_rejected,
+        is_server_error_status,
+        is_timed_out_with_progress,
+        is_zero_output_timeout,
     )
     from shared.config_models import AccountConfig, UsageCapConfig
     from shared.cost_store import CostStore
@@ -100,6 +105,11 @@ __version__ = '0.1.0'
 #: the TYPE_CHECKING block — in neither this map nor __all__ — type-checks
 #: cleanly and fails at the consumer's import site; add all three together.
 _SYMBOL_MODULE: dict[str, str] = {
+    # shared.agent_failure
+    'AgentFailureClass': 'agent_failure',
+    'AgentFailureKind': 'agent_failure',
+    'build_failure_message': 'agent_failure',
+    'classify_agent_failure': 'agent_failure',
     # shared.agent_result
     'AgentVerdict': 'agent_result',
     'extract_agent_verdict': 'agent_result',
@@ -111,19 +121,15 @@ _SYMBOL_MODULE: dict[str, str] = {
     'apply_wal_pragmas': 'async_sqlite_base',
     'connect_daemon': 'async_sqlite_base',
     # shared.cli_invoke
+    # The transitional alias of CliSubtype.ERROR_MAX_BUDGET_USD; ο3 (task
+    # 9898) deletes it with cli_invoke's re-export block.
     'BUDGET_EXHAUSTED_SUBTYPE': 'cli_invoke',
     'CAP_HIT_RESUME_PROMPT': 'cli_invoke',
     'CRASH_RECOVERY_RESUME_PROMPT': 'cli_invoke',
     'PROGRESS_TIMEOUT_RESUME_PROMPT': 'cli_invoke',
-    'AgentFailureClass': 'cli_invoke',
-    'AgentFailureKind': 'cli_invoke',
     'PromptBuilder': 'cli_invoke',
-    'AgentResult': 'cli_invoke',
     'AllAccountsCappedException': 'cli_invoke',
     'TranscriptEvidence': 'cli_invoke',
-    'build_failure_message': 'cli_invoke',
-    'classify_agent_failure': 'cli_invoke',
-    'classify_cap_kill': 'cli_invoke',
     'claude_binary_spec': 'cli_invoke',
     'count_transcript_turns': 'cli_invoke',
     'detect_ended_awaiting_background': 'cli_invoke',
@@ -132,10 +138,6 @@ _SYMBOL_MODULE: dict[str, str] = {
     'ended_awaiting_background_for_session': 'cli_invoke',
     'invoke_claude_agent': 'cli_invoke',
     'invoke_with_cap_retry': 'cli_invoke',
-    'is_cli_invocation_rejected': 'cli_invoke',
-    'is_server_error_status': 'cli_invoke',
-    'is_timed_out_with_progress': 'cli_invoke',
-    'is_zero_output_timeout': 'cli_invoke',
     'note_unreadable_transcript': 'cli_invoke',
     'read_transcript_records': 'cli_invoke',
     'require_non_blank_prompt': 'cli_invoke',
@@ -145,6 +147,14 @@ _SYMBOL_MODULE: dict[str, str] = {
     'transcript_evidence_for_session': 'cli_invoke',
     'transcript_exists': 'cli_invoke',
     'transcript_model_id_for_session': 'cli_invoke',
+    # shared.cli_result
+    'AgentResult': 'cli_result',
+    'classify_cap_kill': 'cli_result',
+    'CliSubtype': 'cli_result',
+    'is_cli_invocation_rejected': 'cli_result',
+    'is_server_error_status': 'cli_result',
+    'is_timed_out_with_progress': 'cli_result',
+    'is_zero_output_timeout': 'cli_result',
     # shared.config_models
     'AccountConfig': 'config_models',
     'UsageCapConfig': 'config_models',
@@ -247,6 +257,7 @@ __all__ = [
     'AgentFailureClass',
     'AgentFailureKind',
     'AgentResult',
+    'CliSubtype',
     'PromptBuilder',
     'AllAccountsCappedException',
     'TranscriptEvidence',

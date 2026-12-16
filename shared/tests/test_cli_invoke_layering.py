@@ -535,9 +535,10 @@ def moved_name_uses(
             and len(node.args) >= 2
             and is_old_module(node.args[0])
             and isinstance(node.args[1], ast.Constant)
-            and node.args[1].value in moved
+            and isinstance(patched := node.args[1].value, str)
+            and patched in moved
         ):
-            use(node, node.args[1].value, 'patch')
+            use(node, patched, 'patch')
     return uses
 
 
@@ -646,7 +647,10 @@ def test_no_path_sits_under_two_owners() -> None:
             and node.target.id in {'IMPORT_ALLOWLIST', 'PATCH_ALLOWLIST'}
             and isinstance(node.value, ast.Dict)
         ):
-            keys = [k.value for k in node.value.keys if isinstance(k, ast.Constant)]
+            keys = [
+                k.value for k in node.value.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            ]
             repeated += sorted({k for k in keys if keys.count(k) > 1})
     assert not repeated, f'paths listed twice: {repeated}'
     split = sorted(

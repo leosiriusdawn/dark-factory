@@ -289,19 +289,13 @@ PromptBuilder = Callable[[], Awaitable[str | None]]
 
 
 __all__ = [
-    'BUDGET_EXHAUSTED_SUBTYPE',
+    'BUDGET_EXHAUSTED_SUBTYPE',  # transitional alias; ο3 (task 9898) deletes it
     'CAP_HIT_RESUME_PROMPT',
     'CRASH_RECOVERY_RESUME_PROMPT',
     'PROGRESS_TIMEOUT_RESUME_PROMPT',
-    'AgentFailureClass',
-    'AgentFailureKind',
-    'AgentResult',
     'AllAccountsCappedException',
     'PromptBuilder',
     'TranscriptEvidence',
-    'build_failure_message',
-    'classify_agent_failure',
-    'classify_cap_kill',
     'claude_binary_spec',
     'count_transcript_turns',
     'detect_ended_awaiting_background',
@@ -310,10 +304,6 @@ __all__ = [
     'ended_awaiting_background_for_session',
     'invoke_claude_agent',
     'invoke_with_cap_retry',
-    'is_cli_invocation_rejected',
-    'is_server_error_status',
-    'is_timed_out_with_progress',
-    'is_zero_output_timeout',
     'note_unreadable_transcript',
     'read_transcript_records',
     'require_non_blank_prompt',
