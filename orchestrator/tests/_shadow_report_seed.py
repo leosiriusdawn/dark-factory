@@ -78,6 +78,13 @@ ALL_SETTLED_TITLE = (
 )
 ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
 
+# The per-stratum section's title and columns, pinned like CONTRACTED_COLUMNS.
+STRATA_TITLE = "per stratum: each line's own figures over one stratum's cells (repo/kind/path)"
+STRATA_COLUMNS = (
+    'candidate', 'stratum', 'pairs', 'outcome \u0394 [95% CI]', 'pair var', '$/outcome cand',
+    '$/outcome inc', 'tags',
+)
+
 # The architect (leg 1) section's title and columns, pinned like CONTRACTED_COLUMNS.
 ARCHITECT_TITLE = (
     'architect (leg 1): planned over the pairs, plan_quality the secondary reference-judged '
@@ -327,6 +334,19 @@ def architect_rows(text: str) -> list[dict[str, str]]:
             break
         rows.append(dict(zip(header, _row_cells(line), strict=True)))
     return rows
+
+
+def titled_rows(text: str, title: str) -> tuple[tuple[str, ...], list[dict[str, str]]]:
+    """The header and rows of the section under *title*, each row keyed by the header."""
+    lines = text.splitlines()
+    [index] = [i for i, line in enumerate(lines) if line == title]
+    header = tuple(_row_cells(lines[index + 1]))
+    rows = []
+    for line in lines[index + 2:]:
+        if not line.strip():
+            break
+        rows.append(dict(zip(header, _row_cells(line), strict=True)))
+    return header, rows
 
 
 def architect_header(text: str) -> tuple[str, ...]:

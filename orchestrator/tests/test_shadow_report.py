@@ -27,6 +27,8 @@ from _shadow_report_seed import (
     OPENED_AT,
     OTHER_CANDIDATE,
     PROJECT_ID,
+    STRATA_COLUMNS,
+    STRATA_TITLE,
     UNREVIEWED_METRICS,
     SeededProject,
     all_settled_rows,
@@ -47,6 +49,7 @@ from _shadow_report_seed import (
     table_header,
     table_row,
     table_rows,
+    titled_rows,
     write_landed_record,
 )
 from shared.project_layout import runs_db
@@ -633,7 +636,7 @@ _LINE_KEYS = {
     'cap_excluded', 'stuck', 'expired', 'failed', 'lost_to_restarts', 'rerun', 'abandoned_cost_usd',
     'abandoned_cost_credits', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
     'terminal_kind', 'leg_one_ended', 'tags', 'result_missing', 'landed_tests', 'landed_tests_unreadable',
-    'all_settled', 'iterations_per_step', 'active_secs', 'waited_secs',
+    'all_settled', 'iterations_per_step', 'active_secs', 'waited_secs', 'strata',
 }
 _COST_KEYS = {'usd_per_outcome', 'usd_imputed', 'credits_per_outcome', 'cost_basis'}
 
@@ -1317,6 +1320,7 @@ _ARCHITECT_KEYS = {
     'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'cap_excluded', 'stuck',
     'expired', 'failed', 'lost_to_restarts', 'rerun', 'abandoned_cost_usd', 'abandoned_cost_credits',
     'primary_outcome', 'plan_quality', 'candidate_cost', 'terminal_kind', 'tags', 'result_missing',
+    'strata',
 }
 
 
@@ -1515,3 +1519,97 @@ class TestArchitect:
         assert report.complete is False
         assert LineTag.RESULT_MISSING in _architect_line(report, CANDIDATE).tags
         assert gone.cell_id in render_text(report)
+
+
+_DF = ('df', 'feature', 'full')
+_REIFY = ('reify', 'bugfix', 'scoped')
+
+
+async def _seed_two_strata(project: SeededProject) -> None:
+    """df: three usable pairs at $1; reify: one usable and one not at $2, plus one unpaired."""
+    df = [seed_scored_cell(project, stratum=_DF, cost_usd=1.0) for _ in range(3)]
+    reify = [
+        seed_scored_cell(project, stratum=_REIFY, cost_usd=2.0),
+        seed_scored_cell(project, stratum=_REIFY, cost_usd=2.0, metrics={'tests_pass': False}),
+    ]
+    seed_scored_cell(project, stratum=_REIFY, reference_kind=ReferenceKind.NONE)
+    for cell in (*df, *reify):
+        await seed_production_cost(project.db_path, PROJECT_ID, cell.task_id, 4.0, _AFTER_OPEN)
+
+
+class TestStrata:
+    @pytest.mark.asyncio
+    async def test_a_line_carries_one_sorted_entry_per_stratum(self, project):
+        await _seed_two_strata(project)
+
+        line = _line(await _report(project, n_min=3), CANDIDATE)
+
+        assert [stratum.stratum for stratum in line.strata] == [_DF, _REIFY]
+        df, reify = line.strata
+        assert (df.pairs, df.unpaired, df.primary.mean) == (3, 0, 0.0)
+        assert (reify.pairs, reify.unpaired, reify.primary.mean) == (2, 1, -0.5)
+        assert reify.primary.variance == statistics.variance([0.0, -1.0])
+        assert reify.primary.ci_low is not None
+        assert (df.candidate_cost.usd_per_outcome, reify.candidate_cost.usd_per_outcome) == (1.0, 4.0)
+        assert df.incumbent_cost is not None and reify.incumbent_cost is not None
+        assert (df.incumbent_cost.usd_per_outcome, reify.incumbent_cost.usd_per_outcome) == (4.0, 4.0)
+        assert LineTag.UNDERPOWERED not in df.tags
+        assert LineTag.UNDERPOWERED in reify.tags
+
+    @pytest.mark.asyncio
+    async def test_a_stratum_reads_as_a_report_over_its_cells_alone(self, project, tmp_path):
+        await _seed_two_strata(project)
+        (tmp_path / 'alone').mkdir()
+        alone = make_project(tmp_path / 'alone')
+        for _ in range(3):
+            seed_scored_cell(alone, stratum=_DF)
+
+        [df, _] = _line(await _report(project), CANDIDATE).strata
+        whole = _line(await _report(alone), CANDIDATE)
+
+        assert (df.pairs, df.unpaired) == (whole.pairs, whole.unpaired)
+        assert df.primary == whole.primary
+
+    @pytest.mark.asyncio
+    async def test_an_architect_line_carries_strata_without_an_incumbent_cost(self, project):
+        seed_architect_cell(project, terminal_kind='planned', plan_steps=3, stratum=_DF)
+        seed_architect_cell(project, terminal_kind='declined', stratum=_REIFY)
+
+        line = _architect_line(await _architect_report(project), CANDIDATE)
+
+        assert [(s.stratum, s.pairs, s.primary.mean) for s in line.strata] == [
+            (_DF, 1, 0.0), (_REIFY, 1, -1.0),
+        ]
+        assert all(stratum.incumbent_cost is None for stratum in line.strata)
+
+    @pytest.mark.asyncio
+    async def test_the_json_lists_each_lines_strata(self, project):
+        await _seed_two_strata(project)
+
+        payload = json.loads(json.dumps((await _report(project, n_min=3)).to_dict()))
+
+        [line] = payload['lines']
+        assert [entry['stratum'] for entry in line['strata']] == [list(_DF), list(_REIFY)]
+        for entry in line['strata']:
+            assert set(entry) == {
+                'stratum', 'pairs', 'unpaired', 'primary_outcome', 'candidate_cost',
+                'incumbent_cost', 'tags',
+            }
+            assert set(entry['candidate_cost']) == _COST_KEYS
+        assert line['strata'][1]['tags'] == ['UNDERPOWERED']
+        assert line['strata'][1]['primary_outcome']['mean_difference'] == -0.5
+
+    @pytest.mark.asyncio
+    async def test_the_text_renders_a_titled_per_stratum_section(self, project):
+        await _seed_two_strata(project)
+
+        text = render_text(await _report(project, n_min=3))
+        header, rows = titled_rows(text, STRATA_TITLE)
+
+        assert header == STRATA_COLUMNS
+        assert [(row['candidate'], row['stratum'], row['pairs']) for row in rows] == [
+            (CANDIDATE, 'df/feature/full', '3'), (CANDIDATE, 'reify/bugfix/scoped', '2'),
+        ]
+        assert rows[1]['$/outcome cand'] == '4.00'
+        assert rows[1]['$/outcome inc'] == '4.00'
+        assert rows[1]['tags'] == 'UNDERPOWERED'
