@@ -84,6 +84,7 @@ from orchestrator import (
     verify_plan,
     verify_tests_only_selection,
 )
+from orchestrator.attempt_summary import AttemptSummary
 from orchestrator.build_canon import resolve_leg_launcher_reaping_stamped
 from orchestrator.cargo_scope import (
     discover_workspace_crates,
@@ -5976,6 +5977,9 @@ class VerifyResult:
     # None from a host predating the field, or junit reports that were written and none parsed.
     # Consumed and dropped by orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._recorded.
     leg_outcomes: tuple[LegOutcomes, ...] | None = field(default=None, compare=False)
+    # Task 14087: each module's census-shaped attempt summary record, attached on the task path
+    # by run_verification; archived on a green by verify_runner.py::RemoteRunner._archive_attempt_summaries.
+    attempt_summaries: tuple[AttemptSummary, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
     # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md
@@ -9671,6 +9675,7 @@ async def run_verification(
 
     worktree_log_paths: list[str] = []
     archive_log_paths: list[str] = []
+    attempt_summaries: tuple[AttemptSummary, ...] | None = None
     if role == 'merge':
         # Merge worktrees have .task/ scrubbed by design (git_ops.py); there
         # are no worktree log files to copy.  Write directly to the durable
@@ -9701,6 +9706,8 @@ async def run_verification(
             summary_record = _build_summary_payload(
                 runs, category, cause_hint, role=role,
             )
+            # A runner's worktree dies with it: the record also ships (task 14087).
+            attempt_summaries = (AttemptSummary(module_prefix, summary_record),)
             stamp = _archive_stamp()
             _archive_attempt_summary(
                 summary_record, archive_root, task_id, attempt_id,
@@ -9787,6 +9794,7 @@ async def run_verification(
         worktree_log_paths=worktree_log_paths,
         archive_log_paths=archive_log_paths,
         duration_secs=_wall_secs,
+        attempt_summaries=attempt_summaries,
         failing_test_ids=failing_test_ids,
         skipped_test_ids=skipped_test_ids,
         failing_test_ids_by_module=failing_test_ids_by_module,
@@ -10061,6 +10069,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         incomplete_causes=_aggregate_incomplete_causes(results),
         test_leg_failed=any(r.test_leg_failed for r in results),
         admission_legs=tuple(leg for r in results for leg in (r.admission_legs or ())) or None,
+        attempt_summaries=tuple(s for r in results for s in (r.attempt_summaries or ())) or None,
         units=_aggregate_units(results),
         cache_record=CacheRecord.concat(r.cache_record for r in results),
         junit_reports=tuple(report for r in results for report in r.junit_reports),

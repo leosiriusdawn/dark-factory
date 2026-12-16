@@ -64,6 +64,7 @@ from typing import (
 from shared.git_async import run_git
 
 from orchestrator import flake_ledger, verify, verify_outcome_store
+from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -546,7 +547,8 @@ def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
     Generic ``VerifyResult(**d)`` for every field but the nested wire fields
-    ``flake_suppression``, ``cache_report``, ``case_timings`` and ``leg_outcomes``, each rebuilt typed by
+    ``flake_suppression``, ``cache_report``, ``case_timings``, ``leg_outcomes`` and
+    ``attempt_summaries``, each rebuilt typed by
     its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
@@ -557,7 +559,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    None of the four rebuilds raises: a malformed sub-payload degrades to
+    None of the five rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
@@ -587,6 +589,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_outcomes = d.get('leg_outcomes')
         if raw_outcomes is not None:
             d = {**d, 'leg_outcomes': leg_outcomes_from_wire(raw_outcomes)}
+        raw_summaries = d.get('attempt_summaries')
+        if raw_summaries is not None:
+            d = {**d, 'attempt_summaries': attempt_summaries_from_wire(raw_summaries)}
     return VerifyResult(**d)
 
 
@@ -1236,6 +1241,17 @@ def _undotted(value: str, what: str) -> str:
     if '.' in value:
         raise ValueError(f'{what} {value!r} holds a ".", which separates the components of an archive file name')
     return value
+
+
+def _archive_infix(module_prefix: str | None) -> str:
+    """The archive-name infix for *module_prefix*: ``verify._make_infix`` of it, a dotted one refused.
+
+    The one rule both remote cost records (a leg's timings table and a module's
+    attempt summary) name their module by, so the census and
+    ``scripts/verify_log_junits.py::ArchiveName`` join the two on one infix.
+    Raises the :func:`_undotted` ValueError for a dotted *module_prefix*.
+    """
+    return verify._make_infix(None if module_prefix is None else _undotted(module_prefix, 'module prefix'))
 
 
 def _safe_name_component(name: str) -> str:
@@ -2180,9 +2196,12 @@ class RemoteRunner:
         *archive_root*, a red archives the remote stderr, the
         ``attempt-<spec.attempt_id>.remote-<name>.{test,lint,type}-<stamp>.log``
         streams and their ``.summary-<stamp>.json`` (role 'task'); a green archives
-        one ``.pass-summary-<stamp>.json``; either also archives each test leg's
-        ``<infix>[.<segment>].timings-<stamp>.json`` table, which is a cost
-        record, not a log.  The result's archive_log_paths name exactly those
+        one ``.pass-summary-<stamp>.json`` and each module's shipped attempt summary
+        record as ``<infix>.summary-<stamp>.json``, which
+        ``scripts/verify_budget_census.py::ARCHIVE_GLOB`` reads for per-leg durations
+        (:meth:`_archive_attempt_summaries`); either also archives each test leg's
+        ``<infix>[.<segment>].timings-<stamp>.json`` table.  Both are cost
+        records, not logs.  The result's archive_log_paths name exactly those
         log and summary workstation files and worktree_log_paths is emptied, since
         laptop paths mean nothing here.  *task_id* must equal ``spec.task_id``.
         With *archive_root* and an outcomes store, the verdict's per-test outcomes are
@@ -2234,6 +2253,7 @@ class RemoteRunner:
                     ),
                 )
                 archived = [pass_summary] if pass_summary is not None else []
+                self._archive_attempt_summaries(archive, outcome.result)
         result = dataclasses.replace(
             outcome.result,
             worktree_log_paths=[],
@@ -2650,12 +2670,35 @@ class RemoteRunner:
         module, segment = timings.module_prefix, timings.segment_label
 
         def name_tail(stamp: str) -> str:
-            infix = verify._make_infix(None if module is None else _undotted(module, 'module prefix'))
+            infix = _archive_infix(module)
             qualifier = '' if segment is None else f'.{_undotted(segment, "segment label")}'
             return f'{infix}{qualifier}.timings-{stamp}.json'
 
         self._archive_file(
             archive, 'timings', name_tail, lambda: json.dumps(timings.table.to_wire(), sort_keys=True),
+        )
+
+    def _archive_attempt_summaries(self, archive: _RemoteArchiveTarget, result: VerifyResult) -> None:
+        """Archive each module's attempt summary record *result* shipped, one file per module (task 14087).
+
+        Named ``attempt-<attempt_id>.remote-<safe_name><infix>.summary-<stamp>.json``,
+        the infix spelled as :meth:`_archive_case_timings` spells it, so
+        ``scripts/verify_budget_census.py`` keys the record on its module, as it
+        keys a local one. A dotted module prefix is refused with a WARNING
+        (:func:`_undotted`) and costs only its own record. A cost record, never a log path.
+        """
+        for summary in result.attempt_summaries or ():
+            self._archive_attempt_summary(archive, summary)
+
+    def _archive_attempt_summary(self, archive: _RemoteArchiveTarget, summary: AttemptSummary) -> None:
+        module = summary.module_prefix
+
+        def name_tail(stamp: str) -> str:
+            infix = _archive_infix(module)
+            return f'{infix}.summary-{stamp}.json'
+
+        self._archive_file(
+            archive, 'attempt summary', name_tail, lambda: json.dumps(summary.record, indent=2, sort_keys=True),
         )
 
     def _archive_failure_stderr(

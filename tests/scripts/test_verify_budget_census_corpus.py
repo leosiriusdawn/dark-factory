@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from verify_budget_census import parse_record_path
+from verify_budget_census import load_records, parse_record_path, select_full_suite_legs
 from verify_budget_census_fixture import (
     FULL_SUITE,
     STAMP_SEC,
@@ -25,9 +25,11 @@ from verify_budget_census_fixture import (
     run_main,
     summary_payload,
     write_archive_record,
+    write_archived_summary,
     write_module_yaml,
     write_worktree_record,
 )
+from verify_log_junits import ArchiveName
 
 
 class TestFixtureBuildersEmitLiveShapedPaths:
@@ -166,6 +168,82 @@ class TestParseRecordPathArchiveCorpus:
 
         assert record is not None
         assert record.role is None
+
+
+class TestParseRecordPathRemoteRunner:
+    """Task 14087: an archive name's `.remote-<runner>` first qualifier names the runner, not a module.
+
+    The writer is orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._archive_attempt_summaries
+    (a green's per-module records) and ::RemoteRunner._archive_remote_output (a red's streams summary).
+    """
+
+    def test_a_remote_per_module_record_names_its_runner_and_its_module(self, tmp_path):
+        record = parse_record_path(
+            write_archive_record(tmp_path, '7494', f'attempt-2.remote-laptop.orchestrator.summary-{STAMP_US}.json'),
+        )
+
+        assert record is not None
+        assert (record.runner, record.module_prefix, record.attempt, record.corpus, record.archived_at) == (
+            'laptop', 'orchestrator', 2, 'archive', STAMP_US,
+        )
+
+    def test_a_local_archive_record_has_no_runner(self, tmp_path):
+        record = parse_record_path(
+            write_archive_record(tmp_path, '7494', f'attempt-1.orchestrator.summary-{STAMP_US}.json'),
+        )
+
+        assert record is not None
+        assert record.runner is None
+
+    def test_a_worktree_record_has_no_runner_and_keeps_a_remote_infix_as_its_module(self, tmp_path):
+        """Remote artefacts exist only in the archive, so a worktree name carries no runner qualifier."""
+        record = parse_record_path(
+            write_worktree_record(tmp_path, '3353', 'attempt-1.remote-buildbox.summary.json'),
+        )
+
+        assert record is not None
+        assert (record.runner, record.module_prefix) == (None, 'remote-buildbox')
+
+    def test_a_remote_reds_streams_summary_names_its_runner_and_no_module(self, tmp_path):
+        record = parse_record_path(
+            write_archive_record(tmp_path, '7494', f'attempt-4.remote-laptop.summary-{STAMP_US}.json'),
+        )
+
+        assert record is not None
+        assert (record.runner, record.module_prefix) == ('laptop', None)
+
+    @pytest.mark.parametrize(
+        'name',
+        [
+            f'attempt-2.remote-laptop.orchestrator.summary-{STAMP_US}.json',
+            f'attempt-1.orchestrator.summary-{STAMP_SEC}.json',
+            f'attempt-4.remote-laptop.summary-{STAMP_US}.json',
+            f'attempt-1.remote-laptop.tests_scripts.summary-{STAMP_SEC}.json',
+            f'attempt-3.summary-{STAMP_US}.json',
+        ],
+    )
+    def test_the_census_and_verify_log_junits_read_one_archive_grammar(self, tmp_path, name):
+        """The census may not import verify_log_junits (it would pull in `shared`), so the agreement is pinned here."""
+        record = parse_record_path(write_archive_record(tmp_path, '7494', name))
+        parsed = ArchiveName.parse(name)
+
+        assert record is not None
+        assert parsed is not None
+        assert (record.attempt, record.runner, record.module_prefix) == (parsed.attempt, parsed.runner, parsed.infix)
+
+    def test_a_remote_green_record_is_selected_as_its_modules_full_suite_leg(self, tmp_path):
+        write_module_yaml(tmp_path)
+        write_archived_summary(
+            tmp_path, '7494', f'attempt-2.remote-laptop.orchestrator.summary-{STAMP_US}.json',
+            summary_payload(command_entry(duration_secs=1234.5), role='task', rc=0, category='passed'),
+        )
+
+        selection = select_full_suite_legs(
+            load_records([tmp_path]), expected=FULL_SUITE, prefix='orchestrator', role='task',
+        )
+
+        (leg,) = selection.legs
+        assert (leg.where.runner, leg.duration_secs) == ('laptop', 1234.5)
 
 
 class TestParseRecordPathRoleClassification:
