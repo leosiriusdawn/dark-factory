@@ -1338,7 +1338,9 @@ debugger, reviewer and any other) is included.
 
 - *List basis*: each role's recorded list dollars (`EvalMetrics.role_usage[role].cost_usd`)
   plus the verify term. A role whose `cost_source` is `unpriced_proxy` has no list price, so
-  the cell is unpriced on this basis. A subscription arm's list dollars are modelled and carry
+  the cell is unpriced on this basis. A role whose `cost_source` is `mixed` across more than one
+  dispatched model is unpriced too, on both bases, since the blend may hide an `unpriced_proxy`
+  share; on one model `mixed` only blends cache-rate variants and keeps its price. A subscription arm's list dollars are modelled and carry
   `[imputed]` where printed (decision 16).
 - *Plan basis*: what the operator's purchases make each role cost. How a role's model is bought
   is decided by ordered rules over tracked tables, never by a candidate's name
@@ -1353,7 +1355,11 @@ debugger, reviewer and any other) is included.
      login; a cell cannot show which codex credential served it;
   4. a model with its own weekly limit (`shared/usage_gate.py::scope_for` over
      `usage_cap.scoped_cap_models`, i.e. Fable): the Claude seat at the scoped rate, list dollars
-     x weekly seat price / the scoped weekly limit;
+     x weekly seat price / the scoped weekly limit. Caveat: this rule keys on the scoping
+     config, which is also an enforcement kill switch (`[]` disables scoping). With scoping
+     disabled, a Fable model in `routing.allowed_models` falls to rule 5 and is priced at the general
+     seat rate, under-pricing it on the plan basis although what the subscription costs has not
+     changed; read a plan-basis Fable figure with scoping disabled as a floor;
   5. a model in `routing.allowed_models`: the Claude seat, list dollars x (monthly seat price x
      currency rate x 12/52 / weekly limit in list dollars);
   6. anything else: unpriced, naming the model.
@@ -1370,7 +1376,10 @@ with a 90% percentile bootstrap interval resampling tasks (`evals/paired_stats.p
 bootstrap_ratio_of_sums`, seeded like its siblings). The `below 1` column says `yes` exactly
 when the interval's upper end is below 1. Beside both bases the line carries the blind
 side-by-side judging record against the control (task 11771) and both arms' landed-test shares
-(task 11772); active minutes per finished task, by the same fallback rule, come last.
+(task 11772), both over the line's own cells on its measured tasks; a record that cannot be read
+is named in the machine form (`judging_unreadable`, `landed_unreadable`) and marks its column
+`[N unreadable]`, never shrinking it silently. Active minutes per finished task, by the same
+fallback rule, come last.
 
 **The price sheet.** Prices are instance-specific, so they live outside the repo in a private
 YAML: `$ORCH_EVAL_PRICE_SHEET`, else `$XDG_CONFIG_HOME/orchestrator/eval-price-sheet.yaml`,
@@ -1379,7 +1388,7 @@ else `~/.config/orchestrator/eval-price-sheet.yaml` (the directory resolved once
 eval-shadow report --price-sheet PATH` overrides both for one run. Its schema is
 `evals/price_sheet.py`'s; `config/eval-price-sheet.example.yaml` shows its shape with
 placeholder prices, and a test loads that example so the two cannot drift. The report has no
-built-in prices:
+built-in prices, and reads the sheet only when the implementer shape is in the report:
 
 - *missing sheet*: the plan basis is unavailable, with the reason naming the path; the list basis
   prints model spend plus fallback only, flagged partial, saying the verify and escalation terms
