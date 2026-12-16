@@ -311,6 +311,12 @@ class AgentResult:
     """Per-invocation MCP servers the caller required that the session's
     transcript shows never registered. Stamped by the orchestrator; empty means
     none missing or not checked."""
+    failed_mcp_servers: tuple[FailedMcpServer, ...] = ()
+    """The required MCP servers this process's transcript reported failed to
+    connect. Set only when the watchdog ended the run for that reason
+    (``MCP_CONNECT_FAILED``), and such a run is never a success. Distinct from
+    ``unregistered_mcp_servers``, which the orchestrator stamps once its
+    recovery gives up."""
     bridge_settings: BridgeSettings | None = None
     resumed: bool = False
     """True when the returned attempt was dispatched with ``--resume``.  A
@@ -747,7 +753,8 @@ def parse_claude_output(
     """Parse Claude Code JSON output into AgentResult.
 
     timed_out, transcript_turns, model_id and agentic_turns are propagated
-    directly from result on every return path.
+    directly from result on every return path.  So is failed_mcp_servers, and
+    a run carrying it is never a success, whatever its output says.
 
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
     actually spawned: a resumed process reports its session's running total,
@@ -782,6 +789,7 @@ def parse_claude_output(
         )
         return AgentResult(
             success=False,
+            failed_mcp_servers=result.failed_mcp_servers,
             output='Agent produced no output',
             subtype=empty_output_subtype,
             stderr=result.stderr,
@@ -801,7 +809,8 @@ def parse_claude_output(
         data = None
     if not isinstance(data, dict):
         return AgentResult(
-            success=result.returncode == 0,
+            success=result.returncode == 0 and not result.failed_mcp_servers,
+            failed_mcp_servers=result.failed_mcp_servers,
             output=result.stdout,
             subtype=CliSubtype.TEXT_OUTPUT,
             stderr=result.stderr,
@@ -876,6 +885,12 @@ def parse_claude_output(
     # stays False and ``schema_tool_denied`` is flagged so callers raise a loud,
     # un-suppressed escalation to get build_claude_argv's tool scoping fixed.  Priority is
     # "get it fixed"; silent recovery is exactly the trap that hid the outage.
+    # A required MCP server failed to connect and the watchdog ended the run
+    # (task 14083): applied after the downgrade and the salvage above, so a
+    # salvaged payload cannot rescue a session that ran without its tools.
+    if result.failed_mcp_servers:
+        is_success = False
+
     denied = _denied_tool_names(data.get('permission_denials'))
     schema_tool_denied = (
         not is_success and not isinstance(structured, dict) and SCHEMA_OUTPUT_TOOL in denied
@@ -883,6 +898,7 @@ def parse_claude_output(
 
     return AgentResult(
         success=is_success,
+        failed_mcp_servers=result.failed_mcp_servers,
         output=output_text,
         cost_usd=process_cost.cost_usd,
         duration_ms=duration,

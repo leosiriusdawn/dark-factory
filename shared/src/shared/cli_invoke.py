@@ -1928,6 +1928,10 @@ async def invoke_with_cap_retry(
     account pool for a local argument error the API never saw.  Once the budget
     is spent the failed result is returned unchanged for normal steward
     handling — a second consecutive rejection is deterministic, not a glitch.
+
+    A result carrying ``failed_mcp_servers`` (the watchdog ended the run on a
+    required MCP server's connect failure) is returned after its one dispatch,
+    ahead of every classifier branch: the caller resumes that session itself.
     """
     model = invoke_kwargs.get('model', 'opus')
     original_prompt = invoke_kwargs.get('prompt', '')
@@ -2273,6 +2277,21 @@ async def invoke_with_cap_retry(
                     ):
                         cap_hit_resume_session_ids.append(cap_rearmed_session_id)
                         cap_rearmed_session_id = None
+
+                    # A required MCP server failed to connect and the watchdog
+                    # ended the run (task 14083).  Fast, zero-cost and turn-less,
+                    # it would read as a heuristic cap or a zero-output wedge
+                    # below; nothing about the account failed, and the caller
+                    # owns the recovery (a resume of this same session).
+                    if result.failed_mcp_servers:
+                        logger.warning(
+                            f'{label}: required MCP server(s) failed to connect '
+                            f'({", ".join(s.name for s in result.failed_mcp_servers)}) '
+                            f'on account {account_name} — returning to the caller, '
+                            f'which owns the resume',
+                        )
+                        slot.confirm(result.cost_usd)
+                        break
 
                     outcome = classify_invocation(result, strict_confirm=True, backend=backend)
 
@@ -3183,6 +3202,7 @@ async def _invoke_claude(
     *,
     endpoint: ClaudeEndpoint | None = None,
     server_error_startup_grace_secs: float | None = None,
+    required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner,
 ) -> AgentResult:
     """Invoke Claude Code CLI."""
@@ -3281,6 +3301,7 @@ async def _invoke_claude(
                 working_idle_secs=working_idle_secs,
                 absolute_cap_secs=absolute_cap_secs,
                 server_error_startup_grace_secs=server_error_startup_grace_secs,
+                required_mcp_servers=required_mcp_servers,
             ),
         )
         agent_result = parse_claude_output(
@@ -4265,6 +4286,7 @@ async def invoke_claude_agent(
     *,
     endpoint: ClaudeEndpoint | None = None,
     server_error_startup_grace_secs: float | None = None,
+    required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner = run_cli_subprocess,
 ) -> AgentResult:
     """Invoke Claude Code CLI and return structured result.
@@ -4354,6 +4376,10 @@ async def invoke_claude_agent(
     transcript proves startup completed outlive *startup_grace_secs* up to
     this bound (C5); ``None`` leaves today's behaviour.
 
+    *required_mcp_servers* go on the ``TranscriptWatch``: a connect failure of
+    one of them, reported in this process's transcript, ends the run early
+    with ``AgentResult.failed_mcp_servers`` set.
+
     *runner* spawns the CLI; tests inject one in place of
     ``run_cli_subprocess``.
     """
@@ -4387,5 +4413,6 @@ async def invoke_claude_agent(
         resume_prior_total_cost_usd=resume_prior_total_cost_usd,
         endpoint=endpoint,
         server_error_startup_grace_secs=server_error_startup_grace_secs,
+        required_mcp_servers=required_mcp_servers,
         runner=runner,
     )

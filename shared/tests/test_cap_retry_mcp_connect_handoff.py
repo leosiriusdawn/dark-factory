@@ -30,6 +30,7 @@ _FAILED = (FailedMcpServer('plan-tools', 'CONNECT_TIMEOUT'),)
 def _mcp_killed() -> AgentResult:
     return AgentResult(
         success=False,
+        output='',
         failed_mcp_servers=_FAILED,
         cost_usd=0.0,
         turns=0,
@@ -45,6 +46,7 @@ async def _run(gate, invoke: scripted_invoke, **kwargs: Any) -> AgentResult:
             prompt='do the task',
             invoke_fn=invoke,
             max_cap_retries=2,
+            cap_wait_sanity_secs=5.0,
             **kwargs,
         )
 
