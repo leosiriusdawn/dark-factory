@@ -62,6 +62,7 @@ from orchestrator.offline_lane_confirm import (
     serial_confirm_command,
 )
 from orchestrator.offline_lane_records import (
+    FIRST_LINE_MAX_CHARS,
     LEGACY_INFRA_COMMAND,
     LEGACY_NUMERIC_COMMAND,
     EndedBy,
@@ -108,6 +109,19 @@ _VERIFY_USAGE_DUMP = (
     '\n'
     'Options:\n'
     '  --scope <all|rust|gui|infra>  Restrict verification to a subsystem.\n'
+)
+
+_CONFTEST_IMPORT_ERROR = (
+    "ImportError while loading conftest '/wt/fused-memory/tests/conftest.py'.",
+    'tests/conftest.py:12: in <module>',
+    '    import openai',
+    "E   ModuleNotFoundError: No module named 'openai'",
+)
+_TRACEBACK_IMPORT_ERROR = (
+    'Traceback (most recent call last):',
+    '  File "/p/cli.py", line 3, in <module>',
+    '    from y import X',
+    "ImportError: cannot import name 'X' from 'y' (/p/y.py)",
 )
 
 
@@ -507,6 +521,72 @@ class TestConfirmUnconfirmable:
         assert runner.calls == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('leg', [Leg.GENERIC, Leg.INFRA])
+    @pytest.mark.parametrize(
+        ('lines', 'returncode', 'detail'),
+        [
+            (_CONFTEST_IMPORT_ERROR, 4, "exit 4: ModuleNotFoundError: No module named 'openai'"),
+            (_TRACEBACK_IMPORT_ERROR, 1, "exit 1: ImportError: cannot import name 'X' from 'y' (/p/y.py)"),
+        ],
+        ids=['conftest-load', 'traceback'],
+    )
+    async def test_a_red_detection_naming_no_test_that_printed_an_import_error_names_it(
+        self, tmp_path: Path, leg: Leg, lines: tuple[str, ...], returncode: int, detail: str,
+    ) -> None:
+        target = _generic(tmp_path) if leg is Leg.GENERIC else ConfirmTarget.infra(tmp_path)
+        log = tmp_path / 'detect.log'
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        runner = _FakeRunner(_rerun())
+
+        outcome = await confirm(target, replace(_run(returncode=returncode), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_IMPORT_ERROR, detail)
+        assert runner.calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'lines',
+        [
+            (
+                'Traceback (most recent call last):',
+                '  File "/p/cli.py", line 3, in <module>',
+                "UnicodeEncodeError: 'ascii' codec can't encode character",
+            ),
+            (
+                "  warning: ModuleNotFoundError: No module named 'x'",
+                "see ImportError: cannot import name 'X' from 'y'",
+                "E  ModuleNotFoundError: No module named 'x'",
+            ),
+        ],
+        ids=['no-import-error', 'indented-or-mid-line'],
+    )
+    async def test_import_error_text_not_starting_a_line_is_not_an_import_error(
+        self, tmp_path: Path, lines: tuple[str, ...],
+    ) -> None:
+        log = tmp_path / 'detect.log'
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        runner = _FakeRunner(_rerun())
+
+        outcome = await confirm(_generic(tmp_path), replace(_run(returncode=3), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '3')
+        assert runner.calls == []
+
+    @pytest.mark.asyncio
+    async def test_an_import_error_line_in_the_detail_is_capped(self, tmp_path: Path) -> None:
+        exception = f"ModuleNotFoundError: No module named '{'x' * 600}'"
+        log = tmp_path / 'detect.log'
+        log.write_text(f'E   {exception}\n', encoding='utf-8')
+
+        outcome = await confirm(
+            _generic(tmp_path), replace(_run(returncode=4), output_path=str(log)), _FakeRunner(_rerun()),
+        )
+
+        assert isinstance(outcome, Unconfirmable)
+        assert outcome.reason is UnconfirmableReason.DETECT_IMPORT_ERROR
+        assert outcome.detail == f'exit 4: {exception[:FIRST_LINE_MAX_CHARS]}'
+
+    @pytest.mark.asyncio
     async def test_an_id_failing_the_round_trip_runs_no_confirm(self, tmp_path: Path) -> None:
         runner = _FakeRunner(_rerun())
         detect = _run(('tests/t.py::test_ok', 'failed'), ('tests/t.py::test_a[x', 'failed'))
@@ -578,6 +658,7 @@ class TestConfirmUnconfirmable:
             UnconfirmableReason.DETECT_SIGNAL_ENDED,
             UnconfirmableReason.DETECT_TIMED_OUT,
             UnconfirmableReason.DETECT_RED_NAMED_NO_TEST,
+            UnconfirmableReason.DETECT_IMPORT_ERROR,
             UnconfirmableReason.ID_FAILED_ROUND_TRIP,
             UnconfirmableReason.CONFIRM_SIGNAL_ENDED,
             UnconfirmableReason.CONFIRM_TIMED_OUT,
@@ -1170,6 +1251,29 @@ class TestRealPytestGenericLeg:
         outcome = await _confirm(store, LANE, project, await _detect(store, LANE, project))
 
         assert outcome == Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, 'tests/test_t.py::test_a[a]')
+        assert store.last_record(LANE.name, Phase.CONFIRM) is None
+
+    @pytest.mark.large
+    @pytest.mark.asyncio
+    async def test_a_detection_whose_conftest_cannot_import_a_module_is_an_import_error(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        project = tmp_path / 'wt'
+        (project / 'tests').mkdir(parents=True)
+        write_pytest_config(project)
+        (project / 'tests' / 'conftest.py').write_text('import df_lane_absent_module_14066\n')
+        (project / 'tests' / 'test_t.py').write_text('def test_ok():\n    assert True\n')
+
+        detect = await _detect(store, LANE, project)
+        assert detect.returncode == 4
+        assert detect.failures == ()
+
+        outcome = await _confirm(store, LANE, project, detect)
+
+        assert outcome == Unconfirmable(
+            UnconfirmableReason.DETECT_IMPORT_ERROR,
+            "exit 4: ModuleNotFoundError: No module named 'df_lane_absent_module_14066'",
+        )
         assert store.last_record(LANE.name, Phase.CONFIRM) is None
 
 

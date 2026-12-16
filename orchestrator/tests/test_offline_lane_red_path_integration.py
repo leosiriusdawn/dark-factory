@@ -591,6 +591,37 @@ async def test_scenario_22b_an_infra_crash_naming_no_test_is_unconfirmable(tmp_p
     assert len(lane.stub.invocations()) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2))
+async def test_scenario_22c_a_detection_that_could_not_import_a_module_files_an_import_error(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch)
+    detect = Run(
+        exit=4,
+        printed=(
+            "ImportError while loading conftest '/wt/fused-memory/tests/conftest.py'.",
+            'tests/conftest.py:12: in <module>',
+            '    import openai',
+            "E   ModuleNotFoundError: No module named 'openai'",
+        ),
+        complete=False,
+        junit=False,
+    )
+
+    first = await lane.advance(detect)
+    second = await lane.advance(detect)
+
+    for record in (first, second):
+        assert record.outcome == {
+            'arm': 'unconfirmable',
+            'reason': 'detect_import_error',
+            'detail': "exit 4: ModuleNotFoundError: No module named 'openai'",
+        }
+    assert len(lane.stub.invocations()) == 2
+    tasks = lane.store.lane_tasks()
+    assert len(tasks) == 1
+    assert 'Why no test could be confirmed: detect_import_error' in tasks[0]['description']
+
+
 async def note_hook(command, head, outcome, run_records) -> tuple[EvidenceNote, ...]:
     return (EvidenceNote(source='scenario-23', node=A, text='hook note for A'),)
 
