@@ -10305,7 +10305,9 @@ class TaskWorkflow:
             # (review_own_delta.py::own_delta_review_key, task 12591): a
             # passing review of its own work stands across a clean replay
             # onto another base.  A branch with no stack-base record has no
-            # such key, so its cache reads exactly as before.
+            # such key, so its cache reads exactly as before.  Only a task
+            # carrying the early-start mark can have a record, so an unmarked
+            # one reads no ledger and runs no extra git.
             review_tree_hash: str | None = None
             review_fingerprint: str | None = None
             review_own_delta: str | None = None
@@ -10315,11 +10317,12 @@ class TaskWorkflow:
                         self.worktree
                     )
                     review_fingerprint = self._reviewer_config_fingerprint()
-                    review_own_delta = await own_delta_review_key(
-                        _run, self.worktree,
-                        ledger=StackBaseLedger(self.git_ops.project_root, _run),
-                        branch=f'{self.git_ops.config.branch_prefix}{self.task_id}',
-                    )
+                    if self._early_start_marked():
+                        review_own_delta = await own_delta_review_key(
+                            _run, self.worktree,
+                            ledger=StackBaseLedger(self.git_ops.project_root, _run),
+                            branch=f'{self.git_ops.config.branch_prefix}{self.task_id}',
+                        )
                     for review_key in (review_tree_hash, review_own_delta):
                         if not review_key:
                             continue

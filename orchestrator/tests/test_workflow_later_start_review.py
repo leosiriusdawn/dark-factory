@@ -23,6 +23,7 @@ import pytest
 from _review_loop_harness import review_loop_workflow
 from _stacked_holder_scene import base_on_holder, stacked_on_holder
 from _stacked_repo import add_worktree, commit_files, git, ledger_of, make_repo, rev_parse
+from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import restack_own_delta
@@ -42,6 +43,9 @@ class _Repo:
         self.worktree = worktree
         self.base = base
         self.holder_tip = holder_tip
+        # A launch that stacks a branch marks its task; only a marked task's
+        # review reads the stack-base ledger.
+        self.marked = holder_tip is not None
 
     async def move_main(self) -> None:
         await commit_files(self.git_ops.project_root, {'m.txt': 'main moved\n'}, 'main moves')
@@ -98,6 +102,8 @@ def _dispatch(
     git_ops.config = repo.git_ops.config
     git_ops.get_head_tree_hash = repo.git_ops.get_head_tree_hash
     cast(MagicMock, wf.config).models.reviewer = reviewer_model
+    if repo.marked:
+        wf.task['metadata'] = {EARLY_START_METADATA_KEY: early_start_mark()}
     scheduler = cast(MagicMock, wf.scheduler)
     scheduler.get_task = AsyncMock(return_value=dict(wf.task))
     wf.worktree = repo.worktree
@@ -148,6 +154,18 @@ class TestReviewAfterAReplayAtALaterStart:
 
         await repo.replay_onto_a_new_base()
         await repo.own_commit()
+
+        later = await _later_dispatch(tmp_path, repo, first)
+        assert _reviews(later) == 1
+
+    async def test_a_stacked_branch_whose_task_carries_no_mark_is_reviewed_as_today(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = await _stacked(tmp_path)
+        repo.marked = False
+        first = await _first_dispatch_passes(tmp_path, repo)
+
+        await repo.replay_onto_a_new_base()
 
         later = await _later_dispatch(tmp_path, repo, first)
         assert _reviews(later) == 1
