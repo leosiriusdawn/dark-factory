@@ -65,6 +65,7 @@ from typing import Any
 
 from shared.secret_env import secret_env_values
 from shared.secret_redaction import Needle, RedactionError, redact_in_place, redaction_needles
+from shared.transcript import transcript_path
 
 logger = logging.getLogger(__name__)
 
@@ -671,7 +672,7 @@ def durable_archive_path(
     Contract (plans/session-resume-eligibility-seam-prd.md §8):
 
     * **I-A total** — never raises, for any input. Modelled on
-      :func:`shared.cli_invoke._resolve_transcript_path`: one blanket
+      :func:`shared.transcript.transcript_path`: one blanket
       ``except Exception`` → ``None``, not an enumeration of ``OSError``
       subclasses. Callers on the dispatch path (the orchestrator's
       session-resume guard and its fallback emit) lean on that totality to
@@ -736,7 +737,7 @@ def durable_archive_path(
         # enforced, so a miss and a race degrade to the same answer.
         return max(matches, key=lambda p: (p.stat().st_mtime, str(p)))
     except Exception as exc:
-        # I-A: one blanket swallow, mirroring cli_invoke._resolve_transcript_path
+        # I-A: one blanket swallow, mirroring shared.transcript.transcript_path
         # rather than enumerating OSError subclasses — the whole point of the
         # contract is that NOTHING escapes, which is what lets the orchestrator's
         # session-resume guard and its fallback emit stay total on the dispatch
@@ -753,7 +754,7 @@ def durable_archive_path(
         # DEBUG here would be exactly the silent degradation design-invariants
         # INV-2/INV-4 forbid — and tests/repo_guards/test_silent_fallthrough_gate.py
         # enforces that for new code (its baseline allowlist is a burn-down
-        # ratchet for pre-existing sites like _resolve_transcript_path, not a
+        # ratchet for pre-existing sites like transcript_path, not a
         # hatch new code may add to). Structured extra=, matching the shape
         # _record_failure already emits, so both archive-side failure signals
         # are greppable the same way.
@@ -830,19 +831,6 @@ def restore_archived_transcript(
     raise. The orchestrator's arm site is currently the sole production
     caller, making this an additive seam rather than a migration.
     """
-    # Imported lazily, NOT at module scope: transcript_archive is a leaf on the
-    # PURE_STDLIB_LEAVES contract and cli_invoke is a heavy sibling, so a
-    # module-level edge here would drag it into every archival import.
-    #
-    # _resolve_transcript_path, not its transcript_exists wrapper, and that is
-    # deliberate rather than a reach past the underscore: transcript_exists IS
-    # `_resolve_transcript_path(...) is not None` (cli_invoke.py:403), so this
-    # is the SAME single-homed locator the CLI guard, the harness eligibility
-    # guard and the cap-hit precedent all key on — it simply also yields the
-    # path the no-clobber branch has to return, without globbing twice for one
-    # answer.
-    from shared.transcript import transcript_path
-
     try:
         archived = durable_archive_path(archive_root, task_id, session_id)
         if archived is None:
