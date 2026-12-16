@@ -38,6 +38,7 @@ from allowance_reserve_report_fixtures import (
 from orchestrator.event_store import EventType
 from shared.account_reserve import ReserveEvent
 from shared.cost_store import CostStore
+from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.project_layout import runs_db
 from shared.testing_reserve import DEFAULT_RESERVE_BLOCK
 
@@ -56,6 +57,19 @@ class TestLocalCopies:
 
     def test_store_path_is_the_project_layouts(self, tmp_path: Path):
         assert report.project_store(tmp_path) == runs_db(tmp_path)
+
+    def test_returned_attempt_predicate_is_the_shared_one(self, make_runs_db):
+        async def migrate(path: Path) -> None:
+            async with CostStore(path):
+                pass
+
+        legacy = make_runs_db(name='legacy.db')
+        migrated = make_runs_db(name='migrated.db')
+        asyncio.run(migrate(migrated))
+
+        for path in (legacy, migrated):
+            with sqlite3.connect(path) as conn:
+                assert report.returned_attempt_sql(conn) == returned_attempt_sql_sync(conn), path
 
     def test_default_calendar_is_the_shipped_default_block(self):
         calendar = report.DEFAULT_CALENDAR
