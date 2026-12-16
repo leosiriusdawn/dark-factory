@@ -19,7 +19,7 @@ from pathlib import Path
 from escalation.models import Escalation
 from shared.cli_invoke import read_transcript_records, transcript_evidence
 from shared.cli_result import AgentResult
-from shared.mcp_connect_status import FailedMcpServer, delta_attachment, latest_failed_servers
+from shared.mcp_connect_status import delta_attachment, latest_failed_servers
 
 from orchestrator.agents.roles import AgentRole
 
@@ -134,7 +134,7 @@ async def session_mcp_loss(
     server is lost only on positive evidence: an absent transcript, or one
     that proves nothing about MCP listing, loses nothing.
     """
-    failed: tuple[FailedMcpServer, ...] = getattr(result, 'failed_mcp_servers', ())
+    failed = result.failed_mcp_servers
     if failed:
         return SessionMcpLoss(
             path=McpLossPath.STARTUP_POLL,

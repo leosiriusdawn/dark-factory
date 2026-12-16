@@ -44,14 +44,17 @@ from shared.cli_invoke import AgentFailureKind, classify_agent_failure
 from shared.cli_result import AgentResult
 from shared.mcp_connect_status import FailedMcpServer
 
-from orchestrator.agents.roles import SIMPLE_TASK
+from orchestrator.agents.roles import IMPLEMENTER, SIMPLE_TASK
+from orchestrator.config import BackendsConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.invocation_sidecar import InvocationSidecar
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.session_mcp_registration import (
     MCP_RECOVERY_MAX_ATTEMPTS,
     mcp_reconnect_resume_prompt,
 )
+from orchestrator.workflow import SessionResume
 
 pytestmark = pytest.mark.medium
 
@@ -167,6 +170,7 @@ def _unregistered_events(store: _RecordingEventStore) -> list[dict]:
 
 _FAILING_DELTA = deferred_tools_delta(failed=[failed_entry('plan-tools', 'CONNECT_TIMEOUT')])
 _LOST = _Step([USER, deferred_tools_delta(WITHOUT_PLAN_TOOLS)])
+_KILLED = _Step([USER, _FAILING_DELTA], killed=True)
 _REGISTERED = _Step([USER, deferred_tools_delta(WITH_PLAN_TOOLS)])
 
 
@@ -177,10 +181,11 @@ class TestMcpLossResumeRecovery:
     async def _run(
         self, git_repo, git_ops, task_assignment, steps, build_prompt,
         *, reports_session_id: bool = True, escalation_queue: EscalationQueue | None = None,
+        **config_overrides,
     ):
         store = _RecordingEventStore()
         workflow, cwd = await _make_transcript_workflow(
-            _config(git_repo), git_ops, task_assignment,
+            _config(git_repo, **config_overrides), git_ops, task_assignment,
             event_store=store, escalation_queue=escalation_queue,
         )
         dispatch = _ScriptedDispatch(
@@ -358,3 +363,131 @@ class TestMcpLossResumeRecovery:
             await self._run(
                 git_repo, git_ops, task_assignment, [_REGISTERED], _prompts(None),
             )
+
+    async def test_a_loss_on_a_backend_that_cannot_resume_fails_at_once(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        result, mock_invoke, dispatch, store = await self._run(
+            git_repo, git_ops, task_assignment, [_KILLED, _REGISTERED], fixed_prompt('p'),
+            backends=BackendsConfig(simple_task='codex'),
+        )
+
+        assert mock_invoke.await_count == 1
+        assert result.success is False
+        assert result.unregistered_mcp_servers == _PLAN_TOOLS
+        [event] = _unregistered_events(store)
+        assert event['data']['resumed'] is False
+        assert event['data']['session_id'] == dispatch.session_ids[0]
+
+    async def test_startup_kills_every_session_fail_loudly_after_the_last_attempt(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        result, mock_invoke, dispatch, store = await self._run(
+            git_repo, git_ops, task_assignment,
+            [_KILLED] * MCP_RECOVERY_MAX_ATTEMPTS, fixed_prompt('p'),
+        )
+
+        assert mock_invoke.await_count == MCP_RECOVERY_MAX_ATTEMPTS
+        assert result.success is False
+        assert result.failed_mcp_servers == (FailedMcpServer('plan-tools', 'CONNECT_TIMEOUT'),)
+        assert result.unregistered_mcp_servers == _PLAN_TOOLS
+        assert classify_agent_failure(result).kind is AgentFailureKind.MCP_SERVER_UNREGISTERED
+        events = _unregistered_events(store)
+        assert [e['data']['path'] for e in events] == ['startup_poll'] * MCP_RECOVERY_MAX_ATTEMPTS
+        assert [e['data']['resumed'] for e in events] == [True, True, False]
+
+    async def test_the_resume_counts_its_own_session_not_an_interleaved_one(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        """A concurrent role's session that runs between the loss check and the
+        resume overwrites the shared _last_invoke_resume_count; the resumed
+        session's sidecar count is still its own prior count plus one."""
+        workflow, cwd = await _make_transcript_workflow(
+            _config(git_repo), git_ops, task_assignment, event_store=_RecordingEventStore(),
+        )
+        dispatch = _ScriptedDispatch(
+            _config_dir(cwd, task_assignment.task_id), [_LOST, _REGISTERED, _REGISTERED],
+        )
+        other_sid = 'other-role-session'
+        other = dispatch.transcript(other_sid)
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text(to_jsonl([USER]))
+        prompts = ['p']
+
+        async def build_prompt() -> str | None:
+            if prompts:
+                return prompts.pop(0)
+            # The retry prompt is built between the loss check and the resume:
+            # another role's resumed session runs there, as a concurrent
+            # reviewer's would.
+            await workflow._invoke_session(
+                IMPLEMENTER, 'q', fixed_prompt('q'), cwd,
+                resume=SessionResume(session_id=other_sid, prompt='go on', prior_resume_count=4),
+            )
+            assert workflow._last_invoke_resume_count == 5
+            return 'p'
+
+        with (
+            patch(
+                'orchestrator.workflow.invoke_with_cap_retry',
+                new_callable=AsyncMock,
+                side_effect=dispatch,
+            ),
+            patch.object(
+                InvocationSidecar, 'open', wraps=InvocationSidecar.open,
+            ) as opened,
+        ):
+            result = await workflow._invoke(SIMPLE_TASK, build_prompt, cwd)
+
+        assert result.success is True
+        first_sid = dispatch.session_ids[0]
+        assert dispatch.session_ids == [first_sid, other_sid, first_sid]
+        planned = [
+            (call.kwargs['role'], call.kwargs['planned_session_id'], call.kwargs['planned_resume_count'])
+            for call in opened.call_args_list
+        ]
+        assert planned == [
+            ('simple_task', first_sid, 0),
+            ('implementer', other_sid, 5),
+            ('simple_task', first_sid, 1),
+        ]
+
+    async def test_a_failing_escalation_queue_does_not_fail_a_recovered_run(
+        self, git_repo, git_ops, task_assignment, tmp_path, caplog,
+    ):
+        queue = EscalationQueue(tmp_path / 'escalations')
+        with patch.object(queue, 'get_by_task', side_effect=OSError('queue lock fault')):
+            result, mock_invoke, _dispatch, _store = await self._run(
+                git_repo, git_ops, task_assignment, [_LOST, _REGISTERED], fixed_prompt('p'),
+                escalation_queue=queue,
+            )
+
+        assert mock_invoke.await_count == 2
+        assert result.success is True
+        assert 'could not read pending escalations' in caplog.text
+
+    async def test_a_failing_dismissal_does_not_fail_a_recovered_run(
+        self, git_repo, git_ops, task_assignment, tmp_path, caplog,
+    ):
+        queue = EscalationQueue(tmp_path / 'escalations')
+
+        def file_escalation() -> None:
+            queue.submit(Escalation(
+                id=queue.make_id('42'),
+                task_id='42',
+                agent_role='simple_task',
+                severity='blocking',
+                category='infra_issue',
+                summary='plan-tools MCP server unreachable: mark_step_done is missing',
+            ))
+
+        with patch.object(queue, 'resolve', side_effect=OSError('queue lock fault')):
+            result, mock_invoke, _dispatch, _store = await self._run(
+                git_repo, git_ops, task_assignment,
+                [_Step(_LOST.records, during=file_escalation), _REGISTERED], fixed_prompt('p'),
+                escalation_queue=queue,
+            )
+
+        assert mock_invoke.await_count == 2
+        assert result.success is True
+        assert 'could not dismiss escalation' in caplog.text

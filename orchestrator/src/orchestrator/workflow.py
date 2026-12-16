@@ -1728,12 +1728,14 @@ class SessionResume:
 class RanSession:
     """One ``TaskWorkflow._invoke_session``: its result and the session it ran.
 
-    The session is the invocation's own, never the shared
-    ``_last_invoke_session_id`` that concurrent reviewers overwrite.
+    The session and its resume count are the invocation's own, never the
+    shared ``_last_invoke_session_id`` / ``_last_invoke_resume_count`` that
+    concurrent reviewers overwrite.
     """
 
     result: AgentResult
     session_id: str
+    resume_count: int
 
 
 class TaskWorkflow:
@@ -16438,7 +16440,7 @@ class TaskWorkflow:
                 resume=SessionResume(
                     session_id=loss.session_id,
                     prompt=mcp_reconnect_resume_prompt(loss.servers),
-                    prior_resume_count=self._last_invoke_resume_count,
+                    prior_resume_count=ran.resume_count,
                 ),
             )
         if lost:
@@ -16485,24 +16487,44 @@ class TaskWorkflow:
     def _dismiss_mcp_loss_escalations(
         self, role: AgentRole, servers: frozenset[str], *, since: datetime,
     ) -> None:
-        """Dismiss the role's pending infra_issue L0s about *servers* a resume just recovered."""
+        """Dismiss the role's pending infra_issue L0s about *servers* a resume just recovered.
+
+        A cleanup of the agent's own L0s: a queue fault is logged, never
+        raised, so it cannot fail the run the resume recovered.
+        """
         if self.escalation_queue is None:
             return
-        pending = self.escalation_queue.get_by_task(
-            self.task_id, status='pending', level=0, agent_role=role.name,
-        )
         named = ', '.join(sorted(servers))
+        try:
+            pending = self.escalation_queue.get_by_task(
+                self.task_id, status='pending', level=0, agent_role=role.name,
+            )
+        except Exception:
+            logger.warning(
+                'Task %s [%s]: could not read pending escalations to dismiss those '
+                'about recovered MCP server(s) %s',
+                self.task_id, role.name, named, exc_info=True,
+            )
+            return
         dismissed: list[str] = []
         for escalation in escalations_about_lost_servers(
             pending, role_name=role.name, servers=servers, since=since,
         ):
-            self.escalation_queue.resolve(
-                escalation.id,
-                f'Auto-dismissed: MCP server(s) {named} failed to connect, and the '
-                f'orchestrator resumed the session, which registered them',
-                dismiss=True,
-                resolved_by='auto-dismissed',
-            )
+            try:
+                self.escalation_queue.resolve(
+                    escalation.id,
+                    f'Auto-dismissed: MCP server(s) {named} failed to connect, and the '
+                    f'orchestrator resumed the session, which registered them',
+                    dismiss=True,
+                    resolved_by='auto-dismissed',
+                )
+            except Exception:
+                logger.warning(
+                    'Task %s [%s]: could not dismiss escalation %s about recovered '
+                    'MCP server(s) %s',
+                    self.task_id, role.name, escalation.id, named, exc_info=True,
+                )
+                continue
             dismissed.append(escalation.id)
         if dismissed:
             logger.info(
@@ -17050,6 +17072,9 @@ class TaskWorkflow:
             # field. Before any attempt starts it is the planned session, which
             # has no transcript yet.
             ran_session_id = archived_session_id = sidecar.started_session_id or session_id_val
+            # The count InvocationSidecar.record_start gives the session that ran:
+            # the planned count for the planned session, 0 for a fresh retry's.
+            ran_resume_count = resume_count_to_write if ran_session_id == session_id_val else 0
             ta = self.config.transcript_archive
             if ta.enabled and self._config_dir is not None and archived_session_id:
                 # SYNCHRONOUS, and that is the fix. This was
@@ -17313,7 +17338,7 @@ class TaskWorkflow:
             except Exception:
                 logger.warning('Failed to save invocation cost', exc_info=True)
 
-        return RanSession(result, ran_session_id)
+        return RanSession(result, ran_session_id, ran_resume_count)
 
     async def _record_routing_decision(
         self,
