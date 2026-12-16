@@ -143,6 +143,7 @@ _PARAMS = ScheduleParams(
 )
 
 
+@pytest.mark.medium
 class TestReportOnWorktree:
     def _repo(self, tmp_path) -> SchedRepo:
         return SchedRepo.init(
