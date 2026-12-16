@@ -7741,6 +7741,12 @@ class SpeculativeMergeWorker:
              re-chained into the same tree would ping-pong forever.  Sits
              AFTER the kill switch so the stock path still pays nothing, and
              BEFORE the queue scan so an alone request pays no O(n) walk either.
+          2c. under ``merge_deep.chain_tip_hosts=remote_only`` a local verify
+             lease -> the same, logged at INFO (task 7825).  AFTER the kill
+             switch, so ``chain_cap=0`` runs and logs nothing new; BEFORE the
+             queue scan, so the decline costs no scan, reservation, lane or
+             seed.  The policy's one home is
+             :meth:`~orchestrator.config.MergeDeepConfig.allows_chain_tip`.
           3. the batch rule (``plans/merge-pool-batches-prd.md`` 6.5,
              :meth:`_rule_plan`) over the chainable pool: ``snapshot`` is
              bound ONCE, and what :meth:`chain_snapshot` excludes is not a
@@ -7783,6 +7789,13 @@ class SpeculativeMergeWorker:
             # un-chained re-dispatch verifies the item's OWN tree and, if THAT
             # raises, resolves terminally through the ordinary
             # generic-exception path.
+            return NO_DEEP_PLACEMENT
+        if not deep.allows_chain_tip(is_local=verify_is_local):
+            logger.info(
+                'merge lane: %s takes the adjacent verify, no deep chain: '
+                'merge_deep.chain_tip_hosts=%s and its verify lease is local',
+                item.request.task_id, deep.chain_tip_hosts,
+            )
             return NO_DEEP_PLACEMENT
         snapshot = self.chain_snapshot()
         rule_plan = self._rule_plan(item, snapshot)
