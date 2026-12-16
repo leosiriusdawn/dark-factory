@@ -878,6 +878,12 @@ def parse_claude_output(
         is_success = True
         schema_salvaged = True
 
+    # A required MCP server failed to connect and the watchdog ended the run
+    # (task 14083): applied after the downgrade and the salvage above, so a
+    # salvaged payload cannot rescue a session that ran without its tools.
+    if result.failed_mcp_servers:
+        is_success = False
+
     # Schema-tool-denied detection (CLI 2.1.168 regression guard): is_error with
     # NO structured payload AND a ``StructuredOutput`` permission denial means the
     # synthetic schema tool itself was blocked — a systemic config break, not a
@@ -885,12 +891,6 @@ def parse_claude_output(
     # stays False and ``schema_tool_denied`` is flagged so callers raise a loud,
     # un-suppressed escalation to get build_claude_argv's tool scoping fixed.  Priority is
     # "get it fixed"; silent recovery is exactly the trap that hid the outage.
-    # A required MCP server failed to connect and the watchdog ended the run
-    # (task 14083): applied after the downgrade and the salvage above, so a
-    # salvaged payload cannot rescue a session that ran without its tools.
-    if result.failed_mcp_servers:
-        is_success = False
-
     denied = _denied_tool_names(data.get('permission_denials'))
     schema_tool_denied = (
         not is_success and not isinstance(structured, dict) and SCHEMA_OUTPUT_TOOL in denied

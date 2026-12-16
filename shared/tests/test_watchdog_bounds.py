@@ -28,12 +28,23 @@ def test_kill_regime_members_match_task_3326_vocabulary():
     }
 
 
-_TIME_BOUND_REGIMES = [r for r in KillRegime if r is not KillRegime.MCP_CONNECT_FAILED]
+#: Stated by hand, member by member: a new KillRegime fails
+#: test_every_regime_declares_whether_a_wall_clock_bound_fired until someone
+#: states here whether a clock fires it.
+_FIRED_BY_A_CLOCK = {
+    KillRegime.STARTUP_GRACE: True,
+    KillRegime.WORKING_IDLE: True,
+    KillRegime.ABSOLUTE_CAP: True,
+    KillRegime.ROLE_CEILING: True,
+    KillRegime.SERVER_ERROR_STARTUP_GRACE: True,
+    KillRegime.MCP_CONNECT_FAILED: False,
+}
+_TIME_BOUND_REGIMES = [r for r, timed in _FIRED_BY_A_CLOCK.items() if timed]
 
 
-@pytest.mark.parametrize('regime', list(KillRegime))
-def test_every_regime_declares_whether_a_wall_clock_bound_fired(regime):
-    assert regime.is_time_bound is (regime is not KillRegime.MCP_CONNECT_FAILED)
+def test_every_regime_declares_whether_a_wall_clock_bound_fired():
+    assert set(_FIRED_BY_A_CLOCK) == set(KillRegime)
+    assert {regime: regime.is_time_bound for regime in KillRegime} == _FIRED_BY_A_CLOCK
 
 
 _STARTUP_KILL = WatchdogKill(KillRegime.STARTUP_GRACE, bound_secs=120.0, elapsed_secs=120.627)
