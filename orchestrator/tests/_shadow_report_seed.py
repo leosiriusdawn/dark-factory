@@ -84,7 +84,7 @@ ALL_SETTLED_TITLE = (
     'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
     '(the paired table above is the headline)'
 )
-ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
+ALL_SETTLED_COLUMNS = ('shape', 'candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
 
 # The per-stratum section's title and columns, pinned like CONTRACTED_COLUMNS.
 STRATA_TITLE = "per stratum: each line's own figures over one stratum's cells (repo/kind/path)"

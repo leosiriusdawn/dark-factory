@@ -278,6 +278,25 @@ class TestText:
         }
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:5392:72e3758958a6')
+    async def test_the_all_settled_rows_name_each_rows_shape(self, project):
+        # A real slate reuses a name across shapes: config.py::ShadowEvalConfig.end_to_end_candidates
+        # requires every end-to-end candidate to be in candidates, so one name has two lines.
+        seed_scored_cell(project, candidate=OTHER, task_id='a1')
+        seed_scored_cell(project, candidate=OTHER, task_id='a2')
+        seed_scored_cell(project, candidate=OTHER, task_id='a3', shape=ShadowShape.END_TO_END)
+
+        text = render_full_text(
+            await _full(project, shapes=(ShadowShape.IMPLEMENTER, ShadowShape.END_TO_END)),
+        )
+
+        rows = section_rows(text, ALL_SETTLED_TITLE)
+        assert sorted((row['shape'], row['candidate'], row['settled']) for row in rows) == [
+            (ShadowShape.END_TO_END.value, OTHER, '1'), (ShadowShape.IMPLEMENTER.value, OTHER, '2'),
+        ]
+        assert len({tuple(row.values()) for row in rows}) == len(rows)
+
+    @pytest.mark.asyncio
     async def test_no_judgement_stored_means_no_judging_section(self, project):
         _seed_every_shape(project)
 

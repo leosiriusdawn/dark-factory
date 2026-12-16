@@ -46,7 +46,6 @@ SUBSCRIPTION = 'glm-5.3-endpoint'
 ONE_STEP = f'{SUBSCRIPTION}@one-step'
 FABLE = 'architect-fable52-max'
 OPUS = 'architect-opus-max'
-END_TO_END = 'end-to-end-fable52-opus'
 N_MIN = 3
 PHASE_SHAPES = tuple(shape for shape in ShadowShape if shape.subject is ShadowSubject.PHASE)
 
@@ -163,9 +162,9 @@ def _chain(
 def _seed_end_to_end(project: SeededProject) -> None:
     seed_scored_cell(
         project, metrics=_TIMED, cell_id='e2e-9301', shape=ShadowShape.END_TO_END,
-        candidate=END_TO_END, task_id='9301', cost_usd=6.0,
+        candidate=METERED, task_id='9301', cost_usd=6.0,
     )
     seed_scored_cell(
         project, metrics={**_TIMED, **_FAILING}, cell_id='e2e-9302', shape=ShadowShape.END_TO_END,
-        candidate=END_TO_END, task_id='9302', cost_usd=7.0,
+        candidate=METERED, task_id='9302', cost_usd=7.0,
     )
