@@ -3683,6 +3683,46 @@ class ProgressAgeConfig(BaseModel):
     )
 
 
+class IdleWorkflowReaperConfig(BaseModel):
+    """The idle-workflow reaper (task 5153).
+
+    Knobs for ``orchestrator/src/orchestrator/idle_workflow_reaper.py``, whose
+    module docstring says why it exists; the operator view is OPERATIONS.md
+    §"Reclaiming an idle workflow". Every leaf is read on each pass.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'idle-workflow-reaper' service, read on every pass.",
+    )
+    evict_grace_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description=(
+            "Seconds past the slot's progress_age phase threshold before the reaper "
+            'evicts the workflow (6h).'
+        ),
+    )
+    soft_cancel_grace_secs: float = Field(
+        default=30.0,
+        gt=0,
+        description='Seconds an eviction waits for the soft cancel to end the slot before hard-cancelling.',
+    )
+    hard_cancel_grace_secs: float = Field(
+        default=30.0,
+        gt=0,
+        description='Seconds an eviction waits for the hard cancel to end the slot before force-releasing it.',
+    )
+    retries_before_hold: int = Field(
+        default=1,
+        ge=0,
+        description=(
+            "Idle evictions of one task re-pended to 'pending' before the next parks it "
+            "on 'infra-hold' (0 parks at once)."
+        ),
+    )
+
+
 class RecoveryEmissionConfig(BaseModel):
     """Structured recovery-decision emission (task 3535, PRD D5).
 
@@ -6665,6 +6705,9 @@ class OrchestratorConfig(BaseSettings):
     # Progress-age detector (task 3171).
     progress_age: ProgressAgeConfig = Field(default_factory=ProgressAgeConfig)
 
+    # Idle-workflow reaper (task 5153).
+    idle_workflow_reaper: IdleWorkflowReaperConfig = Field(default_factory=IdleWorkflowReaperConfig)
+
     # Merge-phase strand sweep (task 4589).
     merge_phase_strand: MergePhaseStrandConfig = Field(default_factory=MergePhaseStrandConfig)
 
@@ -8220,6 +8263,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'progress_age.threshold_secs',
         'progress_age.escalated_threshold_secs',
         'progress_age.queue_wait_threshold_secs',
+        # Idle-workflow reaper (task 5153): read on every pass.
+        'idle_workflow_reaper.enabled',
+        'idle_workflow_reaper.evict_grace_secs',
+        'idle_workflow_reaper.soft_cancel_grace_secs',
+        'idle_workflow_reaper.hard_cancel_grace_secs',
+        'idle_workflow_reaper.retries_before_hold',
         # Merge-phase strand sweep (task 4589): read on every stranded-reconcile pass.
         'merge_phase_strand.enabled',
         'merge_phase_strand.threshold_secs',
