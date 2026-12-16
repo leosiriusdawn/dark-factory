@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import sqlite3
 from datetime import UTC, datetime
 
 import pytest
+from _merge_test_schedule_fit import model_fit
+from _merge_test_schedule_fixtures import SchedRepo, module_configs
+from escalation.queue import EscalationQueue
+from shared.run_events import EventType
 
+from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
+from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import (
     FileClass,
     Mode,
@@ -28,19 +38,35 @@ from orchestrator.merge_test_schedule.plan import (
     is_rotation_turn,
 )
 from orchestrator.merge_test_schedule.record import (
+    BREACH_LIST_CAP,
     FAILING_CAP,
     ScheduledDispatch,
+    ScheduleLanding,
     ScheduleTree,
     credited,
+    main_probe_answered,
     next_heat_cursor,
+    plan_at,
+    plan_dispatch,
+    record_landing,
+    record_verdict_outcome,
     schedule_block,
+    schedule_status,
 )
 from orchestrator.merge_test_schedule.run_reason_code import (
     RUN_REASONS_FIELD,
     FileRunCode,
     decode_run_reasons,
 )
+from orchestrator.merge_test_schedule.state import (
+    ScheduleStore,
+    last_green_main_commit,
+    read_would_leaks,
+    schedule_db_path,
+    write_model_fit,
+)
 from orchestrator.merge_test_schedule.wire import ScheduleReport
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import (
@@ -326,3 +352,303 @@ class TestScheduleTree:
         )
         unrelated = TestedTree(base_commit='m', root_commit='m', members=(_member('z', 'z1', own=True),))
         assert ScheduleTree.of(tree, [below, tree, unrelated]).in_flight_below == 1
+
+
+# --- the effectful half: real repository, store, event store and escalation queue ---------------------------
+
+_FILES = {A1: 'def test_1(): pass\n', A2: 'def test_2(): pass\n', B3: 'def test_3(): pass\n', B4: 'def test_4(): pass\n',
+          'a/src/x.py': 'X = 1\n', 'README.md': 'r\n'}
+_MODULES = module_configs(PREFIXES)
+
+
+@pytest.fixture
+def repo(tmp_path) -> SchedRepo:
+    return SchedRepo.init(tmp_path / 'project', _FILES)
+
+
+def _config(repo: SchedRepo, mode: str = 'log') -> OrchestratorConfig:
+    return OrchestratorConfig(
+        project_root=repo.root, merge_test_schedule=MergeTestScheduleConfig(mode=Mode(mode)),
+    )
+
+
+def _store(repo: SchedRepo) -> ScheduleStore:
+    return ScheduleStore(schedule_db_path(repo.root))
+
+
+def _tree(repo: SchedRepo) -> ScheduleTree:
+    tip = repo.branch_commit({'README.md': 'tip\n'})
+    own = TreeMember(request_id='req-own', task_id='42', merge_commit=tip, tip=None, own=True)
+    return ScheduleTree(tree=TestedTree(base_commit=repo.head(), root_commit=repo.head(), members=(own,)),
+                        in_flight_below=0)
+
+
+async def _fit(repo: SchedRepo, seconds: float = 1e6) -> None:
+    await write_model_fit(_store(repo), model_fit(seconds=dict.fromkeys(ENUMERATION, seconds)), {'file_runs': 0})
+
+
+def _moves(repo: SchedRepo) -> list[tuple[str, int, str | None, str]]:
+    conn = sqlite3.connect(f'{_store(repo).path.as_uri()}?mode=ro', uri=True)
+    try:
+        return conn.execute('SELECT tip_commit, members, run_key, mode FROM main_move ORDER BY seq').fetchall()
+    finally:
+        conn.close()
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestPlanDispatch:
+    async def test_mode_off_returns_none_and_creates_no_store(self, repo):
+        assert await plan_dispatch(_config(repo, 'off'), _MODULES, _tree(repo), now=NOW) is None
+        assert not _store(repo).path.exists()
+
+    async def test_no_fit_is_unavailable_with_the_snapshot_kept(self, repo):
+        dispatch = await plan_dispatch(_config(repo), _MODULES, _tree(repo), now=NOW)
+        assert dispatch is not None and dispatch.snapshot is not None
+        assert isinstance(dispatch.planned, ScheduleUnavailable)
+        assert dispatch.planned.reason is ScheduleUnavailableReason.NO_MODEL_FIT
+        assert (dispatch.configured, dispatch.mode) == (Mode.LOG, Mode.LOG)
+        assert dispatch.wire is None
+
+    async def test_an_empty_store_runs_everything_for_no_coverage(self, repo):
+        await _fit(repo)
+        dispatch = await plan_dispatch(_config(repo), _MODULES, _tree(repo), now=NOW)
+        assert dispatch is not None and dispatch.selection is not None
+        assert {d.run for d in dispatch.selection.decisions} == {RunReason.NO_COVERAGE}
+        assert dispatch.wire is not None and dispatch.wire.mode == 'log'
+
+    async def test_each_call_advances_the_cursor_once_and_keeps_its_own(self, repo):
+        await _fit(repo)
+        config, tree = _config(repo), _tree(repo)
+        first = await plan_dispatch(config, _MODULES, tree, now=NOW)
+        pair = await asyncio.gather(*(plan_dispatch(config, _MODULES, tree, now=NOW) for _ in range(2)))
+        cursors = [d.selection.cursor for d in (first, *pair) if d is not None and d.selection is not None]
+        assert cursors[0] == 1
+        assert sorted(cursors[1:]) == [2, 3]
+        assert all(d.snapshot.cursor == d.selection.cursor for d in (first, *pair) if d and d.snapshot)
+        assert len({d.run_key for d in (first, *pair) if d}) == 3
+
+    async def test_a_locked_store_is_unavailable_and_nothing_raises(self, repo):
+        await _fit(repo)
+        conn = sqlite3.connect(_store(repo).path, isolation_level=None)
+        conn.execute('BEGIN EXCLUSIVE')
+        try:
+            dispatch = await plan_dispatch(_config(repo), _MODULES, _tree(repo), now=NOW)
+        finally:
+            conn.execute('ROLLBACK')
+            conn.close()
+        assert dispatch is not None and isinstance(dispatch.planned, ScheduleUnavailable)
+        assert dispatch.planned.reason in {
+            ScheduleUnavailableReason.STATE_UNREADABLE, ScheduleUnavailableReason.CURSOR_UNAVAILABLE,
+        }
+
+    async def test_no_tree_is_tip_unresolved(self, repo):
+        dispatch = await plan_dispatch(_config(repo), _MODULES, None, now=NOW)
+        assert dispatch is not None and isinstance(dispatch.planned, ScheduleUnavailable)
+        assert dispatch.planned.reason is ScheduleUnavailableReason.TIP_UNRESOLVED
+        assert dispatch.planned.detail == 'no tested tree reached this dispatch'
+
+    async def test_plan_at_replans_the_same_selection(self, repo):
+        await _fit(repo)
+        config, tree = _config(repo), _tree(repo)
+        dispatch = await plan_dispatch(config, _MODULES, tree, now=NOW)
+        assert dispatch is not None and dispatch.selection is not None
+        again = await plan_at(config, _MODULES, tree, dispatch.selection.cursor, now=NOW)
+        assert again is not None and again.selection == dispatch.selection
+
+
+def _left_out_dispatch(repo: SchedRepo, run: dict[str, RunReason | None], tree: ScheduleTree | None = None):
+    selection = _selection(run)
+    snapshot = ScheduleSnapshot(
+        tip_commit=selection.tip_commit, new_members=1, cursor=selection.cursor,
+        files=tuple(_state(path, None) for path in sorted(run)), helper_changed_modules=frozenset(),
+        root_input_changed=False, must_run=frozenset(), full_breadth=False, taken_at=NOW,
+    )
+    return ScheduledDispatch(
+        run_key='rk-1', configured=Mode.LOG, mode=Mode.LOG, params=PARAMS, snapshot=snapshot, planned=selection,
+        tree=tree or _tree(repo), store=_store(repo),
+    )
+
+
+def _red(*module_ids: tuple[str, str]) -> VerifyResult:
+    by_module: dict[str, list[str]] = {}
+    for module, test_id in module_ids:
+        by_module.setdefault(module, []).append(test_id)
+    ids = [test_id for _module, test_id in module_ids]
+    return _verify(*_green('b'), module_leg_unit('a', Leg.TEST, 1), passed=False, failing_test_ids=ids,
+                   failing_test_ids_by_module=by_module)
+
+
+_A1_RED = ('a', 'tests.test_1::test_1')
+_RUN_ALL_BUT_A1 = {A1: None, A2: RunReason.VALUE, B3: RunReason.VALUE, B4: None}
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestRecordVerdictOutcome:
+    async def test_covers_only_credited_files(self, repo):
+        dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
+        await record_verdict_outcome(dispatch, _red(_A1_RED), _MODULES, tip_commit=repo.head(),
+                                     infrastructure_red=False, now=NOW)
+        git = GitCli(repo.root, 'main')
+        covered = {path for path in ENUMERATION if last_green_main_commit(_store(repo), git, path) is not None}
+        assert covered == {B3}
+
+    async def test_a_red_on_left_out_files_writes_would_leaks(self, repo):
+        dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
+        await record_verdict_outcome(dispatch, _red(_A1_RED), _MODULES, tip_commit=repo.head(),
+                                     infrastructure_red=False, now=NOW)
+        (row,) = await read_would_leaks(_store(repo))
+        assert (row.run_key, row.file, row.settled, row.cursor) == ('rk-1', A1, False, 4)
+        assert row.heat_from_cursor == next_heat_cursor(A1, 4, PARAMS.bound_main_moves)
+        assert (row.request_ids, row.task_ids, row.observed_at) == (frozenset({'req-own'}), frozenset({'42'}), NOW)
+
+    @pytest.mark.parametrize(
+        ('verdict_ids', 'infra'),
+        [
+            ((_A1_RED,), True),
+            ((_A1_RED, ('a', 'tests.test_2::test_2')), False),
+            ((_A1_RED, ('a', 'tests.test_missing::t')), False),
+        ],
+        ids=['infrastructure_red', 'one_failing_file_selected', 'unmapped_id'],
+    )
+    async def test_no_would_leak(self, repo, verdict_ids, infra):
+        dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
+        await record_verdict_outcome(dispatch, _red(*verdict_ids), _MODULES, tip_commit=repo.head(),
+                                     infrastructure_red=infra, now=NOW)
+        assert await read_would_leaks(_store(repo)) == ()
+
+    async def test_a_passed_verdict_writes_no_would_leak(self, repo):
+        dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
+        await record_verdict_outcome(dispatch, _verify(*_green('a', 'b')), _MODULES, tip_commit=repo.head(),
+                                     infrastructure_red=False, now=NOW)
+        assert await read_would_leaks(_store(repo)) == ()
+
+    async def test_an_unwritable_store_warns_and_never_raises(self, repo, caplog):
+        if os.geteuid() == 0:
+            pytest.skip('root writes through a read-only directory')
+        data = _store(repo).path.parent
+        data.mkdir(parents=True)
+        data.chmod(0o500)
+        try:
+            with caplog.at_level('WARNING'):
+                await record_verdict_outcome(_left_out_dispatch(repo, _RUN_ALL_BUT_A1), _red(_A1_RED), _MODULES,
+                                             tip_commit=repo.head(), infrastructure_red=False, now=NOW)
+        finally:
+            data.chmod(0o700)
+        assert any(record.levelname == 'WARNING' for record in caplog.records)
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestMainProbeAnswered:
+    async def _with_row(self, repo):
+        dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
+        await record_verdict_outcome(dispatch, _red(_A1_RED), _MODULES, tip_commit=repo.head(),
+                                     infrastructure_red=False, now=NOW)
+        return dispatch
+
+    async def test_an_answer_settles_the_rows(self, repo):
+        await main_probe_answered(await self._with_row(repo), preexisting=False)
+        assert [row.settled for row in await read_would_leaks(_store(repo))] == [True]
+
+    async def test_a_preexisting_break_leaves_them(self, repo):
+        await main_probe_answered(await self._with_row(repo), preexisting=True)
+        assert [row.settled for row in await read_would_leaks(_store(repo))] == [False]
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestRecordLanding:
+    @pytest.fixture
+    def events(self, tmp_path) -> EventStore:
+        return EventStore(tmp_path / 'runs.db', run_id='run-1')
+
+    @pytest.fixture
+    def queue(self, tmp_path) -> EscalationQueue:
+        return EscalationQueue(tmp_path / 'escalations')
+
+    def _landing(self, repo, dispatch, files=None) -> ScheduleLanding:
+        moved_from = repo.head()
+        tip = repo.commit(files or {'README.md': f'{moved_from}\n'})
+        return ScheduleLanding(dispatch=dispatch, tip_commit=tip, moved_from=moved_from, members=2, task_id='42')
+
+    async def test_writes_one_move_with_the_run_key(self, repo, events, queue):
+        await _fit(repo)
+        dispatch = await plan_dispatch(_config(repo), _MODULES, _tree(repo), now=NOW)
+        landing = self._landing(repo, dispatch)
+        await record_landing(_config(repo), landing, event_store=events, escalation_queue=queue, now=NOW)
+        assert _moves(repo)[-1] == (landing.tip_commit, 2, dispatch.run_key, 'log')
+        assert events.fetch_recent_events_by_type(EventType.merge_schedule_bound_breach, limit=5) == []
+
+    async def test_a_left_out_bound_due_file_is_a_breach_event_and_one_escalation(self, repo, events, queue):
+        dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
+        await record_landing(_config(repo), self._landing(repo, dispatch), event_store=events,
+                             escalation_queue=queue, now=NOW)
+        (row,) = events.fetch_recent_events_by_type(EventType.merge_schedule_bound_breach, limit=5)
+        assert row['data']['run_key'] == 'rk-1'
+        assert row['data']['count'] == 2
+        assert row['data']['breaches'] == [
+            {'path': A1, 'uncovered': None, 'bound': 8}, {'path': B4, 'uncovered': None, 'bound': 8},
+        ]
+        (esc,) = queue.get_pending()
+        assert (esc.category, esc.level) == ('merge_schedule_bound_breach', 1)
+        assert A1 in esc.summary + esc.detail and B4 in esc.detail
+
+    async def test_the_escalation_lists_at_most_the_cap_plus_an_overflow(self, repo, events, queue):
+        paths = _many(BREACH_LIST_CAP + 3, module='a')
+        repo.commit(dict.fromkeys(paths, 'def test_x(): pass\n'))
+        dispatch = _left_out_dispatch(repo, dict.fromkeys(paths))
+        await record_landing(_config(repo), self._landing(repo, dispatch), event_store=events,
+                             escalation_queue=queue, now=NOW)
+        (esc,) = queue.get_pending()
+        assert sum(path in esc.detail for path in paths) == BREACH_LIST_CAP
+        assert '3 more' in esc.detail
+
+    async def test_a_second_breach_folds_into_the_pending_escalation(self, repo, events, queue):
+        for _ in range(2):
+            dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
+            await record_landing(_config(repo), self._landing(repo, dispatch), event_store=events,
+                                 escalation_queue=queue, now=NOW)
+        assert len(events.fetch_recent_events_by_type(EventType.merge_schedule_bound_breach, limit=5)) == 2
+        assert len(queue.get_pending()) == 1
+
+    async def test_no_dispatch_writes_a_move_with_a_fresh_key(self, repo, events, queue):
+        landing = self._landing(repo, None)
+        await record_landing(_config(repo), landing, event_store=events, escalation_queue=queue, now=NOW)
+        tip, members, run_key, mode = _moves(repo)[-1]
+        assert (tip, members, mode) == (landing.tip_commit, 2, 'log')
+        assert run_key
+
+    async def test_mode_off_writes_nothing(self, repo, events, queue):
+        await record_landing(_config(repo, 'off'), self._landing(repo, None), event_store=events,
+                             escalation_queue=queue, now=NOW)
+        assert not _store(repo).path.exists()
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestScheduleStatus:
+    async def test_reports_modes_cursor_fit_and_last_block(self, repo):
+        await _fit(repo)
+        await plan_dispatch(_config(repo), _MODULES, _tree(repo), now=NOW)
+        block = {'mode': 'log', 'status': 'planned', 'run_key': 'rk', 'cursor': 1, 'fit_id': 1}
+        status = schedule_status(_config(repo), {'data': {'schedule': block}})
+        assert status['configured_mode'] == 'log'
+        assert status['effective_mode'] == 'log'
+        assert status['cursor'] == 1
+        assert status['latest_fit_id'] == 1
+        assert status['last_block']['run_key'] == 'rk'
+
+    async def test_no_store_and_no_row(self, repo):
+        status = schedule_status(_config(repo), None)
+        assert (status['cursor'], status['latest_fit_id'], status['last_block']) == (0, None, None)
+
+    async def test_an_unreadable_store_is_unknown_with_a_reason(self, repo):
+        path = _store(repo).path
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'not a database at all, just bytes' * 10)
+        status = schedule_status(_config(repo), None)
+        assert status['effective_mode'] == 'unknown'
+        assert status['cursor'] == 'unknown'
+        assert status['reason']
