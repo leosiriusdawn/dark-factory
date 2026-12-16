@@ -9859,7 +9859,7 @@ class Harness:
         # unmarked dispatch reads no git here and has no row of unknowns.
         if not has_early_start_mark(coerce_task_metadata(assignment.task.get('metadata'))):
             return None
-        verdict = await self._later_start_verdict(assignment)
+        verdict = await self._ask_later_start_and_issue_recut(assignment)
         counted = self.scheduler.observe_later_start(task_id, verdict)
         if not isinstance(verdict, queued_work_later_start.Requeue):
             return None
@@ -9883,8 +9883,13 @@ class Harness:
             requeue_cause=queued_work_later_start.requeue_cause_of(verdict.reason, counted=counted),
         )
 
-    async def _later_start_verdict(self, assignment) -> queued_work_later_start.LaterStartVerdict:
-        """The FINAL later-start verdict of a marked dispatch: a re-cut is already issued, or failed as unknown."""
+    async def _ask_later_start_and_issue_recut(self, assignment) -> queued_work_later_start.LaterStartVerdict:
+        """The FINAL later-start verdict of a marked dispatch: a re-cut is already issued, or failed as unknown.
+
+        Not a pure query: on a Recut it issues the automatic ruling (persisted
+        through scheduler.update_task) and hands it on through
+        *assignment*'s task, so call it once per dispatch.
+        """
         task_id = assignment.task_id
         # A ruling still to execute (a restart resolution's or a human's)
         # already discards the record, plan and session: the gate below
