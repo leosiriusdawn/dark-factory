@@ -19,8 +19,9 @@ are read as UTC.
 
 DEFINITIONS
 
-- FIRST START: a task's earliest dispatch ``lock_acquired`` in the event store
-  before the window's end. A dispatch acquire carries no ``reason``; every
+- FIRST START: a task's earliest dispatch ``lock_acquired`` anywhere in the
+  event store, so a first start at or after the window's end is still known.
+  A dispatch acquire carries no ``reason``; every
   other acquire (plan_refinement, implement_scope_expanded, recovered_merge)
   carries one (orchestrator/src/orchestrator/scheduler.py::Scheduler._emit_lock_event).
 - READY: no event records it, so it is reconstructed from the task store: the
@@ -34,8 +35,9 @@ DEFINITIONS
   tasks carrying ``metadata.milestone``, and tasks with no ``created_at``
   ("ready unknown").
 - STARTED: first start in [since, until); wait = first start - ready, hours.
-- WAITING AT THE END: ready < until and no dispatch before until, where the
-  task is pending today or first started at or after until. Tasks today
+- WAITING AT THE END: ready < until and no dispatch before until: pending
+  today with no dispatch, or first started at or after until (in-progress or
+  done today). Tasks today
   cancelled, done, deferred or blocked with no dispatch are left out: no
   status history dates them.
 - PRIORITY: the task store's own tier, ordered by
@@ -133,9 +135,9 @@ def _parse(value: str | None) -> datetime | None:
 # --- readers -----------------------------------------------------------------
 
 
-def read_first_starts(path: Path, until: datetime) -> dict[str, FirstStart]:
-    """Each task's earliest dispatch ``lock_acquired`` before *until*."""
-    result = read_runs_db(path, events_of_types([EventType.lock_acquired], until=until))
+def read_first_starts(path: Path) -> dict[str, FirstStart]:
+    """Each task's earliest dispatch ``lock_acquired`` in the event store."""
+    result = read_runs_db(path, events_of_types([EventType.lock_acquired]))
     if not isinstance(result, Read):
         reason = getattr(result, 'reason', 'no such file')
         raise StoreUnreadable(f'cannot read the event store {path}: {reason}')
@@ -377,7 +379,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tasks_path = args.tasks_db or tasks_db(root)
     priorities = [tier.strip() for tier in args.priority.split(',') if tier.strip()] if args.priority else None
     try:
-        starts = read_first_starts(events_path, until)
+        starts = read_first_starts(events_path)
         facts = read_task_facts(tasks_path)
     except StoreUnreadable as exc:
         print(f'start_wait_report: {exc}', file=sys.stderr)
