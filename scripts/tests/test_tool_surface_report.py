@@ -1,0 +1,375 @@
+"""Tests for scripts/tool_surface_report.py (task 14134, PRD
+plans/tool-surface-slimming-prd.md §8 α).
+
+Every transcript here is built by the record builders below and written one
+JSON record per line, as the Claude CLI writes them. Most fixtures use
+``json.dumps``'s DEFAULT separators (``", "`` and ``": "``), while the real CLI
+writes compact JSON. That is deliberate: it pins the script's byte-level line
+prefilter as whitespace-agnostic, because a prefilter keyed on compact framing
+such as ``"type":"assistant"`` would silently drop spaced lines.
+
+To run just this suite:
+
+    uv run --project shared pytest scripts/tests/test_tool_surface_report.py -q
+"""
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+
+import tool_surface_report as tsr
+
+SID = 'b976febe-1c2d-4e3f-8a9b-0c1d2e3f4a5b'
+TS = '2026-12-10T12:00:00.000Z'
+
+CLAUDE_CODE_PREAMBLE = 'You are Claude Code, a CLI for Claude.'
+IMPLEMENTER_PROMPT = 'You are a TDD implementer. You execute a structured plan by writing code, step by step.'
+
+
+# ----------------------------------------------------------------------------- record builders
+
+
+def tool(name: str, description: str = 'does a thing', *, defer: bool = False) -> dict:
+    spec: dict = {
+        'name': name,
+        'description': description,
+        'input_schema': {'type': 'object', 'properties': {'q': {'type': 'string'}}},
+    }
+    if defer:
+        spec['defer_loading'] = True
+    return spec
+
+
+def shape_record(
+    tools: Iterable[Mapping],
+    *,
+    shape_hash: str | None = 'shape-a',
+    system: Iterable[str] = (CLAUDE_CODE_PREAMBLE, IMPLEMENTER_PROMPT),
+) -> dict:
+    record: dict = {
+        'type': 'api-request-shape',
+        'sessionId': SID,
+        'timestamp': TS,
+        'version': '2.1.347',
+        'shape': {
+            'system': [{'type': 'text', 'text': text} for text in system],
+            'tools': [dict(t) for t in tools],
+        },
+    }
+    if shape_hash is not None:
+        record['shapeHash'] = shape_hash
+    return record
+
+
+def api_request(shape_hash: str | None = 'shape-a') -> dict:
+    record: dict = {
+        'type': 'api-request',
+        'sessionId': SID,
+        'timestamp': TS,
+        'querySource': 'sdk',
+        'params': {'model': 'claude-opus-5-5'},
+    }
+    if shape_hash is not None:
+        record['shapeHash'] = shape_hash
+    return record
+
+
+def usage(input_tokens: int = 0, cache_read: int = 0, cache_creation: int = 0, output: int = 0) -> dict:
+    return {
+        'input_tokens': input_tokens,
+        'cache_read_input_tokens': cache_read,
+        'cache_creation_input_tokens': cache_creation,
+        'output_tokens': output,
+    }
+
+
+def tool_use(tool_use_id: str, name: str, tool_input: Mapping | None = None) -> dict:
+    return {'type': 'tool_use', 'id': tool_use_id, 'name': name, 'input': dict(tool_input or {})}
+
+
+def assistant(
+    message_id: str,
+    *,
+    message_usage: Mapping | None = None,
+    content: Iterable[Mapping] = (),
+    **meta: object,
+) -> dict:
+    return {
+        'type': 'assistant',
+        'sessionId': SID,
+        'timestamp': TS,
+        'message': {
+            'model': 'claude-opus-5-5',
+            'id': message_id,
+            'type': 'message',
+            'role': 'assistant',
+            'content': [dict(c) for c in content],
+            'usage': dict(message_usage if message_usage is not None else usage(input_tokens=1)),
+        },
+        **meta,
+    }
+
+
+def attachment(attachment_type: str, **fields: object) -> dict:
+    return {
+        'type': 'attachment',
+        'sessionId': SID,
+        'timestamp': TS,
+        'attachment': {'type': attachment_type, **fields},
+    }
+
+
+def tool_result(tool_use_id: str, content: object, *, is_error: bool | None = None) -> dict:
+    block: dict = {'type': 'tool_result', 'tool_use_id': tool_use_id, 'content': content}
+    if is_error is not None:
+        block['is_error'] = is_error
+    return block
+
+
+def user(content: object, **meta: object) -> dict:
+    return {
+        'type': 'user',
+        'sessionId': SID,
+        'timestamp': TS,
+        'message': {'role': 'user', 'content': content},
+        **meta,
+    }
+
+
+def write_transcript(path: Path, records: Iterable[Mapping | str], *, compact: bool = False) -> Path:
+    """One record per line; a str is written verbatim (a malformed line)."""
+    separators = (',', ':') if compact else None
+    lines = [r if isinstance(r, str) else json.dumps(r, separators=separators) for r in records]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(f'{line}\n' for line in lines), encoding='utf-8')
+    return path
+
+
+def compact_len(value: object) -> int:
+    return len(json.dumps(value, separators=(',', ':')))
+
+
+def unicode_len(value: object) -> int:
+    return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False))
+
+
+def minimal_session(*extra: Mapping | str) -> list[Mapping | str]:
+    return [shape_record([tool('Bash')]), api_request(), assistant('msg_1'), *extra]
+
+
+# ----------------------------------------------------------------------------- extraction: surface half
+
+BASH = tool('Bash', 'run a shell command')
+READ = tool('Read', 'read a file')
+MCP_T = tool('mcp__srv__t', 'an mcp tool')
+
+
+def test_eager_initial_is_the_first_shapes_tools_by_compact_json_length(tmp_path: Path) -> None:
+    placeholder = tool(tsr.DEFERRED_PLACEHOLDER, defer=True)
+    path = write_transcript(tmp_path / 's.jsonl', [
+        shape_record([BASH, READ, placeholder], shape_hash='shape-a'),
+        api_request('shape-a'),
+        shape_record([BASH, READ, MCP_T], shape_hash='shape-b'),
+        api_request('shape-b'),
+        assistant('msg_1'),
+    ])
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.error is None
+    assert scan.eager_initial == {'Bash': compact_len(BASH), 'Read': compact_len(READ)}
+
+
+def test_request_weighting_charges_each_request_to_its_shape(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / 's.jsonl', [
+        shape_record([BASH, READ], shape_hash='shape-a'),
+        api_request('shape-a'),
+        # A request whose shapeHash was never seen is charged to the latest shape (A here).
+        api_request('never-seen'),
+        shape_record([BASH, READ, MCP_T], shape_hash='shape-b'),
+        api_request('shape-b'),
+        assistant('msg_1'),
+    ])
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.n_requests == 3
+    assert scan.n_shapes == 2
+    assert scan.request_weighted_tool_chars == {
+        'Bash': 3 * compact_len(BASH),
+        'Read': 3 * compact_len(READ),
+        'mcp__srv__t': 1 * compact_len(MCP_T),
+    }
+
+
+def test_unseen_shape_hash_goes_to_the_latest_shape_not_the_first(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / 's.jsonl', [
+        shape_record([BASH], shape_hash='shape-a'),
+        api_request('shape-a'),
+        shape_record([BASH, MCP_T], shape_hash='shape-b'),
+        api_request('never-seen'),
+        api_request(None),
+        assistant('msg_1'),
+    ])
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.n_requests == 3
+    assert scan.request_weighted_tool_chars == {
+        'Bash': 3 * compact_len(BASH),
+        'mcp__srv__t': 2 * compact_len(MCP_T),
+    }
+
+
+def test_anonymous_shapes_are_kept_apart(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / 's.jsonl', [
+        shape_record([BASH], shape_hash=None),
+        api_request(None),
+        shape_record([BASH, MCP_T], shape_hash=None),
+        api_request(None),
+        assistant('msg_1'),
+    ])
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.n_shapes == 2
+    assert scan.request_weighted_tool_chars == {
+        'Bash': 2 * compact_len(BASH),
+        'mcp__srv__t': 1 * compact_len(MCP_T),
+    }
+
+
+def test_deferred_offered_is_the_union_of_added_names_and_removal_does_not_unoffer(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / 's.jsonl', minimal_session(
+        attachment('deferred_tools_delta', addedNames=['WebFetch', 'mcp__srv__a'], removedNames=[]),
+        attachment('deferred_tools_delta', addedNames=['mcp__srv__b'], removedNames=['mcp__srv__a']),
+    ))
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.deferred_offered == ('WebFetch', 'mcp__srv__a', 'mcp__srv__b')
+
+
+def test_mcp_instructions_pair_names_with_blocks_and_keep_the_first_block(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / 's.jsonl', minimal_session(
+        attachment('mcp_instructions_delta', addedNames=['escalation', 'fused-memory'],
+                   addedBlocks=['## escalation\nshort', '## fused-memory\nlonger block']),
+        attachment('mcp_instructions_delta', addedNames=['escalation'],
+                   addedBlocks=['## escalation\na much longer re-injected block']),
+    ))
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.mcp_instructions == {
+        'escalation': len('## escalation\nshort'),
+        'fused-memory': len('## fused-memory\nlonger block'),
+    }
+
+
+def test_listing_chars_sum_unicode_json_lengths_over_occurrences(tmp_path: Path) -> None:
+    skills_1 = '- memory: Use the memory system — search first'
+    skills_2 = '- do: run a task'
+    agents = ['- general-purpose: does anything', '- Explore: searches — fast']
+    path = write_transcript(tmp_path / 's.jsonl', minimal_session(
+        attachment('skill_listing', content=skills_1),
+        attachment('skill_listing', content=skills_2),
+        attachment('agent_listing_delta', addedLines=agents),
+    ))
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.skill_listing_chars == unicode_len(skills_1) + unicode_len(skills_2)
+    assert scan.agent_listing_chars == unicode_len(agents)
+
+
+def test_input_tokens_count_each_streamed_message_once_at_its_max(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / 's.jsonl', [
+        shape_record([BASH]),
+        api_request(),
+        # Streaming writes one line per content block with the same message.id and growing usage.
+        assistant('msg_1', message_usage=usage(input_tokens=3, cache_read=100, cache_creation=0, output=5)),
+        assistant('msg_1', message_usage=usage(input_tokens=3, cache_read=100, cache_creation=40, output=90)),
+        assistant('msg_2', message_usage=usage(input_tokens=1, cache_read=500, cache_creation=7, output=2)),
+    ])
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.n_messages == 2
+    assert scan.input_tokens == (3 + 100 + 40) + (1 + 500 + 7)
+
+
+def test_fingerprint_is_the_second_system_block_prefix(tmp_path: Path) -> None:
+    long_prompt = IMPLEMENTER_PROMPT + ' ' + 'x' * 400
+    path = write_transcript(tmp_path / 's.jsonl', [
+        shape_record([BASH], system=(CLAUDE_CODE_PREAMBLE, long_prompt)),
+        api_request(),
+        assistant('msg_1'),
+    ])
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.fingerprint == long_prompt[:200]
+
+
+def test_fingerprint_falls_back_to_the_only_system_block(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / 's.jsonl', [
+        shape_record([BASH], system=('You are a Memory Consolidator for the project.',)),
+        api_request(),
+        assistant('msg_1'),
+    ])
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.fingerprint == 'You are a Memory Consolidator for the project.'
+
+
+def test_entrypoint_and_cwd_come_from_the_first_record_carrying_them(tmp_path: Path) -> None:
+    # The first records carry no prefilter marker word, so they are parsed only
+    # because entrypoint/cwd are still unknown when they are read.
+    path = write_transcript(tmp_path / 's.jsonl', [
+        {'type': 'queue-operation', 'operation': 'enqueue', 'sessionId': SID},
+        user('plain prompt text', entrypoint='sdk-cli', cwd='/work/first'),
+        shape_record([BASH]),
+        api_request(),
+        assistant('msg_1', entrypoint='cli', cwd='/work/later'),
+    ])
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.entrypoint == 'sdk-cli'
+    assert scan.cwd == '/work/first'
+
+
+def test_compact_lines_are_read_the_same_as_spaced_lines(tmp_path: Path) -> None:
+    records = [
+        shape_record([BASH, READ]),
+        api_request(),
+        attachment('deferred_tools_delta', addedNames=['WebFetch']),
+        assistant('msg_1', message_usage=usage(input_tokens=2, cache_read=10)),
+    ]
+    spaced = tsr.scan_transcript(write_transcript(tmp_path / 'spaced.jsonl', records))
+    compact = tsr.scan_transcript(write_transcript(tmp_path / 'compact.jsonl', records, compact=True))
+
+    assert spaced.input_tokens == compact.input_tokens == 12
+    assert spaced.deferred_offered == compact.deferred_offered == ('WebFetch',)
+    assert spaced.request_weighted_tool_chars == compact.request_weighted_tool_chars
+
+
+def test_a_malformed_line_is_counted_and_does_not_raise(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / 's.jsonl', minimal_session(
+        '{"type": "assistant", "message": {"id": "msg_trunc", "usage": {',
+    ))
+
+    scan = tsr.scan_transcript(path)
+
+    assert scan.error is None
+    assert scan.n_bad_lines == 1
+    assert scan.n_messages == 1
+
+
+def test_a_missing_file_yields_a_scan_with_error_set(tmp_path: Path) -> None:
+    scan = tsr.scan_transcript(tmp_path / 'absent.jsonl')
+
+    assert scan.error is not None
+    assert 'absent.jsonl' in scan.path
