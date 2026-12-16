@@ -1873,7 +1873,8 @@ then soft-cancels the workflow. If the slot has not ended after
 `soft_cancel_grace_secs` it hard-cancels, and if it still has not ended after
 `hard_cancel_grace_secs` it force-releases the slot, module locks and warm
 lane. It never writes a terminal status, and emits one
-`workflow_idle_evicted` event per eviction.
+`workflow_evicted` event per eviction, whose `cause` field separates reaper
+evictions (`idle_eviction`) from operator ones (`operator_eviction`).
 
 **Exemptions.** The reaper leaves a slot alone, however silent, when:
 

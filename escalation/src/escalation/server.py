@@ -5403,7 +5403,7 @@ def create_server(
         reversibly), then soft-cancels, hard-cancels and finally force-releases
         the workflow's slot, module locks and warm lane. It refuses unless the
         task's row is ``'in-progress'`` with a live workflow. *reason* is
-        required and recorded on the ``workflow_idle_evicted`` event.
+        required and recorded on the ``workflow_evicted`` event.
 
         Contrast ``release_workflow``, which only soft-cancels and parks the
         task ``'blocked'`` for a human takeover.

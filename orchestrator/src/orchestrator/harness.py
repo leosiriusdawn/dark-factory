@@ -15962,7 +15962,7 @@ class Harness:
         return EvictionStage.FORCED
 
     def _record_eviction(self, result: EvictionResult, *, idle_secs: float | None, reason: str | None) -> None:
-        """Log the eviction (ERROR when forced) and emit ``workflow_idle_evicted``."""
+        """Log the eviction (ERROR when forced) and emit ``workflow_evicted``."""
         level = logging.ERROR if result.cleared_by is EvictionStage.FORCED else logging.WARNING
         logger.log(
             level,
@@ -15973,7 +15973,7 @@ class Harness:
         )
         if self.event_store is not None:
             self.event_store.emit(
-                EventType.workflow_idle_evicted,
+                EventType.workflow_evicted,
                 task_id=result.task_id,
                 data={
                     'cause': str(result.cause),
