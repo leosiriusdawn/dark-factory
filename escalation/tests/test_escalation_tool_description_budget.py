@@ -51,7 +51,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'merge_relane': 2750,
         'merge_request': 2750,
         'merge_status': 1500,
-        'promote_to_l2': 12500,
+        'promote_to_l2': 4250,
         'release_warm_worktree': 2000,
         'release_workflow': 2250,
         'reload_config': 1250,
