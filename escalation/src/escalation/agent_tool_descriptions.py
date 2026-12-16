@@ -8,15 +8,22 @@ read. Its served size is held by
 ``escalation/tests/test_escalation_tool_description_budget.py::ESCALATION_BUDGET``.
 
 Each constant is written at column 0, so its served size does not depend on
-docstring dedenting. A vocabulary the text cites is interpolated from the
-module that enforces it, never typed as a literal, so the contract cannot
-drift from the check. Nothing here imports ``escalation.server``.
+docstring dedenting. A vocabulary or code the text cites is interpolated from
+the constant its enforcing module exports, so a rename there reaches the
+served text. A refusal code minted as a bare literal at its refusal site has
+no constant to import, so it is written here as a literal too and can drift
+from the check unnoticed. Most such codes are minted inline in
+``escalation.server``, which imports this module, so importing them from there
+would be a cycle; a few are minted in ``escalation.policy_gate``.
 """
 
 from __future__ import annotations
 
+from shared.cancel_dispositions import CANCEL_CHILDREN_SKILL, CancelChildrenRefusalCode
+
 from escalation.categories import EscalationCategory
 from escalation.grant_delivery import GrantDelivery
+from escalation.level_forbidden_audit import LEVEL_FORBIDDEN_CODE
 from escalation.models import (
     ACTION_KEEP_DRIVING,
     ACTION_TERMINATE_CLEANLY,
@@ -29,6 +36,16 @@ from escalation.models import (
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
 )
+from escalation.policy_gate import RESIDUE_CLOSE_REFUSED_CODE
+
+# The abandon pre-flight's refusals that resolve_issue can return.
+_ABANDON_PREFLIGHT_CODES = (
+    CancelChildrenRefusalCode.INVALID,
+    CancelChildrenRefusalCode.UNDISPOSITIONED,
+    CancelChildrenRefusalCode.UNKNOWN,
+    CancelChildrenRefusalCode.PARENT_TERMINAL,
+    CancelChildrenRefusalCode.UNVERIFIED,
+)
 
 RESOLVE_ISSUE_DESCRIPTION = f"""\
 Resolve, park or dismiss one escalation. The call changes only the escalation record; the orchestrator applies the task effect.
@@ -40,7 +57,7 @@ Args:
   - resume: the task continues from its pause point.
   - restart: the task is re-pended; its branch, worktree and plan are reused. recut=True (restart only) instead re-cuts it fresh from main with a fresh architect plan; the old branch and worktree are set aside, nothing is deleted. Recut when the plan or branch itself is in question; a plain restart keeps committed branch work.
   - park: the record stays open at L2 and the task is blocked, with no re-dispatch. Refused on an info record (park_on_info): follow its hint.
-  - abandon: the record is dismissed and the task cancelled. Decide its live children with children and superseded_by, in set_task_status's cancel shape (recipe: the /cancel-with-children skill).
+  - abandon: the record is dismissed and the task cancelled. Decide its live children with children and superseded_by, in set_task_status's cancel shape (recipe: the {CANCEL_CHILDREN_SKILL} skill).
   - close_only: the record is dismissed, with no task effect.
 - resolved_by: who resolved it (e.g. "steward"). resolution_turns: how many turns resolving took.
 - resolution_class: one of {', '.join(sorted(RESOLUTION_CLASSES))}. A level-2 close needs one unless the resolver has a default ({RESOLUTION_CLASS_REQUIRED_CODE}). {NOTE_TO_FILE_CLASS} goes on a note_to_file record and nothing else, and a note_to_file record takes no other class.
@@ -55,14 +72,14 @@ Refusals. Each changes nothing; fix the call and resend:
 - illegal_transition: action is not one of the five above.
 - recut_requires_restart: recut=True needs action='restart'.
 - invalid_resolution_class: the class is not listed, or conflicts with the record's note_to_file flag.
-- cancel_children_invalid, cancel_children_undispositioned, cancel_children_unknown, cancel_children_parent_terminal, cancel_children_unverified: the abandon pre-flight; the payload names the children to fix.
-- bad_capability_header, level_forbidden, claimed_by_executor, ruled_by_human_forbidden, policy_state_unreadable: identity gates. The policy executor must hold a fresh claim_policy_class claim and pass resolution_class; the refusal names what is missing.
+- {', '.join(_ABANDON_PREFLIGHT_CODES)}: the abandon pre-flight; the payload names the children to fix.
+- bad_capability_header, {LEVEL_FORBIDDEN_CODE}, claimed_by_executor, ruled_by_human_forbidden, policy_state_unreadable: identity gates. The policy executor must hold a fresh claim_policy_class claim and pass resolution_class; the refusal names what is missing.
 - declared_pin_refused: something outside this store relies on the record, or a cluster member, staying open. First read what each declared_pins entry's declared_by names. To spend the pins, resend with acknowledge_declared_pins naming every listed id; a partial list still refuses.
-- cancel_children_residue_requires_late_disposition: only a human disposes a residue record; leave it pending.
+- {RESIDUE_CLOSE_REFUSED_CODE}: only a human disposes a residue record; leave it pending.
 - {RESOLUTION_CLASS_REQUIRED_CODE}: pass resolution_class.
 
 Reply keys to read:
-- late_resolution_captured: always present. True means a sweep had already closed the record: your text went to late_resolutions, your close did not take effect, and late_resolution_reason names the sweep.
+- late_resolution_captured: present on every resolve or dismiss reply, absent on park, which never closes the record. True means a sweep had already closed the record: your text went to late_resolutions, your close did not take effect, and late_resolution_reason names the sweep.
 - granted_files_delivery: always present, with granted_files_delivery_reason on a shortfall. '{GrantDelivery.SCHEDULED}' means routed, not landed. park discards a grant.
 - related_pending: pending records that may carry the same question; report-only, nothing was closed. [] means none; an absent key means unknown.
 - task_status_effect: 'none_no_orchestrator' on an abandon with no orchestrator attached, which cancelled nothing.
@@ -113,7 +130,7 @@ Refusals. Nothing is minted or folded:
 - members_already_clustered (every member is held by another pending L2) and info_only_cluster (severity omitted and the members derive 'info'): follow next_action.
 - eval_lane_contained: an eval-lane task or member; close those members with close_only.
 - sentinel_task_id_required: re-issue with a task_id from required_task_ids.
-- level_forbidden: this identity may not mint an L2.
+- {LEVEL_FORBIDDEN_CODE}: this identity may not mint an L2.
 - an error with no code: a bad argument (empty member_ids, a root_cause with no word character, an unknown severity or category).
 """
 
