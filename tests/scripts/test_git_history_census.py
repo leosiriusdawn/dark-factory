@@ -416,6 +416,14 @@ def test_an_unparseable_test_file_naming_a_history_helper_fails_the_sweep(tmp_pa
             id='a-literal-g-before-a-run-of-comments-holding-quotes',
             marks=pytest.mark.defect('followup:14178:census-comment-run-backtracking'),
         ),
+        pytest.param(
+            "PAIR = ('g'" + " ''" * 40 + ", 'h')\n",
+            id='a-literal-g-before-a-run-of-adjacent-empty-literals',
+        ),
+        pytest.param(
+            "PAIR = ('g'" + " '' \\\n" * 40 + "    , 'h')\n",
+            id='a-literal-g-before-a-run-of-empty-literals-and-continuations',
+        ),
     ],
 )
 def test_a_source_that_cannot_spell_git_is_not_admitted(source: str) -> None:
