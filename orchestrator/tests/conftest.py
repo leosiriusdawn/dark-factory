@@ -345,6 +345,8 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
 
 #: Guaranteed-absent ORCH_VERIFY_HOSTS_FILE (orchestrator/src/orchestrator/verify_host_roster_file.py::ROSTER_FILE_ENV); fixed like _ABSENT_WARM_LANE_SCRIPT_DIR below.
 _ABSENT_VERIFY_HOSTS_FILE = "/nonexistent/df-verify-hosts.yaml"
+#: Guaranteed-absent ORCH_EVAL_PRICE_SHEET (orchestrator/src/orchestrator/evals/price_sheet.py::PRICE_SHEET_ENV), so no test reads the operator's sheet.
+_ABSENT_EVAL_PRICE_SHEET = "/nonexistent/df-eval-price-sheet.yaml"
 
 @pytest.fixture(scope="session")
 def _session_roster_locating_env() -> dict[str, str]:
@@ -422,6 +424,7 @@ def _isolate_orch_config(monkeypatch, tmp_path, _session_roster_locating_env):
     monkeypatch.setenv("ORCH_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCH_VERIFY_RUNNERS", "[]")
     monkeypatch.setenv("ORCH_VERIFY_HOSTS_FILE", _ABSENT_VERIFY_HOSTS_FILE)
+    monkeypatch.setenv("ORCH_EVAL_PRICE_SHEET", _ABSENT_EVAL_PRICE_SHEET)
     _refuse_the_operators_roster_file(monkeypatch, _session_roster_locating_env)
     monkeypatch.setenv("ORCH_VERIFY_HOST_POLICY", "prefer_local")
     monkeypatch.setenv("ORCH_VERIFY_USE_CGROUP_SCOPE", "false")
