@@ -1,19 +1,23 @@
-"""Which task-metadata markers make a task a holder, beyond the built-in follow-up holder.
+"""Which task-metadata markers make a task a holder, and which projects hold filings by path.
 
-The protection rule itself lives in ``fused_memory/middleware/followup_hold.py``; this module
-only carries its operator-set inputs. Pydantic, the stdlib and ``shared`` only. See
-docs/task-authoring.md §3.4.
+The protection rule lives in ``fused_memory/middleware/followup_hold.py`` and the path hold in
+``fused_memory/middleware/path_hold.py``; this module only carries their operator-set inputs.
+Pydantic, the stdlib, ``shared`` and the project-id normaliser only. See docs/task-authoring.md
+§3.4.
 """
 
 from __future__ import annotations
 
 import re
+from pathlib import PurePosixPath
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 
-__all__ = ['HoldersConfig']
+from fused_memory.utils.validation import canonicalize_project_id
+
+__all__ = ['HoldersConfig', 'PathHoldConfig']
 
 _KEY_PATTERN: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]*')
 _RESERVED_MARKERS: Final = frozenset({FOLLOWUP_HOLD_METADATA_KEY, 'deferred_watch', 'trigger_met'})
@@ -25,8 +29,50 @@ def _metadata_key(value: str, *, what: str) -> str:
     return value
 
 
+class PathHoldConfig(BaseModel):
+    """One project's path hold: filings naming a listed path are born behind *holder* (docs/task-authoring.md §3.4)."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    holder: int = Field(
+        ge=1,
+        description=(
+            'RESTART-ONLY: the id of the holder task, in that project, a matching filing depends '
+            'on. It must carry a registered marker (holders.markers), or every filing naming files '
+            'in that project fails with path_hold_unavailable.'
+        ),
+    )
+    paths_file: str = Field(
+        description=(
+            'RESTART-ONLY: a tracked TOML file in that project, relative to its root, whose '
+            '`files` array lists repo-relative paths; a trailing slash names a directory. It is '
+            'read on every filing that names files.'
+        ),
+    )
+    release_key: str = Field(
+        description=(
+            'RESTART-ONLY: a task-metadata key whose truthy value exempts a filing from the hold.'
+        ),
+    )
+
+    @field_validator('paths_file')
+    @classmethod
+    def _relative_posix_path(cls, value: str) -> str:
+        path = PurePosixPath(value)
+        if not value or path.is_absolute() or '..' in path.parts:
+            raise ValueError(
+                f'paths_file {value!r} must be a relative path inside the project, with no ".." part',
+            )
+        return value
+
+    @field_validator('release_key')
+    @classmethod
+    def _release_key(cls, value: str) -> str:
+        return _metadata_key(value, what='release_key')
+
+
 class HoldersConfig(BaseModel):
-    """Registered holder markers (docs/task-authoring.md §3.4).
+    """Registered holder markers and per-project path holds (docs/task-authoring.md §3.4).
 
     Restart-only: absent from ``config/reload.py::RELOADABLE_FIELDS``. The interceptor reads it per
     call, but adding it to the reload allowlist is a separate decision.
@@ -44,6 +90,14 @@ class HoldersConfig(BaseModel):
             'an edge onto it. followup_holder is built in and need not be listed.'
         ),
     )
+    path_holds: dict[str, PathHoldConfig] = Field(
+        default_factory=dict,
+        description=(
+            'RESTART-ONLY: per-project path holds keyed by project_id. A filing in that project '
+            'whose metadata.files names a path the rule\'s paths_file lists is created depending on '
+            'the rule\'s holder, unless its release_key is truthy.'
+        ),
+    )
 
     @field_validator('markers')
     @classmethod
@@ -55,3 +109,8 @@ class HoldersConfig(BaseModel):
                     f'holder marker {marker!r} is reserved: it is one of {sorted(_RESERVED_MARKERS)}',
                 )
         return value
+
+    @field_validator('path_holds')
+    @classmethod
+    def _canonicalize_path_hold_projects(cls, value: dict[str, PathHoldConfig]) -> dict[str, PathHoldConfig]:
+        return {canonicalize_project_id(project_id): rule for project_id, rule in value.items()}
