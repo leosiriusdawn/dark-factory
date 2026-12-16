@@ -32,7 +32,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PurePath
 from typing import Final, TypeGuard
@@ -121,6 +121,11 @@ SUBAGENT_RULES: Final[tuple[tuple[str, str], ...]] = (
 #: project root, is eval scratch rather than interactive or headless work.
 SCRATCH_CWD_ROOTS: Final = (Path('/tmp'), Path('/var/tmp'), Path.home() / '.cache')
 _HEADLESS_ENTRYPOINTS: Final = ('sdk-cli', 'sdk-ts')
+
+_MCP_PREFIX: Final = 'mcp__'
+#: An MCP instruction block is keyed by the server's display name ('claude.ai
+#: Gmail'), a tool by its prefix ('mcp__claude_ai_Gmail__'); this maps one to the other.
+_SERVER_KEY_JUNK: Final = re.compile(r'[^A-Za-z0-9_-]')
 
 
 def _compact_json(value: object) -> str:
@@ -628,3 +633,187 @@ def classify(
             session_type = f'{_parent_kind(parent_type, ref.corpus)}-subagent/{subtype}'
         classified.append(ClassifiedSession(ref, scan, session_type, _project(ref, scan, override, roots)))
     return classified
+
+
+# ----------------------------------------------------------------------------- aggregation
+
+
+@dataclass(frozen=True)
+class ToolStats:
+    """One tool's figures over a set of sessions: session counts, then event counts."""
+
+    sessions_offered: int = 0
+    sessions_eager: int = 0
+    loads: int = 0
+    sessions_called: int = 0
+    calls: int = 0
+    error_calls: int = 0
+    toolsearch_misses: int = 0
+
+    def __add__(self, other: ToolStats) -> ToolStats:
+        return ToolStats(*(a + b for a, b in zip(astuple(self), astuple(other), strict=True)))
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One session type x project. Token figures are totals; shares are pooled over the cell."""
+
+    session_type: str
+    project: str
+    sessions: int
+    offered_tools_per_session: float
+    called_tools_per_session: float
+    input_tokens: int
+    unused_schema_tokens: float
+    unused_allin_tokens: float
+    unused_share_schemas: float
+    unused_share_allin: float
+    listing_tokens: float
+    tools: tuple[tuple[str, ToolStats], ...]
+
+
+@dataclass(frozen=True)
+class Report:
+    cells: tuple[Cell, ...]
+    tools: tuple[tuple[str, ToolStats], ...]
+    exclusions: dict[str, int]
+    sessions_scanned: int
+
+
+@dataclass(frozen=True)
+class _SessionMetrics:
+    n_offered: int
+    n_called: int
+    input_tokens: int
+    unused_schema_tokens: float
+    unused_allin_tokens: float
+    listing_tokens: float
+    tools: dict[str, ToolStats]
+
+
+def is_valid(scan: SessionScan) -> str | None:
+    """The one validity rule: None for a valid session, else the exclusion reason."""
+    if scan.error is not None:
+        return 'scan_error'
+    if scan.n_messages == 0:
+        return 'no_messages'
+    if scan.n_shapes == 0:
+        return 'no_shape'
+    if scan.n_requests == 0:
+        return 'no_request'
+    return None
+
+
+def tool_server(tool_name: str) -> str | None:
+    """X for mcp__X__name; None for a built-in."""
+    if not tool_name.startswith(_MCP_PREFIX):
+        return None
+    parts = tool_name.split('__')
+    return parts[1] if len(parts) > 2 else None
+
+
+def _session_metrics(scan: SessionScan) -> _SessionMetrics:
+    """The study's aggregate.py::session_metrics, restricted to the reported figures.
+
+    A tool is unused when the session never called it. Unused schemas are its
+    request-weighted chars. All-in adds the uncalled deferred-only names and the
+    instructions of servers none of whose offered tools was called, both
+    assumed present in every request.
+    """
+    used = set(scan.tool_calls)
+    eager = {name for name in scan.eager_initial if name != DEFERRED_PLACEHOLDER}
+    deferred_only = [n for n in scan.deferred_offered if n not in eager and n != DEFERRED_PLACEHOLDER]
+    offered = eager | set(deferred_only)
+    called = offered & used
+    used_servers = {server for name in called if (server := tool_server(name)) is not None}
+    instructions = {_SERVER_KEY_JUNK.sub('_', key): chars for key, chars in scan.mcp_instructions.items()}
+
+    unused_schema = sum(
+        chars for name, chars in scan.request_weighted_tool_chars.items()
+        if name not in used and name != DEFERRED_PLACEHOLDER
+    ) / TOOL_JSON_CHARS_PER_TOKEN
+    unused_names = sum(len(n) + 1 for n in deferred_only if n not in used) / NAME_LIST_CHARS_PER_TOKEN
+    unused_instructions = sum(c for key, c in instructions.items() if key not in used_servers) / PROSE_CHARS_PER_TOKEN
+
+    loads = set(scan.loads_via_toolsearch)
+    names = (offered | used | loads | set(scan.error_calls) | set(scan.toolsearch_misses)) - {DEFERRED_PLACEHOLDER}
+    tools = {
+        name: ToolStats(
+            sessions_offered=int(name in offered),
+            sessions_eager=int(name in eager),
+            loads=int(name in loads),
+            sessions_called=int(scan.tool_calls.get(name, 0) > 0),
+            calls=scan.tool_calls.get(name, 0),
+            error_calls=scan.error_calls.get(name, 0),
+            toolsearch_misses=scan.toolsearch_misses.get(name, 0),
+        )
+        for name in names
+    }
+    return _SessionMetrics(
+        n_offered=len(offered),
+        n_called=len(called),
+        input_tokens=scan.input_tokens,
+        unused_schema_tokens=unused_schema,
+        unused_allin_tokens=unused_schema + (unused_names + unused_instructions) * scan.n_requests,
+        listing_tokens=(scan.skill_listing_chars + scan.agent_listing_chars) / PROSE_CHARS_PER_TOKEN,
+        tools=tools,
+    )
+
+
+def _sum_tools(metrics: Iterable[_SessionMetrics]) -> tuple[tuple[str, ToolStats], ...]:
+    totals: dict[str, ToolStats] = {}
+    for session in metrics:
+        for name, stats in session.tools.items():
+            totals[name] = totals[name] + stats if name in totals else stats
+    return tuple(sorted(totals.items()))
+
+
+def _share(part: float, whole: int) -> float:
+    return part / whole if whole else 0.0
+
+
+def _cell(session_type: str, project: str, metrics: Sequence[_SessionMetrics]) -> Cell:
+    n = len(metrics)
+    input_tokens = sum(m.input_tokens for m in metrics)
+    unused_schema = sum(m.unused_schema_tokens for m in metrics)
+    unused_allin = sum(m.unused_allin_tokens for m in metrics)
+    return Cell(
+        session_type=session_type,
+        project=project,
+        sessions=n,
+        offered_tools_per_session=sum(m.n_offered for m in metrics) / n,
+        called_tools_per_session=sum(m.n_called for m in metrics) / n,
+        input_tokens=input_tokens,
+        unused_schema_tokens=unused_schema,
+        unused_allin_tokens=unused_allin,
+        unused_share_schemas=_share(unused_schema, input_tokens),
+        unused_share_allin=_share(unused_allin, input_tokens),
+        listing_tokens=sum(m.listing_tokens for m in metrics),
+        tools=_sum_tools(metrics),
+    )
+
+
+def aggregate(sessions: Iterable[ClassifiedSession]) -> Report:
+    """Fold classified sessions into cells and per-tool rows. Pure, and independent of input order.
+
+    Invalid sessions (see :func:`is_valid`) are counted per reason and feed no
+    figure. Every session type x project cell is kept.
+    """
+    exclusions: collections.Counter[str] = collections.Counter()
+    scanned = 0
+    by_cell: dict[tuple[str, str], list[tuple[str, _SessionMetrics]]] = collections.defaultdict(list)
+    for session in sessions:
+        scanned += 1
+        reason = is_valid(session.scan)
+        if reason is not None:
+            exclusions[reason] += 1
+            continue
+        by_cell[(session.project, session.session_type)].append((session.scan.path, _session_metrics(session.scan)))
+    # Sorting each cell's sessions by path makes the float sums independent of discovery order.
+    ordered = {key: [m for _, m in sorted(rows, key=lambda row: row[0])] for key, rows in sorted(by_cell.items())}
+    return Report(
+        cells=tuple(_cell(session_type, project, rows) for (project, session_type), rows in ordered.items()),
+        tools=_sum_tools(m for rows in ordered.values() for m in rows),
+        exclusions=dict(sorted(exclusions.items())),
+        sessions_scanned=scanned,
+    )
