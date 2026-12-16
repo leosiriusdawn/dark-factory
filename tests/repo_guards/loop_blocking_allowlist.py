@@ -215,16 +215,6 @@ _STARTUP_PATH_RESOLVE_WHY = (
 #: ``(relpath, qualname, content_hash, disposition, owner, justification)``.
 AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] = [
 
-    # ---- mcp_tools/scheduler_state.py ----
-    (
-        'fused-memory/src/fused_memory/mcp_tools/scheduler_state.py',
-        'read_scheduler_events',
-        '14947dd93734',
-        'filed',
-        TaskRef(7572),
-        _PATH_RESOLVE_GUARD_WHY,
-    ),
-
     # ---- middleware/task_curator.py ----
     (
         'fused-memory/src/fused_memory/middleware/task_curator.py',

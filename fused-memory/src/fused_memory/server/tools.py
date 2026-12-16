@@ -12437,23 +12437,35 @@ def create_mcp_server(
         limit: int = 200,
         event_types: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Return a tail of scheduler events from runs.db, newest-first.
+        """Return a tail of scheduler events from runs.db, newest first by id.
 
-        Reads ``<project_root>/data/orchestrator/runs.db`` in read-only mode
-        via aiosqlite.  Never mutates data.  Does NOT emit an audit add_memory
-        call.
+        Reads ``<project_root>/data/orchestrator/runs.db`` read-only through
+        the shared runs.db read model.  Never mutates data.  Does NOT emit an
+        audit add_memory call.
 
         Args:
             project_root: Absolute path to project root.
-            since: Optional ISO8601 lower bound (inclusive) on event timestamp.
-            limit: Maximum number of events to return (default 200).
+            since: Optional ISO-8601 lower bound (inclusive) on event
+                timestamp; a value without an offset is read as UTC.
+            limit: Maximum number of events to return (default 200, at
+                least 1).
             event_types: Optional list of EventType values to include; if
-                omitted all event types are returned.
+                omitted or empty, every stored type is returned, retired
+                types included.
 
         Returns:
             ``{'events': [...], 'count': <int>}`` where each event is a dict
             with keys: id, timestamp, run_id, task_id, event_type, data.
-            Returns ``{'events': [], 'count': 0}`` when runs.db is missing.
+            ``{'events': [], 'count': 0}`` means only that runs.db is absent.
+
+            Two error envelopes:
+
+            - ``error_type='ValidationError'``: an event type that is not an
+              EventType value, an unparseable ``since`` or a ``limit`` below
+              1; ``error`` names every offending value.
+            - ``error_type='RunsDbUnreadable'``: runs.db exists but cannot be
+              read; the envelope carries ``path``, ``reason`` and ``cause``
+              (the refusal's class name).
         """
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
