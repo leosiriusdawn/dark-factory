@@ -18,7 +18,7 @@ from _merge_test_schedule_fixtures import SchedRepo, module_configs, tree_for
 from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 
 from orchestrator.config import ModuleConfig
-from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict
+from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict, ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
 from orchestrator.merge_test_schedule.plan import (
@@ -36,6 +36,7 @@ from orchestrator.merge_test_schedule.state import (
     BoundBreach,
     ModeState,
     ScheduleStore,
+    WouldLeakRow,
     advance_cursor,
     cache_guard_flags,
     effective_mode,
@@ -44,8 +45,12 @@ from orchestrator.merge_test_schedule.state import (
     read_mode_state,
     read_model_fit,
     read_snapshot,
+    read_would_leaks,
+    recent_red_rows,
     record_move,
     record_verdict,
+    record_would_leaks,
+    settle_would_leaks,
     write_model_fit,
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
@@ -794,3 +799,120 @@ class TestModeState:
         for configured in Mode:
             assert effective_mode(configured, untripped) is configured
             assert order.index(effective_mode(configured, tripped)) <= order.index(Mode.LOG)
+
+
+_A1_WOULD_LEAK_DDL = """
+CREATE TABLE would_leak (
+    run_key TEXT NOT NULL,
+    file TEXT NOT NULL,
+    cls TEXT,
+    cursor INTEGER,
+    heat_from_cursor INTEGER,
+    settled INTEGER,
+    joined_to TEXT,
+    PRIMARY KEY (run_key, file)
+);
+"""
+
+
+def _leak(run_key, file=F, *, at=NOW, cursor=1, heat=2, requests=('req-1',), tasks=('1',)) -> WouldLeakRow:
+    return WouldLeakRow(
+        run_key=run_key, file=file, cls=FileClass.REST.value, cursor=cursor, heat_from_cursor=heat,
+        settled=False, joined_to=None, observed_at=at, request_ids=frozenset(requests), task_ids=frozenset(tasks),
+    )
+
+
+@pytest.mark.asyncio
+class TestWouldLeaks:
+    async def test_writes_one_unsettled_row_per_file(self, store):
+        await record_would_leaks(store, [_leak('k1', F, cursor=3, heat=5), _leak('k1', G, cursor=3, heat=4)])
+        rows = {row.file: row for row in await read_would_leaks(store)}
+        assert set(rows) == {F, G}
+        assert rows[F] == _leak('k1', F, cursor=3, heat=5)
+        assert (rows[G].cursor, rows[G].heat_from_cursor, rows[G].settled) == (3, 4, False)
+
+    async def test_a_later_red_sharing_a_request_joins_the_earlier(self, store):
+        await record_would_leaks(store, [_leak('k1', at=NOW)])
+        await record_would_leaks(store, [_leak('k2', at=NOW + timedelta(days=3), tasks=('9',))])
+        await record_would_leaks(store, [_leak('k3', at=NOW + timedelta(days=7, seconds=1))])
+        joined = {row.run_key: row.joined_to for row in await read_would_leaks(store)}
+        assert joined == {'k1': None, 'k2': 'k1', 'k3': None}
+
+    async def test_another_file_or_disjoint_members_do_not_join(self, store):
+        await record_would_leaks(store, [_leak('k1', at=NOW)])
+        later = NOW + timedelta(days=1)
+        await record_would_leaks(
+            store, [_leak('k2', G, at=later), _leak('k3', at=later, requests=('req-9',), tasks=('9',))],
+        )
+        assert all(row.joined_to is None for row in await read_would_leaks(store))
+
+    async def test_settle_flips_only_that_run_keys_rows(self, store):
+        await record_would_leaks(store, [_leak('k1', F), _leak('k1', G), _leak('k2', F, requests=('x',), tasks=('x',))])
+        assert await settle_would_leaks(store, 'k1') == 2
+        settled = {(row.run_key, row.file): row.settled for row in await read_would_leaks(store)}
+        assert settled == {('k1', F): True, ('k1', G): True, ('k2', F): False}
+
+    async def test_an_a1_store_gains_the_columns_and_keeps_its_rows(self, store):
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(store.path) as conn:
+            conn.executescript(_A1_WOULD_LEAK_DDL)
+            conn.execute(
+                "INSERT INTO would_leak VALUES ('old', ?, 'rest', 1, 2, 0, NULL)", (F,),
+            )
+        conn.close()
+        await record_would_leaks(store, [_leak('new', G)])
+        rows = {row.run_key: row for row in await read_would_leaks(store)}
+        assert set(rows) == {'old', 'new'}
+        assert (rows['old'].file, rows['old'].observed_at, rows['old'].request_ids) == (F, None, frozenset())
+        assert rows['new'] == _leak('new', G)
+
+    async def test_an_absent_store_reads_no_rows_and_is_not_created(self, store):
+        assert await read_would_leaks(store) == ()
+        assert not store.path.exists()
+
+
+@pytest.mark.asyncio
+class TestHeat:
+    @pytest.fixture
+    def tree(self, repo):
+        return tree_for(_tip_above(repo), repo.head())
+
+    async def test_an_unheated_would_leak_hides_later_reds_of_its_file(self, git, store, tree):
+        await record_would_leaks(store, [_leak('k1', F, at=NOW - timedelta(days=3), cursor=0, heat=2)])
+        red_at = NOW - timedelta(days=1)
+        rows = [_red(f'{F}::t', red_at), _red(f'{G}::t', red_at)]
+        states = await _states(store, git, tree, flake_rows=rows)
+        assert states[F].last_red_at is None
+        assert states[G].last_red_at == red_at
+
+    async def test_a_red_before_the_would_leak_still_counts(self, git, store, tree):
+        await record_would_leaks(store, [_leak('k1', F, at=NOW - timedelta(days=1), cursor=0, heat=2)])
+        red_at = NOW - timedelta(days=2)
+        states = await _states(store, git, tree, flake_rows=[_red(f'{F}::t', red_at)])
+        assert states[F].last_red_at == red_at
+
+    async def test_at_the_heat_cursor_the_reds_count_again(self, git, store, tree):
+        await record_would_leaks(store, [_leak('k1', F, at=NOW - timedelta(days=3), cursor=0, heat=2)])
+        assert await advance_cursor(store) == 1
+        assert await advance_cursor(store) == 2
+        red_at = NOW - timedelta(days=1)
+        snapshot = await _ready(store, git, tree, flake_rows=[_red(f'{F}::t', red_at)])
+        assert snapshot.cursor == 2
+        states = {state.path: state for state in snapshot.files}
+        assert states[F].last_red_at == red_at
+
+    async def test_a_store_without_the_columns_heats_nothing(self, git, store, tree):
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(store.path) as conn:
+            conn.executescript(_A1_WOULD_LEAK_DDL)
+            conn.execute("INSERT INTO would_leak VALUES ('old', ?, 'rest', 0, 9, 0, NULL)", (F,))
+        conn.close()
+        red_at = NOW - timedelta(days=1)
+        states = await _states(store, git, tree, flake_rows=[_red(f'{F}::t', red_at)])
+        assert states[F].last_red_at == red_at
+
+
+class TestRecentRedRows:
+    def test_no_runs_db_is_no_rows_and_is_never_created(self, tmp_path):
+        assert recent_red_rows(tmp_path, NOW - timedelta(days=28)) == []
+        assert not ledger_db_path(tmp_path).exists()
