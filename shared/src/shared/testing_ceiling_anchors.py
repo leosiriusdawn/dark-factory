@@ -81,14 +81,14 @@ WHOLE_TREE_SCAN_TEST_TIMEOUT = 2340
 WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
 
 # The sweep population's worst non-retired member row in the verify archive,
-# the figure the nightly self-check judges: orchestrator
-# tests.test_tree_pass_build::test_the_builder_builds_the_shared_tree_pass_before_any_consumer@whole_tree_pass,
-# the shared tree pass's builder, task 12177 attempt-1, remote laptop
-# (orchestrator leg), 2026-12-07T18:14Z.
+# the figure the nightly self-check judges: tests/scripts
+# tests.scripts.test_merge_gate_history_leg::test_the_sweep_reaches_every_gate_package@merge_gate_history_leg_sweep,
+# the first test of the git-history census sweep group, task 3326 attempt-1,
+# remote laptop (tests_scripts leg), 2026-12-15T11:32Z.
 # The local worst is 193.54 (the shared tree pass, task 7056).  Rows measured
 # on code since replaced are registered_retirements(), not prose.  The worst
-# run is kept, never the freshest.  Task 13236 addendum of the corpus.
-WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 291.23
+# run is kept, never the freshest.  Task 14174 addendum of the corpus.
+WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 307.71
 
 # fused-memory/tests/test_check_bare_magicmock_config.py's repo-wide scan
 # classes, which sweep all seven packages' tests/.  The worst row, the figure
