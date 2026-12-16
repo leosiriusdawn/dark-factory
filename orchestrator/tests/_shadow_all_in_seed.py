@@ -23,6 +23,7 @@ from __future__ import annotations
 import datetime
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ import yaml
 from _shadow_report_seed import (
     BLOCKED_REVIEW_METRICS,
     KEPT_TIP,
+    SETTLED_AT,
     SeededProject,
     seed_scored_cell,
 )
@@ -201,6 +203,7 @@ def seed_arm_cell(
         'cost_usd': arm.model_spend,
         'cost_credits': arm.cost_credits,
         'tip_sha': KEPT_TIP,
+        'run_ended_at': SETTLED_AT - timedelta(minutes=5),
     }
     fields.update(overrides)
     return seed_scored_cell(project, metrics={**arm_metrics(arm, task_id), **(metrics or {})}, **fields)

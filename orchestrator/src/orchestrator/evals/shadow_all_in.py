@@ -21,10 +21,17 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
-from orchestrator.evals.paired_stats import RatioOfSums, bootstrap_ratio_of_sums
+from orchestrator.evals.landed_test_report import (
+    LandedTestLine,
+    build_landed_test_report,
+    headline_shares,
+    read_arm_records,
+)
+from orchestrator.evals.paired_stats import PairedDifference, RatioOfSums, bootstrap_ratio_of_sums
 from orchestrator.evals.price_sheet import MissingPriceSheet, PriceSheet
 from orchestrator.evals.shadow_arms import ArmKey, scored_by_arm
 from orchestrator.evals.shadow_cell_pricing import (
@@ -37,20 +44,39 @@ from orchestrator.evals.shadow_cell_pricing import (
     price_cell,
 )
 from orchestrator.evals.shadow_cell_readings import ScoredCell, ShapeCells
-from orchestrator.evals.shadow_figures import SECONDS_PER_MINUTE
+from orchestrator.evals.shadow_figures import NO_FIGURE, SECONDS_PER_MINUTE, dollar_figure
+from orchestrator.evals.shadow_judge_records import JudgeName
+from orchestrator.evals.shadow_judge_report import JudgingLine, build_judging_report
+from orchestrator.evals.table_render import render_fixed_table
 
 __all__ = [
     'ADOPTION_CONFIDENCE',
+    'ALL_IN_TABLE_HEADER',
+    'ALL_IN_TITLE',
     'NO_CONTROL',
     'AllInLine',
     'AllInPricing',
     'AllInReport',
     'BasisFigure',
     'build_all_in',
+    'render_all_in',
 ]
 
 ADOPTION_CONFIDENCE = 0.90
 NO_CONTROL = 'no control arm (shadow_eval.control)'
+ALL_IN_TITLE = (
+    'all-in cost per finished task: each candidate against the control (shadow_eval.control), '
+    'over the tasks both scored'
+)
+ALL_IN_TABLE_HEADER = 'per arm: plan basis, then list basis, then what sits beside them; active time last'
+_COLUMNS = (
+    'candidate', 'control', 'tasks', 'not shared', 'unmeasured',
+    'plan $/finished cand', 'plan $/finished ctl', 'plan ratio [90% CI]', 'plan below 1',
+    'list $/finished cand', 'list $/finished ctl', 'list ratio [90% CI]', 'list below 1',
+    'opus win (n)', 'sol win (n)', 'landed cand unmod/adapt/np/fail', 'landed ctl unmod/adapt/np/fail',
+    'active min/finished',
+)
+_UNPRICED = 'unpriced'
 
 
 @dataclass(frozen=True)
@@ -91,6 +117,23 @@ class BasisFigure:
             return None
         return self.ratio.ci_high < 1
 
+    def to_dict(self, *, arm_imputed: bool, control_imputed: bool) -> dict[str, Any]:
+        ratio = self.ratio
+        return {
+            'basis': self.basis.value,
+            'arm_usd_per_finished_task': self.arm_per_task,
+            'control_usd_per_finished_task': self.control_per_task,
+            'arm_usd_imputed': arm_imputed,
+            'control_usd_imputed': control_imputed,
+            'ratio': None if ratio is None else {
+                'n': ratio.n, 'ratio': ratio.ratio, 'ci90_low': ratio.ci_low, 'ci90_high': ratio.ci_high,
+                'undefined_resamples': ratio.undefined_resamples,
+            },
+            'interval_below_one': self.interval_below_one,
+            'unpriced': self.unpriced,
+            'partial': self.partial,
+        }
+
 
 @dataclass(frozen=True)
 class AllInLine:
@@ -104,9 +147,38 @@ class AllInLine:
     plan_basis: BasisFigure
     list_basis: BasisFigure
     active_minutes: float | None
+    judging: JudgingLine | None = None
+    """The blind side-by-side judging of this arm against the control (task 11771); None when none is stored."""
+    landed: LandedTestLine | None = None
+    """Production's landed tests on this arm and the control, over this line's tasks (task 11772)."""
 
     def basis(self, basis: PriceBasis) -> BasisFigure:
         return self.plan_basis if basis is PriceBasis.PLAN else self.list_basis
+
+    def imputed(self, basis: PriceBasis) -> tuple[bool, bool]:
+        """Whether the arm's and the control's dollars on *basis* are imputed: list dollars of a credit-billed arm are."""
+        if basis is PriceBasis.PLAN:
+            return False, False
+        control = self.arm if self.control is None else self.control
+        return self.arm.cost_basis.imputes_dollars, control.cost_basis.imputes_dollars
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'arm': self.arm.to_dict(),
+            'control': None if self.control is None else self.control.to_dict(),
+            'tasks': list(self.tasks),
+            'not_shared': self.not_shared,
+            'unmeasured': list(self.unmeasured),
+            **{
+                basis.value: self.basis(basis).to_dict(
+                    arm_imputed=self.imputed(basis)[0], control_imputed=self.imputed(basis)[1],
+                )
+                for basis in PriceBasis
+            },
+            'active_minutes': self.active_minutes,
+            'judging': None if self.judging is None else self.judging.to_dict(),
+            'landed': None if self.landed is None else self.landed.to_dict(),
+        }
 
 
 @dataclass(frozen=True)
@@ -116,6 +188,36 @@ class AllInReport:
     lines: tuple[AllInLine, ...]
     control_lines: tuple[AllInLine, ...]
     pricing: AllInPricing
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'control': self.control,
+            'no_control': self.no_control,
+            'confidence': ADOPTION_CONFIDENCE,
+            'price_sheet': _sheet_dict(self.pricing),
+            'lines': [line.to_dict() for line in self.lines],
+            'control_lines': [line.to_dict() for line in self.control_lines],
+        }
+
+
+def _sheet_dict(pricing: AllInPricing) -> dict[str, Any]:
+    sheet = pricing.sheet
+    if isinstance(sheet, MissingPriceSheet):
+        return {
+            'path': str(pricing.path), 'read': False, 'missing_reason': sheet.reason,
+            'escalation_charge_usd': None, 'level_two_share': None, 'verify_usd_per_hour': None,
+        }
+    share = sheet.level_two_share
+    return {
+        'path': str(pricing.path), 'read': True, 'missing_reason': None,
+        'escalation_charge_usd': sheet.escalation_charge_usd,
+        'level_two_share': {
+            'share': share.share, 'window_from': share.window_from.isoformat(),
+            'window_before': share.window_before.isoformat(), 'failed_runs': share.failed_runs,
+            'method': share.method,
+        },
+        'verify_usd_per_hour': sheet.verify_usd_per_hour,
+    }
 
 
 @dataclass(frozen=True)
@@ -151,17 +253,41 @@ def build_all_in(
         if arm.candidate != control and candidate in (None, arm.candidate)
     )
     no_control = None if controls else f'the control {control} scored no task'
+    judging = build_judging_report(shape_cells.judgements.records).lines
     return AllInReport(
         control=control,
         no_control=no_control,
         lines=tuple(
-            _line(arm, scored[arm], against, scored[against], tasks_by_arm[arm], pricing)
+            _beside(
+                _line(arm, scored[arm], against, scored[against], tasks_by_arm[arm], pricing),
+                shape_cells, judging,
+            )
             for arm in others for against in controls
         ),
         control_lines=tuple(
             _control_line(arm, scored[arm], tasks_by_arm[arm], pricing) for arm in controls
         ),
         pricing=pricing,
+    )
+
+
+def _beside(line: AllInLine, shape_cells: ShapeCells, judging: Sequence[JudgingLine]) -> AllInLine:
+    """*line* with the judging and landed-test figures of its arm against the control."""
+    control = line.control
+    assert control is not None
+    judged = [j for j in judging if (j.candidate, j.control) == (line.arm.candidate, control.candidate)]
+    tasks = set(line.tasks)
+    cells = [
+        cell for cell in shape_cells.cells
+        if cell.task_id in tasks and ArmKey(cell.candidate, cell.cost_basis) in (line.arm, control)
+    ]
+    landed = build_landed_test_report(
+        read_arm_records(cells).records, control=control.candidate,
+    ).lines
+    return replace(
+        line,
+        judging=judged[0] if judged else None,
+        landed=next((item for item in landed if item.candidate == line.arm.candidate), None),
     )
 
 
@@ -320,3 +446,101 @@ def _mean_minutes(seconds: Sequence[float | None]) -> float | None:
 
 def _mean(values: Sequence[float]) -> float | None:
     return math.fsum(values) / len(values) if values else None
+
+
+def render_all_in(report: AllInReport) -> list[str]:
+    """The section: its title, the terms it used, and one row per arm, the control's first."""
+    if report.no_control is not None:
+        return [ALL_IN_TITLE, report.no_control]
+    rows = [_row(line) for line in (*report.control_lines, *report.lines)]
+    return [
+        ALL_IN_TITLE,
+        *_terms(report.pricing),
+        *render_fixed_table(_COLUMNS, rows, header=ALL_IN_TABLE_HEADER),
+    ]
+
+
+def _terms(pricing: AllInPricing) -> list[str]:
+    method = (
+        "a task is finished by the arm's own usable pass or by the fallback: the control's all-in "
+        'cost on that task plus the expected escalation charge; ratio = candidate over control, '
+        f'{ADOPTION_CONFIDENCE:.0%} bootstrap interval over tasks'
+    )
+    sheet = pricing.sheet
+    if isinstance(sheet, MissingPriceSheet):
+        return [
+            f'plan basis unavailable: {sheet.reason}',
+            'list basis partial: model spend plus fallback; verify and escalation terms excluded, '
+            'because no price sheet was read',
+            method,
+        ]
+    share = sheet.level_two_share
+    return [
+        f'price sheet: {pricing.path}',
+        f'escalation charge {dollar_figure(sheet.escalation_charge_usd, imputed=False)} x '
+        f'level-2 share {share.share:.2f} ({share.window_from} to {share.window_before}, '
+        f'n={share.failed_runs}); verify {dollar_figure(sheet.verify_usd_per_hour, imputed=False)}/hour',
+        method,
+    ]
+
+
+def _row(line: AllInLine) -> dict[str, str]:
+    row = {
+        'candidate': line.arm.label,
+        'control': NO_FIGURE if line.control is None else line.control.label,
+        'tasks': str(len(line.tasks)),
+        'not shared': str(line.not_shared),
+        'unmeasured': str(len(line.unmeasured)),
+    }
+    for basis in PriceBasis:
+        row.update(_basis_cells(basis, line.basis(basis), *line.imputed(basis)))
+    row.update(_judging_cells(line.judging))
+    row['landed cand unmod/adapt/np/fail'] = NO_FIGURE if line.landed is None else headline_shares(line.landed.arm)
+    row['landed ctl unmod/adapt/np/fail'] = (
+        NO_FIGURE if line.landed is None else headline_shares(line.landed.control)
+    )
+    row['active min/finished'] = NO_FIGURE if line.active_minutes is None else f'{line.active_minutes:.1f}'
+    return row
+
+
+def _basis_cells(
+    basis: PriceBasis, figure: BasisFigure, arm_imputed: bool, control_imputed: bool,
+) -> dict[str, str]:
+    prefix = basis.value
+    keys = (
+        f'{prefix} $/finished cand', f'{prefix} $/finished ctl',
+        f'{prefix} ratio [90% CI]', f'{prefix} below 1',
+    )
+    if figure.unpriced is not None:
+        return dict(zip(keys, (f'{_UNPRICED}: {figure.unpriced}', _UNPRICED, _UNPRICED, _UNPRICED), strict=True))
+    return dict(zip(keys, (
+        _dollars(figure.arm_per_task, arm_imputed),
+        _dollars(figure.control_per_task, control_imputed),
+        _ratio(figure.ratio),
+        {None: NO_FIGURE, True: 'yes', False: 'no'}[figure.interval_below_one],
+    ), strict=True))
+
+
+def _dollars(usd: float | None, imputed: bool) -> str:
+    return NO_FIGURE if usd is None else dollar_figure(usd, imputed=imputed)
+
+
+def _ratio(ratio: RatioOfSums | None) -> str:
+    if ratio is None or ratio.ratio is None:
+        return NO_FIGURE
+    if ratio.ci_low is None or ratio.ci_high is None:
+        return f'{ratio.ratio:.2f}'
+    return f'{ratio.ratio:.2f} [{ratio.ci_low:.2f}, {ratio.ci_high:.2f}]'
+
+
+def _judging_cells(judging: JudgingLine | None) -> dict[str, str]:
+    return {
+        f'{judge.value} win (n)': _win_rate(None if judging is None else judging.tallies[judge].win_rate)
+        for judge in (JudgeName.OPUS, JudgeName.SOL)
+    }
+
+
+def _win_rate(rate: PairedDifference | None) -> str:
+    if rate is None or rate.mean is None:
+        return NO_FIGURE
+    return f'{rate.mean:.2f} (n={rate.n})'
