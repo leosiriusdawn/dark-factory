@@ -2844,6 +2844,21 @@ done by hand or cancel it. A hold left `true` holds the task again if it is
 ever reopened and parked `merge-deferred`, and the sweep then never re-drives
 it.
 
+**Parking a carrier before you submit it.** A `/prd` decompose lands its PRD
+family through one carrier task, parked `merge-deferred` under
+`merge_carrier_hold` before any root task depends on it; this is the walk's one
+home. While the carrier is still `deferred` in the planning batch, give it a
+guard dependency on a task that stays `deferred` through the walk (a
+not-yet-committed task of the same batch works), so the scheduler cannot
+dispatch it in the moment it is `pending`. Then `commit_planning` the carrier
+alone to `pending`, and `set_task_status` it `pending` → `in-progress` →
+`merge-deferred` (all three edges are in
+`shared/src/shared/task_transitions.py::_UNION`, which `ActorClass.HUMAN`
+uses; `deferred` → `in-progress` is not). Set `metadata.merge_carrier_hold`
+to `true` with `update_task`, and remove the guard dependency. When the
+carrier's branch lands, the closer above marks it done, kind `merged`, at the
+landed commit, and `Scheduler.mark_done` resets the hold.
+
 **Holding a member during a hand-carry.** `merge-deferred` is no longer a
 hold the sweep ignores, and Table A still refuses `merge-deferred → deferred`.
 To keep the sweep off a member you are carrying by hand, do one of these:
