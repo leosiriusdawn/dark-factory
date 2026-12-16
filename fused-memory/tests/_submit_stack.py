@@ -10,6 +10,9 @@ Import the fixtures in the explicit re-export form so pytest registers them in t
     from _submit_stack import stack as stack
     from _submit_stack import two_projects as two_projects
 
+``stack.config`` is the very config object the interceptor reads, so a test may set a section on
+it (``stack.config.holders = ...``) to change what the next call sees.
+
 ``two_projects`` is two project roots on one shared stack, whose interceptor knows both, so a
 citation in one project can reach a task in the other.
 
@@ -88,6 +91,7 @@ class Stack:
     server: Any
     ticket_store: TicketStore
     event_buffer: EventBuffer
+    config: FusedMemoryConfig
 
     async def call(self, tool: str, **args: Any) -> Any:
         return await self.server._tool_manager.call_tool(tool, {'project_root': self.root, **args})
@@ -253,7 +257,7 @@ async def built_stack(
     try:
         yield Stack(
             root=root, backend=backend, interceptor=interceptor, curator=curator,
-            server=server, ticket_store=ticket_store, event_buffer=event_buffer,
+            server=server, ticket_store=ticket_store, event_buffer=event_buffer, config=config,
         )
     finally:
         await interceptor.close()

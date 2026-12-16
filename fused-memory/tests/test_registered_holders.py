@@ -10,11 +10,16 @@ import json
 from typing import Any
 
 import pytest
+from _submit_stack import Stack
+from _submit_stack import curator_creates as curator_creates
+from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
+from _submit_stack import stack as stack
 from pydantic import ValidationError
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 
 from fused_memory.config.holders import HoldersConfig
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.middleware.followup_hold import (
     HolderProtectedError,
     HolderProtection,
@@ -23,6 +28,7 @@ from fused_memory.middleware.followup_hold import (
     protected_update,
     registered_markers,
 )
+from fused_memory.models.reconciliation import EventType
 
 pytestmark = pytest.mark.medium
 
@@ -147,3 +153,161 @@ def test_a_reserved_or_malformed_marker_is_refused(marker: str) -> None:
 def test_an_unknown_holders_key_is_refused() -> None:
     with pytest.raises(ValidationError):
         FusedMemoryConfig.model_validate({'holders': {'marker': [_OLD_CORE]}})
+
+
+# Through the real submit stack: a registered holder and the tasks held behind it by a bare edge.
+
+_SEEDED_HOLDER: dict[str, Any] = {
+    _OLD_CORE: _OLD_CORE_MARKER, 'task_kind': 'deterministic', 'always_escalates': True,
+    'execution_class': 'decision', 'deferred_watch': 'never dispatches',
+}
+
+
+async def _seed_holder(stack: Stack, metadata: dict[str, Any] | None = None) -> str:
+    return await stack.seed('Old evaluation core holder', _SEEDED_HOLDER if metadata is None else metadata)
+
+
+async def _depend_on(stack: Stack, task_id: str, holder: str) -> None:
+    added = await stack.call('add_dependency', id=task_id, depends_on=holder)
+    assert 'error' not in added, added
+
+
+async def _arrange_registered(stack: Stack, *, register: bool = True) -> tuple[str, list[str]]:
+    """A registered holder and its two live dependents; a third dependent is cancelled."""
+    if register:
+        stack.config.holders = HoldersConfig(markers=[_OLD_CORE])
+    holder = await _seed_holder(stack)
+    held = [await stack.seed('Rework the engine', {}), await stack.seed('Port the evaluator', {})]
+    dropped = await stack.seed('Retire the shim', {})
+    for task_id in (*held, dropped):
+        await _depend_on(stack, task_id, holder)
+    cancelled = await stack.call('set_task_status', id=dropped, status='cancelled')
+    assert 'error' not in cancelled, cancelled
+    return holder, held
+
+
+def _keep(held: list[str]) -> dict[str, dict[str, str]]:
+    return {task_id: {'action': 'keep'} for task_id in held}
+
+
+def _assert_holder_refused(
+    answer: dict[str, Any], holder: str, *, protection: str, attempted_status: str | None,
+) -> None:
+    assert answer.get('error') == 'holder_protected', answer
+    assert answer['error_type'] == 'HolderProtectedError'
+    assert answer['holder_id'] == holder
+    assert answer['marker'] == _OLD_CORE
+    assert answer['protection'] == protection
+    assert answer['attempted_status'] == attempted_status
+    assert answer['held_count'] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_registered_holder_refuses_done(stack: Stack, curator_creates: list[PreparedCandidate]) -> None:
+    holder, _held = await _arrange_registered(stack)
+
+    answer = await stack.call('set_task_status', id=holder, status='done')
+
+    _assert_holder_refused(answer, holder, protection='protected_status', attempted_status='done')
+    assert (await stack.row(holder))['status'] == 'pending'
+    assert await stack.events(EventType.holder_protected) == [{
+        'holder_id': holder, 'marker': _OLD_CORE, 'attempted_status': 'done', 'protection': 'protected_status',
+        'held_count': 2,
+    }]
+    assert await stack.events(EventType.followup_holder_protected) == []
+
+
+@pytest.mark.asyncio
+async def test_a_registered_holder_refuses_deferred(stack: Stack, curator_creates: list[PreparedCandidate]) -> None:
+    holder, _held = await _arrange_registered(stack)
+
+    answer = await stack.call(
+        'set_task_status', id=holder, status='deferred', deferral={'kind': 'until_condition', 'condition': 'x'},
+    )
+
+    _assert_holder_refused(answer, holder, protection='protected_status', attempted_status='deferred')
+    assert (await stack.row(holder))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_a_registered_holders_cancel_meets_the_cancel_children_gate_first(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    holder, held = await _arrange_registered(stack)
+
+    bare = await stack.call('set_task_status', id=holder, status='cancelled')
+
+    assert bare.get('error') == 'cancel_children_undispositioned', bare
+    assert sorted(bare['undispositioned']) == sorted(held)
+
+    mapped = await stack.call('set_task_status', id=holder, status='cancelled', children=_keep(held))
+
+    _assert_holder_refused(mapped, holder, protection='protected_status', attempted_status='cancelled')
+    assert (await stack.row(holder))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('metadata', 'mode', 'protection'), [
+    ({'deferred_watch': None}, None, 'deferred_watch_stripped'),
+    ({'trigger_met': True}, None, 'trigger_met_set'),
+    ({_OLD_CORE: None}, None, 'marker_stripped'),
+    ({key: value for key, value in _SEEDED_HOLDER.items() if key != _OLD_CORE}, 'replace', 'marker_stripped'),
+], ids=['strip-watch', 'set-trigger-met', 'strip-marker', 'replace-without-marker'])
+async def test_an_update_that_would_ungate_a_registered_holder_is_refused_in_the_store(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+    metadata: dict[str, Any], mode: str | None, protection: str,
+) -> None:
+    holder, _held = await _arrange_registered(stack)
+    stored = await stack.metadata(holder)
+    mode_args = {} if mode is None else {'metadata_mode': mode}
+
+    answer = await stack.call('update_task', id=holder, metadata=metadata, **mode_args)
+
+    _assert_holder_refused(answer, holder, protection=protection, attempted_status=None)
+    assert await stack.metadata(holder) == stored
+
+
+@pytest.mark.asyncio
+async def test_an_update_that_keeps_a_registered_holder_gated_is_written(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    holder, _held = await _arrange_registered(stack)
+
+    answer = await stack.call('update_task', id=holder, metadata={'x_note': 'kept'})
+
+    assert 'error' not in answer, answer
+    assert (await stack.metadata(holder))['x_note'] == 'kept'
+
+
+@pytest.mark.asyncio
+async def test_a_released_registered_holder_settles_its_edges_without_promotion(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    holder, held = await _arrange_registered(stack)
+
+    answer = await stack.call(
+        'set_task_status', id=holder, status='cancelled', release_holder=True, children=_keep(held),
+    )
+
+    assert 'error' not in answer, answer
+    assert (await stack.row(holder))['status'] == 'cancelled'
+    for task_id in held:
+        assert holder in await stack.dependencies(task_id)
+        assert await stack.dependencies_satisfied(task_id), task_id
+    assert await stack.events(EventType.followup_promoted) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unregistered_marker_protects_nothing(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    holder, _held = await _arrange_registered(stack, register=False)
+    gate = stack.file_resolved_gate(holder, 'the old core is retired')
+
+    answer = await stack.call(
+        'set_task_status', id=holder, status='done', agent_id='orchestrator',
+        done_provenance={'kind': 'deterministic-gate', 'escalation_id': gate},
+    )
+
+    assert answer.get('error') != 'holder_protected', answer
+    assert (await stack.row(holder))['status'] == 'done'
