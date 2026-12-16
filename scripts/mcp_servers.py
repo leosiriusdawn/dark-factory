@@ -12,7 +12,7 @@ import functools
 import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS, DashboardConfig
 from shared.mcp_post import mcp_server_base
@@ -22,15 +22,20 @@ __all__ = [
     'FUSED_MEMORY_URL_ENV',
     'EscalationUnconfigured',
     'Post',
+    'StoreUnreachable',
     'ToolCall',
     'add_fused_memory_url_argument',
     'call_tool',
     'escalation_url',
     'fused_memory_url',
+    'store_answer',
+    'store_reply',
     'tool_call',
 ]
 
 FUSED_MEMORY_URL_ENV: Final = 'FUSED_MEMORY_MCP_URL'
+
+_Parsed = TypeVar('_Parsed')
 
 
 # ---------------------------------------------------------------------------
@@ -82,3 +87,61 @@ def call_tool(base_url: str, tool: str, arguments: Mapping[str, Any], *, client_
 def tool_call(base_url: str, *, client_name: str, timeout: float) -> ToolCall:
     """A :data:`ToolCall` bound to the server at *base_url*, opening one session per call."""
     return functools.partial(call_tool, base_url, client_name=client_name, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# The store error boundary.
+
+
+class StoreUnreachable(Exception):
+    """A store call that answered nothing usable: the transport raised, the tool
+    answered an error payload, or the reply was malformed."""
+
+
+def _where(tool: str, arguments: Mapping[str, Any]) -> str:
+    return f'{tool} for {arguments["project_root"]}'
+
+
+def store_reply(
+    post: Post,
+    url: str,
+    tool: str,
+    arguments: Mapping[str, Any],
+    parse: Callable[[Any], _Parsed],
+    *,
+    timeout: float,
+) -> _Parsed:
+    """*parse* of the reply ``post(url, tool, arguments, timeout=timeout)`` returns.
+
+    A raise from *post*, or a ValueError from *parse*, is :class:`StoreUnreachable`
+    naming the tool and ``arguments['project_root']``; it never reads as "none".
+    """
+    try:
+        reply = post(url, tool, arguments, timeout=timeout)
+    except Exception as exc:
+        raise StoreUnreachable(f'{_where(tool, arguments)}: the call raised {type(exc).__name__}: {exc}') from exc
+    try:
+        return parse(reply)
+    except ValueError as exc:
+        raise StoreUnreachable(f'{_where(tool, arguments)}: malformed reply: {exc}') from exc
+
+
+def store_answer(
+    post: Post,
+    url: str,
+    tool: str,
+    arguments: Mapping[str, Any],
+    parse: Callable[[Mapping[str, Any]], _Parsed],
+    *,
+    timeout: float,
+) -> _Parsed:
+    """:func:`store_reply` that also refuses a non-object reply, an ``error`` reply and a ``success: false`` reply."""
+
+    def answered(reply: object) -> _Parsed:
+        if not isinstance(reply, Mapping):
+            raise ValueError(f'a {type(reply).__name__} is not an object')
+        if 'error' in reply or reply.get('success') is False:
+            raise StoreUnreachable(f'{_where(tool, arguments)}: {reply.get("error_type", "error")}: {reply.get("error")}')
+        return parse(reply)
+
+    return store_reply(post, url, tool, arguments, answered, timeout=timeout)
