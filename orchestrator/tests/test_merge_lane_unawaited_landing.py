@@ -165,7 +165,10 @@ async def test_a_conflicting_request_is_never_reported(scene: _Scene) -> None:
 
     outcome = await scene.settle(req)
 
-    assert outcome.status == 'conflict', outcome
+    # The lane answers a real rebase conflict as blocked, naming the clash.
+    assert outcome.status == 'blocked', outcome
+    assert outcome.conflict_evidence is not None
+    assert outcome.conflict_evidence.conflicted_paths == ('clash.txt',)
     assert scene.sink.landings == []
 
 

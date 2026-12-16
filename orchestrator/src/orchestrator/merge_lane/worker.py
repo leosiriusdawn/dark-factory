@@ -179,6 +179,7 @@ from orchestrator.merge_lane.member_redrive import MemberRedriveOutcome, MemberR
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence
 from orchestrator.merge_lane.ports import (
     NULL_FINALIZED_SINK,
+    NULL_UNAWAITED_LANDING_SINK,
     ClockPort,
     ContainmentPredicate,
     EscalationPort,
@@ -186,6 +187,7 @@ from orchestrator.merge_lane.ports import (
     ProductionClock,
     ProductionVerifier,
     TaskMetadataPort,
+    UnawaitedLandingSink,
     VerifyPort,
     escalation_port,
     task_metadata_port,
@@ -5002,6 +5004,7 @@ class SpeculativeMergeWorker:
         task_priority: TaskPriorityLookup | None = None,
         screen: ScreenPort | None = None,
         shadow_coordinator: MergeFinalizedSink = NULL_FINALIZED_SINK,
+        unawaited_landing_sink: UnawaitedLandingSink = NULL_UNAWAITED_LANDING_SINK,
         merge_evidence: MergeEvidenceConfig | None = None,
         scan_runner: ScanRunner | None = None,
         merge_pool: MergePoolConfig | None = None,
@@ -5476,6 +5479,7 @@ class SpeculativeMergeWorker:
             task_priority=task_priority,
             finalized_sink=shadow_coordinator,
             on_outcome=lambda request: self._note_outcome(request),
+            unawaited_landing_sink=unawaited_landing_sink,
             merge_pool=merge_pool,
             now=self._clock.now,
             note_pick=note_pick,
