@@ -9817,6 +9817,11 @@ class Harness:
         dispatch. The questions live in orchestrator/queued_work_later_start.py.
         """
         task_id = assignment.task_id
+        # Only a marked task is asked (queued_work_later_start.py::ask_later_start),
+        # so only a marked task has a row of unknowns: every re-cut that drops
+        # the mark ends its row below.
+        if not has_early_start_mark(coerce_task_metadata(assignment.task.get('metadata'))):
+            return None
         # A ruling still to execute (a restart resolution's or a human's)
         # already discards the record, plan and session: the gate below
         # executes or refuses it, so there is nothing left to ask. Not
@@ -9826,9 +9831,8 @@ class Harness:
         ):
             self._later_start_unknowns.passed(task_id)
             return None
-        metadata = coerce_task_metadata(assignment.task.get('metadata'))
         verdict = await queued_work_later_start.ask_later_start(
-            task_id, marked=has_early_start_mark(metadata), git_ops=self.git_ops, run=_run,
+            task_id, marked=True, git_ops=self.git_ops, run=_run,
             scheduler=self.scheduler, rows=self.event_store,
         )
         if isinstance(verdict, queued_work_later_start.Recut):
