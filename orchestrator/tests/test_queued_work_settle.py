@@ -559,7 +559,7 @@ class TestTheReplay:
 
         verdict, settling = await _settle_to_the_end(scene, verify=[False])
 
-        assert isinstance(verdict, VerifyRed)
+        assert verdict == VerifyRed(restacked_onto=None)
         assert settling.verify.calls == 1
         assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
         assert await _own_paths_above_main(scene) == [N_FILE]
@@ -732,8 +732,9 @@ class TestTheRestack:
 
         verdict, settling = await _settle_to_the_end(scene, verify=[False])
 
-        assert verdict == VerifyRed(after_restack=True)
         base, edges = await _base_edges(scene)
+        assert verdict == VerifyRed(restacked_onto=base)
+        assert isinstance(verdict, VerifyRed) and verdict.after_restack, verdict
         assert base is not None and base != scene.base
         assert edges == frozenset({BaseEdge('S', new_tip, BaseEdgeKind.LOCK)})
         assert settling.verify.calls == 1
@@ -1054,7 +1055,8 @@ class TestTheWaitAlarm:
         await settling.waits(4)
         await scene.reseal('S', new_tip=True)
         assert settling.task is not None
-        assert await wait_responsive(settling.task, label='the settle returns its verdict') == VerifyRed(after_restack=True)
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+        assert isinstance(verdict, VerifyRed) and verdict.after_restack, verdict
         assert _alarms(scene) == []
         assert [esc.status for esc in _alarms(scene, status=None) if esc.id == first.id] == ['resolved']
 
@@ -1162,7 +1164,8 @@ class TestTheUnknownStreakAlarm:
         faulty['on'] = False
         await settling.wait.elapse()
         assert settling.task is not None
-        assert await wait_responsive(settling.task, label='the settle returns its verdict') == VerifyRed(after_restack=True)
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+        assert isinstance(verdict, VerifyRed) and verdict.after_restack, verdict
         assert _alarms(scene) == []
         assert [esc.status for esc in _alarms(scene, status=None) if esc.id == first.id] == ['resolved']
 

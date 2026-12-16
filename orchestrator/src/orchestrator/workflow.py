@@ -5285,13 +5285,13 @@ class TaskWorkflow:
             case Blocked():
                 return await self._mark_blocked(verdict.reason, detail=verdict.reason, dry_run_spawn=DryRunSpawn.NEVER)
             case VerifyRed():
-                # After the replay the record is gone, so the next merge entry
-                # reads no settle; its first submission is still the settle's,
-                # and the way-back debug loop works on the branch the replay put on main.
-                # After a re-stack the base is not refreshed and stays on the old
-                # stacked base, off the re-stacked branch (ticket tkt_0RY6X1DRMV8MZNDAKHZX8SJ9FZ).
-                if not verdict.after_restack:
+                # After the replay the record is gone and the base is main's: the next submission is the settle's.
+                # After a re-stack the base is the new stack base and the record survives,
+                # so the next merge entry settles again.
+                if verdict.restacked_onto is None:
                     await self._adopt_main_after_replay()
+                else:
+                    self._record_base_commit(verdict.restacked_onto)
                 await self._leave_pre_enqueue_window()
                 raise SettleVerifyRed(verdict)
             case _:
@@ -5308,10 +5308,14 @@ class TaskWorkflow:
         tkt_0RY6X1KT4Q905W4C47AFFWA44E would take the replay's onto sha instead).
         """
         main = await self.git_ops.get_main_sha()
-        if self.artifacts is not None:
-            self.artifacts.update_base_commit(main)
-        self._base_commit = main
+        self._record_base_commit(main)
         self._settle_submission_owed = True
+
+    def _record_base_commit(self, sha: str) -> None:
+        """*sha* becomes the task's base in both copies: the artifacts' and ``_base_commit``."""
+        if self.artifacts is not None:
+            self.artifacts.update_base_commit(sha)
+        self._base_commit = sha
 
     async def _settle_wait(self, change: Awaitable[int], timeout: float) -> bool:
         """The settle's wait port: the register's change or *timeout*, ended early by a soft cancel."""
@@ -15100,8 +15104,7 @@ class TaskWorkflow:
                     else DryRunSpawn.OUTSIDE_MERGE_PHASE
                 ),
             )
-        self.artifacts.update_base_commit(conflict.main_sha)
-        self._base_commit = conflict.main_sha
+        self._record_base_commit(conflict.main_sha)
         logger.info(
             'Task %s: merged main %s into the resumed branch at dispatch start '
             '(conflicts on %s)', self.task_id, conflict.main_sha[:8],

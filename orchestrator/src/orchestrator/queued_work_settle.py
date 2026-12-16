@@ -490,9 +490,16 @@ class Settled:
 
 @dataclass(frozen=True)
 class VerifyRed:
-    """The verify after the replay (or after a re-stack) is red: the task does not submit and goes back to its debug loop (PRD 5.6 step 5)."""
+    """The verify after the replay (or after a re-stack) is red: the task does not submit and goes back to its debug loop (PRD 5.6 step 5).
 
-    after_restack: bool
+    *restacked_onto* is the new stack base a re-stack replayed the own commits onto (the ledger names it), None after the replay onto main.
+    """
+
+    restacked_onto: str | None
+
+    @property
+    def after_restack(self) -> bool:
+        return self.restacked_onto is not None
 
 
 class SettleVerifyRed(Exception):
@@ -839,7 +846,7 @@ class QueuedWorkSettle:
         self._scheduler.keep_edges(self._task_id, [answer.attempt for answer in live if answer.attempt is not None])
         built_at = self._built_at = self._register.moment
         if not await self._verify():
-            return VerifyRed(after_restack=True)
+            return VerifyRed(restacked_onto=built.commit)
         return built_at
 
     async def _abort(self, paused: OwnWorkReplay, why: str) -> Blocked:
@@ -944,5 +951,5 @@ class QueuedWorkSettle:
         )
         self._events.emit(EventType.early_start_settled, task_id=self._task_id, data=settled.event_data())
         if verify_rerun and not await self._verify():
-            return VerifyRed(after_restack=False)
+            return VerifyRed(restacked_onto=None)
         return settled
