@@ -2591,6 +2591,7 @@
     "orchestrator/tests/test_merge_deferred_recovery.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_disposition.py": {"patch_targets": ["disposition._extract_failing_tests_and_candidate_files"], "private_reads": 0},
     "orchestrator/tests/test_merge_drift.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_merge_evidence_boundary.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_evidence_config.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_evidence_readout.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_gate_already_on_main.py": {"patch_targets": [], "private_reads": 0},

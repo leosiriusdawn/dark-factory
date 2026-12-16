@@ -787,7 +787,7 @@ engine itself on real git fixtures.
 | 28 | A scan that dies or hangs | the scan task is cancelled; a tree hangs | each member verifies alone; no worktree is left |
 | 29 | The culprit is the owner | the owner's own tree fails T twice | the owner, requeued, is blocked once it is waiting in a buffer |
 | 30 | The request changed | a culprit's branch tip changes before the merger applies the conviction | it is not blocked, and it is picked again as a new request |
-| 31 | Picked before the scan | a link whose reservation expired was picked before the verdict and is named culprit | the scan does not resolve it; its own verify decides |
+| 31 | Picked before the scan | a link whose reservation expired was picked before the verdict and is named culprit; its own verify is still running when the conviction applies | the scan does not resolve it; its own verify decides. A link the head-failure cascade has already torn down and returned to the buffer at the scanned tip is convicted like any waiting culprit; row 30's lapse covers a changed branch (amended by the ruling on esc-11057-3, 2026-12-15) |
 | 32 | Scanning switches itself off | `scan: auto`; 20 scanned trees each cost more than `scan_max_tree_cost` of a verify | the next red batch takes the fallback, one L1 is filed, and the next batch is sized as B3 gives with scanning off |
 | 33 | The rule's choices | the cases of B3 | the members B3 lists |
 | 34 | Cleared lapses | a cleared request's branch gains a commit | it is counted as new |
