@@ -10,6 +10,7 @@ node ids of the tests that prove it.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import dataclasses
 import sqlite3
@@ -1273,3 +1274,190 @@ def _run_readout(db: Path, capsys: pytest.CaptureFixture[str]) -> str:
     captured = capsys.readouterr()
     assert code == 0, captured.err
     return captured.out
+
+
+_M = 'orchestrator/tests/test_merge_evidence_boundary.py'
+_SCANS = f'{_M}::TestUnstackedScanVerdicts::test_each_member_ends_as_the_row_says'
+_STACKED = f'{_M}::TestStackedScans'
+_OBSERVATION = 'orchestrator/tests/test_merge_queue_observation.py'
+_ENGINE = 'orchestrator/tests/test_culprit_scan.py::TestRunScan'
+_SCAN = 'orchestrator/tests/test_merge_queue_scan.py'
+_BATCH_STATE = 'orchestrator/tests/test_merge_queue_batch_state.py'
+_RESTART = 'orchestrator/tests/test_merge_queue_batch_state_restart.py'
+_SIZING = 'orchestrator/tests/test_merge_queue_rule_sizing.py'
+_RULE = 'orchestrator/tests/test_merge_lane_batch_rule.py'
+_NO_ROOT_AT_DISPATCH = (
+    'orchestrator/tests/test_merge_lane_verify_dispatch.py::TestTheTestedTree::test_a_base_no_live_entry_owns_has_no_root'
+)
+
+#: plans/merge-pool-batches-prd.md section 7: each row, and the node ids of the tests that prove it, this
+#: module's first. A test in another module is cited when it proves the row at the running lane's seam, or at
+#: the function or engine seam the row itself names (the rule's cases, the fitted rates, ``run_scan`` on git).
+ROWS: dict[int, tuple[str, ...]] = {
+    1: (f'{_OBSERVATION}::test_each_entrys_verdict_writes_one_row_with_its_tree',),
+    2: (
+        f'{_M}::TestRow2::test_a_base_main_moved_past_is_the_root_with_no_built_on_members',
+        'orchestrator/tests/test_merge_queue_tested_tree.py::test_each_in_flight_entry_shows_the_tree_it_verifies',
+        _NO_ROOT_AT_DISPATCH,
+    ),
+    3: (
+        f'{_M}::TestRow3::test_a_skipped_batch_sends_every_member_alone',
+        f'{_BATCH_STATE}::TestNoEvidenceSendsTheBatchAlone::test_each_member_verifies_alone_with_reason_no_evidence',
+        f'{_BATCH_STATE}::TestNoEvidenceSendsTheBatchAlone::test_a_trivial_pass_sends_nobody_alone',
+        f'{_OBSERVATION}::test_a_verdict_with_no_evidence_writes_one_row_saying_why',
+        f'{_OBSERVATION}::test_a_lock_contended_verdict_writes_one_infra_row_beside_its_alarm',
+    ),
+    4: (f'{_OBSERVATION}::test_a_local_fail_adopted_over_a_remote_green_writes_one_red_row',),
+    5: (
+        f'{_SCAN}::TestAScanConvictsTheCulprit::test_the_member_failing_on_its_own_tree_is_blocked_and_the_others_land',
+        f'{_ENGINE}::test_one_culprit_among_four_on_main',
+    ),
+    6: (f'{_SCANS}[row6_two_culprits_one_test]',),
+    7: (f'{_SCANS}[row7_a_flaky_failure_beside_a_culprit]',),
+    8: (f'{_SCANS}[row8_a_flaky_failure_and_no_culprit]',),
+    9: (
+        f'{_SCANS}[row9_a_test_the_culprit_brought]',
+        f'{_ENGINE}::test_a_test_whose_file_its_culprit_brought',
+        f'{_ENGINE}::test_a_test_its_culprit_added_to_a_file_the_root_has',
+    ),
+    10: (f'{_SCANS}[row10_a_test_that_cannot_run_on_the_root]',),
+    11: (
+        f'{_STACKED}::test_row11_the_work_ahead_fails_and_every_member_is_released',
+        f'{_ENGINE}::test_the_work_ahead_fails',
+    ),
+    12: (f'{_STACKED}::test_row12_a_request_released_twice_verifies_alone',),
+    13: (f'{_SCANS}[row13_main_is_red]',),
+    14: (f'{_STACKED}::test_row14_part_of_the_failure_is_the_bases',),
+    15: (
+        f'{_STACKED}::test_row15_a_stacked_culprit_is_blocked_from_the_root_plus_itself',
+        f'{_ENGINE}::test_a_stacked_member_runs_on_the_root_plus_itself',
+    ),
+    16: (f'{_SCANS}[row16_nothing_reproduces]', f'{_ENGINE}::test_nothing_reproduces_on_the_tip'),
+    17: (f'{_SCANS}[row17_fails_only_together]',),
+    18: (f'{_SCANS}[row18_an_owner_with_no_module]',),
+    19: (f'{_SCANS}[row19_an_id_nobody_can_map]', f'{_ENGINE}::test_an_unmappable_id_and_an_ambiguous_path'),
+    20: (
+        f'{_M}::TestRow20::test_every_member_verifies_alone_unscanned',
+        'orchestrator/tests/test_merge_lane_scan_lane.py::TestWhatIsScanned::test_what_cannot_be_scanned_begins_nothing'
+        '[no_root]',
+        _NO_ROOT_AT_DISPATCH,
+    ),
+    21: (
+        f'{_SCAN}::TestARedLegIsScanned::test_the_member_failing_the_leg_on_its_own_tree_is_blocked_and_the_others_land',
+        'orchestrator/tests/test_culprit_scan_legs.py::TestRunScanLegs'
+        '::test_row_21_the_member_that_broke_the_type_leg_is_the_culprit',
+    ),
+    22: (f'{_BATCH_STATE}::TestTheReleaseRule::test_a_member_blocked_on_its_own_red_makes_the_others_new',),
+    23: (f'{_BATCH_STATE}::TestTheReleaseRule::test_a_time_out_and_a_drop_release_nobody',),
+    24: (
+        f'{_SCANS}[row24_a_member_that_will_not_merge_alone]',
+        f'{_ENGINE}::test_a_member_that_will_not_merge_onto_the_root_alone',
+    ),
+    25: (
+        f'{_M}::TestRow25::test_a_batch_of_eight_is_scanned_at_the_configured_concurrency',
+        'orchestrator/tests/test_culprit_scan.py::TestSideBySide::test_members_run_four_at_a_time_and_each_confirm_alone',
+    ),
+    26: (f'{_SCAN}::TestMembersWaitInScan::test_nothing_is_verified_picked_or_reserved_until_the_scan_ends',),
+    27: (f'{_M}::TestRow27::test_a_red_batch_behind_a_full_scan_queue_goes_alone',),
+    28: (
+        f'{_M}::TestRow28::test_every_member_verifies_alone',
+        f'{_ENGINE}::test_a_cancelled_scan_leaves_nothing_behind',
+        f'{_ENGINE}::test_a_hanging_tip_is_over_budget',
+    ),
+    29: (f'{_SCAN}::TestTheOwnerIsTheCulprit::test_the_owner_is_blocked_without_a_verify_alone',),
+    30: (f'{_SCAN}::TestAMovedCulpritLapses::test_a_new_commit_on_the_culprit_lapses_its_conviction',),
+    31: (
+        f'{_M}::TestRow31::test_a_link_still_verifying_when_the_conviction_applies_is_decided_by_its_own_verify',
+        f'{_M}::TestRow31::test_a_link_the_cascade_returned_to_the_buffer_is_convicted',
+    ),
+    32: (
+        f'{_SCAN}::TestAutoOffByTheTreeCost::test_a_red_batch_takes_the_fallback_and_one_l1_is_filed',
+        f'{_SCAN}::TestAutoOffByTheTreeCost::test_with_scanning_off_a_batch_of_new_requests_is_smaller',
+    ),
+    33: (
+        f'{_RULE}::TestPlanBatchB3::test_a_new_front_over_twenty_new_and_ten_cleared',
+        f'{_RULE}::TestPlanBatchB3::test_a_cleared_front_over_ten_cleared_and_twenty_new',
+        f'{_SIZING}::TestTheRuleSizesTheBatch::test_the_start_rates_size_a_new_front_and_the_plan_is_the_batch',
+    ),
+    34: (f'{_SIZING}::TestClearedRequestsRide::test_a_cleared_request_whose_branch_moved_is_sized_as_new',),
+    35: (f'{_M}::TestRow35::test_the_three_unlanded_are_cleared_at_the_tips_the_batch_merged',),
+    36: (f'{_RULE}::TestPlanBatchSpecialCases::test_b1_each_member_alone_gives_the_depth_table',),
+    37: (f'{_SIZING}::TestTheRuleSizesTheBatch::test_a_pinned_size_holds_before_and_after_a_red_batch',),
+    38: (f'{_SIZING}::TestClearedRequestsRide::test_members_need_not_be_adjacent',),
+    39: (f'{_BATCH_STATE}::TestARaisedBatchVerify::test_the_owner_is_alone_with_no_red_set',),
+    40: (
+        f'{_RESTART}::TestClearedSurvivesARestart::test_cleared_links_are_cleared_after_a_kill',
+        f'{_RESTART}::TestAloneSurvivesARestart::test_a_red_batch_s_members_verify_alone_after_a_restart',
+        f'{_RESTART}::TestEveryStartRebuilds::test_a_start_writes_one_ok_rebuild_row',
+        f'{_SCAN}::TestAScanSurvivesARestart::test_a_killed_scan_runs_again_and_blocks_the_recovered_culprit',
+        f'{_SCAN}::TestAScanSurvivesARestart::test_a_conviction_pending_at_a_stopped_restart_is_applied_after_it',
+    ),
+    41: (
+        f'{_M}::TestRow41::test_a_rebuild_whose_read_raises_starts_empty_and_batching_continues',
+        f'{_RESTART}::TestEveryStartRebuilds::test_a_failed_rebuild_starts_empty_and_batching_continues',
+    ),
+    42: (
+        f'{_M}::TestRow42::test_three_convictions_count_three',
+        'orchestrator/tests/test_merge_lane_red_outcome.py::TestConvictionOutcome'
+        '::test_a_conviction_shares_a_red_single_s_thrash_signature',
+    ),
+    43: (f'{_M}::TestRow43::test_the_culprit_is_blocked_however_it_was_submitted',),
+    44: (f'{_SCAN}::TestNoScanWithoutScanning::test_the_red_batch_verifies_alone_and_writes_no_scan_row',),
+    45: (
+        f'{_M}::TestRow45::test_the_kill_switch_sends_every_request_alone',
+        f'{_SIZING}::TestTheRuleSizesTheBatch::test_a_kill_switched_dispatch_records_no_plan_and_no_reason',
+    ),
+    46: (
+        'orchestrator/tests/test_merge_lane_rule_rates.py::TestFitRates::test_row_46_the_rates_move_from_the_start_toward_the_rows',
+        f'{_SIZING}::TestTheRuleSizesTheBatch::test_a_later_batch_is_sized_at_rates_that_count_the_earlier_outcomes',
+    ),
+    47: (
+        f'{_M}::TestRow47::test_the_new_go_alone_and_the_cleared_are_new_again',
+        f'{_BATCH_STATE}::TestClearedAndOutcomes::test_a_red_batch_makes_cleared_members_new_and_sends_new_ones_alone',
+    ),
+    48: (f'{_BATCH_STATE}::TestClearedAndOutcomes::test_links_a_green_batch_did_not_land_are_cleared_and_land_as_cleared',),
+    49: (
+        f'{_M}::TestRow49::test_a_pending_conviction_is_applied_once_the_permit_frees',
+        f'{_SCAN}::TestChainSnapshotHidesAScan::test_members_of_a_begun_scan_leave_the_chain_snapshot',
+    ),
+}
+
+_REPO = Path(__file__).resolve().parents[2]
+
+
+def _defined(path: Path) -> set[str]:
+    """``<function>`` and ``<Class>::<function>`` for every test function *path* defines, read by ast, never imported."""
+    names: set[str] = set()
+    for node in ast.parse(path.read_text(), filename=str(path)).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            names.update(
+                f'{node.name}::{item.name}' for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            )
+    return names
+
+
+def _unresolved(node_id: str) -> str | None:
+    """Why *node_id* names no test: its file is not under orchestrator/tests, or the file defines no such test."""
+    file, _, test = node_id.partition('::')
+    path = _REPO / file
+    if not file.startswith('orchestrator/tests/') or not path.is_file():
+        return f'{file} is no file under orchestrator/tests'
+    if test.split('[', 1)[0] not in _defined(path):
+        return f'{file} defines no {test}'
+    return None
+
+
+class TestTheRowMap:
+    """Every section 7 row is proven here or cited, and every node id names a test that exists."""
+
+    async def test_every_row_is_proven_here_or_cited(self) -> None:
+        assert sorted(ROWS) == list(range(1, 50))
+        assert [row for row, node_ids in ROWS.items() if not node_ids] == []
+        unresolved = {
+            node_id: why for node_ids in ROWS.values() for node_id in node_ids
+            if (why := _unresolved(node_id)) is not None
+        }
+        assert unresolved == {}
