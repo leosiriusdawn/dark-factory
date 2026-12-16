@@ -15104,8 +15104,7 @@ class TaskWorkflow:
                     else DryRunSpawn.OUTSIDE_MERGE_PHASE
                 ),
             )
-        self.artifacts.update_base_commit(conflict.main_sha)
-        self._base_commit = conflict.main_sha
+        self._record_base_commit(conflict.main_sha)
         logger.info(
             'Task %s: merged main %s into the resumed branch at dispatch start '
             '(conflicts on %s)', self.task_id, conflict.main_sha[:8],
