@@ -11,10 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from _dispatch_base_scene import is_ancestor
 from _git_fixtures import seed_repo
 from _scene_git import commit, git
 from _skip_worktree_scene import MCP_FILE, flag_patched, scene_run, skip_worktree_paths
 
+from orchestrator.ref_ledger import GitRunner
 from orchestrator.skip_worktree import (
     clear_skip_worktree,
     reflag_unchanged,
@@ -55,9 +57,19 @@ def _head(repo: Path) -> str:
     return git(repo, 'rev-parse', 'HEAD')
 
 
-def _contains(repo: Path, ancestor: str) -> bool:
-    """Whether HEAD contains *ancestor*."""
-    return git(repo, 'merge-base', 'HEAD', ancestor) == ancestor
+def _refusing(*refused: str) -> GitRunner:
+    """``scene_run``, except that a git argv holding any word of *refused* exits 128."""
+
+    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        if any(word in cmd for word in refused):
+            return 128, '', 'fatal: Unable to create index.lock: File exists'
+        return await scene_run(cmd, cwd=cwd)
+
+    return run
+
+
+def _status(repo: Path) -> str:
+    return git(repo, 'status', '--porcelain')
 
 
 @dataclass(frozen=True)
@@ -81,7 +93,7 @@ _MOVES_MCP = {
 class TestSkipWorktreeCleared:
     @pytest.mark.parametrize('operation', list(_MOVES_MCP.values()), ids=list(_MOVES_MCP))
     async def test_an_operation_that_changes_the_flagged_file_succeeds_and_leaves_it_committed(
-        self, scene: Scene, operation: LaneOperation,
+        self, scene: Scene, operation: LaneOperation, caplog: pytest.LogCaptureFixture,
     ) -> None:
         args = [arg.replace('{c2}', scene.c2) for arg in operation.args]
         async with skip_worktree_cleared(scene_run, scene.repo):
@@ -90,9 +102,10 @@ class TestSkipWorktreeCleared:
         if operation.lands_on_c2:
             assert _head(scene.repo) == scene.c2
         else:
-            assert _contains(scene.repo, scene.c3)
+            assert is_ancestor(scene.repo, scene.c3, 'HEAD')
         assert (scene.repo / MCP_FILE).read_text() == 'v2\n'
         assert MCP_FILE not in skip_worktree_paths(scene.repo)
+        assert f'Left {MCP_FILE} unflagged in {scene.repo}' in caplog.text
 
     @pytest.mark.parametrize(
         'args',
@@ -128,7 +141,7 @@ class TestSkipWorktreeCleared:
         async with skip_worktree_cleared(scene_run, repo) as cleared:
             assert cleared.paths == ()
         assert _head(repo) == before
-        assert git(repo, 'status', '--porcelain') == ''
+        assert _status(repo) == ''
         assert (repo / MCP_FILE).read_text() == 'v1\n'
 
 
@@ -160,15 +173,32 @@ class TestClearSkipWorktree:
     async def test_a_failed_flag_change_clears_nothing(
         self, scene: Scene, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        async def refusing(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-            if 'update-index' in cmd:
-                return 128, '', 'fatal: Unable to create index.lock'
-            return await scene_run(cmd, cwd=cwd)
-
-        cleared = await clear_skip_worktree(refusing, scene.repo)
+        cleared = await clear_skip_worktree(_refusing('update-index'), scene.repo)
         assert cleared.paths == ()
         assert MCP_FILE in skip_worktree_paths(scene.repo)
         assert 'index.lock' in caplog.text
+
+    async def test_a_failed_restore_re_flags_the_lane_bytes_and_clears_nothing(
+        self, scene: Scene, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        cleared = await clear_skip_worktree(_refusing('checkout'), scene.repo)
+        assert cleared.paths == ()
+        assert MCP_FILE in skip_worktree_paths(scene.repo)
+        assert (scene.repo / MCP_FILE).read_text() == PATCHED
+        assert _status(scene.repo) == ''
+        assert 'index.lock' in caplog.text
+
+    async def test_a_failed_restore_and_re_flag_report_the_path_so_the_exit_retries(
+        self, scene: Scene,
+    ) -> None:
+        cleared = await clear_skip_worktree(
+            _refusing('checkout', '--skip-worktree'), scene.repo,
+        )
+        assert [p.path for p in cleared.paths] == [MCP_FILE]
+        assert await reflag_unchanged(scene_run, cleared) == (MCP_FILE,)
+        assert MCP_FILE in skip_worktree_paths(scene.repo)
+        assert (scene.repo / MCP_FILE).read_text() == PATCHED
+        assert _status(scene.repo) == ''
 
 
 @pytest.mark.asyncio
@@ -183,3 +213,15 @@ class TestReflagUnchanged:
 
         assert await reflag_unchanged(vanished, cleared) == ()
         assert 'Could not re-flag' in caplog.text
+
+    async def test_a_refused_re_flag_leaves_the_committed_content_not_the_lane_bytes(
+        self, scene: Scene, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        cleared = await clear_skip_worktree(scene_run, scene.repo)
+
+        assert await reflag_unchanged(_refusing('--skip-worktree'), cleared) == ()
+
+        assert MCP_FILE not in skip_worktree_paths(scene.repo)
+        assert (scene.repo / MCP_FILE).read_text() == 'v1\n'
+        assert _status(scene.repo) == ''
+        assert 'index.lock' in caplog.text

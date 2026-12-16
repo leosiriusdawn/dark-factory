@@ -67,8 +67,10 @@ async def clear_skip_worktree(run: GitRunner, worktree: Path) -> ClearedSkipWork
 
     A flagged path absent from the worktree is sparse-checkout state, which git
     moves over, so it is left alone.  A failed listing or flag change clears
-    nothing.  A failed restore still returns the cleared paths: their flag IS
-    lifted.
+    nothing.  A failed restore re-flags the paths over their saved bytes and
+    clears nothing, so no commit stages those bytes.  Only when that re-flag
+    fails too are the paths returned as cleared, their flag lifted, so that a
+    :func:`skip_worktree_cleared` exit tries the re-flag again.
     """
     nothing = ClearedSkipWorktree(worktree)
     flagged = await _flagged_present(run, worktree)
@@ -82,7 +84,9 @@ async def clear_skip_worktree(run: GitRunner, worktree: Path) -> ClearedSkipWork
     paths = [entry.path for entry in cleared]
     if not await _git_ok(run, worktree, 'update-index', '--no-skip-worktree', '--', *paths):
         return nothing
-    await _git_ok(run, worktree, '--literal-pathspecs', 'checkout', '--', *paths)
+    restored = await _git_ok(run, worktree, '--literal-pathspecs', 'checkout', '--', *paths)
+    if not restored and await _flag_and_write_back(run, worktree, cleared):
+        return nothing
     return ClearedSkipWorktree(worktree, cleared)
 
 
@@ -128,12 +132,33 @@ async def _reflag(run: GitRunner, cleared: ClearedSkipWorktree) -> tuple[str, ..
             _warn_changed(worktree, entry, blobs.get(entry.path))
     if not unchanged:
         return ()
-    for entry in unchanged:
-        (worktree / entry.path).write_bytes(entry.content)
-    paths = [entry.path for entry in unchanged]
+    return await _flag_and_write_back(run, worktree, unchanged)
+
+
+async def _flag_and_write_back(
+    run: GitRunner, worktree: Path, entries: Sequence[ClearedPath],
+) -> tuple[str, ...]:
+    """Flag *entries*, then write back their saved bytes; return the flagged paths.
+
+    Flag first: git ignores a flagged path's worktree bytes, so a refused flag
+    leaves whatever is on disk visible, and the bytes are written only once
+    they are hidden.  A failed write leaves the path flagged over its old bytes.
+    """
+    paths = [entry.path for entry in entries]
     if not await _git_ok(run, worktree, 'update-index', '--skip-worktree', '--', *paths):
         return ()
+    for entry in entries:
+        _write_saved(worktree, entry)
     return tuple(paths)
+
+
+def _write_saved(worktree: Path, entry: ClearedPath) -> None:
+    try:
+        (worktree / entry.path).write_bytes(entry.content)
+    except OSError as exc:
+        logger.warning(
+            'Could not write back skip-worktree path %s in %s: %s', entry.path, worktree, exc,
+        )
 
 
 def _warn_changed(worktree: Path, entry: ClearedPath, new_blob: str | None) -> None:
