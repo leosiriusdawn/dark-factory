@@ -273,6 +273,35 @@ scratch tree. So inspect a checkout you do not own through `git -C` or
 absolute paths rather than `cd`-ing into it. The full rule's single home is
 `orchestrator/src/orchestrator/agents/bash_cwd_guidance.py::DELETED_CWD_GUIDANCE`.
 
+### Probing a model or a data file
+
+A field name or a nesting you have not read is a guess, and a wrong guess costs
+a failed run. Measured forms: `AttributeError: 'DeliveredCheck' object has no
+attribute 'name'`; a `KeyError` on a key that a `LIKE` matched deeper in the
+JSON; `json.loads` on a value that is already a dict. Ask the structure before
+writing the probe.
+
+<!-- model-shape-lookup:begin
+     EXECUTED by tests/scripts/test_describe_shape_convention.py. Degrade it
+     into a hand-written `python -c` probe and that guard goes red. -->
+- **Model shape**: `python scripts/describe_shape.py model shared.capability_manifest:DeliveredCheck`
+<!-- model-shape-lookup:end -->
+
+<!-- data-shape-lookup:begin
+     EXECUTED by tests/scripts/test_describe_shape_convention.py. Degrade it
+     into a hand-written `python -c` probe and that guard goes red. -->
+- **Data shape**: `python scripts/describe_shape.py data <file>`
+<!-- data-shape-lookup:end -->
+
+`model` takes `<module>:<Name>` and imports it, so it needs an interpreter that
+has the workspace installed (the checkout's `.venv/bin/python`, see "Locating
+installed code"). It lists the fields of a pydantic model (with its `extra=`
+policy), dataclass, NamedTuple or TypedDict. `data` needs only the standard
+library. It reads one JSON document, JSONL, or `-` for stdin (so sqlite rows
+can be piped in), and gives each path's value types and `present K/N` for each
+key. `--depth` (default 1) and `--path` drill in, and each elided subtree names
+the `--path` that expands it.
+
 ## Memory Usage
 
 ### When to read memory
