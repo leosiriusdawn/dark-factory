@@ -16,6 +16,7 @@ from orchestrator.run_store import (
     CellChange,
     RunStore,
     ShadowCell,
+    ShadowCellInputs,
     ShadowCellQuery,
     ShadowStormRecord,
 )
@@ -527,6 +528,7 @@ class TestRunEndedAt:
 
 
 _PLAN = {'task_id': '5387', 'steps': [{'id': 'step-1', 'status': 'pending'}], 'prerequisites': []}
+_TASK = {'id': '5387', 'title': 'Re-run', 'description': 'frozen', 'metadata': {}}
 _HELD_ROWS = {
     'sampled': {'state': _S.SAMPLED},
     'opened': {'state': _S.OPENED, 'worktree_path': Path('/tmp/eval/shadow_5387_a/attempt-1')},
@@ -556,7 +558,8 @@ class TestReopenShadowCell:
     @pytest.mark.parametrize('state', sorted(_HELD_ROWS))
     def test_a_held_cell_of_a_gone_run_reopens_as_a_fresh_attempt(self, store, state):
         stored = _held(state)
-        store.insert_shadow_cell(stored, plan=_PLAN)
+        inputs = ShadowCellInputs(task=_TASK, plan=_PLAN)
+        store.insert_shadow_cell(stored, inputs=inputs)
 
         reopened = store.reopen_shadow_cell(
             _CELL_ID, expected=stored.state, expected_run_id='run-dead', run_id='run-new',
@@ -575,7 +578,7 @@ class TestReopenShadowCell:
             'configured_model', 'stratum',
         ):
             assert getattr(reopened, name) == getattr(stored, name), name
-        assert store.shadow_cell_plan(_CELL_ID) == _PLAN
+        assert store.shadow_cell_inputs(_CELL_ID) == inputs
 
     def test_a_second_reopen_counts_on_from_the_stored_attempts(self, store):
         store.insert_shadow_cell(

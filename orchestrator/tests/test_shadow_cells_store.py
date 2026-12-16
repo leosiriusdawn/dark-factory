@@ -10,7 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
+from orchestrator.run_store import (
+    CellChange,
+    RunStore,
+    ShadowCell,
+    ShadowCellInputs,
+    ShadowCellQuery,
+)
 from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_scoring import ShadowReference
 from orchestrator.shadow_types import (
@@ -398,39 +404,55 @@ _PLAN = {
     'steps': [{'id': 'step-1', 'type': 'test', 'status': 'pending', 'description': 'red'}],
     'prerequisites': [],
 }
+_TASK = {
+    'id': '5382',
+    'title': 'Shadow-eval cell store',
+    'description': 'Freeze what a cell was handed at open.',
+    'metadata': {'branch_base_sha': 'a' * 40},
+}
 
 
-class TestFrozenPlan:
-    """The plan a cell was handed, frozen at insert so a re-run runs the same copy (task 11773)."""
+class TestFrozenInputs:
+    """What a cell was handed at open, frozen at insert so a re-run runs the same copies (task 11773)."""
 
-    def test_an_inserted_plan_reads_back_equal_and_detached(self, store):
-        plan = copy.deepcopy(_PLAN)
-        store.insert_shadow_cell(_cell(), plan=plan)
+    def test_inserted_inputs_read_back_equal_and_detached(self, store):
+        task, plan = copy.deepcopy(_TASK), copy.deepcopy(_PLAN)
+        store.insert_shadow_cell(_cell(), inputs=ShadowCellInputs(task=task, plan=plan))
 
+        task['metadata']['branch_base_sha'] = 'b' * 40
         plan['steps'][0]['status'] = 'done'
         plan['prerequisites'].append({'id': 'pre-1'})
 
-        assert store.shadow_cell_plan(_cell().cell_id) == _PLAN
+        assert store.shadow_cell_inputs(_cell().cell_id) == ShadowCellInputs(task=_TASK, plan=_PLAN)
 
-    def test_a_cell_inserted_without_a_plan_reads_none(self, store):
+    def test_inputs_with_no_plan_read_back_with_plan_none(self, store):
+        store.insert_shadow_cell(_cell(), inputs=ShadowCellInputs(task=_TASK))
+
+        assert store.shadow_cell_inputs(_cell().cell_id) == ShadowCellInputs(task=_TASK, plan=None)
+
+    def test_a_cell_inserted_without_inputs_reads_none(self, store):
         store.insert_shadow_cell(_cell())
-        assert store.shadow_cell_plan(_cell().cell_id) is None
+        assert store.shadow_cell_inputs(_cell().cell_id) is None
 
-    def test_an_unknown_cell_reads_no_plan(self, store):
-        assert store.shadow_cell_plan('01JNOSUCHCELL') is None
+    def test_an_unknown_cell_reads_no_inputs(self, store):
+        assert store.shadow_cell_inputs('01JNOSUCHCELL') is None
 
-    def test_a_duplicate_insert_writes_no_plan_and_keeps_the_first(self, store):
-        store.insert_shadow_cell(_cell(), plan=_PLAN)
+    def test_a_duplicate_insert_writes_no_inputs_and_keeps_the_first(self, store):
+        first = ShadowCellInputs(task=_TASK, plan=_PLAN)
+        store.insert_shadow_cell(_cell(), inputs=first)
         with pytest.raises(sqlite3.IntegrityError):
-            store.insert_shadow_cell(_cell(candidate='another'), plan={'steps': ['other']})
-        assert store.shadow_cell_plan(_cell().cell_id) == _PLAN
+            store.insert_shadow_cell(
+                _cell(candidate='another'),
+                inputs=ShadowCellInputs(task={'id': 'other'}, plan={'steps': ['other']}),
+            )
+        assert store.shadow_cell_inputs(_cell().cell_id) == first
 
-    def test_an_insert_refused_for_its_parent_writes_no_plan(self, store):
+    def test_an_insert_refused_for_its_parent_writes_no_inputs(self, store):
         with pytest.raises(ValueError):
-            store.insert_shadow_cell(_child(), plan=_PLAN)
-        assert store.shadow_cell_plan(_CHILD_ID) is None
+            store.insert_shadow_cell(_child(), inputs=ShadowCellInputs(task=_TASK, plan=_PLAN))
+        assert store.shadow_cell_inputs(_CHILD_ID) is None
 
-    def test_a_db_predating_the_plans_table_gains_it(self, db_path):
+    def test_a_db_predating_the_inputs_table_gains_it(self, db_path):
         columns = [f.name for f in dataclasses.fields(ShadowCell)]
         conn = sqlite3.connect(db_path)
         try:
@@ -440,9 +462,20 @@ class TestFrozenPlan:
             conn.close()
 
         store = RunStore(db_path)
-        store.insert_shadow_cell(_cell(), plan=_PLAN)
+        inputs = ShadowCellInputs(task=_TASK, plan=_PLAN)
+        store.insert_shadow_cell(_cell(), inputs=inputs)
 
-        assert store.shadow_cell_plan(_cell().cell_id) == _PLAN
+        assert store.shadow_cell_inputs(_cell().cell_id) == inputs
+
+    @pytest.mark.parametrize('task', [None, ['id', '5382']], ids=['none', 'list'])
+    def test_a_task_that_is_not_a_mapping_is_refused(self, task):
+        with pytest.raises(ValueError, match=rf'task.*{type(task).__name__}'):
+            ShadowCellInputs(task=task)
+
+    @pytest.mark.parametrize('plan', [['step-1'], 'plan'], ids=['list', 'str'])
+    def test_a_plan_that_is_neither_none_nor_a_mapping_is_refused(self, plan):
+        with pytest.raises(ValueError, match=rf'plan.*{type(plan).__name__}'):
+            ShadowCellInputs(task=_TASK, plan=plan)
 
 
 _RAW_COLUMNS = (
