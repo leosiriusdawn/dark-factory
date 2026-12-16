@@ -803,6 +803,38 @@ class TestTheRestack:
         assert edges == frozenset({BaseEdge('S', new_tip, BaseEdgeKind.LOCK)})
         assert settling.verify.calls == 1
 
+    async def test_an_edge_that_landed_before_a_restack_is_reported_when_the_task_settles(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
+        await scene.land_changed('S1')
+        scene.reopen('S2')
+        s2_tip = await scene.reseal('S2', new_tip=True)
+
+        settling = await _settling(scene)
+        await settling.waits(1)
+
+        assert settling.verify.calls == 1
+        assert (await _base_edges(scene))[1] == frozenset({BaseEdge('S2', s2_tip, BaseEdgeKind.LOCK)})
+        await scene.land_as_built_on('S2')
+        scene.end('S2')
+        assert settling.task is not None
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+
+        assert isinstance(verdict, Settled)
+        assert [(answer.edge.task, answer.state) for answer in verdict.edges] == [
+            ('S1', EdgeState.LANDED_CHANGED), ('S2', EdgeState.LANDED_AS_BUILT_ON),
+        ]
+        [row] = _settled_rows(scene)
+        assert row['edges'] == [
+            {'task_id': 'S1', 'kind': 'lock', 'outcome': 'landed_changed'},
+            {'task_id': 'S2', 'kind': 'lock', 'outcome': 'landed_as_built_on'},
+        ]
+        assert row['restacks'] == 1
+        assert row['verify_rerun'] is True
+        assert settling.verify.calls == 2, 'S1 landed changed, so the replay onto main is verified'
+        assert await _own_paths_above_main(scene) == [N_FILE]
+
 
 def _returned_rows(scene: SettleScene) -> list[dict]:
     return [row['data'] for row in scene.store.fetch_events_by_type(EventType.early_start_returned) if row['task_id'] == N]
