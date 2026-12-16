@@ -136,3 +136,7 @@ def test_a_phase_cell_request_carries_no_l0(tmp_path):
 
 def test_a_runner_raised_reason_names_the_exception_class():
     assert runner_raised_reason(RuntimeError('x')) == 'runner_raised:RuntimeError'
+
+
+def test_lost_to_restarts_is_a_cell_end_reason():
+    assert CellEndReason('lost_to_restarts') is CellEndReason.LOST_TO_RESTARTS
