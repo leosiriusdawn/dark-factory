@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
-from shared.invocation_attempts import returned_attempt_sql_sync
+from shared.invocation_attempts import invocation_key_sql_sync, returned_attempt_sql_sync
 from shared.project_layout import default_project_root, runs_db
 
 
@@ -310,6 +310,9 @@ class InvocationRecord:
     ``escalation_id`` is the escalation the end event names (steward runs only).
     ``routing_tier`` and ``dispatch_max_turns`` come from the run's own
     `routing_decision` (see :func:`_dispatch_decision`).
+
+    ``cost_usd`` is the whole invocation's in-window spend, every attempt of
+    it; the other fields are its returned attempt's (see :func:`scan_invocations`).
     """
 
     task_id: str | None
@@ -531,9 +534,15 @@ def scan_invocations(
     record, stamped a few ms after ``invocations.completed_at``, so bounding it
     would drop the turns of a run completing just inside the window.
 
-    One record per invocation: its returned attempt
-    (``shared/src/shared/invocation_attempts.py``), whose cost is that
-    attempt's alone.
+    One record per invocation, built from its returned attempt
+    (``shared/src/shared/invocation_attempts.py``). ``cost_usd`` adds every
+    attempt of it completed in the window, because a discarded attempt was
+    still spent. The records therefore add up to :func:`spend_in_window`
+    over the same window, short only the attempts of an invocation whose
+    returned attempt is not in it. The other fields are the returned
+    attempt's: the flat role ceiling bounds one CLI process, every attempt
+    is its own process, and the end event is matched from the returned
+    attempt's start.
     """
     ceilings = DEFAULT_ROLE_CEILINGS_SECS if role_ceilings_secs is None else role_ceilings_secs
     ends = _by_task(load_events(conn, 'invocation_end', since))
@@ -542,10 +551,13 @@ def scan_invocations(
     decisions = _dispatch_decisions_by_task(conn, model=model, since=since, until=until)
     bounds, params = _time_bounds('completed_at', since, until)
     returned = returned_attempt_sql_sync(conn)
+    key = invocation_key_sql_sync(conn)
     cursor = conn.execute(
-        'SELECT task_id, project_id, role, account_name, cost_usd, duration_ms, '
-        'capped, started_at, completed_at FROM invocations '
-        f'WHERE model = ? AND {bounds} AND {returned} ORDER BY completed_at, id',
+        'SELECT task_id, project_id, role, account_name, invocation_cost_usd, '
+        'duration_ms, capped, started_at, completed_at FROM ('
+        f'SELECT *, SUM(cost_usd) OVER (PARTITION BY {key}) AS invocation_cost_usd '
+        f'FROM invocations WHERE model = ? AND {bounds}'
+        f') WHERE {returned} ORDER BY completed_at, id',
         (model, *params),
     )
     records = []
