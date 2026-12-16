@@ -109,6 +109,8 @@ from orchestrator.full_breadth_targets import drop_foreign_test_targets
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
+from orchestrator.merge_test_schedule.record import ScheduledDispatch
+from orchestrator.merge_test_schedule.wire import ScheduleReport
 from orchestrator.narrow_gate_class import (
     ChangedPath,
     GateClassification,
@@ -5991,6 +5993,11 @@ class VerifyResult:
     # on; None when the gate failed, did not run (narrow or trivial verdict) or did
     # not report. Plain JSON-native, so the generic codec round-trips it.
     typecheck_gate_passed_tree: str | None = None
+    # Task 12427: a merge runner's answer to the schedule's selection (plans/rotating-merge-test-schedule-prd.md
+    # §6.4), on the wire; None when the dispatcher sent none (mode off, or a task verify).
+    schedule_report: ScheduleReport | None = field(default=None, compare=False)
+    # Task 12427: the dispatcher's own plan for this verify, carried to its landing the way run_key rides.
+    schedule_dispatch: ScheduledDispatch | None = remote_gate.off_wire_field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(

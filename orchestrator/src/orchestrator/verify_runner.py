@@ -81,6 +81,9 @@ from orchestrator.drift_conclusion import (
 from orchestrator.event_store import EventType
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
+from orchestrator.merge_test_schedule import wire as schedule_wire
+from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
+from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.remote_gate import (
@@ -461,8 +464,13 @@ class MergeVerifySpec:
     # Task 7465 — None: not carried (a pre-7465 spec); the host keeps its own.
     merge_config_only_full_gate_globs: tuple[str, ...] | None = None
     verify_cache: ShippedView | None = None
+    # Task 12427: the schedule's selection for a remote runner to report on
+    # (plans/rotating-merge-test-schedule-prd.md §6.4). None leaves the key out of
+    # the JSON, so a spec without one is byte-identical to a pre-12427 spec.
+    test_selection: WireSelection | None = None
 
     def to_dict(self) -> dict:
+        selection = {} if self.test_selection is None else {'test_selection': self.test_selection.to_dict()}
         return {
             "verify_commands": [vc.to_dict() for vc in self.verify_commands],
             "unscoped_typecheck": self.unscoped_typecheck.to_dict(),
@@ -485,6 +493,7 @@ class MergeVerifySpec:
                 else None
             ),
             "verify_cache": self.verify_cache.to_wire() if self.verify_cache is not None else None,
+            **selection,
         }
 
     @classmethod
@@ -495,6 +504,7 @@ class MergeVerifySpec:
         _gvc = d.get("global_verify_command")
         _globs = d.get("merge_config_only_full_gate_globs")
         _view = d.get("verify_cache")
+        _selection = d.get("test_selection")
         return cls(
             verify_commands=tuple(VerifyCommand.from_dict(vc) for vc in d["verify_commands"]),
             unscoped_typecheck=UnscopedTypecheckSpec.from_dict(d["unscoped_typecheck"]),
@@ -513,6 +523,8 @@ class MergeVerifySpec:
             scope_cargo=d.get("scope_cargo"),
             merge_config_only_full_gate_globs=tuple(_globs) if _globs is not None else None,
             verify_cache=ShippedView.from_wire(_view) if _view is not None else None,
+            # Back-compat: a pre-12427 dispatcher sends no selection.
+            test_selection=WireSelection.from_dict(_selection) if _selection is not None else None,
         )
 
 
@@ -592,7 +604,19 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_summaries = d.get('attempt_summaries')
         if raw_summaries is not None:
             d = {**d, 'attempt_summaries': attempt_summaries_from_wire(raw_summaries)}
+        raw_schedule = d.get('schedule_report')
+        if isinstance(raw_schedule, Mapping):
+            d = {**d, 'schedule_report': _schedule_report_from_wire(raw_schedule)}
     return VerifyResult(**d)
+
+
+def _schedule_report_from_wire(raw: Mapping[str, Any]) -> ScheduleReport | None:
+    """A runner's schedule report, or None with a warning when it is malformed (never raises)."""
+    try:
+        return ScheduleReport.from_dict(raw)
+    except (KeyError, TypeError, ValueError):
+        logger.warning('verify result: malformed schedule_report %r dropped', raw)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -781,6 +805,7 @@ async def run_merge_verify_on_worktree(
         # A runner reaches no registry: it decides against the view its
         # dispatcher shipped, and reports its units for the dispatcher to record (A5).
         verify_cache=await CacheAccess.on_runner(spec.verify_cache),
+        test_selection=spec.test_selection,
     )
     result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
     # The reports live in merge_wt, which the CLI reaps after this returns.
@@ -966,6 +991,7 @@ class LocalRunner:
         narrow_gate: NarrowGateDecision | None = None,
         chain_task_ids: tuple[str, ...] | None = None,
         dispatch_reason: str | None = None,
+        test_selection: WireSelection | None = None,
     ) -> None:
         """Initialise LocalRunner.
 
@@ -1002,6 +1028,9 @@ class LocalRunner:
         *chain_task_ids* are the merge chain's task ids, handed to ``run_scoped`` so the verify outcome store records them on the run.
 
         *dispatch_reason* is why this verify runs locally, handed to ``run_scoped`` for the outcome store's run row.
+
+        *test_selection* is the merge test schedule's selection (task 12427): when set, the verdict carries
+        this worktree's ``schedule_report`` on it. Nothing is excluded here; None is byte-identical.
         """
         self._merge_wt = merge_wt
         self._config = config
@@ -1016,11 +1045,24 @@ class LocalRunner:
         self._narrow_gate = narrow_gate
         self._chain_task_ids = chain_task_ids
         self._dispatch_reason = dispatch_reason
+        self._test_selection = test_selection
 
     async def health(self) -> bool:
         return True
 
     async def run_merge_verify(
+        self,
+        merge_sha: str,
+        spec: MergeVerifySpec,
+    ) -> VerifyResult:
+        """Run the bundle; with a schedule selection, the verdict carries its report (task 12427)."""
+        result = await self._run_bundle(merge_sha, spec)
+        if self._test_selection is None:
+            return result
+        report = await asyncio.to_thread(schedule_wire.report_on_worktree, self._test_selection, self._merge_wt)
+        return dataclasses.replace(result, schedule_report=report)
+
+    async def _run_bundle(
         self,
         merge_sha: str,
         spec: MergeVerifySpec,
@@ -3173,6 +3215,7 @@ class VerifyRunnerPool:
         chain_items: int = 1,
         chain_build_ms: int | None = None,
         dispatch_facts: MergeVerifyDispatchFacts | None = None,
+        schedule: ScheduledDispatch | None = None,
     ) -> VerifyResult:
         """Run the verify bundle and emit a merge_verify event.
 
@@ -3242,6 +3285,9 @@ class VerifyRunnerPool:
         RunnerUnavailable to its caller when a local fallback exists.  A
         returned VerifyResult (any passed/timed_out value) is passed through
         without fallback (PRD §A Invariant 5).
+
+        ``schedule`` (task 12427) is the merge test schedule's plan for this verify: the row gains its
+        ``schedule`` block (``merge_test_schedule/record.py::schedule_block``) only when it is set.
         """
         import logging
 
@@ -3359,6 +3405,10 @@ class VerifyRunnerPool:
                     # a full green gate.
                     **retry_scope_event_fields(spec.verify_env),
                     **verify_event_fields(verdict),
+                    **(
+                        {} if schedule is None
+                        else {'schedule': schedule_block(schedule, verdict, runner_is_local=actual_runner.is_local)}
+                    ),
                 },
             )
 

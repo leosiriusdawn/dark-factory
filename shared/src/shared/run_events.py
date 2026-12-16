@@ -246,6 +246,9 @@ class EventType(StrEnum):
     # emitter such as shadow, the history leg or a train re-verify);
     # otherwise the wire shape of
     # orchestrator/src/orchestrator/merge_verify_facts.py::ChainDepthReason.wire.
+    # PLUS schedule (task 12427): absent in merge test schedule mode off; else the
+    # bounded block of orchestrator/src/orchestrator/merge_test_schedule/record.py::schedule_block
+    # (plans/rotating-merge-test-schedule-prd.md §6.5).
     merge_verify = 'merge_verify'
     # The merge lane cancelled a still-running merge verify (task 8523).
     # task_id-keyed, phase='merge'; emitted by
