@@ -21,6 +21,7 @@ from orchestrator.config import GitConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.lane_lifecycle import LaneLifecycle, LaneState
+from orchestrator.queued_work_view import QueuedWorkView
 from orchestrator.task_runtime import (
     _derive_phase,
     _map_lane_state,
@@ -414,3 +415,65 @@ class TestStartedEventStoreFallback:
 
         assert len(result) == 1
         assert result[0].started == expected_created_at
+
+
+# ---------------------------------------------------------------------------
+# The queued_work facet (task 12593): attached from a per-task lookup,
+# independently of the artifact read, as lane is.
+# ---------------------------------------------------------------------------
+
+
+def _facet(holder: str) -> QueuedWorkView:
+    return QueuedWorkView(built_on=(), sealed_holders={'f.py': (holder,)}, merge_entry_wait=())
+
+
+class TestQueuedWorkFacet:
+    def test_lookup_answer_is_attached_per_task(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        make_task_artifacts(git_ops.worktree_base, '42', '42')
+        make_task_artifacts(git_ops.worktree_base, '43', '43')
+        facet = _facet('41')
+        asked: list[str] = []
+
+        def lookup(task_id: str) -> QueuedWorkView | None:
+            asked.append(task_id)
+            return facet if task_id == '42' else None
+
+        by_task = {
+            r.task_id: r for r in build_task_runtime_snapshot(git_ops=git_ops, queued_work=lookup)
+        }
+
+        assert by_task[42].queued_work is facet
+        assert by_task[43].queued_work is None
+        assert sorted(asked) == ['42', '43']
+
+    def test_facet_survives_an_artifact_read_failure(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        make_task_artifacts(git_ops.worktree_base, '50', '50')
+        (TaskArtifacts.task_root_for(git_ops.worktree_base, '50') / 'plan.json').write_text('{not valid json')
+        facet = _facet('41')
+
+        [entry] = build_task_runtime_snapshot(git_ops=git_ops, queued_work=lambda _t: facet)
+
+        assert entry.error
+        assert entry.loops is None
+        assert entry.queued_work is facet
+
+    def test_without_a_lookup_every_facet_is_none(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        make_task_artifacts(git_ops.worktree_base, '42', '42')
+
+        [entry] = build_task_runtime_snapshot(git_ops=git_ops)
+
+        assert entry.queued_work is None
+
+    def test_pooled_facet_is_keyed_by_the_lane_records_task(self, git_repo: Path):
+        git_ops = GitOps(warm_config(), git_repo, warm_lane_pool_size=1)
+        LaneLifecycle(git_ops.worktree_base).note_assigned('_lane-0', task_id='7')
+        make_task_artifacts(git_ops.worktree_base, '_lane-0', '7')
+        facets = {'7': _facet('6')}
+
+        [entry] = build_task_runtime_snapshot(git_ops=git_ops, queued_work=facets.get)
+
+        assert (entry.task_id, entry.lane) == (7, '_lane-0')
+        assert entry.queued_work is facets['7']
