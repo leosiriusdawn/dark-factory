@@ -1,0 +1,199 @@
+"""The schedule's cross-host wire: the selection a runner decodes (plans/rotating-merge-test-schedule-prd.md §6.4)."""
+
+from __future__ import annotations
+
+import base64
+from datetime import UTC, datetime
+
+import pytest
+from _merge_test_schedule_fit import model_fit
+from _merge_test_schedule_fixtures import SchedRepo
+
+from orchestrator.merge_test_schedule import wire
+from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.model import (
+    FileClass,
+    Mode,
+    Prices,
+    RunReason,
+    ScheduleParams,
+)
+from orchestrator.merge_test_schedule.plan import (
+    FileDecision,
+    FileState,
+    MergeTestSelection,
+    ScheduleSnapshot,
+    ScheduleUnavailable,
+    ScheduleUnavailableReason,
+    enumerate_test_files,
+    enumeration_digest,
+    excluded_bits,
+    plan_selection,
+)
+from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
+
+_PATHS = ('A/tests/test_a.py', 'A/tests/test_b.py', 'B/tests/test_c.py', 'B/tests/test_d.py', 'B/tests/test_e.py')
+
+
+def _selection(paths=_PATHS, left_out=lambda index: index % 2 == 0) -> MergeTestSelection:
+    ordered = tuple(sorted(paths))
+    decisions = tuple(
+        FileDecision(
+            path=path,
+            cls=FileClass.REST,
+            run=None if left_out(index) else RunReason.VALUE,
+            value=-1.0 if left_out(index) else 1.0,
+            seconds=1.0,
+        )
+        for index, path in enumerate(ordered)
+    )
+    return MergeTestSelection(
+        tip_commit='c' * 40,
+        cursor=3,
+        fit_id=1,
+        enumeration_digest=enumeration_digest(ordered),
+        decisions=decisions,
+        trimmed=0,
+    )
+
+
+class TestEncodeDecode:
+    def test_encode_carries_mode_digest_bits_and_count(self):
+        selection = _selection()
+        assert wire.encode(selection, Mode.LOG) == WireSelection(
+            mode='log',
+            enumeration_digest=selection.enumeration_digest,
+            excluded_bits=excluded_bits(selection),
+            n_files=len(selection.decisions),
+        )
+
+    def test_encode_refuses_mode_off(self):
+        with pytest.raises(ValueError, match='off'):
+            wire.encode(_selection(), Mode.OFF)
+
+    def test_round_trip(self):
+        selection = _selection()
+        assert selection.excluded
+        assert wire.decode(wire.encode(selection, Mode.LOG), _PATHS) == selection.excluded
+
+    @pytest.mark.parametrize(
+        'enumeration',
+        [(*_PATHS, 'C/tests/test_f.py'), _PATHS[:-1]],
+        ids=['one_extra', 'one_missing'],
+    )
+    def test_other_enumeration_is_a_mismatch_naming_both_digests(self, enumeration):
+        selection = _selection()
+        result = wire.decode(wire.encode(selection, Mode.LOG), enumeration)
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.ENUMERATION_MISMATCH
+        assert selection.enumeration_digest in result.detail
+        assert enumeration_digest(enumeration) in result.detail
+
+    def test_a_3246_file_enumeration_is_406_bytes_and_round_trips(self):
+        paths = tuple(f'M{i % 17}/tests/test_{i:05d}.py' for i in range(3246))
+        selection = _selection(paths, left_out=lambda index: (index * 7919) % 5 < 2)
+        encoded = wire.encode(selection, Mode.LOG)
+        assert len(base64.b64decode(encoded.excluded_bits)) == 406
+        assert encoded.n_files == 3246
+        assert wire.decode(encoded, paths) == selection.excluded
+
+
+class TestDicts:
+    def test_wire_selection_round_trips(self):
+        encoded = wire.encode(_selection(), Mode.LOG)
+        assert WireSelection.from_dict(encoded.to_dict()) == encoded
+
+    def test_schedule_report_round_trips(self):
+        report = ScheduleReport(digest_matched=True, would_exclude=4)
+        assert ScheduleReport.from_dict(report.to_dict()) == report
+
+    @pytest.mark.parametrize('mode', ['off', 'apply', ''])
+    def test_from_dict_refuses_an_unknown_mode_by_value(self, mode):
+        data = {**wire.encode(_selection(), Mode.LOG).to_dict(), 'mode': mode}
+        with pytest.raises(ValueError, match=repr(mode)):
+            WireSelection.from_dict(data)
+
+    def test_on_is_an_accepted_wire_mode(self):
+        data = {**wire.encode(_selection(), Mode.LOG).to_dict(), 'mode': 'on'}
+        assert WireSelection.from_dict(data).mode == 'on'
+
+
+class TestReport:
+    def test_log_reports_the_would_exclude_count(self):
+        selection = _selection()
+        report = wire.report(wire.encode(selection, Mode.LOG), _PATHS)
+        assert report == ScheduleReport(digest_matched=True, would_exclude=len(selection.excluded))
+
+    def test_mismatch_reports_nothing_excluded(self):
+        report = wire.report(wire.encode(_selection(), Mode.LOG), _PATHS[:-1])
+        assert report == ScheduleReport(digest_matched=False, would_exclude=0)
+
+    def test_report_is_the_only_answer(self):
+        public = {name for name in vars(wire) if not name.startswith('_')}
+        answers = {name for name in public if callable(getattr(wire, name)) and name.startswith('report')}
+        assert answers == {'report', 'report_on_worktree'}
+
+
+_NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+_PARAMS = ScheduleParams(
+    Prices(leak_full_runs=25, delay_full_runs_per_request=0.05, false_red_full_runs=0.05),
+    bound_main_moves=8,
+    recent_red_days=7,
+    older_red_days=28,
+)
+
+
+class TestReportOnWorktree:
+    def _repo(self, tmp_path) -> SchedRepo:
+        return SchedRepo.init(
+            tmp_path / 'repo',
+            {
+                'A/src/a.py': 'x = 1\n',
+                'A/tests/test_a.py': 'def test_a(): pass\n',
+                'A/tests/conftest.py': '',
+                'B/tests/test_b.py': 'def test_b(): pass\n',
+                'B/tests/test_c.py': 'def test_c(): pass\n',
+            },
+        )
+
+    def _planned_over(self, repo: SchedRepo) -> MergeTestSelection:
+        paths = enumerate_test_files(_tree_paths(repo))
+        files = tuple(
+            FileState(path, uncovered_members=1, uncovered_moves=0, last_red_at=None, guard=False,
+                      gate_only=False, changed=False)
+            for path in paths
+        )
+        snapshot = ScheduleSnapshot(
+            tip_commit=repo.head(), new_members=1, cursor=0, files=files, helper_changed_modules=frozenset(),
+            root_input_changed=False, must_run=frozenset(), full_breadth=False, taken_at=_NOW,
+        )
+        return plan_selection(snapshot, model_fit(seconds={p: 100.0 for p in paths}), _PARAMS)
+
+    def test_matches_a_selection_planned_over_the_same_tree(self, tmp_path):
+        repo = self._repo(tmp_path)
+        selection = self._planned_over(repo)
+        report = wire.report_on_worktree(wire.encode(selection, Mode.LOG), repo.root)
+        assert report == ScheduleReport(digest_matched=True, would_exclude=len(selection.excluded))
+
+    def test_another_tree_does_not_match(self, tmp_path):
+        repo = self._repo(tmp_path)
+        selection = self._planned_over(repo)
+        repo.commit({'B/tests/test_new.py': 'def test_n(): pass\n'})
+        report = wire.report_on_worktree(wire.encode(selection, Mode.LOG), repo.root)
+        assert report == ScheduleReport(digest_matched=False, would_exclude=0)
+
+    def test_git_failure_degrades_with_a_warning(self, tmp_path, caplog):
+        repo = self._repo(tmp_path)
+        selection = self._planned_over(repo)
+        not_a_repo = tmp_path / 'empty'
+        not_a_repo.mkdir()
+        with caplog.at_level('WARNING'):
+            report = wire.report_on_worktree(wire.encode(selection, Mode.LOG), not_a_repo)
+        assert report == ScheduleReport(digest_matched=False, would_exclude=0)
+        assert any(record.levelname == 'WARNING' for record in caplog.records)
+
+
+def _tree_paths(repo: SchedRepo) -> list[str]:
+    entries = GitCli(repo.root).tree_entries('HEAD')
+    assert entries is not None
+    return list(entries)
