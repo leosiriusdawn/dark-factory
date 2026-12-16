@@ -100,6 +100,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis, ChainDepthReason
+from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium
 
@@ -2147,7 +2148,6 @@ class TestDeepDispatchRoundsIntegration:
         ``_deep_chain_placement`` call in ``VerifyDispatcher.dispatch``: the speculative
         slot-2 item, and the head alone in the verify frontier (PRD D5).
         """
-        from orchestrator.verify_runner import HostLease
         from orchestrator.warm_lane_pool import LaneState
 
         repo = await _fresh_repo(tmp_path, f'{locality}-{owner}')
@@ -2185,14 +2185,14 @@ class TestDeepDispatchRoundsIntegration:
     ):
         """merge_deep.chain_tip_hosts=remote_only, end to end (task 7825).
 
-        The lease's locality comes from a real host allocator through
-        ``VerifyDispatcher.dispatch``.  A local lease's round is today's
-        adjacent verify of the item's own merge commit (the cap-0 observables:
-        no build, one warm-swap ``_spec-`` acquire for that commit); a remote
+        Both rounds go through ``VerifyDispatcher.dispatch``.  The local lease
+        comes from the worker's own host allocator, the remote one from
+        ``_StubRemoteAllocator``.  A local lease's round is today's adjacent
+        verify: it agrees with a ``chain_cap=0`` dispatch of the same fixture
+        on every ``_round_transcript`` observable, builds nothing and takes one
+        warm-swap ``_spec-`` acquire for the item's own merge commit.  A remote
         lease's round still chains.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, f'remote-only-{locality}')
         allocator = (
             _StubRemoteAllocator(HostLease(
@@ -2209,12 +2209,15 @@ class TestDeepDispatchRoundsIntegration:
         rec = await scene.round_(tag=locality)
 
         if locality == 'local':
-            own_commit = rec['item'].merge_result.merge_commit
-            assert rec['chain'] is None
+            flat = await _make_deep_scene(
+                await _fresh_repo(tmp_path, 'remote-only-flat'), chain_cap=0,
+                script=[True], monkeypatch=monkeypatch,
+            )
+            await flat.round_(tag='flat')
+            assert _round_transcript(scene, 0) == _round_transcript(flat, 0)
             assert rec['dispatch_facts'].chain_depth_reason is None
             assert scene.built == []
-            assert scene.posted[-1]['merge_sha'] == own_commit
-            assert scene.lanes == [own_commit]
+            assert scene.lanes == [rec['item'].merge_result.merge_commit]
         else:
             assert rec['chain'] is not None and rec['chain'].links, 'the remote round must chain'
             assert scene.built[-1]['verify_is_local'] is False
@@ -2286,8 +2289,6 @@ class TestDeepDispatchRoundsIntegration:
         round is where the frontier DOES matter, by policy: PRD D5 chains a
         head only when it is alone in the frontier (boundary row 9).
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, f'events{frontier}')
         lease = HostLease(
             name='laptop', runner=_fake_pass_runner(), is_local=False,
@@ -2359,8 +2360,6 @@ class TestDeepDispatchRoundsIntegration:
         one item.  The frozen-prefix height it used to (wrongly) fold in is
         still carried, unchanged, by the separate always-present ``depth``.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, 'flat-frontier')
         lease = HostLease(
             name='laptop', runner=_fake_pass_runner(), is_local=False,
@@ -2399,8 +2398,6 @@ class TestDeepDispatchRoundsIntegration:
         ζ's "first deep verify observed" signal on day one under the shipped
         ``chain_cap=0``.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, 'canary')
         lease = HostLease(
             name='laptop', runner=_fake_pass_runner(), is_local=False,
@@ -2459,8 +2456,6 @@ class TestDeepDispatchRoundsIntegration:
         fact about the verified tree — the dispatching item plus the links that
         were actually built — and carries no frontier contribution at all.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, 'deep-frontier')
         lease = HostLease(
             name='laptop', runner=_fake_pass_runner(), is_local=False,
@@ -2513,8 +2508,6 @@ class TestDeepDispatchRoundsIntegration:
         At the start rates (q 0.14, scanning off) a new front over five new
         requests takes four items (B3), past the cap of one.
         """
-        from orchestrator.verify_runner import HostLease
-
         repo = await _fresh_repo(tmp_path, 'switch')
         lease = HostLease(name='laptop', runner=_fake_pass_runner(), is_local=False)
         scene = await _make_deep_scene(
