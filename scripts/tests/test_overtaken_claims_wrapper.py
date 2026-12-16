@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 WRAPPER = Path(__file__).parent.parent / 'fused-memory-overtaken-claims.sh'
 
