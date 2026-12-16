@@ -122,9 +122,10 @@ def merge_boundary_module_configs(
     ``WorkflowRunner._resolve_module_configs`` returns ``[]`` whenever
     ``self.modules`` is empty, i.e. docs-only and root-file tasks — is
     verified today, even at breadth='full', through the GLOBAL fallback on
-    BOTH legs: ``build_merge_verify_spec`` sources ``global_verify_command``
-    precisely because the projected set is empty (INV-1, task 2883), and
-    ``run_scoped_verification``'s own widening sits INSIDE its ``if
+    BOTH legs: the empty projected set routes both to
+    ``run_scoped_verification``'s no-module global fallback, which runs the
+    dispatcher's globals because the spec always carries them (INV-1, task
+    2883; task 7467), and ``run_scoped_verification``'s own widening sits INSIDE its ``if
     module_configs:`` guard, so an empty set falls through to
     ``_derive_fallback_runs``. Widening ``[]`` to the whole registry here
     would silently re-point both of those legs at a per-module full-suite
@@ -476,9 +477,8 @@ class _PostMergeVerify:
         task_files = await self._task_files()
         # Projected from the SAME effective set the LocalRunner receives
         # (INV-5), so the remote's reconstruction of it yields the identical
-        # module set.  build_merge_verify_spec sources global_verify_command
-        # ONLY when the projected set is empty, and the boundary never widens
-        # an empty set, so a zero-module task keeps its global fallback
+        # module set.  The boundary never widens an empty set, so a
+        # zero-module task keeps its global fallback
         # (test_merge_boundary_effective_module_configs.py::
         # TestMergeBoundaryLeavesTheZeroModuleTaskAlone).
         spec = build_merge_verify_spec(self.req.config, self.effective_module_configs, task_files)

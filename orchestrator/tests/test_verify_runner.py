@@ -2537,9 +2537,9 @@ class TestBuildMergeVerifySpec:
         # (a bare MagicMock attr is not JSON-serialisable in spec_to_json).
         config.merge_verify_workspace = False
         config.merge_verify_breadth = 'scoped'
-        # INV-1, task 2883: build_merge_verify_spec now reads the global
-        # full-gate commands to source spec.global_verify_command when the
-        # scope resolves to zero module_configs. Default None (a bare MagicMock
+        # INV-1, task 2883; task 7467: build_merge_verify_spec reads the global
+        # full-gate commands to source spec.global_verify_command on every
+        # spec. Default None (a bare MagicMock
         # attr is truthy and not JSON-serialisable), overridable per-test.
         config.test_command = test_cmd
         config.lint_command = lint_cmd
@@ -2652,9 +2652,9 @@ class TestBuildMergeVerifySpec:
         assert gvc.lint_command == 'cargo clippy --workspace'
         assert gvc.type_check_command == 'pyright'
 
-    def test_global_verify_command_none_when_module_configs_present(self):
-        """(b) With a non-empty module_configs the global command is NOT
-        sourced — the per-module verify_commands already drive the gate."""
+    def test_global_verify_command_carried_when_module_configs_present(self):
+        """(b) Task 7467: a non-empty module_configs still ships the globals, so a
+        remote route that reads them (force_workspace) runs the dispatcher's."""
         from orchestrator.verify_runner import build_merge_verify_spec
         config = self._make_config(
             test_cmd='cargo test --workspace',
@@ -2663,14 +2663,20 @@ class TestBuildMergeVerifySpec:
         )
         mc = self._make_module_config('src/a', test_cmd='pytest src/a')
         spec = build_merge_verify_spec(config, [mc], ('src/a/mod.py',))
-        assert spec.global_verify_command is None
+        assert spec.global_verify_command == VerifyCommand(
+            prefix='',
+            test_command='cargo test --workspace',
+            lint_command='cargo clippy --workspace',
+            type_check_command='pyright',
+        )
 
-    def test_global_verify_command_none_when_no_global_commands(self):
-        """A command-less config (all global commands None) with no
-        module_configs sources NO global command (nothing to ship)."""
+    def test_command_less_config_ships_an_explicit_empty_global_command(self):
+        """Task 7467: a command-less config ships an explicit empty global
+        command, not None, so the remote clears its own globals."""
         from orchestrator.verify_runner import build_merge_verify_spec
         spec = build_merge_verify_spec(self._make_config(), [], ('docs/x.md',))
-        assert spec.global_verify_command is None
+        assert spec.global_verify_command == VerifyCommand(prefix='')
+        assert spec_from_json(spec_to_json(spec)).global_verify_command == VerifyCommand(prefix='')
 
     def test_global_verify_command_round_trips_json_codec(self):
         """(c) spec_from_json(spec_to_json(spec)) preserves global_verify_command."""
@@ -3038,6 +3044,84 @@ class TestRunMergeVerifyOnWorktree:
         ran = '\n'.join(commands)
         assert '__a_gate__' in ran
         assert '__b_gate__' in ran, f'the full gate skipped src/b; ran: {commands}'
+
+    async def test_force_workspace_with_modules_runs_the_dispatchers_global_commands(
+        self, tmp_path,
+    ):
+        """Route 1 (task 7467): force_workspace over a non-empty module set ends in
+        run_verification(module_config=None), which must run the dispatcher's
+        globals, not the host's."""
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+
+        repo = seed_repo(tmp_path / 'merge-wt', RepoSeed(files=(('src/a/m.py', 'x = 0\n'),), message='initial'))
+        pins: dict[str, Any] = dict(
+            merge_verify_workspace=True, merge_verify_breadth='scoped',
+            verify_cold_preprovision_command='',
+        )
+        dispatcher = OrchestratorConfig(
+            **pins,
+            test_command='echo __dispatcher_test__',
+            lint_command='echo __dispatcher_lint__',
+            type_check_command='echo __dispatcher_type__',
+        )
+        host = OrchestratorConfig(
+            project_root=repo, **pins,
+            test_command='echo __host_test__',
+            lint_command='echo __host_lint__',
+            type_check_command='echo __host_type__',
+        )
+        spec = spec_from_json(spec_to_json(build_merge_verify_spec(
+            dispatcher, [ModuleConfig(prefix='src/a', test_command='echo __module_a__')], ('src/a/m.py',),
+        )))
+        spy, commands = _recording_run_cmd()
+
+        with patch('orchestrator.verify._run_cmd', side_effect=spy):
+            await run_merge_verify_on_worktree(
+                repo, host, spec,
+                merge_sha=_git_out(repo, 'rev-parse', 'HEAD'),
+                run_scoped=run_scoped_verification,
+                run_unscoped=AsyncMock(return_value=PostMergePyrightResult()),
+            )
+
+        ran = '\n'.join(commands)
+        for marker in ('__dispatcher_test__', '__dispatcher_lint__', '__dispatcher_type__'):
+            assert marker in ran, f'{marker} did not run; ran: {commands}'
+        assert '__host_' not in ran, f"the host's own globals ran; ran: {commands}"
+
+    async def test_zero_module_dispatcher_without_globals_fails_loud_on_the_remote(
+        self, tmp_path,
+    ):
+        """Route 2 (task 7467): a zero-module dispatcher with no globals ships an
+        empty set, so the remote meets INV-1's merge_no_evidence loud-fail rather
+        than running the host's own globals."""
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+
+        repo = seed_repo(tmp_path / 'merge-wt', RepoSeed(files=(('docs/x.md', '# x\n'),), message='initial'))
+        pins: dict[str, Any] = dict(
+            merge_verify_workspace=False, merge_verify_breadth='scoped',
+            verify_cold_preprovision_command='',
+        )
+        dispatcher = OrchestratorConfig(**pins, test_command='', lint_command='', type_check_command='')
+        host = OrchestratorConfig(
+            project_root=repo, **pins,
+            test_command='echo __host_test__',
+            lint_command='echo __host_lint__',
+            type_check_command='echo __host_type__',
+        )
+        spec = spec_from_json(spec_to_json(build_merge_verify_spec(dispatcher, [], ('docs/x.md',))))
+        spy, commands = _recording_run_cmd()
+
+        with patch('orchestrator.verify._run_cmd', side_effect=spy):
+            result = await run_merge_verify_on_worktree(
+                repo, host, spec,
+                merge_sha=_git_out(repo, 'rev-parse', 'HEAD'),
+                run_scoped=run_scoped_verification,
+                run_unscoped=AsyncMock(return_value=PostMergePyrightResult()),
+            )
+
+        assert result.passed is False
+        assert result.category == 'merge_no_evidence'
+        assert not any('__host_' in cmd for cmd in commands), f"the host's own globals ran; ran: {commands}"
 
     async def test_spec_profile_overrides_host_config(self):
         """Fix (a): the SPEC's merge-gate profile wins over the (remote) host

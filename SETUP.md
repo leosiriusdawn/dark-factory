@@ -800,18 +800,20 @@ there.
 file by `orchestrator/src/orchestrator/verify_spec_shared.py::apply_spec_to_host_config`,
 the one apply path since task 6667. It sets only
 `merge_verify_workspace`, `merge_verify_breadth`, the three verify
-commands (when the spec carries a `global_verify_command` — see below),
-the module set (the task-4536 `_module_configs` overwrite), and
+commands (see below), the module set (the task-4536 `_module_configs`
+overwrite), the task-7465 keys `scope_cargo` and
+`git.merge_config_only_full_gate_globs`, the merge-role `verify_cache`
+mode (set only when the spec ships a cache view), and
 `verify_cold_preprovision_command`: a non-empty dispatcher value replaces
 this file's, an empty one leaves this file's in force. It also merges
 `verify_env` (see below). Every other verify-behaviour key comes from
-**this file** and is genuinely load-bearing: `project_root`, the `git.*`
-block, `verify_env`, and the full timeout/concurrency/admission/cgroup
+**this file** and is genuinely load-bearing: `project_root`, the rest of
+the `git.*` block, `verify_env`, and the full timeout/concurrency/admission/cgroup
 surface — `verify_command_timeout_secs`, `verify_cold_command_timeout_secs`,
 `merge_verify_cold_command_timeout_secs`, `verify_timeout_retries`,
 `concurrent_verify`, `max_concurrent_module_verifies`, the
-`verify_admission_*` and `verify_clock_stop_*` families, `cpu_governance`,
-and `scope_cargo`. A `verify_cold_preprovision_command` here is a fallback
+`verify_admission_*` and `verify_clock_stop_*` families, and
+`cpu_governance`. A `verify_cold_preprovision_command` here is a fallback
 only, honoured when the dispatcher ships `''` (an unconfigured or
 pre-6127 dispatcher). Scheduler, routing, budget, and escalation sections are the
 genuinely inert ones for this subcommand and can be left at whatever
@@ -826,9 +828,9 @@ here.**
   commands travel inside the `MergeVerifySpec` the workstation sends with
   every dispatch, reconstructed remotely by `run_merge_verify_on_worktree`.
 - A project with **zero** registered module configs is *not* a fallback
-  case: whenever the dispatcher has a global `test_command`/
-  `lint_command`/`type_check_command` set, `build_merge_verify_spec`
-  ships it as the spec's `global_verify_command` — the fix for the
+  case: `build_merge_verify_spec` ships the dispatcher's global
+  `test_command`/`lint_command`/`type_check_command` as the spec's
+  `global_verify_command` on every spec (task 7467) — the fix for the
   fidelity hole behind incident 966f23a6 (INV-1, task 2883) — and
   `run_merge_verify_on_worktree` applies it *over* the reconstructed
   remote config.
@@ -839,13 +841,10 @@ even drift loudly, it just silently does nothing: an operator who edits
 this file to change the remote gate observes no change, because the
 dispatch always wins.
 
-The one honest edge case: `global_verify_command` is sourced only when
-the dispatcher *has* a global command set. A project with neither module
-configs nor globals ships no commands in the spec at all — but such a
-project has no gate of its own on the workstation either, so commands set
-here would make the remote run a gate the workstation itself never runs.
-That's divergence from the workstation, not a legitimate fallback;
-"don't restate" holds regardless.
+A dispatcher with no global commands ships an empty set, which clears
+this file's, so the remote fails loud (`merge_no_evidence`) exactly where
+the workstation does. This file's commands apply only to a spec from a
+pre-7467 dispatcher during a rolling deploy, so "don't restate" holds.
 
 **`verify_env` behaves differently from the three commands above: the
 spec merges into it rather than replacing it, on either branch.** Since
