@@ -256,7 +256,7 @@ from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
 from orchestrator.queued_work_launch import launch_for
 from orchestrator.queued_work_settle import close_settle_alarms
-from orchestrator.queued_work_view import QueuedWorkView, queued_work_view
+from orchestrator.queued_work_view import queued_work_lookup
 from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (
@@ -15746,7 +15746,7 @@ class Harness:
         workflow = self._slot_workflow_registry().get(task_id)
         return workflow.claimant_run_id if workflow is not None else None
 
-    def _slot_workflow_phase(self, task_id: str) -> WorkflowState | None:
+    def slot_workflow_phase(self, task_id: str) -> WorkflowState | None:
         """The phase of *task_id*'s built workflow, or None while its slot has built none."""
         workflow = self._slot_workflow_registry().get(task_id)
         return workflow.state if workflow is not None else None
@@ -19724,21 +19724,16 @@ class Harness:
         — synchronous and side-effect-free, reading local disk via this
         harness's own git_ops/event_store, for a later MCP tool to project
         to the dashboard's wire schema. Each entry's ``queued_work`` facet is
-        read from one scheduler state snapshot, the attempt register and the
-        slot workflow's phase (:mod:`orchestrator.queued_work_view`).
+        read from one guarded read of the lock table's holder views, the
+        attempt register and the slot workflow's phase
+        (:func:`orchestrator.queued_work_view.queued_work_lookup`).
         """
-        state = self.scheduler.get_state_snapshot()
-
-        def queued_work(task_id: str) -> QueuedWorkView | None:
-            return queued_work_view(
-                task_id,
-                phase=self._slot_workflow_phase(task_id),
-                attempts=self.scheduler.attempts,
-                edges=self.scheduler.built_on_of(task_id),
-                holder_roles=state.holder_roles,
-                held_keys=state.held_by_task.get(task_id, ()),
-            )
-
+        queued_work = queued_work_lookup(
+            self.scheduler.lock_table,
+            attempts=self.scheduler.attempts,
+            built_on_of=self.scheduler.built_on_of,
+            phase_of=self.slot_workflow_phase,
+        )
         return build_task_runtime_snapshot(
             git_ops=self.git_ops, event_store=self.event_store, queued_work=queued_work,
         )

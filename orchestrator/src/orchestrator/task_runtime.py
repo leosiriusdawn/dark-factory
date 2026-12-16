@@ -63,6 +63,21 @@ QueuedWorkLookup = Callable[[str], QueuedWorkView | None]
 """A task's ``queued_work`` facet by its id as a string."""
 
 
+def _read_queued_work(queued_work: QueuedWorkLookup | None, task_id: int) -> QueuedWorkView | None:
+    """*task_id*'s facet, or None without a lookup or when the lookup failed for it.
+
+    The facet is advisory: one task's failed read leaves its facet None
+    rather than failing the whole snapshot.
+    """
+    if queued_work is None:
+        return None
+    try:
+        return queued_work(str(task_id))
+    except Exception:
+        logger.warning('task_runtime: queued_work facet unreadable for task %s', task_id, exc_info=True)
+        return None
+
+
 def _derive_phase(plan: dict) -> str:
     """Coarse phase from a ``plan.json`` dict's ``steps`` (Open-Q1: ship
     coarse, not event_store phase): no steps is PLAN, every step a dict with
@@ -219,7 +234,7 @@ def _read_task_entry(
         )
         loops = attempts = phase = started = None
         error = f'{type(exc).__name__}: {exc}'[:200]
-    facet = queued_work(str(task_id)) if queued_work is not None else None
+    facet = _read_queued_work(queued_work, task_id)
     return TaskRuntimeState(
         task_id=task_id,
         has_worktree=has_worktree,

@@ -17,9 +17,12 @@ from shared.task_runtime_state import BuiltOnAttempt
 from orchestrator.attempt_register import AttemptOrigin, AttemptRegister, AttemptState
 from orchestrator.lock_table import Edge
 from orchestrator.queued_work_view import (
+    LOCK_VIEW_READ_TRIES,
     BuiltOnView,
     merge_entry_waits,
+    queued_work_lookup,
     queued_work_view,
+    read_lock_views,
 )
 from orchestrator.workflow_types import WorkflowState
 
@@ -167,3 +170,73 @@ class TestWireContract:
             assert (wire.task_id, wire.attempt, wire.kind, wire.state) == (
                 built_on.task_id, built_on.attempt, built_on.kind, built_on.state.value,
             )
+
+
+class _LockTable:
+    """The lock table's two views; the first *broken* reads raise as a concurrent mutation does."""
+
+    def __init__(self, roles, held, *, broken: int = 0) -> None:
+        self.roles = roles
+        self.held = held
+        self.broken = broken
+        self.reads = 0
+
+    def snapshot_holder_roles(self):
+        self.reads += 1
+        if self.broken:
+            self.broken -= 1
+            raise RuntimeError('dictionary changed size during iteration')
+        return dict(self.roles)
+
+    def snapshot_held_by_task(self):
+        return dict(self.held)
+
+
+class TestReadLockViews:
+    def test_reads_both_views(self):
+        table = _LockTable({'a.py': (('N',), ('S',))}, {'N': ('a.py',), 'S': ('a.py',)})
+        views = read_lock_views(table)
+        assert views is not None
+        assert dict(views.holder_roles) == {'a.py': HolderRoles(writers=('N',), sealed=('S',))}
+        assert dict(views.held_by_task) == {'N': ('a.py',), 'S': ('a.py',)}
+
+    def test_a_read_broken_by_a_concurrent_mutation_is_retried(self):
+        table = _LockTable({'a.py': ((), ('S',))}, {'S': ('a.py',)}, broken=LOCK_VIEW_READ_TRIES - 1)
+        views = read_lock_views(table)
+        assert views is not None
+        assert table.reads == LOCK_VIEW_READ_TRIES
+        assert dict(views.held_by_task) == {'S': ('a.py',)}
+
+    def test_every_try_broken_is_none(self):
+        table = _LockTable({}, {}, broken=LOCK_VIEW_READ_TRIES)
+        assert read_lock_views(table) is None
+        assert table.reads == LOCK_VIEW_READ_TRIES
+
+
+class TestQueuedWorkLookup:
+    def test_answers_each_tasks_facet_from_one_lock_table_read(self):
+        scene = _Scene()
+        table = _LockTable({'a.py': (('N',), ('S',))}, {'N': ('a.py',), 'S': ('a.py',)})
+        lookup = queued_work_lookup(
+            table,
+            attempts=scene.register,
+            built_on_of=lambda task_id: scene.edges if task_id == 'N' else (),
+            phase_of=lambda task_id: WorkflowState.MERGE if task_id == 'N' else None,
+        )
+        assert lookup is not None
+        view = lookup('N')
+        assert view is not None
+        assert dict(view.sealed_holders) == {'a.py': ('S',)}
+        assert [b.task_id for b in view.merge_entry_wait] == ['S', 'P']
+        assert lookup('S') is None
+        assert table.reads == 1
+
+    def test_an_unreadable_lock_table_is_no_lookup(self):
+        scene = _Scene()
+        lookup = queued_work_lookup(
+            _LockTable({}, {}, broken=LOCK_VIEW_READ_TRIES),
+            attempts=scene.register,
+            built_on_of=lambda _task_id: scene.edges,
+            phase_of=lambda _task_id: None,
+        )
+        assert lookup is None

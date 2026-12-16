@@ -18,7 +18,6 @@ from pathlib import Path
 import pytest
 from _git_fixtures import seed_repo
 from _task_runtime_fixtures import make_task_artifacts
-from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.attempt_register import AttemptRegister
 from orchestrator.config import GitConfig
@@ -45,14 +44,17 @@ class TestHarnessDelegator:
         # Stub self: a bare SimpleNamespace duck-typing only the attributes
         # the delegator reads — no full Harness construction. The scheduler
         # holds nothing, so no entry has a queued_work facet.
+        lock_table = types.SimpleNamespace(
+            snapshot_holder_roles=dict, snapshot_held_by_task=dict,
+        )
         scheduler = types.SimpleNamespace(
-            get_state_snapshot=SchedulerStateSnapshot,
+            lock_table=lock_table,
             attempts=AttemptRegister(),
             built_on_of=lambda _task_id: (),
         )
         stub_self = types.SimpleNamespace(
             git_ops=git_ops, event_store=None, scheduler=scheduler,
-            _slot_workflow_phase=lambda _task_id: None,
+            slot_workflow_phase=lambda _task_id: None,
         )
 
         result = Harness.task_runtime_snapshot(stub_self)  # type: ignore[reportArgumentType]

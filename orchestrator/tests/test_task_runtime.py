@@ -477,3 +477,22 @@ class TestQueuedWorkFacet:
 
         assert (entry.task_id, entry.lane) == (7, '_lane-0')
         assert entry.queued_work is facets['7']
+
+    def test_a_failed_lookup_leaves_that_tasks_facet_none(self, git_repo: Path):
+        git_ops = GitOps(GitConfig(), git_repo)
+        make_task_artifacts(git_ops.worktree_base, '42', '42')
+        make_task_artifacts(git_ops.worktree_base, '43', '43')
+        facet = _facet('41')
+
+        def lookup(task_id: str) -> QueuedWorkView | None:
+            if task_id == '42':
+                raise RuntimeError('dictionary changed size during iteration')
+            return facet
+
+        by_task = {
+            r.task_id: r for r in build_task_runtime_snapshot(git_ops=git_ops, queued_work=lookup)
+        }
+
+        assert by_task[42].queued_work is None
+        assert by_task[42].error is None
+        assert by_task[43].queued_work is facet
