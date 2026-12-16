@@ -9,6 +9,7 @@ public seed helpers the other shadow-report tests use. A module rather than
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 
@@ -149,7 +150,7 @@ def _leg_one(project: SeededProject, candidate: str, task: str, *, terminal_kind
 
 def _chain(
     project: SeededProject, candidate: str, task: str, *, leg_two_cost: float,
-    leg_two_metrics: dict[str, Any] | None = None,
+    leg_two_metrics: Mapping[str, Any] | None = None,
 ) -> None:
     leg_one = _leg_one(project, candidate, task, terminal_kind='planned')
     seed_scored_cell(
