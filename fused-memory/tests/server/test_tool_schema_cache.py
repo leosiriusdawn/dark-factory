@@ -1,8 +1,8 @@
 """SchemaCachingFastMCP: a tool's schema is derived once, yet every server keeps its own tool.
 
-fused_memory.server.tool_schema_cache.SchemaCachingFastMCP reuses the Tool that
+fused_memory.server.tool_schema_cache.SchemaCachingFastMCP reuses the schema
 fastmcp derived for a tool definition on every later registration of that
-definition. These tests drive it only through public FastMCP API (the
+definition, and builds a fresh Tool for each registration. These tests drive it only through public FastMCP API (the
 ``@server.tool()`` decorator, ``list_tools`` and ``call_tool``) and hold it to
 two promises: every server dispatches to its OWN function, and lists exactly
 the schema a plain ``mcp.server.fastmcp.FastMCP`` would list for it.

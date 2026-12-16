@@ -8,10 +8,20 @@ server it builds, so that cost was paid again per server.
 The KEY is ``inspect.unwrap(fn).__code__``: every tools.py tool is wrapped by
 ``mcp_tool_errors()``, whose wrapper code object all of them share, so only the
 unwrapped code tells two definitions apart. A cached derivation is reused only
-while a snapshot of every other input the derivation reads compares equal (the
-docstring, the defaults, the annotations, the wrapper chain and the decorator's
-``name``, ``description`` and ``structured_output``). A mismatch derives afresh
-and replaces the entry.
+while a snapshot of its other inputs compares equal: the docstring, the defaults
+(each paired with its type), the annotations as written, the wrapper chain's
+code objects and the decorator's ``name``, ``description`` and
+``structured_output``. A mismatch derives afresh and replaces the entry.
+
+What the snapshot does NOT track:
+
+- The defining module's globals are matched by IDENTITY, not by content: a
+  tuple comparison short-circuits on identity, so a module's globals always
+  equal themselves. Under ``from __future__ import annotations``, which tools.py
+  uses, an annotation is a string resolved against those globals. So a test
+  that rebinds a module-level name an annotation resolves to sees the FIRST
+  derivation's schema, where plain fastmcp would resolve the new binding.
+- A ``__signature__`` set on any layer, which ``inspect.signature`` honours.
 
 The COPY RULE: each registration gets a new ``Tool`` carrying its own ``fn``, a
 deep copy of ``parameters`` and a ``FuncMetadata`` shell with a deep copy of
@@ -74,7 +84,9 @@ def _snapshot(
     description: str | None,
     structured_output: bool | None,
 ) -> tuple[Any, ...]:
-    """Every input of the derivation besides the key, in a form compared by ``==``.
+    """The derivation's tracked inputs besides the key, in a form compared by ``==``.
+
+    The module docstring names the inputs this does not track.
 
     Raises AttributeError when a layer of *fn* is not a plain function (no
     ``__code__``), and NameError where reading annotations evaluates them.
@@ -93,7 +105,7 @@ def _snapshot(
         _typed(unwrapped.__defaults__),
         None if kwdefaults is None else {key: (type(v), v) for key, v in kwdefaults.items()},
         dict(unwrapped.__annotations__),
-        # A module's globals dict is compared by identity first, so this stays cheap.
+        # Matched by identity, not content: a rebound global goes unseen (module docstring).
         unwrapped.__globals__,
         name,
         description,
