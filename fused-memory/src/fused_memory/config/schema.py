@@ -19,6 +19,7 @@ from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPAT
 from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
 from fused_memory.config.embedder_scope import EmbedderScopeConfig
+from fused_memory.config.holders import HoldersConfig
 from fused_memory.config.overlay import (
     OVERLAY_ENV_VAR,
     PROVENANCE_FIELD,
@@ -4602,6 +4603,9 @@ class FusedMemoryConfig(BaseSettings):
     taskmaster: TaskmasterConfig | None = Field(default=None)
     task_metadata: TaskMetadataConfig = Field(default_factory=TaskMetadataConfig)
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
+    # Restart-only: not in config/reload.py RELOADABLE_FIELDS, though the interceptor
+    # reads it per call (docs/task-authoring.md §3.4).
+    holders: HoldersConfig = Field(default_factory=HoldersConfig)
     memory_metadata: MemoryMetadataConfig = Field(default_factory=MemoryMetadataConfig)
     task_status: TaskStatusConfig = Field(default_factory=TaskStatusConfig)
     cancel_reason: CancelReasonConfig = Field(default_factory=CancelReasonConfig)

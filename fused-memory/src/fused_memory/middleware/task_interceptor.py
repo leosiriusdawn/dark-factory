@@ -136,12 +136,12 @@ from fused_memory.middleware.done_provenance import (
     validate_done_provenance,
 )
 from fused_memory.middleware.followup_hold import (
-    HOLDER_GATE_KEYS,
+    FOLLOWUP_MARKERS,
     HOLDER_MINT_SOURCE,
     FollowupHolders,
     HoldEmit,
     HolderEdgeStripRefusedError,
-    HolderProtection,
+    HolderVerdict,
     PromotionDeferredError,
     PromotionStage,
     backfill,
@@ -150,14 +150,16 @@ from fused_memory.middleware.followup_hold import (
     external_dependencies_to_promote,
     hold_birth,
     hold_scope,
+    holder_gate_keys,
+    holder_status_verdict,
+    holder_update_verdict,
     is_holder,
     judge_update,
     promote,
     promote_after_update,
     promote_dependencies_of,
-    protected_status,
-    protected_update,
     protection_refusal,
+    registered_markers,
     release_held,
     releases_holder,
     remove_holder_edge,
@@ -194,6 +196,7 @@ from fused_memory.middleware.operational_routing_guard import (
     inject_operational_routing,
     pure_gate_routing_notice,
 )
+from fused_memory.middleware.path_hold import path_hold_kwargs
 from fused_memory.middleware.path_scope_guard import (
     PathGuardVerdict,
     all_files_foreign_owner,
@@ -1598,9 +1601,12 @@ class TaskInterceptor:
         passed only by ``commit_planning``. ``deferral_gate`` decides them:
         its row-independent checks run once here, before the write lock.
 
-        ``release_holder`` lets a follow-up holder leave ``pending`` for a settled status
-        (:func:`fused_memory.middleware.followup_hold.protected_status`); it is ignored on any
-        other task.
+        ``release_holder`` lets a registered holder leave ``pending`` for a settled status
+        (:func:`fused_memory.middleware.followup_hold.holder_status_verdict`); it is ignored on any
+        other task. It applies to every registered holder: without it the follow-up holder is
+        refused ``followup_holder_protected`` and any other holder ``holder_protected``. Only the
+        follow-up holder's release promotes held follow-ups; another holder's dependents are
+        released by the satisfied edge alone, so only its ``done`` or ``cancelled`` releases them.
 
         Every cancel of a top-level id runs the cancel-children gate
         (middleware/cancel_children_gate.py) under its per-parent lock;
@@ -2111,9 +2117,11 @@ class TaskInterceptor:
                     result=unchanged if unchanged is not None else {'success': True, 'no_op': True, 'task_id': task_id},
                 )
 
-            if (protection := protected_status(before, status, release_holder=release_holder)) is not None:
+            if (verdict := holder_status_verdict(
+                before, status, release_holder=release_holder, markers=self._holder_markers(),
+            )) is not None:
                 return await self._refuse_holder_write(
-                    tm, project_root, holder_id=task_id, protection=protection, attempted_status=status,
+                    tm, project_root, holder_id=task_id, verdict=verdict, attempted_status=status,
                 )
 
             # 2a-pre. Bulk-reset circuit-breaker (task 918, refined task 1016):
@@ -2822,6 +2830,33 @@ class TaskInterceptor:
                     await promote(
                         tm, root, held_id, by=PromotionCause.DEPENDENT, ref=dependent, emit=self.hold_emit(root),
                     )
+
+    def _holder_markers(self) -> frozenset[str]:
+        """The holder markers in force, read per call: the follow-up marker and config ``holders.markers``."""
+        if self._config is None:
+            return FOLLOWUP_MARKERS
+        return registered_markers(self._config.holders.markers)
+
+    async def _apply_path_hold(
+        self,
+        tm: TaskBackendProtocol,
+        project_root: str,
+        project_id: str,
+        kwargs: Mapping[str, Any],
+        metadata: object,
+    ) -> dict[str, Any]:
+        """A birth's ``add_task`` arguments under its project's path hold, if one is configured.
+
+        Called under the write lock, after the parent edge and before the follow-up hold, so a
+        :class:`~fused_memory.middleware.path_hold.PathHoldUnavailableError` fails the filing
+        before the follow-up holder can be minted (docs/task-authoring.md §3.4).
+        """
+        rule = None if self._config is None else self._config.holders.path_holds.get(project_id)
+        if rule is None:
+            return dict(kwargs)
+        return await path_hold_kwargs(
+            tm, project_root, project_id, rule, kwargs, metadata, markers=self._holder_markers(),
+        )
 
     def hold_emit(self, project_root: str) -> HoldEmit:
         """Journal a hold or promotion event for *project_root*; the emitter every ``followup_hold`` call takes."""
@@ -4995,8 +5030,11 @@ class TaskInterceptor:
         async with self._write_lock(project_id):
             try:
                 parent_kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, normalized_metadata)
+                path_kwargs = await self._apply_path_hold(
+                    tm, project_root, project_id, parent_kwargs, normalized_metadata,
+                )
                 held_kwargs, held_metadata, birth_holder = await hold_birth(
-                    tm, project_root, self._followup_holders, parent_kwargs, normalized_metadata,
+                    tm, project_root, self._followup_holders, path_kwargs, normalized_metadata,
                 )
                 add_result = await tm.add_task(
                     project_root=project_root,
@@ -5690,6 +5728,7 @@ class TaskInterceptor:
 
         async with self._write_lock(project_id):
             kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, metadata)
+            kwargs = await self._apply_path_hold(tm, project_root, project_id, kwargs, metadata)
             kwargs, metadata, birth_holder = await hold_birth(
                 tm, project_root, self._followup_holders, kwargs, metadata,
             )
@@ -6751,7 +6790,10 @@ class TaskInterceptor:
                 agent_id=agent_id,
             ):
                 return rejection.to_error_dict()
-            guarded = await _guarded_metadata_write(tm, task_id, project_root, kwargs, before)
+            guarded = await _guarded_metadata_write(
+                tm, task_id, project_root, kwargs, before,
+                guarded_keys=_guarded_metadata_keys(self._holder_markers()),
+            )
             if guarded is not None:
                 if err := _declared_scope_refusal(task_id, guarded):
                     return err
@@ -6763,7 +6805,7 @@ class TaskInterceptor:
                 promotion = await judge_update(
                     tm, project_root, task_id, before,
                     metadata=kwargs.get('metadata'), dependencies=kwargs.get('dependencies'),
-                    agent_id=agent_id, emit=self.hold_emit(project_root),
+                    agent_id=agent_id, emit=self.hold_emit(project_root), markers=self._holder_markers(),
                 )
             except (HolderEdgeStripRefusedError, PromotionDeferredError) as e:
                 return e.to_error_dict()
@@ -6908,12 +6950,14 @@ class TaskInterceptor:
         project_root: str,
         guarded: '_GuardedMetadataWrite',
     ) -> dict[str, Any] | None:
-        """The refusal for an update that would ungate the follow-up holder; called under the write lock."""
-        protection = protected_update(guarded.stored, guarded.payload, replace=guarded.replace)
-        if protection is None:
+        """The refusal for an update that would ungate a registered holder; called under the write lock."""
+        verdict = holder_update_verdict(
+            guarded.stored, guarded.payload, replace=guarded.replace, markers=self._holder_markers(),
+        )
+        if verdict is None:
             return None
         return await self._refuse_holder_write(
-            tm, project_root, holder_id=task_id, protection=protection, attempted_status=None,
+            tm, project_root, holder_id=task_id, verdict=verdict, attempted_status=None,
         )
 
     async def _refuse_holder_write(
@@ -6922,14 +6966,12 @@ class TaskInterceptor:
         project_root: str,
         *,
         holder_id: str,
-        protection: HolderProtection,
+        verdict: HolderVerdict,
         attempted_status: str | None,
     ) -> dict[str, Any]:
-        """Journal a refused write on the follow-up holder and return its wire dict."""
-        error = await protection_refusal(tm, project_root, holder_id, protection, attempted_status)
-        await self._journal(self._make_event(
-            EventType.followup_holder_protected, project_root, error.event_payload(),
-        ))
+        """Journal a refused write on a registered holder, as *verdict*'s kind, and return its wire dict."""
+        error = await protection_refusal(tm, project_root, holder_id, verdict, attempted_status)
+        await self._journal(self._make_event(error.EVENT, project_root, error.event_payload()))
         return error.to_error_dict()
 
     async def _with_bounded_audit_trail(
@@ -7771,7 +7813,9 @@ async def _repair_done_provenance_same_status(
     }
 
 
-_GUARDED_METADATA_KEYS = frozenset({DECLARED_SCOPE_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY, *HOLDER_GATE_KEYS})
+def _guarded_metadata_keys(markers: frozenset[str]) -> frozenset[str]:
+    """The metadata keys some ``update_task`` guard judges, under the holder *markers* in force."""
+    return frozenset({DECLARED_SCOPE_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY, *holder_gate_keys(markers)})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7789,18 +7833,20 @@ async def _guarded_metadata_write(
     project_root: str,
     kwargs: Mapping[str, Any],
     before: dict[str, Any] | None,
+    *,
+    guarded_keys: frozenset[str],
 ) -> _GuardedMetadataWrite | None:
     """The write every metadata guard of ``update_task`` judges; None when none of them could refuse it.
 
-    Called under the write lock. The stored row is read once, only when the payload names a
-    guarded key or replaces the whole blob, and a row read earlier in the call is reused.
+    Called under the write lock. The stored row is read once, only when the payload names one of
+    *guarded_keys* or replaces the whole blob, and a row read earlier in the call is reused.
     """
     raw = kwargs.get('metadata')
     payload = None if raw is None else coerce_task_metadata(raw)
     if payload is None:
         return None
     replace = kwargs.get('metadata_mode') == 'replace'
-    if not replace and _GUARDED_METADATA_KEYS.isdisjoint(payload):
+    if not replace and guarded_keys.isdisjoint(payload):
         return None
     row = before if before is not None else await tm.get_task(task_id, project_root, kwargs.get('tag'))
     return _GuardedMetadataWrite(payload=payload, replace=replace, stored=row.get('metadata'))
