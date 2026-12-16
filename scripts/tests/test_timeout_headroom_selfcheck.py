@@ -722,6 +722,24 @@ def test_a_breaching_leg_whose_prefix_spans_directories_is_filed(tmp_path: Path)
     assert finding.record()['evidence']['prefix'] == 'tests/scripts'
 
 
+@pytest.mark.parametrize(('runner', 'named'), [('laptop', True), (None, False)], ids=['remote', 'local'])
+def test_a_leg_breach_escalation_names_the_runner_of_its_worst_green_run(
+    tmp_path: Path, runner: str | None, named: bool
+) -> None:
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
+    _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts', runner=runner)
+    escalations = _minting(tmp_path)
+    legs = selfcheck.LegFacts(budgets={'tests/scripts': 100}, ceilings={'tests/scripts': _SWEEP})
+
+    result = _selfcheck_run(root, escalations, legs=legs)
+
+    assert result.ok, result.failure
+    (args,) = [args for tool, args in escalations.calls if tool == 'escalate_info']
+    (entry,) = args['evidence']
+    assert ('on runner laptop' in entry['observation']) is named
+    assert entry['observation'].endswith(': pytest tests/scripts')
+
+
 def test_the_dry_run_report_names_the_ceiling_each_leg_holds(tmp_path: Path) -> None:
     root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
     _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts')

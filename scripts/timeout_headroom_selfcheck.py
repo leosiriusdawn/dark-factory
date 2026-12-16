@@ -872,7 +872,9 @@ def _body(finding: Finding) -> _Body:
         ),
         observation=(
             f'green test command took {green.seconds:.2f}s in task {green.task_id} attempt '
-            f'{green.attempt} (role {green.role}): {green.cmd}'
+            f'{green.attempt} (role {green.role})'
+            + ('' if green.runner is None else f' on runner {green.runner}')
+            + f': {green.cmd}'
         ),
         ref=green.summary_path,
     )
