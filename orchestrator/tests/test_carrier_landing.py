@@ -12,6 +12,10 @@ sweep then leaves a closed carrier alone.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import gc
+import logging
+import warnings
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -37,7 +41,12 @@ from _scene_git import commit, git, gitops_task_branch
 from escalation.queue import EscalationQueue
 
 from orchestrator.carrier_landing import CarrierLandingCloser, CarrierSettled
-from orchestrator.config import DeliveredChecksConfig, OrchestratorConfig, apply_reload
+from orchestrator.config import (
+    DeliveredChecksConfig,
+    OrchestratorConfig,
+    RecoveryEmissionConfig,
+    apply_reload,
+)
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
 from orchestrator.merge_lane import (
@@ -47,6 +56,10 @@ from orchestrator.merge_lane import (
     MergeRequest,
     UnawaitedLanding,
     UnawaitedLandingKind,
+)
+from orchestrator.merge_lane.landing_evidence import (
+    LANDING_GIT_ERROR_STORM_CATEGORY,
+    LANDING_GIT_ERROR_STORM_SENTINEL,
 )
 from orchestrator.scheduler import StaleEvidenceRejection
 
@@ -122,8 +135,9 @@ class _Closing:
         *,
         project_root: Path | None = None,
         delivered_checks: DeliveredChecksConfig | None = None,
+        recovery_emission: RecoveryEmissionConfig | None = None,
     ) -> CarrierLandingCloser:
-        """The closer over *git_ops*; its delivered-checks gate is armed by the two keywords."""
+        """The closer over *git_ops*; its delivered-checks gate is armed by the first two keywords."""
         return CarrierLandingCloser(
             tasks=self.sched,
             git_ops=git_ops,
@@ -133,6 +147,7 @@ class _Closing:
             consume_landed_row=self.consumed.append,
             project_root=project_root,
             delivered_checks=delivered_checks,
+            recovery_emission=recovery_emission,
         )
 
     async def park(self, tid: str, metadata: dict[str, Any] | None = None) -> None:
@@ -141,10 +156,14 @@ class _Closing:
         await self.sched.park(tid)
 
     def unattributed(self, tid: str) -> list[str]:
-        return [
-            esc.category for esc in self.queue.get_by_task(tid, status='pending')
-            if esc.category == 'provenance_unattributed'
-        ]
+        return [esc.detail for esc in self._pending(tid, 'provenance_unattributed')]
+
+    def unclosed(self, tid: str) -> list[tuple[int, str]]:
+        """``(level, severity)`` of each pending record saying the closer left *tid* as it was."""
+        return [(esc.level, esc.severity) for esc in self._pending(tid, 'merge_deferred_abandoned')]
+
+    def _pending(self, tid: str, category: str) -> list[Any]:
+        return [esc for esc in self.queue.get_by_task(tid, status='pending') if esc.category == category]
 
 
 @pytest.fixture
@@ -251,6 +270,7 @@ class TestGates:
         assert result is CarrierSettled.STATUS_UNREADABLE
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
         assert closing.consumed == []
+        assert closing.unclosed(TASK_ID) == [(1, 'info')]
 
 
 class TestAlreadyOnMain:
@@ -265,13 +285,15 @@ class TestAlreadyOnMain:
 
         assert result is CarrierSettled.MARKED_DONE
         provenance = closing.sched.provenance[TASK_ID]
-        assert provenance['kind'] == 'found_on_main'
-        assert await git_ops.is_ancestor(provenance['commit'], 'main')
+        # The branch's replay was fast-forwarded onto main, so main's tip is the
+        # patch-id twin of the branch tip, and the branch tip is not on main.
+        assert (provenance['kind'], provenance['commit']) == ('found_on_main', sc.main_sha)
         assert not await git_ops.is_ancestor(sc.branch_tip_sha, 'main')
         assert provenance.get('note')
         assert closing.consumed == [TASK_ID]
+        assert closing.unclosed(TASK_ID) == []
 
-    async def test_an_unattributable_landing_escalates_and_stays_parked(
+    async def test_a_landing_the_detector_refutes_stays_parked_with_an_info_record(
         self, closing: _Closing,
     ) -> None:
         sc = landing_scene(closing.tmp_path / 'repo', UNLANDED_BRANCH_SCENE)
@@ -279,10 +301,34 @@ class TestAlreadyOnMain:
 
         result = await closing.closer(_scene_git_ops(sc)).settle(already_on_main())
 
-        assert result is CarrierSettled.UNATTRIBUTED
+        assert result is CarrierSettled.LANDING_REFUTED
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
-        assert closing.unattributed(TASK_ID) == ['provenance_unattributed']
+        assert closing.unattributed(TASK_ID) == []
+        assert closing.unclosed(TASK_ID) == [(1, 'info')]
         assert closing.consumed == []
+
+    async def test_unreadable_landing_evidence_is_a_detector_fault_not_an_unattributed_landing(
+        self, closing: _Closing,
+    ) -> None:
+        # A ref deleted after the lane answered already_merged: the detector
+        # cannot look, so its verdict is git_error and it claims nothing.
+        sc = landing_scene(closing.tmp_path / 'repo', REBASED_LANDING_SCENE)
+        await closing.park(TASK_ID, sc.metadata)
+        closer = closing.closer(
+            _scene_git_ops(sc),
+            recovery_emission=RecoveryEmissionConfig(landing_git_error_rate_per_hour=1),
+        )
+
+        results = [await closer.settle(already_on_main(branch='task/deleted')) for _ in range(2)]
+
+        assert results == [CarrierSettled.EVIDENCE_UNREADABLE] * 2
+        assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
+        assert closing.unattributed(TASK_ID) == []
+        assert closing.unclosed(TASK_ID) == [(1, 'info')]
+        # Two git_errors against a rate of one trip the detector's storm escape
+        # in the closer's own queue, whatever the process-wide tally held before.
+        storms = closing.queue.get_by_task(LANDING_GIT_ERROR_STORM_SENTINEL, status='pending')
+        assert [esc.category for esc in storms] == [LANDING_GIT_ERROR_STORM_CATEGORY]
 
     async def test_armed_delivered_checks_absent_from_main_withhold_the_done_write(
         self, closing: _Closing,
@@ -298,6 +344,7 @@ class TestAlreadyOnMain:
 
         assert result is CarrierSettled.CHECKS_WITHHELD
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
+        assert closing.unclosed(TASK_ID) == [(1, 'info')]
 
     @pytest.mark.defect('review:13019:f237ce4da030')
     async def test_a_reload_that_disarms_delivered_checks_reaches_a_running_closer(
@@ -358,6 +405,7 @@ class TestRefusedWrites:
         assert closing.conflicts.rejections == [(refusal, GATE_SOURCE)]
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
         assert closing.consumed == []
+        assert closing.unclosed(TASK_ID) == []
 
     async def test_any_other_refusal_leaves_the_row_as_it_was(self, closing: _Closing) -> None:
         sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
@@ -371,6 +419,19 @@ class TestRefusedWrites:
         assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
         assert closing.conflicts.rejections == []
         assert closing.consumed == []
+        assert closing.unclosed(TASK_ID) == [(1, 'info')]
+
+    async def test_a_second_unclosed_outcome_files_no_second_record(self, closing: _Closing) -> None:
+        sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
+        assert sc.landed_sha is not None
+        await closing.park(TASK_ID, sc.metadata)
+        closing.sched.refusal = RuntimeError('store refused the done write')
+        closer = closing.closer(_scene_git_ops(sc))
+
+        for _ in range(2):
+            await closer.settle(landed(sc.landed_sha))
+
+        assert closing.unclosed(TASK_ID) == [(1, 'info')]
 
 
 async def test_a_noted_landing_schedules_one_settle_labelled_with_the_task(
@@ -386,6 +447,28 @@ async def test_a_noted_landing_schedules_one_settle_labelled_with_the_task(
     assert TASK_ID in label
     assert await closing.schedule.run_all() == [(label, CarrierSettled.MARKED_DONE)]
     assert closing.sched.provenance[TASK_ID]['kind'] == 'merged'
+
+
+async def test_a_landing_that_cannot_be_scheduled_is_logged_and_never_raises(
+    closing: _Closing, caplog: pytest.LogCaptureFixture,
+) -> None:
+    sc = landing_scene(closing.tmp_path / 'repo', MERGED_LANDING_SCENE)
+    assert sc.landed_sha is not None
+    await closing.park(TASK_ID, sc.metadata)
+
+    def refuse(coro: Coroutine[Any, Any, CarrierSettled], *, label: str) -> None:
+        raise RuntimeError(f'the loop is closing; {label} not scheduled')
+
+    closer = dataclasses.replace(closing.closer(_scene_git_ops(sc)), schedule=refuse)
+    with warnings.catch_warnings(record=True) as caught, caplog.at_level(logging.WARNING):
+        warnings.simplefilter('always')
+        closer.note_unawaited_landing(landed(sc.landed_sha))
+        gc.collect()
+
+    assert 'could not schedule settling' in caplog.text
+    # The unscheduled settle is closed, not left to be collected unawaited.
+    assert [w for w in caught if 'never awaited' in str(w.message)] == []
+    assert closing.sched.statuses[TASK_ID] == ['merge-deferred']
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +567,11 @@ class TestThroughTheLane:
 
         assert outcome.status == 'already_merged', outcome
         assert lane.closing.sched.statuses['k6'] == ['merge-deferred']
-        assert lane.closing.unattributed('k6') == ['provenance_unattributed']
+        [detail] = lane.closing.unattributed('k6')
+        # The record states what became of the carrier: held, not re-dispatched.
+        assert 'It stays merge-deferred' in detail
+        assert 'no agent is dispatched for it' in detail
+        assert 'DISPATCHED TO AN AGENT' not in detail
 
     async def test_a_cherry_picked_landing_marks_the_carrier_found_on_main(
         self, lane: _Lane,
@@ -493,14 +580,14 @@ class TestThroughTheLane:
         tip = git(lane.repo, 'rev-parse', 'task/k3')
         lane.advance_main()
         git(lane.repo, 'cherry-pick', tip)
+        picked = git(lane.repo, 'rev-parse', 'main')
 
         outcome = await lane.settle(req)
 
         assert outcome.status == 'already_merged', outcome
         assert lane.closing.sched.statuses['k3'] == ['merge-deferred', 'done']
         provenance = lane.closing.sched.provenance['k3']
-        assert provenance['kind'] == 'found_on_main'
-        assert await lane.git_ops.is_ancestor(provenance['commit'], 'main')
+        assert (provenance['kind'], provenance['commit']) == ('found_on_main', picked)
 
     async def test_a_member_a_workflow_awaits_and_holds_stays_parked(self, lane: _Lane) -> None:
         req = await lane.parked_carrier('k4', awaited_by_workflow=True)

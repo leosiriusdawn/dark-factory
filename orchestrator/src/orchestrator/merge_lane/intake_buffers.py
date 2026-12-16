@@ -287,7 +287,8 @@ def _unawaited_landing(request: MergeRequest, fut: asyncio.Future[Any]) -> Unawa
 
     None for a train (its member callbacks own each member's done-write), for a
     request a workflow awaits (the workflow owns its outcome), for a cancelled
-    or raised future, and for any outcome but a landing.
+    or raised future, and for any outcome but a landing. A ``done`` with no
+    merge commit is logged, since its carrier is then never reported landed.
     """
     if isinstance(request, GroupMergeRequest) or request.awaited_by_workflow:
         return None
@@ -295,7 +296,14 @@ def _unawaited_landing(request: MergeRequest, fut: asyncio.Future[Any]) -> Unawa
         return None
     outcome: MergeOutcome = fut.result()
     kind = _UNAWAITED_LANDING_KINDS.get(outcome.status)
-    if kind is None or (kind is UnawaitedLandingKind.LANDED and not outcome.merge_sha):
+    if kind is None:
+        return None
+    if kind is UnawaitedLandingKind.LANDED and not outcome.merge_sha:
+        logger.warning(
+            'Task %s: request %s settled done with no merge commit, so the '
+            'unawaited-landing sink is not told; its task is left as it was',
+            request.task_id, request.request_id,
+        )
         return None
     return UnawaitedLanding(
         task_id=request.task_id,

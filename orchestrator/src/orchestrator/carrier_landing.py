@@ -24,14 +24,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from escalation.models import Escalation
 from shared.task_statuses import TaskStatus
 
 from orchestrator.delivered_checks import gate_mark_done_on_delivered_checks
-from orchestrator.merge_lane import UnawaitedLanding
+from orchestrator.merge_deferred_recovery import MERGE_DEFERRED_ABANDONED_CATEGORY
+from orchestrator.merge_lane import UnawaitedLanding, UnawaitedLandingKind
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
+    LandingReason,
+    LandingVerdict,
     branch_work_landed,
-    file_unattributed_landing_escalation,
     found_on_main_note,
 )
 from orchestrator.recovered_merge_owner import ScheduleCoro
@@ -40,15 +43,19 @@ from orchestrator.scheduler import StaleEvidenceRejection
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
-    from orchestrator.config import DeliveredChecksConfig
+    from orchestrator.config import DeliveredChecksConfig, RecoveryEmissionConfig
     from orchestrator.git_ops import GitOps
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['AGENT_ROLE', 'GATE_SOURCE', 'CarrierLandingCloser', 'CarrierSettled', 'CarrierTasks']
+__all__ = [
+    'AGENT_ROLE', 'GATE_SOURCE', 'UNATTRIBUTED_CATEGORY', 'UNCLOSED_REASONS',
+    'CarrierLandingCloser', 'CarrierSettled', 'CarrierTasks',
+]
 
 AGENT_ROLE = 'harness-carrier-landing'
 GATE_SOURCE = 'carrier-landing'
+UNATTRIBUTED_CATEGORY = 'provenance_unattributed'
 
 
 class CarrierSettled(enum.StrEnum):
@@ -59,6 +66,11 @@ class CarrierSettled(enum.StrEnum):
     WORKFLOW_HELD = 'workflow_held'
     STATUS_UNREADABLE = 'status_unreadable'
     UNATTRIBUTED = 'unattributed'
+    """The branch's work is on main by patch-id, but nothing attributes it to the task (``no_attribution``)."""
+    EVIDENCE_UNREADABLE = 'evidence_unreadable'
+    """git could not answer the landing-evidence question (``git_error``); this says nothing about the task."""
+    LANDING_REFUTED = 'landing_refuted'
+    """The lane answered already_merged, but the patch-id detector found none of the branch's work on main."""
     CHECKS_WITHHELD = 'checks_withheld'
     STALE_EVIDENCE = 'stale_evidence'
     WRITE_REFUSED = 'write_refused'
@@ -95,7 +107,11 @@ class CarrierLandingCloser:
       ``kind='found_on_main'``. An unattributable one files a
       ``provenance_unattributed`` escalation, and the task stays parked.
 
-    After a done-write the task's landed-outbox row is consumed. The
+    After a done-write the task's landed-outbox row is consumed. Any other
+    outcome on a task the closer could not rule out as parked
+    (:data:`UNCLOSED_REASONS`) files one ``info`` L1, so a landed carrier the
+    closer left ``merge-deferred`` is not silent. An info record never pins,
+    so the abandoned-member sweep can still recover an unheld carrier. The
     delivered-checks gate is armed while *delivered_checks* is given,
     *project_root* is given and ``delivered_checks.enabled`` is true, the
     rule ``merge_lane/worker.py::reconcile_landed_row`` uses. Both
@@ -111,12 +127,16 @@ class CarrierLandingCloser:
     consume_landed_row: Callable[[str], None] = MergeProvenance.consume
     project_root: str | Path | None = None
     delivered_checks: DeliveredChecksConfig | None = None
+    recovery_emission: RecoveryEmissionConfig | None = None
+    """The live sub-model whose git_error storm thresholds the landing detector reads."""
 
     def note_unawaited_landing(self, landing: UnawaitedLanding) -> None:
         """Schedule :meth:`settle` for *landing*. Called from a done-callback, so it never raises."""
+        settling = self.settle(landing)
         try:
-            self.schedule(self.settle(landing), label=f'carrier-landing task {landing.task_id}')
+            self.schedule(settling, label=f'carrier-landing task {landing.task_id}')
         except Exception:
+            settling.close()
             logger.warning(
                 'Task %s: could not schedule settling the landing of merge request %s',
                 landing.task_id, landing.request_id, exc_info=True,
@@ -135,9 +155,11 @@ class CarrierLandingCloser:
                 'the task row is as it was', tid, landing.kind.value, landing.request_id,
                 exc_info=True,
             )
-            return CarrierSettled.WRITE_REFUSED
+            settled = CarrierSettled.WRITE_REFUSED
         if settled is CarrierSettled.MARKED_DONE:
             self._consume(tid)
+        elif settled in UNCLOSED_REASONS:
+            self._file_unclosed(landing, settled)
         level = logging.INFO if settled in _QUIET else logging.WARNING
         logger.log(
             level, 'Task %s: %s landing of merge request %s settled: %s',
@@ -154,9 +176,9 @@ class CarrierLandingCloser:
             return CarrierSettled.NOT_PARKED
         if self.tasks.is_actively_held(tid):
             return CarrierSettled.WORKFLOW_HELD
-        # merge_sha is set exactly when the kind is LANDED (UnawaitedLanding.__post_init__).
-        if landing.merge_sha is None:
+        if landing.kind is UnawaitedLandingKind.ALREADY_ON_MAIN:
             return await self._found_on_main(landing)
+        assert landing.merge_sha is not None
         await self.tasks.mark_done(
             tid, kind='merged', sha=landing.merge_sha,
             note=f'carrier landing: merge request {landing.request_id} landed '
@@ -173,12 +195,11 @@ class CarrierLandingCloser:
             branch_tip_sha=await self.git_ops.resolve_branch_sha(landing.branch),
             metadata=metadata,
             pattern_template=self.git_ops.config.commit_citation_pattern,
+            escalation_queue=self.escalations,
+            recovery_emission=self.recovery_emission,
         )
         if not verdict.accepted or verdict.evidence_sha is None:
-            file_unattributed_landing_escalation(
-                self.escalations, tid, landing.branch, verdict, agent_role=AGENT_ROLE,
-            )
-            return CarrierSettled.UNATTRIBUTED
+            return self._rejected(landing, verdict)
         if await self._checks_withheld(tid, task, metadata):
             return CarrierSettled.CHECKS_WITHHELD
         await self.tasks.mark_done(
@@ -215,6 +236,76 @@ class CarrierLandingCloser:
         )
         return block is not None
 
+    def _rejected(self, landing: UnawaitedLanding, verdict: LandingVerdict) -> CarrierSettled:
+        """What a rejected landing-evidence *verdict* settles as; only ``no_attribution`` files a provenance record."""
+        if verdict.reason == LandingReason.git_error:
+            return CarrierSettled.EVIDENCE_UNREADABLE
+        if verdict.reason != LandingReason.no_attribution:
+            return CarrierSettled.LANDING_REFUTED
+        self._file(
+            landing.task_id,
+            category=UNATTRIBUTED_CATEGORY,
+            severity='blocking',
+            suggested_action='investigate_unattributed_landing_evidence',
+            summary=(
+                f'Task {landing.task_id}: carrier merge request {landing.request_id} found '
+                f'branch {landing.branch!r} on main, but nothing attributes it (no_attribution)'
+            ),
+            detail=(
+                f'The merge lane answered merge request {landing.request_id} already_merged. '
+                f'landing_evidence.py::branch_work_landed then found the work of branch '
+                f'{landing.branch!r} on main by patch-id, but no commit there cites task '
+                f'{landing.task_id}, so its found_on_main commit cannot be attributed.\n\n'
+                f'reason: {verdict.reason}\nprobe: {verdict.probe}\n\n{_HELD_DISPOSITION}'
+            ),
+            citation_sha=verdict.probe.get('citation'),
+        )
+        return CarrierSettled.UNATTRIBUTED
+
+    def _file_unclosed(self, landing: UnawaitedLanding, settled: CarrierSettled) -> None:
+        """File the info L1 that says a landed carrier was left as it was."""
+        tid = landing.task_id
+        reached = 'landed' if landing.kind is UnawaitedLandingKind.LANDED else 'was found already on main'
+        self._file(
+            tid,
+            category=MERGE_DEFERRED_ABANDONED_CATEGORY,
+            severity='info',
+            suggested_action='stamp_carrier_done_by_hand',
+            summary=f'Task {tid}: carrier merge request {landing.request_id} {reached}, but the task was not marked done ({settled.value})',
+            detail=(
+                f'Merge request {landing.request_id} for branch {landing.branch!r} {reached}, '
+                f'and no workflow awaits it. The carrier-landing closer did not mark task '
+                f'{tid} done: {settled.value}, because {UNCLOSED_REASONS[settled]}.\n\n'
+                'Re-read the task. If it is still merge-deferred with '
+                'metadata.merge_carrier_hold true, nothing else will close it: if its '
+                'work is on main, stamp it done by hand with the commit that carries it '
+                'and set merge_carrier_hold false; if not, set it pending. Without the '
+                'hold, the abandoned merge-deferred sweep re-drives it after two passes. '
+                'This record never pins the task. Runbook: OPERATIONS.md, "A carrier is '
+                'marked done when its request lands".'
+            ),
+        )
+
+    def _file(
+        self, tid: str, *, category: str, severity: str, suggested_action: str,
+        summary: str, detail: str, citation_sha: str | None = None,
+    ) -> None:
+        """Best-effort: file one L1 on *tid*, unless one of *category* is already open."""
+        queue = self.escalations
+        if queue is None:
+            logger.warning('Task %s: no escalation queue, so nothing filed: %s', tid, summary)
+            return
+        try:
+            if queue.has_open_l1(tid, category=category):
+                return
+            queue.submit(Escalation(
+                id=queue.make_id(tid), task_id=tid, agent_role=AGENT_ROLE, level=1,
+                severity=severity, category=category, suggested_action=suggested_action,
+                summary=summary[:200], detail=detail, citation_sha=citation_sha,
+            ))
+        except Exception:
+            logger.warning('Task %s: filing the %s escalation raised', tid, category, exc_info=True)
+
     def _record_stale(self, exc: StaleEvidenceRejection) -> None:
         if self.provenance_conflict_sink is None:
             return
@@ -239,3 +330,29 @@ class CarrierLandingCloser:
 _QUIET: frozenset[CarrierSettled] = frozenset({
     CarrierSettled.MARKED_DONE, CarrierSettled.NOT_PARKED, CarrierSettled.WORKFLOW_HELD,
 })
+
+#: Why each outcome left a possibly parked carrier as it was; each files an info L1.
+#: UNATTRIBUTED and STALE_EVIDENCE are absent: each already has its own record.
+UNCLOSED_REASONS: dict[CarrierSettled, str] = {
+    CarrierSettled.STATUS_UNREADABLE: 'its status could not be read, so whether it is parked is unknown',
+    CarrierSettled.EVIDENCE_UNREADABLE: 'git could not answer the landing-evidence question (git_error)',
+    CarrierSettled.LANDING_REFUTED: (
+        "the patch-id detector found none of the branch's work on main "
+        '(not_landed, no_op_landing or degenerate_branch)'
+    ),
+    CarrierSettled.CHECKS_WITHHELD: (
+        "its declared metadata.delivered_checks do not hold on main, so the done-write "
+        'was withheld'
+    ),
+    CarrierSettled.WRITE_REFUSED: 'the done-write, or a read it needed, raised',
+}
+
+#: What became of a carrier whose landing could not be attributed.
+_HELD_DISPOSITION = (
+    'The task was NOT marked done, and no agent is dispatched for it. It stays '
+    'merge-deferred: no workflow holds it, and this open escalation keeps the '
+    "abandoned merge-deferred sweep off it. If the branch's work is on main, "
+    'stamp the task done by hand with the commit that carries it and set '
+    'metadata.merge_carrier_hold false. If it is not, set the task pending so it '
+    'is implemented. Resolve this escalation once decided.'
+)

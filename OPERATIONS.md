@@ -2809,18 +2809,40 @@ holds:
   the lane advanced main to. This holds for a rebased landing too.
 - **The lane found it already landed** → `done`, provenance kind
   `found_on_main`, at the commit on main that patch-id evidence attributes
-  the work to. An unattributable landing files a
-  `provenance_unattributed` escalation instead, and the task stays parked.
-  One example is a branch fast-forwarded onto main whose commits cite no
-  task.
+  the work to. When the work is on main but nothing attributes it
+  (`no_attribution`), the closer files a blocking `provenance_unattributed`
+  L1 from `harness-carrier-landing` instead, and the task stays parked: that
+  open record pins it, so nothing dispatches it. One example is a branch
+  fast-forwarded onto main whose commits cite no task.
 
 Neither write files a `merge_deferred_abandoned` record. A done task is not
 `merge-deferred`, so the sweep never lists it.
+
+**A landed carrier the closer did not close.** Every other outcome leaves the
+task as it was and files one `info` L1 `merge_deferred_abandoned` record from
+`harness-carrier-landing` (`stamp_carrier_done_by_hand`), whose detail names
+the outcome: the status could not be read, git could not answer the landing
+evidence (`git_error`), the evidence found none of the branch's work on main,
+a `metadata.delivered_checks` check withheld the done-write, or the
+done-write raised. A stale done-evidence refusal goes to
+`provenance_conflict` instead. The info record never pins, so an unheld
+carrier is still re-driven by the sweep. A carrier with
+`metadata.merge_carrier_hold: true` is closed by nothing else, so re-read a
+held carrier after its request lands. If it is still `merge-deferred`, stamp
+it done by hand with the commit that carries its work, and set
+`merge_carrier_hold` to `false` in the same sitting.
 
 One gap: if a carrier's branch is already on main when you submit it, as an
 ancestor of main or by patch-id, `merge_request` answers `already_merged` at
 the door and never enqueues it. The closer never sees that carrier, so stamp
 it done by hand.
+
+A hand-stamped done goes through `set_task_status`, not
+`Scheduler.mark_done`, so it does not reset the hold. Set
+`metadata.merge_carrier_hold` to `false` yourself whenever you stamp a carrier
+done by hand or cancel it. A hold left `true` holds the task again if it is
+ever reopened and parked `merge-deferred`, and the sweep then never re-drives
+it.
 
 **Holding a member during a hand-carry.** `merge-deferred` is no longer a
 hold the sweep ignores, and Table A still refuses `merge-deferred → deferred`.
@@ -2828,7 +2850,9 @@ To keep the sweep off a member you are carrying by hand, do one of these:
 
 - set `metadata.merge_carrier_hold: true` with `update_task`, and set it to
   `false` to release the member. `Scheduler.mark_done` resets it to `false`
-  when the task goes done, so a landed carrier never keeps it;
+  when the task goes done through the closer or a workflow. A done stamped
+  by hand with `set_task_status`, and a cancel, do not reset it, so set it to
+  `false` yourself then;
 - set a live claimant with `set_task_claimant` and keep its heartbeat fresh;
 - keep a non-`info` escalation at L1 or above open on it. An `info` record
   never pins, and neither does an L0 whose filing incarnation is dead.

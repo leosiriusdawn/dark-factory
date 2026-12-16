@@ -97,3 +97,17 @@ async def test_the_closer_reads_the_harness_live_delivered_checks_config(
 
     assert isinstance(sink, CarrierLandingCloser)
     assert sink.delivered_checks is harness.config.delivered_checks
+
+
+async def test_the_closer_counts_its_git_errors_against_the_harness_live_storm_thresholds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The closer hands this sub-model to landing_evidence.py::branch_work_landed,
+    # whose git_error storm escape reads its thresholds; holding the live one
+    # lets a hot reload of recovery_emission reach it.
+    harness = merge_lane_harness_factory(tmp_path)()
+
+    sink = await _sink_handed_to_the_lane(harness, ParkedScheduler(), monkeypatch)
+
+    assert isinstance(sink, CarrierLandingCloser)
+    assert sink.recovery_emission is harness.config.recovery_emission
