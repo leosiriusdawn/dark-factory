@@ -18,6 +18,7 @@ from typing import Any
 
 from shared.async_sqlite_base import AsyncSqliteBase
 from shared.billing_mode import BillingMode
+from shared.invocation_attempts import ATTEMPT_COLUMNS
 from shared.sqlite_column_migration import add_column_if_missing
 
 __all__ = ['CostStore']
@@ -67,13 +68,17 @@ CREATE TABLE IF NOT EXISTS invocations (
     capped              INTEGER NOT NULL DEFAULT 0,
     started_at          TEXT NOT NULL,
     completed_at        TEXT NOT NULL,
-    -- Added columns stay LAST and nullable: see _ADDED_INVOCATION_COLUMNS.
+    -- Added columns stay LAST, nullable or with a constant DEFAULT:
+    -- see _ADDED_INVOCATION_COLUMNS.
     model_id            TEXT,
     capped_reason       TEXT,
     billing_mode        TEXT,
     resumed             INTEGER,
     session_id          TEXT,
-    sysprompt_sha       TEXT
+    sysprompt_sha       TEXT,
+    invocation_id       TEXT,
+    attempt             INTEGER NOT NULL DEFAULT 1,
+    returned            INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX IF NOT EXISTS idx_inv_project
@@ -118,8 +123,8 @@ CREATE INDEX IF NOT EXISTS idx_acct_evt_created
 # Columns added to `invocations` after the original 16-column schema shipped,
 # in the order _migrate_invocations_columns adds them.  They must also be the
 # LAST columns of _SCHEMA, in this order, so a fresh DB matches a migrated one
-# (see orchestrator/src/orchestrator/run_store.py::_SCHEMA), and nullable so
-# ADD COLUMN never rewrites the table.
+# (see orchestrator/src/orchestrator/run_store.py::_SCHEMA), and nullable or
+# with a constant DEFAULT so ADD COLUMN never rewrites the table.
 _ADDED_INVOCATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ('model_id', 'TEXT'),
     ('capped_reason', 'TEXT'),
@@ -127,6 +132,7 @@ _ADDED_INVOCATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ('resumed', 'INTEGER'),
     ('session_id', 'TEXT'),
     ('sysprompt_sha', 'TEXT'),
+    *ATTEMPT_COLUMNS,
 )
 
 
@@ -147,6 +153,33 @@ def _checked_cap_reason(*, capped: bool, capped_reason: str | None) -> CapReason
             f'capped_reason is not None'
         )
     return reason
+
+
+def _checked_attempt(*, invocation_id: str | None, attempt: int, returned: bool) -> None:
+    """Refuse attempt fields that contradict each other.
+
+    ``attempt`` is an int >= 1 and ``invocation_id`` is None or non-empty.  A
+    None id means an unlinked single-shot call, so it implies ``attempt == 1``
+    and ``returned``: a discarded or later attempt only exists inside an
+    identified call.  A row that breaks this raises ValueError naming the
+    values, instead of persisting.
+    """
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise ValueError(
+            f'invocations row would carry an invalid attempt: attempt={attempt!r}; '
+            'attempt must be an int >= 1'
+        )
+    if invocation_id is not None and not (isinstance(invocation_id, str) and invocation_id):
+        raise ValueError(
+            f'invocations row would carry an invalid id: invocation_id={invocation_id!r}; '
+            'invocation_id must be None or a non-empty str'
+        )
+    if invocation_id is None and (attempt != 1 or not returned):
+        raise ValueError(
+            'invocations row would contradict itself: invocation_id=None with '
+            f'attempt={attempt!r}, returned={returned!r}; an attempt other than a '
+            'returned first one needs an invocation_id linking it to its call'
+        )
 
 
 def _inclusive_end_bound(end_iso: str) -> str:
@@ -251,7 +284,8 @@ class CostStore(AsyncSqliteBase):
 
         Additive only: one ``ALTER TABLE ... ADD COLUMN`` per missing column.
         Idempotent, and a no-op on a fresh DB.  Pre-existing rows read NULL for
-        the new columns, meaning "not recorded".  No ``PRAGMA user_version``
+        the new nullable columns, meaning "not recorded", and 1 for
+        ``attempt`` and ``returned``: each was its call's only attempt.  No ``PRAGMA user_version``
         ladder, per the rule in ``shared/src/shared/sqlite_column_migration.py``.
         Each ALTER commits itself on the autocommit connection.
         """
@@ -292,8 +326,11 @@ class CostStore(AsyncSqliteBase):
         resumed: bool | None = None,
         session_id: str | None = None,
         sysprompt_sha: str | None = None,
+        invocation_id: str | None = None,
+        attempt: int = 1,
+        returned: bool = True,
     ) -> None:
-        """Insert one row into the invocations table.
+        """Insert one row into the invocations table: one attempt of one invocation.
 
         ``model`` is the caller's routing lineage ALIAS ('opus', 'sonnet') and
         stays that way, so existing ``GROUP BY model`` consumers are
@@ -323,16 +360,29 @@ class CostStore(AsyncSqliteBase):
         ``shared/src/shared/sysprompt_digest.py::sysprompt_sha`` of the
         system-prompt bytes the attempt sent, after any backend composition
         such as ``claude_md_in_system_prompt``; None when not recorded.
+
+        ``invocation_id`` links the attempts of one call; None for an unlinked
+        single-shot call.
+
+        ``attempt`` numbers the attempt within its call, from 1.
+
+        ``returned`` is whether the caller got this attempt's result; a
+        discarded attempt was still spent.  Sum readers add every attempt and
+        count readers count only returned rows
+        (``shared/src/shared/invocation_attempts.py``).  The three must agree;
+        see :func:`_checked_attempt`.
         """
         reason = _checked_cap_reason(capped=capped, capped_reason=capped_reason)
+        _checked_attempt(invocation_id=invocation_id, attempt=attempt, returned=returned)
         billing = None if billing_mode is None else BillingMode(billing_mode)
         await self._execute(
             'INSERT INTO invocations '
             '(run_id, task_id, project_id, account_name, model, role, '
             ' cost_usd, input_tokens, output_tokens, cache_read_tokens, '
             ' cache_create_tokens, duration_ms, capped, started_at, completed_at, '
-            ' model_id, capped_reason, billing_mode, resumed, session_id, sysprompt_sha) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ' model_id, capped_reason, billing_mode, resumed, session_id, sysprompt_sha, '
+            ' invocation_id, attempt, returned) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 run_id,
                 task_id,
@@ -355,6 +405,9 @@ class CostStore(AsyncSqliteBase):
                 None if resumed is None else int(resumed),
                 session_id or None,
                 sysprompt_sha,
+                invocation_id,
+                attempt,
+                int(returned),
             ),
         )
 
