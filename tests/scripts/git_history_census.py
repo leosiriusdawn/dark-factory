@@ -35,14 +35,16 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import dataclasses
 import functools
+import gc
 import posixpath
 import re
 import sys
 import types
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_value
@@ -528,17 +530,33 @@ def _with_imported_history_modules(
     return dataclasses.replace(scanned, imported_history_modules=imported)
 
 
+@contextlib.contextmanager
+def _cyclic_gc_paused() -> Iterator[None]:
+    """AST nodes hold no reference cycles, so collecting over each parsed tree is pure overhead.
+
+    Figures: the task 14178 addendum of plans/pytest-per-test-timeout-measurement-2026-09-17.md.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def sweep_sources(
     roots: frozenset[GateTestRoot],
     sources: Sequence[SweepSource],
     throwaway: Mapping[str, str] = READS_ONLY_THROWAWAY_REPOS,
 ) -> Sweep:
-    scanned = [_scan_for_history(source) for source in sources]
-    history_modules = frozenset(swept.stem for swept in scanned if swept.is_history_module)
-    files = tuple(
-        _with_imported_history_modules(source, swept, history_modules)
-        for source, swept in zip(sources, scanned, strict=True)
-    )
+    with _cyclic_gc_paused():
+        scanned = [_scan_for_history(source) for source in sources]
+        history_modules = frozenset(swept.stem for swept in scanned if swept.is_history_module)
+        files = tuple(
+            _with_imported_history_modules(source, swept, history_modules)
+            for source, swept in zip(sources, scanned, strict=True)
+        )
     return Sweep(roots=roots, files=files, throwaway=throwaway)
 
 
