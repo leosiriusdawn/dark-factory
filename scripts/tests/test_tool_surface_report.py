@@ -15,10 +15,13 @@ To run just this suite:
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable, Mapping
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import tool_surface_report as tsr
+from shared.project_layout import agent_transcripts_dir
 
 SID = 'b976febe-1c2d-4e3f-8a9b-0c1d2e3f4a5b'
 TS = '2026-12-10T12:00:00.000Z'
@@ -508,3 +511,190 @@ def test_select_misses_are_counted_per_requested_name(tmp_path: Path) -> None:
 def test_select_names_parse_splits_on_commas_and_strips() -> None:
     assert tsr.select_names('select: mcp__a__x , Grep,,Read ') == ('mcp__a__x', 'Grep', 'Read')
     assert tsr.select_names('slack send') == ()
+
+
+# ----------------------------------------------------------------------------- discovery
+
+SID2 = 'c4a7e2d1-5b6c-4d7e-9f80-a1b2c3d4e5f6'
+def window() -> tsr.Window:
+    return tsr.Window(since=date(2026, 12, 8), until=date(2026, 12, 10))
+
+
+def _touch(path: Path, when: datetime) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{}\n', encoding='utf-8')
+    stamp = when.timestamp()
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def _utc(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> datetime:
+    return datetime(year, month, day, hour, minute, tzinfo=UTC)
+
+
+def test_window_bounds_are_utc_midnights_with_until_inclusive() -> None:
+    assert window().contains(_utc(2026, 12, 8).timestamp())
+    assert window().contains(_utc(2026, 12, 10, 23, 59).timestamp())
+    assert not window().contains(_utc(2026, 12, 7, 23, 59).timestamp())
+    assert not window().contains(_utc(2026, 12, 11).timestamp())
+
+
+def test_discover_walks_each_archive_and_the_home_projects_dir(tmp_path: Path) -> None:
+    root = tmp_path / 'projA'
+    archive = agent_transcripts_dir(root)
+    enc = '-work-projA--worktrees-7'
+    inside = _utc(2026, 12, 9, 12)
+    main = _touch(archive / '7' / enc / f'{SID}.jsonl', inside)
+    sub = _touch(archive / '7' / enc / SID / 'subagents' / 'agent-1.jsonl', _utc(2026, 12, 10, 23, 59))
+    _touch(archive / '7' / enc / f'{SID}.jsonl.archive-tmp', inside)
+    _touch(archive / '8' / enc / 'too-old.jsonl', _utc(2026, 12, 7, 23, 59))
+    _touch(archive / '8' / enc / 'too-new.jsonl', _utc(2026, 12, 11))
+    home = tmp_path / 'claude-projects'
+    home_main = _touch(home / '-work-elsewhere' / f'{SID2}.jsonl', _utc(2026, 12, 8))
+    home_sub = _touch(home / '-work-elsewhere' / SID2 / 'subagents' / 'agent-2.jsonl', inside)
+
+    refs = tsr.discover([root, tmp_path / 'absent-root'], home, window())
+
+    by_path = {ref.path: ref for ref in refs}
+    assert set(by_path) == {str(p) for p in (main, sub, home_main, home_sub)}
+    assert by_path[str(main)] == tsr.TranscriptRef(
+        path=str(main), corpus='dispatched', corpus_root=str(archive), project='projA',
+        is_subagent=False, session_id=SID, parent_session_id=None,
+    )
+    assert by_path[str(sub)] == tsr.TranscriptRef(
+        path=str(sub), corpus='dispatched', corpus_root=str(archive), project='projA',
+        is_subagent=True, session_id='agent-1', parent_session_id=SID,
+    )
+    assert by_path[str(home_main)] == tsr.TranscriptRef(
+        path=str(home_main), corpus='home', corpus_root=str(home), project=None,
+        is_subagent=False, session_id=SID2, parent_session_id=None,
+    )
+    assert by_path[str(home_sub)].parent_session_id == SID2
+    assert by_path[str(home_sub)].is_subagent
+
+
+def test_discover_skips_a_missing_home_dir(tmp_path: Path) -> None:
+    assert tsr.discover([], tmp_path / 'no-such-dir', window()) == []
+
+
+# ----------------------------------------------------------------------------- classification
+
+CONSOLIDATOR_PROMPT = 'You are a Memory Consolidator. You merge duplicate memories.'
+TEAM_SEAT_PROMPT = 'You are one seat on a roster of agents working a shared brief.'
+AGENT_TOOL_PROMPT = 'You are an agent for Claude Code, a CLI for Claude.'
+
+
+def _ref(
+    tmp_path: Path,
+    session_id: str,
+    *,
+    corpus: str = 'dispatched',
+    parent: str | None = None,
+    encoded: str = '-work-projA',
+) -> tsr.TranscriptRef:
+    if corpus == 'dispatched':
+        corpus_root = agent_transcripts_dir(tmp_path / 'projA')
+        directory = corpus_root / '7' / encoded
+        project: str | None = 'projA'
+    else:
+        corpus_root = tmp_path / 'claude-projects'
+        directory = corpus_root / encoded
+        project = None
+    if parent is not None:
+        directory = directory / parent / 'subagents'
+    return tsr.TranscriptRef(
+        path=str(directory / f'{session_id}.jsonl'), corpus=corpus, corpus_root=str(corpus_root),
+        project=project, is_subagent=parent is not None, session_id=session_id, parent_session_id=parent,
+    )
+
+
+def _scan(
+    fingerprint: str | None = None,
+    *,
+    n_requests: int = 1,
+    entrypoint: str | None = 'sdk-cli',
+    cwd: str | None = None,
+) -> tsr.SessionScan:
+    return tsr.SessionScan(path='unused', fingerprint=fingerprint, n_requests=n_requests, entrypoint=entrypoint, cwd=cwd)
+
+
+def _classify_one(tmp_path: Path, ref: tsr.TranscriptRef, scan: tsr.SessionScan) -> tsr.ClassifiedSession:
+    [classified] = tsr.classify([(ref, scan)], [tmp_path / 'projA'])
+    return classified
+
+
+def test_a_dispatched_role_takes_its_projects_name(tmp_path: Path) -> None:
+    classified = _classify_one(tmp_path, _ref(tmp_path, 's1'), _scan(IMPLEMENTER_PROMPT))
+
+    assert (classified.session_type, classified.project) == ('implementer', 'projA')
+
+
+def test_recon_roles_are_attributed_to_fused_memory_recon(tmp_path: Path) -> None:
+    classified = _classify_one(tmp_path, _ref(tmp_path, 's1'), _scan(CONSOLIDATOR_PROMPT))
+
+    assert (classified.session_type, classified.project) == ('recon-stage1-consolidator', 'fused-memory-recon')
+
+
+def test_home_sessions_without_a_role_are_interactive_or_headless_by_entrypoint(tmp_path: Path) -> None:
+    sessions = [
+        (_ref(tmp_path, 'i1', corpus='home'), _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd='/elsewhere/src/x')),
+        (_ref(tmp_path, 'h1', corpus='home'), _scan(CLAUDE_CODE_PREAMBLE, entrypoint='sdk-cli', cwd='/elsewhere/src/x')),
+    ]
+
+    classified = tsr.classify(sessions, [tmp_path / 'projA'])
+
+    assert [(c.session_type, c.project) for c in classified] == [('interactive', 'other'), ('headless', 'other')]
+
+
+def test_a_home_session_in_a_scratch_cwd_is_eval_scratch(tmp_path: Path) -> None:
+    by_cwd = _classify_one(tmp_path, _ref(tmp_path, 'e1', corpus='home'),
+                           _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd='/tmp/eval-run-3/work'))
+    by_encoded_dir = _classify_one(tmp_path, _ref(tmp_path, 'e2', corpus='home', encoded='-tmp-eval-run-4'),
+                                   _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd=None))
+
+    assert by_cwd.session_type == 'eval-scratch'
+    assert by_encoded_dir.session_type == 'eval-scratch'
+
+
+def test_an_unmatched_dispatched_fingerprint_is_unknown_and_an_empty_session_is_a_stub(tmp_path: Path) -> None:
+    unknown = _classify_one(tmp_path, _ref(tmp_path, 'u1'), _scan('You are something new.'))
+    stub = _classify_one(tmp_path, _ref(tmp_path, 'u2'), _scan(None, n_requests=0))
+
+    assert unknown.session_type == 'unknown'
+    assert stub.session_type == 'stub-empty'
+
+
+def test_subagent_labels_follow_the_parent_kind(tmp_path: Path) -> None:
+    interactive_parent = _ref(tmp_path, 'p-int', corpus='home')
+    implementer_parent = _ref(tmp_path, 'p-impl')
+    sessions = [
+        (interactive_parent, _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd='/elsewhere')),
+        (_ref(tmp_path, 'seat', corpus='home', parent='p-int'), _scan(TEAM_SEAT_PROMPT, cwd='/elsewhere')),
+        (_ref(tmp_path, 'orphan', corpus='home', parent='p-missing'), _scan(AGENT_TOOL_PROMPT, cwd='/elsewhere')),
+        (implementer_parent, _scan(IMPLEMENTER_PROMPT)),
+        (_ref(tmp_path, 'explore', parent='p-impl'), _scan(AGENT_TOOL_PROMPT)),
+        (_ref(tmp_path, 'odd', parent='p-impl'), _scan('You are a novel helper.')),
+    ]
+
+    classified = tsr.classify(sessions, [tmp_path / 'projA'])
+
+    assert [c.session_type for c in classified] == [
+        'interactive',
+        'interactive-subagent/team-seat',
+        'interactive-subagent/agent-tool',
+        'implementer',
+        'dispatched-subagent/agent-tool',
+        'dispatched-subagent/unclassified',
+    ]
+    assert [c.project for c in classified[3:]] == ['projA', 'projA', 'projA']
+
+
+def test_a_home_cwd_maps_to_the_project_root_containing_it(tmp_path: Path) -> None:
+    worktree_cwd = str(tmp_path / 'projA' / '.worktrees' / '7')
+    inside = _classify_one(tmp_path, _ref(tmp_path, 'w1', corpus='home'),
+                           _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd=worktree_cwd))
+    outside = _classify_one(tmp_path, _ref(tmp_path, 'w2', corpus='home'),
+                            _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd=str(tmp_path / 'projAB')))
+
+    assert (inside.session_type, inside.project) == ('interactive', 'projA')
+    assert outside.project == 'other'
