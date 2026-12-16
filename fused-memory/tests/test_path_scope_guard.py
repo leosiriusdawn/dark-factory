@@ -1445,6 +1445,24 @@ class TestVerdictErrorDict:
         # Error message should hint at manual routing.
         assert 'manually' in d['error'] or 'manual' in d['error']
 
+    @pytest.mark.parametrize('suggested_project', ['dark_factory', None])
+    def test_rejection_names_the_override_and_the_non_bypassing_alternative(
+        self, suggested_project
+    ):
+        v = PathGuardVerdict(
+            outcome='rejection',
+            project_id='reify',
+            matched_paths=('fused-memory/',),
+            suggested_project=suggested_project,
+        )
+
+        hint = v.to_error_dict()['hint']
+
+        assert 'routing_override_reason' in hint
+        assert 'top-level' in hint.lower()
+        assert 'escalation' in hint.lower()
+        assert 'metadata.files' in hint
+
 
 # ---------------------------------------------------------------------------
 # is_routing_override
