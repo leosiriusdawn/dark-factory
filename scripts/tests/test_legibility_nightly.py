@@ -6844,6 +6844,36 @@ class TestRunNightlyMergeQueueRoute:
         assert result.census_line is not None
         assert_target_checkout_clean(repo)
 
+    def test_the_census_stage_runs_after_the_generation_worktree_is_gone(
+            self, tmp_path, private_tempdir):
+        """The trickle's generation worktree lives only through the commit
+        stage, not through the hours-long census it launches."""
+
+        worktrees_at_launch = []
+
+        def count_worktrees(project_root):
+            listed = subprocess.run(
+                ['git', '-C', str(project_root), 'worktree', 'list', '--porcelain'],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            worktrees_at_launch.append(
+                sum(line.startswith('worktree ') for line in listed.splitlines()),
+            )
+
+        launcher, launches = _recording_census_launcher(on_launch=count_worktrees)
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            _write_census_state(repo, _OLD_CENSUS)
+            subprocess.run(['git', 'add', '-A'], cwd=repo, check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'an old census'], cwd=repo, check=True)
+            server.tool_handlers.update(FakeMergeQueue(repo, states=['done']).handlers())
+            result = _queue_route_night(config_path, projects_root, census_launcher=launcher)
+
+        assert result.exit_code == 0, result
+        assert result.commit_made is True
+        assert len(launches) == 1
+        assert worktrees_at_launch == [1], 'the generation worktree outlived the commit stage'
+
     def test_a_refused_landing_fails_the_night_and_quarantines_the_dump(
             self, tmp_path, private_tempdir):
 

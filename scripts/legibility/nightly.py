@@ -1481,7 +1481,7 @@ def _run_configured_nightly(
             cfg, label=f'trickle-{target_date.isoformat()}', committer=seams.committer,
         ) as landing:
             if isinstance(landing, landing_route.LandingSkipped):
-                end = _landing_skipped(cfg, landing, raise_alarm)
+                settled = _landing_skipped(cfg, landing, raise_alarm)
             else:
                 rendered: dict[tuple, str] = {}
                 skips = _ledger_skips(cfg, pass_kind, target_date)
@@ -1490,12 +1490,18 @@ def _run_configured_nightly(
                     target_date, rendered=rendered, skip_sessions=skips.before_sampling,
                 )
                 _report_sample_outcome(cfg, sample, target_date, raise_alarm=raise_alarm)
-                end = _code_and_land(
-                    cfg, resolved_config_path, seams, landing, sample,
+                settled = _code_and_commit(
+                    cfg, seams, landing,
                     _uncoded(cfg, sample, skips.from_selection, target_date),
-                    rendered=rendered, target_date=target_date, now=now, pass_kind=pass_kind,
-                    raise_alarm=raise_alarm,
+                    rendered=rendered, target_date=target_date, raise_alarm=raise_alarm,
                 )
+        # The landing (on the queue route, a whole generation worktree) is
+        # closed once the commit has settled: the ledger and the hours-long
+        # census stage need none of it.
+        end = settled if isinstance(settled, _NightEnd) else _ledger_and_census(
+            cfg, resolved_config_path, seams, sample, settled,
+            target_date=target_date, now=now, pass_kind=pass_kind,
+        )
     except Exception as exc:
         end = _crashed(exc, raise_alarm)
     try:
@@ -1546,22 +1552,28 @@ def _crashed(exc: Exception, raise_alarm: _RaiseAlarm) -> _NightEnd:
     return _NightEnd(outcome=trickle_state.RunOutcome.FAILED, reason=summary)
 
 
-def _code_and_land(
+@dataclass(frozen=True)
+class _Committed:
+    """A night whose commit stage settled without ending it: the coder's
+    status, the merge, and whether a commit was made."""
+
+    coder_status: coder.CodingStatus
+    merge: codebook.MergeResult
+    commit_made: bool
+
+
+def _code_and_commit(
     cfg: LegibilityConfig,
-    resolved_config_path: Path,
     seams: _NightSeams,
     landing: landing_route.WriteLanding,
-    sample: sampling.SampleResult,
     to_code: Sequence[sampling.ScoredRecord],
     *,
     rendered: dict[tuple, str],
     target_date: date,
-    now: datetime | None,
-    pass_kind: PassKind,
     raise_alarm: _RaiseAlarm,
-) -> _NightEnd:
-    """The stages after sampling, in order: digest, code, merge, commit,
-    ledger, census. The first stage to end the night returns its end. The
+) -> _NightEnd | _Committed:
+    """The stages after sampling that need *landing*, in order: digest, code,
+    merge, commit. The first stage to end the night returns its end. The
     codebook is read from and dumped into *landing*'s root, and lands through
     it."""
     digests = _digest_stage(seams.digest_builder, to_code, rendered=rendered, raise_alarm=raise_alarm)
@@ -1580,6 +1592,23 @@ def _code_and_land(
     )
     if isinstance(commit_made, _NightEnd):
         return commit_made
+    return _Committed(coder_status=run.status, merge=merge, commit_made=commit_made)
+
+
+def _ledger_and_census(
+    cfg: LegibilityConfig,
+    resolved_config_path: Path,
+    seams: _NightSeams,
+    sample: sampling.SampleResult,
+    committed: _Committed,
+    *,
+    target_date: date,
+    now: datetime | None,
+    pass_kind: PassKind,
+) -> _NightEnd:
+    """The stages after the commit, run with no landing open: ledger, then
+    census. Neither ends the night."""
+    merge = committed.merge
     ledger = _ledger_coded_sessions(cfg, merge.merged_records, target_date, now)
     census = _census_stage(
         cfg, resolved_config_path, target_date,
@@ -1591,9 +1620,9 @@ def _code_and_land(
             exit_code=0, counters=_run_counters(sample), capped=False,
         ),
         reason='; '.join(filter(None, (_deletion_reason(merge), _ledger_reason(ledger)))) or None,
-        coder_status=run.status,
+        coder_status=committed.coder_status,
         applied=merge.counts.mutations,
-        commit_made=commit_made,
+        commit_made=committed.commit_made,
         census=census,
         ledger=ledger,
     )
