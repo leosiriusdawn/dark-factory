@@ -1,7 +1,8 @@
 """scripts/migrate_cancel_reasons.py: stamp a legacy cancel_reason on every pre-gate cancelled row.
 
 Contract: plans/cancel-with-children-prd.md, the task-8264 amendment. Drives main(argv) in-process
-over an injected post callable that serves get_tasks and applies update_task merges.
+over an injected post callable that serves get_tasks and applies update_task merges, and over main's
+default one-session transport against a StubMcpServer and against a port that refuses connections.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from shared.cancel_dispositions import (
     stamp_reason,
 )
 from shared.project_layout import tasks_db
+from shared.testing_mcp_stub import StubMcpServer
+from shared.testing_sockets import refused_port
 
 _VALID = reason_record_to_json(
     stamp_reason(
@@ -227,3 +230,33 @@ def test_a_store_that_does_not_answer_fails_the_run_and_never_reads_as_none(
     assert 'UNREADABLE' in out
     assert ('ConnectionError' if failure == 'raising' else 'BoomError') in out
     assert 'none' not in out.lower().split()
+
+
+@pytest.mark.medium
+def test_mains_default_transport_carries_the_whole_run_over_one_mcp_session(root: Path, store: FakeStore) -> None:
+    with StubMcpServer(stateful=False, tools=lambda name, arguments: store('', name, dict(arguments), timeout=0)) as stub:
+        code = migrate_cancel_reasons.main(['--project-root', str(root), '--apply', '--fused-memory-url', stub.url])
+
+        initializes = [
+            request for request in stub.requests
+            if isinstance(request.body, dict) and request.body.get('method') == 'initialize'
+        ]
+
+    assert code == 0
+    assert sorted(arguments['id'] for arguments in store.updates()) == ['1', '2', '3', '5', '7', '8']
+    assert len(initializes) == 1
+
+
+@pytest.mark.medium
+def test_mains_default_transport_reports_an_unreachable_store_as_unreadable_and_fails_the_run(
+    root: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The session opens on the first call, inside the store boundary, so a refused connection is one
+    # project's UNREADABLE line and exit 1, never a traceback out of main.
+    with refused_port() as port:
+        code = migrate_cancel_reasons.main(['--project-root', str(root), '--fused-memory-url', f'http://127.0.0.1:{port}'])
+
+    out = capsys.readouterr().out
+    assert code == migrate_cancel_reasons.MigrationExit.FAILED
+    assert 'UNREADABLE' in out
+    assert str(root) in out

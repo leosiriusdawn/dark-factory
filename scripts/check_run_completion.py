@@ -24,11 +24,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Final, NamedTuple, NoReturn, TypeGuard
 
+import mcp_servers
 from _task_db_scan import discover_project_roots
-from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
+from mcp_servers import fused_memory_url
 from orchestrator.predicate_recheck import PredicateRecheck
 from pydantic import ValidationError
-from shared.mcp_session import McpCallError, McpFailureKind, SyncMcpSession
+from shared.mcp_session import McpCallError, McpFailureKind
 from shared.task_metadata import TRIGGER_CHAIN_KEY, TriggerChain
 from shared.task_statuses import ACTIVE, TaskStatus
 
@@ -220,7 +221,6 @@ def weighted_completion(
 
 CallTool = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
 
-FUSED_MEMORY_URL_ENV: Final = 'FUSED_MEMORY_MCP_URL'
 FINDING_RUN_KEY: Final = 'x_finding_run'
 LOOKUP_TOOL: Final = 'find_tasks_by_metadata'
 LOOKUP_PAGE_SIZE: Final = 100
@@ -260,20 +260,15 @@ def _call_site(name: str, arguments: Mapping[str, Any]) -> str:
     return f'{name} for {arguments.get("project_root")}'
 
 
-def fused_memory_url(env: Mapping[str, str] = os.environ) -> str:
-    return env.get(FUSED_MEMORY_URL_ENV, DEFAULT_FUSED_MEMORY_URLS[0])
-
-
 def call_fused_memory_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     """The default binding: one MCP session per call, at the URL configured now.
 
     An MCP failure is raised as the LookupFailed its kind names, so a refusal never reads as unreachable.
     """
     try:
-        with SyncMcpSession(
-            fused_memory_url(), client_name='check-run-completion', timeout=CALL_TIMEOUT_SECS,
-        ) as session:
-            return session.call_tool(name, arguments)
+        return mcp_servers.call_tool(
+            fused_memory_url(), name, arguments, client_name='check-run-completion', timeout=CALL_TIMEOUT_SECS,
+        )
     except McpCallError as exc:
         raise FAILURE_BY_MCP_KIND[exc.kind](f'{_call_site(name, arguments)}: {exc}') from exc
 
