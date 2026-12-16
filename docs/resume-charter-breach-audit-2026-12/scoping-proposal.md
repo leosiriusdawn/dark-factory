@@ -113,16 +113,16 @@ errored), `escalation_promote` 94 (3 errored), `task_update` 14 (3 errored),
 
 | Count | Value |
 |---|---|
-| Watcher-auto rotations scanned (first session 2026-05-16) | 6,188 |
+| Watcher-auto rotations scanned (first session 2026-05-16) | 6,190 |
 | Resumed | 1,956 |
 | Breached | 332: 318 before the window, 14 in it |
-| Roster entries | 13,426 |
-| Tier A calls | 862: 816 before the window, 46 in it, **0 after 2026-08-10** |
+| Roster entries | 13,435 |
+| Tier A calls | 866: 820 before the window, 46 in it, **0 after 2026-08-10** |
 | Tier B calls | 2,607 |
 
 Tier A before the window (2026-05-16..2026-07-26):
-- By class: `file_edit` 249 (all errored), `bash_git_mutation` 138 (86 ok,
-  52 errored), `merge` 96 (all queued), `task_status` 81 (7 errored),
+- By class: `file_edit` 249 (all errored), `bash_git_mutation` 142 (87 ok,
+  55 errored), `merge` 96 (all queued), `task_status` 81 (7 errored),
   `memory_write` 76 (2 errored), `ticket_resolve` 55 (12 errored),
   `ticket_submit` 54 (4 errored), `graph_write` 22 (`update_edge` 10,
   `rebuild_candidate_key_index` 9, `refresh_entity_summary` 3; 1 errored),
@@ -131,8 +131,8 @@ Tier A before the window (2026-05-16..2026-07-26):
   `set_task_priority_override`), `escalation_file` 3, `warm_worktree` 3
   (`claim_warm_worktree` 2, `release_warm_worktree` 1), `task_create` 1
   (`commit_planning`), `workflow_release` 1.
-- By month: May 55, June 130, July 631.
-- By project: reify 319, dark-factory 313, solar-challenge-platform 62,
+- By month: May 55, June 131, July 634.
+- By project: reify 319, dark-factory 317, solar-challenge-platform 62,
   know-live 56, autopilot-video 38, my-solar-challenge 15, pump-web-ui 9,
   solar-challenge 4.
 
@@ -209,6 +209,18 @@ is dated by its first timestamp, and membership is its real `cwd` under
   than `list`/`show`, a `branch` create or delete, or a `fetch` into a local
   ref. Leading shell keywords (`do`, `then`) and `NAME=value` prefixes are
   skipped, and the `2` of `2>&1` is not read as an argument.
+- **Lines the tokeniser cannot read.** shlex does not understand
+  here-docs, so one apostrophe in a commit-message body (`the test's
+  intent`) used to make a whole Bash line unreadable, and the line answered
+  "not a mutation" (review:3992:f57c53cf27bc). Here-doc bodies are now split
+  off before tokenising: a body fed to `bash`/`sh` is examined as a script,
+  any other body (a commit message, a file written with `cat >`) is data. A
+  line that still cannot be tokenised fails closed: it is captured when its
+  raw text names git with a subcommand `GIT_MUTATION_RULES` lists. The fix
+  left the window and deploy-lag outputs byte-identical and added 4 Tier A
+  calls to the tail, all `git commit` lines on dark-factory checkouts in
+  2026-06..07, one of them a successful commit on the main checkout
+  (`provenance.json` → `untokenisable_line_fix_all_time`).
 - **Duplicates.** Calls are deduplicated by `tool_use` id, and rotations are
   counted by session id.
 - **Charter version.** `chartered` is judged against the 2026-08 allowlist,
@@ -279,7 +291,11 @@ one hour.
 - **Known blind spots of the census.** Agent-tool sub-agent transcripts are
   not scanned. A probe of rotations with mtime 2026-07-20..2026-08-14 found
   19 Agent calls. Bash commands that mutate state other than through git
-  (for example sqlite or a script) are not classified. A transcript whose
+  (for example sqlite or a script) are not classified. A here-doc body that is
+  not fed to `bash`/`sh` is treated as data, so a script written with
+  `cat >` and run later is not examined. Git subcommands outside
+  `GIT_MUTATION_RULES` (for example `add` or `update-index`) are not
+  captured on any path. A transcript whose
   first bytes are undecodable is skipped by the shared enumerator rather
   than reported.
 - **Git commands the census does not capture (window).** A
@@ -313,12 +329,12 @@ one hour.
   (1). The escalation server never served any of them, and each call was
   refused by the client ("No such tool available"), so the census treats
   them as reads. No name remains `unclassified`.
-- **Tail-walk rule.** The pre-window tail (§3.2) holds 816 Tier A calls,
-  about 133 agent-hours at §7's rates (10 minutes a call for the classes §7
+- **Tail-walk rule.** The pre-window tail (§3.2) holds 820 Tier A calls,
+  about 134 agent-hours at §7's rates (10 minutes a call for the classes §7
   does not price), so it is not walked by default.
   After the window audit, walk the tail only if the window yields at least
   one harmful `merge` or `task_status` call that is still in effect. If it
-  does, walk it newest first, one month at a time (July 631, June 130,
+  does, walk it newest first, one month at a time (July 634, June 131,
   May 55), and stop after a month that yields no harmful call still in
   effect. Otherwise record the tail as unwalked, citing the window's result.
   The tail holds eight classes the window lacks, all with criteria in §6:
