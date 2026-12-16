@@ -52,7 +52,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'get_scheduler_state': 1000,
         'get_status': 2750,
         'get_status_counts': 750,
-        'get_statuses': 2500,
+        'get_statuses': 1750,
         'get_task': 750,
         'get_task_facts': 1000,
         'get_tasks': 2000,
