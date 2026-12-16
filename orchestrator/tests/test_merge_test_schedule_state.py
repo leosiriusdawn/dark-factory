@@ -801,8 +801,34 @@ class TestModeState:
             assert order.index(effective_mode(configured, tripped)) <= order.index(Mode.LOG)
 
 
-_A1_WOULD_LEAK_DDL = """
-CREATE TABLE would_leak (
+_A1_DDL = """
+CREATE TABLE IF NOT EXISTS file_coverage (
+    path TEXT PRIMARY KEY,
+    covered_commit TEXT NOT NULL,
+    covered_at TEXT NOT NULL,
+    run_key TEXT
+);
+CREATE TABLE IF NOT EXISTS main_move (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    tip_commit TEXT NOT NULL UNIQUE,
+    moved_at TEXT NOT NULL,
+    members INTEGER NOT NULL,
+    run_key TEXT,
+    mode TEXT NOT NULL,
+    enumeration_digest TEXT,
+    excluded_bits TEXT
+);
+CREATE TABLE IF NOT EXISTS rotation_cursor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_fit (
+    fit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fitted_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    source_counts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS would_leak (
     run_key TEXT NOT NULL,
     file TEXT NOT NULL,
     cls TEXT,
@@ -811,6 +837,26 @@ CREATE TABLE would_leak (
     settled INTEGER,
     joined_to TEXT,
     PRIMARY KEY (run_key, file)
+);
+CREATE TABLE IF NOT EXISTS leak (
+    episode_id TEXT PRIMARY KEY,
+    file TEXT,
+    leak_class TEXT,
+    cause_sha TEXT,
+    cause_task_id TEXT,
+    detected_by TEXT,
+    move_seq INTEGER,
+    members_exposed INTEGER
+);
+CREATE TABLE IF NOT EXISTS mode_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    tripped_at TEXT,
+    trip_reason TEXT,
+    rearmed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS guard_flag (
+    blob_id TEXT PRIMARY KEY,
+    guard INTEGER NOT NULL
 );
 """
 
@@ -855,7 +901,7 @@ class TestWouldLeaks:
     async def test_an_a1_store_gains_the_columns_and_keeps_its_rows(self, store):
         store.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(store.path) as conn:
-            conn.executescript(_A1_WOULD_LEAK_DDL)
+            conn.executescript(_A1_DDL)
             conn.execute(
                 "INSERT INTO would_leak VALUES ('old', ?, 'rest', 1, 2, 0, NULL)", (F,),
             )
@@ -904,7 +950,7 @@ class TestHeat:
     async def test_a_store_without_the_columns_heats_nothing(self, git, store, tree):
         store.path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(store.path) as conn:
-            conn.executescript(_A1_WOULD_LEAK_DDL)
+            conn.executescript(_A1_DDL)
             conn.execute("INSERT INTO would_leak VALUES ('old', ?, 'rest', 0, 9, 0, NULL)", (F,))
         conn.close()
         red_at = NOW - timedelta(days=1)

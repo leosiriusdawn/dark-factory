@@ -24,9 +24,21 @@ from typing import TYPE_CHECKING, Any
 from shared.project_layout import orchestrator_data_dir
 from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
-from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict
+from orchestrator.flake_ledger import (
+    FlakeOccurrenceRow,
+    FlakeVerdict,
+    ledger_db_path,
+    read_occurrences,
+)
 from orchestrator.merge_test_schedule.git_reads import ScheduleGit
-from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, require_aware
+from orchestrator.merge_test_schedule.model import (
+    FileClass,
+    Mode,
+    ModelFit,
+    RedSighting,
+    joins,
+    require_aware,
+)
 from orchestrator.merge_test_schedule.plan import (
     FileState,
     MergeTestSelection,
@@ -86,6 +98,9 @@ CREATE TABLE IF NOT EXISTS would_leak (
     heat_from_cursor INTEGER,
     settled INTEGER,
     joined_to TEXT,
+    observed_at TEXT,
+    request_ids TEXT,
+    task_ids TEXT,
     PRIMARY KEY (run_key, file)
 );
 CREATE TABLE IF NOT EXISTS leak (
@@ -109,6 +124,8 @@ CREATE TABLE IF NOT EXISTS guard_flag (
     guard INTEGER NOT NULL
 );
 """
+
+_WOULD_LEAK_ADDED_COLUMNS = (('observed_at', 'TEXT'), ('request_ids', 'TEXT'), ('task_ids', 'TEXT'))
 
 _INSERT_MOVE = (
     'INSERT OR IGNORE INTO main_move '
@@ -184,10 +201,23 @@ def _writing(store: ScheduleStore) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(store.path, timeout=store.busy_timeout_ms / 1000)
     try:
         conn.executescript(_SCHEMA)
+        _migrate(conn)
         with conn:
             yield conn
     finally:
         conn.close()
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> frozenset[str]:
+    return frozenset(row[1] for row in conn.execute(f'PRAGMA table_info({table})'))
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Additive only: give a store made by an earlier schema the columns it lacks, keeping its rows."""
+    present = _columns(conn, 'would_leak')
+    for name, kind in _WOULD_LEAK_ADDED_COLUMNS:
+        if name not in present:
+            conn.execute(f'ALTER TABLE would_leak ADD COLUMN {name} {kind}')
 
 
 def _unavailable(reason: ScheduleUnavailableReason, detail: str) -> ScheduleUnavailable:
@@ -208,9 +238,10 @@ class _StoreView:
     moves: tuple[_MoveRow, ...]
     cursor: int
     guard_flags: Mapping[str, bool]
+    unheated_since: Mapping[str, datetime]
 
 
-_COLD_STORE = _StoreView(coverage={}, moves=(), cursor=0, guard_flags={})
+_COLD_STORE = _StoreView(coverage={}, moves=(), cursor=0, guard_flags={}, unheated_since={})
 
 
 _AMONG = 'IN (SELECT value FROM json_each(?))'
@@ -289,14 +320,44 @@ def _read_store(
             moves = _moves(conn, history.listing)
             cursor_rows = conn.execute('SELECT value FROM rotation_cursor WHERE id = 1').fetchall()
             guards = _guard_flags(conn, (history.entries[path] for path in enumeration))
+            cursor = cursor_rows[0][0] if cursor_rows else 0
+            if type(cursor) is not int:
+                return _unavailable(
+                    ScheduleUnavailableReason.CURSOR_UNAVAILABLE, f'{store.path}: rotation_cursor holds {cursor!r}',
+                )
+            unheated = _unheated_since(conn, cursor)
     except sqlite3.Error as exc:
         return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc}')
-    cursor = cursor_rows[0][0] if cursor_rows else 0
-    if type(cursor) is not int:
-        return _unavailable(
-            ScheduleUnavailableReason.CURSOR_UNAVAILABLE, f'{store.path}: rotation_cursor holds {cursor!r}',
-        )
-    return _StoreView(coverage=coverage, moves=moves, cursor=cursor, guard_flags=guards)
+    return _StoreView(coverage=coverage, moves=moves, cursor=cursor, guard_flags=guards, unheated_since=unheated)
+
+
+def _unheated_since(conn: sqlite3.Connection, cursor: int) -> dict[str, datetime]:
+    """For each file with a would-leak not yet heated at *cursor*, its earliest such would-leak's time.
+
+    A store without the time column holds no such would-leak.
+    """
+    if 'observed_at' not in _columns(conn, 'would_leak'):
+        return {}
+    rows = conn.execute(
+        'SELECT file, MIN(observed_at) FROM would_leak '
+        'WHERE heat_from_cursor > ? AND observed_at IS NOT NULL GROUP BY file',
+        (cursor,),
+    )
+    since: dict[str, datetime] = {}
+    for file, observed_at in rows:
+        moment = _parse_time(observed_at)
+        if moment is not None:
+            since[file] = moment
+    return since
+
+
+def _parse_time(text: str) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        logger.warning('merge test schedule: would-leak time %r is unreadable', text)
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -400,7 +461,12 @@ def _observed_at(row: FlakeOccurrenceRow) -> datetime | None:
     return observed if observed.tzinfo is not None else observed.replace(tzinfo=UTC)
 
 
-def _last_red_at(flake_rows: Sequence[FlakeOccurrenceRow], enumeration: Sequence[str]) -> dict[str, datetime]:
+def _last_red_at(
+    flake_rows: Sequence[FlakeOccurrenceRow],
+    enumeration: Sequence[str],
+    unheated_since: Mapping[str, datetime],
+) -> dict[str, datetime]:
+    """The newest isolation red of each file; a file's reds at or after its unheated would-leak do not count."""
     enumerated = frozenset(enumeration)
     by_suffix = _suffix_index(enumeration)
     newest: dict[str, datetime] = {}
@@ -409,6 +475,8 @@ def _last_red_at(flake_rows: Sequence[FlakeOccurrenceRow], enumeration: Sequence
         if observed is None:
             continue
         for path in _red_candidates(row.test_id, enumerated, by_suffix):
+            if path in unheated_since and observed >= unheated_since[path]:
+                continue
             if path not in newest or observed > newest[path]:
                 newest[path] = observed
     return newest
@@ -469,7 +537,7 @@ def _read_snapshot_sync(
         commit: _covered_at(git, commit, history, line, new_members, in_flight_below)
         for commit in sorted({view.coverage[path] for path in enumeration if path in view.coverage})
     }
-    reds = _last_red_at(flake_rows, enumeration)
+    reds = _last_red_at(flake_rows, enumeration, view.unheated_since)
     files = tuple(
         _file_state(
             path,
@@ -554,6 +622,132 @@ async def record_verdict(
     A file the selection left out is never credited. Coverage means the same under every *mode*.
     """
     await asyncio.to_thread(_record_verdict_sync, store, selection, credited, tip_commit, run_key, now)
+
+
+@dataclass(frozen=True)
+class WouldLeakRow:
+    """One file a record-only selection would have left out of a red verdict that failed on it (§6.5).
+
+    A row written before its time and member columns existed reads them as None and empty.
+    """
+
+    run_key: str
+    file: str
+    cls: str | None
+    cursor: int | None
+    heat_from_cursor: int | None
+    settled: bool
+    joined_to: str | None
+    observed_at: datetime | None
+    request_ids: frozenset[str]
+    task_ids: frozenset[str]
+
+    def __post_init__(self) -> None:
+        require_aware('WouldLeakRow.observed_at', self.observed_at)
+
+    def sighting(self) -> RedSighting | None:
+        if self.observed_at is None:
+            return None
+        return RedSighting(self.file, self.observed_at, self.request_ids, self.task_ids)
+
+
+_WOULD_LEAK_COLUMNS = (
+    'run_key', 'file', 'cls', 'cursor', 'heat_from_cursor', 'settled', 'joined_to', 'observed_at', 'request_ids',
+    'task_ids',
+)
+
+
+def _would_leak_rows(conn: sqlite3.Connection, where: str = '', args: tuple[Any, ...] = ()) -> list[WouldLeakRow]:
+    present = _columns(conn, 'would_leak')
+    selected = ', '.join(name if name in present else 'NULL' for name in _WOULD_LEAK_COLUMNS)
+    rows = conn.execute(f'SELECT {selected} FROM would_leak {where} ORDER BY rowid', args)
+    return [_would_leak_from(row) for row in rows]
+
+
+def _would_leak_from(row: Sequence[Any]) -> WouldLeakRow:
+    run_key, file, cls, cursor, heat, settled, joined_to, observed_at, request_ids, task_ids = row
+    return WouldLeakRow(
+        run_key=run_key,
+        file=file,
+        cls=cls,
+        cursor=cursor,
+        heat_from_cursor=heat,
+        settled=bool(settled),
+        joined_to=joined_to,
+        observed_at=None if observed_at is None else _parse_time(observed_at),
+        request_ids=frozenset(json.loads(request_ids)) if request_ids else frozenset(),
+        task_ids=frozenset(json.loads(task_ids)) if task_ids else frozenset(),
+    )
+
+
+def _joined_to(conn: sqlite3.Connection, row: WouldLeakRow) -> str | None:
+    """The earliest unjoined earlier would-leak of the row's file that the catch rule joins it to."""
+    later = row.sighting()
+    if later is None:
+        return None
+    candidates = _would_leak_rows(conn, 'WHERE file = ? AND run_key != ? AND joined_to IS NULL', (row.file, row.run_key))
+    earlier = sorted(
+        (sighting.observed_at, candidate.run_key)
+        for candidate in candidates
+        if (sighting := candidate.sighting()) is not None and joins(sighting, later)
+    )
+    return earlier[0][1] if earlier else None
+
+
+def _record_would_leaks_sync(store: ScheduleStore, rows: Sequence[WouldLeakRow]) -> None:
+    with _writing(store) as conn:
+        for row in rows:
+            conn.execute(
+                'INSERT OR IGNORE INTO would_leak '
+                '(run_key, file, cls, cursor, heat_from_cursor, settled, joined_to, observed_at, request_ids, task_ids) '
+                'VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
+                (
+                    row.run_key, row.file, row.cls, row.cursor, row.heat_from_cursor, _joined_to(conn, row),
+                    None if row.observed_at is None else row.observed_at.isoformat(),
+                    json.dumps(sorted(row.request_ids)), json.dumps(sorted(row.task_ids)),
+                ),
+            )
+
+
+async def record_would_leaks(store: ScheduleStore, rows: Sequence[WouldLeakRow]) -> None:
+    """Write *rows* unsettled, in one transaction, each joined to an earlier red by ``model.joins``.
+
+    A row's own ``settled`` and ``joined_to`` are not read: a new row is unsettled and its join is computed.
+    A row already written for its run key and file is left as it was.
+    """
+    await asyncio.to_thread(_record_would_leaks_sync, store, tuple(rows))
+
+
+def _settle_would_leaks_sync(store: ScheduleStore, run_key: str) -> int:
+    with _writing(store) as conn:
+        cursor = conn.execute(
+            'UPDATE would_leak SET settled = 1 WHERE run_key = ? AND COALESCE(settled, 0) = 0', (run_key,),
+        )
+    return cursor.rowcount
+
+
+async def settle_would_leaks(store: ScheduleStore, run_key: str) -> int:
+    """Mark *run_key*'s would-leaks settled, once main's probe has answered; returns how many it settled."""
+    return await asyncio.to_thread(_settle_would_leaks_sync, store, run_key)
+
+
+def _read_would_leaks_sync(store: ScheduleStore) -> tuple[WouldLeakRow, ...]:
+    with _reading(store) as conn:
+        return () if conn is None else tuple(_would_leak_rows(conn))
+
+
+async def read_would_leaks(store: ScheduleStore) -> tuple[WouldLeakRow, ...]:
+    """Every would-leak row in write order; none when the store does not exist, which is never created."""
+    return await asyncio.to_thread(_read_would_leaks_sync, store)
+
+
+def recent_red_rows(project_root: Path, since: datetime) -> list[FlakeOccurrenceRow]:
+    """The flake ledger's rows since *since*; none when the project has no runs.db, which is never created.
+
+    Synchronous: call it off the loop thread. The plan CLI and the merge gate both read reds through it.
+    """
+    ledger = ledger_db_path(project_root)
+    return read_occurrences(ledger, since=since.isoformat()) if ledger.exists() else []
 
 
 def _write_move(
