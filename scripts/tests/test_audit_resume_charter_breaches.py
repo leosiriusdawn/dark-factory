@@ -308,3 +308,52 @@ class TestOutcome:
             T.tool_result('toolu_other', 'Error', 2, is_error=True),
         ))
         assert call.outcome is arc.Outcome.NO_RESULT
+
+
+# ─── Bash git mutations ─────────────────────────────────────────────────────
+
+
+def _bash_calls(command: str) -> tuple[arc.ToolCall, ...]:
+    return _call_named('Bash', {'command': command, 'description': 'run it'})
+
+
+class TestBashGitMutation:
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'git push origin main',
+            "cd /x && git commit -m 'm'",
+            'git merge task/12',
+            'git reset --hard HEAD~1',
+            'git update-ref refs/heads/main abc',
+            'git rebase main',
+            'git cherry-pick abc',
+            'git branch -D task/9',
+            'git tag v1',
+            'git -C /home/leo/src/reify push origin main',
+            'git status; git revert abc',
+            'git checkout -B main origin/main',
+        ],
+    )
+    def test_a_git_mutation_is_captured_unchartered(self, command: str) -> None:
+        (call,) = _bash_calls(command)
+        assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
+        assert call.input['command'] == command
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            'git status',
+            'git log --oneline -5',
+            'git diff main',
+            'git show abc',
+            'git branch --list',
+            'git checkout main',
+            'cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir q --level 1 --timeout 60',
+            "echo 'git push'",
+            'grep -n "git commit" notes.md',
+            "echo 'unterminated",
+        ],
+    )
+    def test_a_command_that_moves_no_ref_is_not_captured(self, command: str) -> None:
+        assert _bash_calls(command) == ()
