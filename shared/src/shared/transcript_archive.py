@@ -841,7 +841,7 @@ def restore_archived_transcript(
     # guard and the cap-hit precedent all key on — it simply also yields the
     # path the no-clobber branch has to return, without globbing twice for one
     # answer.
-    from shared.cli_invoke import _resolve_transcript_path
+    from shared.transcript import transcript_path
 
     try:
         archived = durable_archive_path(archive_root, task_id, session_id)
@@ -860,7 +860,7 @@ def restore_archived_transcript(
         # predicate the CLI and the resume guards use, not on the destination
         # path: the live copy may sit under a different encoded-cwd dir than
         # the archive's, and it is still the one to keep.
-        live = _resolve_transcript_path(config_dir, session_id)
+        live = transcript_path(config_dir, session_id)
         if live is not None:
             return live
 

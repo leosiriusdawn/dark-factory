@@ -5,7 +5,7 @@ otherwise-successful ``claude --print`` run ended its turn while a background
 task it started was still pending, and downgrade ``success``→failure so existing
 non-success handling retries/resumes instead of proceeding on a half-done tree.
 What counts as a launch is defined once, by the contract in
-``shared.cli_invoke.detect_ended_awaiting_background``'s docstring.
+``shared.transcript.detect_ended_awaiting_background``'s docstring.
 
 A session reaps by calling a background-management tool named in
 ``_BACKGROUND_REAP_TOOLS``, by issuing any tool_use whose input references the
@@ -45,9 +45,11 @@ from shared.cli_invoke import (
     AgentResult,
     SubprocessResult,
     classify_agent_failure,
+    parse_claude_output,
+)
+from shared.transcript import (
     detect_ended_awaiting_background,
     ended_awaiting_background_for_session,
-    parse_claude_output,
 )
 
 # ── Fixture builders ────────────────────────────────────────────────────────

@@ -45,16 +45,12 @@ from shared.cli_invoke import (
     build_failure_message,
     classify_agent_failure,
     classify_cap_kill,
-    count_transcript_turns,
-    detect_transcript_model_id,
     invoke_claude_agent,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
     is_zero_output_timeout,
     parse_claude_output,
-    read_transcript_records,
     run_cli_subprocess,
-    transcript_model_id_for_session,
 )
 from shared.cost_store import CapReason
 from shared.invocation_outcome import classify_invocation
@@ -65,6 +61,12 @@ from shared.testing_stdin import (
     STDIN_DIGEST_STUB,
     STDIN_STARVATION_STUB,
     make_starving_exec,
+)
+from shared.transcript import (
+    count_transcript_turns,
+    detect_transcript_model_id,
+    read_transcript_records,
+    transcript_model_id_for_session,
 )
 from shared.vllm_bridge_route import VLLM_BRIDGE_ENV, BridgeSettings, bridge_off_env
 from shared.watchdog_bounds import KillRegime

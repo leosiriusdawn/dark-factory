@@ -25,6 +25,11 @@ from typing import Any, TypeGuard
 from shared.cost_store import CapReason
 from shared.mcp_connect_status import FailedMcpServer
 from shared.process_cost import ProcessCostBasis, derive_process_cost
+
+# The wire name of the synthetic tool ``--json-schema`` output rides on; its
+# home is ``shared.transcript``.  ``parse_claude_output`` reads it to spot a
+# denied schema tool.
+from shared.transcript import SCHEMA_OUTPUT_TOOL
 from shared.vllm_bridge_route import BridgeSettings
 
 __all__ = [
@@ -136,13 +141,6 @@ CLI_INPUT_REQUIRED_MARKERS = [
 RESUME_REJECTED_MARKERS = [
     'no conversation found with session id',
 ]
-
-# The wire name of the synthetic tool ``--json-schema`` output rides on.  The
-# tool scoping that keeps it reachable is ``shared.cli_invoke``'s
-# (``build_claude_argv``); ``parse_claude_output`` reads it to spot a denied
-# schema tool.
-SCHEMA_OUTPUT_TOOL = 'StructuredOutput'
-
 
 @dataclass
 class AgentResult:

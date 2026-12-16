@@ -26,9 +26,10 @@ import pytest
 from _deferred_tools_delta import assistant, delta, failed_entry, user
 from _watchdog_fakes import make_watchdog_proc
 
-from shared.cli_invoke import TranscriptWatch, read_transcript_records, run_cli_subprocess
+from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
 from shared.cli_result import SubprocessResult
 from shared.mcp_connect_status import FailedMcpServer
+from shared.transcript import read_transcript_records
 
 pytestmark = pytest.mark.medium
 
