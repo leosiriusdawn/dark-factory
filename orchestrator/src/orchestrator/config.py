@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Literal, NamedTuple, Union, get_args, get_origin
+from typing import Annotated, Any, Literal, NamedTuple, Union, assert_never, get_args, get_origin
 
 import yaml
 from pydantic import (
@@ -1700,6 +1700,10 @@ class VerifyCacheConfig(BaseModel):
         return type(self).model_validate({**self.model_dump(), fields.mode: mode})
 
 
+#: Which verify hosts may run a deep chain's tip (task 7825); MergeDeepConfig.allows_chain_tip is its meaning.
+ChainTipHosts = Literal['any', 'remote_only']
+
+
 class MergeDeepConfig(BaseModel):
     """Deep merge-ahead chains (task 3183, plans/deep-merge-ahead-prd.md α).
 
@@ -1719,6 +1723,9 @@ class MergeDeepConfig(BaseModel):
     ``chain_build_timeout_secs`` bounds one chain build (lane acquisition plus
     the merges) in the dispatched item's verify task
     (``SpeculativeMergeWorker._build_planned_chain``).
+
+    ``chain_tip_hosts`` is the host-locality leaf: which verify hosts may run a
+    chain's tip, decided by :meth:`allows_chain_tip` (task 7825).
 
     Plain BaseModel (no ``frozen``, no ``validate_assignment``) so ``_set_leaf``
     can mutate it in place on hot-reload and held references observe the update
@@ -1762,6 +1769,28 @@ class MergeDeepConfig(BaseModel):
             'with a WARNING. Read live at each chain\'s confirm; must be > 0.'
         ),
     )
+    chain_tip_hosts: ChainTipHosts = Field(
+        default='any',
+        description=(
+            'Which verify hosts may run a deep chain\'s tip. "any" (the default) '
+            'chains on whichever host lease the dispatch holds. "remote_only" '
+            'declines the chain when the dispatch\'s lease is local, before any '
+            'queue scan, lane or seed, and the dispatch takes the ordinary '
+            'adjacent verify. With every remote host quarantined or parked, '
+            'remote_only means no chains at all, which is intended. Read live '
+            'per dispatch; validated at load.'
+        ),
+    )
+
+    def allows_chain_tip(self, *, is_local: bool) -> bool:
+        """Whether a chain tip may be verified on a host of this locality."""
+        match self.chain_tip_hosts:
+            case 'any':
+                return True
+            case 'remote_only':
+                return not is_local
+            case unreachable:
+                assert_never(unreachable)
 
 
 class MergeScreenConfig(BaseModel):
