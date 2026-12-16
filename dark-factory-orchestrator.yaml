@@ -1100,6 +1100,15 @@ verify_env:
   # runs — those still skip quietly, as 3247 deliberately decided. This only
   # arms the override for the one context (the verify host) already known-good.
   DF_REQUIRE_SANDBOX_TESTS: "1"
+  # Raises the V8 heap ceiling for every node process a verify leg spawns:
+  # all pyright legs, local and remote (the task/merge specs ship verify_env).
+  # The orchestrator pyright leg peaks at node's ~4 GB default and OOMed on
+  # remote hosts (esc-11756-1). Keep it top-level: a module-level verify_env
+  # makes orchestrator/src/orchestrator/task_verify_spec.py::build_task_verify_spec
+  # raise, and the fallback chain's clauses must stay bare. Green-tier
+  # (reload_config). Floor pinned by orchestrator/tests/test_verify_env_node_heap.py;
+  # operator detail in OPERATIONS.md §10 Troubleshooting.
+  NODE_OPTIONS: "--max-old-space-size=8192"
 
 # Lever C HOST-ENVIRONMENT divergence probes (task 4537).
 #

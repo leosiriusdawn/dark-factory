@@ -68,15 +68,33 @@ def _node_heap_limit_bytes(env: dict[str, str]) -> int:
     return int(proc.stdout)
 
 
-@pytest.mark.parametrize('role', _ROLES)
-def test_resolved_verify_env_raises_node_heap_for_every_role(
-    committed_config: OrchestratorConfig, role,
-):
-    resolved = _resolve_verify_env(committed_config, None, role=role)
+def _resolved_with_node_options(
+    config: OrchestratorConfig, role: Literal['merge', 'task', 'background'],
+) -> dict[str, str]:
+    resolved = _resolve_verify_env(config, None, role=role)
     assert NODE_OPTIONS_VAR in resolved, (
         f'role={role!r}: {NODE_OPTIONS_VAR} is absent from the resolved verify '
         f'env; add it to the top-level verify_env of dark-factory-orchestrator.yaml.'
     )
+    return resolved
+
+
+@pytest.mark.parametrize('role', _ROLES)
+def test_resolved_verify_env_carries_node_options_for_every_role(
+    committed_config: OrchestratorConfig, role,
+):
+    _resolved_with_node_options(committed_config, role)
+
+
+# Spawning node is the large cost class (docs/test-cost-classes.md), so this
+# runs on the cost-class-off-gate-orchestrator offline-lane entry; the presence
+# checks above and below stay on the gate.
+@pytest.mark.large
+@pytest.mark.parametrize('role', _ROLES)
+def test_resolved_verify_env_raises_node_heap_for_every_role(
+    committed_config: OrchestratorConfig, role,
+):
+    resolved = _resolved_with_node_options(committed_config, role)
     # Drop any inherited value: verify runs this test with verify_env applied,
     # so an ambient NODE_OPTIONS would let a deleted yaml key pass vacuously.
     env = {k: v for k, v in os.environ.items() if k != NODE_OPTIONS_VAR} | resolved
