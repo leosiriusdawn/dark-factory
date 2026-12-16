@@ -2996,10 +2996,9 @@ payload):
 - `early_start_dispatched`: the branch was started on a base built from main
   and the tips (`base`, `main`, `edges`).
 - `early_start_base_refused`: the start was abandoned before its first agent
-  ran, back to `pending` without a count. `reason` is one of
-  `orchestrator/src/orchestrator/queued_work_launch.py::LaunchRefusal`
-  (`tips_do_not_merge`, `replay_conflicts`, `not_sealed`, `tip_unreadable`,
-  `worktree_dirty`, `git_failed`, `ledger_failed`).
+  ran, back to `pending` without a count. `reason` is a value of
+  `orchestrator/src/orchestrator/queued_work_launch.py::LaunchRefusal`, which
+  lists them all.
 - `early_start_waiting`: the task reached merge entry and is sealed, waiting
   for the attempts it names to land.
 - `early_start_settled`: its own commits were replayed onto main and its
@@ -3029,7 +3028,9 @@ payload):
 
 **Escalations.** A wait at merge entry holds the task's slot and files, and
 its owners are the live attempts it waits on. After
-`early_start.merge_entry_alert_secs` (36 h) one L1 escalation, category
+`early_start.merge_entry_alert_secs` (its default: `uv run --project
+orchestrator orchestrator describe-config-key
+early_start.merge_entry_alert_secs`) one L1 escalation, category
 `merge_request_stuck`, agent role `harness-queued-work-settle`, names them; it
 stays open while the wait lasts and is resolved when the wait ends. After
 `early_start.unknown_streak_alert` unknown answers in a row to "where is that
@@ -3047,14 +3048,15 @@ With it off, everything this section describes is a read: no scheduling
 decision changes.
 
 **The self-pause.** When `early_start.refusal_streak_pause` starts on queued
-work in a row, across tasks, are abandoned for a fault (`tip_unreadable`,
-`git_failed`, `ledger_failed`; the other refusals are expected and do not
-count, per `orchestrator/src/orchestrator/queued_work_launch.py::_POLICY`), the feature pauses
-itself: it emits
-`early_start_paused` with the reasons and files one `infra_issue` escalation
-(sentinel `__queued_work_paused__`). Ordinary starts go on. To resume, fix the
-fault, then switch `early_start.enabled` off and reload, then on and reload. The
-pause escalation is resolved when the switch is seen off. A restart also ends
+work in a row, across tasks, are abandoned for a fault (a refusal whose
+`orchestrator/src/orchestrator/queued_work_launch.py::RefusalPolicy` has
+`fault` set; the other refusals are expected and do not count), the feature
+pauses itself: it emits `early_start_paused` with the reasons and files one
+`infra_issue` escalation (sentinel `__queued_work_paused__`). Ordinary starts
+go on. To resume, fix the fault, then switch `early_start.enabled` off and
+reload, leave it off for at least one scheduler pass, then switch it on and
+reload: a switch turned off and on again before a pass reads it off does not
+end the pause. The pause escalation is resolved when the switch is seen off. A restart also ends
 the pause, since it is kept in memory only, and closes an orphaned pause
 escalation.
 
