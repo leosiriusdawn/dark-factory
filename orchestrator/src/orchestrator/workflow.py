@@ -4860,7 +4860,8 @@ class TaskWorkflow:
         instead of rebasing and submitting; it counts as one of
         ``max_merge_retries``, standing for the failed attempt it records.
         A backstop REQUEUED (the lane refused the branch as built on unlanded
-        work, and it settles in its slot) is not one of ``max_merge_retries``.
+        work, and it settles in its slot) is not one of ``max_merge_retries``;
+        a second backstop refusal in one merge phase blocks the task.
         """
         assert self.worktree is not None  # guaranteed by _setup_worktree_and_artifacts
         # Train members hold at merge-deferred instead of merging;
@@ -4969,6 +4970,7 @@ class TaskWorkflow:
 
         replay = repair_first
         counted = 0
+        backstop_taken = False
         while counted < self.config.max_merge_retries:
             merge_outcome = await self._merge_attempt(branch_name, replay)
             replay = None
@@ -5006,7 +5008,23 @@ class TaskWorkflow:
             # backstop REQUEUED involved no steward, and counting it blocked a
             # settle on the last attempt as 'retries exhausted' (task 14115).
             backstop = self._backstop_refusal is not None
-            if not backstop:
+            if backstop and backstop_taken:
+                # Its settle dropped the record, so a second refusal means the
+                # record was written again behind it: an anomaly for a human,
+                # not another retry. Exits the slot (MERGE_PHASE_RATIONALE in
+                # _merge_attempt), so never merge_phase=True.
+                # Kept short enough that the 200-char summary still carries
+                # the lane's reason prefix.
+                second = (
+                    'Merge lane refused the branch as built on unlanded work '
+                    'twice in one merge phase; only the first is settled in '
+                    "slot, so no resubmit. The lane's second refusal: "
+                    f'{self._backstop_refusal}'
+                )
+                return await self._mark_blocked(second, detail=second)
+            if backstop:
+                backstop_taken = True
+            else:
                 counted += 1
 
             # The backstop (plans/start-on-queued-work-prd.md 5.8): a branch
