@@ -30,10 +30,15 @@ from __future__ import annotations
 import collections
 import json
 import os
+import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path, PurePath
 from typing import Final, TypeGuard
 
 import _checkout as _checkout
+from shared.project_layout import agent_transcripts_dir
 from shared.transcript_fields import is_list, is_non_empty_str, record_field
 
 # ----------------------------------------------------------------------------- constants
@@ -66,6 +71,56 @@ _META_LINE_MAX_BYTES: Final = 100_000
 _USAGE_INPUT_KEYS: Final = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
 TOOL_SEARCH: Final = 'ToolSearch'
 _SELECT_PREFIX: Final = 'select:'
+
+DISPATCHED: Final = 'dispatched'
+HOME: Final = 'home'
+_SUBAGENTS_DIR: Final = 'subagents'
+_TRANSCRIPT_SUFFIX: Final = '.jsonl'
+
+RECON_PROJECT: Final = 'fused-memory-recon'
+OTHER_PROJECT: Final = 'other'
+STUB_EMPTY: Final = 'stub-empty'
+
+#: (system-prompt fingerprint prefix, session type, project override). The
+#: first matching prefix wins, so order matters. Ported verbatim from the
+#: study's classify.py, whose classify_rules.md names each prompt's source.
+ROLE_RULES: Final[tuple[tuple[str, str, str | None], ...]] = (
+    ('You are the task curator', 'curator', RECON_PROJECT),
+    ('You are a TDD implementer', 'implementer', None),
+    ('You are a code reviewer specializing in: **Comprehensive', 'reviewer-comprehensive', None),
+    ('You are a code reviewer', 'reviewer-other', None),
+    ('You are a TDD architect', 'planner', None),
+    ('You are a Memory Consolidator', 'recon-stage1-consolidator', RECON_PROJECT),
+    ('You are an Integrity Check agent', 'recon-stage2-integrity', RECON_PROJECT),
+    ('You are a Task-Knowledge Sync agent', 'recon-stage3-task-sync', RECON_PROJECT),
+    ('You are a Quality Judge', 'recon-judge', RECON_PROJECT),
+    ('You are the pack judge', 'fm-pack-judge', RECON_PROJECT),
+    ('You are a task-routing classifier', 'fm-path-scope-classifier', RECON_PROJECT),
+    ('# Rater brief: the subject-level', 'fm-write-triage-rater', RECON_PROJECT),
+    ('You are a Codebase Explorer', 'recon-verifier', RECON_PROJECT),
+    ('You are a task steward', 'steward', None),
+    ('You are a precise CLASSIFICATION JUDGE', 'resettled-adjudicator', None),
+    ('You are a debugger', 'debugger', None),
+    ('# Unblock-Auto', 'unblock-auto', None),
+    ('You are a merge conflict resolver', 'merge-fix', None),
+    ('You are a SIMPLE_TASK agent', 'simple-task', None),
+    ('You are an integration reviewer', 'integration-reviewer', None),
+    ('# Escalation Watcher (Autonomous)', 'escalation-watcher-auto', None),
+)
+
+#: (subagent system-prompt fingerprint prefix, subtype), first match wins.
+SUBAGENT_RULES: Final[tuple[tuple[str, str], ...]] = (
+    ('You are one seat on a roster', 'team-seat'),
+    ('You are a subagent spawned by a workflow', 'workflow-seat'),
+    ('You are an agent for Claude Code', 'agent-tool'),
+    ('You are a file search specialist', 'agent-tool-explore'),
+    ('You are the Claude guide agent', 'agent-tool-guide'),
+)
+
+#: A home session whose recorded cwd is under one of these, and under no given
+#: project root, is eval scratch rather than interactive or headless work.
+SCRATCH_CWD_ROOTS: Final = (Path('/tmp'), Path('/var/tmp'), Path.home() / '.cache')
+_HEADLESS_ENTRYPOINTS: Final = ('sdk-cli', 'sdk-ts')
 
 
 def _compact_json(value: object) -> str:
@@ -382,3 +437,194 @@ def scan_transcript(path: str | os.PathLike[str]) -> SessionScan:
     except Exception as exc:  # one bad file must never abort a run
         return scanner.result(os.fspath(path), error=f'{type(exc).__name__}: {exc}')
     return scanner.result(os.fspath(path))
+
+
+# ----------------------------------------------------------------------------- discovery
+
+
+@dataclass(frozen=True)
+class Window:
+    """Whole UTC days: a file is in when its mtime is in [since 00:00Z, until+1 day 00:00Z)."""
+
+    since: date
+    until: date
+
+    def contains(self, mtime: float) -> bool:
+        start = datetime.combine(self.since, time.min, tzinfo=UTC).timestamp()
+        end = datetime.combine(self.until + timedelta(days=1), time.min, tzinfo=UTC).timestamp()
+        return start <= mtime < end
+
+
+@dataclass(frozen=True)
+class TranscriptRef:
+    """Where one transcript file sits. ``project`` is the project-root name for the dispatched corpus, else None."""
+
+    path: str
+    corpus: str
+    corpus_root: str
+    project: str | None
+    is_subagent: bool
+    session_id: str
+    parent_session_id: str | None
+
+
+def _transcript_ref(path: Path, corpus: str, corpus_root: Path, project: str | None) -> TranscriptRef:
+    # Agent-tool subagents sit at <sid>/subagents/<agent>.jsonl and workflow
+    # seats one level deeper (<sid>/subagents/workflows/<wf>/<agent>.jsonl), so
+    # the session is the directory above the last 'subagents' component.
+    directories = path.relative_to(corpus_root).parts[:-1]
+    is_subagent = _SUBAGENTS_DIR in directories
+    parent: str | None = None
+    if is_subagent:
+        last = len(directories) - 1 - directories[::-1].index(_SUBAGENTS_DIR)
+        parent = directories[last - 1] if last > 0 else None
+    return TranscriptRef(
+        path=str(path), corpus=corpus, corpus_root=str(corpus_root), project=project,
+        is_subagent=is_subagent, session_id=path.stem, parent_session_id=parent,
+    )
+
+
+def _walk_corpus(corpus_root: Path, corpus: str, project: str | None, window: Window) -> list[TranscriptRef]:
+    refs: list[TranscriptRef] = []
+    if not corpus_root.is_dir():
+        return refs
+    for dirpath, dirnames, filenames in os.walk(corpus_root):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            if not filename.endswith(_TRANSCRIPT_SUFFIX):
+                continue
+            path = Path(dirpath) / filename
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if window.contains(mtime):
+                refs.append(_transcript_ref(path, corpus, corpus_root, project))
+    return refs
+
+
+def discover(project_roots: Iterable[Path], claude_projects_dir: Path, window: Window) -> list[TranscriptRef]:
+    """Every in-window transcript: each root's dispatched archive, then the CLI's projects dir.
+
+    A root or directory that does not exist is skipped.
+    """
+    refs: list[TranscriptRef] = []
+    for root in project_roots:
+        refs.extend(_walk_corpus(agent_transcripts_dir(root), DISPATCHED, Path(root).name, window))
+    refs.extend(_walk_corpus(Path(claude_projects_dir), HOME, None, window))
+    return refs
+
+
+# ----------------------------------------------------------------------------- classification
+
+
+@dataclass(frozen=True)
+class ClassifiedSession:
+    ref: TranscriptRef
+    scan: SessionScan
+    session_type: str
+    project: str
+
+
+def _encode_path(path: PurePath) -> str:
+    """The CLI's directory-name encoding of a cwd: every non-alphanumeric character becomes '-'."""
+    return re.sub(r'[^A-Za-z0-9]', '-', str(path))
+
+
+def _encoded_cwd(ref: TranscriptRef) -> str | None:
+    parts = PurePath(ref.path).relative_to(ref.corpus_root).parts
+    index = 1 if ref.corpus == DISPATCHED else 0
+    return parts[index] if len(parts) > index + 1 else None
+
+
+def _longest_containing(cwd: str | None, encoded: str | None, roots: Sequence[Path]) -> Path | None:
+    """The deepest of *roots* containing the recorded cwd, else (no cwd) matching the encoded dir name."""
+    if cwd is not None:
+        matches = [root for root in roots if PurePath(cwd).is_relative_to(root)]
+    elif encoded is not None:
+        matches = [root for root in roots if encoded == _encode_path(root) or encoded.startswith(_encode_path(root) + '-')]
+    else:
+        matches = []
+    return max(matches, key=lambda root: len(root.parts), default=None)
+
+
+def _home_project_root(ref: TranscriptRef, scan: SessionScan, project_roots: Sequence[Path]) -> Path | None:
+    return _longest_containing(scan.cwd, _encoded_cwd(ref), project_roots)
+
+
+def _is_scratch(ref: TranscriptRef, scan: SessionScan, project_roots: Sequence[Path]) -> bool:
+    if ref.corpus != HOME or _home_project_root(ref, scan, project_roots) is not None:
+        return False
+    return _longest_containing(scan.cwd, _encoded_cwd(ref), SCRATCH_CWD_ROOTS) is not None
+
+
+def _role(fingerprint: str) -> tuple[str | None, str | None]:
+    for prefix, session_type, project in ROLE_RULES:
+        if fingerprint.startswith(prefix):
+            return session_type, project
+    return None, None
+
+
+def _own_kind(ref: TranscriptRef, scan: SessionScan, project_roots: Sequence[Path]) -> tuple[str, str | None]:
+    """(session type, project override), ignoring subagent-ness. The study's classify.py::own_kind."""
+    fingerprint = (scan.fingerprint or '').strip()
+    role, project = _role(fingerprint)
+    scratch = _is_scratch(ref, scan, project_roots)
+    if role is not None:
+        return ('eval-scratch' if scratch and role == 'simple-task' else role), project
+    if not fingerprint and not scan.n_requests:
+        return STUB_EMPTY, None
+    if ref.corpus == DISPATCHED:
+        return 'unknown', None
+    if scratch:
+        return 'eval-scratch', None
+    if scan.entrypoint in _HEADLESS_ENTRYPOINTS:
+        return 'headless', None
+    return 'interactive', None
+
+
+def _subagent_subtype(scan: SessionScan) -> str | None:
+    fingerprint = (scan.fingerprint or '').strip()
+    return next((subtype for prefix, subtype in SUBAGENT_RULES if fingerprint.startswith(prefix)), None)
+
+
+def _parent_kind(parent_type: str | None, corpus: str) -> str:
+    """A subagent's label prefix, from its parent's own type. A missing or stub parent defaults by corpus."""
+    if parent_type is None or parent_type == STUB_EMPTY:
+        return 'interactive' if corpus == HOME else 'dispatched'
+    if parent_type in ('interactive', 'eval-scratch', 'headless'):
+        return parent_type
+    return 'dispatched'
+
+
+def _project(ref: TranscriptRef, scan: SessionScan, override: str | None, project_roots: Sequence[Path]) -> str:
+    if override is not None:
+        return override
+    if ref.corpus == DISPATCHED:
+        return ref.project or OTHER_PROJECT
+    root = _home_project_root(ref, scan, project_roots)
+    return root.name if root is not None else OTHER_PROJECT
+
+
+def classify(
+    sessions: Iterable[tuple[TranscriptRef, SessionScan]], project_roots: Iterable[Path]
+) -> list[ClassifiedSession]:
+    """Label each session with its session type and project, in input order.
+
+    A subagent's type is '<parent kind>-subagent/<subtype>', its parent found by
+    (corpus root, session id) among the main transcripts.
+    """
+    roots = tuple(Path(root) for root in project_roots)
+    pairs = list(sessions)
+    own = {ref.path: _own_kind(ref, scan, roots) for ref, scan in pairs}
+    main_types = {(ref.corpus_root, ref.session_id): own[ref.path][0] for ref, _ in pairs if not ref.is_subagent}
+    classified: list[ClassifiedSession] = []
+    for ref, scan in pairs:
+        session_type, override = own[ref.path]
+        if ref.is_subagent:
+            parent_type = main_types.get((ref.corpus_root, ref.parent_session_id or ''))
+            stub_default = STUB_EMPTY if session_type == STUB_EMPTY else 'unclassified'
+            subtype = _subagent_subtype(scan) or stub_default
+            session_type = f'{_parent_kind(parent_type, ref.corpus)}-subagent/{subtype}'
+        classified.append(ClassifiedSession(ref, scan, session_type, _project(ref, scan, override, roots)))
+    return classified

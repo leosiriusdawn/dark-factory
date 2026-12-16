@@ -698,3 +698,16 @@ def test_a_home_cwd_maps_to_the_project_root_containing_it(tmp_path: Path) -> No
 
     assert (inside.session_type, inside.project) == ('interactive', 'projA')
     assert outside.project == 'other'
+
+
+def test_a_workflow_seat_nested_below_subagents_is_a_subagent_of_the_session(tmp_path: Path) -> None:
+    # Measured layout: workflow seats are written to
+    # <sid>/subagents/workflows/<workflow id>/agent-*.jsonl, one level deeper than Agent-tool subagents.
+    home = tmp_path / 'claude-projects'
+    seat = _touch(home / '-work-x' / SID / 'subagents' / 'workflows' / 'wf_bd4e530f' / 'agent-3.jsonl',
+                  _utc(2026, 12, 9))
+
+    [ref] = tsr.discover([], home, window())
+
+    assert ref.path == str(seat)
+    assert (ref.is_subagent, ref.session_id, ref.parent_session_id) == (True, 'agent-3', SID)
