@@ -373,3 +373,138 @@ def test_a_missing_file_yields_a_scan_with_error_set(tmp_path: Path) -> None:
 
     assert scan.error is not None
     assert 'absent.jsonl' in scan.path
+
+
+# ----------------------------------------------------------------------------- extraction: call half
+
+ADD_MEMORY = 'mcp__fused-memory__add_memory'
+RESOLVE_ISSUE = 'mcp__escalation__resolve_issue'
+REFUSAL = {'error': 'declared_referent_conflict', 'error_type': 'DeclaredReferentConflictRejected'}
+
+
+def text_blocks(text: str) -> list[dict]:
+    return [{'type': 'text', 'text': text}]
+
+
+def tool_refs(*names: str) -> list[dict]:
+    return [{'type': 'tool_reference', 'tool_name': name} for name in names]
+
+
+def calls_session(tmp_path: Path, *records: Mapping) -> tsr.SessionScan:
+    return tsr.scan_transcript(write_transcript(tmp_path / 's.jsonl', minimal_session(*records)))
+
+
+def test_tool_calls_count_each_tool_use_id_once(tmp_path: Path) -> None:
+    bash_1 = tool_use('toolu_1', 'Bash', {'command': 'ls'})
+    scan = calls_session(
+        tmp_path,
+        assistant('msg_2', content=[bash_1]),
+        # The same streamed message written again with one more block.
+        assistant('msg_2', content=[bash_1, tool_use('toolu_2', 'Read', {'file_path': '/x'})]),
+        assistant('msg_3', content=[tool_use('toolu_3', 'Bash', {'command': 'pwd'})]),
+    )
+
+    assert scan.tool_calls == {'Bash': 2, 'Read': 1}
+
+
+def test_loads_are_tool_reference_names_from_select_and_keyword_searches(tmp_path: Path) -> None:
+    scan = calls_session(
+        tmp_path,
+        assistant('msg_2', content=[tool_use('toolu_s', 'ToolSearch', {'query': 'select:WebFetch'})]),
+        user([tool_result('toolu_s', tool_refs('WebFetch'))]),
+        assistant('msg_3', content=[tool_use('toolu_k', 'ToolSearch', {'query': 'memory search'})]),
+        user([tool_result('toolu_k', tool_refs(ADD_MEMORY, 'mcp__fused-memory__search'))]),
+    )
+
+    assert scan.loads_via_toolsearch == ('WebFetch', ADD_MEMORY, 'mcp__fused-memory__search')
+    assert scan.toolsearch_misses == {}
+
+
+def _error_session(tmp_path: Path, result: Mapping, name: str = ADD_MEMORY) -> tsr.SessionScan:
+    return calls_session(
+        tmp_path,
+        assistant('msg_2', content=[tool_use('toolu_e', name, {'content': 'x'})]),
+        user([result]),
+    )
+
+
+def test_is_error_flag_counts_as_an_error_call(tmp_path: Path) -> None:
+    scan = _error_session(tmp_path, tool_result(
+        'toolu_e', '1 validation error for add_memory\ncategory\n  Input should be ...', is_error=True,
+    ), name=RESOLVE_ISSUE)
+
+    assert scan.error_calls == {RESOLVE_ISSUE: 1}
+
+
+def test_a_json_string_error_dict_counts_as_an_error_call(tmp_path: Path) -> None:
+    scan = _error_session(tmp_path, tool_result('toolu_e', json.dumps(REFUSAL)))
+
+    assert scan.error_calls == {ADD_MEMORY: 1}
+
+
+def test_an_error_dict_in_text_blocks_counts_as_an_error_call(tmp_path: Path) -> None:
+    scan = _error_session(tmp_path, tool_result('toolu_e', text_blocks(json.dumps(REFUSAL, indent=2))))
+
+    assert scan.error_calls == {ADD_MEMORY: 1}
+
+
+def test_a_non_empty_error_type_without_an_error_key_counts(tmp_path: Path) -> None:
+    payload = {'error_type': 'ProceduralKnowledgeNearDuplicateWriteRejected', 'detail': 'near duplicate'}
+    scan = _error_session(tmp_path, tool_result('toolu_e', json.dumps(payload)))
+
+    assert scan.error_calls == {ADD_MEMORY: 1}
+
+
+def test_success_replies_and_non_dicts_are_not_error_calls(tmp_path: Path) -> None:
+    results = [
+        json.dumps({'memory_ids': ['m1'], 'store_errors': {}}),
+        json.dumps({'error': None, 'ids': ['m2']}),
+        text_blocks('Stored memory m3. error: none'),
+        json.dumps([{'error': 'inside an array'}]),
+        json.dumps({'error': '', 'error_type': ''}),
+    ]
+    records: list[Mapping] = []
+    for index, content in enumerate(results):
+        records.append(assistant(f'msg_{index + 10}', content=[tool_use(f'toolu_{index}', ADD_MEMORY)]))
+        records.append(user([tool_result(f'toolu_{index}', content, is_error=False)]))
+
+    scan = calls_session(tmp_path, *records)
+
+    assert scan.tool_calls == {ADD_MEMORY: len(results)}
+    assert scan.error_calls == {}
+
+
+def test_a_repeated_result_counts_once_and_an_orphan_result_is_ignored(tmp_path: Path) -> None:
+    refusal = tool_result('toolu_e', json.dumps(REFUSAL))
+    scan = calls_session(
+        tmp_path,
+        assistant('msg_2', content=[tool_use('toolu_e', ADD_MEMORY)]),
+        user([refusal]),
+        user([refusal]),
+        user([tool_result('toolu_orphan', 'boom', is_error=True)]),
+    )
+
+    assert scan.error_calls == {ADD_MEMORY: 1}
+
+
+def test_select_misses_are_counted_per_requested_name(tmp_path: Path) -> None:
+    scan = calls_session(
+        tmp_path,
+        # Partial miss: only one of the two names comes back.
+        assistant('msg_2', content=[tool_use('toolu_p', 'ToolSearch', {'query': 'select:mcp__a__x, Grep'})]),
+        user([tool_result('toolu_p', tool_refs('mcp__a__x'))]),
+        # Total miss: the result is a string.
+        assistant('msg_3', content=[tool_use('toolu_t', 'ToolSearch', {'query': 'select:mcp__a__x,Grep'})]),
+        user([tool_result('toolu_t', 'No matching deferred tools found for the query.')]),
+        # A keyword query that finds nothing never records a miss.
+        assistant('msg_4', content=[tool_use('toolu_k', 'ToolSearch', {'query': 'slack send'})]),
+        user([tool_result('toolu_k', 'No matching deferred tools found for the query.')]),
+    )
+
+    assert scan.toolsearch_misses == {'Grep': 2, 'mcp__a__x': 1}
+    assert scan.loads_via_toolsearch == ('mcp__a__x',)
+
+
+def test_select_names_parse_splits_on_commas_and_strips() -> None:
+    assert tsr.select_names('select: mcp__a__x , Grep,,Read ') == ('mcp__a__x', 'Grep', 'Read')
+    assert tsr.select_names('slack send') == ()
