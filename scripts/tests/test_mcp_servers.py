@@ -18,6 +18,8 @@ from shared.mcp_session import McpCallError
 from shared.testing_mcp_stub import RecordedRequest, StubAnswer, StubMcpServer
 from shared.testing_sockets import refused_port
 
+pytestmark = pytest.mark.whole_tree_guard
+
 # ---------------------------------------------------------------------------
 # Where the servers are.
 
