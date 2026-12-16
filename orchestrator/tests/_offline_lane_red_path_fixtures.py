@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import sys
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -844,21 +845,27 @@ class RedPathLane:
         self.worker = self.build_worker()
 
     @contextlib.contextmanager
-    def fail_episode_saves(self) -> Iterator[asyncio.Event]:
-        """Inside, every episode save raises ``OSError``; the yielded event is set when one is attempted.
+    def stall_episode_saves(self) -> Iterator[asyncio.Event]:
+        """Inside, an episode save stalls on its executor thread until the context exits, then raises ``OSError``.
 
-        The engine saves off the loop, so the event is set through the loop.
+        The yielded event is set, through the loop, when a save is attempted.  A drive
+        held until then stops the worker with that save still in flight, as a restart would.
         """
         attempted = asyncio.Event()
         loop = asyncio.get_running_loop()
+        released = threading.Event()
 
-        def refused_save(store: EpisodeStore, record: CommandRecord) -> None:
+        def stalled_save(store: EpisodeStore, record: CommandRecord) -> None:
             loop.call_soon_threadsafe(attempted.set)
+            released.wait()
             raise OSError(f'the test refuses to save the episodes of {record.command}')
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(EpisodeStore, 'save', refused_save)
-            yield attempted
+            patch.setattr(EpisodeStore, 'save', stalled_save)
+            try:
+                yield attempted
+            finally:
+                released.set()
 
     def build_worker(self) -> OfflineLaneWorker:
         return OfflineLaneWorker(
