@@ -68,6 +68,7 @@ from escalation.abandon_children import (
 )
 from escalation.action_effects import effect_for
 from escalation.agent_tool_descriptions import (
+    ESCALATE_BLOCKER_DESCRIPTION,
     MERGE_REQUEST_DESCRIPTION,
     PROMOTE_TO_L2_DESCRIPTION,
     RESOLVE_ISSUE_DESCRIPTION,
@@ -2351,7 +2352,7 @@ def create_server(
         # No 'action' key — that is only on the blocker path.
         return await _chokepoint_or_submit(esc, terminal_state_is_the_bug)
 
-    @mcp.tool()
+    @mcp.tool(description=ESCALATE_BLOCKER_DESCRIPTION)
     async def escalate_blocker(
         task_id: str,
         agent_role: str,

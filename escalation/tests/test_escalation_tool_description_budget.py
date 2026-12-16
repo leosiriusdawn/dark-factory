@@ -35,7 +35,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'clear_verify_host_quarantine': 750,
         'declare_pin': 4750,
         'ensure_main_fix_task': 500,
-        'escalate_blocker': 3250,
+        'escalate_blocker': 3000,
         'escalate_info': 3750,
         'evict_workflow': 1250,
         'get_escalation': 250,

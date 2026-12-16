@@ -15,12 +15,19 @@ drift from the check. Nothing here imports ``escalation.server``.
 
 from __future__ import annotations
 
+from escalation.categories import EscalationCategory
 from escalation.grant_delivery import GrantDelivery
 from escalation.models import (
+    ACTION_KEEP_DRIVING,
+    ACTION_TERMINATE_CLEANLY,
+    AGENT_FILABLE_LEVELS,
+    BORN_AT_L2_SEVERITIES,
+    HARNESS_SENTINEL_ROLE_PREFIXES,
     KNOWN_SEVERITIES,
     NOTE_TO_FILE_CLASS,
     RESOLUTION_CLASS_REQUIRED_CODE,
     RESOLUTION_CLASSES,
+    STATUS_ACCEPTED_UNPERSISTED,
 )
 
 RESOLVE_ISSUE_DESCRIPTION = f"""\
@@ -108,4 +115,48 @@ Refusals. Nothing is minted or folded:
 - sentinel_task_id_required: re-issue with a task_id from required_task_ids.
 - level_forbidden: this identity may not mint an L2.
 - an error with no code: a bad argument (empty member_ids, a root_cause with no word character, an unknown severity or category).
+"""
+
+_AGENT_FILING_CATEGORIES = (
+    EscalationCategory.SCOPE_VIOLATION,
+    EscalationCategory.DESIGN_CONCERN,
+    EscalationCategory.CLEANUP_NEEDED,
+    EscalationCategory.DEPENDENCY_DISCOVERED,
+    EscalationCategory.RISK_IDENTIFIED,
+    EscalationCategory.INFRA_ISSUE,
+)
+
+# What escalate_blocker and escalate_info share: the observations rule and the
+# common arguments. It ends inside the Args list, so each tool continues that
+# list with its own arguments.
+_FILING_CONTRACT = f"""\
+State observations as fact. In summary, detail and each evidence observation record only what you measured; put any cause on its own line prefixed 'Hypothesis:'. Never recommend a destructive intervention (a ref move, a rewind) on a single observation: re-run or re-measure first.
+
+Args:
+- task_id: the task the filing is about. agent_role: your role.
+- category: {', '.join(_AGENT_FILING_CATEGORIES)}. Any registered escalation category is accepted; an unregistered one is refused, naming the closest.
+- summary: one line. detail: the full context. suggested_action: what you propose (optional).
+- worktree, workflow_state: your worktree path and the workflow's state (optional).
+- evidence: optional raw observations, each {{observation, measured_at, ref}}: a HEAD sha, a rerun result, a raw exit code. Stored verbatim.
+- terminal_state_is_the_bug: True when the filing stands although its task is already terminal; it then skips the auto-resolve that closes such a filing.
+- project_root: optional; when given it must name the project root this store serves, else an error and nothing is filed.
+- severity: one of {', '.join(sorted(KNOWN_SEVERITIES))}; an unknown value is refused. {' and '.join(sorted(BORN_AT_L2_SEVERITIES))} go straight to a human at L2 and are reserved for harness sentinels (agent_role starting with {' or '.join(HARNESS_SENTINEL_ROLE_PREFIXES)}): any other role's filing at either is downgraded to 'blocking'.
+"""
+
+ESCALATE_BLOCKER_DESCRIPTION = f"""\
+Report a problem that blocks your task; severity defaults to 'blocking'. For an observation you can work past, use escalate_info.
+
+After the call, read the reply's action:
+- '{ACTION_TERMINATE_CLEANLY}': commit any in-progress work, log your iteration and STOP. Do not retry: the handler resolves the issue and you will be re-invoked.
+- '{ACTION_KEEP_DRIVING}': it comes with status '{STATUS_ACCEPTED_UNPERSISTED}'. The filing was accepted but nothing is confirmed on disk, so no handler may ever see it. Do not stop: keep driving the task, re-file ONCE on your next iteration, then terminate cleanly whatever that returns. A repeat is generally not folded and mints a new record, so retry only once.
+
+{_FILING_CONTRACT}- level: one of {', '.join(map(str, sorted(AGENT_FILABLE_LEVELS)))}. 0 (default) files to the steward; 1 is the steward's re-escalation to the auto-watcher. Anything else is refused and nothing is filed. Never self-mint an L2: promote_to_l2 is the route.
+
+Replies. Each carries id, status, level and action; get_escalation(id) reads the full record:
+- 'queued': filed.
+- 'dedup_skipped': folded into an existing record; id is the parent's (parent_id, child_id).
+- auto-resolved: the task is already terminal (resolution, resolved_by).
+- already resolved at filing: a concurrent resolver won; status is the record's real status.
+- '{STATUS_ACCEPTED_UNPERSISTED}' with persist_check: see action above.
+A reply with only an error filed nothing: fix what it names and resend.
 """
