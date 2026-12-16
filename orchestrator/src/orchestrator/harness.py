@@ -15423,6 +15423,21 @@ class Harness:
         self.scheduler.note_workflow_cancelled(task_id)
         return True
 
+    async def operator_evict_workflow(self, task_id: str, *, target: str, reason: str) -> dict[str, Any]:
+        """The escalation server's ``evict_workflow`` tool: :meth:`evict_workflow` with cause OPERATOR, as a plain dict.
+
+        *target* is parsed here, at the orchestrator boundary; anything but an
+        ``EvictionTarget`` value is refused. The idle reaper's ledger is not
+        touched.
+        """
+        try:
+            parsed = EvictionTarget(target)
+        except ValueError:
+            return EvictionResult.refused(task_id, EvictionRefusal.INVALID_TARGET).as_dict()
+        logger.warning('Operator evict_workflow of task %s to %s: %s', task_id, parsed, reason)
+        result = await self.evict_workflow(task_id, target=parsed, cause=EvictionCause.OPERATOR, reason=reason)
+        return result.as_dict()
+
     def is_workflow_active(self, task_id: str) -> bool:
         """True iff a workflow slot is currently active for ``task_id``."""
         return task_id in self._workflow_cancel_events
