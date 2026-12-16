@@ -10158,17 +10158,20 @@ exit 0
 
     @pytest.mark.asyncio
     async def test_exception_on_present_script_returns_true(self, tmp_path: Path):
-        """Spawn failure/exception on a present script → True (fail closed)."""
+        """Spawn failure on a present script → True (fail closed).
+
+        The shebang names a missing interpreter, so the real spawn raises
+        FileNotFoundError (cwd exists, so it is not re-classified as
+        WorktreeMissing).  The body is ``exit 1``: a script that somehow ran
+        would give False, so True can only come from the exception path.
+        """
         from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
 
-        self._write_guard_script(tmp_path, "#!/usr/bin/env bash\nexit 1\n")
+        self._write_guard_script(tmp_path, "#!/nonexistent/interp\nexit 1\n")
 
-        with patch(
-            'orchestrator.git_ops._run', side_effect=OSError('spawn failed'),
-        ):
-            result = await _verify_pipeline_guard_requires_full_gate(
-                tmp_path, ['scripts/verify.sh'],
-            )
+        result = await _verify_pipeline_guard_requires_full_gate(
+            tmp_path, ['scripts/verify.sh'],
+        )
         assert result is True
 
     @pytest.mark.asyncio
@@ -10198,12 +10201,16 @@ exit 0
 
     @pytest.mark.asyncio
     async def test_non_executable_script_returns_true(self, tmp_path: Path):
-        """Non-executable script → True (fail closed); exception absorbed by broad except."""
+        """Non-executable script → True (fail closed); exception absorbed by broad except.
+
+        The body is ``exit 1`` so a script that somehow ran would give False:
+        True can only come from the PermissionError reaching the broad except.
+        """
         from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
 
         self._write_guard_script(tmp_path, """\
 #!/usr/bin/env bash
-exit 0
+exit 1
 """, executable=False)
 
         result = await _verify_pipeline_guard_requires_full_gate(
