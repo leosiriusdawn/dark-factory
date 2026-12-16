@@ -1,4 +1,8 @@
-"""The follow-up holder: which created tasks wait behind it, and what it refuses (plans/follow-up-filing-shape-prd.md §4.3).
+"""What every registered holder refuses, and the follow-up holder's hold and promotion (plans/follow-up-filing-shape-prd.md §4.3).
+
+A holder is a task carrying a registered marker: ``followup_holder`` is built in, and fused-memory
+config ``holders.markers`` registers others (docs/task-authoring.md §3.4). Every registered holder
+gets the same protection; only the follow-up holder is minted, holds at filing and promotes.
 
 curator_types.py imports this module, so it must keep importing only the stdlib and lower layers.
 """
@@ -9,7 +13,7 @@ import asyncio
 import json
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -54,12 +58,14 @@ __all__ = [
     'HOLDER_MINT_SOURCE',
     'PROTECTED_STATUSES',
     'WAITING_STATUSES',
+    'FOLLOWUP_MARKERS',
     'DuplicateFollowupHolderError',
     'FollowupHolderProtectedError',
     'FollowupHolders',
     'HoldEmit',
     'HolderEdgeStripRefusedError',
     'HolderMinted',
+    'HolderProtectedError',
     'HolderProtection',
     'PromotionDeferral',
     'PromotionDeferredError',
@@ -79,6 +85,8 @@ __all__ = [
     'hold_at_create',
     'hold_birth',
     'hold_scope',
+    'holder_gate_keys',
+    'holder_marker',
     'is_holder',
     'judge_update',
     'may_strip_holder_edge',
@@ -89,6 +97,7 @@ __all__ = [
     'promote_dependencies_of',
     'protection_refusal',
     'register_promotion_guard',
+    'registered_markers',
     'release_held',
     'releases_holder',
     'remove_holder_edge',
@@ -101,6 +110,7 @@ __all__ = [
 HELD_PRIORITIES: Final = frozenset({'low', 'polish'})
 PROTECTED_STATUSES: Final = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED, TaskStatus.DEFERRED})
 HOLDER_GATE_KEYS: Final = frozenset({FOLLOWUP_HOLDER_METADATA_KEY, 'deferred_watch', 'trigger_met'})
+FOLLOWUP_MARKERS: Final = frozenset({FOLLOWUP_HOLDER_METADATA_KEY})
 HOLDER_MINT_SOURCE: Final = 'followup-holder-mint'
 WAITING_STATUSES: Final = frozenset(ACTIVE - {TaskStatus.DEFERRED})
 
@@ -138,6 +148,30 @@ _UPDATE_REF: Final = 'update_task'
 def is_holder(task: Mapping[str, object]) -> bool:
     metadata = coerce_task_metadata(task.get('metadata'))
     return metadata is not None and metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None
+
+
+def registered_markers(extra: Iterable[str]) -> frozenset[str]:
+    """The holder markers in force: the built-in follow-up marker and the configured *extra* ones."""
+    return FOLLOWUP_MARKERS | frozenset(extra)
+
+
+def holder_marker(metadata: object, markers: Collection[str]) -> str | None:
+    """The registered marker *metadata* carries with a non-null value, or None when it is no holder.
+
+    The follow-up marker is judged first, then the others in sorted order, so one row always
+    names one kind. Metadata is read as :func:`is_holder` reads it: a dict or its JSON string,
+    and anything unreadable carries no marker.
+    """
+    fields = coerce_task_metadata(metadata)
+    if fields is None:
+        return None
+    ordered = sorted(markers, key=lambda marker: (marker != FOLLOWUP_HOLDER_METADATA_KEY, marker))
+    return next((marker for marker in ordered if fields.get(marker) is not None), None)
+
+
+def holder_gate_keys(markers: Collection[str]) -> frozenset[str]:
+    """The metadata keys whose write :func:`protected_update` judges for a holder under *markers*."""
+    return frozenset(markers) | {'deferred_watch', 'trigger_met'}
 
 
 def hold_scope(metadata: object, priority: object, *, task_id: object = None) -> bool:
@@ -414,15 +448,18 @@ class HolderProtection(StrEnum):
 
 
 def protected_status(
-    task: Mapping[str, object], status: str, *, release_holder: bool,
+    task: Mapping[str, object], status: str, *, release_holder: bool, markers: Collection[str] = FOLLOWUP_MARKERS,
 ) -> HolderProtection | None:
-    """Decision 13: a holder goes ``done``, ``cancelled`` or ``deferred`` only on release.
+    """Decision 13: a registered holder goes ``done``, ``cancelled`` or ``deferred`` only on release.
 
-    Each of the three releases every held follow-up at once: the release promotes them all at the
-    act (:func:`releases_holder`, decision 14). Only a literal ``True`` releases: a whole-backlog
-    release is a human act, never a truthy accident.
+    Each of the three releases every task held behind the holder by an edge at once; the follow-up
+    holder's release also promotes every held follow-up at the act (:func:`releases_holder`,
+    decision 14). Only a literal ``True`` releases: a whole-backlog release is a human act, never a
+    truthy accident.
     """
-    if release_holder is True or status not in PROTECTED_STATUSES or not is_holder(task):
+    if release_holder is True or status not in PROTECTED_STATUSES:
+        return None
+    if holder_marker(task.get('metadata'), markers) is None:
         return None
     return HolderProtection.STATUS
 
@@ -471,20 +508,21 @@ class HolderEdgeStripRefusedError(TaskmasterError):
 
 
 def protected_update(
-    stored_metadata: object, payload: object, *, replace: bool,
+    stored_metadata: object, payload: object, *, replace: bool, markers: Collection[str] = FOLLOWUP_MARKERS,
 ) -> HolderProtection | None:
-    """Decision 13: an update may not strip a holder's marker or ``deferred_watch``, nor set ``trigger_met``.
+    """Decision 13: an update may not strip a registered holder's marker or ``deferred_watch``, nor set ``trigger_met``.
 
     The judgement is on the metadata the write would leave, so a ``replace`` that echoes the
-    stored gate passes and one that drops it does not.
+    stored gate passes and one that drops it does not. Every registered marker the stored row
+    carries is judged, so a row carrying two keeps both.
     """
     stored = raw_metadata_dict(stored_metadata, source=_METADATA_SOURCE)
-    marker = stored.get(FOLLOWUP_HOLDER_METADATA_KEY)
-    if marker is None:
+    carried = {marker: stored[marker] for marker in markers if stored.get(marker) is not None}
+    if not carried:
         return None
     written = raw_metadata_dict(payload, source=_METADATA_SOURCE)
     after = written if replace else {**stored, **written}
-    if after.get(FOLLOWUP_HOLDER_METADATA_KEY) != marker:
+    if any(after.get(marker) != value for marker, value in carried.items()):
         return HolderProtection.MARKER
     if stored.get('deferred_watch') and not after.get('deferred_watch'):
         return HolderProtection.DEFERRED_WATCH
@@ -529,6 +567,7 @@ class FollowupHolderProtectedError(TaskmasterError):
     """
 
     ERROR: ClassVar[str] = 'followup_holder_protected'
+    EVENT: ClassVar[EventType] = EventType.followup_holder_protected
 
     def __init__(
         self,
@@ -573,18 +612,78 @@ async def held_count(tm: TaskBackendProtocol, project_root: str, holder_id: int 
     return sum(1 for status in statuses.values() if status in ACTIVE)
 
 
+_REGISTERED_HOLDER_PROTECTED_HINT = (
+    'This task is a registered holder: every task that depends on it is held behind it by that '
+    'edge. Done, cancelled or deferred releases every held task at once, so that release is a '
+    'human act: pass release_holder=True to set_task_status. update_task may not strip the '
+    'holder\'s marker or deferred_watch, nor set trigger_met. See docs/task-authoring.md §3.4.'
+)
+
+
+class HolderProtectedError(TaskmasterError):
+    """A status or metadata write that would release or ungate a registered holder other than the follow-up holder.
+
+    The follow-up holder answers :class:`FollowupHolderProtectedError`, whose wire shape is pinned;
+    this class carries the same fields plus ``marker``, the registered key that makes the task a
+    holder. ``attempted_status`` is None for an ``update_task`` refusal.
+    """
+
+    ERROR: ClassVar[str] = 'holder_protected'
+    EVENT: ClassVar[EventType] = EventType.holder_protected
+
+    def __init__(
+        self,
+        *,
+        holder_id: str,
+        marker: str,
+        protection: HolderProtection,
+        attempted_status: str | None,
+        held_count: int,
+    ) -> None:
+        self.holder_id = holder_id
+        self.marker = marker
+        self.protection = protection
+        self.attempted_status = attempted_status
+        self.held_count = held_count
+        super().__init__(TASKMASTER_TOOL_ERROR, f'{protection.value}: {_REGISTERED_HOLDER_PROTECTED_HINT}')
+
+    def event_payload(self) -> dict[str, object]:
+        return {
+            'holder_id': self.holder_id,
+            'marker': self.marker,
+            'attempted_status': self.attempted_status,
+            'protection': self.protection.value,
+            'held_count': self.held_count,
+        }
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return {
+            'success': False,
+            'error': self.ERROR,
+            'error_type': type(self).__name__,
+            **self.event_payload(),
+            'hint': _REGISTERED_HOLDER_PROTECTED_HINT,
+        }
+
+
 async def protection_refusal(
     tm: TaskBackendProtocol,
     project_root: str,
     holder_id: str,
     protection: HolderProtection,
     attempted_status: str | None,
-) -> FollowupHolderProtectedError:
-    return FollowupHolderProtectedError(
-        holder_id=holder_id,
-        protection=protection,
-        attempted_status=attempted_status,
-        held_count=await held_count(tm, project_root, holder_id),
+    *,
+    marker: str = FOLLOWUP_HOLDER_METADATA_KEY,
+) -> FollowupHolderProtectedError | HolderProtectedError:
+    """The refusal for *marker*'s kind: the follow-up holder keeps its own pinned error, any other holder the general one."""
+    count = await held_count(tm, project_root, holder_id)
+    if marker == FOLLOWUP_HOLDER_METADATA_KEY:
+        return FollowupHolderProtectedError(
+            holder_id=holder_id, protection=protection, attempted_status=attempted_status, held_count=count,
+        )
+    return HolderProtectedError(
+        holder_id=holder_id, marker=marker, protection=protection, attempted_status=attempted_status,
+        held_count=count,
     )
 
 
