@@ -1036,7 +1036,10 @@ non-null value. `followup_holder` is built in. Other markers are registered
 in the fused-memory config key `holders.markers`, which is restart-only
 (`fused-memory/src/fused_memory/config/holders.py::HoldersConfig`). The
 deployed config registers `old_core_holder`, the marker on reify task 10510.
-A marker may not be `followup_hold`, `deferred_watch` or `trigger_met`. The
+A marker may not be `followup_hold`, `deferred_watch` or `trigger_met`, nor
+any other known task-metadata key (a typed field, registered submodel or
+blessed key: `shared/task_metadata.py::is_known_metadata_key`), since every
+task carrying it would become a holder. The
 predicate is `fused-memory/src/fused_memory/middleware/followup_hold.py::holder_marker`.
 
 Every registered holder gets the same three refusals:
@@ -1318,7 +1321,8 @@ one implementation is
 
 **Config.** `holders.path_holds.<project_id>` is
 `{holder, paths_file, release_key}`, keyed by project id and restart-only
-(`config/holders.py::PathHoldConfig`). `holder` is the id of the holder task
+(`config/holders.py::PathHoldConfig`); two keys that name one project, such
+as `my-proj` and `my_proj`, are refused. `holder` is the id of the holder task
 in that project, and it must carry a registered marker. `paths_file` is a
 tracked TOML file in that project, relative to its root. fused-memory reads
 only its `files` array of repo-relative paths, where a trailing slash names

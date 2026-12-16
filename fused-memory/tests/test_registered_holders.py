@@ -152,6 +152,23 @@ def test_a_reserved_or_malformed_marker_is_refused(marker: str) -> None:
     assert repr(marker) in str(caught.value)
 
 
+@pytest.mark.parametrize('marker', ['files', 'task_kind', 'prd_path', 'merge_retry_pending'], ids=[
+    'typed-field', 'typed-field-task-kind', 'blessed-key', 'registered-submodel',
+])
+def test_a_known_task_metadata_key_is_refused_as_a_marker(marker: str) -> None:
+    with pytest.raises(ValidationError) as caught:
+        HoldersConfig(markers=[marker])
+
+    assert repr(marker) in str(caught.value)
+    assert 'known task-metadata key' in str(caught.value)
+
+
+def test_listing_the_built_in_follow_up_marker_is_harmless() -> None:
+    config = HoldersConfig(markers=[FOLLOWUP_HOLDER_METADATA_KEY, _OLD_CORE])
+
+    assert registered_markers(config.markers) == {FOLLOWUP_HOLDER_METADATA_KEY, _OLD_CORE}
+
+
 def test_an_unknown_holders_key_is_refused() -> None:
     with pytest.raises(ValidationError):
         FusedMemoryConfig.model_validate({'holders': {'marker': [_OLD_CORE]}})

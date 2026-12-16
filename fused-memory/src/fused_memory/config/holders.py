@@ -13,7 +13,8 @@ from pathlib import PurePosixPath
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
+from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, FOLLOWUP_HOLDER_METADATA_KEY
+from shared.task_metadata import is_known_metadata_key
 
 from fused_memory.utils.validation import canonicalize_project_id
 
@@ -87,7 +88,9 @@ class HoldersConfig(BaseModel):
             'registered holder with the follow-up holder\'s protection: set_task_status refuses '
             'done, cancelled and deferred without release_holder=True, update_task may not strip '
             'the marker or deferred_watch nor set trigger_met, and a machine caller may not drop '
-            'an edge onto it. followup_holder is built in and need not be listed.'
+            'an edge onto it. followup_holder is built in and need not be listed. A marker may '
+            'not be followup_hold, deferred_watch, trigger_met or any other known task-metadata '
+            'key (shared/task_metadata.py::is_known_metadata_key).'
         ),
     )
     path_holds: dict[str, PathHoldConfig] = Field(
@@ -95,7 +98,8 @@ class HoldersConfig(BaseModel):
         description=(
             'RESTART-ONLY: per-project path holds keyed by project_id. A filing in that project '
             'whose metadata.files names a path the rule\'s paths_file lists is created depending on '
-            'the rule\'s holder, unless its release_key is truthy.'
+            'the rule\'s holder, unless its release_key is truthy. Two keys naming one project '
+            '(my-proj and my_proj) are refused.'
         ),
     )
 
@@ -108,9 +112,25 @@ class HoldersConfig(BaseModel):
                 raise ValueError(
                     f'holder marker {marker!r} is reserved: it is one of {sorted(_RESERVED_MARKERS)}',
                 )
+            if marker != FOLLOWUP_HOLDER_METADATA_KEY and is_known_metadata_key(marker):
+                raise ValueError(
+                    f'holder marker {marker!r} is a known task-metadata key (a typed field, registered '
+                    f'submodel or blessed key; shared/task_metadata.py::is_known_metadata_key), so every '
+                    f'task carrying it would become a protected holder. A marker must be a key of its own.',
+                )
         return value
 
     @field_validator('path_holds')
     @classmethod
     def _canonicalize_path_hold_projects(cls, value: dict[str, PathHoldConfig]) -> dict[str, PathHoldConfig]:
-        return {canonicalize_project_id(project_id): rule for project_id, rule in value.items()}
+        canonical: dict[str, PathHoldConfig] = {}
+        spelled: dict[str, str] = {}
+        for project_id, rule in value.items():
+            key = canonicalize_project_id(project_id)
+            if key in spelled:
+                raise ValueError(
+                    f'path_holds keys {spelled[key]!r} and {project_id!r} both name project {key!r}; '
+                    f'keep one rule per project',
+                )
+            canonical[key], spelled[key] = rule, project_id
+        return canonical

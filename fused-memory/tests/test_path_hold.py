@@ -148,6 +148,14 @@ def test_path_holds_are_keyed_by_canonical_project_id() -> None:
     assert config.holders.path_holds['my_proj'] == PathHoldConfig(**_RULE)
 
 
+def test_two_keys_naming_one_project_are_refused() -> None:
+    with pytest.raises(ValidationError) as caught:
+        FusedMemoryConfig.model_validate({'holders': {'path_holds': {'my-proj': _RULE, 'my_proj': _RULE}}})
+
+    assert "'my-proj'" in str(caught.value)
+    assert "'my_proj'" in str(caught.value)
+
+
 def test_a_path_shaped_project_key_is_refused() -> None:
     with pytest.raises(ValidationError) as caught:
         FusedMemoryConfig.model_validate({'holders': {'path_holds': {'a/b': _RULE}}})
