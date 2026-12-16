@@ -735,7 +735,9 @@ def test_a_leg_breach_escalation_names_the_runner_of_its_worst_green_run(
 
     assert result.ok, result.failure
     (args,) = [args for tool, args in escalations.calls if tool == 'escalate_info']
-    (entry,) = args['evidence']
+    evidence = args['evidence']
+    assert isinstance(evidence, list)
+    (entry,) = evidence
     assert ('on runner laptop' in entry['observation']) is named
     assert entry['observation'].endswith(': pytest tests/scripts')
 
