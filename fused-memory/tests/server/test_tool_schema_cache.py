@@ -2,10 +2,13 @@
 
 fused_memory.server.tool_schema_cache.SchemaCachingFastMCP reuses the schema
 fastmcp derived for a tool definition on every later registration of that
-definition, and builds a fresh Tool for each registration. These tests drive it only through public FastMCP API (the
-``@server.tool()`` decorator, ``list_tools`` and ``call_tool``) and hold it to
-two promises: every server dispatches to its OWN function, and lists exactly
-the schema a plain ``mcp.server.fastmcp.FastMCP`` would list for it.
+definition, and builds a fresh Tool for each registration. These tests drive it
+only through public FastMCP API (the ``@server.tool()`` decorator,
+``list_tools`` and ``call_tool``, with derivations counted on fastmcp's public
+``Tool.from_function``) and hold it to three promises: every server dispatches
+to its OWN function, lists exactly the schema a plain
+``mcp.server.fastmcp.FastMCP`` would list for it, and a ``create_mcp_server``
+build over definitions already seen derives no schema at all.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from mcp.server.fastmcp import Context, FastMCP
@@ -322,9 +326,9 @@ class TestDuplicateNamesKeepTheFirst:
 # --- create_mcp_server builds on the cache -----------------------------------
 
 
-def _entity_service() -> AsyncMock:
+def _replay_service(items_queued: int) -> AsyncMock:
     service = AsyncMock()
-    service.get_entity.return_value = {'nodes': [], 'edges': []}
+    service.replay_from_store.return_value = items_queued
     return service
 
 
@@ -340,26 +344,54 @@ class TestCreateMcpServerBuildsOnTheCache:
             assert tool.outputSchema == second[name].outputSchema, name
 
     @pytest.mark.asyncio
-    async def test_a_read_tool_reaches_its_own_servers_memory_service(self):
-        first_service = _entity_service()
-        second_service = _entity_service()
+    async def test_a_tool_reaches_its_own_servers_memory_service(self):
+        first_service = _replay_service(items_queued=1)
+        second_service = _replay_service(items_queued=2)
         first = create_mcp_server(first_service)
         second = create_mcp_server(second_service)
 
-        # Through the manager, with no request context, as test_tools_validation.py
-        # drives tools: FastMCP.call_tool injects a Context that get_entity's
-        # identity resolution refuses outside a request.
-        await first._tool_manager.call_tool(
-            'get_entity', {'name': 'from-first', 'project_id': 'test'}
+        # replay_to_graphiti takes no request context, so FastMCP's public
+        # call_tool drives it outside a request.
+        first_reply = _structured(
+            await first.call_tool('replay_to_graphiti', {'project_id': 'first_project'})
         )
-        await second._tool_manager.call_tool(
-            'get_entity', {'name': 'from-second', 'project_id': 'test'}
+        second_reply = _structured(
+            await second.call_tool('replay_to_graphiti', {'project_id': 'second_project'})
         )
 
-        first_service.get_entity.assert_awaited_once()
-        second_service.get_entity.assert_awaited_once()
-        assert first_service.get_entity.await_args.kwargs['name'] == 'from-first'
-        assert second_service.get_entity.await_args.kwargs['name'] == 'from-second'
+        first_service.replay_from_store.assert_awaited_once_with(
+            source_project_id='first_project', limit=None
+        )
+        second_service.replay_from_store.assert_awaited_once_with(
+            source_project_id='second_project', limit=None
+        )
+        assert first_reply['items_queued'] == 1
+        assert second_reply['items_queued'] == 2
+
+    def test_a_build_over_definitions_already_seen_derives_no_schema(self, monkeypatch):
+        derived: list[str] = []
+        from_function = Tool.from_function
+
+        def counting_from_function(cls, fn, *args, **kwargs):
+            derived.append(fn.__name__)
+            return from_function(fn, *args, **kwargs)
+
+        monkeypatch.setattr(Tool, 'from_function', classmethod(counting_from_function))
+
+        # Cold or already warm from another test: either way, after this build
+        # every tools.py definition has been seen once in this process.
+        create_mcp_server(AsyncMock())
+        derived.clear()
+        create_mcp_server(AsyncMock())
+
+        assert derived == []
+
+        # The counter does see the cache's derivations: a definition never met
+        # before (a docstring no registration has carried) derives exactly once.
+        SchemaCachingFastMCP('fresh').tool()(
+            _make_described_tool(f'Never registered before: {uuid4()}')
+        )
+        assert derived == ['described_tool']
 
     def test_create_mcp_server_returns_a_schema_caching_server(self):
         assert isinstance(create_mcp_server(AsyncMock()), SchemaCachingFastMCP)
