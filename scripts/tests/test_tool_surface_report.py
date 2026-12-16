@@ -31,8 +31,9 @@ from shared.project_layout import agent_transcripts_dir, default_project_root
 # One test spawns the script itself (a first-party script subprocess).
 pytestmark = pytest.mark.medium
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = REPO_ROOT / 'scripts' / 'tool_surface_report.py'
+# The spawned script is the module imported above, so this suite reads nothing
+# of the repository beyond its own imports.
+SCRIPT = Path(tsr.__file__).resolve()
 _RUN_TIMEOUT_SECS = 60
 
 SID = 'b976febe-1c2d-4e3f-8a9b-0c1d2e3f4a5b'
