@@ -19,6 +19,7 @@ To run just this suite:
 import dataclasses
 import io
 import json
+import shlex
 import sys
 import uuid
 from typing import Literal, NamedTuple, NotRequired, Required, TypedDict
@@ -28,6 +29,8 @@ import pytest
 from describe_shape import (
     EXIT_OK,
     EXIT_UNANSWERED,
+    ModelField,
+    Presence,
     ShapeUnanswerable,
     describe_model,
     infer_shape,
@@ -556,7 +559,7 @@ def test_item_steps_do_not_consume_depth(tmp_path, capsys):
 
     line = _line(out, ".steps[]")
     assert line is not None, out
-    assert "--path .steps[]" in line, out
+    assert "--path '.steps[]'" in line, out
     assert _line(out, ".steps[].a") is None, out
 
 
@@ -628,3 +631,80 @@ def test_render_shape_matches_main_output(tmp_path, capsys):
 
     _, out, _ = _run_data(capsys, path)
     assert text == out.rstrip("\n")
+
+
+# (g) review fixes (esc-14067-1) ----------------------------------------------
+
+_UNRESOLVABLE = (
+    "from __future__ import annotations\n"
+    "import dataclasses\n"
+    "from typing import TYPE_CHECKING, NotRequired, TypedDict\n"
+    "if TYPE_CHECKING:\n"
+    "    from decimal import Decimal\n"
+    "class Td(TypedDict):\n"
+    "    amount: Decimal\n"
+    "    maybe: NotRequired[str]\n"
+    "@dataclasses.dataclass\n"
+    "class Dc:\n"
+    "    amount: Decimal\n"
+    "    count: int = 0\n"
+)
+
+
+def test_unresolvable_typeddict_annotation_is_described_and_says_status_is_unverified(
+    tmp_path, monkeypatch
+):
+    module = _unique_module(tmp_path, monkeypatch, _UNRESOLVABLE)
+
+    text = render_model("m:Td", describe_model(resolve_target(f"{module}:Td")))
+
+    header = text.splitlines()[0]
+    assert "unresolvable" in header and "Decimal" in header, header
+    assert "__required_keys__" in header, header
+    assert "Decimal" in _rendered_line(text, "amount"), text
+
+
+def test_unresolvable_dataclass_annotation_shows_raw_text_and_says_so(tmp_path, monkeypatch):
+    module = _unique_module(tmp_path, monkeypatch, _UNRESOLVABLE)
+
+    text = render_model("m:Dc", describe_model(resolve_target(f"{module}:Dc")))
+
+    assert "unresolvable" in text.splitlines()[0], text
+    assert "Decimal" in _rendered_line(text, "amount"), text
+    assert _rendered_line(text, "count").endswith("default 0"), text
+
+
+def test_resolvable_model_carries_no_fallback_note():
+    assert describe_model(_Frozen).note is None
+    assert describe_model(_Mixed).note is None
+
+
+@pytest.mark.parametrize(
+    ("presence", "default_text"),
+    ((Presence.REQUIRED, "1"), (Presence.DEFAULT, None), (Presence.MAY_BE_ABSENT, "1")),
+)
+def test_model_field_refuses_a_default_text_that_disagrees_with_presence(presence, default_text):
+    with pytest.raises(ValueError, match="'x'"):
+        ModelField("x", "int", presence, default_text)
+
+
+def test_an_import_error_inside_the_target_module_is_a_refusal(tmp_path, monkeypatch, capsys):
+    module = _unique_module(tmp_path, monkeypatch, "from json import NoSuchName_14067\n")
+
+    assert describe_shape.main(["model", f"{module}:X"]) == EXIT_UNANSWERED
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert module in captured.err and "NoSuchName_14067" in captured.err
+
+
+def test_the_elision_note_path_survives_a_shell_paste(tmp_path, capsys):
+    path = tmp_path / "doc.json"
+    path.write_text(json.dumps({"content-type": {"a": {"b": 1}}}), encoding="utf-8")
+
+    _, out, _ = _run_data(capsys, path)
+    note = next(line for line in out.splitlines() if "--path" in line)
+    argument = shlex.split(note.split("--path ", 1)[1].removesuffix(" to expand)"))
+
+    code, _, err = _run_data(capsys, path, "--path", *argument)
+    assert code == EXIT_OK, err

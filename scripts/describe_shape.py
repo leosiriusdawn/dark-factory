@@ -18,6 +18,7 @@ import importlib
 import inspect
 import json
 import re
+import shlex
 import sys
 import types
 import typing
@@ -108,6 +109,7 @@ class ModelShape:
     kind: ModelKind
     extra: str | None
     fields: tuple[ModelField, ...]
+    note: str | None = None
 
 
 # --- target parsing and resolution -------------------------------------------
@@ -134,6 +136,10 @@ def _import_target_module(target: ModelTarget) -> types.ModuleType:
             f'importing {target.module!r} needs package {missing or exc!s}, which '
             f'{sys.executable} does not have; run under an interpreter that has the '
             f"workspace installed (the checkout's .venv/bin/python)"
+        ) from exc
+    except ImportError as exc:
+        raise BadTarget(
+            f'importing {target.module!r} failed under {sys.executable}: {exc}'
         ) from exc
 
 
@@ -170,11 +176,44 @@ def _type_text(annotation: object) -> str:
     return repr(annotation).replace('typing.', '')
 
 
-def _hints(cls: type) -> dict[str, object]:
+_QUALIFIERS = (typing.Required, typing.NotRequired)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Hints:
+    """One resolution of a class's annotations: type per field, Required/NotRequired per key.
+
+    ``fallback_note`` is set when resolution failed and ``types`` holds the raw
+    annotation text instead; a reader must say so rather than trust the result.
+    """
+
+    types: dict[str, object]
+    qualifiers: dict[str, object]
+    fallback_note: str | None
+
+
+def _resolve_hints(cls: type) -> _Hints:
+    # Under ``from __future__ import annotations`` CPython builds a class-syntax
+    # TypedDict from string annotations and never sees a Required/NotRequired
+    # qualifier, so ``__required_keys__`` is wrong for exactly those keys. The
+    # resolved hints, with extras kept, still carry the qualifier.
     try:
-        return typing.get_type_hints(cls)
-    except Exception:  # a TYPE_CHECKING-only name: fall back to the raw annotations
-        return dict(inspect.get_annotations(cls))
+        resolved = typing.get_type_hints(cls, include_extras=True)
+    except NameError as exc:  # an annotation names a symbol absent at runtime (TYPE_CHECKING)
+        return _Hints(
+            dict(inspect.get_annotations(cls)),
+            {},
+            f'annotations unresolvable ({exc}): types are raw annotation text',
+        )
+    types_: dict[str, object] = {}
+    qualifiers: dict[str, object] = {}
+    for name, hint in resolved.items():
+        while (origin := typing.get_origin(hint)) in (*_QUALIFIERS, typing.Annotated):
+            if origin in _QUALIFIERS:
+                qualifiers[name] = origin
+            hint = typing.get_args(hint)[0]
+        types_[name] = hint
+    return _Hints(types_, qualifiers, None)
 
 
 def _all_annotations(cls: type) -> dict[str, object]:
@@ -224,7 +263,7 @@ def _read_pydantic(cls: type) -> ModelShape:
 
 
 def _read_dataclass(cls: type) -> ModelShape:
-    hints = _hints(cls)
+    hints = _resolve_hints(cls)
     fields: list[ModelField] = []
     for field in dataclasses.fields(cls):
         default: str | None = None
@@ -232,37 +271,25 @@ def _read_dataclass(cls: type) -> ModelShape:
             default = repr(field.default)
         elif field.default_factory is not dataclasses.MISSING:
             default = _factory_text(field.default_factory)
-        type_text = _type_text(hints.get(field.name, field.type))
+        type_text = _type_text(hints.types.get(field.name, field.type))
         presence = Presence.REQUIRED if default is None else Presence.DEFAULT
         fields.append(ModelField(field.name, type_text, presence, default))
-    return ModelShape(ModelKind.DATACLASS, None, tuple(fields))
+    return ModelShape(ModelKind.DATACLASS, None, tuple(fields), hints.fallback_note)
 
 
 def _read_namedtuple(cls: type) -> ModelShape:
-    hints = _hints(cls)
+    hints = _resolve_hints(cls)
     defaults: dict[str, object] = getattr(cls, '_field_defaults', {})
     fields = tuple(
         ModelField(
             name,
-            _type_text(hints.get(name, 'object')),
+            _type_text(hints.types.get(name, 'object')),
             Presence.DEFAULT if name in defaults else Presence.REQUIRED,
             repr(defaults[name]) if name in defaults else None,
         )
         for name in getattr(cls, '_fields', ())
     )
-    return ModelShape(ModelKind.NAMEDTUPLE, None, fields)
-
-
-def _typeddict_qualifiers(cls: type) -> dict[str, object]:
-    # Under ``from __future__ import annotations`` CPython builds a class-syntax
-    # TypedDict from string annotations and never sees a Required/NotRequired
-    # qualifier, so ``__required_keys__`` is wrong for exactly those keys. The
-    # resolved hints (with extras kept) still carry the qualifier.
-    try:
-        hints = typing.get_type_hints(cls, include_extras=True)
-    except Exception:  # unresolvable names: __required_keys__ is all there is
-        return {}
-    return {name: typing.get_origin(hint) for name, hint in hints.items()}
+    return ModelShape(ModelKind.NAMEDTUPLE, None, fields, hints.fallback_note)
 
 
 def _typeddict_presence(name: str, required_keys: frozenset[str], qualifier: object) -> Presence:
@@ -274,19 +301,24 @@ def _typeddict_presence(name: str, required_keys: frozenset[str], qualifier: obj
 
 
 def _read_typeddict(cls: type) -> ModelShape:
-    hints = _hints(cls)
-    qualifiers = _typeddict_qualifiers(cls)
+    hints = _resolve_hints(cls)
     required_keys: frozenset[str] = getattr(cls, '__required_keys__', frozenset())
     fields = tuple(
         ModelField(
             name,
-            _type_text(hints.get(name, raw)),
-            _typeddict_presence(name, required_keys, qualifiers.get(name)),
+            _type_text(hints.types.get(name, raw)),
+            _typeddict_presence(name, required_keys, hints.qualifiers.get(name)),
             None,
         )
         for name, raw in _all_annotations(cls).items()
     )
-    return ModelShape(ModelKind.TYPEDDICT, None, fields)
+    note = hints.fallback_note
+    if note is not None:
+        note += (
+            '; required/may-be-absent come from __required_keys__, which misses '
+            'Required/NotRequired written under postponed annotations'
+        )
+    return ModelShape(ModelKind.TYPEDDICT, None, fields, note)
 
 
 _READERS: dict[ModelKind, Callable[[type], ModelShape]] = {
@@ -332,6 +364,8 @@ def render_model(target_text: str, shape: ModelShape) -> str:
     header = f'{target_text} — {shape.kind.value}'
     if shape.kind is ModelKind.PYDANTIC:
         header += f", extra='{shape.extra}'"
+    if shape.note is not None:
+        header += f' [{shape.note}]'
     name_width = max((len(field.name) for field in shape.fields), default=0)
     type_width = max((len(field.type_text) for field in shape.fields), default=0)
     lines = [header]
@@ -357,7 +391,7 @@ class Items:
 PathStep = Key | Items
 
 _IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-_JSON_STRING = json.JSONDecoder()
+_JSON_DECODER = json.JSONDecoder()
 
 
 def render_path(steps: Sequence[PathStep]) -> str:
@@ -376,7 +410,7 @@ def render_path(steps: Sequence[PathStep]) -> str:
 def _parse_key(text: str, pos: int) -> tuple[Key, int]:
     if text.startswith('"', pos):
         try:
-            name, end = _JSON_STRING.raw_decode(text, pos)
+            name, end = _JSON_DECODER.raw_decode(text, pos)
         except json.JSONDecodeError:
             name, end = None, pos
         if isinstance(name, str):
@@ -550,7 +584,7 @@ def _rows(
             hidden += 1 + _descendant_count(child)
         else:
             shown.append((step, child, child_level))
-    note = f' (+{hidden} deeper paths; --path {path} to expand)' if hidden else ''
+    note = f' (+{hidden} deeper paths; --path {shlex.quote(path)} to expand)' if hidden else ''
     yield _Row(path, types_text, presence, note)
     dicts = node.count_of('dict')
     for step, child, child_level in shown:
