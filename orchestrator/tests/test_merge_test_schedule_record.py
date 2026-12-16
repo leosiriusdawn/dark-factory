@@ -261,7 +261,7 @@ class TestScheduleBlock:
 
     def test_remote_report_only_for_a_remote_runner(self):
         verify = _verify(*_green('a', 'b'))
-        verify.schedule_report = ScheduleReport(digest_matched=True, would_exclude=1)  # a field from step-12 on
+        vars(verify)['schedule_report'] = ScheduleReport(digest_matched=True, would_exclude=1)
         dispatch = _dispatch(_selection(_MIXED))
         assert schedule_block(dispatch, verify, runner_is_local=False)['remote_report'] == {
             'digest_matched': True, 'would_exclude': 1,

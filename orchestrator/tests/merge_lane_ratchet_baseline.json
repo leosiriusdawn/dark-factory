@@ -2748,6 +2748,7 @@
     "orchestrator/tests/test_merge_speculation.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_speculation_controller.py": {"patch_targets": [], "private_reads": 6},
     "orchestrator/tests/test_merge_subject_readers.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_merge_test_schedule_record.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_types.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_types_invariants.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_types_registries.py": {"patch_targets": [], "private_reads": 0},
