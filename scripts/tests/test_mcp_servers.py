@@ -16,6 +16,7 @@ import pytest
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
 from shared.mcp_session import McpCallError
 from shared.testing_mcp_stub import RecordedRequest, StubAnswer, StubMcpServer
+from shared.testing_sockets import refused_port
 
 # ---------------------------------------------------------------------------
 # Where the servers are.
@@ -193,3 +194,62 @@ def test_a_reply_that_is_not_an_object_is_a_malformed_reply() -> None:
 
 def test_a_good_reply_is_parsed() -> None:
     assert _store_answer({'tasks': [1]}, lambda reply: reply['tasks']) == [1]
+
+
+# ---------------------------------------------------------------------------
+# One session for a whole block.
+
+
+def _requests_for_http_method(server: StubMcpServer, http_method: str) -> list[RecordedRequest]:
+    return [request for request in server.requests if request.http_method == http_method]
+
+
+@pytest.mark.medium
+def test_a_session_post_block_carries_every_call_over_one_session() -> None:
+    with StubMcpServer(stateful=True, payload={'tasks': []}) as stub:
+        with mcp_servers.session_post(client_name='probe') as post:
+            replies = [post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=5) for _ in range(3)]
+            deletes_inside = _requests_for_http_method(stub, 'DELETE')
+
+        assert replies == [{'tasks': []}] * 3
+        assert len(_requests_for(stub, 'initialize')) == 1
+        assert deletes_inside == []
+        assert len(_requests_for_http_method(stub, 'DELETE')) == 1
+
+
+@pytest.mark.medium
+def test_entering_a_session_post_block_sends_nothing() -> None:
+    with StubMcpServer(stateful=True) as stub, mcp_servers.session_post(client_name='probe'):
+        assert stub.requests == ()
+
+
+@pytest.mark.medium
+def test_an_unreachable_server_fails_the_call_not_the_block_entry() -> None:
+    # pytest.raises is entered last, so a raise on entering the block escapes it and fails the test.
+    with refused_port() as port, mcp_servers.session_post(client_name='probe') as post, pytest.raises(McpCallError):
+        post(f'http://127.0.0.1:{port}', 'get_tasks', {'project_root': '/r'}, timeout=5)
+
+
+@pytest.mark.medium
+def test_a_failed_call_drops_the_session_and_the_next_call_handshakes_afresh() -> None:
+    with StubMcpServer(stateful=True, payload={'tasks': []}, unavailable_tool_calls=1) as stub:
+        with mcp_servers.session_post(client_name='probe') as post:
+            with pytest.raises(McpCallError):
+                post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=5)
+
+            assert post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=5) == {'tasks': []}
+
+        assert len(_requests_for(stub, 'initialize')) == 2
+
+
+@pytest.mark.medium
+def test_a_call_naming_another_server_than_the_open_session_is_refused() -> None:
+    with (
+        StubMcpServer(stateful=False) as first,
+        StubMcpServer(stateful=False) as second,
+        mcp_servers.session_post(client_name='probe') as post,
+    ):
+        post(first.url, 'get_tasks', {'project_root': '/r'}, timeout=5)
+
+        with pytest.raises(ValueError):
+            post(second.url, 'get_tasks', {'project_root': '/r'}, timeout=5)
