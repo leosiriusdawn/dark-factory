@@ -52,6 +52,7 @@ from legibility import (
     config as config_mod,
 )
 from legibility.config import TrickleCensusCaps, load_config
+from legibility_landing_fakes import block_quarantine
 from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean
 from pydantic import ValidationError
 from quality_doc_texts import definition_body, heuristic_headlines
@@ -6909,9 +6910,7 @@ class TestRunNightlyMergeQueueRoute:
     def test_an_incomplete_roll_back_keeps_the_nights_codebook_where_the_alarm_says(
             self, tmp_path, private_tempdir):
 
-        blocker = unlanded.quarantine_root('testproj')
-        blocker.parent.mkdir(parents=True, exist_ok=True)
-        blocker.write_text('not a directory\n')
+        block_quarantine('testproj')
         launcher, launches = _recording_census_launcher()
         poster, posted = _capture_poster()
         with FakeEscalationMcp(tool_handlers={}) as server:

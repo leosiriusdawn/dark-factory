@@ -84,6 +84,7 @@ from legibility_census_scaffold import (
     quality_block_of,
     with_seams,
 )
+from legibility_landing_fakes import block_quarantine
 from legibility_task_store_fake import FakeTaskStore
 from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean
 from quality_doc_texts import code_quality
@@ -11686,21 +11687,12 @@ def test_run_census_on_the_queue_route_quarantines_a_refused_landing(tmp_path, p
     assert_target_checkout_clean(repo)
 
 
-def _block_census_quarantine(project_id):
-    """Make only the quarantine unwritable: a regular file where its directory
-    goes, so its mkdir raises while the rest of the state root stays
-    writable."""
-    blocker = unlanded.quarantine_root(project_id)
-    blocker.parent.mkdir(parents=True, exist_ok=True)
-    blocker.write_text("not a directory\n")
-
-
 def test_run_census_on_the_queue_route_names_where_an_incomplete_roll_back_left_the_outputs(
     tmp_path, private_tempdir,
 ):
     repo, _paths = _census_repo(tmp_path)
     head_state = _git(repo, "show", "main:docs/legibility/census-state.json")
-    _block_census_quarantine("dark_factory")
+    block_quarantine("dark_factory")
     queue = FakeMergeQueue(repo, states=[{"state": "blocked", "reason": "verify failed: 1 test"}])
     record_codings = _poison("record_codings")
     with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
@@ -11731,7 +11723,7 @@ def test_run_census_on_the_direct_route_names_the_checkout_an_incomplete_roll_ba
     tmp_path,
 ):
     repo, paths = _census_repo(tmp_path)
-    _block_census_quarantine("dark_factory")
+    block_quarantine("dark_factory")
     kwargs = _unlanded_kwargs(
         repo,
         roll_back=functools.partial(

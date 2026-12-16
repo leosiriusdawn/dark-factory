@@ -12,8 +12,9 @@ import subprocess
 
 import pytest
 from config_reload_script_fakes import FakeEscalationMcp, git, init_repo
-from legibility import queue_landing, unlanded
+from legibility import queue_landing
 from legibility.unlanded import CommitResult
+from legibility_landing_fakes import CODEBOOK, block_quarantine, seeded_codebook_repo
 from merge_queue_fakes import (
     FakeMergeQueue,
     assert_no_landing_left_behind,
@@ -25,21 +26,13 @@ from retained_deploy_fakes import CANCEL_REFUSED_WHILE_LANDING, retained_deploy
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 PROJECT_ID = 'demo_project'
-CODEBOOK = 'docs/legibility/confusion-codebook.yaml'
-SEED = b'entries: []\n'
 NIGHT = b'entries:\n- id: c1\n'
 MESSAGE = 'legibility: trickle 2026-12-15'
 
 
 @pytest.fixture
 def repo(tmp_path):
-    """A target checkout with main checked out, tracking CODEBOOK as SEED."""
-    checkout = init_repo(tmp_path)
-    (checkout / CODEBOOK).parent.mkdir(parents=True)
-    (checkout / CODEBOOK).write_bytes(SEED)
-    git(checkout, 'add', CODEBOOK)
-    git(checkout, 'commit', '-q', '-m', 'seed the codebook')
-    return checkout
+    return seeded_codebook_repo(tmp_path)
 
 
 def _worktrees(repo):
@@ -127,15 +120,6 @@ def test_a_repo_without_main_cannot_open_a_generation_tree(tmp_path, private_tem
     assert os.listdir(private_tempdir) == []
 
 
-def _block_the_quarantine():
-    """Make only the quarantine unwritable: a regular file where its directory
-    goes, so its mkdir raises while the rest of the state root stays
-    writable."""
-    blocker = unlanded.quarantine_root(PROJECT_ID)
-    blocker.parent.mkdir(parents=True, exist_ok=True)
-    blocker.write_text('not a directory\n')
-
-
 def test_a_retained_generation_tree_outlives_its_context(repo, private_tempdir):
     with queue_landing.open_generation_tree(repo) as tree:
         (tree.root / CODEBOOK).write_bytes(NIGHT)
@@ -158,7 +142,7 @@ def test_a_retained_generation_tree_outlives_a_body_that_raises(repo, private_te
 
 
 def test_a_roll_back_that_cannot_quarantine_keeps_the_generation_tree(repo, private_tempdir):
-    _block_the_quarantine()
+    block_quarantine(PROJECT_ID)
 
     with queue_landing.open_generation_tree(repo) as tree:
         (tree.root / CODEBOOK).write_bytes(NIGHT)

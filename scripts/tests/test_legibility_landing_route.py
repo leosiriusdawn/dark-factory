@@ -12,26 +12,20 @@ import pytest
 from config_reload_script_fakes import FakeEscalationMcp, git, init_repo
 from legibility import landing_gate, landing_route, queue_landing, unlanded
 from legibility.config import LandingRoute, LegibilityConfig
+from legibility_landing_fakes import CODEBOOK, SEED, block_quarantine, seeded_codebook_repo
 from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean, main_tip
 from retained_deploy_fakes import retained_deploy
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 PROJECT_ID = 'demo_project'
-CODEBOOK = 'docs/legibility/confusion-codebook.yaml'
-SEED = b'entries: []\n'
 NIGHT = b'entries:\n- id: c1\n'
 LABEL = 'trickle-2026-12-15'
 
 
 @pytest.fixture
 def repo(tmp_path):
-    checkout = init_repo(tmp_path)
-    (checkout / CODEBOOK).parent.mkdir(parents=True)
-    (checkout / CODEBOOK).write_bytes(SEED)
-    git(checkout, 'add', CODEBOOK)
-    git(checkout, 'commit', '-q', '-m', 'seed the codebook')
-    return checkout
+    return seeded_codebook_repo(tmp_path)
 
 
 def _cfg(repo, route, port=1):
@@ -154,17 +148,9 @@ def test_the_queue_route_quarantines_a_refused_write_from_the_generation_tree(
     assert_target_checkout_clean(repo)
 
 
-def _block_the_quarantine():
-    """Make only the quarantine unwritable: a regular file where its directory
-    goes."""
-    blocker = unlanded.quarantine_root(PROJECT_ID)
-    blocker.parent.mkdir(parents=True, exist_ok=True)
-    blocker.write_text('not a directory\n')
-
-
 def test_an_incomplete_queue_route_roll_back_keeps_the_written_outputs(repo, private_tempdir):
     base = main_tip(repo)
-    _block_the_quarantine()
+    block_quarantine(PROJECT_ID)
     queue = FakeMergeQueue(repo, states=[{'state': 'blocked', 'reason': 'verify failed'}])
 
     with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
