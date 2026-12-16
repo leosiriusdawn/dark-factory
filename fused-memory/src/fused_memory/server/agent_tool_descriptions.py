@@ -8,12 +8,18 @@ served size is held by
 ``fused-memory/tests/test_fused_memory_tool_description_budget.py::FUSED_MEMORY_BUDGET``.
 
 Each constant is written at column 0, so its served size does not depend on
-docstring dedenting. Nothing here imports ``fused_memory.server.tools``.
+docstring dedenting. A figure the text cites (a cap, a bound, a safe page
+size) is interpolated from the module that enforces it, never typed as a
+literal, so the contract cannot drift from the check. Nothing here imports
+``fused_memory.server.tools``.
 """
 
 from __future__ import annotations
 
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE
+from shared.task_deferral import GRACE_BOUNDS
+
+from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
 
 GET_STATUSES_DESCRIPTION = f"""\
 Return a compact status map of a project's tasks, wrapped as {{'statuses': {{id: status}}}}. Use it instead of get_tasks when you only need statuses; get_task or get_tasks give full task data. For per-status counts (a census) call get_status_counts instead: one call, no paging.
@@ -35,7 +41,7 @@ auto_paginate=True, with ids and page_size omitted, answers a population too lar
 get_external_statuses returns a FLAT {{dep: status}} dict, not this wrapped shape.
 """
 
-ADD_MEMORY_DESCRIPTION = """\
+ADD_MEMORY_DESCRIPTION = f"""\
 Write one discrete, already-distilled memory. Prefer it over add_episode. Only a Mem0-primary category (preferences_and_norms, procedural_knowledge, observations_and_summaries) is cheap: a Graphiti-primary category, or dual_write=True, runs full graph extraction on the content.
 
 Args:
@@ -50,17 +56,17 @@ Args:
 Search first. Before writing procedural_knowledge or preferences_and_norms, search for an existing entry and update or skip it rather than restate it. What a duplicate meets depends on write triage, which the server can switch at runtime:
 - Triage on: an explicit Mem0-primary write is redirected, never rejected. The ack's routed is stored (a new memory), restated (repeats one near-verbatim; counted as its sighting), amended (adds to one) or contested (says one is wrong, outdated or different); canonical_id names the memory it attached to, absent for stored. contested is not a rejection and needs no action: the memory you dispute is left untouched.
 - Triage off: two guards soft-block the write. ProceduralKnowledgeKnownTopicClusterWriteRejected (explicit category procedural_knowledge or preferences_and_norms) when the content matches a known-contradictory topic cluster; ProceduralKnowledgeNearDuplicateWriteRejected (explicit procedural_knowledge only) when it nearly duplicates an entry. Follow the block's hint. A write with category omitted meets neither guard.
-metadata={'allow_near_duplicate': True} is only for genuinely distinct content: it lifts both guards, and with triage on it forces a standalone store. A write that sets its own parent_id or kind is stored as written too.
+metadata={{'allow_near_duplicate': True}} is only for genuinely distinct content: it lifts both guards, and with triage on it forces a standalone store. A write that sets its own parent_id or kind is stored as written too.
 
-Corrections. Write the correction as a new memory with metadata={'supersedes': [<id>]}. It passes both guards, is stored standalone, marks each superseded record, and the ack reports supersession.
+Corrections. Write the correction as a new memory with metadata={{'supersedes': [<id>]}}. It passes both guards, is stored standalone, marks each superseded record, and the ack reports supersession.
 
-Linking to a parent. metadata parent_id links the write under an existing memory only with a child kind: {'parent_id': <id>, 'kind': 'amendment'} when it adds to the parent (also set x_contested: true when it says the parent is wrong), or {'parent_id': <id>, 'kind': 'sighting'} for a pure restatement. Any other kind leaves the link inert. The ack's link is {'status': 'child' | 'inert', 'reason': <why>}.
+Linking to a parent. metadata parent_id links the write under an existing memory only with a child kind: {{'parent_id': <id>, 'kind': 'amendment'}} when it adds to the parent (also set x_contested: true when it says the parent is wrong), or {{'parent_id': <id>, 'kind': 'sighting'}} for a pure restatement. Any other kind leaves the link inert. The ack's link is {{'status': 'child' | 'inert', 'reason': <why>}}.
 
-Topics. metadata.topic must be a slug: lowercase letters and digits in hyphen-joined runs, at most 100 chars. When a search hit carries metadata.topic and covers what you would write, write a peer stamped with that topic, not a new unstamped entry. The server numbers a peer itself (metadata.x_topic_ordinal, echoed as the ack's topic_ordinal), so never number a peer in its text; cite other peers by memory id.
+Topics. metadata.topic must be a slug: lowercase letters and digits in hyphen-joined runs, at most {TOPIC_SLUG_MAX_LEN} chars. When a search hit carries metadata.topic and covers what you would write, write a peer stamped with that topic, not a new unstamped entry. The server numbers a peer itself (metadata.x_topic_ordinal, echoed as the ack's topic_ordinal), so never number a peer in its text; cite other peers by memory id.
 
 Entities. Tri-state: omit it to let the content scan decide; [] means you considered referents and none apply; a list declares them.
-- A task entry is {'kind': 'task', 'id': <digits>, 'project_id': <optional>, 'relation': <optional>}. id is the task number's digits, never "Task 3127". relation, at most one per task, is blocker (what the memory says holds until the task finishes), cause (the task introduced it), fix (the task is meant to remove it) or relevant.
-- A file entry is {'kind': 'file', 'path': <repo-relative path>}, at most ten files: re-examine this memory when the file changes. It is refused on a graph-only category (entities_and_relations, temporal_facts, decisions_and_rationale without dual_write); with category omitted, paths the write could not keep come back under file_links_not_recorded.
+- A task entry is {{'kind': 'task', 'id': <digits>, 'project_id': <optional>, 'relation': <optional>}}. id is the task number's digits, never "Task 3127". relation, at most one per task, is blocker (what the memory says holds until the task finishes), cause (the task introduced it), fix (the task is meant to remove it) or relevant.
+- A file entry is {{'kind': 'file', 'path': <repo-relative path>}}, at most ten files: re-examine this memory when the file changes. It is refused on a graph-only category (entities_and_relations, temporal_facts, decisions_and_rationale without dual_write); with category omitted, paths the write could not keep come back under file_links_not_recorded.
 A wrong shape is a ValidationError quoting the accepted shape. A declaration your content contradicts (a task one typo from a declared id, or the declared number under another project) is DeclaredReferentConflictRejected and nothing is written: fix the id, or write `task NNN` in the content.
 
 Reply. stores_written and memory_ids say where the write landed: Mem0 has landed only when stores_written lists mem0 and memory_ids is non-empty. stores_pending_retry=['mem0'] means the embedding provider failed transiently and the server keeps retrying. task_facts gives the live status of each task the content names or entities declares; status words in your text are history. unverified_claim flags a commit or ticket claim in the content that could not be confirmed; the write is stored anyway.
@@ -141,7 +147,7 @@ metadata.files names files, never directories (LockCharterViolation). A delivere
 Reply. A write that changes the text of an already-planned task carries amendment_advisory: the running agent does not see the change, and will_replan says whether the task re-plans at its next dispatch.
 """
 
-SET_TASK_STATUS_DESCRIPTION = """\
+SET_TASK_STATUS_DESCRIPTION = f"""\
 Set the status of one or more tasks. Entering done, blocked, cancelled or deferred triggers targeted reconciliation.
 
 Args:
@@ -152,15 +158,15 @@ Args:
 - client_op_id: an idempotency key. Repeat a timed-out call with the same key and it applies once.
 - claimant_run_id, heartbeat_at: the orchestrator's claimant stamp. Omit to leave it untouched; null clears it.
 
-Done. Pass done_provenance: {'kind': 'merged', 'commit': <merge sha>} once the work landed on main; {'kind': 'found_on_main', 'commit': <sha>, 'note': <the providing task or commit>} when it was already there; or {'kind': 'operational-verified', 'escalation_id': <id>, 'note': <text>} for a no-code ask closed through a resolved escalation. The commit is ancestor-checked against main. A bare note with no kind is refused (done_provenance_invalid; its reason lists the kinds). A project's pre-done hook can refuse the write (pre_done_hook_rejected: fix what its stderr reports, then retry).
+Done. Pass done_provenance: {{'kind': 'merged', 'commit': <merge sha>}} once the work landed on main; {{'kind': 'found_on_main', 'commit': <sha>, 'note': <the providing task or commit>}} when it was already there; or {{'kind': 'operational-verified', 'escalation_id': <id>, 'note': <text>}} for a no-code ask closed through a resolved escalation. The commit is ancestor-checked against main. A bare note with no kind is refused (done_provenance_invalid; its reason lists the kinds). A project's pre-done hook can refuse the write (pre_done_hook_rejected: fix what its stderr reports, then retry).
 
 Reopening. Leaving done or cancelled needs reopen_reason, a short why; without it the write is refused (terminal_exit_rejected).
 
-Deferred. Entering deferred needs deferral, saying what ends the hold: {'kind': 'carried_by', 'carrier_task_id': <id>}, {'kind': 'until_condition', 'condition': <text>, 'expires_at': <ISO, optional>} or {'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>, 'grace_secs': <600..86400, optional>}; each may add reason. Sent to a deferred task it re-stamps the record. Refusals: deferral_required, deferral_invalid (reason_code, field, value) and deferral_changed. A successful write echoes deferral, or deferral_cleared on leaving deferred; no echo means the hold was not recorded. expected_stamped_at makes the write conditional on the record with that stamped_at; restamp_only (with status='deferred' and a deferral) only re-stamps that record.
+Deferred. Entering deferred needs deferral, saying what ends the hold: {{'kind': 'carried_by', 'carrier_task_id': <id>}}, {{'kind': 'until_condition', 'condition': <text>, 'expires_at': <ISO, optional>}} or {{'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>, 'grace_secs': <{GRACE_BOUNDS[0]}..{GRACE_BOUNDS[1]}, optional>}}; each may add reason. Sent to a deferred task it re-stamps the record. Refusals: deferral_required, deferral_invalid (reason_code, field, value) and deferral_changed. A successful write echoes deferral, or deferral_cleared on leaving deferred; no echo means the hold was not recorded. expected_stamped_at makes the write conditional on the record with that stamped_at; restamp_only (with status='deferred' and a deferral) only re-stamps that record.
 
 Follow-up holder. release_holder must be the literal true for a follow-up holder to go done, cancelled or deferred (followup_holder_protected otherwise). It releases every held follow-up at once, so it is a human act.
 
-Cancelling. List the live children with get_cancel_children first. children gives each one a disposition, keyed by its id (<project_id>:<id> for an external dependent): {'action': 'keep'}, {'action': 'repoint', 'onto': [<id>, ...]}, {'action': 'fold', 'into': <id>} or {'action': 'moot'}, each with an optional reason. superseded_by names the replacing task ids (a child it names defaults to keep); co_cancelled names children this act cancels too. cancel_reason is {'kind': ..., 'target'?: <id>, 'note'?: <text>}, applied to every id. Refusals: cancel_children_undispositioned, cancel_children_invalid, cancel_children_unknown, cancel_children_nested (cancel bottom-up), cancel_children_execution_failed (retry the same call), cancel_reason_required and cancel_reason_invalid (both list accepted_kinds).
+Cancelling. List the live children with get_cancel_children first. children gives each one a disposition, keyed by its id (<project_id>:<id> for an external dependent): {{'action': 'keep'}}, {{'action': 'repoint', 'onto': [<id>, ...]}}, {{'action': 'fold', 'into': <id>}} or {{'action': 'moot'}}, each with an optional reason. superseded_by names the replacing task ids (a child it names defaults to keep); co_cancelled names children this act cancels too. cancel_reason is {{'kind': ..., 'target'?: <id>, 'note'?: <text>}}, applied to every id. Refusals: cancel_children_undispositioned, cancel_children_invalid, cancel_children_unknown, cancel_children_nested (cancel bottom-up), cancel_children_execution_failed (retry the same call), cancel_reason_required and cancel_reason_invalid (both list accepted_kinds).
 
 A pending write to a deferred task first checks its metadata.delivered_checks: DeliveredCheckPolarityViolation refuses the whole batch; delivered_check_warnings entries are advisory.
 
