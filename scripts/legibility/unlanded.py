@@ -1,9 +1,15 @@
-"""scripts/legibility/unlanded.py — land a machine-written legibility write
-with one bounded, lock-tolerant scoped commit, or put it back when that commit
-does not land.
+"""scripts/legibility/unlanded.py — the DIRECT landing route's committer, and
+the quarantine and roll-back home for both routes.
 
-The trickle and the census write into a target repo's machine-operated main
-checkout and then commit with :func:`commit_only`. When that commit does not
+``legibility/landing_route.py`` picks a run's route once, from the target's
+``legibility.yaml`` ``landing`` field. On the ``direct`` route the trickle and
+the census write into a target repo's machine-operated main checkout and
+commit with :func:`commit_only`, one bounded, lock-tolerant scoped commit. On
+the ``merge_queue`` route they write in a generation worktree and land through
+``legibility/queue_landing.py``; a write that does not land there is put back
+with :func:`roll_back` in that worktree, so the main checkout is never dirty.
+
+On the direct route, when that commit does not
 land — refused by the target repo's pre-commit hook, still contended after
 its bounded lock retries, or failed for a plain git reason — the written
 paths stay dirty (or, after the scoped ``git add`` fallback, staged). Left
