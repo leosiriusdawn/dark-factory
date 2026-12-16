@@ -68,6 +68,7 @@ from _scan_scene import (
     scanning,
     stacked,
     submit_together,
+    verifies,
 )
 from _scripts_loader import load_script
 from shared.merge_evidence import Check, CheckKind
@@ -81,6 +82,7 @@ from orchestrator.merge_lane.batch_state import ESCALATION_TASK_ID
 from orchestrator.merge_lane.culprit_scan import CheckStatus, FailureEvidence, TreeProblem, TreeRun
 from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import DiskGuardOutcome, MergeBlockCategory
+from orchestrator.merge_verify_facts import BaseRelation
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 from orchestrator.verify_runner import UNSCOPED_TYPECHECK_FAILED_CATEGORY
@@ -164,7 +166,9 @@ class MainMovesOnceGitOps(GitOps):
 
     After the first merge is built the lane reads main twice: its freshness check
     (a move seen there re-merges the item) and then the dispatch's own read, which
-    resolves the tree. The commit lands inside the second of those reads.
+    resolves the tree. The commit lands inside the second of those reads. The row
+    asserts the dispatch saw main moved, so a change in how often the lane reads
+    main fails the row instead of turning it into case 2.
     """
 
     def __init__(self, config: Any, project_root: Path) -> None:
@@ -589,6 +593,7 @@ class TestRow2:
             status = (await run.run.outcome(request)).status
 
         assert status == 'done'
+        assert BaseRelation(verifies(scene, 'X')[0]['base_relation']) is BaseRelation.STALE
         tree = observations(scene, 'X')[0]['tree']
         assert moving.moved_to is not None
         assert tree['root_commit'] == tree['base_commit'] == moving.moved_from

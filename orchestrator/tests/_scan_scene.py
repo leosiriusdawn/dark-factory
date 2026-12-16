@@ -77,6 +77,7 @@ __all__ = [
     'seed_scanned_trees',
     'stacked',
     'submit_together',
+    'verifies',
 ]
 
 #: The failing test of every scene here.
@@ -263,6 +264,12 @@ def scan_rows(scene: RestartScene) -> list[dict[str, Any]]:
 def observations(scene: RestartScene, task_id: str) -> list[dict[str, Any]]:
     """The data of every ``merge_observation`` row of a verify *task_id* owned, from every run, oldest first."""
     rows = scene.events('reader').fetch_events_after([EventType.merge_observation], 0, _EVERY_ROW)
+    return [row['data'] for row in rows if row['task_id'] == task_id]
+
+
+def verifies(scene: RestartScene, task_id: str) -> list[dict[str, Any]]:
+    """The data of every ``merge_verify`` row of a verify *task_id* owned, from every run, oldest first."""
+    rows = scene.events('reader').fetch_events_after([EventType.merge_verify], 0, _EVERY_ROW)
     return [row['data'] for row in rows if row['task_id'] == task_id]
 
 
