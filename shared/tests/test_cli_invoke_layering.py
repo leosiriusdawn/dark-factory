@@ -1,9 +1,9 @@
-"""The layering guard of the CLI result leaf (S20 β; PRD B3 and B17).
+"""The layering guard of the CLI result and transcript leaves (S20 β and γ; PRD B3 and B17).
 
 The result leaf (``shared.cli_result``), the invocation classifier
-(``shared.invocation_outcome``) and the failure projection
-(``shared.agent_failure``) sit BELOW ``shared.cli_invoke``: importing any of
-them must not load it.  Nor may a module of that set hide an import of a
+(``shared.invocation_outcome``), the failure projection
+(``shared.agent_failure``) and the transcript leaf (``shared.transcript``) sit
+BELOW ``shared.cli_invoke``: importing any of them must not load it.  Nor may a module of that set hide an import of a
 first-party module inside a function body, which is how the old
 cli_invoke <-> invocation_outcome cycle stayed out of sight.
 
@@ -63,7 +63,12 @@ OLD_MODULE = 'shared.cli_invoke'
 _PROBE_OWN_TIME_BUDGET_SECS = 60.0
 
 #: The modules below cli_invoke: importing one must leave it unloaded.
-LOWER_MODULES = ('shared.invocation_outcome', 'shared.cli_result', 'shared.agent_failure')
+LOWER_MODULES = (
+    'shared.invocation_outcome',
+    'shared.cli_result',
+    'shared.agent_failure',
+    'shared.transcript',
+)
 
 #: The modules whose function bodies may not import a first-party module.
 NO_FUNCTION_LOCAL_IMPORT_MODULES = (
@@ -71,6 +76,7 @@ NO_FUNCTION_LOCAL_IMPORT_MODULES = (
     'shared.invocation_outcome',
     'shared.agent_failure',
     'shared.cli_invoke',
+    'shared.transcript',
 )
 
 #: (file name, imported module) pairs still imported inside a function, each
@@ -223,10 +229,27 @@ MOVED: dict[str, str] = {
     'AgentFailureKind': 'shared.agent_failure.AgentFailureKind',
     'build_failure_message': 'shared.agent_failure.build_failure_message',
     'classify_agent_failure': 'shared.agent_failure.classify_agent_failure',
+    # S20 γ: the transcript leaf
+    'transcript_exists': 'shared.transcript.transcript_exists',
+    'read_transcript_records': 'shared.transcript.read_transcript_records',
+    'count_transcript_turns': 'shared.transcript.count_transcript_turns',
+    'startup_complete_for_session': 'shared.transcript.startup_complete_for_session',
+    'note_unreadable_transcript': 'shared.transcript.note_unreadable_transcript',
+    'detect_ended_awaiting_background': 'shared.transcript.detect_ended_awaiting_background',
+    'detect_transcript_model_id': 'shared.transcript.detect_transcript_model_id',
+    'detect_resumable_progress': 'shared.transcript.detect_resumable_progress',
+    'resumable_progress_for_session': 'shared.transcript.resumable_progress_for_session',
+    'ended_awaiting_background_for_session': (
+        'shared.transcript.ended_awaiting_background_for_session'
+    ),
+    'transcript_model_id_for_session': 'shared.transcript.transcript_model_id_for_session',
+    'TranscriptEvidence': 'shared.transcript.TranscriptEvidence',
+    'transcript_evidence': 'shared.transcript.transcript_evidence',
+    'transcript_evidence_for_session': 'shared.transcript.transcript_evidence_for_session',
 }
 
 #: The modules the block's redundant-alias imports come from.
-HOME_MODULES = frozenset({'shared.cli_result', 'shared.agent_failure'})
+HOME_MODULES = frozenset({'shared.cli_result', 'shared.agent_failure', 'shared.transcript'})
 
 #: Files still importing a moved name through shared.cli_invoke (an import,
 #: or attribute access on a module alias), keyed by repo-relative path.
@@ -238,6 +261,7 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'shared/tests/_capacity_skip.py': XI1,
     'shared/tests/_cross_account_evidence.py': XI1,
     'shared/tests/_usage_gate_test_helpers.py': XI1,
+    'shared/tests/startup_completion_fixtures.py': XI1,
     'shared/tests/test_api_refusal.py': XI1,
     'shared/tests/test_auth_failed.py': XI1,
     'shared/tests/test_cap_retry.py': XI1,
@@ -253,6 +277,7 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'shared/tests/test_cli_invoke.py': XI1,
     'shared/tests/test_cli_invoke_agentic_turns.py': XI1,
     'shared/tests/test_cli_invoke_background.py': XI1,
+    'shared/tests/test_cli_invoke_integration.py': XI1,
     'shared/tests/test_cli_invoke_parse_output.py': XI1,
     'shared/tests/test_cli_invoke_sandbox_wrap.py': XI1,
     'shared/tests/test_cli_invoke_session_cost.py': XI1,
@@ -270,6 +295,8 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'shared/tests/test_probe_loop.py': XI1,
     'shared/tests/test_resume_rejection.py': XI1,
     'shared/tests/test_server_error.py': XI1,
+    'shared/tests/test_startup_completion_fixtures.py': XI1,
+    'shared/tests/test_transcript_archive.py': XI1,
     'shared/tests/test_usage_gate.py': XI1,
     'shared/tests/test_usage_gate_exhaustive.py': XI1,
     'shared/tests/test_usage_gate_scope_attribution.py': XI1,
@@ -368,12 +395,15 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'orchestrator/tests/test_roles_api_error_guidance.py': XI3,
     'orchestrator/tests/test_routing.py': XI3,
     'orchestrator/tests/test_server_error_failure.py': XI3,
+    'orchestrator/tests/test_session_resume_integration_gate.py': XI3,
     'orchestrator/tests/test_shadow_judging.py': XI3,
     'orchestrator/tests/test_shadow_live_boundary.py': XI3,
     'orchestrator/tests/test_shared_output_schema_intact.py': XI3,
     'orchestrator/tests/test_steward_prompt_builder.py': XI3,
     'orchestrator/tests/test_steward_session_mode.py': XI3,
     'orchestrator/tests/test_steward_shadow_hook.py': XI3,
+    'orchestrator/tests/test_transcript_archive_producer_hook.py': XI3,
+    'orchestrator/tests/test_transcript_archive_startup_sweeper.py': XI3,
     'orchestrator/tests/test_workflow_defect_plan_check.py': XI3,
     'orchestrator/tests/test_workflow_escalation_rulings.py': XI3,
     'orchestrator/tests/test_workflow_mcp_registration_retry.py': XI3,
@@ -433,12 +463,14 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'orchestrator/src/orchestrator/evals/reviewer_trial/scorer.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/shadow_architect_runner.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/steward_shadow.py': OMICRON2,
+    'orchestrator/src/orchestrator/harness.py': OMICRON2,
     'orchestrator/src/orchestrator/invocation_provenance.py': OMICRON2,
     'orchestrator/src/orchestrator/merger_failure.py': OMICRON2,
     'orchestrator/src/orchestrator/review_checkpoint.py': OMICRON2,
     'orchestrator/src/orchestrator/routing.py': OMICRON2,
     'orchestrator/src/orchestrator/scheduler.py': OMICRON2,
     'orchestrator/src/orchestrator/server_error_failure.py': OMICRON2,
+    'orchestrator/src/orchestrator/session_mcp_registration.py': OMICRON2,
     'orchestrator/src/orchestrator/steward.py': OMICRON2,
     'orchestrator/src/orchestrator/workflow.py': OMICRON2,
     'orchestrator/src/orchestrator/zero_work_failure.py': OMICRON2,
@@ -451,8 +483,15 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
 }
 
 #: Files still patching a moved name through shared.cli_invoke.  None was
-#: measured when the block landed.
-PATCH_ALLOWLIST: dict[str, Owner] = {}
+#: measured when the block landed; S20 γ's transcript names added two, which
+#: ξ1 repoints once θ's runner seam lands.
+PATCH_ALLOWLIST: dict[str, Owner] = {
+    # Patches startup_complete_for_session at the runner's call site.
+    'shared/tests/test_watchdog_two_regime_grace.py': XI1,
+    # Spies on the runner's direct read_transcript_records reads to tell the
+    # MCP watch's reads from turn polls; only a runner seam (θ) can replace it.
+    'shared/tests/test_watchdog_mcp_connect_kill.py': XI1,
+}
 
 
 class MovedNameUse(NamedTuple):
