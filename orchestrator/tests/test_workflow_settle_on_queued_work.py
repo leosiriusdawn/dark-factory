@@ -474,6 +474,7 @@ class TestRow28TheWayBackToTheDebugLoop:
             assert n_request.submitted_by_settle is True
             assert _first_enqueue_times(scene, 'N') == stamped and len(stamped) == 1
 
+    @pytest.mark.defect('followup:12590:5dde09c7693b593b')
     async def test_a_red_verify_after_the_replay_leaves_the_base_commit_on_main_for_the_debug_loop(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
