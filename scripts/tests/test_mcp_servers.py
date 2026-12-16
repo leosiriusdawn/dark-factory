@@ -6,11 +6,14 @@ URL resolution reads explicit env mappings and tmp_path projects, never the live
 from __future__ import annotations
 
 import argparse
+import functools
 from pathlib import Path
 
 import mcp_servers
 import pytest
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
+from shared.mcp_session import McpCallError
+from shared.testing_mcp_stub import RecordedRequest, StubAnswer, StubMcpServer
 
 # ---------------------------------------------------------------------------
 # Where the servers are.
@@ -52,3 +55,51 @@ def test_a_project_with_no_escalation_config_is_unconfigured(tmp_path: Path) -> 
 
     assert str(tmp_path) in str(excinfo.value)
     assert 'escalation.port' in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Calling a tool.
+
+
+def _requests_for(server: StubMcpServer, method: str) -> list[RecordedRequest]:
+    return [
+        request for request in server.requests
+        if isinstance(request.body, dict) and request.body.get('method') == method
+    ]
+
+
+@pytest.mark.medium
+@pytest.mark.parametrize('suffix', ['', '/mcp', '/mcp/'])  # mcp-url-sweep: allow input the code under test must normalise; the stub asserts it reached /mcp
+def test_a_tool_call_reaches_the_endpoint_from_the_base_or_the_endpoint_url(suffix: str) -> None:
+    with StubMcpServer(stateful=False, payload={'tasks': []}) as stub:
+        call = mcp_servers.tool_call(f'{stub.url}{suffix}', client_name='probe', timeout=5)
+
+        assert call('get_tasks', {'project_root': '/r'}) == {'tasks': []}
+        assert {request.path for request in stub.requests} == {'/mcp'}
+
+
+@pytest.mark.medium
+def test_each_tool_call_opens_its_own_session_under_the_client_name() -> None:
+    with StubMcpServer(stateful=True, payload={'result': []}) as stub:
+        call = mcp_servers.tool_call(stub.url, client_name='probe', timeout=5)
+
+        call('get_pending_escalations', {})
+        call('get_pending_escalations', {})
+
+        initializes = _requests_for(stub, 'initialize')
+        assert len(initializes) == 2
+        assert [request.body['params']['clientInfo']['name'] for request in initializes] == ['probe', 'probe']
+
+
+@pytest.mark.medium
+def test_call_tool_with_a_client_name_bound_is_a_post_callable() -> None:
+    post = functools.partial(mcp_servers.call_tool, client_name='x')
+
+    with StubMcpServer(stateful=False, payload={'tasks': []}) as stub:
+        assert post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=5) == {'tasks': []}
+
+
+@pytest.mark.medium
+def test_a_tool_error_reply_raises_the_mcp_call_error_unchanged() -> None:
+    with StubMcpServer(stateful=False, answer=StubAnswer.IS_ERROR) as stub, pytest.raises(McpCallError):
+        mcp_servers.call_tool(stub.url, 'get_tasks', {'project_root': '/r'}, client_name='probe', timeout=5)
