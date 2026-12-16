@@ -1,5 +1,7 @@
-"""The single home for how fused-memory reads YAML: safely (a restricted safe
-loader only) and fast (libyaml when present). SAFE_YAML_LOADER is that choice.
+"""The single home of fused-memory's safe-and-fast YAML loader CHOICE:
+SAFE_YAML_LOADER, a restricted safe loader only, and libyaml's when present.
+It covers the consumers listed below, not every YAML read in the package: a
+reader that calls yaml.safe_load itself is not routed through it.
 
 load_yaml_list_file reads the list-shaped registry files with it, and every
 file-level failure surfaces as one typed YamlListFileError, so the CONSUMER
@@ -20,7 +22,7 @@ from typing import Any
 
 import yaml
 
-__all__ = ["YamlListFileError", "load_yaml_list_file"]
+__all__ = ["SAFE_YAML_LOADER", "YamlListFileError", "load_yaml_list_file"]
 
 
 class YamlListFileError(Exception):
