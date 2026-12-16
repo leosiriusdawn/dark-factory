@@ -10,9 +10,10 @@ change is a fix in this one place.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import TypeGuard, TypeVar
 
-__all__ = ['SYNTHETIC_MODEL_SENTINEL', 'is_list', 'is_non_empty_str', 'record_field']
+__all__ = ['SYNTHETIC_MODEL_SENTINEL', 'aware_timestamp', 'is_list', 'is_non_empty_str', 'record_field']
 
 #: The CLI's ``message.model`` on records it synthesised itself (usage-limit
 #: notices, "No response requested.") rather than received from a model.
@@ -47,3 +48,14 @@ def is_list(value: object) -> TypeGuard[list]:
 
 def is_non_empty_str(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value)
+
+
+def aware_timestamp(value: object) -> datetime | None:
+    """A record's ISO ``timestamp`` as a tz-aware datetime; None when absent, unparseable or naive."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
