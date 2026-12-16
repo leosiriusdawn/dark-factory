@@ -7,10 +7,15 @@ It compares the ``sysprompt_sha`` stamps on ``invocations`` rows; the stamp is
 
 from __future__ import annotations
 
+import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
+
+STAMP_COLUMNS = ('resumed', 'session_id', 'sysprompt_sha')
+"""The task-3986 ``invocations`` columns the detector reads."""
 
 
 class CharterVerdict(StrEnum):
@@ -90,3 +95,110 @@ def _compare(expected: str | None, sent: str | None) -> CharterVerdict:
     if expected is None or sent is None:
         return CharterVerdict.UNSTAMPED
     return CharterVerdict.KEPT if expected == sent else CharterVerdict.SWAPPED
+
+
+class UnstampedStore(Exception):
+    """The ``invocations`` table predates task 3986's stamp columns."""
+
+    def __init__(self, missing_columns: tuple[str, ...]) -> None:
+        self.missing_columns = missing_columns
+        super().__init__(
+            f'invocations lacks {", ".join(missing_columns)}: the store predates '
+            "task 3986's sysprompt_sha stamp, so no resume is verifiable yet. "
+            'The columns appear once a CostStore writer next opens the store.'
+        )
+
+
+_COLUMNS = (
+    'id AS row_id, role, task_id, session_id, resumed, sysprompt_sha, completed_at'
+)
+
+
+def read_resume_checks(
+    conn: sqlite3.Connection,
+    *,
+    since: datetime,
+    until: datetime | None = None,
+) -> list[ResumeCheck]:
+    """Check every resumed dispatch that completed in ``[since, until)``.
+
+    A session's earlier rows outside the window still serve as its origin.
+    Every row is a dispatch, whatever its ``returned`` flag: a discarded
+    attempt was still a process that received system-prompt bytes.
+    Raises :class:`UnstampedStore` when the stamp columns are absent, and
+    ValueError for a naive datetime.
+    """
+    bounds = _window_bounds(since=since, until=until)
+    _require_stamp_columns(conn)
+    window_sql, window_params = _window_clause(*bounds)
+    rows = _session_rows(conn, window_sql, window_params)
+    rows += _sessionless_rows(conn, window_sql, window_params)
+    in_window = {dispatch.row_id for dispatch, flag in rows if flag}
+    checks = check_resumes(dispatch for dispatch, _ in rows)
+    return [check for check in checks if check.dispatch.row_id in in_window]
+
+
+def _window_bounds(
+    *, since: datetime, until: datetime | None
+) -> tuple[str, str | None]:
+    """The canonical UTC isoformat bounds; naive datetimes are refused."""
+    for name, moment in (('since', since), ('until', until)):
+        if moment is not None and moment.utcoffset() is None:
+            raise ValueError(f'{name} must be timezone-aware, got {moment!r}')
+    end = None if until is None else until.astimezone(UTC).isoformat()
+    return since.astimezone(UTC).isoformat(), end
+
+
+def _window_clause(start: str, end: str | None) -> tuple[str, list[str]]:
+    if end is None:
+        return 'completed_at >= ?', [start]
+    return 'completed_at >= ? AND completed_at < ?', [start, end]
+
+
+def _require_stamp_columns(conn: sqlite3.Connection) -> None:
+    present = {row[1] for row in conn.execute('PRAGMA table_info(invocations)')}
+    missing = tuple(column for column in STAMP_COLUMNS if column not in present)
+    if missing:
+        raise UnstampedStore(missing)
+
+
+def _session_rows(
+    conn: sqlite3.Connection, window_sql: str, params: list[str]
+) -> list[tuple[SessionDispatch, bool]]:
+    """Every row of every session with a resumed row completed in the window."""
+    sql = (
+        f'SELECT {_COLUMNS}, ({window_sql}) AS in_window FROM invocations '
+        'WHERE session_id IN (SELECT session_id FROM invocations '
+        f'WHERE resumed = 1 AND session_id IS NOT NULL AND {window_sql})'
+    )
+    return _dispatches(conn.execute(sql, [*params, *params]))
+
+
+def _sessionless_rows(
+    conn: sqlite3.Connection, window_sql: str, params: list[str]
+) -> list[tuple[SessionDispatch, bool]]:
+    """Resumed rows completed in the window that recorded no session id."""
+    sql = (
+        f'SELECT {_COLUMNS}, 1 AS in_window FROM invocations '
+        f'WHERE resumed = 1 AND session_id IS NULL AND {window_sql}'
+    )
+    return _dispatches(conn.execute(sql, params))
+
+
+def _dispatches(cursor: sqlite3.Cursor) -> list[tuple[SessionDispatch, bool]]:
+    return [
+        (
+            SessionDispatch(
+                row_id=row_id,
+                role=role,
+                task_id=task_id,
+                session_id=session_id,
+                resumed=bool(resumed),
+                sysprompt_sha=sha,
+                completed_at=completed_at,
+            ),
+            bool(in_window),
+        )
+        for row_id, role, task_id, session_id, resumed, sha, completed_at, in_window
+        in cursor
+    ]
