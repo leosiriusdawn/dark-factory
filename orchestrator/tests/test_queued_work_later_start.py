@@ -20,11 +20,14 @@ from orchestrator.queued_work_later_start import (
     Proceed,
     Recut,
     Requeue,
+    UnknownStreaks,
     dependency_answer,
     dependency_edges_to_ask,
     later_start_verdict,
+    requeue_cause_of,
 )
 from orchestrator.queued_work_settle import SettleEntry, SettleEntryState
+from orchestrator.requeue_cause import UNCOUNTED_REQUEUE_CAUSES, RequeueCause
 
 _BASE = 'b' * 40
 
@@ -130,3 +133,35 @@ class TestTheEdgesALaterStartAsks:
         assert isinstance(verdict, Requeue)
         assert verdict.reason is LaterStartRequeue.UNKNOWN
         assert 'ledger down' in verdict.detail
+
+
+class TestUnknownStreaks:
+    def test_only_an_unknown_past_the_threshold_in_a_row_counts(self) -> None:
+        streaks = UnknownStreaks()
+
+        assert [streaks.note('7', 2) for _ in range(4)] == [False, False, True, True]
+
+    def test_getting_past_the_question_ends_the_row(self) -> None:
+        streaks = UnknownStreaks()
+        streaks.note('7', 1)
+        streaks.passed('7')
+
+        assert streaks.note('7', 1) is False
+
+    def test_rows_are_per_task(self) -> None:
+        streaks = UnknownStreaks()
+        streaks.note('7', 1)
+
+        assert streaks.note('8', 1) is False
+
+
+class TestRequeueCauseOf:
+    @pytest.mark.parametrize('reason', list(LaterStartRequeue))
+    def test_a_later_start_requeue_is_uncounted(self, reason: LaterStartRequeue) -> None:
+        assert requeue_cause_of(reason) in UNCOUNTED_REQUEUE_CAUSES
+
+    def test_a_counted_unknown_has_a_counted_cause(self) -> None:
+        cause = requeue_cause_of(LaterStartRequeue.UNKNOWN, counted=True)
+
+        assert cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS
+        assert cause not in UNCOUNTED_REQUEUE_CAUSES

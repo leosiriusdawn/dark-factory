@@ -257,6 +257,34 @@ class TestRow36ADependencyThatWillNeverLand:
         assert again is not None and again.task_id == 'D'
 
 
+class TestUnknownsInARow:
+    async def test_past_the_streak_alert_an_unknown_requeue_counts_though_every_claim_ends_the_escape(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Each claim ends the storm escape, so the later start bounds its own unknowns (queued_work_later_start.py::UnknownStreaks)."""
+        rig, _d_tip, _p_tip = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
+        rig.queued['P'] = _cancelled('P', 'p.py')
+        task = _interrupted('D', 'd.py', on=('P',))
+        alert = rig.scheduler.config.early_start.requeue_streak_alert
+
+        reports = []
+        with pytest.MonkeyPatch.context() as faults:
+            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+            for _ in range(alert + 1):
+                assignment = await rig.claim(task)
+                assert assignment is not None and assignment.task_id == 'D'
+                report = (await rig.run_slot(assignment)).report
+                assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
+                reports.append(report)
+                rig.clock.now += rig.scheduler.config.requeue_cooldown_secs * 1000 + 1.0
+
+        assert [r.counts_against_requeue_cap for r in reports] == [False] * alert + [True]
+        assert reports[-1].requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS
+        assert [r.lane for r in rig.scheduler.requeue_history('D')] == (
+            [RequeueLane.NON_COUNTING] * alert + [RequeueLane.GENUINE]
+        )
+
+
 class TestARulingStillToExecute:
     @pytest.mark.defect('review:12591:35b819ed78d0')
     async def test_a_pending_ruling_is_executed_and_not_requeued_by_an_unknown_landing(

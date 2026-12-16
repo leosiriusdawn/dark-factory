@@ -80,6 +80,9 @@ class RequeueCause(StrEnum):
     QUEUED_WORK_LATER_START_WAITS = 'queued_work_later_start_waits'
     """A later start found a dependency its branch is built on neither landed nor sealed (plans/start-on-queued-work-prd.md 5.8)."""
 
+    QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS = 'queued_work_later_start_unknown_persists'
+    """A later start answered unknown more than ``early_start.requeue_streak_alert`` times in a row; this one counts (queued_work_later_start.py::UnknownStreaks)."""
+
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""
 

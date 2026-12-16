@@ -1931,6 +1931,10 @@ class Harness:
         # dir path as a string. Kept separate from the adopted sidecar dict
         # (which flows into build_workflow) to keep the resume payload clean.
         self._recovered_session_config_dirs: dict[str, str] = {}
+        # Later starts that answered unknown in a row (task 12591): the bound
+        # the storm escape cannot give, as each claim ends that escape.
+        # See queued_work_later_start.py::UnknownStreaks.
+        self._later_start_unknowns = queued_work_later_start.UnknownStreaks()
         # session_resume_fallback streak (task γ storm escape, INV-4).
         # Incremented on each GENUINE eligible-but-FAILED resume reported to
         # note_resume_failed; reset to 0 by one that ADOPTED AND SURVIVED
@@ -9820,6 +9824,7 @@ class Harness:
         if recut_ruling.read_recut_ruling(assignment.task).state in (
             recut_ruling.RecutState.PENDING, recut_ruling.RecutState.MALFORMED,
         ):
+            self._later_start_unknowns.passed(task_id)
             return None
         metadata = coerce_task_metadata(assignment.task.get('metadata'))
         verdict = await queued_work_later_start.ask_later_start(
@@ -9837,27 +9842,36 @@ class Harness:
                     'Task %s: dependency %s it was built on will never land; re-cutting it fresh '
                     'off main under ruling %s', task_id, verdict.edge.task, ruling.ruling_id,
                 )
+                self._later_start_unknowns.passed(task_id)
                 return None
             verdict = queued_work_later_start.Requeue(
                 queued_work_later_start.LaterStartRequeue.UNKNOWN,
                 f'issuing the re-cut for dependency {verdict.edge.task} failed: {failure}',
             )
         if not isinstance(verdict, queued_work_later_start.Requeue):
+            self._later_start_unknowns.passed(task_id)
             return None
-        logger.info('Task %s not started: later start %s (%s)', task_id, verdict.reason.value, verdict.detail)
+        counted = verdict.reason is queued_work_later_start.LaterStartRequeue.UNKNOWN and self._later_start_unknowns.note(
+            task_id, self.config.early_start.requeue_streak_alert,
+        )
+        logger.info(
+            'Task %s not started: later start %s (%s)%s', task_id, verdict.reason.value, verdict.detail,
+            '; unknown too many times in a row, so this requeue counts' if counted else '',
+        )
         try:
             await self.scheduler.set_task_status(task_id, TaskStatus.PENDING)
         except Exception:
             logger.warning('Task %s: writing pending after a later-start requeue raised', task_id, exc_info=True)
-        self.scheduler.note_uncounted_requeue(task_id)
+        if not counted:
+            self.scheduler.note_uncounted_requeue(task_id)
         return TaskReport(
             task_id=task_id,
             title=assignment.task.get('title', ''),
             outcome=WorkflowOutcome.REQUEUED,
             block_reason=f'later_start_{verdict.reason.value}',
             block_detail=verdict.detail,
-            counts_against_requeue_cap=False,
-            requeue_cause=queued_work_later_start.requeue_cause_of(verdict.reason),
+            counts_against_requeue_cap=counted,
+            requeue_cause=queued_work_later_start.requeue_cause_of(verdict.reason, counted=counted),
         )
 
     async def _run_recut_ruling_gate(self, assignment) -> recut_ruling.RecutGateResult:

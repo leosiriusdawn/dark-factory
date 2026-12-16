@@ -12,7 +12,8 @@ edge its old record names where that work is:
   (``recut_ruling.py::built_on_dependency_ruling``);
 - not landed and its task is unfinished and unsealed: the start waits (an
   uncounted requeue);
-- unreadable: unknown (an uncounted requeue).
+- unreadable: unknown (an uncounted requeue, until :class:`UnknownStreaks`
+  counts one past ``early_start.requeue_streak_alert`` in a row).
 
 LOCK edges are never asked: the claim rebuilds them from the keys held now.
 An entry that is not stacked proceeds untouched (invariant 12).  The landed
@@ -70,6 +71,7 @@ __all__ = [
     'Proceed',
     'Recut',
     'Requeue',
+    'UnknownStreaks',
     'ask_later_start',
     'dependency_answer',
     'dependency_edges_to_ask',
@@ -96,8 +98,10 @@ _REQUEUE_CAUSES: Mapping[LaterStartRequeue, RequeueCause] = {
 }
 
 
-def requeue_cause_of(reason: LaterStartRequeue) -> RequeueCause:
-    """The (uncounted) requeue cause a later start's requeue carries."""
+def requeue_cause_of(reason: LaterStartRequeue, *, counted: bool = False) -> RequeueCause:
+    """The requeue cause a later start's requeue carries: uncounted, unless *counted* (:class:`UnknownStreaks`)."""
+    if counted:
+        return RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS
     return _REQUEUE_CAUSES[reason]
 
 
@@ -122,6 +126,36 @@ class Requeue:
 
 
 LaterStartVerdict = Proceed | Recut | Requeue
+
+
+class UnknownStreaks:
+    """Later starts that answered unknown in a row, per task: the bound the storm escape cannot give (PRD 5.4, 5.8).
+
+    The storm escape ends at its task's next start, and the scheduler counts
+    a start at dispatch (``scheduler.py::Scheduler._settle_queued_work_on_start``),
+    before the slot asks the later-start question.  So a task whose question
+    keeps answering unknown would open and close its escape, and the
+    escape's escalation, at every claim, unbounded.  This row survives those
+    starts: it ends only when a later start gets past the question.  Once it
+    is longer than *threshold* (``early_start.requeue_streak_alert``, passed
+    per note so a reload applies), the requeue counts against the requeue
+    cap, whose exhaustion blocks the task with an escalation that holds.  A
+    start that waits on an unsealed dependency neither lengthens nor ends
+    the row.  In memory only, like the storm escape: dropped at a restart.
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+
+    def note(self, task_id: str, threshold: int) -> bool:
+        """Count one unknown answer; True when this one is past *threshold* in a row, so it counts."""
+        count = self._counts.get(task_id, 0) + 1
+        self._counts[task_id] = count
+        return count > threshold
+
+    def passed(self, task_id: str) -> None:
+        """A later start of *task_id* got past the question: the row ends."""
+        self._counts.pop(task_id, None)
 
 _FINISHED: frozenset[str] = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED})
 
