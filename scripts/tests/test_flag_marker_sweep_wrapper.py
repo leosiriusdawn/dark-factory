@@ -590,6 +590,42 @@ def test_wrapper_imports_known_project_roots_from_live_fused_memory_unit(
     )
 
 
+def test_wrapper_prefers_the_live_units_roots_over_a_differing_inherited_value(
+    fake_recorder, tmp_path,
+):
+    """The inherited value stands in for a stale drop-in on the timer's unit.
+    The live fused-memory.service is the one declaration of the fleet's roots,
+    so its value wins, and the difference is named in a WARNING."""
+    _fake_systemctl(tmp_path)
+
+    result, recorder = _run_wrapper(
+        fake_recorder, tmp_path,
+        project_ids=None,
+        known_projects=("dark_factory", "reify"),
+        extra_env={
+            "FAKE_SYSTEMCTL_ENVIRONMENT_LINE": _FAKE_UNIT_ENVIRONMENT_LINE,
+            "DASHBOARD_KNOWN_PROJECT_ROOTS": "/stale/dark-factory",
+        },
+    )
+
+    assert result.returncode == 0, (
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+
+    calls = recorder.calls()
+    list_calls = _list_calls(calls)
+    assert len(list_calls) == 1, f"calls={calls!r}"
+    resolution_env = recorder.envs()[calls.index(list_calls[0])]
+    assert resolution_env.get("DASHBOARD_KNOWN_PROJECT_ROOTS") == _FAKE_UNIT_ROOTS, (
+        f"Expected the live unit's roots to replace the inherited value; "
+        f"DASHBOARD_KNOWN_PROJECT_ROOTS="
+        f"{resolution_env.get('DASHBOARD_KNOWN_PROJECT_ROOTS')!r}"
+    )
+    assert "WARNING" in result.stderr and "DASHBOARD_KNOWN_PROJECT_ROOTS" in result.stderr, (
+        f"Expected a WARNING naming the replaced variable; stderr={result.stderr!r}"
+    )
+
+
 def test_wrapper_sweeps_the_resolved_project_list(fake_recorder, tmp_path):
     """With no explicit override, the projects actually swept are exactly the
     ones the resolution call printed -- the whole point of the seam."""
