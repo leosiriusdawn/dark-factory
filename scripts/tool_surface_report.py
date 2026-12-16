@@ -37,6 +37,7 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, astuple, dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
+from enum import StrEnum
 from pathlib import Path, PurePath
 from typing import Final, TypeGuard
 
@@ -75,10 +76,12 @@ _USAGE_INPUT_KEYS: Final = ('input_tokens', 'cache_read_input_tokens', 'cache_cr
 TOOL_SEARCH: Final = 'ToolSearch'
 _SELECT_PREFIX: Final = 'select:'
 
-DISPATCHED: Final = 'dispatched'
-HOME: Final = 'home'
 _SUBAGENTS_DIR: Final = 'subagents'
 _TRANSCRIPT_SUFFIX: Final = '.jsonl'
+#: A main transcript's file stem: the CLI's session id.
+_SESSION_ID_STEM: Final = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+#: A subagent transcript's file stem prefix, below a 'subagents' directory.
+_SUBAGENT_STEM_PREFIX: Final = 'agent-'
 
 RECON_PROJECT: Final = 'fused-memory-recon'
 OTHER_PROJECT: Final = 'other'
@@ -463,12 +466,21 @@ class Window:
         return start <= mtime < end
 
 
+class Corpus(StrEnum):
+    """Which transcript root a file was found under."""
+
+    #: A project's dispatched-agent archive.
+    DISPATCHED = 'dispatched'
+    #: The CLI's own projects dir, ~/.claude/projects.
+    HOME = 'home'
+
+
 @dataclass(frozen=True)
 class TranscriptRef:
     """Where one transcript file sits. ``project`` is the project-root name for the dispatched corpus, else None."""
 
     path: str
-    corpus: str
+    corpus: Corpus
     corpus_root: str
     project: str | None
     is_subagent: bool
@@ -476,11 +488,25 @@ class TranscriptRef:
     parent_session_id: str | None
 
 
-def _transcript_ref(path: Path, corpus: str, corpus_root: Path, project: str | None) -> TranscriptRef:
+def _is_transcript(directories: tuple[str, ...], stem: str) -> bool:
+    """Whether a .jsonl file is a session transcript, judged by its name.
+
+    A main transcript is named by its session id, and a subagent's, below a
+    'subagents' directory, is 'agent-<id>'. Any other .jsonl in these trees is
+    not a session, such as a workflow run's journal.jsonl beside its seats or a
+    session's tool-results/*.jsonl output, and is never scanned or counted.
+    """
+    if _SUBAGENTS_DIR in directories:
+        return stem.startswith(_SUBAGENT_STEM_PREFIX)
+    return _SESSION_ID_STEM.fullmatch(stem) is not None
+
+
+def _transcript_ref(
+    path: Path, directories: tuple[str, ...], corpus: Corpus, corpus_root: Path, project: str | None
+) -> TranscriptRef:
     # Agent-tool subagents sit at <sid>/subagents/<agent>.jsonl and workflow
     # seats one level deeper (<sid>/subagents/workflows/<wf>/<agent>.jsonl), so
     # the session is the directory above the last 'subagents' component.
-    directories = path.relative_to(corpus_root).parts[:-1]
     is_subagent = _SUBAGENTS_DIR in directories
     parent: str | None = None
     if is_subagent:
@@ -492,14 +518,17 @@ def _transcript_ref(path: Path, corpus: str, corpus_root: Path, project: str | N
     )
 
 
-def _walk_corpus(corpus_root: Path, corpus: str, project: str | None, window: Window) -> list[TranscriptRef]:
+def _walk_corpus(corpus_root: Path, corpus: Corpus, project: str | None, window: Window) -> list[TranscriptRef]:
     refs: list[TranscriptRef] = []
     if not corpus_root.is_dir():
         return refs
     for dirpath, dirnames, filenames in os.walk(corpus_root):
         dirnames.sort()
+        directories = Path(dirpath).relative_to(corpus_root).parts
         for filename in sorted(filenames):
             if not filename.endswith(_TRANSCRIPT_SUFFIX):
+                continue
+            if not _is_transcript(directories, filename[:-len(_TRANSCRIPT_SUFFIX)]):
                 continue
             path = Path(dirpath) / filename
             try:
@@ -507,19 +536,25 @@ def _walk_corpus(corpus_root: Path, corpus: str, project: str | None, window: Wi
             except OSError:
                 continue
             if window.contains(mtime):
-                refs.append(_transcript_ref(path, corpus, corpus_root, project))
+                refs.append(_transcript_ref(path, directories, corpus, corpus_root, project))
     return refs
+
+
+def absent_corpus_dirs(project_roots: Iterable[Path], claude_projects_dir: Path) -> list[Path]:
+    """The transcript dirs :func:`discover` would skip because they do not exist, in its walk order."""
+    dirs = [*(agent_transcripts_dir(root) for root in project_roots), Path(claude_projects_dir)]
+    return [directory for directory in dirs if not directory.is_dir()]
 
 
 def discover(project_roots: Iterable[Path], claude_projects_dir: Path, window: Window) -> list[TranscriptRef]:
     """Every in-window transcript: each root's dispatched archive, then the CLI's projects dir.
 
-    A root or directory that does not exist is skipped.
+    A root or directory that does not exist is skipped; see :func:`absent_corpus_dirs`.
     """
     refs: list[TranscriptRef] = []
     for root in project_roots:
-        refs.extend(_walk_corpus(agent_transcripts_dir(root), DISPATCHED, Path(root).name, window))
-    refs.extend(_walk_corpus(Path(claude_projects_dir), HOME, None, window))
+        refs.extend(_walk_corpus(agent_transcripts_dir(root), Corpus.DISPATCHED, Path(root).name, window))
+    refs.extend(_walk_corpus(Path(claude_projects_dir), Corpus.HOME, None, window))
     return refs
 
 
@@ -539,31 +574,38 @@ def _encode_path(path: PurePath) -> str:
     return re.sub(r'[^A-Za-z0-9]', '-', str(path))
 
 
-def _encoded_cwd(ref: TranscriptRef) -> str | None:
+def _home_encoded_cwd(ref: TranscriptRef) -> str | None:
+    """A home-corpus transcript's encoded-cwd directory: the first component below the corpus root."""
     parts = PurePath(ref.path).relative_to(ref.corpus_root).parts
-    index = 1 if ref.corpus == DISPATCHED else 0
-    return parts[index] if len(parts) > index + 1 else None
+    return parts[0] if len(parts) > 1 else None
 
 
 def _longest_containing(cwd: str | None, encoded: str | None, roots: Sequence[Path]) -> Path | None:
-    """The deepest of *roots* containing the recorded cwd, else (no cwd) matching the encoded dir name."""
+    """The most specific of *roots* holding the recorded cwd, else (no cwd) prefixing the encoded dir name.
+
+    Most specific is longest. For a cwd that is the deepest containing root. For
+    an encoded name depth can tie, as /src/solar and /src/solar-platform both
+    prefix '-src-solar-platform'; the encoding maps each character to one, so
+    the longest root is the longest encoded prefix. A tie breaks by path, so the
+    answer never depends on the order of *roots*.
+    """
     if cwd is not None:
         matches = [root for root in roots if PurePath(cwd).is_relative_to(root)]
     elif encoded is not None:
         matches = [root for root in roots if encoded == _encode_path(root) or encoded.startswith(_encode_path(root) + '-')]
     else:
         matches = []
-    return max(matches, key=lambda root: len(root.parts), default=None)
+    return max(matches, key=lambda root: (len(str(root)), str(root)), default=None)
 
 
 def _home_project_root(ref: TranscriptRef, scan: SessionScan, project_roots: Sequence[Path]) -> Path | None:
-    return _longest_containing(scan.cwd, _encoded_cwd(ref), project_roots)
+    return _longest_containing(scan.cwd, _home_encoded_cwd(ref), project_roots)
 
 
 def _is_scratch(ref: TranscriptRef, scan: SessionScan, project_roots: Sequence[Path]) -> bool:
-    if ref.corpus != HOME or _home_project_root(ref, scan, project_roots) is not None:
+    if ref.corpus != Corpus.HOME or _home_project_root(ref, scan, project_roots) is not None:
         return False
-    return _longest_containing(scan.cwd, _encoded_cwd(ref), SCRATCH_CWD_ROOTS) is not None
+    return _longest_containing(scan.cwd, _home_encoded_cwd(ref), SCRATCH_CWD_ROOTS) is not None
 
 
 def _role(fingerprint: str) -> tuple[str | None, str | None]:
@@ -582,7 +624,7 @@ def _own_kind(ref: TranscriptRef, scan: SessionScan, project_roots: Sequence[Pat
         return ('eval-scratch' if scratch and role == 'simple-task' else role), project
     if not fingerprint and not scan.n_requests:
         return STUB_EMPTY, None
-    if ref.corpus == DISPATCHED:
+    if ref.corpus == Corpus.DISPATCHED:
         return 'unknown', None
     if scratch:
         return 'eval-scratch', None
@@ -596,10 +638,10 @@ def _subagent_subtype(scan: SessionScan) -> str | None:
     return next((subtype for prefix, subtype in SUBAGENT_RULES if fingerprint.startswith(prefix)), None)
 
 
-def _parent_kind(parent_type: str | None, corpus: str) -> str:
+def _parent_kind(parent_type: str | None, corpus: Corpus) -> str:
     """A subagent's label prefix, from its parent's own type. A missing or stub parent defaults by corpus."""
     if parent_type is None or parent_type == STUB_EMPTY:
-        return 'interactive' if corpus == HOME else 'dispatched'
+        return 'interactive' if corpus == Corpus.HOME else 'dispatched'
     if parent_type in ('interactive', 'eval-scratch', 'headless'):
         return parent_type
     return 'dispatched'
@@ -608,7 +650,7 @@ def _parent_kind(parent_type: str | None, corpus: str) -> str:
 def _project(ref: TranscriptRef, scan: SessionScan, override: str | None, project_roots: Sequence[Path]) -> str:
     if override is not None:
         return override
-    if ref.corpus == DISPATCHED:
+    if ref.corpus == Corpus.DISPATCHED:
         return ref.project or OTHER_PROJECT
     root = _home_project_root(ref, scan, project_roots)
     return root.name if root is not None else OTHER_PROJECT
@@ -987,6 +1029,9 @@ def _scan_all(paths: Sequence[str], jobs: int) -> list[SessionScan]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    # A mistyped root would otherwise drop its project from the report unnoticed.
+    for directory in absent_corpus_dirs(args.project_root, args.claude_projects_dir):
+        print(f'tool_surface_report: no transcript dir at {directory}; skipped', file=sys.stderr)
     refs = discover(args.project_root, args.claude_projects_dir, Window(args.since, args.until))
     scans = _scan_all([ref.path for ref in refs], args.jobs)
     report = aggregate(classify(zip(refs, scans, strict=True), args.project_root))

@@ -14,10 +14,8 @@ To run just this suite:
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
-import subprocess
 import sys
 from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
@@ -27,6 +25,7 @@ import pytest
 import tool_surface_report as tsr
 from markdown_tables import MarkdownTable, markdown_tables
 from shared.project_layout import agent_transcripts_dir, default_project_root
+from shared.testing_own_time import run_on_own_time
 
 # One test spawns the script itself (a first-party script subprocess).
 pytestmark = pytest.mark.medium
@@ -34,7 +33,7 @@ pytestmark = pytest.mark.medium
 # The spawned script is the module imported above, so this suite reads nothing
 # of the repository beyond its own imports.
 SCRIPT = Path(tsr.__file__).resolve()
-_RUN_TIMEOUT_SECS = 60
+_CHILD_BUDGET_S = 60.0  # own time; the child needs about a second
 
 SID = 'b976febe-1c2d-4e3f-8a9b-0c1d2e3f4a5b'
 TS = '2026-12-10T12:00:00.000Z'
@@ -529,6 +528,10 @@ def test_select_names_parse_splits_on_commas_and_strips() -> None:
 # ----------------------------------------------------------------------------- discovery
 
 SID2 = 'c4a7e2d1-5b6c-4d7e-9f80-a1b2c3d4e5f6'
+OLD_SID = 'd1e2f3a4-0000-4000-8000-000000000001'
+NEW_SID = 'd1e2f3a4-0000-4000-8000-000000000002'
+
+
 def window() -> tsr.Window:
     return tsr.Window(since=date(2026, 12, 8), until=date(2026, 12, 10))
 
@@ -560,8 +563,8 @@ def test_discover_walks_each_archive_and_the_home_projects_dir(tmp_path: Path) -
     main = _touch(archive / '7' / enc / f'{SID}.jsonl', inside)
     sub = _touch(archive / '7' / enc / SID / 'subagents' / 'agent-1.jsonl', _utc(2026, 12, 10, 23, 59))
     _touch(archive / '7' / enc / f'{SID}.jsonl.archive-tmp', inside)
-    _touch(archive / '8' / enc / 'too-old.jsonl', _utc(2026, 12, 7, 23, 59))
-    _touch(archive / '8' / enc / 'too-new.jsonl', _utc(2026, 12, 11))
+    _touch(archive / '8' / enc / f'{OLD_SID}.jsonl', _utc(2026, 12, 7, 23, 59))
+    _touch(archive / '8' / enc / f'{NEW_SID}.jsonl', _utc(2026, 12, 11))
     home = tmp_path / 'claude-projects'
     home_main = _touch(home / '-work-elsewhere' / f'{SID2}.jsonl', _utc(2026, 12, 8))
     home_sub = _touch(home / '-work-elsewhere' / SID2 / 'subagents' / 'agent-2.jsonl', inside)
@@ -571,15 +574,15 @@ def test_discover_walks_each_archive_and_the_home_projects_dir(tmp_path: Path) -
     by_path = {ref.path: ref for ref in refs}
     assert set(by_path) == {str(p) for p in (main, sub, home_main, home_sub)}
     assert by_path[str(main)] == tsr.TranscriptRef(
-        path=str(main), corpus='dispatched', corpus_root=str(archive), project='projA',
+        path=str(main), corpus=tsr.Corpus.DISPATCHED, corpus_root=str(archive), project='projA',
         is_subagent=False, session_id=SID, parent_session_id=None,
     )
     assert by_path[str(sub)] == tsr.TranscriptRef(
-        path=str(sub), corpus='dispatched', corpus_root=str(archive), project='projA',
+        path=str(sub), corpus=tsr.Corpus.DISPATCHED, corpus_root=str(archive), project='projA',
         is_subagent=True, session_id='agent-1', parent_session_id=SID,
     )
     assert by_path[str(home_main)] == tsr.TranscriptRef(
-        path=str(home_main), corpus='home', corpus_root=str(home), project=None,
+        path=str(home_main), corpus=tsr.Corpus.HOME, corpus_root=str(home), project=None,
         is_subagent=False, session_id=SID2, parent_session_id=None,
     )
     assert by_path[str(home_sub)].parent_session_id == SID2
@@ -588,6 +591,22 @@ def test_discover_walks_each_archive_and_the_home_projects_dir(tmp_path: Path) -
 
 def test_discover_skips_a_missing_home_dir(tmp_path: Path) -> None:
     assert tsr.discover([], tmp_path / 'no-such-dir', window()) == []
+
+
+def test_discover_skips_jsonl_files_that_are_not_session_transcripts(tmp_path: Path) -> None:
+    # Measured in ~/.claude/projects: a workflow run writes journal.jsonl beside
+    # its seats, and a session can write tool output to tool-results/*.jsonl.
+    home = tmp_path / 'claude-projects'
+    inside = _utc(2026, 12, 9)
+    main = _touch(home / '-work-x' / f'{SID}.jsonl', inside)
+    workflow = home / '-work-x' / SID / 'subagents' / 'workflows' / 'wf_bd4e530f'
+    seat = _touch(workflow / 'agent-3.jsonl', inside)
+    _touch(workflow / 'journal.jsonl', inside)
+    _touch(home / '-work-x' / SID / 'tool-results' / 'lock-shard-2.jsonl', inside)
+
+    refs = tsr.discover([], home, window())
+
+    assert [ref.path for ref in refs] == [str(main), str(seat)]
 
 
 # ----------------------------------------------------------------------------- classification
@@ -601,11 +620,11 @@ def _ref(
     tmp_path: Path,
     session_id: str,
     *,
-    corpus: str = 'dispatched',
+    corpus: tsr.Corpus = tsr.Corpus.DISPATCHED,
     parent: str | None = None,
     encoded: str = '-work-projA',
 ) -> tsr.TranscriptRef:
-    if corpus == 'dispatched':
+    if corpus == tsr.Corpus.DISPATCHED:
         corpus_root = agent_transcripts_dir(tmp_path / 'projA')
         directory = corpus_root / '7' / encoded
         project: str | None = 'projA'
@@ -650,8 +669,8 @@ def test_recon_roles_are_attributed_to_fused_memory_recon(tmp_path: Path) -> Non
 
 def test_home_sessions_without_a_role_are_interactive_or_headless_by_entrypoint(tmp_path: Path) -> None:
     sessions = [
-        (_ref(tmp_path, 'i1', corpus='home'), _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd='/elsewhere/src/x')),
-        (_ref(tmp_path, 'h1', corpus='home'), _scan(CLAUDE_CODE_PREAMBLE, entrypoint='sdk-cli', cwd='/elsewhere/src/x')),
+        (_ref(tmp_path, 'i1', corpus=tsr.Corpus.HOME), _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd='/elsewhere/src/x')),
+        (_ref(tmp_path, 'h1', corpus=tsr.Corpus.HOME), _scan(CLAUDE_CODE_PREAMBLE, entrypoint='sdk-cli', cwd='/elsewhere/src/x')),
     ]
 
     classified = tsr.classify(sessions, [tmp_path / 'projA'])
@@ -660,9 +679,9 @@ def test_home_sessions_without_a_role_are_interactive_or_headless_by_entrypoint(
 
 
 def test_a_home_session_in_a_scratch_cwd_is_eval_scratch(tmp_path: Path) -> None:
-    by_cwd = _classify_one(tmp_path, _ref(tmp_path, 'e1', corpus='home'),
+    by_cwd = _classify_one(tmp_path, _ref(tmp_path, 'e1', corpus=tsr.Corpus.HOME),
                            _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd='/tmp/eval-run-3/work'))
-    by_encoded_dir = _classify_one(tmp_path, _ref(tmp_path, 'e2', corpus='home', encoded='-tmp-eval-run-4'),
+    by_encoded_dir = _classify_one(tmp_path, _ref(tmp_path, 'e2', corpus=tsr.Corpus.HOME, encoded='-tmp-eval-run-4'),
                                    _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd=None))
 
     assert by_cwd.session_type == 'eval-scratch'
@@ -678,12 +697,12 @@ def test_an_unmatched_dispatched_fingerprint_is_unknown_and_an_empty_session_is_
 
 
 def test_subagent_labels_follow_the_parent_kind(tmp_path: Path) -> None:
-    interactive_parent = _ref(tmp_path, 'p-int', corpus='home')
+    interactive_parent = _ref(tmp_path, 'p-int', corpus=tsr.Corpus.HOME)
     implementer_parent = _ref(tmp_path, 'p-impl')
     sessions = [
         (interactive_parent, _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd='/elsewhere')),
-        (_ref(tmp_path, 'seat', corpus='home', parent='p-int'), _scan(TEAM_SEAT_PROMPT, cwd='/elsewhere')),
-        (_ref(tmp_path, 'orphan', corpus='home', parent='p-missing'), _scan(AGENT_TOOL_PROMPT, cwd='/elsewhere')),
+        (_ref(tmp_path, 'seat', corpus=tsr.Corpus.HOME, parent='p-int'), _scan(TEAM_SEAT_PROMPT, cwd='/elsewhere')),
+        (_ref(tmp_path, 'orphan', corpus=tsr.Corpus.HOME, parent='p-missing'), _scan(AGENT_TOOL_PROMPT, cwd='/elsewhere')),
         (implementer_parent, _scan(IMPLEMENTER_PROMPT)),
         (_ref(tmp_path, 'explore', parent='p-impl'), _scan(AGENT_TOOL_PROMPT)),
         (_ref(tmp_path, 'odd', parent='p-impl'), _scan('You are a novel helper.')),
@@ -704,13 +723,32 @@ def test_subagent_labels_follow_the_parent_kind(tmp_path: Path) -> None:
 
 def test_a_home_cwd_maps_to_the_project_root_containing_it(tmp_path: Path) -> None:
     worktree_cwd = str(tmp_path / 'projA' / '.worktrees' / '7')
-    inside = _classify_one(tmp_path, _ref(tmp_path, 'w1', corpus='home'),
+    inside = _classify_one(tmp_path, _ref(tmp_path, 'w1', corpus=tsr.Corpus.HOME),
                            _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd=worktree_cwd))
-    outside = _classify_one(tmp_path, _ref(tmp_path, 'w2', corpus='home'),
+    outside = _classify_one(tmp_path, _ref(tmp_path, 'w2', corpus=tsr.Corpus.HOME),
                             _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd=str(tmp_path / 'projAB')))
 
     assert (inside.session_type, inside.project) == ('interactive', 'projA')
     assert outside.project == 'other'
+
+
+@pytest.mark.parametrize('roots', [
+    [Path('/src/solar'), Path('/src/solar-platform')],
+    [Path('/src/solar-platform'), Path('/src/solar')],
+])
+def test_without_a_cwd_the_encoded_dir_maps_to_the_longest_prefix_root_in_any_root_order(
+    tmp_path: Path, roots: list[Path],
+) -> None:
+    # Both roots have the same depth, and both prefix the encoded name of the longer one.
+    sessions = [
+        (_ref(tmp_path, f'n{index}', corpus=tsr.Corpus.HOME, encoded=encoded),
+         _scan(CLAUDE_CODE_PREAMBLE, entrypoint='cli', cwd=None))
+        for index, encoded in enumerate(('-src-solar-platform', '-src-solar', '-src-solar-web'))
+    ]
+
+    classified = tsr.classify(sessions, roots)
+
+    assert [c.project for c in classified] == ['solar-platform', 'solar', 'solar']
 
 
 def test_a_workflow_seat_nested_below_subagents_is_a_subagent_of_the_session(tmp_path: Path) -> None:
@@ -733,7 +771,7 @@ def _session(
     scan: tsr.SessionScan, session_type: str = 'implementer', project: str = 'projA'
 ) -> tsr.ClassifiedSession:
     ref = tsr.TranscriptRef(
-        path=scan.path, corpus='dispatched', corpus_root='/archive', project=project,
+        path=scan.path, corpus=tsr.Corpus.DISPATCHED, corpus_root='/archive', project=project,
         is_subagent=False, session_id=scan.path, parent_session_id=None,
     )
     return tsr.ClassifiedSession(ref=ref, scan=scan, session_type=session_type, project=project)
@@ -923,7 +961,12 @@ def test_render_json_carries_params_ratios_cells_and_tools(tmp_path: Path) -> No
     assert (doc['exclusions'], doc['sessions_scanned']) == ({}, 3)
     assert [(c['project'], c['session_type']) for c in doc['cells']] == [('projA', 'implementer'), ('projB', 'planner')]
     implementer = doc['cells'][0]
-    assert set(implementer) == {f.name for f in dataclasses.fields(tsr.Cell)}
+    # The keys consumers read, spelled out: renaming one is a schema change and needs a SCHEMA_VERSION bump.
+    assert set(implementer) == {
+        'session_type', 'project', 'sessions', 'offered_tools_per_session', 'called_tools_per_session',
+        'input_tokens', 'unused_schema_tokens', 'unused_allin_tokens', 'unused_share_schemas',
+        'unused_share_allin', 'listing_tokens', 'tools',
+    }
     assert implementer['unused_share_schemas'] == round((A_UNUSED_SCHEMA + B_UNUSED) / 11_000, 4)
     assert implementer['unused_allin_tokens'] == round(A_UNUSED_ALLIN + B_UNUSED)
     assert isinstance(implementer['listing_tokens'], int)
@@ -1007,6 +1050,23 @@ def test_main_writes_markdown_to_md_instead_of_stdout(tmp_path: Path, capsys: py
     assert len(_table(md.read_text(encoding='utf-8'), PER_TYPE_HEADER).body) == 2
 
 
+def test_main_names_each_absent_transcript_dir_on_stderr(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, _ = _cli_fixture(tmp_path)
+    typo = (tmp_path / 'projTypo').resolve()
+    no_home = tmp_path / 'no-claude-projects'
+
+    assert tsr.main([
+        '--project-root', str(root), '--project-root', str(typo), '--claude-projects-dir', str(no_home),
+        '--since', '2026-12-08', '--until', '2026-12-10', '--md', str(tmp_path / 'r.md'),
+    ]) == 0
+
+    skipped = [line for line in capsys.readouterr().err.splitlines() if line.endswith('; skipped')]
+    assert skipped == [
+        f'tool_surface_report: no transcript dir at {agent_transcripts_dir(typo)}; skipped',
+        f'tool_surface_report: no transcript dir at {no_home}; skipped',
+    ]
+
+
 @pytest.mark.parametrize('argv', [
     ['--since', '2026-13-01'],
     ['--since', '2026-12-10', '--until', '2026-12-09'],
@@ -1032,9 +1092,9 @@ def test_a_process_pool_run_matches_the_in_process_run(tmp_path: Path) -> None:
     fake_home.mkdir()
 
     assert tsr.main(_cli_args(root, home, '--json', str(serial), '--md', str(tmp_path / 's.md'))) == 0
-    completed = subprocess.run(
+    completed = run_on_own_time(
         [sys.executable, str(SCRIPT), *_cli_args(root, home, '--json', str(pooled), '--jobs', '2')],
-        env={**os.environ, 'HOME': str(fake_home)}, capture_output=True, text=True, timeout=_RUN_TIMEOUT_SECS,
+        budget=_CHILD_BUDGET_S, env={**os.environ, 'HOME': str(fake_home)},
     )
 
     assert completed.returncode == 0, completed.stderr
