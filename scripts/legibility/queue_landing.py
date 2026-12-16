@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from _merge_queue_landing import (
+    LandingFailure,
     LandingNotConfirmed,
     land_files,
     reclaim_retained_deploys,
@@ -164,7 +165,10 @@ def land(
     *tree* holds them, on *repo*'s main, through its merge queue. A path whose
     content equals the base's is dropped; nothing left to land makes no queue
     call and is a failed result. Never raises for a landing that does not
-    land: the result carries the failure's tag and the queue's reason."""
+    land: the result carries the failure's tag and the queue's reason, and
+    ``may_still_land`` when its request may still land from the kept deploy.
+    A landing on main whose main-checkout copy is not synced
+    (``CHECKOUT_NOT_SYNCED``) landed, and is a landed result."""
     try:
         files = _changed_files(repo, tree, paths)
     except (OSError, ValueError) as exc:
@@ -180,11 +184,25 @@ def land(
             message=message, timeout_secs=timeout_secs,
         )
     except LandingNotConfirmed as refused:
+        if refused.failure is LandingFailure.CHECKOUT_NOT_SYNCED:
+            return _landed_unsynced(repo, refused)
         stderr = f'{refused.failure.value}: {refused.detail}'
         if refused.reason and refused.reason not in refused.detail:
             stderr += f' (queue reason: {refused.reason})'
-        return CommitResult(ok=False, sha=None, stderr=stderr, attempts=1)
+        return CommitResult(
+            ok=False, sha=None, stderr=stderr, attempts=1, may_still_land=refused.may_still_land,
+        )
     return CommitResult(ok=True, sha=landing.landed_as, stderr='', attempts=1)
+
+
+def _landed_unsynced(repo: str | os.PathLike[str], refused: LandingNotConfirmed) -> CommitResult:
+    """A landing git confirmed on main whose main-checkout copy differs. This
+    route never reads the main checkout, so the content landed: the result is
+    main's tip, which carries the deploy commit, and a journal note."""
+    print(f'legibility: landed on main, but {refused.detail}', file=sys.stderr)
+    main = _git(repo, 'rev-parse', '--verify', '--quiet', 'main^{commit}')
+    sha = main.stdout.strip() if main.returncode == 0 else None
+    return CommitResult(ok=True, sha=sha or None, stderr='', attempts=1)
 
 
 def _changed_files(

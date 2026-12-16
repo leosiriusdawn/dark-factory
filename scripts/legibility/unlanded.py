@@ -70,12 +70,15 @@ rollback-INCOMPLETE result, so the caller's escalation is still sent."""
 @dataclass(frozen=True)
 class CommitResult:
     """What :func:`commit_only` did: landed as ``sha``, or not, with git's
-    diagnostic from the last of its ``attempts``."""
+    diagnostic from the last of its ``attempts``. ``may_still_land`` is set
+    only by the merge-queue route, for a landing that was not confirmed but
+    whose request the queue may still land (its deploy was kept)."""
 
     ok: bool
     sha: str | None
     stderr: str
     attempts: int
+    may_still_land: bool = False
 
 
 _Runner = Callable[..., subprocess.CompletedProcess[str]]

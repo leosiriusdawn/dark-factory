@@ -3097,6 +3097,29 @@ def test_run_census_unlanded_commit_rolls_back_every_written_path_and_escalates(
     assert "census-state" in call["summary"] + detail
 
 
+def test_run_census_unlanded_whose_request_may_still_land_does_not_say_not_advanced(tmp_path):
+    def unconfirmed_commit(**kwargs):
+        return unlanded.CommitResult(
+            ok=False, sha=None, stderr="timed_out: still verifying", attempts=1,
+            may_still_land=True,
+        )
+
+    rollback = unlanded.Rollback(
+        quarantine_dir=tmp_path / "q" / "census-2026-07-14-x", paths=("a",),
+    )
+    kwargs = _mined_run_kwargs(
+        tmp_path, commit=unconfirmed_commit, roll_back=_make_fake_roll_back(rollback),
+    )
+
+    _unlanded(census_run.run_census(**kwargs))
+
+    (call,) = kwargs["effects"].escalate_fn.calls
+    assert "may still land" in call["summary"]
+    assert "NOT advanced" not in call["summary"]
+    assert "timed_out: still verifying" in call["detail"]
+    assert "Do not re-apply the quarantine" in call["detail"]
+
+
 def test_run_census_dry_run_unlanded_rolls_back_the_payloads_file_and_keeps_its_facts(
     tmp_path,
 ):

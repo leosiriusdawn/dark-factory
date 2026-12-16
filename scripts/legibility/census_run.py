@@ -665,9 +665,17 @@ class _Refusal:
 
     headline: str
     cause: str
+    may_still_land: bool = False
+    """The merge-queue route kept the request's deploy: it may still land."""
 
 
 def _commit_refusal(landing: unlanded.CommitResult) -> _Refusal:
+    if landing.may_still_land:
+        return _Refusal(
+            "legibility census landing unconfirmed, its merge request may still land",
+            f"the landing was not confirmed: {landing.stderr}",
+            may_still_land=True,
+        )
     return _Refusal(
         "legibility census commit did not land",
         f"git commit did not land after {landing.attempts} attempt(s): {landing.stderr}",
@@ -700,7 +708,19 @@ def _unlanded(
     alike -- is rolled back.
     """
     rollback = roll_back(paths=commit_paths)
-    if rollback.restored:
+    if rollback.restored and refusal.may_still_land:
+        summary = (
+            f"{refusal.headline} ({project_id}): outputs rolled back here, "
+            "census-state may still advance on main"
+        )
+        state_line = (
+            "Its merge request may still land these outputs, the advanced "
+            "last_census_at among them, on main. Do not re-apply the "
+            "quarantine until that request settles: if it lands, the census "
+            "is on main; if not, last_census_at was NOT advanced and the "
+            "census trigger will fire again."
+        )
+    elif rollback.restored:
         summary = (
             f"{refusal.headline} ({project_id}): outputs "
             "rolled back, census-state NOT advanced"
@@ -717,7 +737,12 @@ def _unlanded(
         )
         state_line = (
             f"census-state.json in {left_in} may still carry the advanced "
-            "last_census_at; main's census-state was not advanced by this run."
+            "last_census_at; "
+            + (
+                "main's census-state may still be advanced: its merge request may still land."
+                if refusal.may_still_land
+                else "main's census-state was not advanced by this run."
+            )
         )
     detail = (
         f"{refusal.cause}\n\n"

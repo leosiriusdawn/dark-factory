@@ -156,6 +156,12 @@ class LandingNotConfirmed(Exception):
         self.state = state
         self.reason = reason
 
+    @property
+    def may_still_land(self) -> bool:
+        """Whether the request may still land after this refusal: exactly
+        when land_files kept its deploy branch and worktree for it."""
+        return _may_still_land(self.state)
+
 
 class _GitFailed(LandingNotConfirmed):
     """A git step of the landing failed; no merge state follows from it."""

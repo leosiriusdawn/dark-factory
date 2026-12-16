@@ -20,7 +20,7 @@ from merge_queue_fakes import (
     assert_target_checkout_clean,
     main_tip,
 )
-from retained_deploy_fakes import retained_deploy
+from retained_deploy_fakes import CANCEL_REFUSED_WHILE_LANDING, retained_deploy
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -48,10 +48,10 @@ def _worktrees(repo):
             if line.startswith('worktree ')]
 
 
-def _land(repo, tree, queue, paths=(CODEBOOK,)):
+def _land(repo, tree, queue, paths=(CODEBOOK,), **kwargs):
     with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
         return queue_landing.land(
-            repo, tree, list(paths), MESSAGE, project_id=PROJECT_ID, port=server.port,
+            repo, tree, list(paths), MESSAGE, project_id=PROJECT_ID, port=server.port, **kwargs,
         )
 
 
@@ -254,10 +254,43 @@ def test_a_queue_refusal_returns_a_failed_result_carrying_its_reason(repo, priva
     assert result.ok is False
     assert result.sha is None
     assert result.attempts == 1
+    assert result.may_still_land is False
     assert 'not_landed' in result.stderr
     assert 'verify failed: 2 tests' in result.stderr
     assert main_tip(repo) == base
     assert_target_checkout_clean(repo)
+
+
+def test_a_refusal_whose_request_may_still_land_says_so(repo, private_tempdir):
+    """The deadline passes with the request live and the queue refuses its
+    cancel: the deploy is kept, and the request may still land from it."""
+    base = main_tip(repo)
+    queue = FakeMergeQueue(repo, states=['verifying'], cancel_reply=CANCEL_REFUSED_WHILE_LANDING)
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        result = _land(repo, tree, queue, timeout_secs=0.001)
+
+    assert result.ok is False
+    assert result.may_still_land is True
+    assert 'timed_out' in result.stderr
+    assert queue.calls_to('merge_cancel')
+    assert main_tip(repo) == base
+
+
+def test_a_landing_on_main_whose_checkout_copy_is_not_synced_is_landed(
+        repo, private_tempdir, capsys):
+    """git confirmed the deploy on main; only the main checkout's copy differs,
+    and this route never reads the main checkout."""
+    queue = FakeMergeQueue(repo, landing='ref_only')
+
+    with queue_landing.open_generation_tree(repo) as tree:
+        (tree.root / CODEBOOK).write_bytes(NIGHT)
+        result = _land(repo, tree, queue)
+
+    assert result == CommitResult(ok=True, sha=main_tip(repo), stderr='', attempts=1)
+    assert git(repo, 'show', f'main:{CODEBOOK}').encode() == NIGHT
+    assert 'landed on main' in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

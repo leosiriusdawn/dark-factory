@@ -1736,8 +1736,17 @@ def _commit_stage(
             if refusal is None:
                 return True
             rollback = landing.roll_back([str(layout.CODEBOOK_RELPATH)])
-            summary = 'legibility trickle codebook commit failed'
-            raise_alarm(AlarmKind.COMMIT_FAILED, summary, f'{refusal}\n\n{rollback.describe()}')
+            summary, may_land = 'legibility trickle codebook commit failed', ''
+            if refusal.may_still_land:
+                summary = 'legibility trickle codebook landing unconfirmed: it may still land'
+                may_land = (
+                    '\n\nIts merge request may still land the codebook on main. Do not '
+                    're-apply the quarantine until that request settles.'
+                )
+            raise_alarm(
+                AlarmKind.COMMIT_FAILED, summary,
+                f'{refusal.text}\n\n{rollback.describe()}{may_land}',
+            )
             return _NightEnd(
                 outcome=trickle_state.RunOutcome.FAILED, reason=summary,
                 coder_status=coder_status, applied=merge.counts.mutations, rollback=rollback,
@@ -1749,14 +1758,23 @@ def _commit_stage(
     return False
 
 
-def _commit_refusal(landing: landing_route.WriteLanding, message: str) -> str | None:
+@dataclass(frozen=True)
+class _CommitRefusal:
+    """Why a codebook landing was not confirmed, and whether its merge
+    request may still land it (merge-queue route only)."""
+
+    text: str
+    may_still_land: bool = False
+
+
+def _commit_refusal(landing: landing_route.WriteLanding, message: str) -> _CommitRefusal | None:
     """``None`` once *landing* lands the codebook dump, else why it did not:
     the landing's diagnostic, or the traceback of its raise."""
     try:
         result = landing.commit([str(layout.CODEBOOK_RELPATH)], message)
     except Exception as exc:
-        return ''.join(traceback.format_exception(exc))
-    return None if result.ok else result.stderr
+        return _CommitRefusal(''.join(traceback.format_exception(exc)))
+    return None if result.ok else _CommitRefusal(result.stderr, result.may_still_land)
 
 
 def _ledger_reason(ledger: _LedgerWrite) -> str | None:

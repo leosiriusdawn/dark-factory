@@ -2684,6 +2684,27 @@ def test_run_nightly_fail_loud_on_commit_failure(tmp_path):
     assert str(quarantine_dir) in arguments['detail']
 
 
+def test_a_landing_whose_request_may_still_land_says_so(tmp_path):
+    """A merge-queue landing that was not confirmed but whose request may
+    still land: the alarm says so instead of reading as plainly not landed."""
+
+    def _unconfirmed_committer(repo, paths, message):
+        return unlanded.CommitResult(
+            ok=False, sha=None, stderr='timed_out: still verifying', attempts=1,
+            may_still_land=True,
+        )
+
+    poster, posted = _capture_poster()
+    result, _repo = _run_e2e_nightly(tmp_path, committer=_unconfirmed_committer, poster=poster)
+
+    assert result.outcome is _Outcome.FAILED
+    assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+    escalation = _one_escalation(posted)
+    assert 'may still land' in escalation['summary']
+    assert 'timed_out: still verifying' in escalation['detail']
+    assert 'Do not re-apply the quarantine' in escalation['detail']
+
+
 def test_run_nightly_rolls_back_the_dump_when_the_committer_raises(tmp_path):
     """A committer that raises is a refused commit: the dump never stays in
     the checkout, and the raise reaches the COMMIT_FAILED alarm's detail."""
