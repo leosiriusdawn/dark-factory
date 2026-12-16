@@ -1669,3 +1669,157 @@ verify-trial 981. It filed nothing; a dry run consults no escalation store.
   laptop 280.124 s, verify-trial 59.606 s. 0 censored, 0 timed out, 0 retired.
 - fused-memory leg: budget 4800, W 2363.17, holds `whole_tree_scan` 2340,
   needs 4800: ok.
+
+## Task 14174 addendum (2026-12-16): whole_tree_scan re-anchored on the git-history census sweep's laptop row
+
+### The filing
+
+`esc-timeout-headroom:per_test_headroom:whole_tree_scan:2340-1` asked for
+2520 s. Its row: 307.709 s, passed, tests/scripts
+`tests.scripts.test_merge_gate_history_leg::test_the_sweep_reaches_every_gate_package@merge_gate_history_leg_sweep`,
+task 3326 attempt-1, remote laptop, tests_scripts leg, 2026-12-15T11:32Z, tip
+b542bd212c. Dated record of the junit, in an archive that is untracked and
+pruned:
+`data/verify-logs/3326/attempt-1.remote-laptop.tests_scripts.timings-20261215T113227_399038Z.json`.
+Until now the recorded worst was 291.23 s (task 13236 addendum).
+
+### The rows
+
+The test's rows at or above 130 s, read first-hand on 2026-12-16 from main's
+`data/verify-logs/*/*.timings-*.json` files, stamps taken from each filename.
+The test runs in two legs, because the scripts leg's test command also runs
+`tests/scripts/`. All rows listed are laptop, all passed.
+
+| seconds | run | leg | stamp |
+|---|---|---|---|
+| 307.709 | task 3326 attempt-1 | tests_scripts | 2026-12-15T11:32Z |
+| 162.95 | task 3048 attempt-1 | scripts | 2026-12-08T07:34Z |
+| 156.725 | preflight attempt-1 | scripts | 2026-12-06T14:20Z |
+| 150.969 | task 10581 attempt-1 | tests_scripts | 2026-12-07T03:36Z |
+| 150.296 | task 13119 attempt-1 | tests_scripts | 2026-12-07T12:14Z |
+| 149.412 | task 5388 attempt-1 | tests_scripts | 2026-12-08T14:47Z |
+| 139.836 | task 13052 attempt-1 | tests_scripts | 2026-12-07T09:03Z |
+| 136.671 | preflight attempt-1 | tests_scripts | 2026-12-06T14:20Z |
+| 134.481 | task 10087 attempt-1 | scripts | 2026-12-09T11:21Z |
+| 134.393 | task 12505 attempt-1 | tests_scripts | 2026-12-07T21:59Z |
+| 134.235 | task 13183 attempt-1 | tests_scripts | 2026-12-08T06:25Z |
+| 130.622 | task 12995 attempt-2 | tests_scripts | 2026-12-07T19:16Z |
+
+- The next rows down are 126.523 s and below.
+- 153 remote rows of this test in all, none failed: laptop 84 tests_scripts
+  and 43 scripts, verify-trial 16 tests_scripts and 10 scripts (verify-trial
+  worst 96.713 s). The task's architect counted 99 laptop tests_scripts rows
+  earlier the same day; the archive is pruned as well as growing, so counts
+  read at different times differ.
+- The filing's row is 1.89x the next one down (162.95 s).
+- The test itself is trivial. It is the first test of xdist group
+  `merge_gate_history_leg_sweep`, so it pays the module's `functools.cache`d
+  `_live_sweep()`: `tests/scripts/git_history_census.py::sweep` over the gate
+  test roots.
+- Task 3326 attempt-1 ran four legs on the laptop at once (orchestrator,
+  shared, tests/scripts and scripts); its pass summary records 2,043,962 ms.
+  Hypothesis: host load roughly doubled this one run. The policy keeps the
+  worst run, never the freshest, so the row stands either way.
+
+### Why no retirement
+
+The row ran the census's current code.
+`git diff b542bd212c main -- tests/scripts/git_history_census.py tests/scripts/test_merge_gate_history_leg.py`
+is empty, measured 2026-12-16 against main c1c2f3ede3 and again against this
+branch. The latest commits to those two files are 4dc2fd8c53 and 400b9f9cd8,
+which only add census registry entries, and both are ancestors of b542bd212c.
+
+### Why re-size, not cheaper
+
+- The cost is the census sweep's parse work under laptop load. Cutting it is a
+  redesign of `tests/scripts/git_history_census.py`. It is filed as ticket
+  `tkt_0RY6V7VCA892B6MJS92BB2W0VA`, now task 14178, at medium priority because
+  of the D17 squeeze below.
+- Retiring rows of current code is what `registered_retirements` exists to
+  avoid.
+- The 2340 slot never re-files, so leaving the bound would blind the nightly
+  to every later sweep breach.
+
+### Anchors
+
+- `WHOLE_TREE_SCAN_MEASURED_WORST_SECS` 291.23 -> 307.71.
+- `required_ceiling_secs(307.71)` = 2520 (the same for 307.709), so
+  `WHOLE_TREE_SCAN_TEST_TIMEOUT` rises 2340 -> 2520, admissible 315.0 s, a
+  margin of 7.29 s over the row.
+- `orchestrator/tests/test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS`
+  rises 2340 -> 2520. Its comment already points at the anchor.
+
+### Leg budgets at 2520
+
+Each leg's floor is `min_leg_budget_for_ceiling(W, ceiling)`, computed on this
+branch through the gate's own `_every_leg` view and helpers. W is the recorded
+figure the gate reads.
+
+| leg | W | budget | held ceiling | floor |
+|---|---|---|---|---|
+| shared | 1060.15 | 3500 -> 3600 | whole_tree_scan 2340 -> 2520 | 3600 |
+| tests/scripts | 735.04 | 3100 -> 3300 | whole_tree_scan 2340 -> 2520 | 3300 |
+| tests/repo_guards | 279.85 | 2700 -> 2800 | whole_tree_scan 2340 -> 2520 | 2800 |
+| scripts | 1757.71 | 4100 -> 4300 | whole_tree_scan 2340 -> 2520 | 4300 |
+| orchestrator | 4626.17 | 7200 | whole_tree_scan 2340 -> 2520 | 7200 |
+| fused-memory | 2363.17 | 4800 -> 4900 | whole_tree_scan 2340 -> 2520 | 4900 |
+| merge-gate-history | 520.95 | root 7200 | whole_tree_scan 2340 -> 2520 | 3100 |
+| `__fallback__` | 7033.84 | 7200 | whole_tree_scan 2340 -> 2520 | 9600, excused under esc-9396-1 |
+
+- The scripts leg's ceiling floor, 4300, still binds over `min_budget(W)` =
+  3500.
+- The fused-memory leg's ceiling floor, 4900, still binds over
+  `min_budget(W)` = 4700. `bare_magicmock_repo_scan` (2280) stays below the
+  sweep ceiling there.
+- escalation, dashboard, cockpit, sampler and client-feed hold no anchored
+  ceiling and are not judged.
+- Every raise stays under the 7200 s D17 cap.
+
+### The D17 squeeze, now at zero slack
+
+At the orchestrator leg's recorded W 4626.17 and its D17-capped 7200, the
+ceiling floor is 7200 at 2520 and 7300 at 2580. That leg has no slack left. A
+recorded worst above 315.0 s needs 2580, and that orchestrator floor cannot be
+declared, because `CENSUS_FLOOR_REFUSAL_CEILING` forbids raising the leg past
+7200. The next sweep breach therefore needs an escalation, or task 14178
+landing first, not another re-size.
+
+### What the nightly self-check reports after this merge
+
+Measured 2026-12-16, finishing 11:30:16Z, by `scripts/timeout_headroom_selfcheck.py
+--project-root /home/leo/src/dark-factory --dry-run`, exit 0. It ran with this
+branch's code: main's `.venv` interpreter (CPython 3.13.9), with `shared/src`
+and `scripts` imported from the task 14174 worktree. An import probe under
+that `PYTHONPATH` first resolved `WHOLE_TREE_SCAN_TEST_TIMEOUT` to 2520. It
+read main's archive and yamls; main was at 26864072d4 at launch and at
+c1c2f3ede3 when the run ended, and the module yamls are identical at both. It
+read 7866 junit runs, 0 unreadable, and kept 5401 rows at >= 45.48 s, 85
+unresolved; remote runs: laptop 1722, verify-trial 4011. It filed nothing; a
+dry run consults no escalation store.
+
+- `whole_tree_scan` (2520 s, admissible 315.0 s): ok. 2524 member rows,
+  worst 307.709 s, the filing's row. Worst by runner: local 148.65 s, laptop
+  307.709 s, verify-trial 134.916 s. 0 censored, 0 timed out, 7 retired.
+- `bare_magicmock_repo_scan` (2280 s, admissible 285.0 s): ok, unchanged by
+  this task. 467 member rows, worst 283.283 s (laptop), a margin of 1.72 s.
+  Worst by runner: local 248.405 s, laptop 283.283 s, verify-trial 198.018 s.
+  None censored, timed out or retired.
+- `ini_default` (420 s): breach, unchanged by this task. Worst 247.334 s
+  (dashboard `test_payload_budget_sweep`, local), laptop worst 226.042 s; 6
+  rows timed out, 8 retired.
+- Legs the run judged against main's yamls, every one holding
+  `whole_tree_scan` 2520 s, re-judged by hand against this branch's yamls.
+  The run's W is the archive's, which can differ from the gate's recorded W:
+  - fused-memory: archive W 2316.37, needs 4900. Short at main's 4800, met at
+    4900.
+  - scripts: W 1757.71, needs 4300. Short at main's 4100, met at 4300.
+  - tests/repo_guards: W 279.85, needs 2800. Short at main's 2700, met at
+    2800.
+  - tests/scripts: archive W 628.55, needs 3200. Short at main's 3100, met at
+    3300.
+  - shared: archive W 288.32, needs 2900. Met at main's 3500 and at 3600.
+- Orchestrator leg_budget: still a breach, untouched by this task. Archive W
+  6535.26 s needs 9100 at 2520 (8900 at 2340), above the 7200 s D17 cap. Its
+  slot is keyed on the budget, which is unchanged; the task 13082 addendum
+  records that slot already holding
+  `esc-timeout-headroom:leg_budget:orchestrator:7200-1`.
