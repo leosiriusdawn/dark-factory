@@ -32,6 +32,7 @@ from orchestrator.evals.shadow_arms import (
     render_headline,
 )
 from orchestrator.evals.shadow_cell_readings import CellWindow, read_shape_cells, shape_rule
+from orchestrator.evals.shadow_figures import underpowered_wording
 from orchestrator.evals.shadow_judge_report import render_judging
 from orchestrator.evals.shadow_report import (
     RunsDbMissingError,
@@ -42,7 +43,6 @@ from orchestrator.evals.shadow_report import (
     render_strata_section,
     summarise_against_production,
     trailer_lines,
-    underpowered_wording,
 )
 from orchestrator.run_store import RunStore
 from orchestrator.shadow_types import ShadowShape

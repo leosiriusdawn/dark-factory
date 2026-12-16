@@ -35,6 +35,7 @@ end-to-end             kimi-k2-endpoint                2       2         0      
 
 against production (secondary): each line paired against production's landed run on the same task
 shape                  candidate                       incumbent         pairs  unpaired  unreviewed  cap_excluded  stuck  expired  failed  lost to restarts  re-run  usable Δ [95% CI]        pair var  $/usable cand   $/usable inc  abandoned $  credits/usable cand  credits/usable inc  terminal_kind                             landed unmod/adapt/np/fail  iter/step        active min  waited min  tags
+---------------------  ------------------------------  ----------------  -----  --------  ----------  ------------  -----  -------  ------  ----------------  ------  -----------------------  --------  --------------  ------------  -----------  -------------------  ------------------  ----------------------------------------  --------------------------  ---------------  ----------  ----------  ------------
 implementer            glm-5.3-endpoint                claude-opus-high  2      0         1           0             1      0        0       0                 0       +0.000 [+0.000, +0.000]  0.000     0.50 [imputed]  5.00          -            3.00                 -                   unmeasured:3                              -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
 implementer            glm-5.3-endpoint@one-step       claude-opus-high  2      0         0           0             0      0        0       1                 1       +0.000 [+0.000, +0.000]  0.000     0.50 [imputed]  5.00          unmeasured   3.00                 -                   unmeasured:2                              -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
 implementer            implementer-opus-xhigh-control  claude-opus-high  4      0         0           0             0      0        0       0                 0       +0.000 [+0.000, +0.000]  0.000     4.00            5.00          -            -                    -                   unmeasured:4                              -                           1.50 (max 1.50)  15.0 (n=4)  5.0 (n=4)   CONTROL
@@ -45,11 +46,13 @@ end-to-end             kimi-k2-endpoint                claude-opus-high  2      
 
 architect (leg 1): planned over the pairs, plan_quality the secondary reference-judged score; no production cost, since production's architect spend cannot be separated
 candidate              incumbent         settled  pairs  unpaired  cap_excluded  stuck  expired  failed  lost to restarts  re-run  planned Δ [95% CI]       pair var  plan_quality (n)  $/planned cand  abandoned $  credits/planned cand  terminal_kind         tags
+---------------------  ----------------  -------  -----  --------  ------------  -----  -------  ------  ----------------  ------  -----------------------  --------  ----------------  --------------  -----------  --------------------  --------------------  ----
 architect-fable52-max  claude-opus-high  3        3      0         1             0      0        0       0                 0       -0.333 [-1.000, +0.000]  0.333     0.80 (2)          2.25            -            -                     declined:1,planned:2  -
 architect-opus-max     claude-opus-high  4        4      0         0             0      0        0       0                 0       -0.250 [-0.750, +0.000]  0.250     0.80 (3)          2.00            -            -                     declined:1,planned:3  -
 
 per stratum: each line's own figures over one stratum's cells (repo/kind/path)
 shape                  candidate                       stratum              pairs  outcome Δ [95% CI]       pair var  $/outcome cand  $/outcome inc  tags
+---------------------  ------------------------------  -------------------  -----  -----------------------  --------  --------------  -------------  --------------------
 implementer            glm-5.3-endpoint                df/feature/full      2      +0.000 [+0.000, +0.000]  0.000     0.50 [imputed]  5.00           UNDERPOWERED
 implementer            glm-5.3-endpoint                reify/bugfix/scoped  0      -                        -         -               -              UNDERPOWERED
 implementer            glm-5.3-endpoint@one-step       df/feature/full      2      +0.000 [+0.000, +0.000]  0.000     0.50 [imputed]  5.00           UNDERPOWERED
@@ -65,6 +68,7 @@ architect              architect-opus-max              df/feature/full      4   
 
 all settled cells, referenced or not: usable over decided, unreviewed counted apart (the paired table above is the headline)
 shape                  candidate                       incumbent         settled  unreviewed  usable  usable/decided
+---------------------  ------------------------------  ----------------  -------  ----------  ------  --------------
 implementer            glm-5.3-endpoint                claude-opus-high  3        1           2       1.00
 implementer            glm-5.3-endpoint@one-step       claude-opus-high  2        0           2       1.00
 implementer            implementer-opus-xhigh-control  claude-opus-high  4        0           4       1.00

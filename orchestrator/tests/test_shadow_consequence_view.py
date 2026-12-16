@@ -33,7 +33,7 @@ from orchestrator.evals.shadow_consequence_view import (
     read_consequence_view,
     render_consequence_view,
 )
-from orchestrator.evals.shadow_report import underpowered_wording
+from orchestrator.evals.shadow_figures import underpowered_wording
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import (

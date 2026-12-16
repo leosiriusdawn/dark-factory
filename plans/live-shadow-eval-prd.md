@@ -1288,7 +1288,7 @@ refuses all three options, since its view reads no window. The machine form of b
 judging dict `eval-shadow judge --json` prints, lives only in
 `orchestrator/src/orchestrator/evals/shadow_report.schema.json`. The `UNDERPOWERED` tag stays
 the one home of the `n_min` comparison
-(`orchestrator/src/orchestrator/evals/shadow_report.py::is_underpowered`); the arm comparisons
+(`orchestrator/src/orchestrator/evals/shadow_figures.py::is_underpowered`); the arm comparisons
 and the consequence view carry it too.
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
@@ -1569,7 +1569,8 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   > **As built (task 5392, 2026-12-16).** Where this bullet and the code differ, the code is authoritative.
   >
   > - **Layering, each layer importing only downward:** per-cell reads
-  >   (`orchestrator/src/orchestrator/evals/shadow_cell_readings.py::read_shape_cells`), lines
+  >   (`orchestrator/src/orchestrator/evals/shadow_cell_readings.py::read_shape_cells`), the
+  >   figures every view prints (`orchestrator/src/orchestrator/evals/shadow_figures.py`), lines
   >   against production (`orchestrator/src/orchestrator/evals/shadow_report.py::summarise_against_production`),
   >   arm against arm (`orchestrator/src/orchestrator/evals/shadow_arms.py::compare_arms`), the
   >   consequence view (`orchestrator/src/orchestrator/evals/shadow_consequence_view.py::read_consequence_view`)
@@ -1591,7 +1592,7 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   >   Abandoned spend (task 11773) is shown beside it and never folded into it.
   > - **The incumbent cost-per-usable divisor** was already numerically right: on a pair,
   >   production is usable, so the count of pairs equals production's usable outcomes. Both
-  >   sides now go through `orchestrator/src/orchestrator/evals/shadow_report.py::cost_per_outcome`,
+  >   sides now go through `orchestrator/src/orchestrator/evals/shadow_figures.py::cost_per_outcome`,
   >   so the two columns are one quantity by construction rather than by coincidence.
 
 **Phase 4 — operator gates and companion corrections**

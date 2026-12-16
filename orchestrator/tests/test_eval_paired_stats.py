@@ -13,6 +13,7 @@ from orchestrator.evals.paired_stats import (
     RatioDifference,
     bootstrap_mean_ci,
     bootstrap_ratio_difference,
+    paired_field_difference,
 )
 
 
@@ -55,6 +56,18 @@ def test_a_balanced_binary_sample_brackets_its_mean_at_the_binomial_width() -> N
 def test_a_non_finite_difference_is_refused_by_value(bad: float) -> None:
     with pytest.raises(ValueError, match=repr(bad)):
         bootstrap_mean_ci([0.0, bad, -1.0])
+
+
+class TestPairedFieldDifference:
+    def test_a_pair_missing_the_field_on_either_side_is_left_out(self) -> None:
+        pairs = [((3.0,), (1.0,)), ((None,), (1.0,)), ((5.0,), (None,)), ((4.0,), (1.0,))]
+
+        difference = paired_field_difference(pairs, lambda side: side[0])
+
+        assert difference == bootstrap_mean_ci([2.0, 3.0])
+
+    def test_the_difference_is_first_minus_second(self) -> None:
+        assert paired_field_difference([(1.0, 4.0)], lambda side: side).mean == -3.0
 
 
 class TestPairVariance:

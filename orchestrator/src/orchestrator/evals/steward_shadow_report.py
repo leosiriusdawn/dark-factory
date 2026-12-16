@@ -22,11 +22,8 @@ from typing import Any
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.results import ResultLoadError
 from orchestrator.evals.shadow_cell_readings import MissingResult
-from orchestrator.evals.shadow_report import (
-    LineTag,
-    RunsDbMissingError,
-    underpowered_wording,
-)
+from orchestrator.evals.shadow_figures import NO_FIGURE, underpowered_wording
+from orchestrator.evals.shadow_report import LineTag, RunsDbMissingError
 from orchestrator.evals.table_render import optional_float_cell, render_fixed_table
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
@@ -56,7 +53,6 @@ CONFOUNDS = (
 _STEWARD_ROLE = 'steward'
 _GIVE_UP_ACTIONS = frozenset({StewardAction.ESCALATE, StewardAction.NONE})
 _REPORT_READER = 'steward-shadow-report'
-_NO_FIGURE = '-'
 _COLUMNS = (
     'candidate', 'incumbent', 'pairs', 'unpaired', 'cap_excluded', 'expired', 'failed',
     'cost Δ $/L0 [95% CI]', 'turns sh/pr', 'duration s sh/pr', 'budget kills sh/pr',
@@ -427,7 +423,7 @@ def _row(line: StewardLine) -> dict[str, str]:
         _arms(line.fresh_fallbacks, precision=0),
         f'{line.verify_passed}/{line.committed}',
         optional_float_cell(line.agreement_rate, precision=2),
-        ','.join(tag.value for tag in line.tags) or _NO_FIGURE,
+        ','.join(tag.value for tag in line.tags) or NO_FIGURE,
     )
     return dict(zip(_COLUMNS, cells, strict=True))
 
@@ -456,7 +452,7 @@ def _arms(figures: ArmFigures, *, precision: int) -> str:
 
 def _difference(delta: PairedDifference) -> str:
     if delta.mean is None:
-        return _NO_FIGURE
+        return NO_FIGURE
     if delta.ci_low is None or delta.ci_high is None:
         return f'{delta.mean:+.2f}'
     return f'{delta.mean:+.2f} [{delta.ci_low:+.2f}, {delta.ci_high:+.2f}]'
@@ -465,7 +461,7 @@ def _difference(delta: PairedDifference) -> str:
 def _missing_trailer(report: StewardReport) -> list[str]:
     trailer = [
         f'result_missing: cell {gap.cell_id} task {gap.task_id} ({line.candidate}) '
-        f'{_NO_FIGURE if gap.result_path is None else gap.result_path}: {gap.detail}'
+        f'{NO_FIGURE if gap.result_path is None else gap.result_path}: {gap.detail}'
         for line in report.lines
         for gap in line.result_missing
     ]

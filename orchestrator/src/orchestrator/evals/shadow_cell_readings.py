@@ -12,6 +12,7 @@ date on running_at) is applied to every row read, before any further read.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -49,6 +50,7 @@ __all__ = [
     'read_terminal_kind',
     'shape_rule',
     'unsettled_end',
+    'unsettled_ends',
 ]
 
 UNMEASURED_KIND = 'unmeasured'
@@ -85,6 +87,11 @@ def unsettled_end(cell: ShadowCell) -> UnsettledEnd | None:
     if end is UnsettledEnd.FAILED and cell.reason == CellEndReason.LOST_TO_RESTARTS.value:
         return UnsettledEnd.LOST_TO_RESTARTS
     return end
+
+
+def unsettled_ends(cells: Iterable[ShadowCell]) -> Counter[UnsettledEnd]:
+    """How many of *cells* ended each way without settling."""
+    return Counter(end for cell in cells if (end := unsettled_end(cell)) is not None)
 
 
 def _cap_reason(cell: ShadowCell) -> CellEndReason:

@@ -13,8 +13,9 @@ from __future__ import annotations
 import math
 import random
 import statistics
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from typing import TypeVar
 
 __all__ = [
     'BOOTSTRAP_RESAMPLES',
@@ -23,6 +24,7 @@ __all__ = [
     'RatioDifference',
     'bootstrap_mean_ci',
     'bootstrap_ratio_difference',
+    'paired_field_difference',
 ]
 
 BOOTSTRAP_RESAMPLES = 10_000
@@ -82,6 +84,21 @@ def bootstrap_mean_ci(
     resample_means = [statistics.fmean(rng.choices(diffs, k=n)) for _ in range(resamples)]
     cuts = statistics.quantiles(resample_means, n=slices, method='inclusive')
     return PairedDifference(n, mean, cuts[0], cuts[-1], statistics.variance(diffs))
+
+
+_Side = TypeVar('_Side')
+
+
+def paired_field_difference(
+    pairs: Iterable[tuple[_Side, _Side]], field: Callable[[_Side], float | None],
+) -> PairedDifference:
+    """*field*, first minus second, over the pairs where both sides recorded it, through bootstrap_mean_ci."""
+    differences = []
+    for first, second in pairs:
+        mine, theirs = field(first), field(second)
+        if mine is not None and theirs is not None:
+            differences.append(mine - theirs)
+    return bootstrap_mean_ci(differences)
 
 
 RatioUnit = tuple[float, float, float, float]

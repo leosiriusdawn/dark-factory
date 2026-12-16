@@ -22,7 +22,7 @@ the chain rows carry their own n. Candidates are opaque strings from the caller.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -33,6 +33,7 @@ from orchestrator.evals.paired_stats import (
     RatioDifference,
     bootstrap_mean_ci,
     bootstrap_ratio_difference,
+    paired_field_difference,
 )
 from orchestrator.evals.shadow_cell_readings import (
     CellWindow,
@@ -42,10 +43,11 @@ from orchestrator.evals.shadow_cell_readings import (
     UnsettledEnd,
     read_shape_cells,
     unsettled_end,
+    unsettled_ends,
 )
-from orchestrator.evals.shadow_report import (
+from orchestrator.evals.shadow_figures import (
+    NO_FIGURE,
     CostPerOutcome,
-    RunsDbMissingError,
     abandoned_figure,
     abandoned_spend,
     cost_figure,
@@ -61,6 +63,7 @@ from orchestrator.evals.shadow_report import (
     underpowered_wording,
     variance_figure,
 )
+from orchestrator.evals.shadow_report import RunsDbMissingError
 from orchestrator.evals.table_render import render_fixed_table
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
@@ -84,7 +87,6 @@ ARMS_TITLE = (
 _DELTA_COLUMNS: tuple[str, ...] = ('outcome', 'Δ [95% CI]', 'var', 'n')
 _CHAIN_COST_ROW = 'chain $/usable'
 _FIGURE_COLUMN = 'figure'
-_NO_FIGURE = '-'
 _KIND = 'consequence_view'
 
 
@@ -289,7 +291,7 @@ def read_consequence_view(
     ]
     deltas = (
         *(
-            OutcomeDelta(name, _paired(((a.reading, b.reading) for a, b in pairs), field), usd)
+            OutcomeDelta(name, paired_field_difference(((a.reading, b.reading) for a, b in pairs), field), usd)
             for name, field, usd in _DELTA_FIELDS
         ),
         OutcomeDelta(
@@ -322,16 +324,6 @@ def _scored_leg_twos(shape_cells: ShapeCells) -> dict[str, _Leg2]:
         r.cell.task_id: _Leg2(r, leg_one_costs.get(r.cell.parent_cell_id or ''))
         for r in scored
     }
-
-
-def _paired(pairs: Iterable[tuple[ScoredCell, ScoredCell]], field: _Field) -> PairedDifference:
-    """*field*, arm minus against, over the pairs where both recorded it."""
-    differences = []
-    for a, b in pairs:
-        mine, theirs = field(a), field(b)
-        if mine is not None and theirs is not None:
-            differences.append(mine - theirs)
-    return bootstrap_mean_ci(differences)
 
 
 def _arm_chain(candidate: str, shape_cells: ShapeCells) -> ArmChain:
@@ -377,7 +369,7 @@ def _leg_one_basis(candidate: str, leg_ones: Sequence[ShadowCell]) -> CostBasis:
 
 def _leg_one_split(shape_cells: ShapeCells) -> LegOneSplit:
     kinds = Counter(kind for kind in shape_cells.parent_kinds.values() if isinstance(kind, str))
-    ends = _ends_of(shape_cells.parents)
+    ends = unsettled_ends(shape_cells.parents)
     return LegOneSplit(
         terminal_kinds=tuple(sorted(kinds.items())),
         cap_excluded=ends[UnsettledEnd.CAP_EXCLUDED],
@@ -391,7 +383,7 @@ def _leg_one_split(shape_cells: ShapeCells) -> LegOneSplit:
 
 def _leg_two_counts(shape_cells: ShapeCells) -> LegTwoCounts:
     cells = shape_cells.cells
-    ends = _ends_of(cells)
+    ends = unsettled_ends(cells)
     return LegTwoCounts(
         cap_excluded=ends[UnsettledEnd.CAP_EXCLUDED],
         stuck=ends[UnsettledEnd.STUCK],
@@ -413,10 +405,6 @@ def _leg_two_counts(shape_cells: ShapeCells) -> LegTwoCounts:
     )
 
 
-def _ends_of(cells: Iterable[ShadowCell]) -> Counter[UnsettledEnd]:
-    return Counter(end for cell in cells if (end := unsettled_end(cell)) is not None)
-
-
 def _missing(shape_cells: ShapeCells) -> tuple[MissingResult, ...]:
     return (
         *(kind for kind in shape_cells.parent_kinds.values() if isinstance(kind, MissingResult)),
@@ -430,7 +418,7 @@ def render_consequence_view(view: ConsequenceView) -> str:
         f'consequence view (architect-consequence): {view.arm.candidate} against '
         f'{view.against.candidate}, project {view.project_id}',
         f'pairs {view.pairs}, n_min {view.n_min}, tags '
-        f'{",".join(tag.value for tag in view.tags) or _NO_FIGURE}',
+        f'{",".join(tag.value for tag in view.tags) or NO_FIGURE}',
         underpowered_wording(view.n_min),
     ]
     if view.window is not None:
@@ -461,7 +449,7 @@ def _delta_rows(view: ConsequenceView) -> list[dict[str, str]]:
     rows.append(dict(zip(_DELTA_COLUMNS, (
         _CHAIN_COST_ROW,
         ratio_dollar_figure(view.cost_difference, imputed=view.usd_imputed),
-        _NO_FIGURE,
+        NO_FIGURE,
         str(view.cost_difference.n),
     ), strict=True)))
     return rows

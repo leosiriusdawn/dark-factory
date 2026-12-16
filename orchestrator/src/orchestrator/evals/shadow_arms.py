@@ -18,7 +18,7 @@ pure over their inputs: every cell read happened in ``read_shape_cells``, and
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -32,6 +32,7 @@ from orchestrator.evals.paired_stats import (
     RatioDifference,
     bootstrap_mean_ci,
     bootstrap_ratio_difference,
+    paired_field_difference,
 )
 from orchestrator.evals.shadow_cell_readings import (
     CellWindow,
@@ -42,11 +43,12 @@ from orchestrator.evals.shadow_cell_readings import (
     shape_rule,
     unsettled_end,
 )
-from orchestrator.evals.shadow_report import (
+from orchestrator.evals.shadow_figures import (
+    NO_FIGURE,
+    SECONDS_PER_MINUTE,
     CostPerOutcome,
-    RunsDbMissingError,
+    candidate_cost,
     cost_figure,
-    cost_per_outcome,
     credits_figure,
     difference_dict,
     difference_figure,
@@ -55,6 +57,7 @@ from orchestrator.evals.shadow_report import (
     ratio_dollar_figure,
     variance_figure,
 )
+from orchestrator.evals.shadow_report import RunsDbMissingError
 from orchestrator.evals.table_render import render_fixed_table
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
 from orchestrator.run_store import ShadowCell
@@ -84,8 +87,6 @@ _COLUMNS = (
     '$/outcome arm', '$/outcome against', 'credits/outcome arm', 'credits/outcome against',
     'active min Δ', 'waited min Δ', 'tags',
 )
-_NO_FIGURE = '-'
-_SECONDS_PER_MINUTE = 60.0
 
 
 class ArmTag(StrEnum):
@@ -210,34 +211,13 @@ def _compare(
             (a.cell.cost_usd, float(a.succeeded), b.cell.cost_usd, float(b.succeeded))
             for a, b in pairs
         ]),
-        arm_cost=_arm_cost(arm.cost_basis, (a for a, _ in pairs)),
-        against_cost=_arm_cost(against.cost_basis, (b for _, b in pairs)),
-        active=_time_difference(pairs, lambda r: r.metrics.active_secs),
-        waited=_time_difference(pairs, lambda r: r.metrics.waited_secs),
+        arm_cost=candidate_cost(arm.cost_basis, (a for a, _ in pairs)),
+        against_cost=candidate_cost(against.cost_basis, (b for _, b in pairs)),
+        active=paired_field_difference(pairs, lambda r: r.metrics.active_secs),
+        waited=paired_field_difference(pairs, lambda r: r.metrics.waited_secs),
         headline=headline,
         n_min=n_min,
     )
-
-
-def _arm_cost(basis: CostBasis, cells: Iterable[ScoredCell]) -> CostPerOutcome:
-    read = list(cells)
-    return cost_per_outcome(
-        usd=sum(r.cell.cost_usd for r in read),
-        credits=sum(r.cell.cost_credits for r in read) if basis.imputes_dollars else None,
-        outcomes=sum(r.succeeded for r in read),
-        basis=basis,
-    )
-
-
-def _time_difference(
-    pairs: Sequence[tuple[ScoredCell, ScoredCell]], field: Callable[[ScoredCell], float | None],
-) -> PairedDifference:
-    differences = []
-    for a, b in pairs:
-        mine, theirs = field(a), field(b)
-        if mine is not None and theirs is not None:
-            differences.append(mine - theirs)
-    return bootstrap_mean_ci(differences)
 
 
 def render_headline(comparisons: Sequence[ArmComparison]) -> list[str]:
@@ -271,15 +251,15 @@ def _row(comparison: ArmComparison) -> dict[str, str]:
         credits_figure(comparison.against_cost),
         _minutes(comparison.active),
         _minutes(comparison.waited),
-        ','.join(tag.value for tag in comparison.tags) or _NO_FIGURE,
+        ','.join(tag.value for tag in comparison.tags) or NO_FIGURE,
     )
     return dict(zip(_COLUMNS, cells, strict=True))
 
 
 def _minutes(difference: PairedDifference) -> str:
     if difference.mean is None:
-        return _NO_FIGURE
-    return f'{difference.mean / _SECONDS_PER_MINUTE:+.1f} (n={difference.n})'
+        return NO_FIGURE
+    return f'{difference.mean / SECONDS_PER_MINUTE:+.1f} (n={difference.n})'
 
 
 # --------------------------------------------------------------------------- #

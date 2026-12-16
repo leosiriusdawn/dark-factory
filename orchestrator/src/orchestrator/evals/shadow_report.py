@@ -10,7 +10,9 @@ implementer shape's report carries the stored side-by-side judgements
 §"Blind side-by-side judging (task 11771)".
 
 This module renders its own sections (``render_paired_section`` and its
-siblings); ``shadow_full_report`` is the one composer that orders them.
+siblings) through ``table_render.render_fixed_table``, wording each figure
+through ``shadow_figures``; ``shadow_full_report`` is the one composer that
+orders them.
 
 The architect shape (leg 1) has its own line, ``ArchitectLine``: its outcome
 is planned, not usable, its plan_quality is a secondary mean, and it carries
@@ -36,7 +38,7 @@ from orchestrator.evals.landed_test_report import (
     line_shares,
     read_arm_records,
 )
-from orchestrator.evals.paired_stats import PairedDifference, RatioDifference, bootstrap_mean_ci
+from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.shadow_cell_readings import (
     CellWindow,
     MissingResult,
@@ -47,12 +49,31 @@ from orchestrator.evals.shadow_cell_readings import (
     read_shape_cells,
     shape_rule,
     unsettled_end,
+    unsettled_ends,
+)
+from orchestrator.evals.shadow_figures import (
+    NO_FIGURE,
+    SECONDS_PER_MINUTE,
+    CostPerOutcome,
+    abandoned_figure,
+    abandoned_spend,
+    candidate_cost,
+    cost_figure,
+    cost_per_outcome,
+    credits_figure,
+    difference_dict,
+    difference_figure,
+    is_underpowered,
+    joined_figure,
+    kind_counts_figure,
+    variance_figure,
 )
 from orchestrator.evals.shadow_judge_report import (
     JudgingReport,
     StoredJudgements,
     build_judging_report,
 )
+from orchestrator.evals.table_render import render_fixed_table
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_scoring import score_architect_cell
 from orchestrator.shadow_storm_policy import PRODUCTION_COST_BASIS
@@ -62,7 +83,6 @@ __all__ = [
     'AllSettled',
     'ArchitectLine',
     'CellTime',
-    'CostPerOutcome',
     'IterationsPerStep',
     'LineKey',
     'LineTag',
@@ -71,18 +91,6 @@ __all__ = [
     'RunsDbMissingError',
     'ShadowReport',
     'StratumLine',
-    'abandoned_figure',
-    'abandoned_spend',
-    'cost_figure',
-    'cost_per_outcome',
-    'credits_figure',
-    'difference_dict',
-    'difference_figure',
-    'dollar_figure',
-    'is_underpowered',
-    'kind_counts_figure',
-    'ratio_difference_dict',
-    'ratio_dollar_figure',
     'PAIRED_TITLE',
     'read_shadow_report',
     'render_all_settled_section',
@@ -91,14 +99,9 @@ __all__ = [
     'render_strata_section',
     'summarise_against_production',
     'trailer_lines',
-    'underpowered_wording',
-    'variance_figure',
 ]
 
-_NO_FIGURE = '-'
 _UNREADABLE_FIGURE = '?'
-_UNMEASURED_FIGURE = 'unmeasured'
-_COLUMN_GAP = '  '
 _COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
     'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]', 'pair var',
@@ -129,7 +132,6 @@ _ARCHITECT_COLUMNS = (
 # On a pair production landed, so production's side of the difference is usable.
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
 _LEG_ONE_PREFIX = 'leg1_'
-_SECONDS_PER_MINUTE = 60.0
 _STRATA_TITLE = "per stratum: each line's own figures over one stratum's cells (repo/kind/path)"
 _STRATA_COLUMNS = (
     'shape', 'candidate', 'stratum', 'pairs', 'outcome \u0394 [95% CI]', 'pair var', '$/outcome cand',
@@ -163,34 +165,6 @@ class LineKey:
     @classmethod
     def of(cls, cell: ShadowCell) -> LineKey:
         return cls(cell.shape, cell.candidate, cell.incumbent, cell.cost_basis)
-
-
-@dataclass(frozen=True)
-class CostPerOutcome:
-    """One side's spend per outcome (usable, or planned on an architect line); its dollars are imputed exactly when its basis says so."""
-
-    usd_per_outcome: float | None
-    credits_per_outcome: float | None
-    cost_basis: CostBasis
-
-    def __post_init__(self) -> None:
-        if self.credits_per_outcome is not None and not self.cost_basis.imputes_dollars:
-            raise ValueError(
-                f'CostPerOutcome: a {self.cost_basis.value} side meters dollars, never credits '
-                f'(got credits_per_outcome={self.credits_per_outcome!r})'
-            )
-
-    @property
-    def usd_imputed(self) -> bool:
-        return self.cost_basis.imputes_dollars
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            'usd_per_outcome': self.usd_per_outcome,
-            'usd_imputed': self.usd_imputed,
-            'credits_per_outcome': self.credits_per_outcome,
-            'cost_basis': self.cost_basis.value,
-        }
 
 
 @dataclass(frozen=True)
@@ -520,14 +494,7 @@ class ArchitectLine:
 
 
 def _primary_dict(shape: ShadowShape, primary: PairedDifference) -> dict[str, Any]:
-    return {
-        'name': shape_rule(shape).outcome_name,
-        'n': primary.n,
-        'mean_difference': primary.mean,
-        'ci95_low': primary.ci_low,
-        'ci95_high': primary.ci_high,
-        'variance': primary.variance,
-    }
+    return {'name': shape_rule(shape).outcome_name, **difference_dict(primary)}
 
 
 @dataclass(frozen=True)
@@ -640,14 +607,17 @@ async def read_shadow_report(
 
     *control* names the control arm's candidate (``shadow_eval.control``); its line is tagged CONTROL.
     *window* restricts every cell read, leg-1 cells and judgements included.
+    The cells are read over every arm and then narrowed to *candidate* in
+    memory (``ShapeCells.only``), the path shadow_full_report.py's
+    ``read_full_report`` takes, so a test of this seam tests production's.
     """
     shape_rule(shape)
     if not db_path.is_file():
         raise RunsDbMissingError(db_path)
-    shape_cells = read_shape_cells(RunStore(db_path), project_id, shape, candidate, window=window)
+    every_arm = read_shape_cells(RunStore(db_path), project_id, shape, None, window=window)
     return await summarise_against_production(
-        shape_cells, db_path=db_path, project_id=project_id, n_min=n_min, control=control,
-        window=window,
+        every_arm.only(candidate), db_path=db_path, project_id=project_id, n_min=n_min,
+        control=control, window=window,
     )
 
 
@@ -789,7 +759,7 @@ def _summarise_line(
     pairs = [r for r in scored if r.paired]
     all_settled = AllSettled.of(scored)
     unreviewed = all_settled.unreviewed
-    ends = _ends_of(cells)
+    ends = unsettled_ends(cells)
     landed = read_arm_records(pair.cell for pair in pairs)
     return ReportLine(
         key=key,
@@ -806,7 +776,7 @@ def _summarise_line(
         primary=bootstrap_mean_ci(
             [float(pair.succeeded) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
         ),
-        candidate_cost=_candidate_cost(key.cost_basis, pairs),
+        candidate_cost=candidate_cost(key.cost_basis, pairs),
         incumbent_cost=_incumbent_cost(production_costs, pairs),
         terminal_kinds=split.counts,
         leg_one_ended=split.leg_one_ended,
@@ -834,7 +804,7 @@ def _summarise_architect_line(
     read = [readings[cell.cell_id] for cell in cells if cell.cell_id in readings]
     scored = [r for r in read if isinstance(r, ScoredCell)]
     pairs = [r for r in scored if r.paired]
-    ends = _ends_of(cells)
+    ends = unsettled_ends(cells)
     return ArchitectLine(
         key=key,
         settled=len(scored),
@@ -855,35 +825,11 @@ def _summarise_architect_line(
             score_architect_cell(pair.metrics, pair.reference, plan=None).plan_quality
             for pair in pairs
         ),
-        candidate_cost=_candidate_cost(key.cost_basis, pairs),
+        candidate_cost=candidate_cost(key.cost_basis, pairs),
         terminal_kinds=split.counts,
         result_missing=tuple(r for r in read if isinstance(r, MissingResult)),
         n_min=n_min,
         control=control,
-    )
-
-
-def _ends_of(cells: Iterable[ShadowCell]) -> Counter[UnsettledEnd]:
-    return Counter(end for cell in cells if (end := unsettled_end(cell)) is not None)
-
-
-def abandoned_spend(spends: Iterable[float | None]) -> float | None:
-    """The summed abandoned spend, None when any attempt's was not measured."""
-    total = 0.0
-    for spend in spends:
-        if spend is None:
-            return None
-        total += spend
-    return total
-
-
-def _candidate_cost(basis: CostBasis, pairs: Sequence[ScoredCell]) -> CostPerOutcome:
-    """The row's own spend is the authority (PRD decision 11), never the result JSON's."""
-    return cost_per_outcome(
-        usd=sum(pair.cell.cost_usd for pair in pairs),
-        credits=sum(pair.cell.cost_credits for pair in pairs) if basis.imputes_dollars else None,
-        outcomes=sum(pair.succeeded for pair in pairs),
-        basis=basis,
     )
 
 
@@ -899,33 +845,18 @@ def _incumbent_cost(
     )
 
 
-def cost_per_outcome(
-    *, usd: float, credits: float | None, outcomes: float, basis: CostBasis,
-) -> CostPerOutcome:
-    """The one place a side's spend becomes a cost per outcome, so both columns are one quantity."""
-    return CostPerOutcome(
-        usd_per_outcome=_per(usd, outcomes),
-        credits_per_outcome=None if credits is None else _per(credits, outcomes),
-        cost_basis=basis,
-    )
-
-
-def _per(total: float, count: float) -> float | None:
-    return total / count if count else None
-
-
 def render_paired_section(lines: Sequence[ReportLine]) -> list[str]:
     """The lines paired against production under their title, CONTRACTED columns; none without a line."""
     if not lines:
         return []
-    return [PAIRED_TITLE, _aligned([_COLUMNS, *map(_row_cells, lines)])]
+    return _table(PAIRED_TITLE, _COLUMNS, map(_row_cells, lines))
 
 
 def render_architect_section(lines: Sequence[ArchitectLine]) -> list[str]:
     """The architect (leg 1) lines under their title; none without a line."""
     if not lines:
         return []
-    return [_ARCHITECT_TITLE, _aligned([_ARCHITECT_COLUMNS, *map(_architect_cells, lines)])]
+    return _table(_ARCHITECT_TITLE, _ARCHITECT_COLUMNS, map(_architect_cells, lines))
 
 
 def render_strata_section(lines: Sequence[ReportLine | ArchitectLine]) -> list[str]:
@@ -933,7 +864,7 @@ def render_strata_section(lines: Sequence[ReportLine | ArchitectLine]) -> list[s
     rows = _strata_rows(lines)
     if not rows:
         return []
-    return [_STRATA_TITLE, _aligned([_STRATA_COLUMNS, *rows])]
+    return _table(_STRATA_TITLE, _STRATA_COLUMNS, rows)
 
 
 def render_all_settled_section(lines: Sequence[ReportLine]) -> list[str]:
@@ -945,14 +876,14 @@ def render_all_settled_section(lines: Sequence[ReportLine]) -> list[str]:
     """
     if not lines:
         return []
-    return [_ALL_SETTLED_TITLE, _aligned([_ALL_SETTLED_COLUMNS, *map(_all_settled_cells, lines)])]
+    return _table(_ALL_SETTLED_TITLE, _ALL_SETTLED_COLUMNS, map(_all_settled_cells, lines))
 
 
 def trailer_lines(lines: Sequence[ReportLine | ArchitectLine]) -> list[str]:
     """Each result_missing cell, the INCOMPLETE verdict when there is one, then each unreadable landed-test record."""
     missing = [
         f'result_missing: cell {gap.cell_id} task {gap.task_id} ({line.key.candidate}) '
-        f'{_NO_FIGURE if gap.result_path is None else gap.result_path}: {gap.detail}'
+        f'{NO_FIGURE if gap.result_path is None else gap.result_path}: {gap.detail}'
         for line in lines
         for gap in line.result_missing
     ]
@@ -968,19 +899,6 @@ def trailer_lines(lines: Sequence[ReportLine | ArchitectLine]) -> list[str]:
         for gap in line.landed_tests_unreadable
     ]
     return [*missing, *unreadable]
-
-
-def is_underpowered(n: int, n_min: int) -> bool:
-    """Whether *n* pairs fall short of *n_min*: the one home of the UNDERPOWERED threshold."""
-    return n < n_min
-
-
-def underpowered_wording(n_min: int) -> str:
-    """How every shadow report words its UNDERPOWERED threshold."""
-    return (
-        f'n_min {n_min}: a line with fewer pairs is UNDERPOWERED '
-        f'(provisional, PRD open question 2; not a power calculation)'
-    )
 
 
 def _row_cells(line: ReportLine) -> tuple[str, ...]:
@@ -999,7 +917,7 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         _abandoned_dollars(line),
         credits_figure(line.candidate_cost),
         credits_figure(line.incumbent_cost),
-        _joined((
+        joined_figure((
             *(f'{kind}:{count}' for kind, count in line.terminal_kinds),
             *(f'{_LEG_ONE_PREFIX}{end.value}:{count}' for end, count in line.leg_one_ended),
         )),
@@ -1007,7 +925,7 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         _iterations_figure(line.iterations_per_step),
         _minutes(line.active_time),
         _minutes(line.waited_time),
-        _joined(tag.value for tag in line.tags),
+        joined_figure(tag.value for tag in line.tags),
     )
 
 
@@ -1022,12 +940,12 @@ def _architect_cells(line: ArchitectLine) -> tuple[str, ...]:
         )),
         difference_figure(line.primary),
         variance_figure(line.primary),
-        _NO_FIGURE if quality.mean is None else f'{quality.mean:.2f} ({quality.n})',
+        NO_FIGURE if quality.mean is None else f'{quality.mean:.2f} ({quality.n})',
         cost_figure(line.candidate_cost),
         _abandoned_dollars(line),
         credits_figure(line.candidate_cost),
         kind_counts_figure(line.terminal_kinds),
-        _joined(tag.value for tag in line.tags),
+        joined_figure(tag.value for tag in line.tags),
     )
 
 
@@ -1041,8 +959,8 @@ def _strata_rows(lines: Iterable[ReportLine | ArchitectLine]) -> list[tuple[str,
             difference_figure(stratum.primary),
             variance_figure(stratum.primary),
             cost_figure(stratum.candidate_cost),
-            _NO_FIGURE if stratum.incumbent_cost is None else cost_figure(stratum.incumbent_cost),
-            _joined(tag.value for tag in stratum.tags),
+            NO_FIGURE if stratum.incumbent_cost is None else cost_figure(stratum.incumbent_cost),
+            joined_figure(tag.value for tag in stratum.tags),
         )
         for line in lines
         for stratum in line.strata
@@ -1051,7 +969,7 @@ def _strata_rows(lines: Iterable[ReportLine | ArchitectLine]) -> list[tuple[str,
 
 def _all_settled_cells(line: ReportLine) -> tuple[str, ...]:
     everything = line.all_settled
-    rate = _NO_FIGURE if everything.rate is None else f'{everything.rate:.2f}'
+    rate = NO_FIGURE if everything.rate is None else f'{everything.rate:.2f}'
     return (
         line.key.shape.value, line.key.candidate, line.key.incumbent,
         str(everything.settled), str(everything.unreviewed), str(everything.usable), rate,
@@ -1062,35 +980,17 @@ def _landed_figure(line: ReportLine) -> str:
     """The landed-test shares, '?' when a paired cell's record could not be read, '-' when no pair has one."""
     if line.landed_tests_unreadable:
         return _UNREADABLE_FIGURE
-    return _NO_FIGURE if line.landed_tests is None else headline_shares(line.landed_tests)
-
-
-def difference_figure(primary: PairedDifference) -> str:
-    if primary.mean is None:
-        return _NO_FIGURE
-    if primary.ci_low is None or primary.ci_high is None:
-        return f'{primary.mean:+.3f}'
-    return f'{primary.mean:+.3f} [{primary.ci_low:+.3f}, {primary.ci_high:+.3f}]'
-
-
-def variance_figure(primary: PairedDifference) -> str:
-    return _NO_FIGURE if primary.variance is None else f'{primary.variance:.3f}'
+    return NO_FIGURE if line.landed_tests is None else headline_shares(line.landed_tests)
 
 
 def _iterations_figure(figure: IterationsPerStep | None) -> str:
-    return _NO_FIGURE if figure is None else f'{figure.ratio:.2f} (max {figure.max:.2f})'
+    return NO_FIGURE if figure is None else f'{figure.ratio:.2f} (max {figure.max:.2f})'
 
 
 def _minutes(time: CellTime) -> str:
     if time.mean is None:
-        return _NO_FIGURE
-    return f'{time.mean / _SECONDS_PER_MINUTE:.1f} (n={time.cells})'
-
-
-def cost_figure(cost: CostPerOutcome) -> str:
-    if cost.usd_per_outcome is None:
-        return _NO_FIGURE
-    return dollar_figure(cost.usd_per_outcome, imputed=cost.usd_imputed)
+        return NO_FIGURE
+    return f'{time.mean / SECONDS_PER_MINUTE:.1f} (n={time.cells})'
 
 
 def _abandoned_dollars(line: ReportLine | ArchitectLine) -> str:
@@ -1106,82 +1006,8 @@ def _abandoned_dollars(line: ReportLine | ArchitectLine) -> str:
     )
 
 
-def abandoned_figure(*, abandoned: bool, usd: float | None, imputed: bool) -> str:
-    """The one wording of abandoned spend: '-' when nothing was abandoned, 'unmeasured' while any of it is unknown."""
-    if not abandoned:
-        return _NO_FIGURE
-    if usd is None:
-        return _UNMEASURED_FIGURE
-    return dollar_figure(usd, imputed=imputed)
-
-
-def kind_counts_figure(counts: Iterable[tuple[str, int]]) -> str:
-    """A terminal_kind split as kind:count pairs, '-' when empty."""
-    return _joined(f'{kind}:{count}' for kind, count in counts)
-
-
-def ratio_dollar_figure(cost: RatioDifference, *, imputed: bool) -> str:
-    """A dollar ratio-of-sums difference with its interval, through the one dollar formatter."""
-    if cost.difference is None:
-        return _NO_FIGURE
-    interval = None if cost.ci_low is None or cost.ci_high is None else (cost.ci_low, cost.ci_high)
-    return dollar_figure(cost.difference, imputed=imputed, signed=True, interval=interval)
-
-
-def difference_dict(difference: PairedDifference) -> dict[str, Any]:
-    """The machine form of a paired difference, as every shadow view carries it."""
-    return {
-        'n': difference.n,
-        'mean_difference': difference.mean,
-        'ci95_low': difference.ci_low,
-        'ci95_high': difference.ci_high,
-        'variance': difference.variance,
-    }
-
-
-def ratio_difference_dict(cost: RatioDifference, *, usd_imputed: bool) -> dict[str, Any]:
-    """The machine form of a dollar ratio-of-sums difference."""
-    return {
-        'n': cost.n,
-        'usd_difference': cost.difference,
-        'ci95_low': cost.ci_low,
-        'ci95_high': cost.ci_high,
-        'undefined_resamples': cost.undefined_resamples,
-        'usd_imputed': usd_imputed,
-    }
-
-
-def dollar_figure(
-    usd: float,
-    *,
-    imputed: bool,
-    signed: bool = False,
-    interval: tuple[float, float] | None = None,
-) -> str:
-    """The only formatter of a dollar figure, so an imputed one can never print untagged.
-
-    *signed* prints a difference with its sign; *interval* appends its bounds.
-    """
-    spec = '+.2f' if signed else '.2f'
-    figure = format(usd, spec)
-    if interval is not None:
-        figure = f'{figure} [{format(interval[0], spec)}, {format(interval[1], spec)}]'
-    return f'{figure} [imputed]' if imputed else figure
-
-
-def credits_figure(cost: CostPerOutcome) -> str:
-    return _NO_FIGURE if cost.credits_per_outcome is None else f'{cost.credits_per_outcome:.2f}'
-
-
-def _joined(items: Iterable[str]) -> str:
-    return ','.join(items) or _NO_FIGURE
-
-
-def _aligned(rows: Sequence[Sequence[str]]) -> str:
-    widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
-    return '\n'.join(
-        _COLUMN_GAP.join(
-            cell.ljust(width) for cell, width in zip(row, widths, strict=True)
-        ).rstrip()
-        for row in rows
+def _table(title: str, columns: tuple[str, ...], rows: Iterable[Sequence[str]]) -> list[str]:
+    """One titled section through the one eval table renderer, each row's cells in *columns* order."""
+    return render_fixed_table(
+        columns, [dict(zip(columns, row, strict=True)) for row in rows], header=title,
     )
