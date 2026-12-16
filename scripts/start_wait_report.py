@@ -14,16 +14,14 @@ Usage, with the checkout's own interpreter (``.venv/bin/python``) or
 
 Both stores are opened READ-ONLY (shared.runs_read.read_runs_db for runs.db,
 shared.tasks_db_readonly.connect_ro for tasks.db); a store that cannot be read
-exits 2, naming it, and nothing is ever created at its path. Naive timestamps
-are read as UTC.
+exits 2, naming it (and, for an undecodable task row, the task), and nothing
+is ever created at its path. Naive timestamps are read as UTC.
 
 DEFINITIONS
 
 - FIRST START: a task's earliest dispatch ``lock_acquired`` anywhere in the
   event store, so a first start at or after the window's end is still known.
-  A dispatch acquire carries no ``reason``; every
-  other acquire (plan_refinement, implement_scope_expanded, recovered_merge)
-  carries one (orchestrator/src/orchestrator/scheduler.py::Scheduler._emit_lock_event).
+  Which acquires are dispatches is shared/src/shared/dispatch_acquire.py::is_dispatch_acquire.
 - READY: no event records it, so it is reconstructed from the task store: the
   later of ``tasks.created_at`` and the first ``task_landings.landed_at`` of
   each dependency. A dependency with no landing adds no constraint when it is
@@ -41,7 +39,8 @@ DEFINITIONS
   cancelled, done, deferred or blocked with no dispatch are left out: no
   status history dates them.
 - PRIORITY: the task store's own tier, ordered by
-  orchestrator.task_priority.PRIORITY_TIERS; a missing tier is 'unset'.
+  orchestrator.task_priority.PRIORITY_TIERS, then any other tier by name,
+  then 'unset' (a missing tier) last.
 - DECLARED FILES: the module count of the first dispatch acquire for a started
   task, and ``len(metadata.files)`` today for a waiting one, in the classes
   0-3, 4-7, 8-15 and 16+ (the PRD's "wide" is 8+).
@@ -56,16 +55,20 @@ import json
 import math
 import sqlite3
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 
 from orchestrator.task_priority import PRIORITY_TIERS
+from shared.dispatch_acquire import is_dispatch_acquire
 from shared.project_layout import default_project_root, runs_db, tasks_db
 from shared.run_events import EventType
 from shared.runs_read.events import events_of_types
-from shared.runs_read.query import Read, read_runs_db
+from shared.runs_read.query import Absent, Read, Unreadable, read_runs_db
 from shared.task_fields import is_deterministic
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 
@@ -110,13 +113,28 @@ class Row:
     waiting_median_hours: float | None
 
 
+class Exclusion(StrEnum):
+    DETERMINISTIC = 'deterministic'
+    MILESTONE = 'milestone'
+    READY_UNKNOWN = 'ready_unknown'
+
+
+@dataclass(frozen=True)
+class Excluded:
+    """How many tasks of the population each exclusion left out."""
+
+    deterministic: int = 0
+    milestone: int = 0
+    ready_unknown: int = 0
+
+
 @dataclass(frozen=True)
 class Report:
     since: str
     until: str
     by_priority: tuple[Row, ...]
     by_files: tuple[Row, ...]
-    excluded: Mapping[str, int]
+    excluded: Excluded
     started_before_dependencies_landed: int
     starts_without_task_row: int
     not_ready_at_end: int
@@ -137,13 +155,20 @@ def _parse(value: str | None) -> datetime | None:
 
 def read_first_starts(path: Path) -> dict[str, FirstStart]:
     """Each task's earliest dispatch ``lock_acquired`` in the event store."""
-    result = read_runs_db(path, events_of_types([EventType.lock_acquired]))
-    if not isinstance(result, Read):
-        reason = getattr(result, 'reason', 'no such file')
-        raise StoreUnreadable(f'cannot read the event store {path}: {reason}')
+    try:
+        result = read_runs_db(path, events_of_types([EventType.lock_acquired]))
+    except ValueError as exc:
+        raise StoreUnreadable(f'cannot decode the event store {path}: {exc}') from exc
+    match result:
+        case Read(value=rows):
+            pass
+        case Absent():
+            raise StoreUnreadable(f'cannot read the event store {path}: no such file')
+        case Unreadable(reason=reason):
+            raise StoreUnreadable(f'cannot read the event store {path}: {reason}')
     starts: dict[str, FirstStart] = {}
-    for row in result.value:
-        if row.task_id is None or 'reason' in row.data or row.task_id in starts:
+    for row in rows:
+        if row.task_id is None or not is_dispatch_acquire(row.data) or row.task_id in starts:
             continue
         modules = row.data.get('modules')
         starts[row.task_id] = FirstStart(
@@ -153,7 +178,12 @@ def read_first_starts(path: Path) -> dict[str, FirstStart]:
 
 
 def read_task_facts(path: Path) -> dict[str, TaskFacts]:
-    """The task store's tasks (tag master), their dependencies and first landings."""
+    """The task store's tasks (tag master), their dependencies and first landings.
+
+    StoreUnreadable when the store cannot be opened or queried, or a row cannot
+    be decoded (malformed metadata JSON, an unparseable timestamp); the message
+    names the store and the task.
+    """
     try:
         conn = connect_ro(path)
     except (TaskDbUnreadable, sqlite3.Error, OSError) as exc:
@@ -164,36 +194,52 @@ def read_task_facts(path: Path) -> dict[str, TaskFacts]:
             "SELECT task_id, depends_on FROM dependencies WHERE tag = 'master' ORDER BY task_id, depends_on"
         ):
             dependencies.setdefault(str(task_id), []).append(str(depends_on))
-        landings = {
-            str(task_id): _parse(landed_at)
-            for task_id, landed_at in conn.execute(
-                'SELECT task_id, MIN(landed_at) FROM task_landings GROUP BY task_id'
-            )
-        }
+        landings: dict[str, datetime | None] = {}
+        for task_id, landed_at in conn.execute('SELECT task_id, MIN(landed_at) FROM task_landings GROUP BY task_id'):
+            with _naming_the_row(path, task_id):
+                landings[str(task_id)] = _parse(landed_at)
         facts: dict[str, TaskFacts] = {}
-        for task_id, status, priority, metadata_text, created_at in conn.execute(
+        for row in conn.execute(
             "SELECT id, status, priority, metadata, created_at FROM tasks WHERE tag = 'master'"
         ):
-            metadata = json.loads(metadata_text) if metadata_text else {}
-            metadata = metadata if isinstance(metadata, dict) else {}
-            files = metadata.get('files')
-            key = str(task_id)
-            facts[key] = TaskFacts(
-                task_id=key,
-                status=str(status),
-                priority=priority or UNSET,
-                created_at=_parse(created_at),
-                files=len(files) if isinstance(files, list) else 0,
-                deterministic=is_deterministic({'metadata': metadata}),
-                milestone=bool(metadata.get('milestone')),
-                dependencies=tuple(dependencies.get(key, ())),
-                first_landing=landings.get(key),
-            )
+            with _naming_the_row(path, row[0]):
+                task = _task_facts(row, dependencies, landings)
+            facts[task.task_id] = task
         return facts
     except sqlite3.Error as exc:
         raise StoreUnreadable(f'cannot read the task store {path}: {exc}') from exc
     finally:
         conn.close()
+
+
+@contextmanager
+def _naming_the_row(path: Path, task_id: object) -> Iterator[None]:
+    """Turn a decode failure (ValueError, JSONDecodeError among them) into StoreUnreadable naming the task."""
+    try:
+        yield
+    except ValueError as exc:
+        raise StoreUnreadable(f'cannot decode task {task_id} in the task store {path}: {exc}') from exc
+
+
+def _task_facts(
+    row: tuple, dependencies: Mapping[str, list[str]], landings: Mapping[str, datetime | None],
+) -> TaskFacts:
+    task_id, status, priority, metadata_text, created_at = row
+    metadata = json.loads(metadata_text) if metadata_text else {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    files = metadata.get('files')
+    key = str(task_id)
+    return TaskFacts(
+        task_id=key,
+        status=str(status),
+        priority=priority or UNSET,
+        created_at=_parse(created_at),
+        files=len(files) if isinstance(files, list) else 0,
+        deterministic=is_deterministic({'metadata': metadata}),
+        milestone=bool(metadata.get('milestone')),
+        dependencies=tuple(dependencies.get(key, ())),
+        first_landing=landings.get(key),
+    )
 
 
 # --- the pure core -------------------------------------------------------------
@@ -240,6 +286,44 @@ def _priority_order(tier: str) -> tuple[int, str]:
     return (len(PRIORITY_TIERS) + (1 if tier == UNSET else 0), tier)
 
 
+@dataclass(frozen=True)
+class _Ready:
+    """A task's reconstructed ready moment, and the dependency facts it came from."""
+
+    at: datetime
+    landings: tuple[datetime, ...]
+    unlanded: bool
+    """Some dependency, unfinished today, has no landing."""
+
+
+def _ready(created_at: datetime, dependencies: Iterable[str], facts: Mapping[str, TaskFacts]) -> _Ready:
+    """READY in the module docstring: the later of filing and each dependency's first landing."""
+    landings: list[datetime] = []
+    unlanded = False
+    for dependency_id in dependencies:
+        dependency = facts.get(dependency_id)
+        if dependency is not None and dependency.first_landing is not None:
+            landings.append(dependency.first_landing)
+        elif dependency is None or dependency.status not in _SETTLED:
+            unlanded = True
+    return _Ready(at=max([created_at, *landings]), landings=tuple(landings), unlanded=unlanded)
+
+
+def _waiting_at_end(task: TaskFacts, start: FirstStart | None, until: datetime) -> bool:
+    """WAITING AT THE END's population: pending with no dispatch, or first started at or after *until*."""
+    return (start is None and task.status == 'pending') or (start is not None and start.at >= until)
+
+
+def _exclusion(task: TaskFacts) -> Exclusion | None:
+    if task.deterministic:
+        return Exclusion.DETERMINISTIC
+    if task.milestone:
+        return Exclusion.MILESTONE
+    if task.created_at is None:
+        return Exclusion.READY_UNKNOWN
+    return None
+
+
 def wait_report(
     starts: Mapping[str, FirstStart],
     facts: Mapping[str, TaskFacts],
@@ -252,63 +336,48 @@ def wait_report(
     wanted = frozenset(priorities) if priorities is not None else None
     by_priority: dict[str, _Group] = {}
     by_files: dict[str, _Group] = {}
-    excluded = {'deterministic': 0, 'milestone': 0, 'ready_unknown': 0}
+    excluded: Counter[Exclusion] = Counter()
     before_dependencies = not_ready = 0
-    starts_without_row = sum(
-        1 for task_id, start in starts.items() if since <= start.at < until and task_id not in facts
-    )
+
+    def groups(priority: str, files: int) -> tuple[_Group, _Group]:
+        return by_priority.setdefault(priority, _Group()), by_files.setdefault(file_class(files), _Group())
+
     for task in facts.values():
         start = starts.get(task.task_id)
-        started = start is not None and since <= start.at < until
-        waiting = (start is None and task.status == 'pending') or (start is not None and start.at >= until)
-        if not (started or waiting):
+        started = start if start is not None and since <= start.at < until else None
+        if started is None and not _waiting_at_end(task, start, until):
             continue
         if task.created_at is not None and task.created_at >= until:
             continue
         if wanted is not None and task.priority not in wanted:
             continue
-        if task.deterministic:
-            excluded['deterministic'] += 1
+        exclusion = _exclusion(task)
+        if exclusion is not None or task.created_at is None:
+            excluded[exclusion or Exclusion.READY_UNKNOWN] += 1
             continue
-        if task.milestone:
-            excluded['milestone'] += 1
-            continue
-        if task.created_at is None:
-            excluded['ready_unknown'] += 1
-            continue
-        landings: list[datetime] = []
-        unlanded = False
-        for dependency_id in task.dependencies:
-            dependency = facts.get(dependency_id)
-            if dependency is not None and dependency.first_landing is not None:
-                landings.append(dependency.first_landing)
-            elif dependency is None or dependency.status not in _SETTLED:
-                unlanded = True
-        ready = max([task.created_at, *landings])
-        if started:
-            assert start is not None
-            if unlanded or any(landed > start.at for landed in landings):
-                before_dependencies += 1
-                ready = start.at
-            hours, files, bucket = _hours(start.at - ready), start.modules, 'started'
-        else:
-            if unlanded:
-                not_ready += 1
-                continue
-            if ready >= until:
-                continue
-            hours, files, bucket = _hours(until - ready), task.files, 'waiting'
-        for groups, name in ((by_priority, task.priority), (by_files, file_class(files))):
-            getattr(groups.setdefault(name, _Group()), bucket).append(hours)
+        ready = _ready(task.created_at, task.dependencies, facts)
+        if started is not None:
+            early = ready.unlanded or any(landed > started.at for landed in ready.landings)
+            before_dependencies += early
+            hours = _hours(started.at - (started.at if early else ready.at))
+            for group in groups(task.priority, started.modules):
+                group.started.append(hours)
+        elif ready.unlanded:
+            not_ready += 1
+        elif ready.at < until:
+            for group in groups(task.priority, task.files):
+                group.waiting.append(_hours(until - ready.at))
     class_order = [name for name, _low, _high in FILE_CLASSES]
     return Report(
         since=since.isoformat(),
         until=until.isoformat(),
         by_priority=tuple(by_priority[name].row(name) for name in sorted(by_priority, key=_priority_order)),
         by_files=tuple(by_files[name].row(name) for name in sorted(by_files, key=class_order.index)),
-        excluded=excluded,
+        excluded=Excluded(**{str(kind): count for kind, count in excluded.items()}),
         started_before_dependencies_landed=before_dependencies,
-        starts_without_task_row=starts_without_row,
+        starts_without_task_row=sum(
+            1 for task_id, start in starts.items() if since <= start.at < until and task_id not in facts
+        ),
         not_ready_at_end=not_ready,
     )
 
@@ -340,8 +409,8 @@ def render_text(report: Report) -> str:
         '',
         *_render_table('By priority', report.by_priority),
         *_render_table('By declared files', report.by_files),
-        f"Excluded: deterministic {excluded['deterministic']}, milestone {excluded['milestone']}, "
-        f"ready unknown {excluded['ready_unknown']}",
+        f'Excluded: deterministic {excluded.deterministic}, milestone {excluded.milestone}, '
+        f'ready unknown {excluded.ready_unknown}',
         f'Started before its dependencies landed: {report.started_before_dependencies_landed}',
         f'Starts with no task-store row: {report.starts_without_task_row}',
         f'Not ready at the end (an unfinished dependency never landed): {report.not_ready_at_end}',

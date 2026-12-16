@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -95,8 +96,9 @@ def _write_tasks_db(path: Path, *, tasks: list = TASKS, landings: list = LANDING
             conn.execute(
                 'INSERT INTO tasks (id, title, status, priority, metadata, updated_at, created_at)'
                 ' VALUES (?, ?, ?, ?, ?, ?, ?)',
-                (task_id, f'task {task_id}', status, priority, json.dumps(metadata), _iso(UNTIL),
-                 None if created is None else _iso(created)),
+                (task_id, f'task {task_id}', status, priority,
+                 metadata if isinstance(metadata, str) else json.dumps(metadata), _iso(UNTIL),
+                 created if created is None or isinstance(created, str) else _iso(created)),
             )
             for dep in deps:
                 conn.execute('INSERT INTO dependencies (task_id, depends_on) VALUES (?, ?)', (task_id, dep))
@@ -237,3 +239,154 @@ def test_a_task_first_started_after_the_window_counts_as_waiting(tmp_path, capsy
 
     assert code == 0, out
     assert _table(out, 'By priority') == [['high', '0', '-', '-', '-', '1', '30.0']]
+
+
+# --- the rules each fixture above leaves unexercised -------------------------------
+
+
+def _report(tmp_path: Path, capsys, *, tasks: list, landings: Sequence = (), events: list) -> dict:
+    """main()'s JSON report over a dedicated pair of stores for [SINCE, UNTIL)."""
+    tasks_db = _write_tasks_db(tmp_path / 'tasks.db', tasks=tasks, landings=list(landings))
+    events_db = write_runs_db_fixture(tmp_path / 'runs.db', events=events)
+    code = start_wait_report.main([
+        '--events-db', str(events_db), '--tasks-db', str(tasks_db),
+        '--since', _iso(SINCE), '--until', _iso(UNTIL), '--json',
+    ])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    return json.loads(out)
+
+
+def _row(group: str, *, started=(0, None, None, None), waiting=(0, None)) -> dict:
+    n, median, p90, high = started
+    return {'group': group, 'started': n, 'median_hours': median, 'p90_hours': p90, 'max_hours': high,
+            'waiting': waiting[0], 'waiting_median_hours': waiting[1]}
+
+
+def test_a_start_with_an_unfinished_unlanded_dependency_has_wait_zero(tmp_path, capsys):
+    """Rule (a): READY := first start when an unfinished dependency has no landing."""
+    report = _report(tmp_path, capsys, tasks=[
+        (30, 'medium', 'in-progress', START - timedelta(hours=10), {'files': _files(2)}, [31]),
+        (31, 'medium', 'in-progress', START - timedelta(days=3), {}, []),
+    ], events=[_dispatch(30, START, 2, 'medium')])
+
+    assert report['by_priority'] == [_row('medium', started=(1, 0.0, 0.0, 0.0))]
+    assert report['started_before_dependencies_landed'] == 1
+
+
+@pytest.mark.parametrize('status', ['done', 'cancelled'])
+def test_a_settled_dependency_with_no_landing_adds_no_constraint(tmp_path, capsys, status):
+    """Rule (b): the wait runs from filing, and the start is not counted as early."""
+    report = _report(tmp_path, capsys, tasks=[
+        (32, 'medium', 'in-progress', START - timedelta(hours=6), {'files': _files(2)}, [33]),
+        (33, 'medium', status, START - timedelta(days=3), {}, []),
+        (34, 'medium', 'pending', UNTIL - timedelta(hours=4), {'files': _files(2)}, [33]),
+    ], events=[_dispatch(32, START, 2, 'medium')])
+
+    assert report['by_priority'] == [_row('medium', started=(1, 6.0, 6.0, 6.0), waiting=(1, 4.0))]
+    assert report['started_before_dependencies_landed'] == 0
+    assert report['not_ready_at_end'] == 0
+
+
+def test_a_waiting_task_whose_dependency_landed_after_the_window_is_left_out(tmp_path, capsys):
+    """Rule (c): ready at or after --until is in no table and no count."""
+    report = _report(tmp_path, capsys, tasks=[
+        (35, 'high', 'pending', START, {'files': _files(1)}, [36]),
+        (36, 'high', 'done', START - timedelta(days=1), {}, []),
+    ], landings=[(36, UNTIL + timedelta(hours=2))], events=[])
+
+    assert report['by_priority'] == []
+    assert report['by_files'] == []
+    assert report['not_ready_at_end'] == 0
+    assert report['excluded'] == {'deterministic': 0, 'milestone': 0, 'ready_unknown': 0}
+
+
+def test_window_starts_with_no_task_row_are_counted(tmp_path, capsys):
+    """Rule (d): only a first start inside the window counts."""
+    report = _report(tmp_path, capsys, tasks=[], events=[
+        _dispatch(98, SINCE - timedelta(hours=1), 1, 'high'),
+        _dispatch(99, START, 1, 'high'),
+        _dispatch(97, START, 1, 'high'),
+        _dispatch(96, UNTIL, 1, 'high'),
+    ])
+
+    assert report['starts_without_task_row'] == 2
+    assert report['by_priority'] == []
+
+
+def test_priority_rows_order_known_tiers_then_other_tiers_then_unset(tmp_path, capsys):
+    """Rule (e): PRIORITY_TIERS order, then unknown tiers by name, then 'unset' last."""
+    tiers = [None, 'zeta', 'low', 'alpha', 'critical']
+    tasks = [
+        (40 + i, tier, 'in-progress', START - timedelta(hours=1), {'files': _files(1)}, [])
+        for i, tier in enumerate(tiers)
+    ]
+    report = _report(tmp_path, capsys, tasks=tasks, events=[
+        _dispatch(40 + i, START, 1, tier or 'medium') for i, tier in enumerate(tiers)
+    ])
+
+    assert [row['group'] for row in report['by_priority']] == ['critical', 'low', 'alpha', 'zeta', 'unset']
+
+
+def test_a_missing_tasks_db_exits_non_zero_naming_it_and_creates_nothing(stores, tmp_path, capsys):
+    """Rule (f), for the task store."""
+    events, _tasks = stores
+    missing = tmp_path / 'absent' / 'tasks.db'
+
+    code = start_wait_report.main([
+        '--events-db', str(events), '--tasks-db', str(missing), '--until', _iso(UNTIL), '--days', '14',
+    ])
+
+    assert code == 2
+    assert str(missing) in capsys.readouterr().err
+    assert not missing.exists()
+    assert not missing.parent.exists()
+
+
+def test_an_unreadable_tasks_db_exits_non_zero_naming_it(stores, tmp_path, capsys):
+    events, _tasks = stores
+    garbage = tmp_path / 'garbage.db'
+    garbage.write_bytes(b'this is not a sqlite database' * 64)
+
+    code = start_wait_report.main([
+        '--events-db', str(events), '--tasks-db', str(garbage), '--until', _iso(UNTIL), '--days', '14',
+    ])
+
+    assert code == 2
+    assert str(garbage) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(('metadata', 'created'), [
+    ('{not json', START),
+    ('{}', 'not a timestamp'),
+])
+def test_an_undecodable_task_row_exits_non_zero_naming_the_store_and_task(tmp_path, capsys, metadata, created):
+    tasks_db = _write_tasks_db(
+        tmp_path / 'tasks.db', tasks=[(50, 'high', 'pending', created, metadata, [])], landings=[],
+    )
+    events_db = write_runs_db_fixture(tmp_path / 'runs.db', events=[])
+
+    code = start_wait_report.main([
+        '--events-db', str(events_db), '--tasks-db', str(tasks_db), '--until', _iso(UNTIL), '--days', '14',
+    ])
+
+    assert code == 2
+    err = capsys.readouterr().err
+    assert str(tasks_db) in err
+    assert 'task 50' in err
+
+
+def test_an_unparseable_landing_exits_non_zero_naming_the_task(tmp_path, capsys):
+    tasks_db = _write_tasks_db(tmp_path / 'tasks.db', tasks=[], landings=[])
+    conn = sqlite3.connect(tasks_db)
+    conn.execute("INSERT INTO task_landings (task_id, commit_sha, landed_at) VALUES (51, 'sha51', 'yesterday')")
+    conn.commit()
+    conn.close()
+    events_db = write_runs_db_fixture(tmp_path / 'runs.db', events=[])
+
+    code = start_wait_report.main([
+        '--events-db', str(events_db), '--tasks-db', str(tasks_db), '--until', _iso(UNTIL), '--days', '14',
+    ])
+
+    assert code == 2
+    assert 'task 51' in capsys.readouterr().err
