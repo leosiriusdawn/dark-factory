@@ -230,6 +230,15 @@ _WATCHDOG_MIN_POLL_SECS = 0.01
 # Still floored by _WATCHDOG_MIN_POLL_SECS and clamped by time-to-idle-kill /
 # time-to-absolute-cap so a kill boundary is never overshot by a full poll.
 _WATCHDOG_WORKING_POLL_SECS = 60.0
+# How long the MCP watch (task 14083) stays armed with no settling record from
+# this process.  While armed it reads the whole transcript every
+# _WATCHDOG_POLL_SECS, and keeps the working-regime poll at that cadence too,
+# so a process that never settles (no delta, no timestamps, or a CLI stuck
+# retrying API errors before its first turn) would otherwise pay two whole-file
+# reads every 5 s for its whole run.  The connect outcome is known within the
+# CLI's MCP_TIMEOUT (30 s default) plus its write delay, so a window well past
+# that buys nothing further.
+_MCP_CONNECT_WATCH_SECS = 120.0
 # The unreadable-transcript storm escape (task 4003) has no constant of its own:
 # it fires on wall-clock, at the caller's `startup_grace_secs`, which is already
 # defined as "how long before we may conclude something is wrong".  A poll-count
@@ -3601,7 +3610,8 @@ async def run_cli_subprocess(
     proves startup completed.  Its *required_mcp_servers*, when non-empty, arm
     an MCP watch that ends the run as soon as this process's transcript
     reports one of them failed to connect (``mcp_connect_report``), whatever
-    the turn count, until this process's delta or first turn settles it.
+    the turn count, until this process's delta or first turn settles it, or
+    ``_MCP_CONNECT_WATCH_SECS`` pass without either.
     """
     require_non_negative_bound('timeout_seconds', timeout_seconds)
     argv = wrap_argv(cmd) if wrap_argv is not None else cmd
@@ -3712,8 +3722,9 @@ async def run_cli_subprocess(
             startup_regime, startup_bound_secs = watch.startup_bound(startup_complete=None)
             # The MCP watch (task 14083): armed until this process's own
             # deferred_tools_delta or first assistant turn settles its connect
-            # outcome; independent of seen_turn, because a resumed session's
-            # earlier turns latch that on the first read.
+            # outcome, or _MCP_CONNECT_WATCH_SECS pass without either;
+            # independent of seen_turn, because a resumed session's earlier
+            # turns latch that on the first read.
             mcp_watching = bool(watch.required_mcp_servers and config_dir and session_id)
             mcp_failure: tuple[FailedMcpServer, ...] = ()
 
@@ -3928,6 +3939,16 @@ async def run_cli_subprocess(
                         mcp_failure = report.failed_required
                     elif report.settled:
                         mcp_watching = False
+                    elif time.monotonic() - watchdog_start >= _MCP_CONNECT_WATCH_SECS:
+                        mcp_watching = False
+                        logger.warning(
+                            'MCP watch disarmed after %.1fs: session %s wrote no record '
+                            'settling its connect outcome (required: %s); model=%s',
+                            time.monotonic() - watchdog_start,
+                            session_id,
+                            ', '.join(sorted(watch.required_mcp_servers)),
+                            model,
+                        )
 
                 # ── Completion re-check (task 3925) ─────────────────────────
                 # The reads above are `await`s — a yield point that did NOT
