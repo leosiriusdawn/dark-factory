@@ -10,7 +10,9 @@ correctly.  A tip already contained still gets its commit, so the base is
 never main.  Each build stamps its commits with an id of its own, so two
 builds of the same tips in the same second never share a base, nor race to
 write its edges.  Only objects and the ledger's edge refs are written: the
-builder takes no worktree, so it cannot touch one.
+builder takes no worktree, so it cannot touch one.  A built base can be read
+back (:func:`read_base_origin`) for the main it was built on and its build
+time, a :class:`BaseOrigin`, or a :class:`BaseOriginUnreadable`.
 
 A base that cannot be built is a :class:`BaseRefusal` whose reason is
 structured, so a caller can tell content (tips that do not merge) from a git
@@ -43,6 +45,9 @@ from orchestrator.branch_stack import (
 )
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.ref_ledger import GitRunner
+
+#: The trailer each commit of one build carries, valued with that build's id.
+_BUILD_TRAILER = 'Base-build'
 
 
 @dataclass(frozen=True)
@@ -191,7 +196,7 @@ async def _merge_tip(
     rc, out, err = await run(
         [
             'git', 'commit-tree', merged.tree, '-p', base, '-p', edge.tip,
-            '-m', message, '-m', f'Base-build: {build_id}',
+            '-m', message, '-m', f'{_BUILD_TRAILER}: {build_id}',
         ],
         cwd=repo_root,
     )
@@ -201,6 +206,71 @@ async def _merge_tip(
             detail=f'committing the merge of task {edge.task}: {err.strip() or f"exit {rc}"}',
         )
     return out.strip()
+
+
+@dataclass(frozen=True)
+class BaseOrigin:
+    """The *main* a built base was built on, and when it was built (its base
+    commit's committer time, epoch seconds)."""
+
+    main: str
+    built_at: float
+
+    def __post_init__(self) -> None:
+        require_full_sha(self.main, 'the main a base was built on')
+        if not math.isfinite(self.built_at):
+            raise ValueError(f'a base origin needs a finite build time, got {self.built_at!r}')
+
+
+@dataclass(frozen=True)
+class BaseOriginUnreadable:
+    """*base* could not be read back as a built base; *detail* says why."""
+
+    base: str
+    detail: str
+
+
+async def read_base_origin(
+    run: GitRunner, repo_root: Path, base: str, *, merges: int,
+) -> BaseOrigin | BaseOriginUnreadable:
+    """The main *base* was built on and its build time, read from the base
+    commit's first-parent chain: *merges* commits stamped with one build id,
+    then main, which is not.  Second parents are never read: ``commit-tree``
+    drops a duplicate parent, so a tip that is main leaves none.  Anything
+    else answers unreadable; raises ValueError for *merges* below one."""
+    if merges < 1:
+        raise ValueError(f'a built base has at least one merge, got {merges}')
+    rc, out, err = await run(
+        [
+            'git', 'log', '--first-parent', '-n', str(merges + 1),
+            # NUL before each field: a runner may strip its output, and str.strip
+            # takes the ASCII unit and record separators for whitespace, not NUL.
+            f'--format=%x00%H%x00%ct%x00%(trailers:key={_BUILD_TRAILER},valueonly,separator=%x2C)',
+            base, '--',
+        ],
+        cwd=repo_root,
+    )
+    if rc != 0:
+        return BaseOriginUnreadable(base, f'git log failed: {err.strip() or f"exit {rc}"}')
+    fields = [field.strip() for field in out.split('\x00')[1:]]
+    records = [tuple(fields[at:at + 3]) for at in range(0, len(fields), 3)]
+    if len(records) != merges + 1 or any(len(record) != 3 for record in records):
+        return BaseOriginUnreadable(
+            base, f'its first-parent chain has {len(records)} commits, not {merges} merges on main',
+        )
+    build_id = records[0][2]
+    if not build_id:
+        return BaseOriginUnreadable(base, f'it carries no {_BUILD_TRAILER} trailer')
+    stray = next((record[0] for record in records[1:merges] if record[2] != build_id), None)
+    if stray is not None:
+        return BaseOriginUnreadable(base, f'{stray} below it is not of its build {build_id}')
+    main, _, main_build = records[merges]
+    if main_build == build_id:
+        return BaseOriginUnreadable(base, f'more than {merges} commits carry its build {build_id}')
+    try:
+        return BaseOrigin(main=main, built_at=float(records[0][1]))
+    except ValueError as exc:
+        return BaseOriginUnreadable(base, str(exc))
 
 
 def _read_back_detail(base: str, read: BaseEdgesRead) -> str:
