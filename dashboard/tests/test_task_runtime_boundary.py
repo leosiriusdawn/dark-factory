@@ -217,7 +217,8 @@ async def test_b5_producer_wire_queued_work_reaches_the_row(dummy_client, monkey
     _register_fetch_tasks(monkeypatch, [_shape_task(42, 'queued task', 'in-progress')])
     root = _project_root(tmp_path, 'queued')
     active, _unit = await _acquire_and_shape(
-        dummy_client, DashboardConfig(project_root=root), root, runtime=snapshot,
+        dummy_client, DashboardConfig(project_root=root), root,
+        now=datetime(2026, 7, 16, 12, 0, 0, tzinfo=UTC), runtime=snapshot,
     )
 
     [row] = active

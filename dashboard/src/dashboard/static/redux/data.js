@@ -263,7 +263,7 @@ window.DF_DATA = {
   //   than a zero.
   //   Each rows Datum's value is a list of rows shaped {id, project, title,
   //   status, agent, started, loops, attempts, lane, phase, lane_state,
-  //   runtime_offline, deps, train, external_deps, prd,
+  //   runtime_offline, queued_work, deps, train, external_deps, prd,
   //   claimant_run_id, heartbeat_at, stranded, created_at,
   //   created_at_source}, plus `deferral` on a deferred
   //   row from a backend that emits it: dashboard/src/dashboard/data/
@@ -278,6 +278,8 @@ window.DF_DATA = {
   //   (shared/src/shared/task_created_at.py::CreatedAtSource); both are null
   //   when the store predates the columns or the row is not yet backfilled
   //   (dashboard/src/dashboard/data/tasks.py::_shape_task).
+  //   `queued_work` (task 12593) is null, or {built_on, sealed_holders,
+  //   merge_entry_wait}: shared/src/shared/task_runtime_state.py::QueuedWorkEntry.
   //   Rows carry no description/details: the Task Detail pane fetches those
   //   for the selected task only, via ON_DEMAND_KEYS.taskProse.
   TASKS_SNAPSHOT: {},
