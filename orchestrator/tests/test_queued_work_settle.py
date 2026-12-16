@@ -9,6 +9,8 @@ injected runner.
 from __future__ import annotations
 
 import functools
+import math
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +50,7 @@ from orchestrator.branch_stack import (
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
+from orchestrator.landed_question import BuiltOnStart
 from orchestrator.lock_table import EdgeKind
 from orchestrator.queued_work_settle import (
     SETTLE_AGENT_ROLE,
@@ -69,6 +72,7 @@ from orchestrator.queued_work_settle import (
     read_settle_entry,
 )
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.stack_base_builder import BaseOriginUnreadable
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
@@ -86,7 +90,7 @@ async def _entry(scene: SettleScene, *, marked: bool = False) -> SettleEntry:
 async def _answers(scene: SettleScene) -> dict[str, EdgeAnswer]:
     entry = await _entry(scene)
     assert entry.state is SettleEntryState.STACKED
-    start = built_on_start(scene.store, N, entry.base)
+    start = await built_on_start(_run, scene.root, entry)
     answers = await answer_edges(
         entry,
         git_ops=scene.git_ops,
@@ -263,7 +267,7 @@ class TestDroppedOut:
         answers = await answer_edges(
             entry,
             git_ops=scene.git_ops,
-            start=built_on_start(scene.store, N, entry.base),
+            start=await built_on_start(_run, scene.root, entry),
             landings=scene.store,
             register=scene.register,
             built_on=(),
@@ -286,7 +290,7 @@ class TestUnknown:
     async def test_main_that_does_not_resolve_is_unknown(self, schedulers, tmp_path, monkeypatch):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         entry = await _entry(scene)
-        start = built_on_start(scene.store, N, entry.base)
+        start = await built_on_start(_run, scene.root, entry)
         monkeypatch.setattr(scene.git_ops.config, 'main_branch', 'no-such-main')
 
         answers = await answer_edges(
@@ -316,15 +320,16 @@ class TestUnknown:
         assert answer.state is EdgeState.UNKNOWN
         assert 'injected read failure' in answer.detail
 
-    async def test_no_dispatched_row_naming_the_base_is_unknown(self, schedulers, tmp_path, monkeypatch):
+    async def test_an_unreadable_start_answers_every_edge_unknown_naming_the_base(self, schedulers, tmp_path, monkeypatch):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         entry = await _entry(scene)
+        start = await built_on_start(_failing_run, scene.root, entry)
+        assert isinstance(start, BaseOriginUnreadable)
 
-        assert built_on_start(scene.store, N, scene.main_at_start) is None
         answers = await answer_edges(
             entry,
             git_ops=scene.git_ops,
-            start=None,
+            start=start,
             landings=scene.store,
             register=scene.register,
             built_on=scene.rig.scheduler.lock_table.built_on_of(N),
@@ -332,15 +337,24 @@ class TestUnknown:
         )
 
         assert [answer.state for answer in answers] == [EdgeState.UNKNOWN]
+        assert entry.base is not None and entry.base in answers[0].detail
 
-    async def test_the_dispatched_row_gives_main_and_its_time(self, schedulers, tmp_path, monkeypatch):
+    async def test_the_base_commit_gives_main_and_its_build_time(self, schedulers, tmp_path, monkeypatch):
+        before = time.time()
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
 
-        start = built_on_start(scene.store, N, scene.base)
+        start = await built_on_start(_run, scene.root, await _entry(scene))
 
-        assert start is not None
+        assert isinstance(start, BuiltOnStart)
         assert start.main_tip == scene.main_at_start
-        assert start.at > 0
+        assert math.floor(before) <= start.at <= time.time()
+
+    @pytest.mark.parametrize('state', [SettleEntryState.UNREADABLE, SettleEntryState.NOT_STACKED])
+    async def test_built_on_start_refuses_an_entry_that_is_not_stacked(self, schedulers, tmp_path, monkeypatch, state):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+
+        with pytest.raises(ValueError, match=state.value):
+            await built_on_start(_run, scene.root, SettleEntry(state, detail='injected'))
 
 
 _POLL = 300.0
@@ -1296,7 +1310,7 @@ class TestAnUnreadableEntry:
             await answer_edges(
                 entry,
                 git_ops=scene.git_ops,
-                start=built_on_start(scene.store, N, scene.base),
+                start=await built_on_start(_run, scene.root, await _entry(scene)),
                 landings=scene.store,
                 register=scene.register,
                 built_on=scene.rig.scheduler.built_on_of(N),
