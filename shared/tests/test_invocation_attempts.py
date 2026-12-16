@@ -16,6 +16,8 @@ import pytest
 
 from shared.invocation_attempts import (
     ATTEMPT_COLUMNS,
+    invocation_key_expression,
+    invocation_key_sql_sync,
     returned_attempt_predicate,
     returned_attempt_sql,
     returned_attempt_sql_sync,
@@ -28,6 +30,7 @@ _ATTEMPT_INVOCATIONS = (
     'returned INTEGER NOT NULL DEFAULT 1)'
 )
 _COUNT_SQL = 'SELECT COUNT(*), SUM(cost_usd) FROM invocations WHERE {predicate}'
+_GROUP_SQL = 'SELECT {key}, COUNT(*), SUM(cost_usd) FROM invocations GROUP BY 1'
 
 
 def _attempt_db(path: Path) -> None:
@@ -49,6 +52,31 @@ def _legacy_db(path: Path) -> None:
     try:
         conn.execute(_LEGACY_INVOCATIONS)
         conn.executemany('INSERT INTO invocations (cost_usd) VALUES (?)', [(0.5,), (0.75,)])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _keyed_attempt_db(path: Path) -> None:
+    """A migrated table: one invocation's three attempts, two single-shot NULL-id
+    rows (ids 4 and 5), and a row whose invocation_id is the text of row 4's id."""
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(_LEGACY_INVOCATIONS)
+        for name, ddl in ATTEMPT_COLUMNS:
+            conn.execute(f'ALTER TABLE invocations ADD COLUMN {name} {ddl}')
+        conn.executemany(
+            'INSERT INTO invocations (id, cost_usd, invocation_id, attempt, returned) '
+            'VALUES (?, ?, ?, ?, ?)',
+            [
+                (1, 0.5, 'inv-1', 1, 0),
+                (2, 0.25, 'inv-1', 2, 0),
+                (3, 1.25, 'inv-1', 3, 1),
+                (4, 0.75, None, 1, 1),
+                (5, 1.5, None, 1, 1),
+                (6, 2.5, '4', 1, 1),
+            ],
+        )
         conn.commit()
     finally:
         conn.close()
@@ -194,6 +222,98 @@ class TestReturnedAttemptSqlAsync:
 
         async with aiosqlite.connect(path) as db:
             assert await returned_attempt_sql(db) == '1'
+
+
+class TestInvocationKey:
+    """Which rows are one invocation's attempts: the rows sharing the key."""
+
+    def test_attempts_sharing_an_invocation_id_are_one_group(self, tmp_path: Path) -> None:
+        path = tmp_path / 'runs.db'
+        _keyed_attempt_db(path)
+
+        conn = sqlite3.connect(path)
+        try:
+            key = invocation_key_sql_sync(conn)
+            groups = conn.execute(_GROUP_SQL.format(key=key)).fetchall()
+        finally:
+            conn.close()
+
+        assert sorted((count, cost) for _key, count, cost in groups) == [
+            (1, 0.75), (1, 1.5), (1, 2.5), (3, 2.0),
+        ]
+
+    def test_id_derived_keys_never_collide_with_invocation_ids(self, tmp_path: Path) -> None:
+        """Row 4 (NULL id) and row 6 (invocation_id '4') stay two invocations."""
+        path = tmp_path / 'runs.db'
+        _keyed_attempt_db(path)
+
+        conn = sqlite3.connect(path)
+        try:
+            key = invocation_key_sql_sync(conn)
+            keys = dict(conn.execute(f'SELECT id, {key} FROM invocations').fetchall())
+        finally:
+            conn.close()
+
+        assert keys[1] == keys[2] == keys[3]
+        assert len({keys[1], keys[4], keys[5], keys[6]}) == 4
+
+    def test_legacy_table_puts_every_row_in_its_own_group(self, tmp_path: Path) -> None:
+        path = tmp_path / 'legacy.db'
+        _legacy_db(path)
+
+        conn = sqlite3.connect(path)
+        try:
+            key = invocation_key_sql_sync(conn)
+            groups = conn.execute(_GROUP_SQL.format(key=key)).fetchall()
+        finally:
+            conn.close()
+
+        assert sorted((count, cost) for _key, count, cost in groups) == [(1, 0.5), (1, 0.75)]
+
+    def test_alias_qualifies_both_columns_in_a_join(self, tmp_path: Path) -> None:
+        """The joined table also has ``id`` and ``invocation_id``, so an
+        unqualified reference to either would be ambiguous."""
+        path = tmp_path / 'runs.db'
+        _keyed_attempt_db(path)
+
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute('CREATE TABLE labels (id INTEGER PRIMARY KEY, invocation_id TEXT)')
+            conn.execute("INSERT INTO labels (id, invocation_id) VALUES (1, 'other')")
+            key = invocation_key_sql_sync(conn, alias='i')
+            groups = conn.execute(
+                f'SELECT {key}, COUNT(*), SUM(i.cost_usd) FROM invocations i '
+                'JOIN labels l ON l.id = 1 GROUP BY 1'
+            ).fetchall()
+        finally:
+            conn.close()
+
+        assert sorted((count, cost) for _key, count, cost in groups) == [
+            (1, 0.75), (1, 1.5), (1, 2.5), (3, 2.0),
+        ]
+
+    @pytest.mark.parametrize('columns', [{'id', 'invocation_id'}, {'id'}])
+    @pytest.mark.parametrize('bad', ['i; DROP TABLE x', 'i.'])
+    def test_non_identifier_alias_is_rejected(self, columns: set[str], bad: str) -> None:
+        with pytest.raises(ValueError, match='alias') as excinfo:
+            invocation_key_expression(columns, alias=bad)
+
+        assert repr(bad) in str(excinfo.value)
+
+    @pytest.mark.parametrize('alias', [None, 'i'])
+    def test_no_invocations_table_is_the_legacy_key(
+        self, tmp_path: Path, alias: str | None
+    ) -> None:
+        path = tmp_path / 'empty.db'
+        _empty_db(path)
+
+        conn = sqlite3.connect(path)
+        try:
+            key = invocation_key_sql_sync(conn, alias=alias)
+        finally:
+            conn.close()
+
+        assert key == invocation_key_expression({'id', 'cost_usd'}, alias=alias)
 
 
 class TestAttemptColumns:
