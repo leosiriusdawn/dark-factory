@@ -417,6 +417,7 @@ class ShadowCellQuery:
     opened_since: datetime | None = None
     run_ended_since: datetime | None = None
     deadline_before: datetime | None = None
+    excluding_reasons: frozenset[str] | None = None
     newest_first: bool = False
     limit: int | None = None
 
@@ -425,6 +426,10 @@ class ShadowCellQuery:
             raise ValueError(f'ShadowCellQuery: project_id must be non-blank (got {self.project_id!r})')
         if self.states is not None and not self.states:
             raise ValueError('ShadowCellQuery: states must be None (any state) or non-empty')
+        if self.excluding_reasons is not None and not self.excluding_reasons:
+            raise ValueError(
+                'ShadowCellQuery: excluding_reasons must be None (exclude none) or non-empty'
+            )
         if self.limit is not None and self.limit < 1:
             raise ValueError(f'ShadowCellQuery: limit must be None or >= 1 (got {self.limit!r})')
 
@@ -453,6 +458,12 @@ def _find_shadow_cells_sql(query: ShadowCellQuery) -> tuple[str, list[Any]]:
         values = sorted(state.value for state in query.states)
         conditions.append(f'state IN ({", ".join("?" for _ in values)})')
         params.extend(values)
+    if query.excluding_reasons is not None:
+        excluded = sorted(query.excluding_reasons)
+        conditions.append(
+            f'(reason IS NULL OR reason NOT IN ({", ".join("?" for _ in excluded)}))'
+        )
+        params.extend(excluded)
     for field_name, condition in _SHADOW_CELL_QUERY_FILTERS:
         value = getattr(query, field_name)
         if value is not None:
