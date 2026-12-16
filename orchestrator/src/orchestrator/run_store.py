@@ -557,6 +557,35 @@ _ADVANCE_SHADOW_CELL_SQL = (
 )
 
 
+_REOPEN_SHADOW_CELL_SQL = _ADVANCE_SHADOW_CELL_SQL + ' AND run_id IS :expected_run_id'
+
+
+def _abandoned_spend(cell: ShadowCell) -> dict[str, float | None]:
+    """The abandoned spend a re-open records: unmeasured, since a held row carries no spend.
+
+    Only a run's end writes cost (``shadow_run_contract.py::run_end_change``),
+    and no runner reports an interrupted run's spend. A change that measures
+    it edits only this helper.
+    """
+    del cell
+    return {name: None for name in _ABANDONED_COST_FIELDS}
+
+
+def _reopened_cell(cell: ShadowCell, run_id: str) -> ShadowCell:
+    """*cell* as a fresh attempt held by *run_id*; ``replace`` re-runs every invariant."""
+    return replace(
+        cell,
+        state=ShadowCellState.SAMPLED,
+        run_id=run_id,
+        attempts=cell.attempts + 1,
+        worktree_path=None,
+        running_at=None,
+        cost_usd=0.0,
+        cost_credits=0.0,
+        **_abandoned_spend(cell),
+    )
+
+
 @dataclass(frozen=True)
 class ShadowStormRecord:
     """A project's ``shadow_storm`` row: shadow evaluation is paused while ``cause`` is set."""
@@ -1531,6 +1560,66 @@ class RunStore:
                 conn.execute(
                     _ADVANCE_SHADOW_CELL_SQL,
                     {**_shadow_cell_to_row(successor), 'expected_state': expected.value},
+                )
+        finally:
+            conn.close()
+        return successor
+
+    def reopen_shadow_cell(
+        self,
+        cell_id: str,
+        *,
+        expected: ShadowCellState,
+        expected_run_id: str | None,
+        run_id: str,
+    ) -> ShadowCell | None:
+        """Re-open a cell another run held in *expected* as a fresh ``sampled`` attempt (task 11773).
+
+        The only edge that revisits a state, and not an advance:
+        ``ShadowCellState.may_become`` stays forward-only. The successor is
+        held by *run_id*, counts one more attempt, and clears the attempt's
+        worktree, ``running_at`` and cost; ``opened_at``, ``settle_deadline``
+        and ``base_sha`` are kept. A held row carries no spend (only a run's
+        end writes cost), so the abandoned attempt's spend is recorded as
+        unmeasured.
+
+        Returns the stored successor, or ``None`` with nothing written when
+        the stored state is not *expected* or its run is not
+        *expected_run_id* (a lost compare-and-set). An *expected* no run
+        holds, or *run_id* equal to *expected_run_id*, raises ``ValueError``;
+        an unknown cell raises ``KeyError``.
+        """
+        if not expected.held_by_run:
+            raise ValueError(
+                f'shadow cell {cell_id!r}: only a held cell is re-opened, never one in '
+                f'{expected.value!r}'
+            )
+        if run_id == expected_run_id:
+            raise ValueError(
+                f'shadow cell {cell_id!r}: a run re-opens only another run\'s cell '
+                f'(run_id and expected_run_id are both {run_id!r})'
+            )
+        conn = self._connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute(
+                    'SELECT * FROM shadow_cells WHERE cell_id = ?', (cell_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f'shadow cell {cell_id!r} is not stored')
+                stored = _shadow_cell_from_row(row)
+                if stored.state is not expected or stored.run_id != expected_run_id:
+                    return None
+                successor = _reopened_cell(stored, run_id)
+                conn.execute(
+                    _REOPEN_SHADOW_CELL_SQL,
+                    {
+                        **_shadow_cell_to_row(successor),
+                        'expected_state': expected.value,
+                        'expected_run_id': expected_run_id,
+                    },
                 )
         finally:
             conn.close()
