@@ -10718,7 +10718,7 @@ class Harness:
                     )
                 if recut.executed:
                     recovered_plan = recovered_session = recovered_config_dir = None
-                    assignment.task = recut_ruling.with_first_enqueue_cleared(assignment.task)
+                    assignment.task = recut.with_execution(assignment.task)
 
             # ── γ session-resume eligibility guard (task 2774) ────────────────
             # A recovered session is injected as --resume below ONLY when it is

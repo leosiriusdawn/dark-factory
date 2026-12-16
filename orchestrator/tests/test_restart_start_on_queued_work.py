@@ -24,6 +24,7 @@ from shared.early_start_mark import (
     EARLY_START_METADATA_KEY,
     dropped_early_start_mark,
     early_start_mark,
+    has_early_start_mark,
 )
 
 from orchestrator.branch_stack import StackRecordState
@@ -204,7 +205,7 @@ class TestRow36ADependencyThatWillNeverLand:
     async def test_the_fresh_dispatch_does_not_carry_the_cleared_first_enqueue_time(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Row 47 in memory too: the workflow reads ``assignment.task``, and its in-memory ledger wins over the store's."""
+        """Row 47 in memory too, and the dropped mark: the workflow reads ``assignment.task``, whose in-memory ledger wins over the store's."""
         rig, _, _ = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
         task = _interrupted(
             'D', 'd.py', on=('P',),
@@ -218,6 +219,7 @@ class TestRow36ADependencyThatWillNeverLand:
         _seen((await rig.run_slot(assignment)).agent.view)
 
         assert first_enqueued_at('D', assignment.task, now=5.0) == 5.0
+        assert has_early_start_mark(assignment.task['metadata']) is False
 
     @pytest.mark.defect('review:12591:f5cd15a5f5c5')
     async def test_an_unknown_landing_requeues_uncounted_and_moves_nothing(

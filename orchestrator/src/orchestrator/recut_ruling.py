@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol
@@ -134,6 +134,10 @@ class RecutGateResult:
     ruling: RecutRuling | None = None
     parked: ParkedIncarnation | None = None
     reason: str = ''
+    #: The metadata keys an executed re-cut cleared in the task store, as
+    #: written there: the first-enqueue time and, once its write landed, the
+    #: early-start mark.  Empty for any other verdict.
+    cleared: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def refused(self) -> bool:
@@ -142,6 +146,23 @@ class RecutGateResult:
     @property
     def executed(self) -> bool:
         return self.verdict is GateVerdict.EXECUTED
+
+    def with_execution(self, task: dict[str, Any]) -> dict[str, Any]:
+        """A copy of *task* whose metadata holds what this execution cleared, as the task store holds it.
+
+        The dispatched workflow reads its task dict, and its in-memory
+        ``retry_ledger`` wins over the store's
+        (``workflow.py::TaskWorkflow._handle_no_plan_failure``), so a stale
+        copy would bring the cleared first-enqueue time back; a stale mark
+        would make the workflow treat the fresh branch as stacked.  The
+        ``recut_executed`` record is not copied: the snapshot keeps its
+        pending ruling, which worktree creation enforces a second time
+        (``workflow.py``'s ``ruling_to_enforce(self.task)``).
+        """
+        metadata = coerce_task_metadata(task.get('metadata'))
+        if not self.cleared or metadata is None:
+            return task
+        return {**task, 'metadata': {**metadata, **self.cleared}}
 
 
 def carries_recut_ruling(task: dict[str, Any]) -> bool:
@@ -264,20 +285,6 @@ def first_enqueue_cleared(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     return patch
 
 
-def with_first_enqueue_cleared(task: dict[str, Any]) -> dict[str, Any]:
-    """A copy of *task* whose metadata stores no first-enqueue time, as the task store holds it once a re-cut has executed.
-
-    The dispatched workflow reads its task dict, and its in-memory
-    ``retry_ledger`` wins over the store's (``workflow.py::TaskWorkflow._handle_no_plan_failure``),
-    so a stale copy would bring the cleared time back.
-    """
-    metadata = coerce_task_metadata(task.get('metadata'))
-    patch = first_enqueue_cleared(metadata)
-    if not patch or metadata is None:
-        return task
-    return {**task, 'metadata': {**metadata, **patch}}
-
-
 async def issue_ruling(
     ruling: RecutRuling,
     *,
@@ -368,9 +375,9 @@ async def _execute(
     evidence = await _surviving_evidence(ops, task_id)
     if evidence:
         return _refused(ruling, parked, f'still present after parking: {"; ".join(evidence)}')
+    cleared = first_enqueue_cleared(metadata)
     failure = await _persist_failure(
-        persist,
-        {RECUT_EXECUTED_KEY: execution_record(ruling, parked, now), **first_enqueue_cleared(metadata)},
+        persist, {RECUT_EXECUTED_KEY: execution_record(ruling, parked, now), **cleared},
     )
     if failure is not None:
         where = parked.parked_branch if parked and parked.parked_branch else 'nothing'
@@ -380,20 +387,27 @@ async def _execute(
             'a re-dispatch is safe because no fresh branch was cut',
         )
     if has_early_start_mark(metadata):
-        await _drop_early_start_mark(task_id, persist)
-    return RecutGateResult(GateVerdict.EXECUTED, ruling, parked)
+        cleared = {**cleared, **await _drop_early_start_mark(task_id, persist)}
+    return RecutGateResult(GateVerdict.EXECUTED, ruling, parked, cleared=cleared)
 
 
 async def _drop_early_start_mark(
     task_id: str, persist: Callable[[dict[str, Any]], Awaitable[bool]],
-) -> None:
-    """Best-effort: a stale mark only makes an unreadable ledger read conservative, so a failure never refuses the re-cut."""
-    failure = await _persist_failure(persist, {EARLY_START_METADATA_KEY: dropped_early_start_mark()})
-    if failure is not None:
-        logger.warning(
-            'recut_ruling: task %s was re-cut but dropping its early-start mark failed (%s)',
-            task_id, failure,
-        )
+) -> dict[str, Any]:
+    """The mark-drop patch once it is written, else empty.
+
+    Best-effort: a stale mark only makes an unreadable ledger read
+    conservative, so a failure never refuses the re-cut.
+    """
+    patch = {EARLY_START_METADATA_KEY: dropped_early_start_mark()}
+    failure = await _persist_failure(persist, patch)
+    if failure is None:
+        return patch
+    logger.warning(
+        'recut_ruling: task %s was re-cut but dropping its early-start mark failed (%s)',
+        task_id, failure,
+    )
+    return {}
 
 
 async def _surviving_evidence(ops: PriorIncarnationOps, task_id: str) -> tuple[str, ...]:

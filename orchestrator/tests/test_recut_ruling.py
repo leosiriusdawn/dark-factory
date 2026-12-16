@@ -670,6 +670,58 @@ class TestARecutDropsTheEarlyStartMark:
         assert all(EARLY_START_METADATA_KEY not in patch for patch in store.patches)
 
 
+@pytest.mark.asyncio
+class TestTheExecutionInMemory:
+    """The dispatch's own copy of the task holds what the execution cleared in the store, and nothing else."""
+
+    async def _executed(self, store: _AppliedStore) -> tuple[dict[str, Any], dict[str, Any]]:
+        task = _task(dict(store.metadata))
+        result = await enforce_recut_ruling(task, ops=_RecordingOps([]), persist=store, now=EXECUTED_AT)
+        assert result.verdict is GateVerdict.EXECUTED
+        return task, result.with_execution(task)
+
+    async def test_the_cleared_place_and_the_dropped_mark_are_mirrored(self):
+        store = _AppliedStore(_queued_metadata(merge_first_enqueued_at=_STORED_PLACE))
+
+        _, mirrored = await self._executed(store)
+
+        assert first_enqueued_at('D', mirrored, now=5.0) == 5.0
+        assert mirrored['metadata']['retry_ledger'] == store.metadata['retry_ledger']
+        assert has_early_start_mark(mirrored['metadata']) is False
+
+    async def test_a_refused_mark_write_leaves_the_mark_as_the_store_does(self):
+        store = _AppliedStore(_queued_metadata(), refuse=_refuses_the_mark)
+
+        _, mirrored = await self._executed(store)
+
+        assert has_early_start_mark(store.metadata) is True
+        assert has_early_start_mark(mirrored['metadata']) is True
+        assert first_enqueued_at('D', mirrored, now=5.0) == 5.0
+
+    async def test_the_pending_ruling_stays_for_worktree_creation_to_enforce(self):
+        store = _AppliedStore(_queued_metadata())
+
+        _, mirrored = await self._executed(store)
+
+        assert RECUT_EXECUTED_KEY not in mirrored['metadata']
+        assert ruling_to_enforce(mirrored) == RULING
+
+    async def test_a_task_with_nothing_to_clear_is_returned_as_is(self):
+        store = _AppliedStore(_ruled())
+
+        task, mirrored = await self._executed(store)
+
+        assert mirrored is task
+
+    async def test_a_proceed_clears_nothing(self):
+        task = _task({})
+
+        result = await enforce_recut_ruling(task, ops=_RecordingOps([]), persist=AsyncMock(), now=EXECUTED_AT)
+
+        assert result.verdict is GateVerdict.PROCEED
+        assert result.with_execution(task) is task
+
+
 _NOW = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
 
 
