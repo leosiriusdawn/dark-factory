@@ -37,7 +37,6 @@ from orchestrator.verify_cache.observation_store import (
 )
 
 ROOT_PYPROJECT = '[tool.pyright]\nextraPaths = []\n'
-_IDENTITY = ('-c', 'user.email=t@t', '-c', 'user.name=t')
 
 
 @dataclass(frozen=True)
@@ -57,13 +56,13 @@ class FixtureRepo:
     def commit_on_main(self, files: Mapping[str, str | None], message: str) -> str:
         """Commit each path's content on the checkout's branch, deleting a path whose content is None; the new sha."""
         self._stage(files)
-        git(self.checkout, *_IDENTITY, 'commit', '-q', '--allow-empty', '-m', message)
+        git(self.checkout, 'commit', '-q', '--allow-empty', '-m', message)
         return git(self.checkout, 'rev-parse', 'HEAD')
 
     def commit_on_main_at(self, files: Mapping[str, str], message: str, at: datetime) -> str:
         """Commit *files* on the checkout's branch with author and committer dates *at*; the new sha."""
         self._stage(files)
-        _git_at(self.checkout, at, *_IDENTITY, 'commit', '-q', '--allow-empty', '-m', message)
+        _git_at(self.checkout, at, 'commit', '-q', '--allow-empty', '-m', message)
         return git(self.checkout, 'rev-parse', 'HEAD')
 
     def merge_on_main_at(self, files: Mapping[str, str], message: str, at: datetime) -> str:
@@ -73,9 +72,9 @@ class FixtureRepo:
         branch = f'side-{git(self.checkout, "rev-parse", "--short", "HEAD")}'
         git(self.checkout, 'checkout', '-q', '-b', branch)
         self._stage(files)
-        _git_at(self.checkout, at - timedelta(days=1), *_IDENTITY, 'commit', '-q', '-m', f'{message} (branch)')
+        _git_at(self.checkout, at - timedelta(days=1), 'commit', '-q', '-m', f'{message} (branch)')
         git(self.checkout, 'checkout', '-q', main)
-        _git_at(self.checkout, at, *_IDENTITY, 'merge', '-q', '--no-ff', '-m', message, branch)
+        _git_at(self.checkout, at, 'merge', '-q', '--no-ff', '-m', message, branch)
         return git(self.checkout, 'rev-parse', 'HEAD')
 
     def _stage(self, files: Mapping[str, str | None]) -> None:
