@@ -35,7 +35,6 @@ from shared.cli_invoke import (
     TranscriptWatch,
     _cpu_priority_prefix,
     _materialize_stdin,
-    _to_token_count,
     build_failure_message,
     classify_agent_failure,
     classify_cap_kill,
@@ -64,21 +63,6 @@ from shared.vllm_bridge_route import VLLM_BRIDGE_ENV, BridgeSettings, bridge_off
 from shared.watchdog_bounds import KillRegime
 
 pytestmark = pytest.mark.medium
-
-
-class TestToTokenCount:
-
-    def test_zero_returns_none(self):
-        """_to_token_count(0) returns None — zero means provider did not report."""
-        assert _to_token_count(0) is None
-
-    def test_none_returns_none(self):
-        """_to_token_count(None) returns None — provider did not report."""
-        assert _to_token_count(None) is None
-
-    def test_positive_int_returned_unchanged(self):
-        """_to_token_count(42) returns 42 — real token count passes through."""
-        assert _to_token_count(42) == 42
 
 
 def _make_result(**overrides: Any) -> AgentResult:

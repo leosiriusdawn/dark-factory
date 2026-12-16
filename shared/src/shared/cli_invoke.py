@@ -13,7 +13,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +22,29 @@ from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard
 from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.claude_executable import ClaudeLaunchSurface, claude_executable, override_var
+from shared.cli_result import (
+    SCHEMA_OUTPUT_TOOL,
+    CliSubtype,
+    cli_input_rejection_cause,
+    resume_rejection_cause,
+)
+
+# ── Transitional re-exports (S20 β, D8) ─────────────────────────────────────
+# These names moved to shared.cli_result; this block keeps their old import
+# path resolving to the identical object while importers are repointed.
+# shared/tests/test_cli_invoke_layering.py governs it (the block's name set,
+# identity, and the shrinking importer allow-list); ο3 (task 9898) deletes it.
+# The two alias assignments below the imports belong to the block.
+from shared.cli_result import AgentResult as AgentResult
+from shared.cli_result import SubprocessResult as SubprocessResult
+from shared.cli_result import classify_cap_kill as classify_cap_kill
+from shared.cli_result import is_cli_invocation_rejected as is_cli_invocation_rejected
+from shared.cli_result import is_resume_rejected as is_resume_rejected
+from shared.cli_result import is_server_error_status as is_server_error_status
+from shared.cli_result import is_timed_out_with_progress as is_timed_out_with_progress
+from shared.cli_result import is_zero_output_timeout as is_zero_output_timeout
+from shared.cli_result import parse_claude_cli_output as parse_claude_cli_output
+from shared.cli_result import parse_claude_output as parse_claude_output
 from shared.cost_store import CapReason
 from shared.proc_group import (
     LeaderPidfd,
@@ -31,7 +54,7 @@ from shared.proc_group import (
     spawn_group_leader,
     terminate_process_group,
 )
-from shared.process_cost import ProcessCostBasis, derive_process_cost, next_resume_prior
+from shared.process_cost import next_resume_prior
 from shared.secret_env import (
     AGENT_CREDENTIAL_VAR,
     AGENT_ENDPOINT_VARS,
@@ -47,7 +70,7 @@ from shared.transcript_fields import (
     is_non_empty_str,
     record_field,
 )
-from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
+from shared.vllm_bridge_route import bridge_upstream
 from shared.wait_ledger import SpanKind, waiting
 from shared.watchdog_bounds import (
     KillRegime,
@@ -77,6 +100,11 @@ else:
     # patchers) can refer to ``shared.cli_invoke.VllmBridge``.  This is the
     # Optional form: ``None`` when aiohttp isn't installed.
     VllmBridge = _VllmBridgeRuntime
+
+# The transitional re-export block's two alias assignments (see its header in
+# the imports above; ο3, task 9898, deletes them with it).
+BUDGET_EXHAUSTED_SUBTYPE = CliSubtype.ERROR_MAX_BUDGET_USD
+_SCHEMA_OUTPUT_TOOL = SCHEMA_OUTPUT_TOOL
 
 logger = logging.getLogger(__name__)
 
@@ -394,8 +422,8 @@ class AllAccountsCappedException(Exception):
 # reports ``schema_tool_denied``.
 #
 # StructuredOutput survives a non-empty ``--tools`` list too, which is what a
-# caller's ``available_tools`` emits (measured CLI 2.1.287, task 4344).
-_SCHEMA_OUTPUT_TOOL = 'StructuredOutput'
+# caller's ``available_tools`` emits (measured CLI 2.1.287, task 4344).  The
+# tool's wire name is ``shared.cli_result.SCHEMA_OUTPUT_TOOL``.
 _SCHEMA_OUTPUT_ATTACHMENT = 'structured_output'
 
 
@@ -423,202 +451,6 @@ def no_mcp_servers_config() -> dict[str, Any]:
     fresh, unaliased dict, so no caller can reach shared state.
     """
     return {'mcpServers': {}}
-
-
-@dataclass
-class AgentResult:
-    """Structured result from a CLI agent invocation.
-
-    Fields:
-    - ``success``: whether the agent completed without error
-    - ``output``: the primary text response from the agent
-    - ``cost_usd``: what THIS CLI process cost in USD (0.0 if not reported by
-      the provider).  For a resumed Claude session it is derived by
-      ``shared.process_cost.derive_process_cost`` and is never the session's
-      running total; ``cost_basis`` says how it was obtained
-    - ``duration_ms``: wall-clock time in milliseconds
-    - ``turns``: the CLI's ``num_turns``, not the ``--max-turns`` quantity; see
-      ``agentic_turns`` (0 if not tracked)
-    - ``session_id``: provider session identifier for resumption
-    - ``structured_output``: parsed JSON output if an output schema was requested
-    - ``subtype``: provider-specific result subtype (e.g. ``"success"``, ``"error"``)
-    - ``stderr``: captured stderr from the CLI process
-    - ``account_name``: the OAuth account used for this invocation
-    - ``timed_out``: True when the subprocess was killed by a wall-clock timeout
-    - ``schema_salvaged``: True when the CLI reported is_error=True but a valid
-      ``structured_output`` was present, so the call is treated as success. The
-      salvage branch fires whenever a dict structured payload accompanies an
-      is_error result — which makes a *surfaced* ``error_max_turns`` failure
-      itself proof that no *dict* payload was attached (a non-dict
-      ``structured_output`` is a payload that IS present yet still is not
-      salvaged — see
-      ``test_is_error_with_non_dict_structured_output_not_salvaged`` — whereas
-      a dict payload would already have flipped the result to success before a
-      caller ever saw the failure). Measured by
-      ``fused-memory/scripts/probe_schema_max_turns.py``, whose docstring
-      records the runs and the CLI versions they used: ``error_max_turns``
-      almost never carries a completed JSON schema
-      tool-use turn — the model spent its turns on prose and never invoked
-      the schema tool — so at that boundary salvage is rarely a backstop and
-      usually has nothing to recover. Re-run the probe to re-check this claim
-      if CLI turn-budget behavior changes.
-    - ``schema_tool_denied``: True when the CLI reported is_error=True with NO
-      structured payload AND a ``StructuredOutput`` permission denial — i.e. the
-      schema tool itself was blocked.  This is a systemic config break (the
-      ``--tools ''`` substitution no longer permits the schema tool), NOT a
-      flaky candidate.  ``success`` stays False (NOT salvaged); callers should
-      raise a loud, un-suppressed escalation so the substitution gets fixed.
-    - ``ended_awaiting_background``: True when the run ended its turn while a
-      background task it started was still pending — a confirmed background
-      launch (see ``detect_ended_awaiting_background`` for the contract), never
-      subsequently REAPED, where a reap
-      is a ``BashOutput``/``KillShell``/``KillBash`` poll-or-kill, a tool_use
-      of any kind whose input references the launch's id / output-file path as
-      recorded in its tool_result (task 3639), OR a delivered task-notification
-      naming the launch (task 5986; see
-      ``detect_ended_awaiting_background`` for the full contract).  The headless
-      one-shot ``claude --print`` session exits subtype=success and silently
-      abandons the pending work (Reify-5164 RCA).  ``parse_claude_output``
-      downgrades ``success`` to False when this is set on an otherwise-successful
-      run, so existing non-success handling retries/resumes.  Stamped by
-      ``run_cli_subprocess`` on the normal-exit path from the parsed transcript
-      records (via ``detect_ended_awaiting_background``; the
-      ``ended_awaiting_background_for_session`` seam is the equivalent
-      standalone helper).
-    - ``proc_tree``: human-readable snapshot of the subprocess process group
-      captured by ``snapshot_process_group(pgid)`` at the top of the
-      ``TimeoutError`` handler in ``run_cli_subprocess`` — i.e. while the wedged
-      children are still alive and their ``/proc`` entries are readable.
-      Empty string when the invocation did not time out.  Surfaced, head-capped,
-      in ``classify_agent_failure``'s ``diagnostic_detail``, and persisted by
-      ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._capture_zero_output_evidence``
-      to the path
-      ``orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path``
-      derives, under the task's TASK root (task 1739).
-    - ``resume_fallbacks``: how many times THIS invocation armed ``--resume``
-      and fell back to a fresh session because the CLI REJECTED the resume
-      before any model turn (``is_resume_rejected``; tasks 3578, 5579).
-      Stamped by ``invoke_with_cap_retry`` at its single return point from a
-      loop-local counter — the retry loop rebinds ``result`` on every pass, so
-      a count stamped onto a discarded attempt would be lost by construction.
-      ``shared`` has no event store, so this field is the carrier the
-      orchestrator reads to emit ``session_resume_failed`` (``stage='cli'``)
-      for a resume the CLI rejected.  Counts fallbacks TAKEN, not resumes
-      armed — a resume that survived leaves it 0, and so does a resumed run
-      that did work and then ended non-success: that run is returned, not
-      retried.
-
-      READ THE PREDICATE EXACTLY: it counts every rejected resume this loop
-      made, which includes a resume **the loop itself re-armed** after a cap
-      hit (the cap branch sets
-      ``invoke_kwargs['resume_session_id'] = result.session_id``).  A caller
-      that never passed ``resume_session_id`` can therefore still come back
-      with a non-zero count, so a consumer asking "did the resume *I* adopted
-      survive?" must corroborate against its OWN armed session id rather than
-      treat this counter as that answer.
-    - ``resume_fallback_session_ids``: the session ids those fallbacks actually
-      dropped, oldest first, one per increment of ``resume_fallbacks``.  The
-      count alone cannot name them: ``_reset_for_fresh_retry`` regenerates the
-      pre-allocated ``session_id`` and a cap re-arm replaces the armed id with
-      ``result.session_id``, so neither the caller's id nor the final
-      ``result.session_id`` is reliably the session that was lost.  A tuple
-      (not a list) so the default is a safe immutable dataclass default.
-    - ``stop_reason``: the CLI result JSON's ``stop_reason`` (None when absent
-      or not a string); ``'refusal'`` marks an API-side usage-policy refusal.
-    - ``retry_aborted``: True when the caller's prompt builder declined a retry
-      ``invoke_with_cap_retry`` was about to make, so this is the last
-      attempt's result returned unretried.  Never a success: every attempt
-      that triggers a retry was already judged unusable.
-    - ``bridge_settings``: the vLLM bridge's settings when this invocation went through
-      it (stamped by ``_invoke_claude``); None when the CLI reached its
-      endpoint directly.
-    """
-
-    success: bool
-    output: str
-    cost_usd: float = 0.0
-    duration_ms: int = 0
-    turns: int = 0
-    session_id: str = ''
-    structured_output: Any = None
-    subtype: str = ''
-    stderr: str = ''
-    account_name: str = ''
-    input_tokens: int | None = None
-    output_tokens: int | None = None
-    cache_read_tokens: int | None = None
-    cache_create_tokens: int | None = None
-    timed_out: bool = False
-    schema_salvaged: bool = False
-    schema_tool_denied: bool = False
-    ended_awaiting_background: bool = False
-    api_error_status: int | None = None
-    proc_tree: str = ''
-    resume_fallbacks: int = 0
-    resume_fallback_session_ids: tuple[str, ...] = ()
-    stop_reason: str | None = None
-    retry_aborted: bool = False
-    transcript_turns: int | None = None
-    """Number of assistant turns counted from a record of the session that
-    outlives the process: the claude CLI's on-disk JSONL transcript, or a
-    backend's own session store.  None when the backend keeps no such record
-    or it could not be read or located, which means unknown, never zero.  On
-    the claude path it is stamped on both the SIGTERM/SIGKILL timeout path
-    and the normal-exit path, each time derived from that path's single
-    transcript read alongside its other signals."""
-    model_id: str | None = None
-    """The exact model id the CLI actually served (e.g. ``claude-opus-5``),
-    read from the on-disk transcript via ``detect_transcript_model_id``; None
-    when the transcript could not be read or carries no real id.  Deliberately
-    distinct from the caller-supplied lineage alias (``opus``/``sonnet``) that
-    callers record as ``model`` — that alias names the routing choice, this
-    names the version that answered."""
-    agentic_turns: int | None = None
-    """The model round-trips this process made, the quantity ``--max-turns``
-    bounds; None when unknown. Definition:
-    ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
-    cost_basis: ProcessCostBasis = ProcessCostBasis.REPORTED
-    """How ``cost_usd`` was obtained: the CLI's own figure, the delta over the
-    resumed session's prior total, or the priced usage block."""
-    reported_total_cost_usd: float | None = None
-    """The CLI's ``total_cost_usd`` verbatim, None when absent or malformed.  A
-    caller passes it back as ``resume_prior_total_cost_usd`` when it next
-    resumes this ``session_id``."""
-    cost_delta_clamped: bool = False
-    """True when a prior total was supplied for this resume and the delta over
-    it was rejected as implausible, so ``cost_usd`` fell back."""
-    unregistered_mcp_servers: frozenset[str] = frozenset()
-    """Per-invocation MCP servers the caller required that the session's
-    transcript shows never registered. Stamped by the orchestrator; empty means
-    none missing or not checked."""
-    bridge_settings: BridgeSettings | None = None
-    resumed: bool = False
-    """True when the returned attempt was dispatched with ``--resume``.  A
-    backend stamps it from the argv it spawned, via ``parse_claude_output``;
-    ``invoke_with_cap_retry`` re-stamps it at its single exit from the
-    dispatched attempt's own ``resume_session_id``, which is authoritative."""
-    sysprompt_sha: str | None = None
-    """``shared.sysprompt_digest.sysprompt_sha`` of the system-prompt bytes the
-    returned attempt sent; None when it carried none.  A backend stamps it from
-    the prompt it hands ``build_claude_argv``, after any composition such as
-    ``claude_md_in_system_prompt``; ``invoke_with_cap_retry`` carries it to its
-    single exit, digesting the caller's prompt only when no backend stamped."""
-    permission_denied_tools: tuple[str, ...] = ()
-    """The ``tool_name`` of each CLI ``permission_denials`` entry, in CLI order,
-    on every dict-JSON result whatever its verdict: an agent reaching for tools
-    its envelope forbids is the direct signature of a missing charter."""
-    cap_hit_resume_session_ids: tuple[str, ...] = ()
-    """One entry per DISPATCHED ``--resume`` that ``invoke_with_cap_retry``
-    itself armed after a cap hit, oldest first; a re-armed resume the loop
-    never dispatched is absent.  ``shared`` has no event store, so this is the
-    carrier the orchestrator reads to emit ``cap_hit_resume``.  Stamped only
-    by ``invoke_with_cap_retry``, at its single exit."""
-
-
-# The ``AgentResult.subtype`` the Claude CLI stamps when its own
-# ``--max-budget-usd`` ceiling ends a run (note the ``_usd`` suffix).  It means
-# the API accepted the request and billed real tokens.
-BUDGET_EXHAUSTED_SUBTYPE = 'error_max_budget_usd'
 
 
 def _resolve_transcript_path(config_dir: Path, session_id: str) -> Path | None:
@@ -1598,7 +1430,7 @@ def transcript_evidence(records: list[dict]) -> TranscriptEvidence:
             continue
         assistant_turns += 1
         other_tool_uses += [
-            name for name in _tool_use_names(record) if name != _SCHEMA_OUTPUT_TOOL
+            name for name in _tool_use_names(record) if name != SCHEMA_OUTPUT_TOOL
         ]
     return TranscriptEvidence(assistant_turns, accepted_schema_payload, tuple(other_tool_uses))
 
@@ -1617,246 +1449,6 @@ def transcript_evidence_for_session(
     if records is None:
         return None
     return transcript_evidence(records)
-
-
-def is_zero_output_timeout(result: AgentResult) -> bool:
-    """Return True when *result* is a fresh-invocation zero-output CLI wedge.
-
-    Classification is transcript-authoritative when ``transcript_turns`` is
-    available (i.e. not None):
-
-    - ``transcript_turns == 0`` → True  (no real work; genuine pre-turn wedge)
-    - ``transcript_turns > 0``  → False (work was done; reify-4415 case)
-
-    When ``transcript_turns is None`` (transcript not read or not available),
-    falls back to the legacy heuristic: ``turns == 0 and cost_usd == 0.0``.
-    An unreadable transcript NEVER upgrades a wedge to "progress" — the None
-    case always degrades to today's conservative behavior (PRD decision #3).
-
-    The predicate is the single canonical definition shared by:
-
-    - The RESUME-variant wedge guard in ``invoke_with_cap_retry`` (~line 644,
-      task 1532): clears the wedged ``resume_session_id`` so the cap-retry
-      loop does not re-resume an orphaned provider session.
-
-    - The FRESH-invocation circuit breaker in ``workflow._execute_iterations``
-      (task 1739): fast-fails to BLOCKED after
-      ``config.max_consecutive_zero_output_timeouts`` consecutive such results
-      instead of burning the full ``max_execute_iterations`` budget (~3.3h).
-
-    Root causes:
-    - reify-4429 (2026-06-11): 10/10 implementer iterations hung pre-first-turn
-      with no recoverable session state → zero_output_timeout True (correct).
-    - reify-4415: 43 assistant turns over 1198s, killed mid-work → zero turns
-      and cost in JSON output → previously mis-classified as wedge (now fixed
-      when transcript_turns is stamped by run_cli_subprocess).
-    """
-    if not result.timed_out:
-        return False
-    if result.transcript_turns is not None:
-        return result.transcript_turns == 0
-    # Legacy fallback: transcript not available — use JSON-output fields.
-    # Log so that 'transcript not located for a possibly-productive run' is
-    # diagnosable rather than silently degrading to the conservative wedge path.
-    logger.debug(
-        'is_zero_output_timeout: timed_out=True but transcript_turns=None '
-        '(transcript could not be located for session %r) — '
-        'falling back to legacy turns==0 and cost_usd==0.0 heuristic',
-        result.session_id,
-    )
-    return result.turns == 0 and result.cost_usd == 0.0
-
-
-def is_timed_out_with_progress(result: AgentResult) -> bool:
-    """Return True when *result* is a timed-out run that did real agentic work.
-
-    Specifically: ``timed_out=True`` and ``transcript_turns > 0``.  This is the
-    complement of ``is_zero_output_timeout`` when ``transcript_turns is not
-    None``.
-
-    Mutual-exclusivity invariant: when ``result.timed_out`` is True and
-    ``result.transcript_turns is not None``, exactly one of
-    {``is_zero_output_timeout``, ``is_timed_out_with_progress``} returns True.
-
-    Callers:
-    - ``steward._is_empty_output``: guards against misclassifying a productive
-      SIGTERM-killed run (subtype=error_empty_output) as "no real work done".
-    - ``workflow._capture_zero_output_evidence``: enriches the evidence JSON.
-    - task γ: decides whether to resume a killed productive run.
-    """
-    return result.timed_out and (result.transcript_turns or 0) > 0
-
-
-def _stderr_carries_any(stderr: str, markers: Sequence[str]) -> bool:
-    """Case-insensitive scan of *stderr* for any of the lower-case *markers*."""
-    if not stderr:
-        return False
-    stderr_lower = stderr.lower()
-    return any(marker in stderr_lower for marker in markers)
-
-
-def _stderr_has_cli_input_required(stderr: str) -> bool:
-    """Case-insensitive scan of *stderr* for the CLI's input-required error.
-
-    The single place the marker table is consulted, shared by
-    ``is_cli_invocation_rejected`` (which takes an ``AgentResult``) and
-    ``parse_claude_output`` (which only has a ``SubprocessResult``), so the
-    subtype and the predicate can never disagree about what the marker is.
-    """
-    # Lazy (function-local) import — see the identical note in
-    # classify_agent_failure: invocation_outcome imports cli_invoke at module
-    # top, so a module-top import here would create a circular import.
-    from shared.invocation_outcome import CLI_INPUT_REQUIRED_MARKERS
-
-    return _stderr_carries_any(stderr, CLI_INPUT_REQUIRED_MARKERS)
-
-
-def _stderr_cause_line(stderr: str, markers: Sequence[str]) -> str:
-    """Extract the operator-facing CAUSE line for a pre-turn CLI rejection.
-
-    The CLI's own stderr is the ONLY evidence of what actually happened, so
-    this returns REAL OBSERVED TEXT or an explicit absence marker — never an
-    invented explanation.  Preference order:
-
-    1. the first stderr line carrying one of the lower-case *markers* (the
-       CLI's verbatim error);
-    2. the LAST non-empty stderr line (defensive: a caller stamped the subtype
-       by hand, or the CLI's wording drifted off the marker table — either way
-       the tail is the closest thing to a real cause we observed);
-    3. ``'<no stderr captured>'`` when stderr is empty — an explicit statement
-       that nothing was observed, which is the honest degradation.  Fabricating
-       a plausible-sounding cause here would be exactly the laundering this
-       task exists to remove.
-    """
-    lines = [line.strip() for line in (stderr or '').splitlines()]
-    non_empty = [line for line in lines if line]
-    for line in non_empty:
-        if _stderr_carries_any(line, markers):
-            return line
-    if non_empty:
-        return non_empty[-1]
-    return '<no stderr captured>'
-
-
-def _cli_input_rejection_cause(stderr: str) -> str:
-    """The cause line of an input-required rejection (``CLI_INPUT_REQUIRED_MARKERS``)."""
-    # Lazy (function-local) import — see _stderr_has_cli_input_required.
-    from shared.invocation_outcome import CLI_INPUT_REQUIRED_MARKERS
-
-    return _stderr_cause_line(stderr, CLI_INPUT_REQUIRED_MARKERS)
-
-
-def _resume_rejection_cause(stderr: str) -> str:
-    """The cause line of a rejected ``--resume`` (``RESUME_REJECTED_MARKERS``)."""
-    # Lazy (function-local) import — see _stderr_has_cli_input_required.
-    from shared.invocation_outcome import RESUME_REJECTED_MARKERS
-
-    return _stderr_cause_line(stderr, RESUME_REJECTED_MARKERS)
-
-
-def _is_pre_turn_failure(result: AgentResult) -> bool:
-    """A failed, un-killed run that took no model turn and billed nothing.
-
-    The shared precondition of every pre-turn rejection predicate; each adds
-    only the stderr evidence naming WHICH rejection it was.
-    """
-    return (
-        not result.success
-        and not result.timed_out
-        and result.turns == 0
-        and result.cost_usd == 0.0
-    )
-
-
-def is_cli_invocation_rejected(result: AgentResult) -> bool:
-    """Return True when the CLI rejected the invocation BEFORE any model turn.
-
-    The signature is a pre-first-turn *transport* rejection: ``success=False``,
-    ``timed_out=False``, ``turns == 0``, ``cost_usd == 0.0``, and a stderr
-    carrying one of ``CLI_INPUT_REQUIRED_MARKERS``.  The agent was never asked
-    anything — nothing was billed and no work was done — so the run is a free
-    retry candidate rather than an agent failure.
-
-    Observed payload (esc-3118-1, 2026-07-28 ~16:31Z)::
-
-        Warning: no stdin data received in 3s, proceeding without it. ...
-        Error: Input must be provided either through stdin or as a prompt
-        argument when using --print
-
-    with ``turns=0``, ``cost_usd=0.0``, ``duration_ms=17331``,
-    ``timed_out=False``, and empty stdout.
-
-    CAUSE CONFIRMED AND FIXED (task 3147) — do not re-investigate.  The
-    observed payload above was reproduced against the real CLI (v2.1.226) and
-    against ``run_cli_subprocess`` itself: the spawn path passed a bare
-    ``stdin=PIPE`` and left the prompt to be written by the EVENT LOOP after
-    ``execve``, so any loop stall past the CLI's ~3s stdin deadline lost the
-    run.  (The otherwise-puzzling multi-second ``duration_ms`` on a run that
-    never reached a turn is the CLI's teardown, which runs long AFTER it has
-    already given up on stdin.)  The fix pre-materializes the payload into an
-    fd before spawn on BOTH runners — see ``_materialize_stdin``.  What can
-    still legitimately arrive here is the deterministic family: a blank
-    prompt, a broken argv, or a wrapper that never pipes stdin.
-
-    Deliberately contrasted with ``is_zero_output_timeout``: that predicate is
-    keyed to the TIMEOUT family (it returns False immediately unless
-    ``result.timed_out``), so it always misses this failure — which is exactly
-    why no timeout-keyed consumer (the resume wedge guard, the workflow
-    circuit breaker) ever caught the observed incident.  A killed run is not a
-    pre-turn rejection: when ``timed_out`` is set the timeout predicates stay
-    authoritative and this one returns False even if the marker text is
-    present on stderr.
-
-    EVIDENCE (either suffices, both mean the same thing):
-
-    - ``result.subtype == 'error_cli_input_rejected'`` — the subtype
-      ``parse_claude_output`` mints for exactly this shape, so a result that
-      has already been adjudicated stays adjudicated;
-    - the stderr marker scan — catches a rejection that ``parse_claude_output``
-      could not label, e.g. one that happened to emit some stdout and so never
-      entered the empty-stdout branch where the subtype is minted.
-
-    Accepting BOTH is what keeps this predicate (the retry policy) and
-    ``classify_agent_failure``'s CLI_INPUT_REJECTED rule (the taxonomy) from
-    disagreeing about what happened: that rule consults this predicate, and
-    this predicate accepts that rule's subtype, so neither can claim a result
-    the other rejects.  See ``TestPredicateAndClassifierAgree``.
-
-    ONE deliberate asymmetry remains, pinned there too: a hand-stamped subtype
-    on a run that observably BILLED (turns/cost above zero — unreachable from
-    ``parse_claude_output``, which mints that subtype only when stdout is
-    empty and therefore turns/cost were never parsed) is still classified
-    CLI_INPUT_REJECTED but is NOT retried.  This predicate gates an ACTION
-    with a cost, so on contradictory evidence it declines; stricter on the
-    acting side is the safe direction.
-    """
-    if not _is_pre_turn_failure(result):
-        return False
-    return (
-        result.subtype == 'error_cli_input_rejected'
-        or _stderr_has_cli_input_required(result.stderr)
-    )
-
-
-def is_resume_rejected(result: AgentResult) -> bool:
-    """Return True when the CLI rejected an armed ``--resume`` before any model turn.
-
-    The signature is the CLI's own "no conversation found" statement on
-    stderr (``RESUME_REJECTED_MARKERS``; the measured payload is
-    ``shared/src/shared/testing_resume_rejection.py::measured_resume_rejection``)
-    on a run that was not a success, did not time out, and took no turn and
-    billed nothing.  Any evidence of work vetoes the marker: this gates
-    discarding the session, so on contradictory evidence it declines, as
-    ``is_cli_invocation_rejected`` does.
-    ``transcript_turns`` is deliberately not consulted: on a resume it counts
-    the PRIOR turns of the transcript being resumed, not this process's work.
-    """
-    if not _is_pre_turn_failure(result):
-        return False
-    # Lazy (function-local) import — see _stderr_has_cli_input_required.
-    from shared.invocation_outcome import RESUME_REJECTED_MARKERS
-
-    return _stderr_carries_any(result.stderr, RESUME_REJECTED_MARKERS)
 
 
 def require_non_blank_prompt(
@@ -1924,43 +1516,6 @@ def _should_retry_cli_input_rejected(result: AgentResult, retries_used: int) -> 
     return is_cli_invocation_rejected(result) and retries_used < _MAX_CLI_INPUT_REJECTED_RETRIES
 
 
-def is_server_error_status(status: int | None) -> TypeGuard[int]:
-    """Return True when *status* is a server-side HTTP error (5xx).
-
-    PRD contract C1 (plans/server-side-api-error-handling-prd.md): a 5xx —
-    including 529 "Overloaded" — is a PROVIDER-side failure.  It is not
-    account-scoped and not caused by anything local, so it must be routed to
-    the transient-requeue lane rather than to cap/auth accounting.
-
-    This is the single canonical definition (INV-5) shared by:
-
-    - The ``ServerError`` tier in ``shared.invocation_outcome.
-      classify_invocation`` (ranked below CapHit/NearCap, above
-      ZeroOutputWedge).
-    - ``classify_agent_failure``'s 5xx rule, which emits the verbatim
-      ``agent API error: HTTP <status>`` marker.
-    - Via ``shared``'s re-export, the orchestrator scheduler / workflow
-      consumers landing in PRD tasks beta/gamma/delta.
-
-    Every one of those callers must call THIS function rather than inline a
-    ``500 <= n <= 599`` check, so the band has exactly one definition.
-
-    ``None`` means "no structured status was reported" and is False — the
-    absence of evidence is never evidence of a server error.
-
-    4xx statuses deliberately fall OUTSIDE this band so the existing routing is
-    untouched: 401/403 stay with ``AuthFailed``, 404 with ``ModelNotFound``,
-    and 429 keeps its cap carve-out.
-
-    Typed as a ``TypeGuard`` (a plain ``bool`` at runtime) so a True result
-    also narrows ``int | None`` to ``int`` for the caller — the same narrowing
-    the inline ``== 404`` / ``in (401, 403)`` status checks in
-    ``classify_invocation`` already give, which is what lets the ``ServerError``
-    tier pass ``result.api_error_status`` straight to ``ServerError(status=...)``.
-    """
-    return status is not None and 500 <= status <= 599
-
-
 class AgentFailureKind(enum.StrEnum):
     """Classification of an AgentResult.  SUCCESS is the non-failure case."""
 
@@ -1998,15 +1553,6 @@ class AgentFailureClass:
     kind: AgentFailureKind
     summary: str
     diagnostic_detail: str
-
-
-def _ceiling_reported_by_subtype(result: AgentResult) -> CapReason | None:
-    """The configured ceiling that *result*'s CLI subtype says ended the run, or None."""
-    if result.subtype == BUDGET_EXHAUSTED_SUBTYPE:
-        return CapReason.BUDGET
-    if result.subtype == 'error_max_turns':
-        return CapReason.TURNS
-    return None
 
 
 def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
@@ -2050,10 +1596,11 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        that did real agentic work, and downstream consumers key on
        ``TIMED_OUT`` for that (``dry_run_unblock``'s infra-failure kinds,
        the scheduler's genuine — not transient — requeue lane).
-    6. ``_ceiling_reported_by_subtype`` names a configured ceiling:
-       ``CapReason.TURNS`` (subtype ``'error_max_turns'``) → ``MAX_TURNS``
+    6. the CLI subtype names a configured ceiling (``classify_cap_kill``
+       with no ceilings configured, which reads the subtype alone):
+       ``CapReason.TURNS`` (``CliSubtype.ERROR_MAX_TURNS``) → ``MAX_TURNS``
        (high ``turns`` + non-zero ``output_tokens`` but empty ``output``), or
-       ``CapReason.BUDGET`` (subtype ``BUDGET_EXHAUSTED_SUBTYPE``, the CLI's
+       ``CapReason.BUDGET`` (``CliSubtype.ERROR_MAX_BUDGET_USD``, the CLI's
        own ``--max-budget-usd`` ceiling) → ``BUDGET``. BUDGET ranks above
        rules 7 and 8 because a budget abort proves the API accepted the
        request, so the model resolved and the account was live.
@@ -2126,7 +1673,7 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
     from shared.invocation_outcome import OK, AuthFailed, ModelNotFound, classify_invocation
 
     outcome = classify_invocation(result, strict_confirm=True)
-    ceiling = _ceiling_reported_by_subtype(result)
+    ceiling = classify_cap_kill(result, budget_usd=None, max_turns=None)
 
     tail_out = result.output[-500:] if result.output else ''
     tail_err = result.stderr[-500:] if result.stderr else ''
@@ -2292,8 +1839,8 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
     # i.e. the two layers telling an operator two different stories about one
     # run.  Consulting the predicate here closes that direction; the predicate
     # accepting this rule's subtype closes the other.
-    if result.subtype == 'error_cli_input_rejected' or is_cli_invocation_rejected(result):
-        cause = _cli_input_rejection_cause(result.stderr)
+    if result.subtype == CliSubtype.ERROR_CLI_INPUT_REJECTED or is_cli_invocation_rejected(result):
+        cause = cli_input_rejection_cause(result.stderr)
         return AgentFailureClass(
             kind=AgentFailureKind.CLI_INPUT_REJECTED,
             summary=(
@@ -2302,7 +1849,7 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
             ),
             diagnostic_detail=diagnostic_detail,
         )
-    if result.subtype == 'error_empty_output':
+    if result.subtype == CliSubtype.ERROR_EMPTY_OUTPUT:
         return AgentFailureClass(
             kind=AgentFailureKind.EMPTY_OUTPUT,
             summary='agent returned empty output',
@@ -2330,52 +1877,6 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
     )
 
 
-def classify_cap_kill(
-    result: AgentResult,
-    *,
-    budget_usd: float | None,
-    max_turns: int | None,
-    backend: str = 'claude',
-) -> CapReason | None:
-    """Return which configured ceiling ended *result* — ``CapReason.BUDGET``
-    or ``CapReason.TURNS`` — or None when no ceiling did.
-
-    Answers only "which configured ceiling ended the run?", whereas
-    :func:`classify_agent_failure` answers "why did this fail?" and ranks
-    ``TIMED_OUT`` and ``ENDED_AWAITING_BACKGROUND`` above its ``BUDGET`` and
-    ``MAX_TURNS`` kinds.  ``CapReason.ACCOUNT`` is
-    not this function's business: an account usage cap is not a configured
-    ceiling.
-
-    The CLI subtype is authoritative and is checked first, ungated on
-    ``success`` (a schema-salvaged run is reported successful yet was still
-    ended at the turn ceiling).  The numeric comparison of ``cost_usd`` with
-    *budget_usd* and of ``agentic_turns`` (the quantity ``--max-turns``
-    bounds, never the CLI's ``turns``) with *max_turns* is only a fallback for
-    a FAILED run whose subtype is inconclusive: a healthy run that spends its
-    whole budget or uses its last turn finished on its own terms.  When both
-    fallbacks fire, budget is reported.  A None ceiling or an unknown
-    ``agentic_turns`` disables its fallback, and so does any
-    *backend* other than ``'claude'``: the others enforce neither ceiling
-    natively (see ``orchestrator/src/orchestrator/agents/invoke.py``), so no
-    ceiling can have ended their runs.  Total — never raises.
-    """
-    ceiling = _ceiling_reported_by_subtype(result)
-    if ceiling is not None:
-        return ceiling
-    if result.success or backend != 'claude':
-        return None
-    if budget_usd is not None and result.cost_usd >= budget_usd:
-        return CapReason.BUDGET
-    if (
-        max_turns is not None
-        and result.agentic_turns is not None
-        and result.agentic_turns >= max_turns
-    ):
-        return CapReason.TURNS
-    return None
-
-
 def build_failure_message(label: str, result: AgentResult) -> str:
     """Format the canonical '{label} failed: {summary}\\n{diagnostic_detail}' message.
 
@@ -2386,25 +1887,6 @@ def build_failure_message(label: str, result: AgentResult) -> str:
     """
     cls = classify_agent_failure(result)
     return f'{label} failed: {cls.summary}\n{cls.diagnostic_detail}'
-
-
-def _to_token_count(v: int | None) -> int | None:
-    """Normalise a raw token count from a provider response to ``Optional[int]``.
-
-    ``None`` means the provider did not report a value.  Both ``0`` and
-    ``None`` are normalised to ``None`` because zero tokens are impossible in
-    practice — if a field is zero it means the provider omitted it.
-
-    This convention prevents silent cost under-reporting caused by treating an
-    absent field as ``0`` when summing token counts.
-
-    Usage guidance: use this helper when you need ``Optional[int]`` semantics
-    (e.g. accumulating across multiple turns where absence must be distinguished
-    from zero).  At arithmetic sites that immediately discard ``None`` via
-    ``or 0``, prefer ``value.get('field') or 0`` directly — the roundtrip
-    through this helper adds no value there.
-    """
-    return v or None
 
 
 def _backend_window_wait_secs(resets_at: datetime | None, hits: int, now: datetime) -> float:
@@ -2480,33 +1962,6 @@ async def _consult_prompt_builder(
             exc_info=True,
         )
     return True
-
-
-@dataclass(frozen=True)
-class SubprocessResult:
-    stdout: str
-    stderr: str
-    returncode: int
-    duration_ms: int
-    timed_out: bool = False
-    proc_tree: str = ''
-    transcript_turns: int | None = None
-    ended_awaiting_background: bool = False
-    """True when the normal-exit transcript ended its turn with a still-pending
-    background task (a confirmed background launch; see
-    ``detect_ended_awaiting_background`` for the contract); carried into
-    AgentResult and used by
-    parse_claude_output to downgrade success→failure.  Never set on the
-    timeout path (a timed-out run is already non-success)."""
-    model_id: str | None = None
-    """The exact CLI-served model id read from the transcript on BOTH the
-    normal-exit and timeout paths, or None when unavailable; carried verbatim
-    into ``AgentResult.model_id``.  Distinct from the caller's lineage alias
-    passed in as ``run_cli_subprocess``'s ``model``."""
-    agentic_turns: int | None = None
-    """The model round-trips this process made, the quantity ``--max-turns``
-    bounds; None when unknown. Definition:
-    ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
 
 
 ArgvWrapper = Callable[[list[str]], list[str]]
@@ -3089,7 +2544,7 @@ async def invoke_with_cap_retry(
                     f'{label}: CLI rejected the invocation before any model turn '
                     f'(no prompt reached the CLI) — retrying fresh '
                     f'({cli_input_rejected_retries}/{_MAX_CLI_INPUT_REJECTED_RETRIES}). '
-                    f'Cause: {_cli_input_rejection_cause(result.stderr)}',
+                    f'Cause: {cli_input_rejection_cause(result.stderr)}',
                 )
                 _reset_for_fresh_retry(invoke_kwargs, original_prompt)
         else:
@@ -3301,7 +2756,7 @@ async def invoke_with_cap_retry(
                             f'(no prompt reached the CLI) on account {account_name} — '
                             f'retrying fresh '
                             f'({cli_input_rejected_retries}/{_MAX_CLI_INPUT_REJECTED_RETRIES}). '
-                            f'Cause: {_cli_input_rejection_cause(result.stderr)}',
+                            f'Cause: {cli_input_rejection_cause(result.stderr)}',
                         )
                         _reset_for_fresh_retry(invoke_kwargs, original_prompt)
                         continue
@@ -3778,7 +3233,7 @@ async def invoke_with_cap_retry(
                         logger.warning(
                             f'{label}: resume rejected by the CLI before any model turn '
                             f'(session_id={invoke_kwargs["resume_session_id"]}) — retrying fresh. '
-                            f'Cause: {_resume_rejection_cause(result.stderr)}',
+                            f'Cause: {resume_rejection_cause(result.stderr)}',
                         )
                         _reset_for_fresh_retry(invoke_kwargs, original_prompt)
                         continue  # __aexit__ releases probe slot
@@ -3973,7 +3428,7 @@ def build_claude_argv(
             cmd.extend(['--allowed-tools', *allowed_tools])
         if output_schema and disallowed_tools and '*' in disallowed_tools:
             # The '*' would also deny the schema's StructuredOutput tool; the
-            # registry filter keeps only that tool.  See _SCHEMA_OUTPUT_TOOL.
+            # registry filter keeps only that tool.  See SCHEMA_OUTPUT_TOOL.
             cmd.extend(['--tools', ''])
             disallowed_tools = [t for t in disallowed_tools if t != '*']
         if available_tools is not None:
@@ -4222,228 +3677,6 @@ async def _invoke_claude(
             Path(path).unlink(missing_ok=True)
         if bridge is not None:
             await bridge.stop()
-
-
-def _content_block_text(block: object) -> str | None:
-    if isinstance(block, str):
-        return block
-    if isinstance(block, dict) and block.get('type') == 'text':
-        text = block.get('text')
-        return text if isinstance(text, str) else None
-    return None
-
-
-def _assistant_message_text(messages: object) -> str:
-    """Join the text blocks of a CLI result's assistant *messages* with newlines.
-
-    Skips any message, content or block that is not of the expected shape.
-    """
-    if not isinstance(messages, list):
-        return ''
-    parts: list[str] = []
-    for msg in messages:
-        if not isinstance(msg, dict) or msg.get('type') != 'assistant':
-            continue
-        content = msg.get('content')
-        if isinstance(content, list):
-            parts.extend(text for text in map(_content_block_text, content) if text is not None)
-    return '\n'.join(parts)
-
-
-def _denied_tool_names(raw: object) -> tuple[str, ...]:
-    """The str ``tool_name`` of each dict entry of a ``permission_denials`` list."""
-    if not isinstance(raw, list):
-        return ()
-    return tuple(
-        name for d in raw if isinstance(d, dict) and isinstance(name := d.get('tool_name'), str)
-    )
-
-
-def parse_claude_output(
-    result: SubprocessResult,
-    *,
-    resumed: bool = False,
-    prior_total_cost_usd: float | None = None,
-) -> AgentResult:
-    """Parse Claude Code JSON output into AgentResult.
-
-    timed_out, transcript_turns, model_id and agentic_turns are propagated
-    directly from result on every return path.
-
-    *resumed* and *prior_total_cost_usd* must come from the argv the caller
-    actually spawned: a resumed process reports its session's running total,
-    and ``shared.process_cost.derive_process_cost`` turns that into this
-    process's cost.  *resumed* is also stamped on the result on every return
-    path.  Both call sites (``_invoke_claude`` and the orchestrator's
-    sandboxed sub-path) pass them.
-    """
-    if not result.stdout.strip():
-        # Distinct subtype (task 2360 fix #3): a wall-clock timeout that DID
-        # make real agentic progress (transcript_turns>0) is not the same
-        # failure as a genuine pre-turn wedge (transcript_turns==0/None) —
-        # conflating them under 'error_empty_output' fabricates "no real work
-        # done" for a productive run (reify-4827). Mirrors
-        # is_timed_out_with_progress's condition inline since that predicate
-        # takes an AgentResult, not this SubprocessResult.
-        #
-        # Third arm (task 3143 / esc-3118-1): a NOT-timed-out fast exit whose
-        # stderr carries the CLI's input-required error is a pre-turn
-        # invocation REJECTION — the prompt never reached the child's stdin, so
-        # the CLI exited on argument validation before contacting the API.
-        # Extends the same argument: conflating a rejection ("we never asked
-        # the agent anything") with an empty output ("we asked and got
-        # nothing") fabricates a false narrative and makes the fixed summary
-        # 'agent returned empty output' actively misdescribe the cause.
-        empty_output_subtype = (
-            'error_timeout_killed_with_progress'
-            if result.timed_out and (result.transcript_turns or 0) > 0
-            else 'error_cli_input_rejected'
-            if not result.timed_out and _stderr_has_cli_input_required(result.stderr)
-            else 'error_empty_output'
-        )
-        return AgentResult(
-            success=False,
-            output='Agent produced no output',
-            subtype=empty_output_subtype,
-            stderr=result.stderr,
-            timed_out=result.timed_out,
-            duration_ms=result.duration_ms,
-            proc_tree=result.proc_tree,
-            transcript_turns=result.transcript_turns,
-            ended_awaiting_background=result.ended_awaiting_background,
-            model_id=result.model_id,
-            agentic_turns=result.agentic_turns,
-            resumed=resumed,
-        )
-
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        data = None
-    if not isinstance(data, dict):
-        return AgentResult(
-            success=result.returncode == 0,
-            output=result.stdout,
-            subtype='text_output',
-            stderr=result.stderr,
-            timed_out=result.timed_out,
-            proc_tree=result.proc_tree,
-            transcript_turns=result.transcript_turns,
-            ended_awaiting_background=result.ended_awaiting_background,
-            model_id=result.model_id,
-            agentic_turns=result.agentic_turns,
-            resumed=resumed,
-        )
-
-    process_cost = derive_process_cost(
-        data,
-        resumed=resumed,
-        prior_total_usd=prior_total_cost_usd,
-        served_model_id=result.model_id,
-    )
-    duration = data.get('duration_ms', 0)
-    turns = data.get('num_turns', 0)
-    session_id = data.get('session_id', '')
-    subtype = data.get('subtype', '')
-    structured = data.get('structured_output')
-    raw_status = data.get('api_error_status')
-    api_error_status = (
-        raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
-    )
-    raw_stop_reason = data.get('stop_reason')
-    stop_reason = raw_stop_reason if isinstance(raw_stop_reason, str) else None
-
-    raw_usage = data.get('usage')
-    usage = raw_usage if isinstance(raw_usage, dict) else {}
-    input_tokens = _to_token_count(usage.get('input_tokens'))
-    output_tokens = _to_token_count(usage.get('output_tokens'))
-    cache_read_tokens = _to_token_count(usage.get('cache_read_input_tokens'))
-    cache_create_tokens = _to_token_count(usage.get('cache_creation_input_tokens'))
-
-    raw_result = data.get('result')
-    output_text = raw_result if isinstance(raw_result, str) else ''
-    if not output_text:
-        output_text = _assistant_message_text(data.get('messages'))
-
-    # The CLI may report subtype='success' even when is_error is true (e.g.
-    # usage cap hit).  Trust is_error as an authoritative override.
-    is_error = data.get('is_error', False)
-    is_success = (subtype == 'success' or result.returncode == 0) and not is_error
-
-    # Ended-awaiting-background downgrade (task 2761): the run exited
-    # subtype=success but its transcript tail launched a background task that
-    # was never reaped — the headless one-shot session
-    # abandoned still-pending work (Reify-5164 RCA).  Flip an otherwise-success
-    # verdict to failure so existing non-success handling retries/resumes rather
-    # than proceeding on a half-done tree.  Guarded on ``is_success`` so it is an
-    # idempotent no-op on an already-failing result (the flag still propagates
-    # below for classification).
-    if result.ended_awaiting_background and is_success:
-        is_success = False
-
-    # Schema salvage: when the CLI reports is_error=True but the schema tool
-    # already produced a valid structured payload (common with error_max_turns
-    # + --json-schema), trust the payload and report success. The raw error
-    # text stays in ``output`` for diagnostics.
-    schema_salvaged = False
-    if is_error and isinstance(structured, dict):
-        is_success = True
-        schema_salvaged = True
-
-    # Schema-tool-denied detection (CLI 2.1.168 regression guard): is_error with
-    # NO structured payload AND a ``StructuredOutput`` permission denial means the
-    # synthetic schema tool itself was blocked — a systemic config break, not a
-    # flaky candidate.  We deliberately do NOT salvage to success: ``success``
-    # stays False and ``schema_tool_denied`` is flagged so callers raise a loud,
-    # un-suppressed escalation to get build_claude_argv's tool scoping fixed.  Priority is
-    # "get it fixed"; silent recovery is exactly the trap that hid the outage.
-    denied = _denied_tool_names(data.get('permission_denials'))
-    schema_tool_denied = (
-        not is_success and not isinstance(structured, dict) and _SCHEMA_OUTPUT_TOOL in denied
-    )
-
-    return AgentResult(
-        success=is_success,
-        output=output_text,
-        cost_usd=process_cost.cost_usd,
-        duration_ms=duration,
-        turns=turns,
-        session_id=session_id,
-        structured_output=structured,
-        subtype=subtype,
-        stderr=result.stderr,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_create_tokens=cache_create_tokens,
-        timed_out=result.timed_out,
-        schema_salvaged=schema_salvaged,
-        schema_tool_denied=schema_tool_denied,
-        permission_denied_tools=denied,
-        ended_awaiting_background=result.ended_awaiting_background,
-        api_error_status=api_error_status,
-        stop_reason=stop_reason,
-        proc_tree=result.proc_tree,
-        transcript_turns=result.transcript_turns,
-        model_id=result.model_id,
-        agentic_turns=result.agentic_turns,
-        resumed=resumed,
-        cost_basis=process_cost.basis,
-        reported_total_cost_usd=process_cost.reported_total_usd,
-        cost_delta_clamped=process_cost.delta_clamped,
-    )
-
-
-def parse_claude_cli_output(*, stdout: str, stderr: str, returncode: int) -> AgentResult:
-    """Parse one finished, non-resumed ``claude --print --output-format json`` run.
-
-    The one reader of the CLI result for callers outside this module that ran
-    the CLI themselves (``shared.usage_gate.UsageGate._run_probe``). Never
-    raises, whatever *stdout* holds.
-    """
-    return parse_claude_output(
-        SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode, duration_ms=0)
-    )
 
 
 def _cpu_govern_prefix(env: dict[str, str]) -> list[str]:
