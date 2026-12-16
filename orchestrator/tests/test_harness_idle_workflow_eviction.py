@@ -268,6 +268,11 @@ async def test_a_slot_ignoring_every_cancel_is_force_released_with_one_wedged_l1
             await asyncio.wait({slot}, timeout=BARRIER)
             assert slot.done()
             assert await _value_is_exactly_one(sem), 'the zombie released the slot a second time'
+            assert rig.reports == [], 'a force-released slot records no report'
+            completed = rig.emitted(EventType.task_completed)
+            assert [(c.kwargs['task_id'], c.kwargs['data']['reason']) for c in completed] == [
+                (TID, 'idle_eviction'),
+            ], 'the late cancel is attributed to the eviction, not to a terminal-status cancel'
     finally:
         await rig.retire()
 

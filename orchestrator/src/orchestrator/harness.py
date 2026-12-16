@@ -13,6 +13,7 @@ import logging
 import os
 import time
 import uuid
+import weakref
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -11325,7 +11326,8 @@ class Harness:
         finally:
             if not slot_raised:
                 self._slot_exception_streak_store().clear(assignment.task_id)
-            # Task 6660: a slot the terminal-status watcher force-released has
+            # Task 6660: a force-released slot (the terminal-status watcher's
+            # backstop, or evict_workflow's FORCED stage, task 5153) has
             # already lost its registrations, its claimant and its locks, and a
             # fresh dispatch of the same id may own all of them now.  Only the
             # slot whose lease is still the registered one acts on the task.
@@ -15741,13 +15743,16 @@ class Harness:
         Stamped cause, then the shutdown drain, then the honest residue: never
         a guess that an unattributed cancel "must have been" a drain.  The
         stamped cause is consumed once, so a re-dispatch cannot inherit it.  A
-        force-released slot (task 6660) is reached only through the watcher's
-        hard-cancel, and the registry may hold a re-dispatch's entry by now.
+        force-released slot has two callers, the terminal-status watcher
+        (task 6660) and ``evict_workflow``'s FORCED stage (task 5153); its
+        cause is the one :meth:`_force_release_slot` recorded against the
+        released *lease*, because the per-task registry may hold a
+        re-dispatch's entry by now.
         """
         stamped = (
             self._cancel_causes().pop(task_id, None)
             if self._owns_slot(task_id, lease)
-            else 'terminal_status_cancel'
+            else self._force_release_causes().pop(lease, None)
         )
         if stamped:
             return stamped
@@ -15769,7 +15774,9 @@ class Harness:
         if slot_task is None or slot_task.done():
             return
         stuck = suspended_slot_tasks(slot_task)
-        released = await self._force_release_slot(task_id, requeued=False)
+        released = await self._force_release_slot(
+            task_id, requeued=False, cause='terminal_status_cancel',
+        )
         if released is None:
             return
         modules = list(released)
@@ -15796,7 +15803,9 @@ class Harness:
             filing_claimant_run_id=self._filing_claimant_run_id,
         ))
 
-    async def _force_release_slot(self, task_id: str, *, requeued: bool) -> tuple[str, ...] | None:
+    async def _force_release_slot(
+        self, task_id: str, *, requeued: bool, cause: str,
+    ) -> tuple[str, ...] | None:
         """Release a live slot's locks, permit and warm lane without its coroutine ending; its sorted modules, or None.
 
         None when no lease or slot task is registered, or the slot task is
@@ -15807,7 +15816,9 @@ class Harness:
         reconcile before a re-dispatch's stamp. Last, the lane the task id
         holds is released by the in-memory map, since the ``run()`` that would
         release it may never finish. Callers: ``_force_release_wedged_slot``
-        and ``evict_workflow``'s last stage.
+        and ``evict_workflow``'s last stage. *cause* is recorded against the
+        released lease, so the slot's late cancel report carries it
+        (:meth:`_consume_cancel_reason`).
         """
         lease = self._slot_lease_registry().get(task_id)
         slot_task = self._workflow_slot_tasks.get(task_id)
@@ -15815,6 +15826,7 @@ class Harness:
             return None
         modules = tuple(sorted(self._modules_locked_by(task_id)))
         self._force_released_slot_tasks().add(slot_task)
+        self._force_release_causes()[lease] = cause
         self._unregister_slot(task_id)
         lease.release(requeued=requeued)
         await self._reconcile_claimant_bounded(f'force-release of task {task_id}')
@@ -15864,6 +15876,19 @@ class Harness:
             tasks = set()
             self._force_released_slots = tasks
         return tasks
+
+    def _force_release_causes(self) -> weakref.WeakKeyDictionary[SlotLease, str]:
+        """Why each force-released lease was released, until its slot's cancel report consumes it.
+
+        Keyed by the lease, not the task id, so a re-dispatch of the same id
+        never reads it; weak, so a slot that ends without consuming it leaks
+        nothing.  Lazily created (``_cancel_causes``'s idiom).
+        """
+        causes = getattr(self, '_force_release_cause_map', None)
+        if causes is None:
+            causes = weakref.WeakKeyDictionary()
+            self._force_release_cause_map = causes
+        return causes
 
     def _file_slot_wedged_l1(self, task_id: str, build: Callable[[str], Escalation]) -> None:
         """File the ``workflow_slot_wedged`` L1 *build* makes from a minted id, unless one is open for *task_id*.
@@ -15958,8 +15983,10 @@ class Harness:
         await asyncio.wait({slot_task}, timeout=settings.hard_cancel_grace_secs)
         if slot_task.done():
             return EvictionStage.HARD
-        await self._force_release_slot(task_id, requeued=requeued)
-        return EvictionStage.FORCED
+        released = await self._force_release_slot(task_id, requeued=requeued, cause=cause.value)
+        # None: the slot ended (or lost its lease) at the boundary, so no
+        # force-release happened and FORCED would overclaim a wedge.
+        return EvictionStage.HARD if released is None else EvictionStage.FORCED
 
     def _record_eviction(self, result: EvictionResult, *, idle_secs: float | None, reason: str | None) -> None:
         """Log the eviction (ERROR when forced) and emit ``workflow_evicted``."""
