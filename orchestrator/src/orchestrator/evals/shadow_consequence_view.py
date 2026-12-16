@@ -434,7 +434,7 @@ def render_consequence_view(view: ConsequenceView) -> str:
         underpowered_wording(view.n_min),
     ]
     if view.window is not None:
-        head.append(f'window: {_window_figure(view.window)}')
+        head.append(f'window: {view.window.describe()}')
     sections = [
         '\n'.join(head),
         '\n'.join(render_fixed_table(_DELTA_COLUMNS, _delta_rows(view), header=DELTAS_TITLE)),
@@ -446,10 +446,6 @@ def render_consequence_view(view: ConsequenceView) -> str:
             *(f'  {m.cell_id} task {m.task_id}: {m.detail}' for m in view.result_missing),
         )))
     return '\n\n'.join(sections) + '\n'
-
-
-def _window_figure(window: CellWindow) -> str:
-    return ', '.join(f'{key} {value}' for key, value in window.to_dict().items() if value is not None)
 
 
 def _delta_rows(view: ConsequenceView) -> list[dict[str, str]]:

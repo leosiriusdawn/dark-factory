@@ -25,6 +25,7 @@ from _shadow_report_seed import (
     section_rows,
     seed_consequence_chain,
     seed_scored_cell,
+    seed_tipped_cell,
     table_header,
     table_row,
     table_rows,
@@ -189,8 +190,8 @@ def _title_positions(text: str, titles: list[str]) -> list[int]:
 
 
 def _judge_one_pair(project: SeededProject) -> None:
-    control = seed_scored_cell(project, candidate=CTL, task_id='t9')
-    candidate = seed_scored_cell(project, candidate=CANDIDATE, task_id='t9')
+    control = seed_tipped_cell(project, candidate=CTL, task_id='t9')
+    candidate = seed_tipped_cell(project, candidate=CANDIDATE, task_id='t9')
     write_judgement(
         candidate, control,
         seat(candidate, JudgeName.OPUS, Side.CANDIDATE), seat(candidate, JudgeName.SOL, Side.TIE),

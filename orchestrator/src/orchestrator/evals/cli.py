@@ -723,11 +723,8 @@ def eval_shadow_report_cmd(config, shape, candidate, as_json):
     a complete measurement.
     """
     from orchestrator.evals.shadow_cell_readings import UnsupportedShapeError
-    from orchestrator.evals.shadow_report import (
-        RunsDbMissingError,
-        read_shadow_report,
-        render_text,
-    )
+    from orchestrator.evals.shadow_full_report import read_full_report, render_full_text
+    from orchestrator.evals.shadow_report import RunsDbMissingError, read_shadow_report
     from orchestrator.evals.steward_shadow_report import (
         read_steward_report,
         render_steward_text,
@@ -742,11 +739,17 @@ def eval_shadow_report_cmd(config, shape, candidate, as_json):
                 db_path, project_id=project_id, candidate=candidate, n_min=n_min,
             )
             rendered = render_steward_text(report)
-        else:
+        elif as_json:
             report = asyncio.run(read_shadow_report(
                 db_path, project_id=project_id, shape=chosen, candidate=candidate, n_min=n_min,
             ))
-            rendered = render_text(report)
+            rendered = ''
+        else:
+            report = asyncio.run(read_full_report(
+                db_path, project_id=project_id, shapes=(chosen,), candidate=candidate,
+                control=None, n_min=n_min,
+            ))
+            rendered = render_full_text(report)
     except RunsDbMissingError as e:
         _refuse_missing_runs_db(e)
     except UnsupportedShapeError as e:

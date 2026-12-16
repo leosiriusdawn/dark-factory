@@ -5,9 +5,12 @@ from ``shadow_scoring.implementer_verdict``; an unreviewed cell is counted on
 its own and never paired. A line also carries the landed-test shares of its
 paired cells' records (``landed_test_report.line_shares``), and an all-settled
 line: usable over every readable settled cell, referenced or not. The
-implementer shape closes with the stored side-by-side judgements
+implementer shape's report carries the stored side-by-side judgements
 (``shadow_judge_report``), pre-registered in plans/live-shadow-eval-prd.md
 §"Blind side-by-side judging (task 11771)".
+
+This module renders its own sections (``render_paired_section`` and its
+siblings); ``shadow_full_report`` is the one composer that orders them.
 
 The architect shape (leg 1) has its own line, ``ArchitectLine``: its outcome
 is planned, not usable, its plan_quality is a secondary mean, and it carries
@@ -49,7 +52,6 @@ from orchestrator.evals.shadow_judge_report import (
     JudgingReport,
     StoredJudgements,
     build_judging_report,
-    render_judging,
 )
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_scoring import score_architect_cell
@@ -81,8 +83,14 @@ __all__ = [
     'kind_counts_figure',
     'ratio_difference_dict',
     'ratio_dollar_figure',
+    'PAIRED_TITLE',
     'read_shadow_report',
-    'render_text',
+    'render_all_settled_section',
+    'render_architect_section',
+    'render_paired_section',
+    'render_strata_section',
+    'summarise_against_production',
+    'trailer_lines',
     'underpowered_wording',
     'variance_figure',
 ]
@@ -96,6 +104,10 @@ _COLUMNS = (
     'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]', 'pair var',
     '$/usable cand', '$/usable inc', 'abandoned $', 'credits/usable cand', 'credits/usable inc',
     'terminal_kind', 'landed unmod/adapt/np/fail', 'iter/step', 'active min', 'waited min', 'tags',
+)
+PAIRED_TITLE = (
+    "against production (secondary): each line paired against production's landed run "
+    'on the same task'
 )
 _ALL_SETTLED_TITLE = (
     'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
@@ -118,7 +130,7 @@ _LEG_ONE_PREFIX = 'leg1_'
 _SECONDS_PER_MINUTE = 60.0
 _STRATA_TITLE = "per stratum: each line's own figures over one stratum's cells (repo/kind/path)"
 _STRATA_COLUMNS = (
-    'candidate', 'stratum', 'pairs', 'outcome \u0394 [95% CI]', 'pair var', '$/outcome cand',
+    'shape', 'candidate', 'stratum', 'pairs', 'outcome \u0394 [95% CI]', 'pair var', '$/outcome cand',
     '$/outcome inc', 'tags',
 )
 _STRATUM_JOIN = '/'
@@ -631,12 +643,31 @@ async def read_shadow_report(
     if not db_path.is_file():
         raise RunsDbMissingError(db_path)
     shape_cells = read_shape_cells(RunStore(db_path), project_id, shape, candidate, window=window)
+    return await summarise_against_production(
+        shape_cells, db_path=db_path, project_id=project_id, n_min=n_min, control=control,
+        window=window,
+    )
+
+
+async def summarise_against_production(
+    shape_cells: ShapeCells,
+    *,
+    db_path: Path,
+    project_id: str,
+    n_min: int,
+    control: str | None,
+    window: CellWindow | None,
+) -> ShadowReport:
+    """The report over cells already read, with production's cost on each pair read from *db_path*.
+
+    *window* is the one *shape_cells* was read under; the report records it.
+    """
     pairs = [
         r.cell for r in shape_cells.readings.values() if isinstance(r, ScoredCell) and r.paired
     ]
     # An architect line carries no production cost, so its pairs read none.
     production_costs = (
-        {} if shape is ShadowShape.ARCHITECT
+        {} if shape_cells.shape is ShadowShape.ARCHITECT
         else await _production_costs(db_path, project_id, pairs)
     )
     report = _summarise(shape_cells, project_id, db_path, production_costs, n_min, control)
@@ -881,33 +912,55 @@ def _per(total: float, count: float) -> float | None:
     return total / count if count else None
 
 
-def render_text(report: ShadowReport) -> str:
-    """The report as a preamble, a column-aligned table and any result_missing detail."""
-    sections = [_preamble(report)]
-    if report.lines:
-        sections.append(_aligned([_COLUMNS, *(_row_cells(line) for line in report.lines)]))
-        sections.append(_all_settled_section(report.lines))
-    if report.architect_lines:
-        sections.append(_architect_section(report.architect_lines))
-    strata = _strata_rows((*report.lines, *report.architect_lines))
-    if strata:
-        sections.append('\n'.join((_STRATA_TITLE, _aligned([_STRATA_COLUMNS, *strata]))))
-    if not report.lines and not report.architect_lines:
-        sections.append('no shadow cells match')
-    trailer = [*_missing_trailer(report), *_unreadable_landed_trailer(report)]
-    if trailer:
-        sections.append('\n'.join(trailer))
-    if report.judging is not None:
-        sections.append(render_judging(report.judging).rstrip('\n'))
-    return '\n\n'.join(sections) + '\n'
+def render_paired_section(lines: Sequence[ReportLine]) -> list[str]:
+    """The lines paired against production under their title, CONTRACTED columns; none without a line."""
+    if not lines:
+        return []
+    return [PAIRED_TITLE, _aligned([_COLUMNS, *map(_row_cells, lines)])]
 
 
-def _preamble(report: ShadowReport) -> str:
-    return '\n'.join((
-        f'shadow-eval report: project {report.project_id}, shape {report.shape.value}',
-        f'runs.db: {report.db_path}',
-        underpowered_wording(report.n_min),
-    ))
+def render_architect_section(lines: Sequence[ArchitectLine]) -> list[str]:
+    """The architect (leg 1) lines under their title; none without a line."""
+    if not lines:
+        return []
+    return [_ARCHITECT_TITLE, _aligned([_ARCHITECT_COLUMNS, *map(_architect_cells, lines)])]
+
+
+def render_strata_section(lines: Sequence[ReportLine | ArchitectLine]) -> list[str]:
+    """Every line's strata under their title; none without a stratum."""
+    rows = _strata_rows(lines)
+    if not rows:
+        return []
+    return [_STRATA_TITLE, _aligned([_STRATA_COLUMNS, *rows])]
+
+
+def render_all_settled_section(lines: Sequence[ReportLine]) -> list[str]:
+    """Every workflow line's all-settled figures under their title; none without a line."""
+    if not lines:
+        return []
+    return [_ALL_SETTLED_TITLE, _aligned([_ALL_SETTLED_COLUMNS, *map(_all_settled_cells, lines)])]
+
+
+def trailer_lines(lines: Sequence[ReportLine | ArchitectLine]) -> list[str]:
+    """Each result_missing cell, the INCOMPLETE verdict when there is one, then each unreadable landed-test record."""
+    missing = [
+        f'result_missing: cell {gap.cell_id} task {gap.task_id} ({line.key.candidate}) '
+        f'{_NO_FIGURE if gap.result_path is None else gap.result_path}: {gap.detail}'
+        for line in lines
+        for gap in line.result_missing
+    ]
+    if missing:
+        missing.append(
+            f'INCOMPLETE: {len(missing)} settled cell(s) have no readable result and are '
+            f'counted in no column; this is not a complete measurement'
+        )
+    unreadable = [
+        f'landed_tests_unreadable: cell {gap.cell_id} task {gap.task_id} ({gap.candidate}) {gap.path}: {gap.detail}'
+        for line in lines
+        if isinstance(line, ReportLine)
+        for gap in line.landed_tests_unreadable
+    ]
+    return [*missing, *unreadable]
 
 
 def is_underpowered(n: int, n_min: int) -> bool:
@@ -951,12 +1004,6 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
     )
 
 
-def _architect_section(lines: Sequence[ArchitectLine]) -> str:
-    return '\n'.join((
-        _ARCHITECT_TITLE, _aligned([_ARCHITECT_COLUMNS, *map(_architect_cells, lines)]),
-    ))
-
-
 def _architect_cells(line: ArchitectLine) -> tuple[str, ...]:
     quality = line.plan_quality
     return (
@@ -980,6 +1027,7 @@ def _architect_cells(line: ArchitectLine) -> tuple[str, ...]:
 def _strata_rows(lines: Iterable[ReportLine | ArchitectLine]) -> list[tuple[str, ...]]:
     return [
         (
+            line.key.shape.value,
             line.key.candidate,
             _STRATUM_JOIN.join(stratum.stratum),
             str(stratum.pairs),
@@ -992,10 +1040,6 @@ def _strata_rows(lines: Iterable[ReportLine | ArchitectLine]) -> list[tuple[str,
         for line in lines
         for stratum in line.strata
     ]
-
-
-def _all_settled_section(lines: Sequence[ReportLine]) -> str:
-    return '\n'.join((_ALL_SETTLED_TITLE, _aligned([_ALL_SETTLED_COLUMNS, *map(_all_settled_cells, lines)])))
 
 
 def _all_settled_cells(line: ReportLine) -> tuple[str, ...]:
@@ -1134,26 +1178,3 @@ def _aligned(rows: Sequence[Sequence[str]]) -> str:
         ).rstrip()
         for row in rows
     )
-
-
-def _unreadable_landed_trailer(report: ShadowReport) -> list[str]:
-    return [
-        f'landed_tests_unreadable: cell {gap.cell_id} task {gap.task_id} ({gap.candidate}) {gap.path}: {gap.detail}'
-        for line in report.lines
-        for gap in line.landed_tests_unreadable
-    ]
-
-
-def _missing_trailer(report: ShadowReport) -> list[str]:
-    trailer = [
-        f'result_missing: cell {gap.cell_id} task {gap.task_id} ({line.key.candidate}) '
-        f'{_NO_FIGURE if gap.result_path is None else gap.result_path}: {gap.detail}'
-        for line in (*report.lines, *report.architect_lines)
-        for gap in line.result_missing
-    ]
-    if not report.complete:
-        trailer.append(
-            f'INCOMPLETE: {len(trailer)} settled cell(s) have no readable result and are '
-            f'counted in no column; this is not a complete measurement'
-        )
-    return trailer

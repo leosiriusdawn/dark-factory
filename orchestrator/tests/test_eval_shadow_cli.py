@@ -194,7 +194,7 @@ def test_the_architect_shape_is_reported_in_its_own_section(project, tmp_path):
 
     assert result.exit_code == 0, result.output
     assert 'Error:' not in result.output
-    assert 'shape architect' in result.output
+    assert 'shapes architect' in result.output
 
 
 def test_a_corrupt_row_escapes_rather_than_reading_as_a_usage_error(project, tmp_path):

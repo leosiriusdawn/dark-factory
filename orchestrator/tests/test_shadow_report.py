@@ -28,6 +28,7 @@ from _shadow_report_seed import (
     LOST_TO_RESTARTS,
     OPENED_AT,
     OTHER_CANDIDATE,
+    PAIRED_TITLE,
     PROJECT_ID,
     STRATA_COLUMNS,
     STRATA_TITLE,
@@ -1047,7 +1048,7 @@ class TestAllSettled:
         assert table_header(text) == CONTRACTED_COLUMNS
         lines = text.splitlines()
         title = lines.index(ALL_SETTLED_TITLE)
-        assert title > lines.index(_paired_header_line(lines))
+        assert title > lines.index(PAIRED_TITLE)
         assert tuple(lines[title + 1].split()) == ALL_SETTLED_COLUMNS
         rows = all_settled_rows(text)
         assert [row['candidate'] for row in rows] == [line.key.candidate for line in report.lines]
@@ -1070,11 +1071,6 @@ class TestAllSettled:
         everything = _line(await _consequence_report(project), CANDIDATE).all_settled
 
         assert (everything.settled, everything.unreviewed, everything.usable) == (3, 0, 2)
-
-
-def _paired_header_line(lines: list[str]) -> str:
-    [header] = [line for line in lines if line.startswith('shape ')]
-    return header
 
 
 # ---------------------------------------------------------------------------

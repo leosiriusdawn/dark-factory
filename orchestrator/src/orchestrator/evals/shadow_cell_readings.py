@@ -268,6 +268,10 @@ class CellWindow:
             return False
         return self.running_before is None or moment < self.running_before
 
+    def describe(self) -> str:
+        """The window in words, each bound that is set by its key, as every shadow view prints it."""
+        return ', '.join(f'{key} {value}' for key, value in self.to_dict().items() if value is not None)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             'running_from': None if self.running_from is None else self.running_from.isoformat(),
@@ -293,6 +297,40 @@ class ShapeCells:
     parents: tuple[ShadowCell, ...]
     parent_kinds: Mapping[str, str | MissingResult]
     judgements: StoredJudgements
+
+    def only(self, candidate: str | None) -> ShapeCells:
+        """These readings restricted to *candidate*'s cells, parents and judgements; all of them for None.
+
+        Pure: what ``read_shape_cells`` would have read for *candidate* alone,
+        so one read can serve both a candidate's lines and the comparisons
+        that need every arm.
+        """
+        if candidate is None:
+            return self
+        cells = tuple(cell for cell in self.cells if cell.candidate == candidate)
+        parents = tuple(cell for cell in self.parents if cell.candidate == candidate)
+        cell_ids = {cell.cell_id for cell in cells}
+        parent_ids = {cell.cell_id for cell in parents}
+        return ShapeCells(
+            shape=self.shape,
+            cells=cells,
+            readings=MappingProxyType({
+                cell_id: reading for cell_id, reading in self.readings.items() if cell_id in cell_ids
+            }),
+            parents=parents,
+            parent_kinds=MappingProxyType({
+                cell_id: kind for cell_id, kind in self.parent_kinds.items() if cell_id in parent_ids
+            }),
+            judgements=StoredJudgements(
+                records=tuple(
+                    record for record in self.judgements.records
+                    if record.candidate_cell_id in cell_ids
+                ),
+                unreadable=tuple(
+                    arm for arm in self.judgements.unreadable if arm.cell_id in cell_ids
+                ),
+            ),
+        )
 
 
 def read_shape_cells(
