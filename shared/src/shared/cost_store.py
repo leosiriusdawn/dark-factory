@@ -158,16 +158,24 @@ def _checked_cap_reason(*, capped: bool, capped_reason: str | None) -> CapReason
 def _checked_attempt(*, invocation_id: str | None, attempt: int, returned: bool) -> None:
     """Refuse attempt fields that contradict each other.
 
-    ``attempt`` is an int >= 1 and ``invocation_id`` is None or non-empty.  A
-    None id means an unlinked single-shot call, so it implies ``attempt == 1``
-    and ``returned``: a discarded or later attempt only exists inside an
-    identified call.  A row that breaks this raises ValueError naming the
-    values, instead of persisting.
+    ``attempt`` is an int >= 1, ``returned`` is a bool and ``invocation_id``
+    is None or non-empty.  ``returned`` must be a real bool because every
+    reader keeps ``returned = 1``: a truthy 2 would pass as returned here and
+    be stored as a row no reader counts.  A None id means an unlinked
+    single-shot call, so it implies ``attempt == 1`` and ``returned``: a
+    discarded or later attempt only exists inside an identified call.  A row
+    that breaks this raises ValueError naming the values, instead of
+    persisting.
     """
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
         raise ValueError(
             f'invocations row would carry an invalid attempt: attempt={attempt!r}; '
             'attempt must be an int >= 1'
+        )
+    if not isinstance(returned, bool):
+        raise ValueError(
+            f'invocations row would carry an invalid flag: returned={returned!r}; '
+            'returned must be a bool'
         )
     if invocation_id is not None and not (isinstance(invocation_id, str) and invocation_id):
         raise ValueError(

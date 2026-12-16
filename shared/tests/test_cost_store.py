@@ -1346,6 +1346,15 @@ def _invocation_columns(path: Path) -> list[str]:
         conn.close()
 
 
+def _invocation_rows(path: Path, sql: str) -> list[tuple[Any, ...]]:
+    """Run *sql* on its own sqlite3 connection to the file, not the store's."""
+    conn = sqlite3.connect(str(path))
+    try:
+        return conn.execute(sql).fetchall()
+    finally:
+        conn.close()
+
+
 def _invocation_column_specs(path: Path) -> dict[str, tuple[int, str | None]]:
     """``{column: (notnull, dflt_value)}`` from ``PRAGMA table_info(invocations)``.
 
@@ -1870,12 +1879,12 @@ class TestInvocationsAttemptMigration:
         _pre_attempt_cost_db(db)
         assert not set(_ATTEMPT_COLUMNS) & set(_invocation_columns(db))
 
-        async with CostStore(db) as store, _conn(store).execute(
-            'SELECT run_id, invocation_id, attempt, returned FROM invocations'
-        ) as cur:
-            rows = await cur.fetchall()
+        async with CostStore(db):
+            pass
 
-        assert list(rows) == [('legacy-run', None, 1, 1)]
+        assert _invocation_rows(
+            db, 'SELECT run_id, invocation_id, attempt, returned FROM invocations'
+        ) == [('legacy-run', None, 1, 1)]
 
     async def test_migrated_columns_match_a_fresh_db(self, tmp_path: Path):
         fresh = tmp_path / 'fresh.db'
@@ -1905,13 +1914,14 @@ class TestInvocationsAttemptMigration:
 class TestSaveInvocationAttempt:
     """``save_invocation`` records which attempt of which call a row is, and whether it returned."""
 
-    async def _saved(self, tmp_path: Path, **overrides: Any) -> aiosqlite.Row | None:
-        async with CostStore(tmp_path / 'costs.db') as store:
+    async def _saved(self, tmp_path: Path, **overrides: Any) -> tuple[Any, ...]:
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
             await store.save_invocation(**_invocation_kwargs(**overrides))
-            async with _conn(store).execute(
-                'SELECT invocation_id, attempt, returned, typeof(returned) FROM invocations'
-            ) as cur:
-                return await cur.fetchone()
+        [row] = _invocation_rows(
+            db, 'SELECT invocation_id, attempt, returned, typeof(returned) FROM invocations'
+        )
+        return row
 
     async def test_recorded_values_round_trip(self, tmp_path: Path):
         row = await self._saved(tmp_path, invocation_id='inv-1', attempt=2, returned=False)
@@ -1931,21 +1941,26 @@ class TestSaveInvocationAttempt:
             ({'invocation_id': ''}, "invocation_id=''"),
             ({'invocation_id': None, 'attempt': 2}, 'attempt=2'),
             ({'invocation_id': None, 'returned': False}, 'returned=False'),
+            # Every reader keeps ``returned = 1``: a truthy 2 would pass as
+            # returned here yet be excluded there, so only a bool is stored.
+            ({'invocation_id': 'inv-1', 'returned': 2}, 'returned=2'),
+            ({'invocation_id': 'inv-1', 'returned': 1}, 'returned=1'),
+            ({'invocation_id': 'inv-1', 'returned': None}, 'returned=None'),
         ],
         ids=['attempt_zero', 'attempt_bool', 'empty_id', 'later_attempt_without_id',
-             'discarded_without_id'],
+             'discarded_without_id', 'returned_int_two', 'returned_int_one',
+             'returned_none'],
     )
     async def test_contradicting_fields_are_rejected_and_write_nothing(
         self, tmp_path: Path, fields: dict[str, Any], named: str,
     ):
-        async with CostStore(tmp_path / 'costs.db') as store:
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
             with pytest.raises(ValueError) as excinfo:
                 await store.save_invocation(**_invocation_kwargs(**fields))
-            async with _conn(store).execute('SELECT COUNT(*) FROM invocations') as cur:
-                row = await cur.fetchone()
 
         assert named in str(excinfo.value)
-        assert row == (0,)
+        assert _invocation_rows(db, 'SELECT COUNT(*) FROM invocations') == [(0,)]
 
 
 class TestSaveInvocationBillingMode:
@@ -2116,17 +2131,17 @@ class TestAttemptRowsAreSummedButCountedOnce:
         assert task_cost == pytest.approx(2.0)
 
     async def test_the_returned_attempt_predicate_counts_one_invocation(self, tmp_path: Path):
-        async with CostStore(tmp_path / 'costs.db') as store:
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
             await self._seed_three_attempts(store)
-            conn = _conn(store)
+        async with aiosqlite.connect(db) as conn:
             returned = await returned_attempt_sql(conn)
-            async with conn.execute(
+            rows = await conn.execute_fetchall(
                 f'SELECT COUNT(*), SUM(cost_usd) FROM invocations WHERE {returned}'
-            ) as cur:
-                row = await cur.fetchone()
+            )
 
         assert returned == 'returned = 1'
-        assert row == (1, 1.25)
+        assert [tuple(row) for row in rows] == [(1, 1.25)]
 
 
 async def _drain_worker_queue(store: CostStore) -> None:
