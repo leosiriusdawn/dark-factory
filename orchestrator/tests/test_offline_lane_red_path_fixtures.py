@@ -75,6 +75,17 @@ async def test_a_save_attempted_under_the_stall_is_in_flight_until_the_stall_end
 
 
 @pytest.mark.asyncio
+async def test_a_save_on_the_loop_thread_under_the_stall_fails_at_once_instead_of_freezing_the_loop(tmp_path):
+    store = EpisodeStore(tmp_path, clock=Clock())
+
+    with stall_episode_saves() as attempted, pytest.raises(AssertionError, match='on the loop thread'):
+        store.save(CommandRecord.empty(LANE_COMMAND.name))
+
+    assert not attempted.is_set()
+    assert store.commands() == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.medium
 @pytest.mark.usefixtures('code_default_config')
 @pytest.mark.timeout(lane_test_timeout(drives=2))

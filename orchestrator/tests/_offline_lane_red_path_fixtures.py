@@ -757,13 +757,19 @@ def stall_episode_saves() -> Iterator[asyncio.Event]:
 
     Enter it on the loop's thread.  The yielded event is set, through the loop, when a save
     is attempted.  A drive held until then stops the worker with that save still in flight,
-    as a restart would.
+    as a restart would.  A save made on the loop's own thread would freeze the loop, so it
+    raises ``AssertionError`` at once instead.
     """
     attempted = asyncio.Event()
     loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
     released = threading.Event()
 
     def stalled_save(store: EpisodeStore, record: CommandRecord) -> None:
+        if threading.get_ident() == loop_thread:
+            raise AssertionError(
+                'stall_episode_saves: a save on the loop thread would deadlock the loop; saves must run off-loop',
+            )
         loop.call_soon_threadsafe(attempted.set)
         released.wait()
         raise OSError(f'the test refuses to save the episodes of {record.command}')
