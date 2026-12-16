@@ -2,7 +2,8 @@
 
 Driven end to end: a real git repo, a real yaml config, aged dirs and dead pgid
 records on disk, and the real scripts/verify_host_hygiene.py run by the command.
-Nothing is patched.
+Nothing is patched. The repo is built at ``tmp_path``, the project root the
+autouse conftest.py::_isolate_orch_config pins, so the yaml agrees with it.
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ RECLAIMED_PREFIX = 'merge-worktree\treclaimed\tstale\t'
 
 
 def _repo(tmp_path: Path) -> Path:
-    return build_repo(tmp_path / 'repo', RepoSeed(files=(('README.md', 'seed\n'),), message='seed'))
+    return build_repo(tmp_path, RepoSeed(files=(('README.md', 'seed\n'),), message='seed'))
 
 
 def _config(tmp_path: Path, repo: Path, **extra: object) -> Path:

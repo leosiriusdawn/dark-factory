@@ -487,6 +487,19 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "reap-verify-worktrees": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the project whose worktree dir is swept."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "run": {
     "options": [
       [
