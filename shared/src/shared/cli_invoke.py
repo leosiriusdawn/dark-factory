@@ -3759,14 +3759,6 @@ async def run_cli_subprocess(
             # point would lose.  These six are side-effect-free READS, so that
             # argument does not transfer.
             #
-            # HOW TO SPELL IT.  Bare positional reference —
-            # `asyncio.to_thread(count_transcript_turns, config_dir, session_id)`.
-            # Do NOT hoist a functools.partial or a module-scope alias: that
-            # binds the real function at import time and silently defeats every
-            # `patch('shared.cli_invoke.count_transcript_turns', ...)` in the
-            # suites, which would then read real (empty) tmp_path dirs and pass
-            # vacuously instead of failing loudly.
-            #
             # EXECUTOR DEPENDENCY.  to_thread dispatches to the loop's DEFAULT
             # executor — one process-wide ThreadPoolExecutor
             # (max_workers = min(32, cpu_count + 4)) shared with every other
