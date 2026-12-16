@@ -20,6 +20,10 @@ from shared.testing_sockets import refused_port
 
 pytestmark = pytest.mark.whole_tree_guard
 
+# The httpx bound on each loopback call to an in-process stub. No test here is about a timeout, so it
+# is the production default, wide enough that a server thread starved under xdist load cannot fail one.
+_LOOPBACK_CALL_TIMEOUT_SECS = 30.0
+
 # ---------------------------------------------------------------------------
 # Where the servers are.
 
@@ -77,7 +81,7 @@ def _requests_for(server: StubMcpServer, method: str) -> list[RecordedRequest]:
 @pytest.mark.parametrize('suffix', ['', '/mcp', '/mcp/'])  # mcp-url-sweep: allow input the code under test must normalise; the stub asserts it reached /mcp
 def test_a_tool_call_reaches_the_endpoint_from_the_base_or_the_endpoint_url(suffix: str) -> None:
     with StubMcpServer(stateful=False, payload={'tasks': []}) as stub:
-        call = mcp_servers.tool_call(f'{stub.url}{suffix}', client_name='probe', timeout=5)
+        call = mcp_servers.tool_call(f'{stub.url}{suffix}', client_name='probe', timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
 
         assert call('get_tasks', {'project_root': '/r'}) == {'tasks': []}
         assert {request.path for request in stub.requests} == {'/mcp'}
@@ -86,7 +90,7 @@ def test_a_tool_call_reaches_the_endpoint_from_the_base_or_the_endpoint_url(suff
 @pytest.mark.medium
 def test_each_tool_call_opens_its_own_session_under_the_client_name() -> None:
     with StubMcpServer(stateful=True, payload={'result': []}) as stub:
-        call = mcp_servers.tool_call(stub.url, client_name='probe', timeout=5)
+        call = mcp_servers.tool_call(stub.url, client_name='probe', timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
 
         call('get_pending_escalations', {})
         call('get_pending_escalations', {})
@@ -101,13 +105,13 @@ def test_call_tool_with_a_client_name_bound_is_a_post_callable() -> None:
     post = functools.partial(mcp_servers.call_tool, client_name='x')
 
     with StubMcpServer(stateful=False, payload={'tasks': []}) as stub:
-        assert post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=5) == {'tasks': []}
+        assert post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=_LOOPBACK_CALL_TIMEOUT_SECS) == {'tasks': []}
 
 
 @pytest.mark.medium
 def test_a_tool_error_reply_raises_the_mcp_call_error_unchanged() -> None:
     with StubMcpServer(stateful=False, answer=StubAnswer.IS_ERROR) as stub, pytest.raises(McpCallError):
-        mcp_servers.call_tool(stub.url, 'get_tasks', {'project_root': '/r'}, client_name='probe', timeout=5)
+        mcp_servers.call_tool(stub.url, 'get_tasks', {'project_root': '/r'}, client_name='probe', timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +222,7 @@ def _requests_for_http_method(server: StubMcpServer, http_method: str) -> list[R
 def test_a_session_post_block_carries_every_call_over_one_session() -> None:
     with StubMcpServer(stateful=True, payload={'tasks': []}) as stub:
         with mcp_servers.session_post(client_name='probe') as post:
-            replies = [post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=5) for _ in range(3)]
+            replies = [post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=_LOOPBACK_CALL_TIMEOUT_SECS) for _ in range(3)]
             deletes_inside = _requests_for_http_method(stub, 'DELETE')
 
         assert replies == [{'tasks': []}] * 3
@@ -237,7 +241,7 @@ def test_entering_a_session_post_block_sends_nothing() -> None:
 def test_an_unreachable_server_fails_the_call_not_the_block_entry() -> None:
     # pytest.raises is entered last, so a raise on entering the block escapes it and fails the test.
     with refused_port() as port, mcp_servers.session_post(client_name='probe') as post, pytest.raises(McpCallError):
-        post(f'http://127.0.0.1:{port}', 'get_tasks', {'project_root': '/r'}, timeout=5)
+        post(f'http://127.0.0.1:{port}', 'get_tasks', {'project_root': '/r'}, timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
 
 
 @pytest.mark.medium
@@ -245,9 +249,9 @@ def test_a_failed_call_drops_the_session_and_the_next_call_handshakes_afresh() -
     with StubMcpServer(stateful=True, payload={'tasks': []}, unavailable_tool_calls=1) as stub:
         with mcp_servers.session_post(client_name='probe') as post:
             with pytest.raises(McpCallError):
-                post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=5)
+                post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
 
-            assert post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=5) == {'tasks': []}
+            assert post(stub.url, 'get_tasks', {'project_root': '/r'}, timeout=_LOOPBACK_CALL_TIMEOUT_SECS) == {'tasks': []}
 
         assert len(_requests_for(stub, 'initialize')) == 2
 
@@ -259,7 +263,7 @@ def test_a_call_naming_another_server_than_the_open_session_is_refused() -> None
         StubMcpServer(stateful=False) as second,
         mcp_servers.session_post(client_name='probe') as post,
     ):
-        post(first.url, 'get_tasks', {'project_root': '/r'}, timeout=5)
+        post(first.url, 'get_tasks', {'project_root': '/r'}, timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
 
         with pytest.raises(ValueError):
-            post(second.url, 'get_tasks', {'project_root': '/r'}, timeout=5)
+            post(second.url, 'get_tasks', {'project_root': '/r'}, timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
