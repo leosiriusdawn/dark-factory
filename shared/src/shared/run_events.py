@@ -815,7 +815,8 @@ class EventType(StrEnum):
     age_anchor_reset = 'age_anchor_reset'
     # Producer of both: scheduler.py::Scheduler._complete_parks (semantics there).
     # Every emitted reservation_* event carries data.source in {pin, fairness}
-    # (task 6040): an operator pin's reservation, or the automatic machinery's.
+    # (task 6040): an operator pin's reservation, or a tier-ranked park such as
+    # reserve_now's (no skip count installs one since task 12326).
     # Pin-sourced installed / shadowed / install_blocked carry pin_order in
     # place of the tier fields (priority, preempted_by_priority): a pin rank
     # lies above every tier, so no tier describes it.

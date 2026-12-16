@@ -51,13 +51,16 @@ async def test_an_owner_that_leaves_pending_loses_its_parks_and_its_skip_count(s
     w = park_world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('H', ['m.py'])
     w.scheduler.lock_table.install_parks('L', ['m.py'], 'low')
+    w.overrides.set_override(w.root, 'X', reserve_now=True)
     holder = make_task('H', 'low', ['m.py'], status='in-progress')
     shadowed = make_withheld_task('L', 'low', ['m.py'])
     w.scheduler.get_tasks = AsyncMock(
         return_value=[make_task('X', 'high', ['m.py']), shadowed, holder]
     )
     assert await w.scheduler.acquire_next() is None
-    assert _stack_owners(w.scheduler, 'm.py') == ['L', 'X'], 'premise: X parks m above L'
+    assert _stack_owners(w.scheduler, 'm.py') == ['L', 'X'], (
+        'premise: reserve_now parks X on m above L'
+    )
     assert 'X' in w.scheduler.get_state_snapshot().skip_counts, 'premise: X was skipped'
     w.store.events.clear()
 

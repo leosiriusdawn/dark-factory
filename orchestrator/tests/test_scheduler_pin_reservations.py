@@ -7,9 +7,9 @@ Now:
 - D1  the head is the lowest-pin_order pin that is pinned, present, eligible,
       not landed-outbox gated and not deterministic, and fails try_acquire;
 - D2  at most ``pin_reservation_max_active`` heads hold one at a time;
-- D3  a pin reservation shadows any fairness park, critical included, and
+- D3  a pin reservation shadows any tier park, critical included, and
       restores it when used or released, but never preempts a held lock; the
-      owner's own fairness park stays beneath it and survives its release;
+      owner's own tier park stays beneath it and survives its release;
 - D4  the head covers its CURRENT module set every tick, installed inline so
       a later pin or scored candidate cannot take a module it just freed;
 - D5  dispatch uses it, owner state or the pin phase releases it, and the
@@ -484,16 +484,17 @@ async def test_hot_reload_toggles_the_kill_switch(schedulers: Schedulers, tmp_pa
     assert 'P' in w.scheduler.lock_table.snapshot_pin_reservations()
 
 
-async def _fairness_park_under_pin_reservation_world(schedulers: Schedulers, tmp_path) -> ParkWorld:
-    """P's pin reservation on w stacks above the high fairness park P earned there.
+async def _tier_park_under_pin_reservation_world(schedulers: Schedulers, tmp_path) -> ParkWorld:
+    """P's pin reservation on w stacks above P's own high tier park there.
 
-    Tick 1 runs with pin reservations off, so P's top-skip parks w at its
-    tier; tick 2 turns them on and P, the head, reserves w at its pin rank.
-    P0 (needs z, held by H0) is in the task list but not pinned.
+    P's tier park is installed directly, as reserve_now would install it; on
+    tick 1 P, the head, reserves w at its pin rank above it.  P0 (needs z,
+    held by H0) is in the task list but not pinned.
     """
-    w = park_world(schedulers, tmp_path, pinned=('P',), pin_reservations_enabled=False)
+    w = park_world(schedulers, tmp_path, pinned=('P',))
     assert w.scheduler.lock_table.try_acquire('H', ['w.py'])
     assert w.scheduler.lock_table.try_acquire('H0', ['z.py'])
+    w.scheduler.lock_table.install_parks('P', ['w.py'], 'high')
     w.scheduler.get_tasks = AsyncMock(return_value=[
         make_task('P', 'high', ['w.py']),
         make_task('P0', 'low', ['z.py']),
@@ -501,29 +502,23 @@ async def _fairness_park_under_pin_reservation_world(schedulers: Schedulers, tmp
         make_task('H0', 'low', ['z.py'], status='in-progress'),
     ])
     assert await w.scheduler.acquire_next() is None
-    assert _ranks(w.scheduler, 'w.py') == [('P', PRIORITY_RANK['high'])], (
-        'premise: P earned a fairness park on w'
-    )
-
-    _reload(w.scheduler, pin_reservations_enabled=True)
-    assert await w.scheduler.acquire_next() is None
     assert _ranks(w.scheduler, 'w.py') == [
         ('P', PRIORITY_RANK['high']),
         ('P', PinOrder(1).rank),
-    ], "premise: P's pin reservation stacks above its own fairness park"
+    ], "premise: P's pin reservation stacks above its own tier park"
     w.store.events.clear()
     return w
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reason', ['unpinned', 'pin_displaced'])
-async def test_a_released_pin_keeps_the_fairness_park_it_earned(schedulers: Schedulers, tmp_path, reason):
+async def test_a_released_pin_keeps_its_tier_park(schedulers: Schedulers, tmp_path, reason):
     """Releasing a pin reservation removes only the pin entries (task 6040).
 
-    Park GC would keep P's fairness park in either state, so the pin phase
-    must not take it with the pin reservation.
+    Park GC would keep P's tier park in either state, so the pin phase must
+    not take it with the pin reservation.
     """
-    w = await _fairness_park_under_pin_reservation_world(schedulers, tmp_path)
+    w = await _tier_park_under_pin_reservation_world(schedulers, tmp_path)
     if reason == 'unpinned':
         assert w.overrides.clear_override(w.root, 'P', field='pinned')
     else:
@@ -536,9 +531,9 @@ async def test_a_released_pin_keeps_the_fairness_park_it_earned(schedulers: Sche
     ]
     assert event_data_for(w.store, 'reservation_restored', 'P') == [
         {'restored_owner': 'P', 'modules': ['w.py'], 'source': 'fairness'},
-    ], "the release must report P's fairness park as the active top again"
+    ], "the release must report P's tier park as the active top again"
     assert _ranks(w.scheduler, 'w.py') == [('P', PRIORITY_RANK['high'])], (
-        "P's fairness park on w must survive the release"
+        "P's tier park on w must survive the release"
     )
     assert 'P' not in w.scheduler.lock_table.snapshot_pin_reservations()
 
@@ -552,7 +547,7 @@ async def test_a_head_that_turns_blocked_or_deferred_loses_its_reservation_and_e
     """A pin head that leaves pending drops its whole footprint (esc-6040-7 D1).
 
     Park GC expires P1's pin reservation with an owner-state reason, so the pin
-    phase has nothing to release and completes no fairness park for it.  G is
+    phase has nothing to release and P1 is left with no park at all.  G is
     a free candidate on the second tick, because a tick with no candidates ends
     before the pin phase.
     """
