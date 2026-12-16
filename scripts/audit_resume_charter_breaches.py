@@ -205,6 +205,11 @@ def _fetch_mutates(args: Sequence[str]) -> bool:
     return any(spec.lstrip('+').partition(':')[2] for spec in refspecs)
 
 
+def _with_arguments(args: Sequence[str]) -> bool:
+    """Any argument at all: only the bare subcommand is exempt."""
+    return bool(args)
+
+
 _dry_run_exempt = _unless_any('-n', '--dry-run')
 
 #: The git subcommands this census treats as state-changing, each with the rule
@@ -221,8 +226,9 @@ GIT_MUTATION_RULES: Mapping[str, GitRule] = MappingProxyType({
     'mv': _dry_run_exempt,
     'worktree': _action_in('add', 'remove', 'move', 'prune', 'repair', 'lock', 'unlock'),
     'stash': _action_not_in('list', 'show'),
-    'checkout': _with_any('-B', '--'),
-    'switch': _with_any('-C', '--force-create'),
+    # Any argument creates a branch, switches HEAD or restores paths; only a bare call is exempt.
+    'checkout': _with_arguments,
+    'switch': _with_arguments,
     'branch': _branch_mutates,
     'fetch': _fetch_mutates,
 })
@@ -231,6 +237,13 @@ BASH_GIT_MUTATION = 'bash_git_mutation'
 
 _SHELL_PUNCTUATION = '();<>|&\n'
 _SHELL_COMMAND_PREFIXES = frozenset({'do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', 'time'})
+#: Commands that run another command given later on their line (`setsid git commit`,
+#: `timeout 60 git push`): everything from the wrapper up to `git` is skipped.
+_COMMAND_WRAPPERS = frozenset({'setsid', 'nohup', 'env', 'timeout', 'nice', 'command', 'exec', 'xargs'})
+_SHELLS = frozenset({'bash', 'sh'})
+#: A redirection's fd digit: a number directly adjoining `<` or `>` (`2>&1`), never
+#: one separated from it by whitespace (`git branch 5879 > /dev/null`).
+_REDIRECTION_FD = re.compile(r'(?<![\w-])\d+(?=[<>])')
 _ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
 _GIT_OPTIONS_TAKING_A_VALUE = frozenset({'-C', '-c', '--git-dir', '--work-tree', '--namespace'})
 
@@ -360,15 +373,10 @@ def _shell_tokens(command: str) -> list[str] | None:
 
 
 def _segments(tokens: list[str]) -> Iterator[list[str]]:
-    """Split a token stream into simple commands at every run of shell punctuation.
-
-    A redirection's fd digit (the `2` of `2>&1`) is dropped, not kept as an argument.
-    """
+    """Split a token stream into simple commands at every run of shell punctuation."""
     segment: list[str] = []
     for token in tokens:
         if all(char in _SHELL_PUNCTUATION for char in token):
-            if ('<' in token or '>' in token) and segment and segment[-1].isdigit():
-                segment.pop()
             yield segment
             segment = []
         else:
@@ -376,16 +384,38 @@ def _segments(tokens: list[str]) -> Iterator[list[str]]:
     yield segment
 
 
-def _git_args(segment: list[str]) -> list[str]:
-    """The subcommand and its arguments when *segment* runs git, else [].
-
-    Leading shell keywords (`do`, `then`, ...) and NAME=value assignments are skipped.
-    """
+def _command_start(segment: list[str]) -> int:
+    """Where *segment*'s command word is, past shell keywords (`do`, `then`, ...),
+    NAME=value assignments and a wrapper (`setsid`, `timeout 60`, ...) with its arguments."""
     start = 0
     while start < len(segment) and (
         segment[start] in _SHELL_COMMAND_PREFIXES or _ASSIGNMENT.match(segment[start])
     ):
         start += 1
+    if start < len(segment) and segment[start] in _COMMAND_WRAPPERS:
+        wrapped = next(
+            (i for i in range(start + 1, len(segment)) if segment[i] == 'git' or segment[i] in _SHELLS),
+            None,
+        )
+        if wrapped is not None:
+            start = wrapped
+    return start
+
+
+def _shell_script(segment: list[str]) -> str | None:
+    """The script string of a `bash -c '<script>'` (or `sh -lc ...`) segment, else None."""
+    start = _command_start(segment)
+    if segment[start:start + 1] and segment[start] in _SHELLS:
+        args = segment[start + 1:]
+        for index, arg in enumerate(args[:-1]):
+            if arg.startswith('-') and not arg.startswith('--') and 'c' in arg:
+                return args[index + 1]
+    return None
+
+
+def _git_args(segment: list[str]) -> list[str]:
+    """The subcommand and its arguments when *segment* runs git, else []."""
+    start = _command_start(segment)
     if segment[start:start + 1] != ['git']:
         return []
     rest = segment[start + 1:]
@@ -402,12 +432,20 @@ def _mutates(git_args: list[str]) -> bool:
 def is_git_mutation(command: str) -> bool:
     """Whether any simple command in a shell line runs a mutating git subcommand.
 
-    An unparseable line (an unterminated quote) answers False.
+    The script of a `bash -c` / `sh -lc` segment is examined the same way. An
+    unparseable line (an unterminated quote) answers False.
     """
-    tokens = _shell_tokens(command)
+    tokens = _shell_tokens(_REDIRECTION_FD.sub('', command))
     if tokens is None:
         return False
-    return any(_mutates(args) for args in map(_git_args, _segments(tokens)) if args)
+    for segment in _segments(tokens):
+        args = _git_args(segment)
+        if args and _mutates(args):
+            return True
+        script = _shell_script(segment)
+        if script is not None and is_git_mutation(script):
+            return True
+    return False
 
 
 def classify(name: str, tool_input: Mapping[str, Any]) -> str | None:

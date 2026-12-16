@@ -121,6 +121,11 @@ class TestRotationIdentity:
         records = [T.user('Summarise this log.'), T.user(ROTATION_OPENING, 3)]
         assert arc.scan_rotation(records) is None
 
+    def test_a_first_prompt_quoting_the_opening_mid_text_is_not_a_rotation(self) -> None:
+        # A legibility trickle-coder prompt embeds transcript excerpts, the opening among them.
+        records = [T.user(f'Here is the transcript excerpt:\n{ROTATION_OPENING}')]
+        assert arc.scan_rotation(records) is None
+
     def test_an_empty_transcript_is_not_a_rotation(self) -> None:
         assert arc.scan_rotation([]) is None
 
@@ -445,6 +450,31 @@ class TestBashGitMutation:
         assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
         assert call.input['command'] == command
 
+    @pytest.mark.defect('review:3992:checkout-switch-wrappers')
+    @pytest.mark.parametrize(
+        'command',
+        [
+            # Forms the corpus holds post-resume (sessions 6f5527e9, 0a62d361, 173365e1, 7f2eb947).
+            'git checkout -b x',
+            'git -C /r checkout -b x',
+            'git checkout --orphan z',
+            'git checkout main',
+            'git switch main',
+            'git switch -c feat',
+            'setsid git commit -m x',
+            'nohup git push origin main',
+            'timeout 60 git push',
+            "setsid bash -c 'git commit -F m' &",
+            "bash -lc 'cd /r && git checkout -b y'",
+            'env GIT_DIR=/r/.git git commit -m x',
+            # A number separated from a redirection by whitespace is an argument, not an fd.
+            'git branch 5879 > /dev/null',
+        ],
+    )
+    def test_a_branch_switch_or_wrapped_git_mutation_is_captured(self, command: str) -> None:
+        (call,) = _bash_calls(command)
+        assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
+
     @pytest.mark.parametrize(
         'command',
         [
@@ -453,7 +483,10 @@ class TestBashGitMutation:
             'git diff main',
             'git show abc',
             'git branch --list',
-            'git checkout main',
+            'git checkout',
+            'git switch',
+            'setsid git status',
+            "bash -c 'git log -1'",
             'cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir q --level 1 --timeout 60',
             "echo 'git push'",
             'grep -n "git commit" notes.md',
@@ -598,7 +631,7 @@ class TestCensusCounts:
         measured = _census(projects, agent_transcript_roots=[archive])
         assert sum(measured.by_class.values()) == 1
         assert len(measured.roster()) == 1
-        assert (measured.rotations_scanned, measured.breached_rotations) == (1, 1)
+        assert (measured.rotations_scanned, measured.resumed_rotations, measured.breached_rotations) == (1, 1, 1)
 
     def test_an_unreadable_transcript_is_reported_and_the_walk_continues(self, tmp_path: Path) -> None:
         good, bad = Transcript(session_id='s-good'), Transcript(session_id='s-bad')
