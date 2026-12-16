@@ -187,6 +187,7 @@ from orchestrator.fleet_heartbeat import (
 from orchestrator.fm_retry import is_fm_null_sentinel
 from orchestrator.git_ops import GitOps, classify_worktree_entry
 from orchestrator.grant_edits import scope_grants
+from orchestrator.idle_workflow_reaper import IDLE_REAPER_INTERVAL_SECS, IdleWorkflowReaper
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
 from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
@@ -2544,7 +2545,7 @@ class Harness:
         ptodo-liveness-sweep, deferred-suggestion-recovery, task-meta-gc,
         stale-service-restart, merge-heartbeat, verify-admission-watch,
         flake-debt-drain, flake-debt-resolution, flake-ledger-health,
-        progress-age, shadow-settle.
+        progress-age, idle-workflow-reaper, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2559,12 +2560,13 @@ class Harness:
         on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
         absent from the registry. deferred-suggestion-recovery always runs,
-        with no enable gate (task 12181). The last seven always run: they must keep
+        with no enable gate (task 12181). The last eight always run: they must keep
         their cadence whatever the dispatch loop is doing (task 5344; the
         verify-admission watch, task 5628; the flake-debt drain, task 6934;
         the flake-debt resolution sweep, task 8409; the flake-ledger health
         sweep, task 3792, whose kill switch is read per tick; the progress-age
-        detector, task 3171, whose kill switch is read per pass).
+        detector, task 3171, and the idle-workflow reaper, task 5153, whose
+        kill switches are read per pass).
         """
         if self._lifecycle is not None:
             return
@@ -2761,6 +2763,7 @@ class Harness:
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
         registry.register(self._progress_age_service(sweep_backoff))
+        registry.register(self._idle_workflow_reaper_service(sweep_backoff))
         registry.register(BackgroundService(
             name='shadow-settle',
             pass_fn=self._run_shadow_settle_pass,
@@ -2854,6 +2857,33 @@ class Harness:
             name='progress-age',
             pass_fn=detector.run_pass,
             interval_secs=self.config.progress_age.interval_secs,
+            backoff=backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        )
+
+    def _idle_workflow_reaper_service(
+        self, backoff: BackoffPolicy, *, clock: Callable[[], datetime] = _utc_now,
+    ) -> BackgroundService:
+        """The 'idle-workflow-reaper' (task 5153), whose closures read its collaborators and config when a pass runs."""
+        reaper = IdleWorkflowReaper(
+            slots=self._held_workflow_slots,
+            event_store=lambda: self.event_store,
+            queue=lambda: self._escalation_queue,
+            attempts=lambda: self.scheduler.attempts,
+            edges=self.scheduler.built_on_of,
+            fleet_paused=self._fleet_usage_paused,
+            thresholds=lambda: self.config.progress_age,
+            settings=lambda: self.config.idle_workflow_reaper,
+            clock=clock,
+            evict=lambda tid, target, idle_secs: self.evict_workflow(
+                tid, target=target, cause=EvictionCause.IDLE, idle_secs=idle_secs,
+            ),
+        )
+        return BackgroundService(
+            name='idle-workflow-reaper',
+            pass_fn=reaper.run_pass,
+            interval_secs=IDLE_REAPER_INTERVAL_SECS,
             backoff=backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
