@@ -1011,10 +1011,6 @@ def _alerting(scene: SettleScene, monkeypatch: pytest.MonkeyPatch, *, alert_secs
     monkeypatch.setattr(scene.config.early_start, 'merge_entry_alert_secs', alert_secs)
 
 
-#: A second run() of one settle (the workflow's way back) inherited the first run's filed-alarm flags.
-_SECOND_RUN_DEFECT = 'followup:12590:9ed02edd1e879350'
-
-
 class TestTheWaitAlarm:
     async def test_a_long_wait_files_one_non_gating_escalation_that_closes_when_the_wait_ends(
         self, schedulers, tmp_path, monkeypatch,
@@ -1065,7 +1061,7 @@ class TestTheWaitAlarm:
         assert _alarms(scene) == []
         assert [esc.status for esc in _alarms(scene, status=None)] == ['resolved']
 
-    @pytest.mark.defect(_SECOND_RUN_DEFECT)
+    @pytest.mark.defect('followup:12590:9ed02edd1e879350')
     async def test_a_second_run_after_the_way_back_files_its_own_wait_alarm(self, schedulers, tmp_path, monkeypatch):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         _alerting(scene, monkeypatch)
@@ -1228,9 +1224,6 @@ class TestCloseSettleAlarms:
         assert close_settle_alarms(None) == []
 
 
-_UNREADABLE_DEFECT = 'review:12590:6d8658acdc6d'
-
-
 @dataclass
 class _ToggledLedgerRun:
     """A git runner that fails every command naming the stack-base namespace while ``down`` is set."""
@@ -1258,7 +1251,7 @@ def _unreadable_settling(scene: SettleScene, ledger_run: _ToggledLedgerRun) -> S
 class TestAnUnreadableEntry:
     """PRD 5.6 step 3, invariant 5: an entry that cannot be read is an unknown round, never a replay onto main."""
 
-    @pytest.mark.defect(_UNREADABLE_DEFECT)
+    @pytest.mark.defect('review:12590:6d8658acdc6d')
     async def test_unknown_rounds_move_nothing_alarm_once_then_the_settle_waits_and_lands(self, schedulers, tmp_path, monkeypatch):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         n_tip = await scene.tip(N)
@@ -1301,7 +1294,7 @@ class TestAnUnreadableEntry:
         assert await _own_paths_above_main(scene) == [N_FILE]
         assert _alarms(scene) == []
 
-    @pytest.mark.defect(_UNREADABLE_DEFECT)
+    @pytest.mark.defect('review:12590:6d8658acdc6d')
     async def test_a_record_forgotten_while_unreadable_is_not_stacked_and_moves_nothing(self, schedulers, tmp_path, monkeypatch):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         n_tip = await scene.tip(N)
