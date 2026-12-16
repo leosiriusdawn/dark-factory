@@ -228,6 +228,10 @@ class LaunchRig:
         assert assignment is not None and assignment.task_id == task['id'], assignment
         return await self.run_slot(assignment)
 
+    def past_the_requeue_cooldown(self) -> None:
+        """Every requeue arms ``requeue_cooldown_secs`` before its task is offered again; step the clock past it."""
+        self.clock.now += self.scheduler.config.requeue_cooldown_secs + 1.0
+
 
 async def build_launch_rig(
     schedulers: Schedulers,

@@ -254,7 +254,7 @@ class TestRow36ADependencyThatWillNeverLand:
 
         # The requeue cooldown is armed: D is not offered again until it passes.
         assert await rig.claim(task) is None
-        rig.clock.now += rig.scheduler.config.requeue_cooldown_secs + 1.0
+        rig.past_the_requeue_cooldown()
         again = await rig.claim(task)
         assert again is not None and again.task_id == 'D'
 
@@ -278,7 +278,7 @@ class TestUnknownsInARow:
                 report = (await rig.run_slot(assignment)).report
                 assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
                 reports.append(report)
-                rig.clock.now += rig.scheduler.config.requeue_cooldown_secs * 1000 + 1.0
+                rig.past_the_requeue_cooldown()
 
         assert [r.counts_against_requeue_cap for r in reports] == [False] * alert + [True]
         assert reports[-1].requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS
