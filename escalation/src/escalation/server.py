@@ -1108,6 +1108,7 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'ensure_main_fix_task',
     'escalate_blocker',
     'escalate_info',
+    'evict_workflow',
     'get_escalation',
     'get_merge_halt_status',
     'get_merge_queue',
@@ -5391,6 +5392,42 @@ def create_server(
             'slot_cleared': slot_cleared,
             'parked': parked,
         }
+
+    @mcp.tool()
+    async def evict_workflow(task_id: str, reason: str, target: str = 'pending') -> dict[str, Any]:
+        """Release-and-retry a live workflow, without a fleet restart and without a terminal status.
+
+        The restart-free way to unwedge a workflow that holds its slot and
+        module locks while making no progress. It writes *target* first
+        (``'pending'`` re-dispatches the task; ``'infra-hold'`` parks it
+        reversibly), then soft-cancels, hard-cancels and finally force-releases
+        the workflow's slot, module locks and warm lane. It refuses unless the
+        task's row is ``'in-progress'`` with a live workflow. *reason* is
+        required and recorded on the ``workflow_evicted`` event.
+
+        Contrast ``release_workflow``, which only soft-cancels and parks the
+        task ``'blocked'`` for a human takeover.
+
+        This path applies none of the idle-workflow reaper's exemptions: it
+        will evict a task whose attempt is sealed, for example one with a live
+        merge request, and that merge can still land after the row reads
+        ``'pending'``. Before evicting a task in the merge phase, check
+        ``get_merge_queue`` and ``get_task_runtime_state``.
+
+        Returns ``{task_id, evicted, target, cleared_by, modules, refusal,
+        observed_status, culprit}``; ``refusal`` names why nothing was done
+        (``no_live_workflow``, ``status_not_in_progress``,
+        ``status_write_rejected``, ``invalid_target``).
+        """
+        if harness is None:
+            return {
+                'task_id': task_id, 'evicted': False,
+                'error': 'standalone mode: no orchestrator is attached to evict a workflow',
+            }
+        reason = reason.strip()
+        if not reason:
+            return {'task_id': task_id, 'evicted': False, 'error': 'reason is required'}
+        return await harness.operator_evict_workflow(task_id, target=target, reason=reason)
 
     @mcp.tool()
     async def unhalt_merge_queue(reason: str) -> dict[str, Any]:

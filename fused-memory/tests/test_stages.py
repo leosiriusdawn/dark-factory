@@ -71,6 +71,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
     DISALLOW_ESCALATION_MERGE_LANE_CONTROL,
     DISALLOW_ESCALATION_READS,
     DISALLOW_ESCALATION_RUNTIME_READS,
+    DISALLOW_ESCALATION_WORKFLOW_CONTROL,
     DISALLOW_ESCALATION_WRITES,
     DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES,
     DISALLOW_MEMORY_WRITES,
@@ -519,6 +520,7 @@ class TestDisallowedToolLists:
                 'DISALLOW_ESCALATION_RUNTIME_READS': DISALLOW_ESCALATION_RUNTIME_READS,
                 'DISALLOW_ESCALATION_WRITES': DISALLOW_ESCALATION_WRITES,
                 'DISALLOW_ESCALATION_MERGE_LANE_CONTROL': DISALLOW_ESCALATION_MERGE_LANE_CONTROL,
+                'DISALLOW_ESCALATION_WORKFLOW_CONTROL': DISALLOW_ESCALATION_WORKFLOW_CONTROL,
                 '_REVIEWED_STAGE_SAFE': _REVIEWED_STAGE_SAFE,
             },
             remedy=(
@@ -660,6 +662,20 @@ class TestDisallowedToolLists:
         ):
             hook = set(build_stage(cls, deps, stage_id=stage_id).get_disallowed_tools())
             assert set(DISALLOW_ESCALATION_MERGE_LANE_CONTROL).issubset(hook)
+
+    def test_evict_workflow_is_denied_in_every_stage(self):
+        """Operator workflow eviction (task 5153): no reconciliation stage may evict a live in-progress task."""
+        deps = _mock_stage_deps()
+        assert DISALLOW_ESCALATION_WORKFLOW_CONTROL == ['mcp__escalation__evict_workflow']
+        for stage_list in (STAGE1_DISALLOWED, STAGE2_DISALLOWED, STAGE3_DISALLOWED):
+            assert set(DISALLOW_ESCALATION_WORKFLOW_CONTROL).issubset(set(stage_list))
+        for cls, stage_id in (
+            (MemoryConsolidator, StageId.memory_consolidator),
+            (TaskKnowledgeSync, StageId.task_knowledge_sync),
+            (IntegrityCheck, StageId.integrity_check),
+        ):
+            hook = set(build_stage(cls, deps, stage_id=stage_id).get_disallowed_tools())
+            assert set(DISALLOW_ESCALATION_WORKFLOW_CONTROL).issubset(hook)
 
     def test_escalate_blocker_stays_allowed_in_stage2_only(self):
         """Stage 2 keeps both filing tools for FIX D; Stages 1 and 3 deny escalate_blocker."""

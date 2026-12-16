@@ -1827,7 +1827,9 @@ would leave the task stranded until a human resolved the alarm. The role is in
 L2 over the record stays under the sentinel too. The first line of `detail` is
 the slot's `Culprit:` line, the same shape as a `workflow_slot_wedged` L1. The
 detector only escalates: it never cancels, re-pends or pins the task, which may
-hold uncommitted work. It resolves its own record when the task writes an event
+hold uncommitted work. A separate service acts on the same measurement once the
+silence runs on past a further grace: see §"Reclaiming an idle workflow"
+below. It resolves its own record when the task writes an event
 or leaves its slot, then discharges any L2 that wraps only settled progress-age
 records, so a shared fleet-cluster L2 closes when its last member task recovers
 (the rule is in `orchestrator/src/orchestrator/sentinel_alarm_wrappers.py`).
@@ -1849,6 +1851,76 @@ Together with the three thresholds it is green-tier: reload it with
 `mcp__escalation__reload_config` and no restart. `progress_age.interval_secs`
 (default 900) is read once, when the service is registered, so changing it
 needs a restart.
+
+### Reclaiming an idle workflow (`idle-workflow-reaper`, `evict_workflow`, task 5153)
+
+A workflow that stays registered and `in-progress` while it records nothing
+holds its slot and module locks until a restart: no older reaper sees it. The
+`idle-workflow-reaper` background service (every 15 minutes, registered right
+after `progress-age`) reclaims it. It reads the same progress age as the
+detector above, and evicts a slot once that age passes the slot's phase
+threshold plus `idle_workflow_reaper.evict_grace_secs` (default 6h). With the
+default thresholds that is 12h in `escalated`, 18h in agent phases and 78h in
+`verify`/`merge`/`merge-deferred`. So the `workflow_progress_stalled` alarm has
+been open for the whole grace before anything is evicted. Why it exists, and
+why it reuses that measurement: the module docstring of
+`orchestrator/src/orchestrator/idle_workflow_reaper.py`.
+
+**What an eviction does.** `orchestrator/src/orchestrator/harness.py::Harness.evict_workflow`
+acts only on a live workflow whose row reads exactly `in-progress`. It writes
+the target status first (`pending` to re-dispatch, or `infra-hold` to park),
+then soft-cancels the workflow. If the slot has not ended after
+`soft_cancel_grace_secs` it hard-cancels, and if it still has not ended after
+`hard_cancel_grace_secs` it force-releases the slot, module locks and warm
+lane. It never writes a terminal status, and emits one
+`workflow_evicted` event per eviction, whose `cause` field separates reaper
+evictions (`idle_eviction`) from operator ones (`operator_eviction`).
+
+**Exemptions.** The reaper leaves a slot alone, however silent, when:
+
+- the task's current attempt is sealed (a live merge request, or a merge-entry
+  wait with every edge in order);
+- the task is in phase `merge` and waits on a live attempt it is built on, a
+  wait that time alone never ends;
+- a pending escalation of the task can only be disposed of by a human
+  (`escalation/src/escalation/pins.py::needs_human`). A steward wait alone does
+  not exempt it.
+
+It also evicts nothing while the fleet's usage pause holds, and ages restart
+from the first pass after the pause ends. Nor does it evict when runs.db is
+unreadable or the escalation queue cannot be read.
+
+**Retry once, then hold.** The first idle eviction of a task re-pends it. The
+next (after `retries_before_hold` of them, default 1) parks it on `infra-hold`
+and files one `workflow_slot_wedged` L1 on the real task id, deduped on an open
+L1 of that category. That L1 is filed as soon as the row is written, before the
+slot is cleared, so a stop mid-eviction cannot leave the row held with nothing
+to release it. An eviction that had to force-release the slot files that
+L1 too. To release a held task, resolve that L1: resolution re-pends an
+infra-held task. The count is kept in memory, so a restart starts it again.
+
+**Knobs.** `idle_workflow_reaper.enabled` (the kill switch),
+`evict_grace_secs`, `soft_cancel_grace_secs`, `hard_cancel_grace_secs` and
+`retries_before_hold` are all green-tier and read on every pass, so
+`mcp__escalation__reload_config` applies them with no restart. They have code
+defaults only.
+
+**Operator eviction.** `mcp__escalation__evict_workflow(task_id, reason,
+target='pending')` runs the same eviction now, without a fleet restart. It is
+the restart-free way to unwedge a saturated fleet, one held slot at a time.
+Pass `target='infra-hold'` to park the task instead of re-dispatching it.
+`reason` is required and lands on the event. The answer names the stage that
+cleared the slot (`cleared_by`), the released modules, and the culprit await.
+When nothing was done it names a `refusal` instead: `no_live_workflow`,
+`status_not_in_progress`, `status_write_rejected` or `invalid_target`. Unlike
+`release_workflow`, which soft-cancels and parks the task `blocked` for a
+human takeover, this re-pends or holds it. No reconciliation stage may call it.
+
+The operator path applies none of the reaper's exemptions above. It will evict
+a task whose attempt is sealed, for example one with a live merge request, and
+that merge can still land after the row reads `pending`. Before evicting a task
+in the merge phase, check `mcp__escalation__get_merge_queue` and
+`mcp__escalation__get_task_runtime_state`.
 
 ### Useful MCP reads
 
