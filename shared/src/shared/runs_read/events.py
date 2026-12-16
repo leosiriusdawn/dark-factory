@@ -24,10 +24,11 @@ from types import MappingProxyType
 
 from shared.run_events import EventType
 from shared.runs_read.query import (
+    TASK_ID_IN_JSON_ARRAY,
     RunsQuery,
     producer_timestamp,
     require_aware,
-    require_id_collection,
+    task_ids_param,
 )
 
 _EVENT_TYPE_VALUES = frozenset(member.value for member in EventType)
@@ -107,7 +108,7 @@ def _events_query(
     """The one clause builder: *type_values* None means every stored type."""
     require_aware("since", since)
     require_aware("until", until)
-    require_id_collection("task_ids", task_ids)
+    task_param = None if task_ids is None else task_ids_param(task_ids)
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be at least 1, got {limit!r}")
 
@@ -122,10 +123,9 @@ def _events_query(
     if until is not None:
         clauses.append("timestamp < ?")
         params.append(producer_timestamp(until))
-    if task_ids is not None:
-        ids = list(task_ids)
-        clauses.append(f"task_id IN ({', '.join('?' for _ in ids)})")
-        params.extend(ids)
+    if task_param is not None:
+        clauses.append(TASK_ID_IN_JSON_ARRAY)
+        params.append(task_param)
     if after_id is not None:
         clauses.append("id > ?")
         params.append(after_id)

@@ -96,19 +96,6 @@ def require_aware(name: str, value: datetime | None) -> None:
         raise ValueError(f"{name} must be timezone-aware, got naive {value!r}")
 
 
-def require_id_collection(name: str, value: object) -> None:
-    """Refuse a bare str passed as an id set, naming the parameter *name*.
-
-    A str IS a ``Collection[str]``, so a lone id passed bare type-checks and
-    would split into its characters; every id-set parameter checks here.
-    """
-    if isinstance(value, str):
-        raise TypeError(
-            f"{name} must be a collection of ids, got the str {value!r}; "
-            f"pass [{value!r}] for one"
-        )
-
-
 def producer_timestamp(value: datetime) -> str:
     """*value* in the producers' spelling: ``datetime.now(UTC).isoformat()``.
 

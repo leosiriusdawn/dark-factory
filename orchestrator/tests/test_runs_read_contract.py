@@ -133,10 +133,13 @@ def _check_events(rows: list[EventRow]) -> None:
 
 
 def _check_every_event(rows: list[EventRow]) -> None:
-    assert [r.event_type for r in rows] == list(reversed(_EMITTED))
+    """Every row the producers wrote, newest first; the two task events among them."""
+    ids = [r.id for r in rows]
+    assert ids == sorted(ids, reverse=True)
     assert all(isinstance(r.event_type, EventType) for r in rows)
-    assert rows[0].id > rows[1].id
     assert all(r.timestamp.tzinfo is not None for r in rows)
+    emitted = [r.event_type for r in rows if r.event_type in _EMITTED]
+    assert emitted == list(reversed(_EMITTED))
 
 
 def _check_task_results(rows: list[TaskResultRow]) -> None:
