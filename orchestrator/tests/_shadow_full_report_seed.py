@@ -67,26 +67,29 @@ GOLDEN_PRICING = AllInPricing(
 """A test-local price sheet, so the golden shows the all-in section on both bases."""
 
 
-def _spend(roles: Mapping[str, tuple[str, float, str]], verify_wall_secs: float) -> dict[str, Any]:
-    """What an implementer cell records for the all-in section: role usage, dispatched models, verify time."""
-    return {
-        'role_usage': {
-            **{role: all_in_seed.usage(usd, source) for role, (_, usd, source) in roles.items()},
-            'judge': all_in_seed.usage(all_in_seed.JUDGE_USD),
-        },
-        'dispatched_models': {
-            **{role: [all_in_seed.dispatch(model)] for role, (model, _, _) in roles.items()},
-            'judge': [all_in_seed.dispatch('sonnet')],
-        },
-        'verify_wall_secs': verify_wall_secs,
-    }
+def _spend(
+    candidate: str, roles: Mapping[str, tuple[str, float, str]], verify_wall_secs: float,
+) -> dict[str, Any]:
+    """What an implementer cell records for the all-in section: role usage, dispatched models, verify time.
+
+    Built by ``_shadow_all_in_seed.arm_metrics``, the one builder of those fields,
+    for an arm that passes; its active time is ``_TIMED``'s, which the call sites
+    merge in beside it.
+    """
+    arm = all_in_seed.SeededArm(
+        candidate, roles, verify_wall_secs=verify_wall_secs,
+        active_secs=_TIMED['active_secs'], not_usable=frozenset(),
+    )
+    return all_in_seed.arm_metrics(arm, task_id='')
 
 
 _CONTROL_SPEND = _spend(
+    CONTROL,
     {'implementer': ('opus', 3.0, 'cli'), 'debugger': ('opus', 0.5, 'cli'), 'reviewer': ('opus', 1.0, 'cli')},
     1800.0,
 )
 _METERED_SPEND = _spend(
+    METERED,
     {
         'implementer': (configs.KIMI_MODEL, 1.5, 'price_table'),
         'debugger': (configs.KIMI_MODEL, 0.5, 'price_table'),
@@ -95,6 +98,7 @@ _METERED_SPEND = _spend(
     2400.0,
 )
 _SUBSCRIPTION_SPEND = _spend(
+    SUBSCRIPTION,
     {
         'implementer': (configs.GLM_MODEL, 0.3, 'price_table'),
         'debugger': (configs.GLM_MODEL, 0.1, 'price_table'),

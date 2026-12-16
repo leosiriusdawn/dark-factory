@@ -5,28 +5,20 @@ Every price is a round placeholder chosen for the arithmetic, never a real one.
 
 from __future__ import annotations
 
-import datetime
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _shadow_all_in_seed import SHEET, dispatch, usage
 from _shadow_report_seed import build_cell, write_result
 from shared.config_models import UsageCapConfig
 
-from orchestrator.evals import configs
 from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.evals import configs
 from orchestrator.evals.credits import CreditPlan
 from orchestrator.evals.metrics import resolve_cost_usd, summarize_cost_sources
-from orchestrator.evals.price_sheet import (
-    ChatGptLogin,
-    ClaudeSeat,
-    CreditPlanPrice,
-    LevelTwoShare,
-    MissingPriceSheet,
-    Period,
-    PriceSheet,
-)
+from orchestrator.evals.price_sheet import MissingPriceSheet
 from orchestrator.evals.shadow_cell_pricing import (
     PriceBasis,
     Priced,
@@ -43,49 +35,17 @@ from orchestrator.shadow_types import CostBasis, ShadowShape
 
 FABLE = 'claude-fable-5-2'
 
+# SHEET (from _shadow_all_in_seed) is a 12-dollar weekly seat price over a 100-dollar
+# weekly limit (0.12 per list dollar) and a 10-dollar scoped limit (1.2 per scoped
+# list dollar), 0.01 per GLM credit and 2.0 per verify hour.
+
 RULES = PurchaseRules(
     allowed_models=frozenset({'opus', 'sonnet', 'haiku', FABLE}),
     usage_cap=UsageCapConfig(scoped_cap_models=[FABLE]),
     chatgpt_login_models=frozenset({configs.CODEX_SOL_MODEL}),
 )
 
-SEAT = ClaudeSeat(
-    monthly_price=52.0, usd_per_currency_unit=1.0,
-    weekly_limit_list_usd=100.0, scoped_weekly_limit_list_usd=10.0,
-)
-"""A weekly seat price of 12 dollars: 0.12 per list dollar, 1.2 per scoped list dollar."""
-
-SHEET = PriceSheet(
-    seat=SEAT,
-    credit_plans={
-        CreditPlan.GLM_CODING_PLAN: CreditPlanPrice(
-            price_usd=10.0, price_period=Period.WEEK, credits=1000.0, credits_period=Period.WEEK,
-        ),
-    },
-    chatgpt_login=ChatGptLogin(price_usd=10.0, period=Period.WEEK, weekly_capacity_list_usd=None),
-    verify_usd_per_hour=2.0,
-    escalation_charge_usd=10.0,
-    level_two_share=LevelTwoShare(
-        share=0.5, window_from=datetime.date(2026, 11, 1), window_before=datetime.date(2026, 12, 1), failed_runs=4, method='m',
-    ),
-)
-
 MISSING = MissingPriceSheet(Path('/nowhere/sheet.yaml'), 'no eval price sheet at /nowhere/sheet.yaml')
-
-
-def usage(cost_usd: float, cost_source: str = 'cli') -> dict[str, Any]:
-    return {
-        'invocations': 1, 'turns': 1, 'input_tokens': 1, 'output_tokens': 1,
-        'cache_read_tokens': 0, 'cache_create_tokens': 0,
-        'cost_usd': cost_usd, 'cost_source': cost_source,
-    }
-
-
-def dispatch(model: str) -> dict[str, Any]:
-    return {
-        'model': model, 'served_model_id': None, 'source_layer': 'role_config',
-        'rule_id': None, 'configured_model': model, 'rejected': [],
-    }
 
 
 def scored(
