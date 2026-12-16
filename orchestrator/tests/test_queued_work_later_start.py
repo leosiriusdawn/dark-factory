@@ -232,7 +232,7 @@ class TestALaterStartAfterARestack:
         after = await restart_settle_scene(scene, schedulers, tmp_path, monkeypatch)
 
         verdict = await ask_later_start(
-            N, marked=True, git_ops=after.git_ops, run=_run, scheduler=after.rig.scheduler, rows=after.store,
+            N, git_ops=after.git_ops, run=_run, scheduler=after.rig.scheduler, rows=after.store,
         )
 
         assert verdict == Proceed(), "P's current attempt is sealed, so its work is covered"
