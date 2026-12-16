@@ -2,8 +2,10 @@
 """Print the field layout of a structured value before a probe is written against it.
 
 ``model <module>:<Qualname>`` lists the declared fields of a pydantic model,
-dataclass, NamedTuple or TypedDict. Every refusal goes to stderr with exit 3;
-argparse keeps 2 for usage errors. The recipe agents are handed is in
+dataclass, NamedTuple or TypedDict. ``data <file|->`` reads one JSON document
+or JSONL and prints each observed path with its value types as ``json.loads``
+delivers them and, for a dict key, how many parent dicts carry it. Every
+refusal goes to stderr with exit 3; argparse keeps 2 for usage errors. The recipe agents are handed is in
 CLAUDE.md "Probing a model or a data file".
 """
 from __future__ import annotations
@@ -14,10 +16,13 @@ import difflib
 import enum
 import importlib
 import inspect
+import json
+import re
 import sys
 import types
 import typing
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
 
 import _checkout as _checkout
 
@@ -39,6 +44,18 @@ class MissingDependency(ShapeUnanswerable):
 
 class NotAModel(ShapeUnanswerable):
     """The target resolved, but to something that is none of the known model kinds."""
+
+
+class DataUnreadable(ShapeUnanswerable):
+    """The data source cannot be read, or holds neither JSON nor JSONL."""
+
+
+class BadPath(ShapeUnanswerable):
+    """A ``--path`` text is not in the path notation."""
+
+
+class PathNotFound(ShapeUnanswerable):
+    """A ``--path`` focus names a path the data does not have."""
 
 
 class ModelKind(enum.StrEnum):
@@ -267,12 +284,270 @@ def render_model(target_text: str, shape: ModelShape) -> str:
         lines.append(f'{field.name:<{name_width}}  {field.type_text:<{type_width}}  {status}')
     return '\n'.join(lines)
 
+# --- data loading and shape inference ----------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Key:
+    name: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Items:
+    pass
+
+
+PathStep = Key | Items
+
+_IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+_JSON_STRING = json.JSONDecoder()
+
+
+def render_path(steps: Sequence[PathStep]) -> str:
+    parts: list[str] = []
+    for step in steps:
+        if isinstance(step, Items):
+            parts.append('[]')
+        elif _IDENTIFIER.fullmatch(step.name):
+            parts.append(f'.{step.name}')
+        else:
+            parts.append(f'.{json.dumps(step.name)}')
+    text = ''.join(parts)
+    return text if text.startswith('.') else f'.{text}'
+
+
+def _parse_key(text: str, pos: int) -> tuple[Key, int]:
+    if text.startswith('"', pos):
+        try:
+            name, end = _JSON_STRING.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            name, end = None, pos
+        if isinstance(name, str):
+            return Key(name), end
+    else:
+        match = _IDENTIFIER.match(text, pos)
+        if match:
+            return Key(match.group()), match.end()
+    raise BadPath(f'{text!r}: no key at offset {pos} (expected .name, ."quoted key" or [])')
+
+
+def parse_path(text: str) -> tuple[PathStep, ...]:
+    if text == '.':
+        return ()
+    if not text.startswith('.'):
+        raise BadPath(f'{text!r}: a path starts with "." (the root), e.g. .message or .items[]')
+    steps: list[PathStep] = []
+    pos = 1 if text.startswith('.[') else 0
+    while pos < len(text):
+        if text.startswith('[]', pos):
+            steps.append(Items())
+            pos += 2
+        elif text.startswith('.', pos):
+            key, pos = _parse_key(text, pos + 1)
+            steps.append(key)
+        else:
+            raise BadPath(f'{text!r}: unexpected {text[pos]!r} at offset {pos}')
+    return tuple(steps)
+
+
+@dataclasses.dataclass(frozen=True)
+class Documents:
+    source: str
+    form: typing.Literal['json', 'jsonl']
+    values: tuple[object, ...]
+
+
+def _read_text(source: Path | typing.TextIO, name: str) -> str:
+    if not isinstance(source, Path):
+        return source.read()
+    try:
+        return source.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DataUnreadable(f'cannot read {name}: {exc}') from exc
+
+
+def _jsonl_values(text: str, name: str, whole_error: json.JSONDecodeError) -> tuple[object, ...]:
+    values: list[object] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            values.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise DataUnreadable(
+                f'{name} is neither one JSON document ({whole_error}) nor JSONL '
+                f'(line {number}: {exc})'
+            ) from exc
+    return tuple(values)
+
+
+def load_documents(source: Path | typing.TextIO, *, name: str) -> Documents:
+    text = _read_text(source, name)
+    if not text.strip():
+        raise DataUnreadable(f'{name} holds no JSON document (it is empty)')
+    try:
+        return Documents(name, 'json', (json.loads(text),))
+    except json.JSONDecodeError as whole_error:
+        return Documents(name, 'jsonl', _jsonl_values(text, name, whole_error))
+
+
+@dataclasses.dataclass(frozen=True)
+class ShapeNode:
+    types: tuple[tuple[str, int], ...]
+    present: int
+    keys: tuple[tuple[str, ShapeNode], ...]
+    items: ShapeNode | None
+
+    def count_of(self, type_name: str) -> int:
+        return dict(self.types).get(type_name, 0)
+
+
+class _Accumulator:
+    def __init__(self) -> None:
+        self.types: dict[str, int] = {}
+        self.present = 0
+        self.keys: dict[str, _Accumulator] = {}
+        self.items: _Accumulator | None = None
+
+    def add(self, value: object) -> None:
+        type_name = 'None' if value is None else type(value).__name__
+        self.types[type_name] = self.types.get(type_name, 0) + 1
+        if isinstance(value, dict):
+            for key, child_value in value.items():
+                child = self.keys.setdefault(str(key), _Accumulator())
+                child.present += 1
+                child.add(child_value)
+        elif isinstance(value, list):
+            for item in value:
+                self.items = self.items or _Accumulator()
+                self.items.add(item)
+
+    def freeze(self) -> ShapeNode:
+        return ShapeNode(
+            types=tuple(self.types.items()),
+            present=self.present,
+            keys=tuple((key, child.freeze()) for key, child in self.keys.items()),
+            items=self.items.freeze() if self.items else None,
+        )
+
+
+def infer_shape(values: Sequence[object]) -> ShapeNode:
+    root = _Accumulator()
+    for value in values:
+        root.add(value)
+    return root.freeze()
+
+
+# --- data rendering --------------------------------------------------------------
+
+
+def _children(node: ShapeNode) -> Iterator[tuple[PathStep, ShapeNode]]:
+    if node.items is not None:
+        yield Items(), node.items
+    for key, child in node.keys:
+        yield Key(key), child
+
+
+def _descendant_count(node: ShapeNode) -> int:
+    return sum(1 + _descendant_count(child) for _, child in _children(node))
+
+
+def _what_it_holds(node: ShapeNode) -> str:
+    keys = ', '.join(key for key, _ in node.keys)
+    return f'has keys: {keys}' if keys else 'has no keys'
+
+
+def _focus(documents: Documents, root: ShapeNode, focus: Sequence[PathStep]) -> ShapeNode:
+    node = root
+    for depth, step in enumerate(focus):
+        child = node.items if isinstance(step, Items) else dict(node.keys).get(step.name)
+        if child is None:
+            parent = render_path(focus[:depth])
+            held = 'is not a non-empty list' if isinstance(step, Items) else _what_it_holds(node)
+            raise PathNotFound(
+                f'no path {render_path(focus)!r} in {documents.source}; {parent} {held}'
+            )
+        node = child
+    return node
+
+
+@dataclasses.dataclass(frozen=True)
+class _Row:
+    path: str
+    types: str
+    presence: str
+    note: str
+
+
+def _rows(
+    node: ShapeNode, steps: tuple[PathStep, ...], level: int, depth: int, parent_dicts: int | None
+) -> Iterator[_Row]:
+    path = render_path(steps)
+    types_text = ' | '.join(f'{name} {count}' for name, count in node.types)
+    presence = f'present {node.present}/{parent_dicts}' if parent_dicts is not None else ''
+    hidden = 0
+    shown: list[tuple[PathStep, ShapeNode, int]] = []
+    for step, child in _children(node):
+        child_level = level if isinstance(step, Items) else level + 1
+        if child_level > depth:
+            hidden += 1 + _descendant_count(child)
+        else:
+            shown.append((step, child, child_level))
+    note = f' (+{hidden} deeper paths; --path {path} to expand)' if hidden else ''
+    yield _Row(path, types_text, presence, note)
+    dicts = node.count_of('dict')
+    for step, child, child_level in shown:
+        child_parent = None if isinstance(step, Items) else dicts
+        yield from _rows(child, (*steps, step), child_level, depth, child_parent)
+
+
+def _header(documents: Documents) -> str:
+    if documents.form == 'json':
+        return f'{documents.source}: one JSON document'
+    return f'{documents.source}: {len(documents.values)} JSONL records'
+
+
+def render_shape(
+    documents: Documents, root: ShapeNode, *, focus: Sequence[PathStep], depth: int
+) -> str:
+    start = _focus(documents, root, focus)
+    parent_dicts = None
+    if focus and isinstance(focus[-1], Key):
+        parent_dicts = _focus(documents, root, focus[:-1]).count_of('dict')
+    rows = list(_rows(start, tuple(focus), 0, depth, parent_dicts))
+    path_width = max(len(row.path) for row in rows)
+    types_width = max(len(row.types) for row in rows)
+    lines = [_header(documents)]
+    for row in rows:
+        line = f'{row.path:<{path_width}}  {row.types:<{types_width}}  {row.presence}'
+        lines.append(f'{line.rstrip()}{row.note}')
+    return '\n'.join(lines)
+
 
 # --- command line --------------------------------------------------------------
 
 
 def _run_model(args: argparse.Namespace) -> str:
     return render_model(args.target, describe_model(resolve_target(args.target)))
+
+
+def _run_data(args: argparse.Namespace) -> str:
+    focus = parse_path(args.path)
+    if args.source == '-':
+        documents = load_documents(sys.stdin, name='<stdin>')
+    else:
+        documents = load_documents(Path(args.source), name=args.source)
+    return render_shape(documents, infer_shape(documents.values), focus=focus, depth=args.depth)
+
+
+def _depth(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f'{text!r} is not a whole number of key levels >= 1')
+    return value
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -283,6 +558,13 @@ def _parser() -> argparse.ArgumentParser:
     model = commands.add_parser('model', help='list the declared fields of a model class')
     model.add_argument('target', metavar='TARGET', help='<module>:<Qualname>')
     model.set_defaults(run=_run_model)
+    data = commands.add_parser('data', help='print the observed layout of a JSON or JSONL file')
+    data.add_argument('source', metavar='SOURCE', help='a JSON or JSONL file, or - for stdin')
+    data.add_argument('--path', default='.', help='focus on this subtree, e.g. .message (default .)')
+    data.add_argument(
+        '--depth', type=_depth, default=1, help='key levels shown below the focus (default 1)'
+    )
+    data.set_defaults(run=_run_data)
     return parser
 
 
