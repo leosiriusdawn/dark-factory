@@ -37,6 +37,7 @@ from orchestrator.merge_test_schedule.plan import (
     excluded_bits,
     is_bound_due,
     is_under_module,
+    owning_module,
     uncovered_moves,
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
@@ -365,20 +366,10 @@ def _covered_at(
     )
 
 
-def _owning_module(path: str, prefixes: frozenset[str]) -> str | None:
-    """The deepest module prefix holding *path*; the root module when no deeper one does."""
-    parts = path.split('/')
-    for depth in range(len(parts) - 1, 0, -1):
-        candidate = '/'.join(parts[:depth])
-        if candidate in prefixes:
-            return candidate
-    return next((root for root in ('.', '') if root in prefixes), None)
-
-
 def _helper_changed_modules(changed: frozenset[str], module_configs: Sequence[ModuleConfig]) -> frozenset[str]:
     prefixes = frozenset(module.prefix.strip('/') for module in module_configs)
     helpers = (path for path in changed if classify_file(path, None) in _HELPER_KINDS)
-    return frozenset(module for module in (_owning_module(path, prefixes) for path in helpers) if module is not None)
+    return frozenset(module for module in (owning_module(path, prefixes) for path in helpers) if module is not None)
 
 
 def _red_candidates(test_id: str, enumerated: frozenset[str], by_suffix: Mapping[str, frozenset[str]]) -> frozenset[str]:
@@ -496,6 +487,7 @@ def _read_snapshot_sync(
         cursor=view.cursor,
         files=files,
         helper_changed_modules=_helper_changed_modules(top_diff, module_configs),
+        tree_helper_changed_modules=_helper_changed_modules(history.tree_diff, module_configs),
         root_input_changed=bool(params.root_inputs & (history.tree_diff | top_diff)),
         must_run=must_run,
         full_breadth=full_breadth,

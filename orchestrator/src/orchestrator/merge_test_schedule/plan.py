@@ -52,6 +52,7 @@ class ScheduleSnapshot:
     must_run: frozenset[str]
     full_breadth: bool
     taken_at: datetime
+    tree_helper_changed_modules: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         require_aware('ScheduleSnapshot.taken_at', self.taken_at)
@@ -83,6 +84,8 @@ class FileDecision:
     run: RunReason | None
     value: float
     seconds: float
+    bound_due: bool = False
+    rotation_turn: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,11 +170,21 @@ def _decide(state: FileState, snapshot: ScheduleSnapshot, fit: ModelFit, params:
         return decided(RunReason.NO_COVERAGE)
     flake_rate = None if fit.flake_rate is None else fit.flake_rate.get(state.path)
     worth = value(cls, seconds, flake_rate, snapshot.new_members, state.uncovered_members, fit, params.prices)
+    bound_due = is_bound_due(state.uncovered_moves, params.bound_main_moves)
+    rotation_turn = is_rotation_turn(state.path, snapshot.cursor, params.bound_main_moves)
     if worth >= 0:
-        return decided(RunReason.VALUE, worth)
-    if is_bound_due(state.uncovered_moves, params.bound_main_moves):
+        return FileDecision(
+            path=state.path,
+            cls=cls,
+            run=RunReason.VALUE,
+            value=worth,
+            seconds=seconds,
+            bound_due=bound_due,
+            rotation_turn=rotation_turn,
+        )
+    if bound_due:
         return decided(RunReason.BOUND, worth)
-    if is_rotation_turn(state.path, snapshot.cursor, params.bound_main_moves):
+    if rotation_turn:
         return decided(RunReason.ROTATION, worth)
     return decided(None, worth)
 
@@ -180,6 +193,16 @@ def is_under_module(path: str, module_prefix: str) -> bool:
     """True when *path* sits under the module *module_prefix*; the root module holds every path."""
     prefix = module_prefix.strip('/')
     return prefix in ('', '.') or path.startswith(prefix + '/')
+
+
+def owning_module(path: str, prefixes: frozenset[str]) -> str | None:
+    """The deepest module prefix holding *path*; the root module when no deeper one does."""
+    parts = path.split('/')
+    for depth in range(len(parts) - 1, 0, -1):
+        candidate = '/'.join(parts[:depth])
+        if candidate in prefixes:
+            return candidate
+    return next((root for root in ('.', '') if root in prefixes), None)
 
 
 def excluded_bits(selection: MergeTestSelection) -> str:
