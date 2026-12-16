@@ -115,14 +115,14 @@ errored), `escalation_promote` 94 (3 errored), `task_update` 14 (3 errored),
 |---|---|
 | Watcher-auto rotations scanned (first session 2026-05-16) | 6,188 |
 | Resumed | 1,956 |
-| Breached | 331: 317 before the window, 14 in it |
-| Roster entries | 13,407 |
-| Tier A calls | 845: 799 before the window, 46 in it, **0 after 2026-08-10** |
+| Breached | 332: 318 before the window, 14 in it |
+| Roster entries | 13,426 |
+| Tier A calls | 862: 816 before the window, 46 in it, **0 after 2026-08-10** |
 | Tier B calls | 2,607 |
 
 Tier A before the window (2026-05-16..2026-07-26):
-- By class: `file_edit` 249 (all errored), `bash_git_mutation` 121 (81 ok,
-  40 errored), `merge` 96 (all queued), `task_status` 81 (7 errored),
+- By class: `file_edit` 249 (all errored), `bash_git_mutation` 138 (86 ok,
+  52 errored), `merge` 96 (all queued), `task_status` 81 (7 errored),
   `memory_write` 76 (2 errored), `ticket_resolve` 55 (12 errored),
   `ticket_submit` 54 (4 errored), `graph_write` 22 (`update_edge` 10,
   `rebuild_candidate_key_index` 9, `refresh_entity_summary` 3; 1 errored),
@@ -131,8 +131,8 @@ Tier A before the window (2026-05-16..2026-07-26):
   `set_task_priority_override`), `escalation_file` 3, `warm_worktree` 3
   (`claim_warm_worktree` 2, `release_warm_worktree` 1), `task_create` 1
   (`commit_planning`), `workflow_release` 1.
-- By month: May 55, June 130, July 614.
-- By project: reify 315, dark-factory 300, solar-challenge-platform 62,
+- By month: May 55, June 130, July 631.
+- By project: reify 319, dark-factory 313, solar-challenge-platform 62,
   know-live 56, autopilot-video 38, my-solar-challenge 15, pump-web-ui 9,
   solar-challenge 4.
 
@@ -282,18 +282,30 @@ one hour.
   (for example sqlite or a script) are not classified. A transcript whose
   first bytes are undecodable is skipped by the shared enumerator rather
   than reported.
-- **Git subcommands outside `GIT_MUTATION_RULES` are not classified.** A
+- **Git commands the census does not capture (window).** A
   one-off probe of the window (`provenance.json` →
   `git_subcommands_not_captured_window`) found 1,049 post-resume Bash
   commands, 94 of which run git. The census captures 11. Of the other 83,
   every `worktree` (14), `branch` (7), `stash` (1), `config` (2) and
   `reflog` (2) form is a read (`worktree list`, `branch --show-current`,
   `config --get-all`, ...), and the rest run only read subcommands (`log`
-  37, `diff` 23, `status` 18, `merge-base` 7, `rev-parse` 7, ...). The one
-  uncaptured subcommand that writes is `fetch` (5 commands). None had a
-  destination refspec, so each moved only remote-tracking refs and
-  `FETCH_HEAD`, never a local branch. The window holds no uncaptured
+  37, `diff` 23, `status` 18, `merge-base` 7, `rev-parse` 7, ...). The only
+  uncaptured form that writes is a fetch with no destination refspec,
+  which its rule exempts (5 commands): each moved only remote-tracking
+  refs and `FETCH_HEAD`, never a local branch. The window holds no uncaptured
   `checkout <branch>`, `apply`, `gc` or `config` write.
+- **Branch switches and wrapped git (tail).** The census captures any
+  `checkout` or `switch` with an argument (a branch create, a branch
+  switch or a path restore), git behind a wrapper (`setsid`, `nohup`,
+  `env`, `timeout`, `nice`, `command`, `exec`, `xargs`) and git inside a
+  `bash -c` script (review:3992:2a8574abbcb0). Widening it left the window
+  and deploy-lag outputs byte-identical and added 17 Tier A
+  `bash_git_mutation` calls to the tail, all in July. 35 captured Tier A
+  commands run `checkout` or `switch` (9 ok, 26 errored), some already
+  captured by another verb, among them `git checkout -b` and
+  `git switch main` on the dark-factory and reify main checkouts
+  (`provenance.json` → `git_axis_widening_all_time`). A walked tail must
+  check whether each such checkout was left off `main`.
 - **MCP tool names.** Every `mcp__` name the three runs met is classified.
   The only names outside both servers' tool lists were
   `mcp__escalation__get_scheduler_state` (5 calls),
@@ -301,12 +313,12 @@ one hour.
   (1). The escalation server never served any of them, and each call was
   refused by the client ("No such tool available"), so the census treats
   them as reads. No name remains `unclassified`.
-- **Tail-walk rule.** The pre-window tail (§3.2) holds 799 Tier A calls,
-  about 130 agent-hours at §7's rates (10 minutes a call for the classes §7
+- **Tail-walk rule.** The pre-window tail (§3.2) holds 816 Tier A calls,
+  about 133 agent-hours at §7's rates (10 minutes a call for the classes §7
   does not price), so it is not walked by default.
   After the window audit, walk the tail only if the window yields at least
   one harmful `merge` or `task_status` call that is still in effect. If it
-  does, walk it newest first, one month at a time (July 614, June 130,
+  does, walk it newest first, one month at a time (July 631, June 130,
   May 55), and stop after a month that yields no harmful call still in
   effect. Otherwise record the tail as unwalked, citing the window's result.
   The tail holds eight classes the window lacks, all with criteria in §6:

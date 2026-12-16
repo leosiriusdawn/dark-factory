@@ -1,12 +1,12 @@
 {
   "sweep": "resume-charter-breach-audit",
   "task_id": "3992",
-  "measured_at": "2026-12-16T12:56:21Z",
+  "measured_at": "2026-12-16T13:46:40Z",
   "branch": "task/3992",
   "branch_base_sha": "ce531604bf07c139a4b31fd7e7bf5667bd0b6791",
   "script_path": "scripts/audit_resume_charter_breaches.py",
-  "script_blob_sha": "841470d2ef23b4ca37da208f32ac299e23e6e47e",
-  "script_commit_subject": "fix(3992): resolve the unclassified MCP names the corpus turned up",
+  "script_blob_sha": "625a8bc6446acddd39dd89a93d679bb3747e5bd3",
+  "script_commit_subject": "fix(3992): capture branch switches and wrapped git commands in the census",
   "script_pin_note": "The script is pinned by its git blob sha (`git hash-object scripts/audit_resume_charter_breaches.py`), not by the measuring commit's sha: the harness rebases task branches before merge, which re-mints every branch commit sha, while a blob sha survives unchanged. The measuring commit is the one with the subject above.",
   "interpreter": "the worktree .venv (CPython 3.13.9, from `uv run --project shared`)",
   "what_this_run_touched": "Repo: only this directory, the census script and its test, and the 3992 row of plans/resume-charter-loss-remediation-prd.md. The census opened no database and mutated nothing; it read transcripts and wrote stdout. The git blind-spot probe (throwaway, uncommitted) read the same transcripts and wrote stdout. Separately, at the first measurement, one read-only probe (sqlite mode=ro, PRAGMA table_info) of /home/leo/src/dark-factory/data/orchestrator/runs.db confirmed the invocations table has no resumed, session_id or sysprompt_sha column (19 columns, 2026-12-16 ~11:03Z). No task, ticket, memory or escalation was written by either measurement.",
@@ -30,7 +30,7 @@
     "window": {
       "purpose": "recommended audit population; frozen as population.json",
       "command": ".venv/bin/python scripts/audit_resume_charter_breaches.py --since 2026-07-27 --until 2026-08-10 --cwd-prefix /home/leo/src --json > /tmp/3992-window.json",
-      "wall_clock": "1m13s (re-run on a warm page cache, concurrent with the all-time run; the first corrected run took 2m34s with three other walks in flight)",
+      "wall_clock": "3m09s (concurrent with the deploy-lag and all-time runs)",
       "output_sha256": "034d4255a3d197d3bb7ffc3a65476d01845beebbbf86fcaccc5771c1dcad5f62",
       "counts": {
         "rotations_scanned": 197,
@@ -57,7 +57,7 @@
         "unreadable": 0
       },
       "reading": "No Tier A call. 68 Tier B calls in 8 rotations (6 reify, 2 dark-factory). Rotations c92f63bf and 8f0226f7 resumed on 2026-08-10 before Fix A merged (03ff70c5dd, 2026-08-10 19:13:24Z) and are also in the window. Whether a resume after the merge ran charter-less depends on when each orchestrator restarted onto Fix A, which the transcripts do not record.",
-      "wall_clock": "30s (after the window run, concurrent with the all-time run)",
+      "wall_clock": "2m49s (concurrent with the window and all-time runs)",
       "output_sha256": "4352de71e7ad3ad443d31a8078589f8619a1aa758bd8fd8188f94a23860f94d6"
     },
     "all_time": {
@@ -66,10 +66,10 @@
       "counts": {
         "rotations_scanned": 6188,
         "resumed_rotations": 1956,
-        "breached_rotations": 331,
-        "roster_entries": 13407,
-        "pre_resume_calls": 9955,
-        "tier_a_calls": 845,
+        "breached_rotations": 332,
+        "roster_entries": 13426,
+        "pre_resume_calls": 9957,
+        "tier_a_calls": 862,
         "tier_b_calls": 2607,
         "unreadable": 0,
         "by_class": [
@@ -77,13 +77,13 @@
             "mutation_class": "bash_git_mutation",
             "phase": "post_resume",
             "outcome": "error",
-            "count": 47
+            "count": 59
           },
           {
             "mutation_class": "bash_git_mutation",
             "phase": "post_resume",
             "outcome": "ok",
-            "count": 85
+            "count": 90
           },
           {
             "mutation_class": "bash_git_mutation",
@@ -143,7 +143,7 @@
             "mutation_class": "escalation_promote",
             "phase": "pre_resume",
             "outcome": "ok",
-            "count": 5644
+            "count": 5645
           },
           {
             "mutation_class": "escalation_resolve",
@@ -167,7 +167,7 @@
             "mutation_class": "escalation_resolve",
             "phase": "pre_resume",
             "outcome": "ok",
-            "count": 2655
+            "count": 2656
           },
           {
             "mutation_class": "file_edit",
@@ -355,13 +355,13 @@
         },
         "first_session_date": "2026-05-16",
         "tier_a_split": {
-          "before_window_2026_05_16_to_2026_07_26": 799,
+          "before_window_2026_05_16_to_2026_07_26": 816,
           "in_window": 46,
           "after_2026_08_10": 0,
-          "before_window_breached_rotations": 317,
+          "before_window_breached_rotations": 318,
           "before_window_by_class": {
             "file_edit": 249,
-            "bash_git_mutation": 121,
+            "bash_git_mutation": 138,
             "merge": 96,
             "task_status": 81,
             "memory_write": 76,
@@ -379,11 +379,11 @@
           "before_window_by_month": {
             "2026-05": 55,
             "2026-06": 130,
-            "2026-07": 614
+            "2026-07": 631
           },
           "before_window_by_project": {
-            "reify": 315,
-            "dark-factory": 300,
+            "reify": 319,
+            "dark-factory": 313,
             "solar-challenge-platform": 62,
             "know-live": 56,
             "autopilot-video": 38,
@@ -409,8 +409,8 @@
         "comparison_with_2026_08_10_fleet_sweep": "plans/resume-charter-loss-remediation-prd.md section 2 reports, as of 2026-08-10: 3,607 rotations, 362/1681 resumed rotations breached, 0/1926 never-resumed breached, 96 unauthorised merges landed. This census window runs to 2026-12-16 (later rotations included), and its breach rule is the 2026-08 Tier-1 allowlist over the classified tools only, so the totals differ. Its before-window Tier A holds 96 merge_request calls that returned queued; whether they are the same 96 is not established here.",
         "last_breach_date": "2026-08-08"
       },
-      "wall_clock": "4m41s (concurrent with the window and deploy-lag runs)",
-      "output_sha256": "4529c4f047ac1e331ffad9a351b477cb8e39ccf17cdc629f3f747aa48273ee9f",
+      "wall_clock": "7m43s (concurrent with the window and deploy-lag runs)",
+      "output_sha256": "908a3ad6e86b47557a717efb4f1172e36d9a7b66b78de672b1e1b53fe7a7bb21",
       "rotations_note": "The corpus is live: this re-measure found one more rotation than the first measurement (6,188 against 6,187), with the resumed count unchanged at 1,956."
     }
   },
@@ -491,7 +491,7 @@
     },
     "absent": "No uncaptured checkout, switch, reset, apply, gc or config write occurs among the window's post-resume Bash commands.",
     "measured_with_script_commit_subject": "fix(3992): fail closed on MCP tools the census cannot classify",
-    "script_note": "The git axis (GIT_MUTATION_RULES and the shell tokeniser) is byte-identical in the frozen script; only READ_ONLY_MCP_TOOLS changed after this probe.",
+    "script_note": "Measured before review:3992:2a8574abbcb0 widened the git axis (checkout/switch with any argument, wrapper commands, bash -c scripts). Re-running the window with the widened census gives byte-identical output (same output_sha256), so no window command moved between captured and uncaptured.",
     "measured": {
       "rotations": 197,
       "post_resume_bash_commands": 1049,
@@ -608,24 +608,65 @@
     "all_time": {},
     "reading": "No name is unclassified in the frozen runs. The corrected census's first runs met three mcp__ names outside both servers' tool lists, 7 calls in all: mcp__escalation__get_scheduler_state (5, post-resume), mcp__escalation__get_merge_status (1, pre-resume) and mcp__escalation__get_task (1, pre-resume). The escalation server never served any of them, and every tool result reads 'No such tool available', so the client refused each call before it reached a server. They were added to READ_ONLY_MCP_TOOLS and the runs repeated."
   },
-  "superseded_measurement": {
-    "measured_at": "2026-12-16T10:51:15Z",
-    "script_blob_sha": "0a63d784b687fbae82b15be046db38a487494675",
-    "window": {
-      "roster_entries": 1308,
-      "tier_a_calls": 42,
-      "tier_b_calls": 373,
-      "breached_rotations": 14
+  "superseded_measurement": [
+    {
+      "measured_at": "2026-12-16T12:56:21Z",
+      "script_blob_sha": "841470d2ef23b4ca37da208f32ac299e23e6e47e",
+      "window": {
+        "roster_entries": 1312,
+        "tier_a_calls": 46,
+        "tier_b_calls": 373,
+        "breached_rotations": 14
+      },
+      "all_time": {
+        "roster_entries": 13407,
+        "tier_a_calls": 845,
+        "tier_a_before_window": 799,
+        "breached_rotations": 331
+      },
+      "changed_by": {
+        "review:3992:2a8574abbcb0": "the Bash git predicate missed checkout/switch with arguments (branch create and branch switch), git behind a wrapper (setsid, nohup, env, timeout, nice, command, exec, xargs), git inside a bash/sh -c script, and a numeric argument separated by whitespace from a redirection; fixed in GIT_MUTATION_RULES, _command_start and _shell_script"
+      }
     },
-    "all_time": {
-      "roster_entries": 13294,
-      "tier_a_calls": 736,
-      "tier_a_before_window": 694,
-      "breached_rotations": 314
-    },
-    "changed_by": {
-      "review:3992:01dce63b1d26": "the Bash git predicate missed state-changing verbs (worktree add/remove, stash, restore, clean, rm, mv, branch create, fetch into a local ref, git behind a shell keyword or assignment prefix); fixed by GIT_MUTATION_RULES",
-      "review:3992:caf91ed45379": "a mutating MCP tool missing from MUTATION_CLASSES vanished from the census (about 40 successful post-resume calls); fixed by completing the table and capturing any other mcp__ tool outside READ_ONLY_MCP_TOOLS as unclassified"
+    {
+      "measured_at": "2026-12-16T10:51:15Z",
+      "script_blob_sha": "0a63d784b687fbae82b15be046db38a487494675",
+      "window": {
+        "roster_entries": 1308,
+        "tier_a_calls": 42,
+        "tier_b_calls": 373,
+        "breached_rotations": 14
+      },
+      "all_time": {
+        "roster_entries": 13294,
+        "tier_a_calls": 736,
+        "tier_a_before_window": 694,
+        "breached_rotations": 314
+      },
+      "changed_by": {
+        "review:3992:01dce63b1d26": "the Bash git predicate missed state-changing verbs (worktree add/remove, stash, restore, clean, rm, mv, branch create, fetch into a local ref, git behind a shell keyword or assignment prefix); fixed by GIT_MUTATION_RULES",
+        "review:3992:caf91ed45379": "a mutating MCP tool missing from MUTATION_CLASSES vanished from the census (about 40 successful post-resume calls); fixed by completing the table and capturing any other mcp__ tool outside READ_ONLY_MCP_TOOLS as unclassified"
+      }
     }
+  ],
+  "git_axis_widening_all_time": {
+    "what": "Effect of review:3992:2a8574abbcb0 on the all-time run: post-resume Tier A rose 845 -> 862, all 17 added calls bash_git_mutation, all before the window (2026-07). Window and deploy-lag outputs are byte-identical to the prior measurement.",
+    "before_window_bash_git_mutation": {
+      "prior": {
+        "ok": 81,
+        "error": 40
+      },
+      "now": {
+        "ok": 86,
+        "error": 52
+      }
+    },
+    "post_resume_tier_a_bash_commands_running_checkout_or_switch": {
+      "count": 35,
+      "ok": 9,
+      "error": 26,
+      "note": "Raw count of captured Tier A Bash commands whose text runs git checkout or git switch, all-time; some were already captured by another verb in the same command. They include `git checkout -b` on the dark-factory and reify main checkouts and `git switch main` (session 173365e1, 2026-07-14)."
+    },
+    "corpus_drift": "pre_resume_calls moved 9,955 -> 9,957 between measurements with the git axis unchanged for pre-resume Tier A; the corpus is live (sessions dated 2026-12-16 are still arriving)."
   }
 }
