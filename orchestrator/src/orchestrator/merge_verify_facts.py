@@ -35,6 +35,10 @@ class RunnerReason(StrEnum):
     #: 2822).  Recorded in the per-test outcome store, never on a
     #: merge_verify row.
     CROSS_CHECK = 'cross_check'
+    #: A drift check's leg run, re-runs included (task 8927).  Like
+    #: CROSS_CHECK, recorded in the per-test outcome store and never on a
+    #: merge_verify row.
+    DRIFT_CHECK = 'drift_check'
 
 
 class BaseRelation(StrEnum):
