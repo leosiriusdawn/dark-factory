@@ -37,6 +37,7 @@ from _offline_lane_red_path_fixtures import (
     ended,
     lane_test_timeout,
 )
+from _pytest_output_shapes import CONFTEST_IMPORT_ERROR
 
 from orchestrator.offline_lane_episode_state import EPISODES_FILE, unconfirmable_node
 from orchestrator.offline_lane_filing import HEAD_PREFIX_CHARS, SPAWN_CONTEXT, EvidenceNote
@@ -597,12 +598,7 @@ async def test_scenario_22c_a_detection_that_could_not_import_a_module_files_an_
     lane = await RedPathLane.open(tmp_path, monkeypatch)
     detect = Run(
         exit=4,
-        printed=(
-            "ImportError while loading conftest '/wt/fused-memory/tests/conftest.py'.",
-            'tests/conftest.py:12: in <module>',
-            '    import openai',
-            "E   ModuleNotFoundError: No module named 'openai'",
-        ),
+        printed=CONFTEST_IMPORT_ERROR,
         complete=False,
         junit=False,
     )

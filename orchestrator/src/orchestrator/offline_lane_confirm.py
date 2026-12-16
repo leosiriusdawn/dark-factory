@@ -323,7 +323,10 @@ async def _named_no_test(detect: RunRecord) -> Unconfirmable:
     try:
         line = await asyncio.to_thread(_first_import_error_line, output_path)
     except OSError as exc:
-        logger.warning('offline lane: could not read detect output %s for an import error: %s', output_path, exc)
+        logger.warning(
+            'offline-lane: %s detect run head=%s: could not read %s for an import error: %s',
+            detect.command, detect.head[:12], output_path, exc,
+        )
         line = None
     if line is None:
         return Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, str(detect.returncode))

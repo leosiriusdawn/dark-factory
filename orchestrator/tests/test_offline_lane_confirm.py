@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shlex
 import signal
@@ -34,6 +35,7 @@ from _lane_confirm_project import (
 )
 from _orch_helpers import env_resolving_running_interpreter
 from _poll_responsive import poll_responsive
+from _pytest_output_shapes import CONFTEST_IMPORT_ERROR
 from _serial_recovery_helpers import effective_worker_count
 from shared.proc_group import pid_running
 from shared.verify_admission import nice_prefix
@@ -111,12 +113,6 @@ _VERIFY_USAGE_DUMP = (
     '  --scope <all|rust|gui|infra>  Restrict verification to a subsystem.\n'
 )
 
-_CONFTEST_IMPORT_ERROR = (
-    "ImportError while loading conftest '/wt/fused-memory/tests/conftest.py'.",
-    'tests/conftest.py:12: in <module>',
-    '    import openai',
-    "E   ModuleNotFoundError: No module named 'openai'",
-)
 _TRACEBACK_IMPORT_ERROR = (
     'Traceback (most recent call last):',
     '  File "/p/cli.py", line 3, in <module>',
@@ -525,7 +521,7 @@ class TestConfirmUnconfirmable:
     @pytest.mark.parametrize(
         ('lines', 'returncode', 'detail'),
         [
-            (_CONFTEST_IMPORT_ERROR, 4, "exit 4: ModuleNotFoundError: No module named 'openai'"),
+            (CONFTEST_IMPORT_ERROR, 4, "exit 4: ModuleNotFoundError: No module named 'openai'"),
             (_TRACEBACK_IMPORT_ERROR, 1, "exit 1: ImportError: cannot import name 'X' from 'y' (/p/y.py)"),
         ],
         ids=['conftest-load', 'traceback'],
@@ -560,7 +556,7 @@ class TestConfirmUnconfirmable:
         ],
         ids=['no-import-error', 'indented-or-mid-line'],
     )
-    async def test_import_error_text_not_starting_a_line_is_not_an_import_error(
+    async def test_a_log_without_a_line_starting_with_an_import_error_names_no_import_error(
         self, tmp_path: Path, lines: tuple[str, ...],
     ) -> None:
         log = tmp_path / 'detect.log'
@@ -571,6 +567,29 @@ class TestConfirmUnconfirmable:
 
         assert outcome == Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '3')
         assert runner.calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kind', ['missing', 'directory'])
+    async def test_an_unreadable_detect_log_keeps_red_named_no_test_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str,
+    ) -> None:
+        log = tmp_path / 'detect.log'
+        if kind == 'directory':
+            log.mkdir()
+        runner = _FakeRunner(_rerun())
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.offline_lane_confirm'):
+            outcome = await confirm(_generic(tmp_path), replace(_run(returncode=4), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '4')
+        assert runner.calls == []
+        warnings = [
+            record for record in caplog.records
+            if record.name == 'orchestrator.offline_lane_confirm' and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert str(log) in warnings[0].getMessage()
+        assert warnings[0].getMessage().startswith('offline-lane: unit detect run head=abcdef0123:')
 
     @pytest.mark.asyncio
     async def test_an_import_error_line_in_the_detail_is_capped(self, tmp_path: Path) -> None:
