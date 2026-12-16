@@ -27,18 +27,21 @@ new here.
 """
 from __future__ import annotations
 
+import argparse
 import collections
 import json
 import os
 import re
+import sys
 from collections.abc import Iterable, Sequence
-from dataclasses import astuple, dataclass, field
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, astuple, dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path, PurePath
 from typing import Final, TypeGuard
 
 import _checkout as _checkout
-from shared.project_layout import agent_transcripts_dir
+from shared.project_layout import CheckoutRootError, agent_transcripts_dir, default_project_root
 from shared.transcript_fields import is_list, is_non_empty_str, record_field
 
 # ----------------------------------------------------------------------------- constants
@@ -817,3 +820,199 @@ def aggregate(sessions: Iterable[ClassifiedSession]) -> Report:
         exclusions=dict(sorted(exclusions.items())),
         sessions_scanned=scanned,
     )
+
+
+# ----------------------------------------------------------------------------- rendering
+
+SCHEMA_VERSION: Final = 1
+_POOL_CHUNKSIZE: Final = 8
+
+PER_TYPE_HEADER: Final = (
+    'session type', 'project', 'sessions', 'offered tools/session', 'called tools/session',
+    'unused share (schemas)', 'unused share (all-in)', 'listing tokens/session',
+)
+PER_TOOL_HEADER: Final = ('tool', 'sessions offered', 'loads', 'calls', 'error calls', 'ToolSearch misses')
+
+
+@dataclass(frozen=True)
+class ReportParams:
+    """What a run covered, recorded in the JSON so a later comparison can re-run it like-for-like."""
+
+    since: date
+    until: date
+    project_roots: tuple[str, ...]
+    claude_projects_dir: str
+    generated_at: str
+
+
+def _tool_rows(tools: Iterable[tuple[str, ToolStats]]) -> list[dict]:
+    return [{'tool': name, 'server': tool_server(name), **asdict(stats)} for name, stats in tools]
+
+
+def _cell_json(cell: Cell) -> dict:
+    return {
+        'session_type': cell.session_type,
+        'project': cell.project,
+        'sessions': cell.sessions,
+        'offered_tools_per_session': round(cell.offered_tools_per_session, 2),
+        'called_tools_per_session': round(cell.called_tools_per_session, 2),
+        'input_tokens': cell.input_tokens,
+        'unused_schema_tokens': round(cell.unused_schema_tokens),
+        'unused_allin_tokens': round(cell.unused_allin_tokens),
+        'unused_share_schemas': round(cell.unused_share_schemas, 4),
+        'unused_share_allin': round(cell.unused_share_allin, 4),
+        'listing_tokens': round(cell.listing_tokens),
+        'tools': _tool_rows(cell.tools),
+    }
+
+
+def render_json(report: Report, params: ReportParams) -> dict:
+    """The report as a json.dumps-able document. Shares are rounded to 4 places, token figures to integers."""
+    return {
+        'schema_version': SCHEMA_VERSION,
+        'params': {
+            'since': params.since.isoformat(),
+            'until': params.until.isoformat(),
+            'project_roots': list(params.project_roots),
+            'claude_projects_dir': params.claude_projects_dir,
+            'generated_at': params.generated_at,
+        },
+        'token_ratios': {
+            'TOOL_JSON_CHARS_PER_TOKEN': TOOL_JSON_CHARS_PER_TOKEN,
+            'NAME_LIST_CHARS_PER_TOKEN': NAME_LIST_CHARS_PER_TOKEN,
+            'PROSE_CHARS_PER_TOKEN': PROSE_CHARS_PER_TOKEN,
+        },
+        'exclusions': dict(report.exclusions),
+        'sessions_scanned': report.sessions_scanned,
+        'cells': [_cell_json(cell) for cell in report.cells],
+        'tools': _tool_rows(report.tools),
+    }
+
+
+def md_table(header: Sequence[str], rows: Iterable[Sequence[object]]) -> str:
+    lines = ['| ' + ' | '.join(header) + ' |', '|' + '|'.join('---' for _ in header) + '|']
+    lines.extend('| ' + ' | '.join(str(value) for value in row) + ' |' for row in rows)
+    return '\n'.join(lines)
+
+
+def _percent(share: float) -> str:
+    return f'{share * 100:.1f}%'
+
+
+def render_markdown(report: Report) -> str:
+    valid = sum(cell.sessions for cell in report.cells)
+    excluded = ', '.join(f'{reason} {count}' for reason, count in report.exclusions.items()) or 'none'
+    per_type = md_table(PER_TYPE_HEADER, (
+        (
+            cell.session_type, cell.project, cell.sessions,
+            f'{cell.offered_tools_per_session:.1f}', f'{cell.called_tools_per_session:.1f}',
+            _percent(cell.unused_share_schemas), _percent(cell.unused_share_allin),
+            round(cell.listing_tokens / cell.sessions),
+        )
+        for cell in report.cells
+    ))
+    per_tool = md_table(PER_TOOL_HEADER, (
+        (name, stats.sessions_offered, stats.loads, stats.calls, stats.error_calls, stats.toolsearch_misses)
+        for name, stats in report.tools
+        if stats.calls or stats.error_calls or stats.toolsearch_misses
+    ))
+    return (
+        '# Tool surface report\n\n'
+        f'{report.sessions_scanned} transcripts scanned, {valid} valid sessions; excluded: {excluded}.\n\n'
+        '## Per session type x project\n\n'
+        f'{per_type}\n\n'
+        '## Per tool (tools with calls, error calls or ToolSearch misses)\n\n'
+        f'{per_tool}\n'
+    )
+
+
+# ----------------------------------------------------------------------------- CLI
+
+
+def _iso_date(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'{text!r} is not a date (YYYY-MM-DD)') from None
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f'{text!r} is not an integer >= 1')
+    return value
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    today = datetime.now(UTC).date()
+    parser = argparse.ArgumentParser(description=(__doc__ or '').splitlines()[0])
+    parser.add_argument('--since', type=_iso_date, default=today - timedelta(days=7),
+                        help='first UTC day, by transcript mtime (default: 7 days ago)')
+    parser.add_argument('--until', type=_iso_date, default=today, help='last UTC day, inclusive (default: today)')
+    parser.add_argument('--project-root', action='append', type=Path, default=None,
+                        help='a project whose dispatched-agent archive is read; repeatable '
+                             '(default: the main checkout enclosing this script)')
+    parser.add_argument('--claude-projects-dir', type=Path, default=Path.home() / '.claude' / 'projects',
+                        help="the CLI's own transcript dir (default: ~/.claude/projects)")
+    parser.add_argument('--json', type=Path, default=None, dest='json_path', help='write the JSON report here')
+    parser.add_argument('--md', type=Path, default=None, dest='md_path',
+                        help='write the markdown here instead of stdout')
+    parser.add_argument('--jobs', type=_positive_int, default=1, help='scanner processes (default: 1)')
+    return parser
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.until < args.since:
+        parser.error(f'--until {args.until} is earlier than --since {args.since}')
+    if args.project_root is None:
+        try:
+            args.project_root = [default_project_root()]
+        except CheckoutRootError as exc:
+            parser.error(f'no --project-root given and none can be derived: {exc}')
+    args.project_root = [Path(root).resolve() for root in args.project_root]
+    return args
+
+
+def _scan_all(paths: Sequence[str], jobs: int) -> list[SessionScan]:
+    if jobs == 1:
+        return [scan_transcript(path) for path in paths]
+    with ProcessPoolExecutor(jobs) as pool:
+        return list(pool.map(scan_transcript, paths, chunksize=_POOL_CHUNKSIZE))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    refs = discover(args.project_root, args.claude_projects_dir, Window(args.since, args.until))
+    scans = _scan_all([ref.path for ref in refs], args.jobs)
+    report = aggregate(classify(zip(refs, scans, strict=True), args.project_root))
+    params = ReportParams(
+        since=args.since,
+        until=args.until,
+        project_roots=tuple(str(root) for root in args.project_root),
+        claude_projects_dir=str(args.claude_projects_dir),
+        generated_at=datetime.now(UTC).isoformat(timespec='seconds'),
+    )
+    if args.json_path is not None:
+        document = json.dumps(render_json(report, params), indent=1, sort_keys=True)
+        args.json_path.write_text(document + '\n', encoding='utf-8')
+    markdown = render_markdown(report)
+    if args.md_path is not None:
+        args.md_path.write_text(markdown, encoding='utf-8')
+    else:
+        sys.stdout.write(markdown)
+    valid = sum(cell.sessions for cell in report.cells)
+    print(f'tool_surface_report: {len(refs)} transcripts scanned, {valid} valid sessions, '
+          f'exclusions {report.exclusions}', file=sys.stderr)
+    return 0
+
+
+# The guard is load-bearing: under the spawn and forkserver start methods
+# (forkserver is CPython 3.14's Linux default) each pool worker re-imports
+# this file, and must not re-run the report.
+if __name__ == '__main__':
+    sys.exit(main())
