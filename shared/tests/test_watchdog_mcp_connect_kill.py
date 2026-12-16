@@ -9,6 +9,16 @@ and only this process's delta may decide. Record shapes: ``_deferred_tools_delta
 A run the watch must NOT kill ends on an event, not a deadline: the fake CLI
 exits normally once the watchdog has made enough polls that a kill, had one
 been due, would already have fired (``_watch_to_normal_exit``).
+
+Polls are counted without stand-ins for the transcript reads.  The config dir
+is an ``ObservedConfigDir`` (``_transcript_fixtures``), and every read globs it
+once, so its lookups count every read.  A spy on ``shared.cli_invoke``'s
+``read_transcript_records`` binding counts the runner's DIRECT reads (the MCP
+watch's and the normal-exit read).  ``count_transcript_turns`` reads through
+``shared.transcript``'s own binding, which the spy does not see, so the turn
+polls are the lookups minus the direct reads.  The spy stays until a runner
+seam (θ, task 9850) can tell the two apart; ξ1 (task 9870) removes it, under
+``test_cli_invoke_layering.py::PATCH_ALLOWLIST``.
 """
 
 from __future__ import annotations
@@ -24,6 +34,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _deferred_tools_delta import assistant, delta, failed_entry, user
+from _transcript_fixtures import observed_config_dir
 from _watchdog_fakes import make_watchdog_proc
 
 from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
@@ -78,9 +89,12 @@ async def _watch(
     startup_grace_secs: float = _LONG_SECS,
     required_mcp_servers: frozenset[str] | None = _REQUIRED,
     proc: MagicMock | None = None,
+    on_lookup: Callable[[], None] | None = None,
 ) -> SubprocessResult:
     config_dir = tmp_path / 'cfg'
     _write_transcript(config_dir, records)
+    if on_lookup is not None:
+        config_dir = observed_config_dir(config_dir, on_lookup)
     child = proc if proc is not None else make_watchdog_proc()
     with (
         patch('shared.cli_invoke.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
@@ -107,8 +121,14 @@ class _Polls:
     #: Direct ``read_transcript_records`` calls: the MCP watch's, then the
     #: one read run_cli_subprocess makes after a normal exit.
     direct: list[str] = field(default_factory=list)
-    #: ``count_transcript_turns`` calls: the startup-regime poll, once per iteration until a turn.
-    turns: list[str] = field(default_factory=list)
+    #: Every transcript read, counted at the config dir's glob.
+    lookups: int = 0
+
+    @property
+    def turns(self) -> int:
+        """The startup-regime turn polls, once per iteration until a turn: every
+        read that is not a direct one."""
+        return self.lookups - len(self.direct)
 
     @property
     def mcp(self) -> int:
@@ -152,8 +172,10 @@ async def _watch_to_normal_exit(
 ) -> tuple[SubprocessResult, _Polls]:
     """Run the watch until *exit_when* holds of its polls, then let the CLI exit 0.
 
-    Each poll is recorded when it STARTS, so a condition on a later poll means
-    every earlier iteration, kill check included, has completed.
+    Each poll is recorded when it STARTS (at its config-dir lookup), so a
+    condition on a later poll means every earlier iteration, kill check
+    included, has completed.  A direct read is noted by the spy before its
+    lookup, so ``polls.turns`` is exact at every lookup.
     """
     polls = _Polls()
     polled_enough = asyncio.Event()
@@ -161,29 +183,21 @@ async def _watch_to_normal_exit(
 
     def note_poll() -> None:
         # The reads run in the default executor (task 3925), off the loop.
+        polls.lookups += 1
         if exit_when(polls):
             loop.call_soon_threadsafe(polled_enough.set)
 
-    def mcp_read(config_dir: Path, session_id: str) -> list[dict] | None:
+    def direct_read(config_dir: Path, session_id: str) -> list[dict] | None:
         polls.direct.append(session_id)
-        note_poll()
         return read_transcript_records(config_dir, session_id)
 
-    def turn_count(config_dir: Path, session_id: str) -> int | None:
-        polls.turns.append(session_id)
-        note_poll()
-        records = read_transcript_records(config_dir, session_id)
-        return None if records is None else sum(r.get('type') == 'assistant' for r in records)
-
-    with (
-        patch('shared.cli_invoke.read_transcript_records', side_effect=mcp_read),
-        patch('shared.cli_invoke.count_transcript_turns', side_effect=turn_count),
-    ):
+    with patch('shared.cli_invoke.read_transcript_records', side_effect=direct_read):
         result = await _watch(
             tmp_path,
             records,
             required_mcp_servers=required_mcp_servers,
             proc=_normal_exit_proc(polled_enough),
+            on_lookup=note_poll,
         )
     return result, polls
 
@@ -232,7 +246,7 @@ async def test_an_optional_server_failure_is_not_killed(tmp_path: Path) -> None:
     ]
 
     result, polls = await _watch_to_normal_exit(
-        tmp_path, records, exit_when=lambda polls: len(polls.turns) >= 3,
+        tmp_path, records, exit_when=lambda polls: polls.turns >= 3,
     )
 
     _assert_normal_exit(result)
@@ -272,7 +286,7 @@ async def test_a_delta_without_the_failed_field_is_not_killed(tmp_path: Path) ->
     records = [user(_this_process(0)), delta(timestamp=_this_process(25), failed=None)]
 
     result, polls = await _watch_to_normal_exit(
-        tmp_path, records, exit_when=lambda polls: len(polls.turns) >= 3,
+        tmp_path, records, exit_when=lambda polls: polls.turns >= 3,
     )
 
     _assert_normal_exit(result)
@@ -291,12 +305,12 @@ async def test_no_required_servers_means_no_mcp_watch_reads(tmp_path: Path) -> N
     result, polls = await _watch_to_normal_exit(
         tmp_path,
         _first_start_failing(),
-        exit_when=lambda polls: len(polls.turns) >= 3,
+        exit_when=lambda polls: polls.turns >= 3,
         required_mcp_servers=None,
     )
 
     _assert_normal_exit(result)
-    assert len(polls.turns) >= 3
+    assert polls.turns >= 3
     assert polls.mcp == 0
 
 
@@ -310,11 +324,11 @@ async def test_a_never_settling_transcript_stops_being_read_once_the_watch_bound
     caplog.set_level(logging.WARNING, logger='shared.cli_invoke')
     with patch('shared.cli_invoke._MCP_CONNECT_WATCH_SECS', watch_secs):
         result, polls = await _watch_to_normal_exit(
-            tmp_path, [user(_this_process(0))], exit_when=lambda polls: len(polls.turns) >= 5,
+            tmp_path, [user(_this_process(0))], exit_when=lambda polls: polls.turns >= 5,
         )
 
     _assert_normal_exit(result)
-    assert len(polls.turns) >= 5
+    assert polls.turns >= 5
     disarm_lines = [r for r in caplog.records if 'MCP watch disarmed' in r.getMessage()]
     if disarmed:
         assert polls.mcp == 1
