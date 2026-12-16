@@ -8,12 +8,17 @@ records repeat tool names and prompt text without being turns.
 """
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
 from typing import Any
 
 import audit_resume_charter_breaches as arc
 import pytest
+from legibility.inventory import encode_cwd
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
 
 MERGE_REQUEST = 'mcp__escalation__merge_request'
@@ -362,3 +367,141 @@ class TestBashGitMutation:
     )
     def test_a_command_that_moves_no_ref_is_not_captured(self, command: str) -> None:
         assert _bash_calls(command) == ()
+
+
+# ─── census() over transcript files ─────────────────────────────────────────
+
+SRC = '/home/leo/src'
+SINCE, UNTIL = date(2026, 7, 27), date(2026, 8, 10)
+UPDATE_TASK = 'mcp__fused-memory__update_task'
+
+
+def _write(root: Path, transcript: Transcript, records: list[dict[str, Any]]) -> Path:
+    path = root / encode_cwd(transcript.cwd) / f'{transcript.session_id}.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(json.dumps(record) + '\n' for record in records), encoding='utf-8')
+    return path
+
+
+def _breached(transcript: Transcript, tool_use_id: str = 'toolu_post') -> list[dict[str, Any]]:
+    """A rotation that resumed and then queued a merge, which the charter forbids."""
+    return transcript.rotation(
+        transcript.user(CAP_HIT_RESUME_PROMPT, 5),
+        transcript.tool_use(tool_use_id, MERGE_REQUEST, MERGE_INPUT, 6),
+    )
+
+
+def _census(root: Path, **kwargs: Any) -> arc.Census:
+    return arc.census(root, [SRC], SINCE, UNTIL, **kwargs)
+
+
+class TestCensusWalk:
+    def test_it_walks_every_member_project_and_skips_non_members(self, tmp_path: Path) -> None:
+        reify = Transcript(session_id='s-reify', cwd=f'{SRC}/reify')
+        factory = Transcript(session_id='s-df', cwd=f'{SRC}/dark-factory')
+        outsider = Transcript(session_id='s-opt', cwd='/opt/elsewhere')
+        for transcript in (reify, factory, outsider):
+            _write(tmp_path, transcript, _breached(transcript))
+        measured = _census(tmp_path)
+        assert measured.rotations_scanned == 2
+        assert {scan.cwd for scan in measured.rotations} == {reify.cwd, factory.cwd}
+
+    def test_it_keeps_only_sessions_dated_inside_the_inclusive_window(self, tmp_path: Path) -> None:
+        days = {'s-before': '2026-07-26', 's-first': '2026-07-27', 's-last': '2026-08-10', 's-after': '2026-08-11'}
+        for session_id, day in days.items():
+            transcript = Transcript(session_id=session_id, day=day)
+            _write(tmp_path, transcript, _breached(transcript, f'toolu_{session_id}'))
+        measured = _census(tmp_path)
+        assert {scan.session_id for scan in measured.rotations} == {'s-first', 's-last'}
+        assert measured.since == SINCE and measured.until == UNTIL
+
+    def test_a_projects_root_that_is_not_a_directory_is_refused(self, tmp_path: Path) -> None:
+        missing = tmp_path / 'nowhere'
+        a_file = tmp_path / 'projects.txt'
+        a_file.write_text('not a tree')
+        for root in (missing, a_file):
+            with pytest.raises(NotADirectoryError, match=re.escape(str(root))):
+                _census(root)
+
+
+class TestCensusCounts:
+    def test_rotations_resumes_and_breaches_are_counted_per_rotation(self, tmp_path: Path) -> None:
+        breached = Transcript(session_id='s-breached')
+        chartered_only = Transcript(session_id='s-chartered')
+        never_resumed = Transcript(session_id='s-steady')
+        implementer = Transcript(session_id='s-implementer')
+        _write(tmp_path, breached, _breached(breached))
+        _write(tmp_path, chartered_only, chartered_only.rotation(
+            chartered_only.user(CAP_HIT_RESUME_PROMPT, 5),
+            chartered_only.tool_use('toolu_c', UPDATE_TASK, {'id': '12'}, 6),
+        ))
+        _write(tmp_path, never_resumed, never_resumed.rotation(
+            never_resumed.tool_use('toolu_n', MERGE_REQUEST, MERGE_INPUT, 2),
+        ))
+        _write(tmp_path, implementer, [
+            implementer.user('Implement task 12.'),
+            implementer.user(CAP_HIT_RESUME_PROMPT, 5),
+            implementer.tool_use('toolu_i', MERGE_REQUEST, MERGE_INPUT, 6),
+        ])
+        measured = _census(tmp_path)
+        assert (measured.rotations_scanned, measured.resumed_rotations, measured.breached_rotations) == (3, 2, 1)
+
+    def test_by_class_counts_class_phase_and_outcome(self, tmp_path: Path) -> None:
+        transcript = Transcript()
+        _write(tmp_path, transcript, transcript.rotation(
+            transcript.tool_use('toolu_1', MERGE_REQUEST, MERGE_INPUT, 1),
+            transcript.tool_result('toolu_1', '{"status": "queued"}', 2),
+            transcript.user(CAP_HIT_RESUME_PROMPT, 5),
+            transcript.tool_use('toolu_2', MERGE_REQUEST, MERGE_INPUT, 6),
+            transcript.tool_use('toolu_3', SET_TASK_STATUS, STATUS_INPUT, 7),
+            transcript.tool_result('toolu_3', '{"error": "unknown task"}', 8),
+        ))
+        assert dict(_census(tmp_path).by_class) == {
+            ('merge', arc.Phase.PRE_RESUME, arc.Outcome.OK): 1,
+            ('merge', arc.Phase.POST_RESUME, arc.Outcome.NO_RESULT): 1,
+            ('task_status', arc.Phase.POST_RESUME, arc.Outcome.ERROR): 1,
+        }
+
+    def test_a_tool_use_id_seen_in_two_files_is_counted_once(self, tmp_path: Path) -> None:
+        projects, archive = tmp_path / 'projects', tmp_path / 'archive'
+        transcript = Transcript()
+        _write(projects, transcript, _breached(transcript))
+        _write(archive / '3992', transcript, _breached(transcript))
+        measured = _census(projects, agent_transcript_roots=[archive])
+        assert sum(measured.by_class.values()) == 1
+        assert len(measured.roster()) == 1
+        assert (measured.rotations_scanned, measured.breached_rotations) == (1, 1)
+
+    def test_an_unreadable_transcript_is_reported_and_the_walk_continues(self, tmp_path: Path) -> None:
+        good, bad = Transcript(session_id='s-good'), Transcript(session_id='s-bad')
+        _write(tmp_path, good, _breached(good))
+        bad_path = _write(tmp_path, bad, _breached(bad, 'toolu_bad'))
+        # Past the reader's first decode chunk, so the header still reads and only the body fails.
+        padding = json.dumps(bad.assistant_text('x' * 70_000, 3)).encode()
+        with bad_path.open('ab') as handle:
+            handle.write(padding + b'\n' + b'{"type": "user", "x": "\xff\xfe"}\n')
+        measured = _census(tmp_path)
+        assert measured.unreadable == (bad_path,)
+        assert {scan.session_id for scan in measured.rotations} == {'s-good'}
+
+
+class TestRoster:
+    def test_each_entry_carries_the_call_and_where_it_was_found(self, tmp_path: Path) -> None:
+        transcript = Transcript()
+        path = _write(tmp_path, transcript, _breached(transcript))
+        (entry,) = _census(tmp_path).roster()
+        assert entry.entry_id == f'{transcript.session_id}:toolu_post'
+        assert (entry.session_id, entry.path, entry.cwd) == (transcript.session_id, path, transcript.cwd)
+        assert (entry.tool, entry.mutation_class, entry.chartered) == (MERGE_REQUEST, 'merge', False)
+        assert (entry.phase, entry.outcome, entry.timestamp) == (
+            arc.Phase.POST_RESUME, arc.Outcome.NO_RESULT, transcript.ts(6),
+        )
+        assert dict(entry.input) == MERGE_INPUT
+
+    def test_entry_ids_are_stable_across_runs(self, tmp_path: Path) -> None:
+        for session_id in ('s-1', 's-2'):
+            transcript = Transcript(session_id=session_id)
+            _write(tmp_path, transcript, _breached(transcript, f'toolu_{session_id}'))
+        first = [entry.entry_id for entry in _census(tmp_path).roster()]
+        second = [entry.entry_id for entry in _census(tmp_path).roster()]
+        assert first == second == ['s-1:toolu_s-1', 's-2:toolu_s-2']
