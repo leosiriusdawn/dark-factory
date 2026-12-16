@@ -14,6 +14,7 @@ import contextlib
 import os
 import sqlite3
 from collections.abc import MutableMapping
+from datetime import timedelta, timezone
 from pathlib import Path
 
 import aiosqlite
@@ -26,6 +27,7 @@ from shared.runs_read.query import (
     SchemaTooOld,
     Unreadable,
     open_runs_db,
+    parse_producer_timestamp,
     read_runs_db,
     read_runs_db_async,
     run_query,
@@ -453,3 +455,20 @@ def test_open_runs_db_refuses_an_absent_path_as_the_runs_store(tmp_path):
 
     assert excinfo.value.store is SqliteStore.RUNS
     assert excinfo.value.reason is TaskDbProblem.ABSENT
+
+
+def test_parse_producer_timestamp_answers_the_aware_instant():
+    parsed = parse_producer_timestamp("2026-10-27T10:00:00+00:00")
+    other = parse_producer_timestamp("2026-10-27T12:00:00+02:00")
+
+    assert parsed.utcoffset() == timedelta(0)
+    assert parsed == other
+    assert other.tzinfo == timezone(timedelta(hours=2))
+
+
+def test_parse_producer_timestamp_refuses_a_naive_text_naming_it():
+    with pytest.raises(ValueError) as excinfo:
+        parse_producer_timestamp("2026-10-27T10:00:00")
+
+    assert "2026-10-27T10:00:00" in str(excinfo.value)
+    assert "offset" in str(excinfo.value)

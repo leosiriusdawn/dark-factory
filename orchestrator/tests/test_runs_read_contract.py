@@ -36,6 +36,14 @@ from shared.cost_store import CostStore
 from shared.run_events import EventType
 from shared.runs_read.events import EventRow, events_of_types
 from shared.runs_read.fixture import write_runs_db_fixture
+from shared.runs_read.quality import (
+    LandingEvent,
+    TrainMemberLanding,
+    attributed_train_landings,
+    coalesced_train_landings,
+    done_merge_landings,
+    unrecognised_train_event_ids,
+)
 from shared.runs_read.query import Read, RunsQuery, read_runs_db
 from shared.runs_read.task_results import TaskResultRow, task_results_in_window
 
@@ -59,6 +67,10 @@ _PROJECT = "project-c"
 _TASK = "4242"
 _LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
 _EMITTED = (EventType.task_started, EventType.task_completed)
+_DONE_SHA = "d" * 40
+_TRAIN_SHA = "e" * 40
+_ATTRIBUTED_SHA = "f" * 40
+_TRAIN_MEMBER = "4243"
 
 
 T = TypeVar("T")
@@ -92,6 +104,31 @@ def _check_task_results(rows: list[TaskResultRow]) -> None:
     assert row.completed_at.tzinfo is not None
 
 
+def _check_done_merge_landings(rows: list[LandingEvent]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.merge_sha) == (_TASK, _DONE_SHA)
+    assert row.at.tzinfo is not None
+
+
+def _check_coalesced_train_landings(rows: list[TrainMemberLanding]) -> None:
+    assert [(r.task_id, r.position, r.train_size) for r in rows] == [
+        (_TASK, 0, 2), (_TRAIN_MEMBER, 1, 2),
+    ]
+    assert all(isinstance(r.task_id, str) for r in rows)
+    assert all(r.merge_sha == _TRAIN_SHA and r.at.tzinfo is not None for r in rows)
+    assert len({r.event_id for r in rows}) == 1
+
+
+def _check_attributed_train_landings(rows: list[LandingEvent]) -> None:
+    (row,) = rows
+    assert (row.task_id, row.merge_sha) == (_TASK, _ATTRIBUTED_SHA)
+    assert row.at.tzinfo is not None
+
+
+def _check_unrecognised_train_event_ids(ids: list[int]) -> None:
+    assert ids == []
+
+
 _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.events.events_of_types": _Row(
         build=lambda: events_of_types(_EMITTED),
@@ -100,6 +137,22 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
         check_real=_check_task_results,
+    ),
+    "shared.runs_read.quality.done_merge_landings": _Row(
+        build=done_merge_landings,
+        check_real=_check_done_merge_landings,
+    ),
+    "shared.runs_read.quality.coalesced_train_landings": _Row(
+        build=coalesced_train_landings,
+        check_real=_check_coalesced_train_landings,
+    ),
+    "shared.runs_read.quality.attributed_train_landings": _Row(
+        build=attributed_train_landings,
+        check_real=_check_attributed_train_landings,
+    ),
+    "shared.runs_read.quality.unrecognised_train_event_ids": _Row(
+        build=unrecognised_train_event_ids,
+        check_real=_check_unrecognised_train_event_ids,
     ),
 }
 
@@ -138,6 +191,18 @@ def _write_through_the_real_producers(db: Path) -> Path:
     events = EventStore(db, _RUN_ID)
     assert events.emit(EventType.task_started, task_id=_TASK) is not None
     assert events.emit(EventType.task_completed, task_id=_TASK, data={"outcome": "done"}) is not None
+    assert events.emit(
+        EventType.merge_finalized, task_id=_TASK,
+        data={"state": "done", "merge_sha": _DONE_SHA},
+    ) is not None
+    assert events.emit(
+        EventType.train_merged, task_id=_TASK,
+        data={"member_task_ids": [_TASK, _TRAIN_MEMBER], "merge_commit_sha": _TRAIN_SHA},
+    ) is not None
+    assert events.emit(
+        EventType.train_merged, task_id=_TASK,
+        data={"verdict": "attributed", "merge_sha": _ATTRIBUTED_SHA},
+    ) is not None
 
     runs = RunStore(db)
     runs.start_run(_RUN_ID, _PROJECT, now)
