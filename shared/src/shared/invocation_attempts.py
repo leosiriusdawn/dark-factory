@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = [
     'ATTEMPT_COLUMNS',
     'invocation_key_expression',
+    'invocation_key_sql',
     'invocation_key_sql_sync',
     'returned_attempt_predicate',
     'returned_attempt_sql',
@@ -122,3 +123,9 @@ async def returned_attempt_sql(db: aiosqlite.Connection, *, alias: str | None = 
     """Async twin of :func:`returned_attempt_sql_sync`; same contract."""
     columns = {row[0] for row in await db.execute_fetchall(_COLUMNS_SQL)}
     return returned_attempt_predicate(columns, alias=alias)
+
+
+async def invocation_key_sql(db: aiosqlite.Connection, *, alias: str | None = None) -> str:
+    """Async twin of :func:`invocation_key_sql_sync`; same contract."""
+    columns = {row[0] for row in await db.execute_fetchall(_COLUMNS_SQL)}
+    return invocation_key_expression(columns, alias=alias)

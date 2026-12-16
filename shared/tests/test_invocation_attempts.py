@@ -17,6 +17,7 @@ import pytest
 from shared.invocation_attempts import (
     ATTEMPT_COLUMNS,
     invocation_key_expression,
+    invocation_key_sql,
     invocation_key_sql_sync,
     returned_attempt_predicate,
     returned_attempt_sql,
@@ -314,6 +315,39 @@ class TestInvocationKey:
             conn.close()
 
         assert key == invocation_key_expression({'id', 'cost_usd'}, alias=alias)
+
+
+class TestInvocationKeyAsync:
+    """The async probe agrees with the sync one, on the dashboard's row factory."""
+
+    async def test_attempts_sharing_an_invocation_id_are_one_group(self, tmp_path: Path) -> None:
+        path = tmp_path / 'runs.db'
+        _keyed_attempt_db(path)
+
+        async with aiosqlite.connect(path) as db:
+            db.row_factory = aiosqlite.Row
+            key = await invocation_key_sql(db)
+            groups = await db.execute_fetchall(_GROUP_SQL.format(key=key))
+
+        assert sorted((row[1], row[2]) for row in groups) == [
+            (1, 0.75), (1, 1.5), (1, 2.5), (3, 2.0),
+        ]
+
+    @pytest.mark.parametrize('build', [_keyed_attempt_db, _legacy_db, _empty_db])
+    @pytest.mark.parametrize('alias', [None, 'i'])
+    async def test_matches_the_sync_probe(
+        self, tmp_path: Path, build, alias: str | None
+    ) -> None:
+        path = tmp_path / 'runs.db'
+        build(path)
+
+        conn = sqlite3.connect(path)
+        try:
+            expected = invocation_key_sql_sync(conn, alias=alias)
+        finally:
+            conn.close()
+        async with aiosqlite.connect(path) as db:
+            assert await invocation_key_sql(db, alias=alias) == expected
 
 
 class TestAttemptColumns:

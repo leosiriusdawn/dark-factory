@@ -2668,9 +2668,11 @@ class TestReturnedAttemptCounts:
         assert result['dark_factory']['total_spend'] == pytest.approx(2.75)
 
     @pytest.mark.asyncio
-    async def test_run_breakdown_lists_the_returned_attempt_and_costs_every_attempt(
+    async def test_run_breakdown_lists_one_entry_carrying_the_invocations_whole_spend(
         self, attempt_conn,
     ):
+        """The entry stands for the invocation, so its cost adds every attempt
+        and the entries sum to their task's cost."""
         result = await get_run_cost_breakdown(attempt_conn, days=7, now=_B9_NOW)
 
         by_run = {run['run_id']: run for run in result}
@@ -2680,7 +2682,7 @@ class TestReturnedAttemptCounts:
         assert task['task_id'] == 'tb9'
         assert task['title'] == 'B9 task'
         assert task['cost'] == pytest.approx(2.0)
-        assert [inv['cost_usd'] for inv in task['invocations']] == [pytest.approx(1.25)]
+        assert [inv['cost_usd'] for inv in task['invocations']] == [pytest.approx(2.0)]
         [legacy_task] = by_run['run-legacy']['tasks']
         assert by_run['run-legacy']['total_cost'] == pytest.approx(0.75)
         assert len(legacy_task['invocations']) == 1
