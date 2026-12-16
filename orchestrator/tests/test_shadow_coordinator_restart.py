@@ -8,7 +8,7 @@ run is gone re-runs from scratch or ends lost to restarts (task 11773).
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -20,7 +20,9 @@ from _shadow_coordinator_doubles import (
     RUN_ID,
     START,
     CoordinatorRig,
+    FakeClock,
     FakeRunner,
+    blank_token_endpoint_config,
     build_coordinator,
     make_task,
     restarted,
@@ -309,17 +311,42 @@ async def test_a_hard_killed_cell_re_runs_from_scratch_on_its_frozen_plan(rig):
     assert opened['data']['attempt'] == 2
 
 
+def _architect_rig_landed_at(tmp_path, costs, *, opened_after_landing: timedelta):
+    """An ARCHITECT orphan, opened *opened_after_landing* after a landing, re-run an hour later.
+
+    A landing's ``finished_at`` is the wall clock at emit, so the fake clock is
+    set from it: the orphan opened at landing + *opened_after_landing* and the
+    restart comes an hour after the landing.
+    """
+    config = shadow_config(shapes=[ShadowShape.ARCHITECT], candidates=['architect-opus-max'])
+    placeholder = build_coordinator(tmp_path, costs, config=config)
+    placeholder.events.emit(EventType.merge_finalized, task_id='5387', data={
+        'request_id': 'req-5387', 'branch': 'task/5387', 'state': 'done', 'merge_sha': 'f' * 40,
+    })
+    landing = placeholder.events.latest_merge_finalized(task_id='5387', cross_run=True)
+    assert landing is not None
+    landed_at = datetime.fromisoformat(landing['finished_at'])
+    rig = build_coordinator(
+        tmp_path, costs, config=config, clock=FakeClock(landed_at + timedelta(hours=1)),
+        store=placeholder.store,
+    )
+    opened_at = landed_at + opened_after_landing
+    orphan = _orphan(
+        rig, shape=ShadowShape.ARCHITECT, candidate='architect-opus-max',
+        opened_at=opened_at, running_at=opened_at + timedelta(minutes=1),
+        settle_deadline=opened_at + timedelta(hours=168),
+    )
+    rig.store.insert_shadow_cell(orphan, inputs=_kept('5387', plan=None))
+    return rig, orphan
+
+
 @pytest.mark.asyncio
 async def test_a_re_run_settles_at_once_against_a_landing_made_while_it_was_interrupted(
     tmp_path, costs,
 ):
-    config = shadow_config(shapes=[ShadowShape.ARCHITECT], candidates=['architect-opus-max'])
-    rig = build_coordinator(tmp_path, costs, config=config)
-    orphan = _orphan(rig, shape=ShadowShape.ARCHITECT, candidate='architect-opus-max')
-    rig.store.insert_shadow_cell(orphan, inputs=_kept('5387', plan=None))
-    rig.events.emit(EventType.merge_finalized, task_id='5387', data={
-        'request_id': 'req-5387', 'branch': 'task/5387', 'state': 'done', 'merge_sha': 'f' * 40,
-    })
+    rig, orphan = _architect_rig_landed_at(
+        tmp_path, costs, opened_after_landing=-timedelta(minutes=30),
+    )
 
     sweep = await rig.coordinator.reconcile_on_start()
     await rig.coordinator.join()
@@ -330,6 +357,24 @@ async def test_a_re_run_settles_at_once_against_a_landing_made_while_it_was_inte
     row = _row(rig, orphan.cell_id)
     assert row.state is _S.SETTLED
     assert (row.reference_kind, row.reference_sha) == (ReferenceKind.LANDED, 'f' * 40)
+    assert row.attempts == 2
+    assert row.opened_at == orphan.opened_at
+
+
+@pytest.mark.asyncio
+async def test_a_re_run_does_not_settle_against_a_landing_made_before_it_opened(
+    tmp_path, costs,
+):
+    rig, orphan = _architect_rig_landed_at(
+        tmp_path, costs, opened_after_landing=timedelta(minutes=30),
+    )
+
+    sweep = await rig.coordinator.reconcile_on_start()
+    await rig.coordinator.join()
+
+    assert sweep == RestartSweep(reopened=(orphan.cell_id,), lost=())
+    row = _row(rig, orphan.cell_id)
+    assert row.state is _S.AWAITING_REFERENCE
     assert row.attempts == 2
 
 
@@ -398,6 +443,12 @@ def _nothing_kept(rig: CoordinatorRig) -> ShadowCell:
     return cell
 
 
+def _blank_credential(rig: CoordinatorRig) -> ShadowCell:
+    blank = blank_token_endpoint_config()
+    rig.candidates[blank.name] = blank
+    return _rerunnable(rig, candidate=blank.name)
+
+
 def _steward(rig: CoordinatorRig) -> ShadowCell:
     cell = steward_cell(
         state=_S.RUNNING, run_id='run-dead', opened_at=rig.clock.now() - timedelta(hours=1),
@@ -416,6 +467,7 @@ _LOST_CASES = {
     'isolation_unavailable': (_isolation_down, None),
     'plan_not_kept': (_no_plan, None),
     'unknown_candidate': (lambda rig: _rerunnable(rig, candidate='no-such-candidate'), None),
+    'no_credentials': (_blank_credential, None),
     'task_not_kept': (_nothing_kept, None),
     'shape_not_rerun': (_steward, None),
     'attempts_spent': (
@@ -448,6 +500,7 @@ async def test_an_orphan_that_may_not_re_run_is_lost_to_restarts_naming_why(
     assert (row.state, row.reason) == (_S.FAILED, 'lost_to_restarts')
     assert row.run_ended_at == rig.clock.now()
     assert row.settled_at is None
+    assert (row.abandoned_cost_usd, row.abandoned_cost_credits) == (None, None)
     assert rig.runner.prepared == []
     [ended] = rig.events_of(EventType.shadow_cell_ended)
     assert ended['data']['cell_id'] == orphan.cell_id

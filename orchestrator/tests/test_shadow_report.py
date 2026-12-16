@@ -20,6 +20,7 @@ from _shadow_report_seed import (
     CANDIDATE,
     CONTRACTED_COLUMNS,
     INCUMBENT,
+    LOST_TO_RESTARTS,
     OPENED_AT,
     OTHER_CANDIDATE,
     PROJECT_ID,
@@ -197,6 +198,23 @@ class TestRestarts:
         line = _line(report, CANDIDATE)
         assert (line.abandoned_cost_usd, line.abandoned_cost_credits) == (None, None)
         assert table_row(render_text(report), CANDIDATE)['abandoned $'] == 'unmeasured'
+
+    @pytest.mark.asyncio
+    async def test_a_cell_lost_at_its_first_attempt_renders_the_line_unmeasured(self, project):
+        seed_scored_cell(project)
+        seed_cell(
+            project.store, state=ShadowCellState.FAILED, reason=LOST_TO_RESTARTS,
+            abandoned_cost_usd=None, abandoned_cost_credits=None,
+        )
+
+        report = await _report(project)
+
+        line = _line(report, CANDIDATE)
+        assert (line.rerun, line.lost_to_restarts) == (0, 1)
+        assert (line.abandoned_cost_usd, line.abandoned_cost_credits) == (None, None)
+        assert table_row(render_text(report), CANDIDATE)['abandoned $'] == 'unmeasured'
+        [payload] = json.loads(json.dumps(report.to_dict()))['lines']
+        assert payload['abandoned_cost_usd'] is None
 
     @pytest.mark.asyncio
     async def test_a_measured_abandoned_attempt_renders_its_dollars(self, project):

@@ -1358,7 +1358,7 @@ class ShadowCoordinator:
         if end is not None:
             return _Lost(cell, end)
         request = await self._rerun_request(cell)
-        if isinstance(request, RerunRefusal):
+        if not isinstance(request, CellRequest):
             return _Lost(cell, RestartEnd(refusal=request))
         reopened = await asyncio.to_thread(
             self._deps.store.reopen_shadow_cell,
@@ -1372,8 +1372,10 @@ class ShadowCoordinator:
             host=resources.host,
         )
 
-    async def _rerun_request(self, cell: ShadowCell) -> CellRequest | RerunRefusal:
-        """What a re-run of *cell* is driven with, or the input it lacks.
+    async def _rerun_request(
+        self, cell: ShadowCell,
+    ) -> CellRequest | RerunRefusal | ShadowSkipReason:
+        """What a re-run of *cell* is driven with, or why it may not run.
 
         The resolved candidate and what the cell was handed at open: the task
         record and, for a shape that runs one, the plan. Never the live record
@@ -1381,6 +1383,11 @@ class ShadowCoordinator:
         planning architect's premise correction rewrites the description and
         may retitle the task, so a re-run handed either would no longer be
         paired with production's run.
+
+        The candidate passes the arm gates a fresh open applies
+        (``shadow_open_policy.py::decide_arm``). A restart is when a blanked
+        credential takes effect, and a re-run that then fails at the provider
+        would count toward the failure streak, which restarts must not feed.
         """
         try:
             candidate = self._deps.resolve_candidate(cell.candidate)
@@ -1389,6 +1396,10 @@ class ShadowCoordinator:
             candidate = None
         if candidate is None:
             return RerunRefusal.UNKNOWN_CANDIDATE
+        [arm] = await asyncio.to_thread(self._arm_inputs, (candidate,))
+        arm_refusal = decide_arm(arm)
+        if arm_refusal is not None:
+            return arm_refusal
         inputs = await asyncio.to_thread(self._deps.store.shadow_cell_inputs, cell.cell_id)
         if inputs is None:
             return RerunRefusal.TASK_NOT_KEPT

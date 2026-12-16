@@ -789,8 +789,12 @@ def _dollars(cost: CostPerUsable) -> str:
 
 
 def _abandoned_dollars(line: ReportLine) -> str:
-    """'-' without a re-run cell, 'unmeasured' while any abandoned attempt's spend is unknown."""
-    if not line.rerun:
+    """'-' when no attempt was abandoned, 'unmeasured' while any abandoned attempt's spend is unknown.
+
+    A re-run cell abandoned its earlier attempts; a cell lost to restarts
+    abandoned its final one too, even at its first attempt.
+    """
+    if not (line.rerun or line.lost_to_restarts):
         return _NO_FIGURE
     if line.abandoned_cost_usd is None:
         return _UNMEASURED_FIGURE

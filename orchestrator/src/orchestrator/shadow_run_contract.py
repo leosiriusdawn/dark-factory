@@ -19,7 +19,7 @@ from typing import Protocol
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.event_store import ShadowSkipReason
-from orchestrator.run_store import CellChange, ShadowCell
+from orchestrator.run_store import LOST_TO_RESTARTS_REASON, CellChange, ShadowCell
 from orchestrator.shadow_steward import StewardCellResult
 from orchestrator.shadow_types import ShadowCellState, ShadowSubject
 from orchestrator.workflow_types import StewardL0
@@ -54,7 +54,7 @@ class CellEndReason(StrEnum):
     PROVIDER_LIMIT = 'provider_limit'
     RUNNER_RAISED = 'runner_raised'
     STUCK = 'stuck'
-    LOST_TO_RESTARTS = 'lost_to_restarts'
+    LOST_TO_RESTARTS = LOST_TO_RESTARTS_REASON
 
 
 def runner_raised_reason(exc: BaseException) -> str:

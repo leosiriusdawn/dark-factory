@@ -11,6 +11,7 @@ from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NoReturn, get_type_hints
 
 from shared.quality_series.rows import CharterClass
@@ -56,6 +57,19 @@ def _utc_iso(moment: datetime) -> str:
 
 
 _ABANDONED_COST_FIELDS = ('abandoned_cost_usd', 'abandoned_cost_credits')
+
+# The abandoned spend an abandoned attempt records: unmeasured, since only a
+# run's end writes cost (``shadow_run_contract.py::run_end_change``) and no
+# runner reports an interrupted run's spend. A change that measures that
+# spend replaces this constant where it is written.
+_UNMEASURED_ABANDONED_SPEND: Mapping[str, float | None] = MappingProxyType(
+    {name: None for name in _ABANDONED_COST_FIELDS}
+)
+
+# The end reason of a cell whose final attempt a restart abandoned (task 11773).
+# ``shadow_run_contract.py::CellEndReason.LOST_TO_RESTARTS`` takes its value
+# from here: the store records that attempt's spend as unmeasured.
+LOST_TO_RESTARTS_REASON = 'lost_to_restarts'
 
 
 class RunExitKind(StrEnum):
@@ -222,12 +236,13 @@ class ShadowCell:
         attempts = self.attempts
         if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
             self._refuse(f'attempts must be an int >= 1 (got attempts={attempts!r})')
+        lost = self.state is ShadowCellState.FAILED and self.reason == LOST_TO_RESTARTS_REASON
         for name in _ABANDONED_COST_FIELDS:
             value = getattr(self, name)
-            if attempts == 1 and value != 0:
+            if attempts == 1 and value != 0 and not (lost and value is None):
                 self._refuse(
-                    f'a first attempt abandoned nothing, so {name} must be 0 '
-                    f'(got attempts=1, {name}={value!r})'
+                    f'a first attempt abandoned nothing unless it was lost to restarts '
+                    f'(unmeasured), so {name} must be 0 (got attempts=1, {name}={value!r})'
                 )
             if value is not None and not value >= 0:
                 self._refuse(f'{name} must be None (unmeasured) or >= 0 (got {value!r})')
@@ -578,6 +593,8 @@ def _successor_cell(cell: ShadowCell, change: CellChange) -> ShadowCell:
         carried['run_ended_at'] = change.at
     if change.state.stamps_settled_at:
         carried['settled_at'] = change.at
+    if change.state is ShadowCellState.FAILED and change.reason == LOST_TO_RESTARTS_REASON:
+        carried.update(_UNMEASURED_ABANDONED_SPEND)
     return replace(cell, state=change.state, **carried)
 
 
@@ -591,17 +608,6 @@ _ADVANCE_SHADOW_CELL_SQL = (
 _REOPEN_SHADOW_CELL_SQL = _ADVANCE_SHADOW_CELL_SQL + ' AND run_id IS :expected_run_id'
 
 
-def _abandoned_spend(cell: ShadowCell) -> dict[str, float | None]:
-    """The abandoned spend a re-open records: unmeasured, since a held row carries no spend.
-
-    Only a run's end writes cost (``shadow_run_contract.py::run_end_change``),
-    and no runner reports an interrupted run's spend. A change that measures
-    it edits only this helper.
-    """
-    del cell
-    return {name: None for name in _ABANDONED_COST_FIELDS}
-
-
 def _reopened_cell(cell: ShadowCell, run_id: str) -> ShadowCell:
     """*cell* as a fresh attempt held by *run_id*; ``replace`` re-runs every invariant."""
     return replace(
@@ -613,7 +619,7 @@ def _reopened_cell(cell: ShadowCell, run_id: str) -> ShadowCell:
         running_at=None,
         cost_usd=0.0,
         cost_credits=0.0,
-        **_abandoned_spend(cell),
+        **_UNMEASURED_ABANDONED_SPEND,
     )
 
 

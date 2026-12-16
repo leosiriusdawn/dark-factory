@@ -189,6 +189,22 @@ class TestShadowCellInvariants:
         with pytest.raises(ValueError, match=field):
             _cell(cost_basis=CostBasis.SUBSCRIPTION, **{field: value})
 
+    def test_a_first_attempt_lost_to_restarts_may_leave_its_spend_unmeasured(self):
+        cell = _cell(
+            state=ShadowCellState.FAILED, reason=CellEndReason.LOST_TO_RESTARTS.value,
+            run_ended_at=_OPENED_AT + timedelta(hours=1),
+            abandoned_cost_usd=None, abandoned_cost_credits=None,
+        )
+        assert (cell.attempts, cell.abandoned_cost_usd) == (1, None)
+
+    def test_a_first_attempt_failed_otherwise_abandoned_nothing(self):
+        with pytest.raises(ValueError, match='abandoned_cost_usd'):
+            _cell(
+                state=ShadowCellState.FAILED, reason='runner_raised:OSError',
+                run_ended_at=_OPENED_AT + timedelta(hours=1),
+                abandoned_cost_usd=None, abandoned_cost_credits=None,
+            )
+
     @pytest.mark.parametrize('value', [None, 0.0, 1.25])
     def test_a_re_run_cell_accepts_an_unmeasured_or_non_negative_abandoned_cost(self, value):
         cell = _cell(

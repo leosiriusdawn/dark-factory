@@ -1033,7 +1033,9 @@ soft-cancels every in-flight task, so an abandoned claim is the common case, not
 >   `settle_deadline`, so a landing made while the cell was interrupted settles it at once.
 >   The re-open skips the per-task gates (sampling, already-open, base) and respects
 >   `shadow_eval` `enabled`/shapes, the pause, isolation, the daily budget and the host
->   (`shadow_open_policy.py::decide_reopen`).
+>   (`shadow_open_policy.py::decide_reopen`), then the candidate's arm gates, credentials and
+>   recent credit exhaustion (`shadow_open_policy.py::decide_arm`): a re-run that fails at the
+>   provider would feed the failure streak, which restarts must not.
 > - **Some cells end `failed` with reason `lost_to_restarts`:** one interrupted by three
 >   restarts, a steward cell (its comparison context does not survive the process), one whose
 >   re-run is refused, and one whose candidate no longer resolves, or whose task record or
@@ -1043,12 +1045,14 @@ soft-cancels every in-flight task, so an abandoned claim is the common case, not
 >   `orphaned_by_restart` and `cancelled_at_shutdown` are retired; nothing writes them.
 > - **The row records `attempts` and the abandoned attempts' spend**
 >   (`abandoned_cost_usd`, `abandoned_cost_credits`), apart from `cost_usd`, which stays the
->   finishing attempt's own. NULL means unmeasured: an interrupted run reports no spend.
+>   finishing attempt's own. NULL means unmeasured: an interrupted run reports no spend. A
+>   cell lost to restarts abandoned its final attempt too, so even a first attempt records
+>   its abandoned spend as NULL.
 > - **Cells lost to restarts are outside the failure streak:** they neither extend nor break
 >   it, as a cap-excluded run does not.
 > - **The report (C5) shows per line** `lost to restarts` (split from `failed`, as `stuck` is
 >   from `cap_excluded`), `re-run` (cells with more than one attempt) and `abandoned $`
->   (`unmeasured` while any re-run cell's spend is NULL).
+>   (`unmeasured` while any re-run or lost cell's spend is NULL).
 > - Reclaiming the detached worktrees of cells that end `lost_to_restarts` stays with
 >   task 7529.
 

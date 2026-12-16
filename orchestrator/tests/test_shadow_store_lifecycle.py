@@ -182,6 +182,30 @@ class TestAdvanceShadowCell:
         assert updated.run_ended_at == _AT
         assert store.get_shadow_cell(_CELL_ID) == updated
 
+    def test_a_first_attempt_lost_to_restarts_records_its_spend_unmeasured(self, store):
+        store.insert_shadow_cell(_cell(state=_S.RUNNING))
+
+        updated = store.advance_shadow_cell(
+            _CELL_ID, expected=_S.RUNNING,
+            change=CellChange(state=_S.FAILED, at=_AT, reason='lost_to_restarts'),
+        )
+
+        assert updated is not None
+        assert updated.attempts == 1
+        assert (updated.abandoned_cost_usd, updated.abandoned_cost_credits) == (None, None)
+        assert store.get_shadow_cell(_CELL_ID) == updated
+
+    def test_any_other_failure_abandons_nothing(self, store):
+        store.insert_shadow_cell(_cell(state=_S.RUNNING))
+
+        updated = store.advance_shadow_cell(
+            _CELL_ID, expected=_S.RUNNING,
+            change=CellChange(state=_S.FAILED, at=_AT, reason='runner_raised:OSError'),
+        )
+
+        assert updated is not None
+        assert (updated.abandoned_cost_usd, updated.abandoned_cost_credits) == (0.0, 0.0)
+
     @pytest.mark.parametrize(
         'stored,change',
         [
