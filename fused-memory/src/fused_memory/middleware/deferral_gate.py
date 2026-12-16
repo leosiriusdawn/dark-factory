@@ -120,6 +120,18 @@ _INVALID_HINT: Final = (
     'The `deferral` request was refused: reason_code names the rule, field the offending '
     f'field and value what was sent. {_KINDS_AND_ALTERNATIVES} {_ECHO_CHECK}'
 )
+_NOT_PLANNING_HOLD_HINT: Final = (
+    'commit_planning releases only a planning hold, or a deferred task with no record. This '
+    'task carries another hold (`value` names it) and stays deferred; every other id is judged '
+    'on its own. If that hold is over, release this task with set_task_status, which ends any '
+    'hold.'
+)
+_CHANGED_HINT: Final = (
+    'Nothing was written: the task is not deferred with the record that expected_stamped_at '
+    'names (omitted names no record). current_status and current_stamped_at say what it is now. '
+    'Re-read the task with get_task and decide again; to act on the record it holds now, resend '
+    'with expected_stamped_at set to current_stamped_at.'
+)
 
 
 def _json_safe(value: object) -> object:
@@ -169,7 +181,11 @@ class DeferralInvalidRefusal:
             'reason_code': self.reason.value,
             'field': self.field,
             'value': _json_safe(self.value),
-            'hint': _INVALID_HINT,
+            'hint': (
+                _NOT_PLANNING_HOLD_HINT
+                if self.reason == DeferralInvalidReason.NOT_PLANNING_HOLD
+                else _INVALID_HINT
+            ),
         }
 
     def journal_text(self) -> str:
@@ -194,6 +210,7 @@ class _DeferralChangedRefusal:
             'expected_stamped_at': self.expected_stamped_at,
             'current_stamped_at': self.current_stamped_at,
             'current_status': self.current_status,
+            'hint': _CHANGED_HINT,
         }
 
     def journal_text(self) -> str:

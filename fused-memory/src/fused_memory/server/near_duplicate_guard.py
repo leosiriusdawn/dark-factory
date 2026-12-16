@@ -50,8 +50,8 @@ _DEFAULT_NEAR_DUP_GUARD_ENABLED = True
 # absent/partial/non-bool; mirrors the schema default.
 _DEFAULT_TOPIC_CLUSTER_AUTOSEED_ENABLED = True
 
-# Surfaced in the soft-block dict and the add_memory tool docstring (and named
-# in FUSED_MEMORY_INSTRUCTIONS) so the override is discoverable at the point of
+# Surfaced in the soft-block dict and named in the add_memory tool docstring and
+# agent description, so the override is discoverable at the point of
 # rejection, not just in documentation the agent may not have read.
 #
 # "Update" names a real tool as of task 3088: update_memory amends a Mem0

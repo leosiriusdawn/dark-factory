@@ -85,6 +85,7 @@ from fused_memory.reconciliation.prompts.stage2 import (
     build_stage2_system_prompt,
 )
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
+from fused_memory.server.agent_tool_descriptions import ADD_MEMORY_DESCRIPTION
 
 # Roles are DERIVED from the splice, never restated as a literal tuple: adding a
 # tenth role must not fail a test about the metadata vocabulary.
@@ -285,6 +286,7 @@ _PROMPT_SOURCES = {
     'count_memories_by_metadata.__doc__': _tool_docstring(
         'fused_memory.server.tools', 'count_memories_by_metadata'
     ),
+    'agent_tool_descriptions.ADD_MEMORY_DESCRIPTION': ADD_MEMORY_DESCRIPTION,
 }
 
 #: The subset of ``_PROMPT_SOURCES`` whose kind literal is rendered from
