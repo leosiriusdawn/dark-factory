@@ -2817,9 +2817,10 @@ holds:
 Neither write files a `merge_deferred_abandoned` record. A done task is not
 `merge-deferred`, so the sweep never lists it.
 
-One gap: if a carrier's branch tip is already on main when you submit it,
-`merge_request` answers `already_merged` at the door and never enqueues it.
-The closer never sees that carrier, so stamp it done by hand.
+One gap: if a carrier's branch is already on main when you submit it, as an
+ancestor of main or by patch-id, `merge_request` answers `already_merged` at
+the door and never enqueues it. The closer never sees that carrier, so stamp
+it done by hand.
 
 **Holding a member during a hand-carry.** `merge-deferred` is no longer a
 hold the sweep ignores, and Table A still refuses `merge-deferred → deferred`.
