@@ -11663,6 +11663,71 @@ def test_run_census_on_the_queue_route_quarantines_a_refused_landing(tmp_path, p
     assert_target_checkout_clean(repo)
 
 
+def _block_census_quarantine(project_id):
+    """Make only the quarantine unwritable: a regular file where its directory
+    goes, so its mkdir raises while the rest of the state root stays
+    writable."""
+    blocker = unlanded.quarantine_root(project_id)
+    blocker.parent.mkdir(parents=True, exist_ok=True)
+    blocker.write_text("not a directory\n")
+
+
+def test_run_census_on_the_queue_route_names_where_an_incomplete_roll_back_left_the_outputs(
+    tmp_path, private_tempdir,
+):
+    repo, _paths = _census_repo(tmp_path)
+    head_state = _git(repo, "show", "main:docs/legibility/census-state.json")
+    _block_census_quarantine("dark_factory")
+    queue = FakeMergeQueue(repo, states=[{"state": "blocked", "reason": "verify failed: 1 test"}])
+    record_codings = _poison("record_codings")
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        cfg = _queue_route_cfg(repo, server.port)
+        with landing_route.open_write_landing(cfg, label="census-2026-07-14") as landing:
+            assert isinstance(landing, landing_route.WriteLanding)
+            kwargs = _queue_route_run_kwargs(repo, landing, record_codings=record_codings)
+            outcome = census_run.run_census(**kwargs)
+
+    outcome = _unlanded(outcome)
+    assert outcome.rollback.quarantine_dir is None
+    assert outcome.rollback.left_in is not None
+    assert Path(outcome.rollback.left_in) == Path(landing.root)
+    (call,) = kwargs["effects"].escalate_fn.calls
+    assert call["summary"].startswith(
+        "legibility census commit did not land (dark_factory): rollback INCOMPLETE",
+    )
+    assert str(landing.root) in call["summary"]
+    assert "in the checkout" not in call["summary"]
+    assert str(landing.root) in call["detail"]
+    for path in _QUEUE_OUTPUTS:
+        assert (Path(landing.root) / path).is_file(), path
+    assert _git(repo, "show", "main:docs/legibility/census-state.json") == head_state
+    assert _git(repo, "status", "--porcelain") == b""
+
+
+def test_run_census_on_the_direct_route_names_the_checkout_an_incomplete_roll_back_left_dirty(
+    tmp_path,
+):
+    repo, paths = _census_repo(tmp_path)
+    _block_census_quarantine("dark_factory")
+    kwargs = _unlanded_kwargs(
+        repo,
+        roll_back=functools.partial(
+            unlanded.roll_back, repo, project_id="dark_factory", label="census-2026-07-14",
+        ),
+        **paths,
+    )
+
+    outcome = _unlanded(census_run.run_census(**kwargs))
+
+    assert outcome.rollback.quarantine_dir is None
+    assert outcome.rollback.left_in == repo.resolve()
+    (call,) = kwargs["effects"].escalate_fn.calls
+    assert call["summary"].startswith(
+        "legibility census commit did not land (dark_factory): rollback INCOMPLETE",
+    )
+    assert str(repo.resolve()) in call["summary"]
+
+
 def _queue_route_project(tmp_path, port, *, gate_marker):
     """A census project landing through the queue on *port*, whose configured
     landing gate would create *gate_marker* if it ran."""
