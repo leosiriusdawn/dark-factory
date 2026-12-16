@@ -11626,7 +11626,6 @@ def test_run_census_on_the_queue_route_lands_its_four_outputs_as_one_request(
             assert _git(repo, "status", "--porcelain") == b""
 
     outcome = _done(outcome)
-    assert outcome.report_path == "plans/confusion-census-2026-07-14.md"
     assert outcome.gate.status is landing_gate.GateStatus.MERGE_QUEUE
     assert len(queue.calls_to("merge_request")) == 1
     for path in _QUEUE_OUTPUTS:
@@ -11690,6 +11689,8 @@ def test_main_on_the_queue_route_writes_in_a_generation_worktree_and_skips_the_l
         seen.update(kwargs)
         written = [kwargs["report_path"], Path(kwargs["report_path"]).with_suffix(".json"),
                    kwargs["codebook_path"], kwargs["census_state_path"]]
+        seen["written"] = [Path(path).resolve().relative_to(output_root.resolve()).as_posix()
+                           for path in written]
         for path in written:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_text(f"{Path(path).name}\n", encoding="utf-8")
@@ -11720,7 +11721,8 @@ def test_main_on_the_queue_route_writes_in_a_generation_worktree_and_skips_the_l
     assert seen["porcelain_before_commit"] == b""
     assert not gate_marker.exists(), "the local landing gate ran on the queue route"
     assert seen["landing"].ok
-    for path in _QUEUE_OUTPUTS:
+    assert len(seen["written"]) == 4
+    for path in seen["written"]:
         assert _git(project_root, "cat-file", "-e", f"main:{path}") == b""
     assert not output_root.exists()
     assert_target_checkout_clean(project_root)

@@ -780,6 +780,9 @@ class CensusRun:
     max_verify_clusters: int | None = None
     dry_run_payloads_path: Path | str | None = None
     harness_project: filing_policy.ProjectRef | None = None
+    output_root: str | None = None
+    """The checkout holding the run's outputs: *project_root* when None, a
+    generation worktree on the merge-queue landing route."""
     started: float = field(default_factory=time.monotonic)
     report_relpath: str = field(init=False)
 
@@ -795,7 +798,10 @@ class CensusRun:
                 "-- a negative cap would slice novel_clusters[:N] from the END rather "
                 "than bounding it; omit it entirely to verify every novel cluster"
             )
-        object.__setattr__(self, "report_relpath", _repo_relative(self.report_path, self.project_root))
+        object.__setattr__(
+            self, "report_relpath",
+            _repo_relative(self.report_path, self.output_root or self.project_root),
+        )
 
 
 @dataclass(frozen=True)
@@ -1617,6 +1623,7 @@ def run_census(
     max_verify_clusters: int | None = None,
     dry_run_payloads_path: str | Path | None = None,
     harness_project: filing_policy.ProjectRef | None = None,
+    output_root: str | None = None,
 ) -> CensusOutcome:
     """Run one periodic legibility census end to end: preflight, then
     ``mine``, ``merge``, ``adjudicate``, ``place_verdicts``, ``synthesize``,
@@ -1628,7 +1635,8 @@ def run_census(
     and, in ``merge``, the embedder's vector cache. What the
     operator caps (*max_batches*, *max_verify_clusters*) and
     *dry_run_payloads_path* cost and leave behind is stated in ``census.main``'s
-    flag help and in ``census_report.VerifyCoverage``.
+    flag help and in ``census_report.VerifyCoverage``. *output_root* is the
+    checkout the output paths lie in when it is not *project_root*.
     """
     run = CensusRun(
         standing=codebook_dict,
@@ -1647,6 +1655,7 @@ def run_census(
         max_verify_clusters=max_verify_clusters,
         dry_run_payloads_path=dry_run_payloads_path,
         harness_project=harness_project,
+        output_root=output_root,
     )
     headroom = census_headroom.preflight_headroom(effects.invoke, model=config.models.trickle)
     if not headroom.ok:
