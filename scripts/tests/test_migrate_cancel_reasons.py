@@ -22,6 +22,7 @@ from shared.cancel_dispositions import (
     stamp_reason,
 )
 from shared.project_layout import tasks_db
+from shared.testing_mcp_stub import StubMcpServer
 
 _VALID = reason_record_to_json(
     stamp_reason(
@@ -227,3 +228,18 @@ def test_a_store_that_does_not_answer_fails_the_run_and_never_reads_as_none(
     assert 'UNREADABLE' in out
     assert ('ConnectionError' if failure == 'raising' else 'BoomError') in out
     assert 'none' not in out.lower().split()
+
+
+@pytest.mark.medium
+def test_mains_default_transport_carries_the_whole_run_over_one_mcp_session(root: Path, store: FakeStore) -> None:
+    with StubMcpServer(stateful=False, tools=lambda name, arguments: store('', name, arguments, timeout=0)) as stub:
+        code = migrate_cancel_reasons.main(['--project-root', str(root), '--apply', '--fused-memory-url', stub.url])
+
+        initializes = [
+            request for request in stub.requests
+            if isinstance(request.body, dict) and request.body.get('method') == 'initialize'
+        ]
+
+    assert code == 0
+    assert sorted(arguments['id'] for arguments in store.updates()) == ['1', '2', '3', '5', '7', '8']
+    assert len(initializes) == 1
