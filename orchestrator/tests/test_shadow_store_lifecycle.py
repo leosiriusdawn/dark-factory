@@ -471,6 +471,61 @@ class TestRunEndedAt:
         assert ended.run_ended_at == _AT
 
 
+_ATTEMPT_COLUMNS = ('attempts', 'abandoned_cost_usd', 'abandoned_cost_credits')
+
+
+class TestAttemptColumnsMigration:
+    """``attempts`` and the abandoned spend, added to an already-deployed table (task 11773)."""
+
+    def _pre_11773_table(self, store, db_path) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            for column in _ATTEMPT_COLUMNS:
+                conn.execute(f'ALTER TABLE shadow_cells DROP COLUMN {column}')
+            conn.execute(
+                'INSERT INTO shadow_cells (cell_id, project_id, task_id, shape, candidate, '
+                'incumbent, stratum, base_sha, state, cost_basis, configured_model, opened_at, '
+                'settle_deadline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    _CELL_ID, 'dark_factory', '5387', 'implementer', 'glm-5.3-endpoint',
+                    'claude-opus-high', 'df×feature×full', 'a' * 40, 'running', 'metered',
+                    'glm-5.3', _OPENED_AT.isoformat(),
+                    (_OPENED_AT + timedelta(hours=168)).isoformat(),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_a_table_without_the_columns_gains_them_and_old_rows_read_one_attempt(
+        self, store, db_path,
+    ):
+        self._pre_11773_table(store, db_path)
+        assert not set(_ATTEMPT_COLUMNS) & _column_names(db_path)
+
+        reopened = RunStore(db_path)
+
+        assert set(_ATTEMPT_COLUMNS) <= _column_names(db_path)
+        stored = reopened.get_shadow_cell(_CELL_ID)
+        assert stored is not None
+        assert stored.attempts == 1
+        assert (stored.abandoned_cost_usd, stored.abandoned_cost_credits) == (0.0, 0.0)
+
+    def test_the_migrated_table_keeps_the_attempts_check(self, store, db_path):
+        self._pre_11773_table(store, db_path)
+        RunStore(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute('UPDATE shadow_cells SET attempts = 0 WHERE cell_id = ?', (_CELL_ID,))
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    'UPDATE shadow_cells SET abandoned_cost_usd = -1 WHERE cell_id = ?', (_CELL_ID,),
+                )
+        finally:
+            conn.close()
+
+
 def _column_names(db_path: Path) -> set[str]:
     conn = sqlite3.connect(db_path)
     try:
