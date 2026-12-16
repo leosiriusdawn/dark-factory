@@ -75,6 +75,7 @@ from shared.runs_read.quality import (
     unrecognised_train_event_ids,
 )
 from shared.runs_read.query import Read, RunsQuery, parse_producer_timestamp, read_runs_db
+from shared.runs_read.scheduler import SchedulerStateRow, scheduler_state_rows
 from shared.runs_read.task_results import (
     TaskResultRow,
     review_cycle_totals,
@@ -89,6 +90,7 @@ from orchestrator.flake_ledger import (
     ensure_schema,
     record_flake_occurrence,
 )
+from orchestrator.pause_policy import PauseClass
 from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow_types import WorkflowOutcome
@@ -101,6 +103,7 @@ _PROJECT = "project-c"
 _TASK = "4242"
 _LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
 _EMITTED = (EventType.task_started, EventType.task_completed)
+_PAUSE_REASON = "halted by contract"
 _DONE_SHA = "d" * 40
 _TRAIN_SHA = "e" * 40
 _ATTRIBUTED_SHA = "f" * 40
@@ -157,6 +160,14 @@ def _check_task_results(rows: list[TaskResultRow]) -> None:
 def _check_review_cycle_totals(totals: Mapping[str, int | None]) -> None:
     assert dict(totals) == {_TASK: 0}
     assert type(totals[_TASK]) is int
+
+
+def _check_scheduler_state_rows(rows: list[SchedulerStateRow]) -> None:
+    (row,) = rows
+    assert isinstance(row, SchedulerStateRow)
+    assert (row.project_id, row.pause_reason) == (_PROJECT, _PAUSE_REASON)
+    assert isinstance(row.pause_at, str)
+    assert row.pause_class == "operator"
 
 
 def _check_done_merge_landings(rows: list[LandingEvent]) -> None:
@@ -271,6 +282,10 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
         check_real=_check_task_results,
+    ),
+    "shared.runs_read.scheduler.scheduler_state_rows": _Row(
+        build=scheduler_state_rows,
+        check_real=_check_scheduler_state_rows,
     ),
     "shared.runs_read.task_results.review_cycle_totals": _Row(
         build=lambda: review_cycle_totals([_TASK]),
@@ -437,6 +452,13 @@ def _write_through_the_real_producers(db: Path) -> Path:
         _RUN_ID,
         TaskReport(_TASK, "contract task", WorkflowOutcome.DONE, completed_at=now),
         _PROJECT,
+    )
+    runs.save_scheduler_pause(
+        project_id=_PROJECT,
+        reason=_PAUSE_REASON,
+        pause_at_iso=now,
+        set_by_run_id=_RUN_ID,
+        pause_class=PauseClass.OPERATOR,
     )
 
     async def write_costs() -> None:
