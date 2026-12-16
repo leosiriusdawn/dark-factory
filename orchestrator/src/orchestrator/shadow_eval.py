@@ -1415,21 +1415,25 @@ class ShadowCoordinator:
                 self._spawn(item.request)
 
     async def _end_lost(self, lost: Sequence[_Lost]) -> list[ShadowCell]:
-        """End each lost orphan from the held state it was read in; one that moved on is skipped."""
-        change = CellChange(
-            ShadowCellState.FAILED, self._deps.clock(),
-            reason=CellEndReason.ORPHANED_BY_RESTART.value,
-        )
+        """Fail each lost orphan from the held state it was read in; one that moved on is skipped.
+
+        Its ended event names why it may not re-run, and the attempts it took.
+        """
+        now = self._deps.clock()
         ended: list[ShadowCell] = []
         for item in lost:
             successor = await asyncio.to_thread(
                 self._deps.store.advance_shadow_cell,
-                item.cell.cell_id, expected=item.cell.state, change=change,
+                item.cell.cell_id,
+                expected=item.cell.state,
+                change=CellChange(ShadowCellState.FAILED, now, reason=item.end.reason.value),
             )
             if successor is None:
                 continue
             ended.append(successor)
-            await self._emit_ended(successor)
+            await self._emit_ended(
+                successor, rerun_refused=item.end.refusal.value, attempts=successor.attempts,
+            )
         return ended
 
     async def _steward_lineages(
@@ -1647,9 +1651,9 @@ class ShadowCoordinator:
             self._deps.events.emit, event_type, task_id=cell.task_id, data=payload,
         )
 
-    async def _emit_ended(self, cell: ShadowCell) -> None:
+    async def _emit_ended(self, cell: ShadowCell, **detail: Any) -> None:
         await self._emit(
-            EventType.shadow_cell_ended, cell, state=cell.state.value, reason=cell.reason,
+            EventType.shadow_cell_ended, cell, state=cell.state.value, reason=cell.reason, **detail,
         )
 
     async def _emit_skip(

@@ -808,7 +808,7 @@ async def test_a_worktree_whose_cell_was_lost_is_still_released(tmp_path, costs)
         rig.store.advance_shadow_cell(
             request.cell.cell_id,
             expected=_S.SAMPLED,
-            change=CellChange(_S.FAILED, rig.clock.now(), reason='orphaned_by_restart'),
+            change=CellChange(_S.FAILED, rig.clock.now(), reason='lost_to_restarts'),
         )
 
     rig.runner.script(
@@ -819,7 +819,7 @@ async def test_a_worktree_whose_cell_was_lost_is_still_released(tmp_path, costs)
     await rig.coordinator.join()
 
     cell = _only_cell(rig)
-    assert (cell.state, cell.reason) == (_S.FAILED, 'orphaned_by_restart')
+    assert (cell.state, cell.reason) == (_S.FAILED, 'lost_to_restarts')
     assert rig.runner.ran == []
     assert rig.runner.released_cell_ids() == [cell.cell_id]
 

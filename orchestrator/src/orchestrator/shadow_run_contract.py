@@ -49,7 +49,6 @@ class CellEndReason(StrEnum):
     """The ``shadow_cells.reason`` of a cell that ended without settling (C1)."""
 
     SETTLE_DEADLINE = 'settle_deadline'
-    ORPHANED_BY_RESTART = 'orphaned_by_restart'
     USAGE_CAP = 'usage_cap'
     CREDITS_EXHAUSTED = ShadowSkipReason.CREDITS_EXHAUSTED.value
     PROVIDER_LIMIT = 'provider_limit'
