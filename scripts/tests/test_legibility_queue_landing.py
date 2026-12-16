@@ -96,6 +96,26 @@ def test_a_generation_tree_is_removed_when_the_body_raises(repo, private_tempdir
     assert os.listdir(private_tempdir) == []
 
 
+def test_an_ambient_git_dir_does_not_redirect_the_generation_tree(
+        repo, tmp_path, monkeypatch, private_tempdir):
+    decoy_parent = tmp_path / 'decoy'
+    decoy_parent.mkdir()
+    decoy = init_repo(decoy_parent)
+    (decoy / 'other.txt').write_text('decoy\n')
+    git(decoy, 'add', 'other.txt')
+    git(decoy, 'commit', '-q', '-m', 'decoy')
+    decoy_worktrees = _worktrees(decoy)
+    base = main_tip(repo)
+
+    with monkeypatch.context() as ambient:
+        ambient.setenv('GIT_DIR', str(decoy / '.git'))
+        with queue_landing.open_generation_tree(repo) as tree:
+            base_sha = tree.base_sha
+
+    assert base_sha == base
+    assert _worktrees(decoy) == decoy_worktrees
+
+
 def test_a_repo_without_main_cannot_open_a_generation_tree(tmp_path, private_tempdir):
     bare = init_repo(tmp_path)
 
