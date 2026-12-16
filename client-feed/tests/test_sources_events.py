@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from _stores import RunsDb
 from shared.project_layout import runs_db
+from shared.run_events import EventType
 
 from client_feed.contract import (
     NOT_RECORDED,
@@ -21,7 +22,6 @@ from client_feed.sources.events import (
     PhaseChange,
     SkippedRow,
     SkipReason,
-    StoreEventType,
     VerifyVerdict,
     read_events,
     read_factory_status,
@@ -281,22 +281,21 @@ class TestSkippedRows:
         assert batch.skipped == (
             SkippedRow(
                 event_id=row,
-                event_type=StoreEventType.MERGE_FINALIZED,
+                event_type=EventType.merge_finalized,
                 reason=SkipReason.MALFORMED_PAYLOAD,
             ),
         )
+        assert batch.skipped[0].event_type is EventType.merge_finalized
         assert batch.cursor == row
 
-    def test_a_blob_that_is_not_json_is_skipped(self, root: Path, runs: RunsDb) -> None:
+    def test_a_blob_that_is_not_json_refuses_the_read_naming_the_row(
+        self, root: Path, runs: RunsDb
+    ) -> None:
+        """The shared read model's decode refuses a corrupt row rather than skipping it (task 9895)."""
         row = runs.emit('merge_verify', at=at(0), task_id='7', data='not json')
 
-        assert read_all(root).skipped == (
-            SkippedRow(
-                event_id=row,
-                event_type=StoreEventType.MERGE_VERIFY,
-                reason=SkipReason.MALFORMED_PAYLOAD,
-            ),
-        )
+        with pytest.raises(ValueError, match=f'events row {row}'):
+            read_all(root)
 
     def test_a_non_boolean_passed_is_skipped(self, root: Path, runs: RunsDb) -> None:
         runs.emit('merge_verify', at=at(0), task_id='7', data={'passed': 1, 'merge_sha': SHA_A})
@@ -304,19 +303,23 @@ class TestSkippedRows:
         (skipped,) = read_all(root).skipped
         assert skipped.reason is SkipReason.MALFORMED_PAYLOAD
 
-    @pytest.mark.parametrize('timestamp', ['yesterday', '2026-10-01T10:00:00'])
-    def test_a_timestamp_that_is_not_an_aware_iso_instant_is_skipped(
-        self, root: Path, runs: RunsDb, timestamp: str
-    ) -> None:
-        row = runs.emit('phase_enter', at=timestamp, task_id='7', phase='plan')
+    def test_a_naive_timestamp_is_skipped(self, root: Path, runs: RunsDb) -> None:
+        row = runs.emit('phase_enter', at='2026-10-01T10:00:00', task_id='7', phase='plan')
 
-        assert read_all(root).skipped == (
-            SkippedRow(
-                event_id=row,
-                event_type=StoreEventType.PHASE_ENTER,
-                reason=SkipReason.BAD_TIMESTAMP,
-            ),
+        (skipped,) = read_all(root).skipped
+        assert skipped == SkippedRow(
+            event_id=row, event_type=EventType.phase_enter, reason=SkipReason.BAD_TIMESTAMP,
         )
+        assert skipped.event_type is EventType.phase_enter
+
+    def test_a_timestamp_that_is_not_iso_refuses_the_read_naming_the_row(
+        self, root: Path, runs: RunsDb
+    ) -> None:
+        """The shared read model's decode refuses a corrupt row rather than skipping it (task 9895)."""
+        row = runs.emit('phase_enter', at='yesterday', task_id='7', phase='plan')
+
+        with pytest.raises(ValueError, match=f'events row {row}'):
+            read_all(root)
 
     def test_an_offset_timestamp_reads_as_the_same_utc_instant(
         self, root: Path, runs: RunsDb
@@ -341,6 +344,18 @@ class TestStoreFailures:
         path = runs_db(root)
         path.parent.mkdir(parents=True)
         path.write_bytes(b'this is not a sqlite database at all' * 100)
+
+        with pytest.raises(StoreReadError) as caught:
+            read_all(root)
+
+        assert (caught.value.source, caught.value.problem) == (
+            Source.EVENTS,
+            StoreProblem.UNREADABLE,
+        )
+        assert str(root) not in str(caught.value)
+
+    def test_a_store_that_is_a_directory_is_unreadable_and_names_no_path(self, root: Path) -> None:
+        runs_db(root).mkdir(parents=True)
 
         with pytest.raises(StoreReadError) as caught:
             read_all(root)
