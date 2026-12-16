@@ -10,7 +10,6 @@ from types import MappingProxyType
 from unittest.mock import AsyncMock
 
 import pytest
-from shared.mcp_server_instructions import CLIENT_INSTRUCTIONS_CAP
 from shared.tool_description_budget import DescriptionBudget, budget_breaches, served_surface
 
 from fused_memory.server.tools import create_mcp_server
@@ -92,7 +91,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'update_memory': 4750,
         'update_task': 3250,
     }),
-    instructions=CLIENT_INSTRUCTIONS_CAP,
+    instructions=2200,
     table_home='fused-memory/tests/test_fused_memory_tool_description_budget.py::FUSED_MEMORY_BUDGET',
 )
 

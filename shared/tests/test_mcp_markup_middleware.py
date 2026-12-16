@@ -429,6 +429,10 @@ def meta_of(result: Any) -> dict[str, Any]:
     return meta
 
 
+#: The stable clause of the rule every override-offering hint carries: a
+#: cleanup of a leaked record is not deliberate quoting.
+LEAK_CLEANUP_PHRASE = 'describe the removed fragment in words'
+
 BOTH_POLICIES = pytest.mark.parametrize(
     'policy',
     [RepairPolicy.REJECT_WITH_REPAIR, RepairPolicy.FORWARD_REPAIR],
@@ -876,6 +880,15 @@ class TestB1PartialDrift:
         assert MARKUP_OVERRIDE_KEY in payload['hint'], (
             'a rejection with no remediation is a dead end'
         )
+
+    async def test_the_hint_says_a_leak_cleanup_is_not_deliberate_quoting(self):
+        """The override is for markup quoted on purpose. Cleaning up a record
+        an earlier leak polluted is not that: the caller must describe the
+        removed fragment in words rather than re-quote it under the override."""
+        _, payload = await self._reject()
+
+        assert MARKUP_OVERRIDE_KEY in payload['hint']
+        assert LEAK_CLEANUP_PHRASE in payload['hint']
 
     async def test_the_diagnostic_names_the_pattern_and_the_misclose(self):
         _, payload = await self._reject()
@@ -1860,6 +1873,15 @@ class TestTheHintNeverOverclaimsPreservation:
             _, payload = await _refuse_unrepairable_reuse_item(policy, **kwargs)
             assert MARKUP_OVERRIDE_KEY in payload['hint'], (
                 f'the override escape vanished for {kwargs!r}'
+            )
+
+    @BOTH_POLICIES
+    async def test_every_variant_says_a_leak_cleanup_is_not_deliberate_quoting(self, policy):
+        """Each variant offers the override, so each must also say what it is not for."""
+        for kwargs in ({}, {'escalation_sink': None}):
+            _, payload = await _refuse_unrepairable_reuse_item(policy, **kwargs)
+            assert LEAK_CLEANUP_PHRASE in payload['hint'], (
+                f'the leak-cleanup rule is missing for {kwargs!r}'
             )
 
     @BOTH_POLICIES
