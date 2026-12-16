@@ -1,0 +1,311 @@
+"""SchemaCachingFastMCP: a tool's schema is derived once, yet every server keeps its own tool.
+
+fused_memory.server.tool_schema_cache.SchemaCachingFastMCP reuses the Tool that
+fastmcp derived for a tool definition on every later registration of that
+definition. These tests drive it only through public FastMCP API (the
+``@server.tool()`` decorator, ``list_tools`` and ``call_tool``) and hold it to
+two promises: every server dispatches to its OWN function, and lists exactly
+the schema a plain ``mcp.server.fastmcp.FastMCP`` would list for it.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import pytest
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp.tools import Tool
+from pydantic import BaseModel
+
+from fused_memory.server.tool_errors import mcp_tool_errors
+from fused_memory.server.tool_schema_cache import SchemaCachingFastMCP
+
+
+def _structured(result: Any) -> Any:
+    """The structured half of what ``FastMCP.call_tool`` returns for a typed tool."""
+    _content, structured = result
+    return structured
+
+
+async def _listed(server: FastMCP, name: str) -> Any:
+    """The one tool *server* lists under *name*."""
+    matches = [tool for tool in await server.list_tools() if tool.name == name]
+    assert len(matches) == 1, f'{name!r} listed {len(matches)} times'
+    return matches[0]
+
+
+# --- (a) per-server dispatch -------------------------------------------------
+
+
+def _make_payload_tool(payload: str):
+    async def payload_tool() -> dict[str, str]:
+        """Return the payload this closure was built over."""
+        return {'payload': payload}
+
+    return payload_tool
+
+
+class TestEachServerDispatchesToItsOwnFunction:
+    @pytest.mark.asyncio
+    async def test_closures_of_one_def_answer_from_their_own_server(self):
+        first = SchemaCachingFastMCP('first')
+        second = SchemaCachingFastMCP('second')
+        first.tool()(_make_payload_tool('first-payload'))
+        second.tool()(_make_payload_tool('second-payload'))
+
+        assert _structured(await first.call_tool('payload_tool', {})) == {
+            'payload': 'first-payload'
+        }
+        assert _structured(await second.call_tool('payload_tool', {})) == {
+            'payload': 'second-payload'
+        }
+
+
+# --- (b) schema parity with fastmcp ------------------------------------------
+
+
+class _Reply(BaseModel):
+    count: int
+    label: str
+
+
+async def plain_tool(query: str, limit: int = 10, tags: list[str] | None = None) -> dict[str, Any]:
+    """A plain async tool with typed and defaulted parameters."""
+    return {'query': query, 'limit': limit, 'tags': tags}
+
+
+@mcp_tool_errors()
+async def wrapped_tool(project_id: str, include_planned: bool = False) -> dict[str, Any]:
+    """A tool wrapped the way tools.py wraps every tool."""
+    return {'project_id': project_id, 'include_planned': include_planned}
+
+
+async def context_tool(name: str, ctx: Context | None = None) -> dict[str, Any]:
+    """A tool that takes the request context, which no schema may show."""
+    return {'name': name}
+
+
+async def structured_tool(seed: int) -> _Reply:
+    """A tool whose return annotation is a structured model."""
+    return _Reply(count=seed, label=str(seed))
+
+
+_PARITY_SHAPES = pytest.mark.parametrize(
+    'fn',
+    [plain_tool, wrapped_tool, context_tool, structured_tool],
+    ids=['plain', 'wrapped', 'context', 'structured-return'],
+)
+
+
+class TestSchemaParityWithFastMCP:
+    @_PARITY_SHAPES
+    @pytest.mark.asyncio
+    async def test_every_registration_lists_what_fastmcp_lists(self, fn):
+        plain = FastMCP('plain')
+        plain.tool()(fn)
+        expected = await _listed(plain, fn.__name__)
+
+        # Two caching servers: the second registration is the one a template serves.
+        for server_name in ('caching-first', 'caching-second'):
+            caching = SchemaCachingFastMCP(server_name)
+            caching.tool()(fn)
+            listed = await _listed(caching, fn.__name__)
+
+            assert listed.inputSchema == expected.inputSchema
+            assert listed.outputSchema == expected.outputSchema
+            assert listed.description == expected.description
+
+    @pytest.mark.asyncio
+    async def test_the_context_parameter_stays_out_of_the_schema(self):
+        caching = SchemaCachingFastMCP('caching')
+        caching.tool()(context_tool)
+
+        listed = await _listed(caching, 'context_tool')
+
+        assert set(listed.inputSchema['properties']) == {'name'}
+
+
+# --- (c) shared wrapper code -------------------------------------------------
+
+
+@mcp_tool_errors()
+async def alpha_tool(count: int) -> dict[str, Any]:
+    """Alpha: takes one integer."""
+    return {'count': count}
+
+
+@mcp_tool_errors()
+async def beta_tool(label: str, strict: bool = False) -> dict[str, Any]:
+    """Beta: takes a string and a flag."""
+    return {'label': label, 'strict': strict}
+
+
+class TestSharedWrapperCodeDoesNotMergeTools:
+    @pytest.mark.asyncio
+    async def test_two_wrapped_tools_on_one_server_list_their_own_schemas(self):
+        plain = FastMCP('plain')
+        plain.tool()(alpha_tool)
+        plain.tool()(beta_tool)
+
+        for server_name in ('caching-first', 'caching-second'):
+            caching = SchemaCachingFastMCP(server_name)
+            caching.tool()(alpha_tool)
+            caching.tool()(beta_tool)
+
+            alpha = await _listed(caching, 'alpha_tool')
+            beta = await _listed(caching, 'beta_tool')
+
+            assert set(alpha.inputSchema['properties']) == {'count'}
+            assert set(beta.inputSchema['properties']) == {'label', 'strict'}
+            assert alpha.inputSchema == (await _listed(plain, 'alpha_tool')).inputSchema
+            assert beta.inputSchema == (await _listed(plain, 'beta_tool')).inputSchema
+            assert alpha.description != beta.description
+
+
+# --- (d) per-closure defaults and descriptions -------------------------------
+
+
+def _make_defaulted_tool(default: int):
+    async def defaulted_tool(limit: int = default) -> dict[str, int]:
+        """Return the limit it was called with."""
+        return {'limit': limit}
+
+    return defaulted_tool
+
+
+def _make_described_tool(doc: str | None = None):
+    async def described_tool(topic: str) -> dict[str, str]:
+        """The docstring the def carries."""
+        return {'topic': topic}
+
+    if doc is not None:
+        described_tool.__doc__ = doc
+    return described_tool
+
+
+class TestPerClosureDefaultsAndDescriptions:
+    @pytest.mark.asyncio
+    async def test_each_closure_lists_and_applies_its_own_default(self):
+        five = SchemaCachingFastMCP('five')
+        seven = SchemaCachingFastMCP('seven')
+        five.tool()(_make_defaulted_tool(5))
+        seven.tool()(_make_defaulted_tool(7))
+
+        five_listed = await _listed(five, 'defaulted_tool')
+        seven_listed = await _listed(seven, 'defaulted_tool')
+
+        assert five_listed.inputSchema['properties']['limit']['default'] == 5
+        assert seven_listed.inputSchema['properties']['limit']['default'] == 7
+        assert _structured(await five.call_tool('defaulted_tool', {})) == {'limit': 5}
+        assert _structured(await seven.call_tool('defaulted_tool', {})) == {'limit': 7}
+
+    @pytest.mark.asyncio
+    async def test_a_later_closure_lists_its_own_docstring(self):
+        first = SchemaCachingFastMCP('first')
+        first.tool()(_make_described_tool())
+        later = SchemaCachingFastMCP('later')
+        later.tool()(_make_described_tool('A docstring set on this closure only.'))
+
+        assert (await _listed(first, 'described_tool')).description == (
+            'The docstring the def carries.'
+        )
+        assert (await _listed(later, 'described_tool')).description == (
+            'A docstring set on this closure only.'
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_later_registration_lists_its_own_decorator_description(self):
+        first = SchemaCachingFastMCP('first')
+        first.tool()(_make_described_tool())
+        later = SchemaCachingFastMCP('later')
+        later.tool(description='The decorator says this instead.')(_make_described_tool())
+
+        assert (await _listed(first, 'described_tool')).description == (
+            'The docstring the def carries.'
+        )
+        assert (await _listed(later, 'described_tool')).description == (
+            'The decorator says this instead.'
+        )
+
+
+# --- (e) no shared mutable schema --------------------------------------------
+
+
+def _make_mutable_schema_tool():
+    async def mutable_schema_tool(query: str, limit: int = 3) -> dict[str, Any]:
+        """A tool whose listed schema a consumer mutates."""
+        return {'query': query, 'limit': limit}
+
+    return mutable_schema_tool
+
+
+class TestNoSharedMutableSchema:
+    @pytest.mark.asyncio
+    async def test_mutating_one_servers_listed_schema_leaves_another_servers_alone(self):
+        plain = FastMCP('plain')
+        plain.tool()(_make_mutable_schema_tool())
+        expected = (await _listed(plain, 'mutable_schema_tool')).inputSchema
+
+        mutated = SchemaCachingFastMCP('mutated')
+        mutated.tool()(_make_mutable_schema_tool())
+        bystander = SchemaCachingFastMCP('bystander')
+        bystander.tool()(_make_mutable_schema_tool())
+
+        schema = (await _listed(mutated, 'mutable_schema_tool')).inputSchema
+        schema['properties']['query']['title'] = 'MUTATED'
+        schema['properties'].pop('limit')
+        schema['required'].append('MUTATED')
+
+        latecomer = SchemaCachingFastMCP('latecomer')
+        latecomer.tool()(_make_mutable_schema_tool())
+
+        assert (await _listed(bystander, 'mutable_schema_tool')).inputSchema == expected
+        assert (await _listed(latecomer, 'mutable_schema_tool')).inputSchema == expected
+
+
+# --- (f) duplicates ----------------------------------------------------------
+
+
+async def kept_tool() -> dict[str, str]:
+    """The first tool registered under the shared name."""
+    return {'which': 'kept'}
+
+
+async def dropped_tool() -> dict[str, str]:
+    """The second tool registered under the shared name."""
+    return {'which': 'dropped'}
+
+
+class TestDuplicateNamesKeepTheFirst:
+    @pytest.mark.asyncio
+    async def test_a_second_tool_under_an_existing_name_keeps_the_first(self, caplog):
+        caching = SchemaCachingFastMCP('caching')
+        caching.tool(name='shared_name')(kept_tool)
+
+        with caplog.at_level(logging.WARNING):
+            caching.tool(name='shared_name')(dropped_tool)
+
+        assert [tool.name for tool in await caching.list_tools()] == ['shared_name']
+        assert (await _listed(caching, 'shared_name')).description == (
+            'The first tool registered under the shared name.'
+        )
+        assert _structured(await caching.call_tool('shared_name', {})) == {'which': 'kept'}
+        assert 'Tool already exists: shared_name' in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_warn_on_duplicate_tools_false_survives_the_manager_swap(self, caplog):
+        caching = SchemaCachingFastMCP('caching', warn_on_duplicate_tools=False)
+        caching.tool(name='quiet_name')(kept_tool)
+
+        with caplog.at_level(logging.WARNING):
+            caching.tool(name='quiet_name')(dropped_tool)
+
+        assert _structured(await caching.call_tool('quiet_name', {})) == {'which': 'kept'}
+        assert 'Tool already exists' not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_tools_passed_to_the_constructor_survive_the_manager_swap(self):
+        caching = SchemaCachingFastMCP('caching', tools=[Tool.from_function(kept_tool)])
+
+        assert _structured(await caching.call_tool('kept_tool', {})) == {'which': 'kept'}
