@@ -3995,6 +3995,19 @@ def _persist_attempt_logs(
     return written
 
 
+def task_archive_dir(archive_root: Path, task_id: str, subdir: str | None = None) -> Path:
+    """The durable archive directory of one task's verify artefacts: ``<archive_root>/<task_id>[/<subdir>]``.
+
+    The one home of that layout; every archive writer builds its directory here.
+    A *subdir* keeps a run that is not the task's own verify beside the task it
+    belongs to, without sharing the task's file names: the drift check's legs
+    archive under ``drift`` (task 8927).  Readers that glob one task directory
+    level do not see a subdirectory's files.
+    """
+    task_dir = archive_root / task_id
+    return task_dir if subdir is None else task_dir / subdir
+
+
 def _archive_attempt_log(
     worktree_log_paths: list[Path],
     archive_root: 'Path | None',
@@ -4034,7 +4047,7 @@ def _archive_attempt_log(
     if not (infra_reclassified or _should_archive_category(category)):
         return []
 
-    target_dir = archive_root / task_id
+    target_dir = task_archive_dir(archive_root, task_id)
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -4088,6 +4101,7 @@ def _archive_junit_report(
     *,
     module_prefix: 'str | None' = None,
     segment_label: 'str | None' = None,
+    archive_subdir: 'str | None' = None,
 ) -> 'Path | None':
     """Gzip one leg's junit report into the durable archive, GREEN OR RED.
 
@@ -4113,7 +4127,7 @@ def _archive_junit_report(
     try:
         if archive_root is None or task_id is None or not junit_path.is_file():
             return None
-        target_dir = archive_root / task_id
+        target_dir = task_archive_dir(archive_root, task_id, archive_subdir)
         target_dir.mkdir(parents=True, exist_ok=True)
         segment = f'.{segment_label}' if segment_label is not None else ''
         dest = target_dir / (
@@ -4230,6 +4244,7 @@ def _persist_verify_plan(
     task_id: 'str | None',
     archive_root: 'Path | None',
     run_key: 'str | None' = None,
+    archive_subdir: 'str | None' = None,
 ) -> None:
     """Persist the derived verify plan as an attempt artefact, green or red.
 
@@ -4260,7 +4275,7 @@ def _persist_verify_plan(
         )
     if archive_root is not None and task_id is not None:
         _write_json_artifact(
-            archive_root / task_id / (
+            task_archive_dir(archive_root, task_id, archive_subdir) / (
                 f'attempt-{_archive_attempt_id(attempt_id)}'
                 f'.plan-{_archive_stamp()}.json'
             ),
@@ -4276,6 +4291,7 @@ def _archive_attempt_summary(
     *,
     module_prefix: 'str | None',
     stamp: str,
+    archive_subdir: 'str | None' = None,
 ) -> 'Path | None':
     """Write one attempt's summary, green or red, directly into the durable archive.
 
@@ -4290,7 +4306,7 @@ def _archive_attempt_summary(
     if archive_root is None:
         return None
     return _write_json_artifact(
-        archive_root / task_id / (
+        task_archive_dir(archive_root, task_id, archive_subdir) / (
             f'attempt-{attempt_id}{_make_infix(module_prefix)}.summary-{stamp}.json'
         ),
         summary_record,
@@ -4308,6 +4324,7 @@ def archive_verify_logs(
     *,
     module_prefix: 'str | None' = None,
     role: Literal['merge', 'task'],
+    archive_subdir: 'str | None' = None,
 ) -> list[Path]:
     """Write a verify's run outputs + summary DIRECTLY to the durable archive.
 
@@ -4338,6 +4355,8 @@ def archive_verify_logs(
     The summary is written by ``_archive_attempt_summary``, the single owner
     of its archived name, with the same ``utc_ts`` so a run's logs join it.
 
+    The directory is ``task_archive_dir(archive_root, task_id, archive_subdir)``.
+
     Returns the list of paths actually written (both .log and .json).
     Returns ``[]`` when ``archive_root`` is ``None``.
     All filesystem errors are caught, logged, and swallowed (best-effort).
@@ -4345,7 +4364,7 @@ def archive_verify_logs(
     if archive_root is None:
         return []
 
-    target_dir = archive_root / task_id
+    target_dir = task_archive_dir(archive_root, task_id, archive_subdir)
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -4371,7 +4390,7 @@ def archive_verify_logs(
     summary_path = _archive_attempt_summary(
         _build_summary_payload(runs, category, cause_hint, role=role),
         archive_root, task_id, attempt_id,
-        module_prefix=module_prefix, stamp=utc_ts,
+        module_prefix=module_prefix, stamp=utc_ts, archive_subdir=archive_subdir,
     )
     if summary_path is not None:
         archived.append(summary_path)
@@ -8689,6 +8708,7 @@ async def run_verification(
     attempt_id: int | None = None,
     task_id: str | None = None,
     archive_root: Path | None = None,
+    archive_subdir: str | None = None,
     role: Literal['merge', 'task', 'background'] = 'task',
     segment_chained_test: bool = False,
     admission_request: AdmissionRequest | None = None,
@@ -8697,6 +8717,10 @@ async def run_verification(
     outcome_run: verify_outcome_store.RunIdentity | None = None,
 ) -> VerifyResult:
     """Run test suite, linter, and type checker. Return structured result.
+
+    *archive_subdir* puts the merge path's archived logs, summary and junit
+    reports under ``task_archive_dir(archive_root, task_id, archive_subdir)``
+    rather than the task's own archive directory (task 8927).
 
     *outcome_run* names the run each archived junit report's tests are
     recorded under in the verify outcome store; None records nothing.
@@ -9683,14 +9707,15 @@ async def run_verification(
         # debugger loop — every failure goes straight to a human/steward —
         # so infra_timeout and test_failure (the exact categories that
         # distinguish timeout-vs-real-failure) must be archived
-        # unconditionally.  archive_root is not None is the discriminator
-        # that auto-excludes cold-shadow / drift paths (left at None).
+        # unconditionally.  archive_root is not None is the discriminator:
+        # cold-shadow leaves it None and archives nothing, while a drift
+        # check's leg archives into its own archive_subdir (task 8927).
         if archive_root is not None and task_id is not None and not passed:
             try:
                 arch_paths = archive_verify_logs(
                     runs, archive_root, task_id, _archive_attempt_id(attempt_id),
                     category, cause_hint, module_prefix=module_prefix,
-                    role=role,
+                    role=role, archive_subdir=archive_subdir,
                 )
                 archive_log_paths = [str(p) for p in arch_paths]
             except Exception as exc:
@@ -9767,6 +9792,7 @@ async def run_verification(
             _archive_junit_report,
             report, archive_root, task_id, _archive_attempt_id(attempt_id),
             module_prefix=module_prefix, segment_label=segment_label,
+            archive_subdir=archive_subdir,
         )
         if outcome_run is not None:
             await asyncio.to_thread(
@@ -10948,6 +10974,7 @@ async def run_scoped_verification(
     attempt_id: int | None = None,
     task_id: str | None = None,
     archive_root: Path | None = None,
+    archive_subdir: str | None = None,
     force_workspace: bool = False,
     role: Literal['merge', 'task'] = 'task',
     event_store: 'EventStore | None' = None,
@@ -10969,6 +10996,9 @@ async def run_scoped_verification(
     *chain_task_ids* (role ``'merge'`` only) names the merge chain the run
     verifies. *dispatch_reason* records why its dispatcher ran it here.
     Any other verify records nothing and returns ``run_key`` None.
+    *archive_subdir* moves the archived plan, logs, summary and junit reports
+    into ``task_archive_dir(archive_root, task_id, archive_subdir)``; the
+    archive prune still walks all of *archive_root*.
 
     *only_modules* (role ``'task'`` only) makes the module-config branch run only the
     executed modules it names, each exactly as the full plan scopes it, and run them
@@ -11059,6 +11089,7 @@ async def run_scoped_verification(
         attempt_id=attempt_id,
         task_id=task_id,
         archive_root=archive_root,
+        archive_subdir=archive_subdir,
         force_workspace=force_workspace,
         role=role,
         event_store=event_store,
@@ -11146,6 +11177,7 @@ async def _run_scoped_verification_body(
     only_modules: frozenset[str] | None = None,
     only_units: frozenset[str] | None = None,
     outcome_run: verify_outcome_store.RunIdentity | None = None,
+    archive_subdir: str | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -11160,6 +11192,7 @@ async def _run_scoped_verification_body(
             max_retries=max_retries,
             is_merge_verify=is_merge_verify,
             attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+            archive_subdir=archive_subdir,
             role=role,
             admission_request=plan_request(admission_plan, None if mc is None else mc.prefix, scope_kind),
             in_verify_cache=in_verify_cache,
@@ -11200,7 +11233,7 @@ async def _run_scoped_verification_body(
             lambda plan, scoped: _execute(plan, scoped, _verify_planned(plan)),
             lambda plan_dict: _persist_verify_plan(
                 plan_dict, worktree, attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
-                run_key=run_key,
+                run_key=run_key, archive_subdir=archive_subdir,
             ),
         )
         if narrowed is not None:
@@ -11285,6 +11318,7 @@ async def _run_scoped_verification_body(
                         _persist_verify_plan(
                             plan_dict, worktree, attempt_id=attempt_id,
                             task_id=task_id, archive_root=archive_root, run_key=run_key,
+                            archive_subdir=archive_subdir,
                         )
                         aggregated = await _execute(plan, scoped, _verify_planned(plan))
                         aggregated.plan = plan_dict
@@ -11523,6 +11557,7 @@ async def _run_scoped_verification_body(
                 _persist_verify_plan(
                     plan_dict, worktree, attempt_id=attempt_id,
                     task_id=task_id, archive_root=archive_root, run_key=run_key,
+                    archive_subdir=archive_subdir,
                 )
                 # Reverse-dependency test widening (task 2607): the plan
                 # above is authoritative for file-classification scope (task
@@ -11771,6 +11806,7 @@ async def _run_scoped_verification_body(
                 _persist_verify_plan(
                     plan_dict, worktree, attempt_id=attempt_id,
                     task_id=task_id, archive_root=archive_root, run_key=run_key,
+                    archive_subdir=archive_subdir,
                 )
                 fallback_scope_kind = _test_scope_kind(fallback_plan, fallback.prefix)
 
@@ -11779,6 +11815,7 @@ async def _run_scoped_verification_body(
                         worktree, config, mc, max_retries=max_retries,
                         is_merge_verify=is_merge_verify,
                         attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+                        archive_subdir=archive_subdir,
                         role=role,
                         # Task 3338 / esc-3062-2: the fallback runs the fleet-wide
                         # `&&` chain, where the shell's short-circuit means an
