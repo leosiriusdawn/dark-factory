@@ -151,7 +151,7 @@ class StoreUnreachable(Exception):
 
 
 def _where(tool: str, arguments: Mapping[str, Any]) -> str:
-    return f'{tool} for {arguments["project_root"]}'
+    return f'{tool} for {arguments.get("project_root")}'
 
 
 def store_reply(
@@ -166,7 +166,7 @@ def store_reply(
     """*parse* of the reply ``post(url, tool, arguments, timeout=timeout)`` returns.
 
     A raise from *post*, or a ValueError from *parse*, is :class:`StoreUnreachable`
-    naming the tool and ``arguments['project_root']``; it never reads as "none".
+    naming the tool and ``arguments['project_root']`` (None when absent); it never reads as "none".
     """
     try:
         reply = post(url, tool, arguments, timeout=timeout)

@@ -156,6 +156,14 @@ def test_a_raising_post_is_store_unreachable_naming_the_call_and_chaining_the_ca
     assert excinfo.value.__cause__ is refusal
 
 
+def test_a_failed_call_without_a_project_root_is_still_store_unreachable() -> None:
+    def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> object:
+        raise ConnectionError('refused')
+
+    with pytest.raises(mcp_servers.StoreUnreachable, match='get_tasks for None.*refused'):
+        mcp_servers.store_reply(post, 'http://fm', 'get_tasks', {'id': '7'}, lambda reply: reply, timeout=7)
+
+
 def test_a_parse_value_error_is_a_malformed_reply() -> None:
     def parse(reply: object) -> object:
         raise ValueError('bad')
