@@ -120,6 +120,12 @@ _INVALID_HINT: Final = (
     'The `deferral` request was refused: reason_code names the rule, field the offending '
     f'field and value what was sent. {_KINDS_AND_ALTERNATIVES} {_ECHO_CHECK}'
 )
+_CHANGED_HINT: Final = (
+    'Nothing was written: the task is not deferred with the record that expected_stamped_at '
+    'names (omitted names no record). current_status and current_stamped_at say what it is now. '
+    'Re-read the task with get_task and decide again; to act on the record it holds now, resend '
+    'with expected_stamped_at set to current_stamped_at.'
+)
 
 
 def _json_safe(value: object) -> object:
@@ -194,6 +200,7 @@ class _DeferralChangedRefusal:
             'expected_stamped_at': self.expected_stamped_at,
             'current_stamped_at': self.current_stamped_at,
             'current_status': self.current_status,
+            'hint': _CHANGED_HINT,
         }
 
     def journal_text(self) -> str:

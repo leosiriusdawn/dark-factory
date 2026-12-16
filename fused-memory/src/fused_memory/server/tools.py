@@ -182,6 +182,7 @@ from fused_memory.server.agent_tool_descriptions import (
     ADD_MEMORY_DESCRIPTION,
     GET_STATUSES_DESCRIPTION,
     SEARCH_DESCRIPTION,
+    SET_TASK_STATUS_DESCRIPTION,
     SUBMIT_TASK_DESCRIPTION,
     UPDATE_TASK_DESCRIPTION,
 )
@@ -9946,7 +9947,7 @@ def create_mcp_server(
             agent_id=agent_id,
         )
 
-    @mcp.tool()
+    @mcp.tool(description=SET_TASK_STATUS_DESCRIPTION)
     @mcp_tool_errors()
     async def set_task_status(
         id: str,

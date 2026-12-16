@@ -140,3 +140,29 @@ metadata.files names files, never directories (LockCharterViolation). A delivere
 
 Reply. A write that changes the text of an already-planned task carries amendment_advisory: the running agent does not see the change, and will_replan says whether the task re-plans at its next dispatch.
 """
+
+SET_TASK_STATUS_DESCRIPTION = """\
+Set the status of one or more tasks. Entering done, blocked, cancelled or deferred triggers targeted reconciliation.
+
+Args:
+- id: a task id, or comma-separated ids. children, superseded_by, co_cancelled, expected_stamped_at and restamp_only take a single id.
+- status: pending, in-progress, review, blocked, deferred, done, cancelled, merge-deferred (a hold for atomic-train members) or infra-hold (an infrastructure hold, not dispatched).
+- project_root: absolute path of the project root. tag: tag context (optional).
+- agent_id: attribution (optional; derived from the MCP context when omitted).
+- client_op_id: an idempotency key. Repeat a timed-out call with the same key and it applies once.
+- claimant_run_id, heartbeat_at: the orchestrator's claimant stamp. Omit to leave it untouched; null clears it.
+
+Done. Pass done_provenance: {'kind': 'merged', 'commit': <merge sha>} once the work landed on main; {'kind': 'found_on_main', 'commit': <sha>, 'note': <the providing task or commit>} when it was already there; or {'kind': 'operational-verified', 'escalation_id': <id>, 'note': <text>} for a no-code ask closed through a resolved escalation. The commit is ancestor-checked against main. A bare note with no kind is refused (done_provenance_invalid; its reason lists the kinds). A project's pre-done hook can refuse the write (pre_done_hook_rejected: fix what its stderr reports, then retry).
+
+Reopening. Leaving done or cancelled needs reopen_reason, a short why; without it the write is refused (terminal_exit_rejected).
+
+Deferred. Entering deferred needs deferral, saying what ends the hold: {'kind': 'carried_by', 'carrier_task_id': <id>}, {'kind': 'until_condition', 'condition': <text>, 'expires_at': <ISO, optional>} or {'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>, 'grace_secs': <600..86400, optional>}; each may add reason. Sent to a deferred task it re-stamps the record. Refusals: deferral_required, deferral_invalid (reason_code, field, value) and deferral_changed. A successful write echoes deferral, or deferral_cleared on leaving deferred; no echo means the hold was not recorded. expected_stamped_at makes the write conditional on the record with that stamped_at; restamp_only (with status='deferred' and a deferral) only re-stamps that record.
+
+Follow-up holder. release_holder must be the literal true for a follow-up holder to go done, cancelled or deferred (followup_holder_protected otherwise). It releases every held follow-up at once, so it is a human act.
+
+Cancelling. List the live children with get_cancel_children first. children gives each one a disposition, keyed by its id (<project_id>:<id> for an external dependent): {'action': 'keep'}, {'action': 'repoint', 'onto': [<id>, ...]}, {'action': 'fold', 'into': <id>} or {'action': 'moot'}, each with an optional reason. superseded_by names the replacing task ids (a child it names defaults to keep); co_cancelled names children this act cancels too. cancel_reason is {'kind': ..., 'target'?: <id>, 'note'?: <text>}, applied to every id. Refusals: cancel_children_undispositioned, cancel_children_invalid, cancel_children_unknown, cancel_children_nested (cancel bottom-up), cancel_children_execution_failed (retry the same call), cancel_reason_required and cancel_reason_invalid (both list accepted_kinds).
+
+A pending write to a deferred task first checks its metadata.delivered_checks: DeliveredCheckPolarityViolation refuses the whole batch; delivered_check_warnings entries are advisory.
+
+Recipes: docs/task-authoring.md section 9 and the /cancel-with-children skill.
+"""
