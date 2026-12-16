@@ -733,11 +733,11 @@ class _SecondInsertLocked(RunStore):
         super().__init__(db_path)
         self.inserts = 0
 
-    def insert_shadow_cell(self, cell: ShadowCell) -> None:
+    def insert_shadow_cell(self, cell: ShadowCell, *, plan: dict | None = None) -> None:
         self.inserts += 1
         if self.inserts == 2:
             raise sqlite3.OperationalError('database is locked')
-        super().insert_shadow_cell(cell)
+        super().insert_shadow_cell(cell, plan=plan)
 
 
 @pytest.mark.asyncio

@@ -21,7 +21,7 @@ import logging
 import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -49,6 +49,7 @@ from orchestrator.shadow_open_policy import (
     BlockInputs,
     HostVerdict,
     OpenDecision,
+    ReopenInputs,
     candidate_has_credentials,
     cost_basis_of,
     decide_arm,
@@ -59,6 +60,7 @@ from orchestrator.shadow_open_policy import (
     shape_admits,
     shape_refused,
 )
+from orchestrator.shadow_restart_policy import RerunRefusal, RestartEnd, restart_end
 from orchestrator.shadow_run_contract import (
     CellEndReason,
     CellRequest,
@@ -111,6 +113,7 @@ __all__ = [
     'CREDIT_WINDOW',
     'EXPIRE_BATCH_LIMIT',
     'ExpireSweep',
+    'RestartSweep',
     'ShadowCoordinator',
     'ShadowCoordinatorDeps',
     'StewardLineages',
@@ -145,6 +148,14 @@ class ExpireSweep:
 
     expired: tuple[str, ...]
     deferred: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RestartSweep:
+    """One start's reconcile: the orphans re-opened as a fresh attempt, and those lost to restarts."""
+
+    reopened: tuple[str, ...]
+    lost: tuple[str, ...]
 
 
 # --------------------------------------------------------------------------- #
@@ -270,6 +281,41 @@ class _BlockOpening:
     host: HostVerdict | None = None
     skips: list[tuple[str, ShadowSkipReason]] = field(default_factory=list)
     inserted: list[tuple[ShadowCell, EvalConfig]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _ResourceFacts:
+    """The project and host facts both an open and a re-open read, read the same way."""
+
+    paused: bool
+    isolation_available: bool
+    spent_usd: float
+    host: HostVerdict
+
+
+@dataclass(frozen=True)
+class _Reopened:
+    """An orphan re-opened as a fresh attempt: what drives it, and the worktree it left."""
+
+    request: CellRequest
+    old_worktree: Path | None
+    host: HostVerdict
+
+
+@dataclass(frozen=True)
+class _Lost:
+    """An orphan that ends lost to restarts, and why."""
+
+    cell: ShadowCell
+    end: RestartEnd
+
+
+@dataclass
+class _Restart:
+    """What one start's locked reconcile decided, announced and driven once the lock is released."""
+
+    reopened: list[_Reopened] = field(default_factory=list)
+    lost: list[_Lost] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -804,7 +850,9 @@ class ShadowCoordinator:
                 continue
             cell = self._sampled_cell(block, spec, candidate)
             try:
-                await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
+                await asyncio.to_thread(
+                    self._deps.store.insert_shadow_cell, cell, plan=spec.plan,
+                )
             except sqlite3.IntegrityError:
                 opening.skips.append((candidate.name, ShadowSkipReason.ALREADY_OPEN))
                 continue
@@ -820,7 +868,10 @@ class ShadowCoordinator:
                 await self._emit_skip(spec.task_id, spec.shape, name, reason)
             for cell, _candidate in opening.inserted:
                 assert opening.host is not None  # only an admitted block inserts (_decide_and_insert)
-                await self._emit(EventType.shadow_cell_opened, cell, host=opening.host.value)
+                await self._emit(
+                    EventType.shadow_cell_opened, cell,
+                    host=opening.host.value, attempt=cell.attempts,
+                )
         finally:
             for cell, candidate in opening.inserted:
                 self._spawn(CellRequest(
@@ -859,10 +910,9 @@ class ShadowCoordinator:
         The block is already open when any cell for its (task, shape,
         escalation) runs a candidate among *arm_names*.
         """
-        config, store, now = self._config, self._deps.store, self._deps.clock()
-        storm = store.get_shadow_storm(self.project_id)
-        since = storm_window_start(now, storm.resumed_at)
-        existing = store.find_shadow_cells(self._query(
+        config = self._config
+        resources = self._resource_facts()
+        existing = self._deps.store.find_shadow_cells(self._query(
             task_id=spec.task_id, shape=spec.shape, escalation_id=spec.escalation_id,
         ))
         return BlockInputs(
@@ -873,13 +923,38 @@ class ShadowCoordinator:
             sample_rate=config.sample_rate,
             enabled=config.enabled,
             enabled_shapes=frozenset(config.shapes),
-            paused=storm.paused,
+            paused=resources.paused,
             already_open=any(cell.candidate in arm_names for cell in existing),
+            isolation_available=resources.isolation_available,
+            spent_usd=resources.spent_usd,
+            daily_budget_usd=config.daily_budget_usd,
+            host=resources.host,
+            parent_cell_id=spec.parent_cell_id,
+        )
+
+    def _resource_facts(self) -> _ResourceFacts:
+        """The pause, the storm window's metered spend, isolation and the host, read once."""
+        store = self._deps.store
+        storm = store.get_shadow_storm(self.project_id)
+        since = storm_window_start(self._deps.clock(), storm.resumed_at)
+        return _ResourceFacts(
+            paused=storm.paused,
             isolation_available=self._deps.isolation(),
             spent_usd=metered_spend(store.find_shadow_cells(self._query(opened_since=since))),
-            daily_budget_usd=config.daily_budget_usd,
             host=self._host(),
-            parent_cell_id=spec.parent_cell_id,
+        )
+
+    def _reopen_inputs(self, cell: ShadowCell, resources: _ResourceFacts) -> ReopenInputs:
+        config = self._config
+        return ReopenInputs(
+            shape=cell.shape,
+            enabled=config.enabled,
+            enabled_shapes=frozenset(config.shapes),
+            paused=resources.paused,
+            isolation_available=resources.isolation_available,
+            spent_usd=resources.spent_usd,
+            daily_budget_usd=config.daily_budget_usd,
+            host=resources.host,
         )
 
     def _query(self, **filters: Any) -> ShadowCellQuery:
@@ -1226,22 +1301,136 @@ class ShadowCoordinator:
         await self._evaluate_storm()
         return ExpireSweep(expired=tuple(expired), deferred=tuple(cell.cell_id for cell in rest))
 
-    async def reconcile_on_start(self) -> list[str]:
-        """Fail every held cell whose run is not this one: its run died with its process.
+    async def reconcile_on_start(self) -> RestartSweep:
+        """Re-run or end every held cell whose run is not this one: its run died with its process.
 
-        Uncapped, because every orphan must get its successor (INV-6); each
-        start reconciles the previous run, which held one cell per arm of each
-        block it opened while the host and daily-budget gates let blocks open.
-        An awaiting cell is left alone: settle or expire owns it, not its run.
+        Each such orphan is re-opened in place as a fresh attempt, on its base
+        and the plan frozen at open, or ends lost to restarts when the restart
+        policy (``shadow_restart_policy.py``) or a missing input refuses it.
+        After the start only this run holds cells (INV-6). Uncapped, because
+        every orphan must get its successor; each start reconciles the
+        previous run, which held one cell per arm of each block it opened
+        while the host and daily-budget gates let blocks open. An awaiting
+        cell is left alone: settle or expire owns it, not its run. The
+        decisions and writes happen under the open lock, as an open's do;
+        the re-opened cells are announced and driven once it is released.
         """
-        orphans = await asyncio.to_thread(self._fail_orphans)
-        for cell in orphans:
-            await self._emit_ended(cell)
+        restart = _Restart()
+        try:
+            async with self._open_lock:
+                await self._decide_restarts(restart)
+        finally:
+            await self._announce_and_drive_reopened(restart.reopened)
+        lost = await self._end_lost(restart.lost)
         await self._steward_lineages(
             'reclaiming orphaned lineage worktrees', lambda lineages: lineages.reclaim_orphans(),
         )
         await self._evaluate_storm()
-        return [cell.cell_id for cell in orphans]
+        return RestartSweep(
+            reopened=tuple(item.request.cell.cell_id for item in restart.reopened),
+            lost=tuple(cell.cell_id for cell in lost),
+        )
+
+    async def _decide_restarts(self, restart: _Restart) -> None:
+        """The locked part of a start: re-open each re-runnable orphan, recording the rest as lost."""
+        held = await asyncio.to_thread(
+            self._deps.store.find_shadow_cells, self._query(states=_HELD_STATES),
+        )
+        orphans = [cell for cell in held if cell.run_id != self.run_id]
+        if not orphans:
+            return
+        resources = await asyncio.to_thread(self._resource_facts)
+        for cell in orphans:
+            outcome = await self._restart_orphan(cell, resources)
+            if isinstance(outcome, _Lost):
+                restart.lost.append(outcome)
+            elif outcome is not None:
+                restart.reopened.append(outcome)
+
+    async def _restart_orphan(
+        self, cell: ShadowCell, resources: _ResourceFacts,
+    ) -> _Reopened | _Lost | None:
+        """Re-open one orphan, or say why it is lost; ``None`` when another writer moved it first."""
+        end = restart_end(cell, self._reopen_inputs(cell, resources))
+        if end is not None:
+            return _Lost(cell, end)
+        request = await self._rerun_request(cell)
+        if isinstance(request, RerunRefusal):
+            return _Lost(cell, RestartEnd(refusal=request))
+        reopened = await asyncio.to_thread(
+            self._deps.store.reopen_shadow_cell,
+            cell.cell_id, expected=cell.state, expected_run_id=cell.run_id, run_id=self.run_id,
+        )
+        if reopened is None:
+            return None
+        return _Reopened(
+            request=replace(request, cell=reopened),
+            old_worktree=cell.worktree_path,
+            host=resources.host,
+        )
+
+    async def _rerun_request(self, cell: ShadowCell) -> CellRequest | RerunRefusal:
+        """What a re-run of *cell* is driven with, or the input it lacks.
+
+        The live task record, the resolved candidate and, for a shape that
+        runs one, the plan frozen at open: never production's plan now,
+        which has moved on.
+        """
+        try:
+            candidate = self._deps.resolve_candidate(cell.candidate)
+        except Exception:
+            logger.exception('shadow coordinator: resolving candidate %r raised', cell.candidate)
+            candidate = None
+        if candidate is None:
+            return RerunRefusal.UNKNOWN_CANDIDATE
+        plan = None
+        if cell.shape.requires_plan:
+            plan = await asyncio.to_thread(self._deps.store.shadow_cell_plan, cell.cell_id)
+            if plan is None:
+                return RerunRefusal.PLAN_NOT_KEPT
+        read = await self._read_live_task(cell.task_id)
+        if not isinstance(read, TaskFound):
+            return RerunRefusal.TASK_UNREADABLE
+        return CellRequest(cell=cell, task=dict(read.task), candidate=candidate, plan=plan)
+
+    async def _announce_and_drive_reopened(self, reopened: Sequence[_Reopened]) -> None:
+        """Release each re-opened cell's old worktree, announce it, then start its drive.
+
+        The old worktree goes before the new attempt's prepare: a re-run keeps
+        its cell_id, so its new worktree is cut under the same cell directory
+        the release removes. The drives start even if an emit fails.
+        """
+        try:
+            for item in reopened:
+                if item.old_worktree is not None:
+                    await self._release(item.request, item.old_worktree)
+            for item in reopened:
+                cell = item.request.cell
+                await self._emit(
+                    EventType.shadow_cell_opened, cell,
+                    host=item.host.value, attempt=cell.attempts,
+                )
+        finally:
+            for item in reopened:
+                self._spawn(item.request)
+
+    async def _end_lost(self, lost: Sequence[_Lost]) -> list[ShadowCell]:
+        """End each lost orphan from the held state it was read in; one that moved on is skipped."""
+        change = CellChange(
+            ShadowCellState.FAILED, self._deps.clock(),
+            reason=CellEndReason.ORPHANED_BY_RESTART.value,
+        )
+        ended: list[ShadowCell] = []
+        for item in lost:
+            successor = await asyncio.to_thread(
+                self._deps.store.advance_shadow_cell,
+                item.cell.cell_id, expected=item.cell.state, change=change,
+            )
+            if successor is None:
+                continue
+            ended.append(successor)
+            await self._emit_ended(successor)
+        return ended
 
     async def _steward_lineages(
         self, doing: str, call: Callable[[StewardLineages], Awaitable[None]],
@@ -1254,13 +1443,6 @@ class ShadowCoordinator:
             await call(steward.runner)
         except Exception:
             logger.exception('shadow coordinator: %s failed', doing)
-
-    def _fail_orphans(self) -> list[ShadowCell]:
-        held = self._deps.store.find_shadow_cells(self._query(states=_HELD_STATES))
-        return self._fail_cells(
-            [cell for cell in held if cell.run_id != self.run_id],
-            CellEndReason.ORPHANED_BY_RESTART,
-        )
 
     def _fail_still_held(self) -> list[ShadowCell]:
         held = self._deps.store.find_shadow_cells(

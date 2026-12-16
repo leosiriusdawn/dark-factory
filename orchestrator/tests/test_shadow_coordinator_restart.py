@@ -161,7 +161,7 @@ _ORPHANS = ('dead-sampled', 'dead-opened', 'dead-running', 'no-run-id')
 
 @pytest.mark.asyncio
 async def test_a_restart_fails_every_held_cell_of_a_gone_run(rig, restart_rows):
-    reconciled = await rig.coordinator.reconcile_on_start()
+    reconciled = (await rig.coordinator.reconcile_on_start()).lost
 
     assert sorted(reconciled) == sorted(restart_rows[name].cell_id for name in _ORPHANS)
     for name in _ORPHANS:
@@ -177,6 +177,7 @@ async def test_a_restart_fails_every_held_cell_of_a_gone_run(rig, restart_rows):
 @pytest.mark.asyncio
 async def test_settle_and_expire_own_an_awaiting_cell_not_its_run(rig, restart_rows):
     rig.store.insert_shadow_cell(_orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun'), plan=_PLAN_A)
+    rig.reader.tasks['rerun'] = make_task('rerun')
 
     await rig.coordinator.reconcile_on_start()
     await rig.coordinator.join()
@@ -189,6 +190,7 @@ async def test_settle_and_expire_own_an_awaiting_cell_not_its_run(rig, restart_r
 async def test_after_reconcile_only_this_run_holds_cells(rig, restart_rows):
     rerunnable = _orphan(rig, cell_id='01JRERUNNABLE', task_id='rerun')
     rig.store.insert_shadow_cell(rerunnable, plan=_PLAN_A)
+    rig.reader.tasks['rerun'] = make_task('rerun')
 
     sweep = await rig.coordinator.reconcile_on_start()
 
@@ -203,7 +205,7 @@ async def test_after_reconcile_only_this_run_holds_cells(rig, restart_rows):
 async def test_reconcile_is_idempotent(rig, restart_rows):
     await rig.coordinator.reconcile_on_start()
 
-    assert await rig.coordinator.reconcile_on_start() == []
+    assert await rig.coordinator.reconcile_on_start() == RestartSweep(reopened=(), lost=())
     assert len(rig.events_of(EventType.shadow_cell_ended)) == len(_ORPHANS)
 
 
