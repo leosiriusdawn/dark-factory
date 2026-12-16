@@ -333,6 +333,11 @@ class TestBashGitMutation:
             'git -C /home/leo/src/reify push origin main',
             'git status; git revert abc',
             'git checkout -B main origin/main',
+            'git status\ngit push origin main',
+            'git switch -C main origin/main',
+            'git pull --ff-only',
+            'git checkout -- dark-factory-orchestrator.yaml && git status --short',
+            "git add f && git commit -m \"$(cat <<'EOF'\nconfig: add a key\n\nCo-Authored-By: x\nEOF\n)\"",
         ],
     )
     def test_a_git_mutation_is_captured_unchartered(self, command: str) -> None:

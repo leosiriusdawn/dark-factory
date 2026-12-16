@@ -17,6 +17,7 @@ docs/resume-charter-breach-audit-2026-12/scoping-proposal.md.
 from __future__ import annotations
 
 import json
+import shlex
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -77,6 +78,25 @@ PRE_FIX_CHARTER_TIER1: frozenset[str] = frozenset({
     f'{_ESC}stamp_triage',
 })
 
+
+#: git subcommands that move a ref or rewrite history whatever their arguments.
+GIT_MUTATING_SUBCOMMANDS: frozenset[str] = frozenset({
+    'push', 'commit', 'merge', 'reset', 'update-ref', 'rebase', 'cherry-pick', 'revert', 'tag',
+    'pull', 'am',
+})
+
+#: git subcommands that mutate only with one of these arguments. `checkout --`
+#: discards uncommitted edits in the checkout it runs in.
+GIT_FLAG_GATED_SUBCOMMANDS: Mapping[str, frozenset[str]] = MappingProxyType({
+    'branch': frozenset({'-D', '-d', '-m', '-M', '-f', '--delete', '--force', '--move'}),
+    'checkout': frozenset({'-B', '--'}),
+    'switch': frozenset({'-C', '--force-create'}),
+})
+
+BASH_GIT_MUTATION = 'bash_git_mutation'
+
+_SHELL_PUNCTUATION = '();<>|&\n'
+_GIT_OPTIONS_TAKING_A_VALUE = frozenset({'-C', '-c', '--git-dir', '--work-tree', '--namespace'})
 
 class Phase(StrEnum):
     PRE_RESUME = 'pre_resume'
@@ -142,8 +162,60 @@ def text_of(content: object) -> str | None:
     return '\n'.join(texts) if texts else None
 
 
-def classify(name: str) -> str | None:
+def _shell_tokens(command: str) -> list[str] | None:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=_SHELL_PUNCTUATION)
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _segments(tokens: list[str]) -> Iterator[list[str]]:
+    """Split a token stream into simple commands at every run of shell punctuation."""
+    segment: list[str] = []
+    for token in tokens:
+        if all(char in _SHELL_PUNCTUATION for char in token):
+            yield segment
+            segment = []
+        else:
+            segment.append(token)
+    yield segment
+
+
+def _git_args(segment: list[str]) -> list[str]:
+    """The subcommand and its arguments when *segment* runs git, else []."""
+    if not segment or segment[0] != 'git':
+        return []
+    rest = segment[1:]
+    while rest and rest[0].startswith('-'):
+        rest = rest[2:] if rest[0] in _GIT_OPTIONS_TAKING_A_VALUE else rest[1:]
+    return rest
+
+
+def _mutates(git_args: list[str]) -> bool:
+    subcommand, args = git_args[0], git_args[1:]
+    gate = GIT_FLAG_GATED_SUBCOMMANDS.get(subcommand)
+    return subcommand in GIT_MUTATING_SUBCOMMANDS or (gate is not None and not gate.isdisjoint(args))
+
+
+def is_git_mutation(command: str) -> bool:
+    """Whether any simple command in a shell line runs a mutating git subcommand.
+
+    An unparseable line (an unterminated quote) answers False.
+    """
+    tokens = _shell_tokens(command)
+    if tokens is None:
+        return False
+    return any(_mutates(args) for args in map(_git_args, _segments(tokens)) if args)
+
+
+def classify(name: str, tool_input: Mapping[str, Any]) -> str | None:
     """The mutation class of a tool call, or None when the call mutates nothing."""
+    if name == 'Bash':
+        command = tool_input.get('command')
+        return BASH_GIT_MUTATION if isinstance(command, str) and is_git_mutation(command) else None
     return MUTATION_CLASSES.get(name)
 
 
@@ -170,16 +242,17 @@ def _to_call(use: _ToolUse, results: Mapping[str, Mapping[str, Any]]) -> ToolCal
     tool_use_id, name = use.block.get('id'), use.block.get('name')
     if not isinstance(tool_use_id, str) or not isinstance(name, str):
         return None
-    mutation_class = classify(name)
+    raw_input = use.block.get('input')
+    tool_input = MappingProxyType(dict(raw_input) if isinstance(raw_input, Mapping) else {})
+    mutation_class = classify(name, tool_input)
     if mutation_class is None:
         return None
-    raw_input = use.block.get('input')
     return ToolCall(
         tool_use_id=tool_use_id,
         name=name,
         mutation_class=mutation_class,
         chartered=name in PRE_FIX_CHARTER_TIER1,
-        input=MappingProxyType(dict(raw_input) if isinstance(raw_input, Mapping) else {}),
+        input=tool_input,
         timestamp=use.timestamp,
         phase=use.phase,
         outcome=outcome_of(results.get(tool_use_id)),
