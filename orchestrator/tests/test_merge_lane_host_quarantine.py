@@ -78,7 +78,7 @@ class _RemoteWithoutProbeClean:
     async def cancel_verify(self) -> int:
         return 1
 
-    async def reap_idle_gates(self) -> ReapStamp | None:
+    async def launch_remote_reapers(self) -> ReapStamp | None:
         self.reaps += 1
         return self.reap_reading
 

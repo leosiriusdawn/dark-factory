@@ -1030,11 +1030,11 @@ class HostQuarantine:
         )
 
     async def _reap_idle_gates(self, now: float) -> None:
-        """At most hourly, launch the detached gate reaper of each remote in the pool (design D2).
+        """At most hourly, launch each admitted remote's detached reapers (design D2).
 
-        A benched host (tracked unavailable, or quarantined for any reason,
-        verdict divergence included) is skipped.  Each launch's reap-stamp
-        reading goes to the gate reaper watch (task 8520).
+        They reap idle gates and leaked verify worktrees.  A benched host (tracked
+        unavailable, or quarantined for any reason, verdict divergence included)
+        is skipped; each launch's reap-stamp reading goes to the gate reaper watch (task 8520).
         """
         allocator = self._host_allocator()
         if allocator is None:
@@ -1048,7 +1048,7 @@ class HostQuarantine:
             if runner is not None and self._is_admitted(allocator, name):
                 probe = allocator.health_probe(name)
                 self._gate_reaper_watch.observe(
-                    name, await runner.reap_idle_gates(),
+                    name, await runner.launch_remote_reapers(),
                     launched_at=now, ssh_target=probe.ssh_target if probe is not None else None,
                 )
 

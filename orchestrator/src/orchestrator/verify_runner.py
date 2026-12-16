@@ -1842,31 +1842,40 @@ class RemoteRunner:
             await asyncio.sleep(_REFUSED_PUSH_RETRY_DELAY_SECS)
             await self._push(target, refspec, cwd=self._code_checkout)
 
-    async def reap_idle_gates(self) -> ReapReading | None:
-        """Read the remote's reap stamp, then launch ``remote_gate/reap-gates.sh`` detached; never raises.
+    async def launch_remote_reapers(self) -> ReapReading | None:
+        """Read the remote's gate reap stamp, then launch both remote reapers detached; never raises.
 
-        Both happen in one ssh round trip, the stamp probe first, so the
-        reading is of the run the PREVIOUS launch started.  Only the launch is
-        awaited: the script runs on after ssh returns, so no lease or verify
-        ever waits on it.  None means the round trip itself failed, so the host
-        gave no reply.  ssh's exit status is the launch's, not the probe's, so
-        a probe that failed shows only as a reply that does not parse: that is
-        a :class:`ReapStampUnreadable` carrying ssh's stderr.  Both are logged.
+        The reapers are ``remote_gate/reap-gates.sh``, for idle gate
+        checkouts, and ``orchestrator reap-verify-worktrees`` through this
+        runner's gate binary and config, for the ``_merge-*`` worktrees remote
+        verifies left when they died.  All of it is one ssh round trip, the
+        stamp probe first, so the reading is of the gate reaper run the
+        PREVIOUS launch started.  Only the launch is awaited: the reapers run
+        on after ssh returns, so no lease or verify ever waits on them.  None
+        means the round trip itself failed, so the host gave no reply.  ssh's
+        exit status is the launch's, not the probe's, so a probe that failed
+        shows only as a reply that does not parse: that is a
+        :class:`ReapStampUnreadable` carrying ssh's stderr.  Both are logged.
         """
         probe = self._gate_root_command(reap_stamp_script_text(), 'reap-stamp')
         script = self._gate_root_command(reap_script_text(), 'reap-gates')
+        sweep = self._gate_command(['reap-verify-worktrees', *self._config_args()])
         # `;`, never `&&`: `a && b &` backgrounds the whole list in a subshell
-        # that keeps ssh's stdout open, so ssh would wait for the reaper.
-        remote_cmd = f'{probe}; {REMOTE_TOOL_PATH_PRELUDE} nohup {script} </dev/null >/dev/null 2>&1 &'
+        # that keeps ssh's stdout open, so ssh would wait for the reaper.  The
+        # PATH prelude is a per-command assignment, so each reaper carries its own.
+        remote_cmd = (
+            f'{probe}; {REMOTE_TOOL_PATH_PRELUDE} nohup {script} </dev/null >/dev/null 2>&1 & '
+            f'{REMOTE_TOOL_PATH_PRELUDE} nohup {sweep} </dev/null >/dev/null 2>&1 &'
+        )
         try:
             async with asyncio.timeout(_SSH_PROBE_TIMEOUT_SECS):
                 rc, stdout, stderr = await self._run(['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd])
         except OSError as exc:
-            logger.warning('RemoteRunner %r: gate reaper launch failed: %r', self.name, exc)
+            logger.warning('RemoteRunner %r: remote reapers launch failed: %r', self.name, exc)
             return None
         if rc != 0:
             logger.warning(
-                'RemoteRunner %r: gate reaper launch exited %d: %s', self.name, rc, stderr,
+                'RemoteRunner %r: remote reapers launch exited %d: %s', self.name, rc, stderr,
             )
             return None
         path = posixpath.join(self._gate_root, REAP_STAMP)
