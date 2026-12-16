@@ -4344,6 +4344,9 @@ effect until a full restart):**
   start from the merge-verify budget; an edit that breaks an INV-16
   `lane-budgets-exceed-verify-timeouts` ordering is refused at load and at
   reload, naming both values
+- `env_overrides` and `role_env_overrides`, including each role's
+  `MCP_TIMEOUT`, which must stay 30 s inside `timeouts.startup_grace_secs` —
+  see [The MCP connect limit](#the-mcp-connect-limit-mcp_timeout)
 
 **Always read the returned `applied` / `restart_required` dispositions**
 from the reload call — not just its top-level `reloaded` flag. A reload
@@ -4515,6 +4518,53 @@ the cold start pays a warm-lane reseed and up to a few minutes waiting on
 fused-memory to answer. For a pure tuning-knob
 change, reload buys you all of that for free — reserve a restart for
 red-tier changes.
+
+### The MCP connect limit (`MCP_TIMEOUT`)
+
+`MCP_TIMEOUT` is the Claude CLI's connect limit, in milliseconds, for the
+per-session stdio servers (`plan-tools`, `verdict-tools`). The CLI drops a
+server that misses it and never retries it in that process. Since task 14083
+the run's watchdog stops such a session and `TaskWorkflow._invoke` resumes it;
+the recovery is described in the [§10](#10-troubleshooting) row for absent
+`plan-tools` / `verdict-tools` tools.
+
+A start is pure CPU: about 2 s at loadavg ~100, and 4-26 s of CPU at loadavg
+217-264. Healthy connects run p50 2.2-3.2 s and p90 4-10 s (measured
+2026-12-15). The code default is 60000 ms
+(`orchestrator/src/orchestrator/mcp_connect_limit.py::DEFAULT_MCP_CONNECT_LIMIT_MS`).
+
+Two config routes set it, and both are restart tier:
+
+- `role_env_overrides.<role>.MCP_TIMEOUT` reaches any TaskWorkflow role,
+  keyed by its dispatch role name.
+- `env_overrides.MCP_TIMEOUT` reaches only the implementer and debugger
+  (`orchestrator/src/orchestrator/config.py::ENV_OVERRIDE_ROLES`), and NOT the
+  architect.
+
+A `role_env_overrides` entry wins over `env_overrides`. The steward and the
+deep reviewer read neither map and always run at the code default.
+
+The invariant (`mcp-connect-limit-below-startup-grace`): the code default,
+and every configured route (each `role_env_overrides` entry other than a
+retired role's, and `env_overrides` while the implementer or debugger still
+reads it), plus a 30 s margin must not exceed `timeouts.startup_grace_secs`.
+A config that breaks it is refused at load, naming each violating route
+(`code default`, `role_env_overrides['architect']`, ...) and both values. A
+`code default` violation is fixed only by raising the grace. `startup_grace_secs` is green tier, so a
+reload that lowers it under a live limit is refused as a hybrid-invariant
+error and rolled back.
+
+Why: in headless mode the CLI holds turn 1 until its pending servers connect
+or the limit passes, and the transcript then has zero assistant turns.
+`shared/src/shared/cli_invoke.py::run_cli_subprocess` kills such a run at the
+startup grace (`KillRegime.STARTUP_GRACE`). The CLI's timer has fired up to
+7.8 s late, and the first turn follows the wait by 3-15 s; the margin covers
+both.
+
+A long limit meets a second ceiling. The watchdog's startup MCP watch disarms
+after `shared/src/shared/cli_invoke.py::_MCP_CONNECT_WATCH_SECS` with no
+settling record, so a limit near or past that window is caught only after the
+session ends (event `path` `post_session`), not by the startup poll.
 
 ---
 
@@ -6754,7 +6804,7 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | A reviewer verdict carried `note_dispositions` that were not applied: the info note is still pending after the review, or was later closed by the router or promoted instead of carrying the reviewer's class | One of four mechanisms. (i) The workflow rejected the entry: `orchestrator/src/orchestrator/escalation_router.py::reviewer_note_refusal` admits only a pending, router-owned info L0 of the reviewed task that is agent-filed, not mechanical, and not already held on a curator ticket, so an unknown id, another task's record, a non-info or eval-lane record, a harness or mechanical notice, or a router-disabled config is refused; a refusal logs the WARNING `info-l0-router: rejected the reviewer disposition` with the reason and emits `info_l0_dispositioned` with class `rejected_disposition`. (ii) `work` never closes a note, by design: it stamps the reviewer mark (triaged_by `reviewer-comprehensive/workflow`) and the exit router converts the note. (iii) The verdict was lost or errored, so nothing was applied: `TaskWorkflow._salvageable_verdict_payload` drops a malformed payload whole, and an ERROR verdict carries no dispositions (`orchestrator/src/orchestrator/review_payload.py::normalize_review`). (iv) Applying raised, which logs an exception and emits class `router-error` | Read the task's `info_l0_dispositioned` events (`class`, `reason`) and the journal WARNING to see which case applied. Nothing needs repairing, and a pending note must not be hand-closed: the exit finalizer, or the orphan reaper or startup amnesty, routes it, which is the designed backstop (`plans/info-l0-disposition-router-prd.md` boundary row 17). A `convert_to_task` L1 under `harness-info-l0-router` with reason `router_error` means the router already dismissed the note (`orchestrator/src/orchestrator/escalation_router.py::_promote` dismisses before it files the L1), so act on that L1, not the note. If the journal shows the ERROR `could not file its fallback L1`, the note is dismissed and its text survives only in that log line. A recurring (i) for the reviewer's own notes points at a briefing/eligibility mismatch; file it against `reviewer_notes` / `reviewer_note_refusal` |
 | A `legibility census commit did not land`, `legibility census refused by its landing gate` or `legibility trickle codebook commit failed` escalation, or one that repeats nightly | The target's pre-commit hook or the census landing gate refused a machine-written legibility write, which was quarantined and rolled back | [§12 Unlanded legibility writes and the quarantine](#unlanded-legibility-writes-and-the-quarantine) |
 | An orchestrator unit restarts every ~100 s | A startup step, or a crash site between steps, raises a process-killing fault on every start (a `BaseException` such as `SystemExit`, or a fatal step's refusal), so systemd's `Restart=` loops the unit. A non-fatal step that raises an ordinary `Exception` is reported on `orchestrator-startup-<step>` and skipped instead, and does not loop | `journalctl --user -u orchestrator-<name>.service` for the traceback. Then `sqlite3 <project_root>/data/orchestrator/runs.db "SELECT run_id, started_at, startup_completed_at, exit_reason FROM runs ORDER BY rowid DESC LIMIT 10"`: `startup_crash:<site>` names the step, or `before-first-step` / `after-<step>` for a crash between steps; `cancelled` is a SIGTERM; `startup_completed_at` is written the moment startup finishes (`orchestrator/src/orchestrator/run_store.py::RunStore.mark_startup_completed`), so a NULL `exit_reason` with it set is a start that came up: still live, returned cleanly, or killed later (SIGKILL included). Both NULL is a start still in startup, or one killed before it came up, unless the journal shows the WARNING `Failed to record startup completion for run <run_id>`: that start came up but its stamp failed (`orchestrator/src/orchestrator/harness.py::Harness._stamp_startup_completed`). `cat <project_root>/data/orchestrator/startup_failures.json` shows the current streak. After 3 consecutive crashes at one non-fatal step, the next start skips that step and files the born-at-L2 `orchestrator-startup-crash-loop` (`orchestrator/src/orchestrator/startup_steps.py::page_crash_loop`); a fatal step, or a crash outside any step, still runs and pages the same way. The `finish_startup` of a start that comes up clears the journal, so fix the cause before the next restart. A crash the process cannot record itself (SIGKILL, an import error) is the [§8](#8-fleet-redeploy--watchdog) watchdog's `orchestrator-crash-loop-<unit>` page instead |
-| An agent reports its `plan-tools` or `verdict-tools` tools absent, or a task blocks with "required MCP server(s) [...] never registered" | The Claude CLI dropped a per-invocation stdio server that missed `MCP_TIMEOUT` (30000 ms) or exited at startup, and it reports no MCP status of its own. The run's watchdog stops a session as soon as its own transcript lists a required server in a `deferred_tools_delta`'s `failedMcpServers` (kill regime `mcp_connect_failed`; an optional server such as `reify-debug` never triggers it); a session that ends without the server is caught afterwards from its transcript. Either way `TaskWorkflow._invoke` resumes the SAME session with a reconnect prompt, up to `orchestrator/src/orchestrator/session_mcp_registration.py::MCP_RECOVERY_MAX_ATTEMPTS` sessions, and once a resume registers the server it dismisses the agent's own pending `infra_issue` escalation that names it. A `.claude.json` showing `mcpServers: null` is expected and is NOT evidence: `--mcp-config` is a temp file | Read the task's `mcp_server_unregistered` events, one per session that lost a server. `attempt` counts sessions; `path` is `startup_poll` (the watchdog stopped it) or `post_session` (caught afterwards); `error_codes` gives the CLI's `errorCode` per server (`CONNECT_TIMEOUT` is a slow start, `CONNECTION_CLOSED` a server that crashed at startup, null when the transcript gave none); `resumed` says whether the workflow resumed that session. A run that failed with "required MCP server(s) [...] never registered" ends with a `resumed: false` event: the attempts ran out, the prompt builder declined the resume, or the backend cannot resume. Then read the CLI's own connect log at `~/.cache/claude-cli-nodejs/<cwd with / and . as ->/mcp-logs-<server>/<timestamp>.jsonl`, matching the session by each line's `sessionId` field: "connection timed out" is a slow start, `CONNECTION_CLOSED` is a server that crashed at startup. Go straight to the worktree's own subdirectory; never glob the whole cache dir, which holds ~19k entries |
+| An agent reports its `plan-tools` or `verdict-tools` tools absent, or a task blocks with "required MCP server(s) [...] never registered" | The Claude CLI dropped a per-invocation stdio server that missed `MCP_TIMEOUT` (60000 ms code default; see [The MCP connect limit](#the-mcp-connect-limit-mcp_timeout)) or exited at startup, and it reports no MCP status of its own. The run's watchdog stops a session as soon as its own transcript lists a required server in a `deferred_tools_delta`'s `failedMcpServers` (kill regime `mcp_connect_failed`; an optional server such as `reify-debug` never triggers it); a session that ends without the server is caught afterwards from its transcript. Either way `TaskWorkflow._invoke` resumes the SAME session with a reconnect prompt, up to `orchestrator/src/orchestrator/session_mcp_registration.py::MCP_RECOVERY_MAX_ATTEMPTS` sessions, and once a resume registers the server it dismisses the agent's own pending `infra_issue` escalation that names it. A `.claude.json` showing `mcpServers: null` is expected and is NOT evidence: `--mcp-config` is a temp file | Read the task's `mcp_server_unregistered` events, one per session that lost a server. `attempt` counts sessions; `path` is `startup_poll` (the watchdog stopped it) or `post_session` (caught afterwards); `error_codes` gives the CLI's `errorCode` per server (`CONNECT_TIMEOUT` is a slow start, `CONNECTION_CLOSED` a server that crashed at startup, null when the transcript gave none); `resumed` says whether the workflow resumed that session. A run that failed with "required MCP server(s) [...] never registered" ends with a `resumed: false` event: the attempts ran out, the prompt builder declined the resume, or the backend cannot resume. Then read the CLI's own connect log at `~/.cache/claude-cli-nodejs/<cwd with / and . as ->/mcp-logs-<server>/<timestamp>.jsonl`, matching the session by each line's `sessionId` field: "connection timed out" is a slow start, `CONNECTION_CLOSED` is a server that crashed at startup. Go straight to the worktree's own subdirectory; never glob the whole cache dir, which holds ~19k entries |
 
 ---
 
