@@ -16,11 +16,13 @@ docs/resume-charter-breach-audit-2026-12/scoping-proposal.md.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import shlex
+import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import date
 from enum import StrEnum
 from pathlib import Path
@@ -30,6 +32,7 @@ from typing import Any
 import _checkout as _checkout
 from legibility.inventory import SessionRecord, enumerate_sessions_in_range, iter_json_lines
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
+from shared.project_layout import default_project_root
 
 #: First line of the prompt orchestrator/src/orchestrator/harness.py::Harness._run_watcher_rotation builds.
 WATCHER_ROTATION_OPENING = 'You are running as an autonomous escalation watcher.'
@@ -422,3 +425,95 @@ def census(
         unreadable=tuple(unreadable),
         rotations=tuple(scan for scan in kept if scan.mutations),
     )
+
+
+def _by_class_rows(measured: Census) -> list[dict[str, Any]]:
+    return [
+        {'mutation_class': mutation_class, 'phase': phase.value, 'outcome': outcome.value, 'count': count}
+        for (mutation_class, phase, outcome), count in sorted(measured.by_class.items())
+    ]
+
+
+def _jsonable(value: object) -> object:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, StrEnum):
+        return value.value
+    if isinstance(value, Mapping):
+        return dict(value)
+    return value
+
+
+def render_json(measured: Census, projects_root: Path, cwd_prefixes: Sequence[str]) -> dict[str, Any]:
+    return {
+        'window': {'since': measured.since.isoformat(), 'until': measured.until.isoformat()},
+        'projects_root': str(projects_root),
+        'cwd_prefixes': list(cwd_prefixes),
+        'counts': {
+            'rotations_scanned': measured.rotations_scanned,
+            'resumed_rotations': measured.resumed_rotations,
+            'breached_rotations': measured.breached_rotations,
+            'by_class': _by_class_rows(measured),
+        },
+        'unreadable': [str(path) for path in measured.unreadable],
+        'roster': [
+            {field.name: _jsonable(getattr(entry, field.name)) for field in fields(entry)}
+            for entry in measured.roster()
+        ],
+    }
+
+
+def render_text(measured: Census, projects_root: Path, cwd_prefixes: Sequence[str]) -> str:
+    lines = [
+        f'window: {measured.since.isoformat()}..{measured.until.isoformat()}',
+        f'projects_root: {projects_root}',
+        f'cwd_prefixes: {", ".join(cwd_prefixes)}',
+        f'rotations_scanned: {measured.rotations_scanned}',
+        f'resumed_rotations: {measured.resumed_rotations}',
+        f'breached_rotations: {measured.breached_rotations}',
+        'by_class (mutation_class phase outcome: count):',
+        *(
+            f"  {row['mutation_class']} {row['phase']} {row['outcome']}: {row['count']}"
+            for row in _by_class_rows(measured)
+        ),
+        f'unreadable: {len(measured.unreadable)}',
+        *(f'  {path}' for path in measured.unreadable),
+    ]
+    return '\n'.join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument('--projects-root', type=Path, default=None,
+                        help='Claude Code transcript tree (default: ~/.claude/projects)')
+    parser.add_argument('--cwd-prefix', action='append', default=None,
+                        help='session cwd to include, with its descendants; repeatable (default: the '
+                             'directory holding this factory\'s main checkout and its sibling projects)')
+    parser.add_argument('--agent-transcript-root', type=Path, action='append', default=[],
+                        help='an extra archive root to walk recursively; repeatable')
+    parser.add_argument('--since', type=date.fromisoformat, required=True,
+                        help='first session date, inclusive (YYYY-MM-DD)')
+    parser.add_argument('--until', type=date.fromisoformat, required=True,
+                        help='last session date, inclusive (YYYY-MM-DD)')
+    parser.add_argument('--json', action='store_true', help='emit the census and its roster as JSON')
+    args = parser.parse_args(argv)
+
+    if args.since > args.until:
+        print(f'error: --since {args.since} is after --until {args.until}', file=sys.stderr)
+        return 2
+    projects_root = args.projects_root or Path.home() / '.claude' / 'projects'
+    cwd_prefixes = args.cwd_prefix or [str(default_project_root().parent)]
+    try:
+        measured = census(projects_root, cwd_prefixes, args.since, args.until, args.agent_transcript_root)
+    except NotADirectoryError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(render_json(measured, projects_root, cwd_prefixes), indent=2))
+    else:
+        print(render_text(measured, projects_root, cwd_prefixes))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
