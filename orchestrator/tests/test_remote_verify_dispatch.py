@@ -45,6 +45,7 @@ from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_own_time import run_on_own_time
 
 from orchestrator import verify
+from orchestrator.attempt_summary import AttemptSummary
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.leg_timings import LegCaseTimings
@@ -616,6 +617,86 @@ class TestRunTaskVerifyArchive:
         summary = json.loads(_one(task_dir, 'attempt-1.remote-laptop.summary-*.json').read_text())
         assert summary['role'] == 'merge'
         assert list(task_dir.glob('attempt-4.*')) == []
+
+    @pytest.mark.asyncio
+    async def test_green_archives_each_shipped_attempt_summary_beside_its_pass_summary(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_with_attempt_summaries(_green())))
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        pass_summary = _one(task_dir, 'attempt-4.remote-laptop.pass-summary-*.json')
+        orchestrator_record = _one(task_dir, 'attempt-4.remote-laptop.orchestrator.summary-*.json')
+        scripts_record = _one(task_dir, 'attempt-4.remote-laptop.tests_scripts.summary-*.json')
+        assert set(task_dir.iterdir()) == {pass_summary, orchestrator_record, scripts_record}
+        assert json.loads(orchestrator_record.read_text()) == _ATTEMPT_RECORDS['orchestrator']
+        assert json.loads(scripts_record.read_text()) == _ATTEMPT_RECORDS['tests/scripts']
+        assert result.archive_log_paths == [str(pass_summary)]
+
+    @pytest.mark.asyncio
+    async def test_red_archives_no_shipped_attempt_summary(self, tmp_path: Path):
+        transport = _FakeTransport(
+            ssh_stdout=result_to_json(_with_attempt_summaries(_red())), ssh_stderr='LAPTOP LOG',
+        )
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        assert set(task_dir.iterdir()) == {
+            _one(task_dir, 'attempt-4.remote-laptop.test-*.log'),
+            _one(task_dir, 'attempt-4.remote-laptop.type-*.log'),
+            _one(task_dir, 'attempt-4.remote-laptop.summary-*.json'),
+            _one(task_dir, 'attempt-4.remote-laptop-*.stderr.log'),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_dotted_module_prefix_costs_only_its_own_attempt_summary(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        shipped = _with_attempt_summaries(_green())
+        assert shipped.attempt_summaries is not None
+        green = dataclasses.replace(
+            shipped, attempt_summaries=(*shipped.attempt_summaries, AttemptSummary('a.b', {'role': 'task'})),
+        )
+        transport = _FakeTransport(ssh_stdout=result_to_json(green))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify_runner'):
+            result = await _remote_runner(transport).run_task_verify(
+                _task_spec(), task_id='6667', archive_root=tmp_path,
+            )
+
+        task_dir = tmp_path / '6667'
+        pass_summary = _one(task_dir, 'attempt-4.remote-laptop.pass-summary-*.json')
+        orchestrator_record = _one(task_dir, 'attempt-4.remote-laptop.orchestrator.summary-*.json')
+        scripts_record = _one(task_dir, 'attempt-4.remote-laptop.tests_scripts.summary-*.json')
+        assert set(task_dir.iterdir()) == {pass_summary, orchestrator_record, scripts_record}
+        assert json.loads(orchestrator_record.read_text()) == _ATTEMPT_RECORDS['orchestrator']
+        (warning,) = (r for r in caplog.records if 'attempt summary' in r.getMessage())
+        assert repr('a.b') in warning.getMessage()
+        assert result == dataclasses.replace(_green(), archive_log_paths=[str(pass_summary)])
+
+
+def _attempt_record(prefix: str) -> dict:
+    """A record shaped as verify.py::_build_summary_payload shapes one: role 'task', one green test command."""
+    command = {
+        'label': 'test', 'cmd': f'pytest {prefix}', 'rc': 0, 'timed_out': False,
+        'started_at': '2026-12-15T13:00:00+00:00', 'duration_secs': 12.5, 'category': 'passed',
+    }
+    return {'role': 'task', 'category': 'passed', 'commands': [command]}
+
+
+_ATTEMPT_RECORDS = {prefix: _attempt_record(prefix) for prefix in ('orchestrator', 'tests/scripts')}
+
+
+def _with_attempt_summaries(result: VerifyResult) -> VerifyResult:
+    return dataclasses.replace(
+        result,
+        attempt_summaries=tuple(AttemptSummary(prefix, record) for prefix, record in _ATTEMPT_RECORDS.items()),
+    )
 
 
 class TestNoVerdictArchive:
