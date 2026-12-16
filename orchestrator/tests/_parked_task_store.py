@@ -66,8 +66,14 @@ class ParkedScheduler(FakeScheduler):
             await self.set_task_status(tid, 'merge-deferred')
 
 
-def single_request(config: OrchestratorConfig, tid: str) -> MergeRequest:
-    """A single (not a train) merge request for *tid*'s branch."""
+def single_request(
+    config: OrchestratorConfig, tid: str, *, awaited_by_workflow: bool = False,
+) -> MergeRequest:
+    """A single (not a train) merge request for *tid*'s branch.
+
+    *awaited_by_workflow* is False by default, as on the request the
+    ``merge_request`` MCP tool builds.
+    """
     prefix = config.git.branch_prefix
     return MergeRequest(
         task_id=tid,
@@ -78,6 +84,7 @@ def single_request(config: OrchestratorConfig, tid: str) -> MergeRequest:
         module_configs=[],
         config=config,
         result=asyncio.get_running_loop().create_future(),
+        awaited_by_workflow=awaited_by_workflow,
     )
 
 
