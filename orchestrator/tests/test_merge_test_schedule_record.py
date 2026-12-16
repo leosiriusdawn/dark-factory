@@ -425,7 +425,7 @@ class TestPlanDispatch:
         cursors = [d.selection.cursor for d in (first, *pair) if d is not None and d.selection is not None]
         assert cursors[0] == 1
         assert sorted(cursors[1:]) == [2, 3]
-        assert all(d.snapshot.cursor == d.selection.cursor for d in (first, *pair) if d and d.snapshot)
+        assert all(d.snapshot.cursor == d.selection.cursor for d in (first, *pair) if d and d.snapshot and d.selection)
         assert len({d.run_key for d in (first, *pair) if d}) == 3
 
     async def test_a_locked_store_is_unavailable_and_nothing_raises(self, repo):
@@ -576,6 +576,7 @@ class TestRecordLanding:
     async def test_writes_one_move_with_the_run_key(self, repo, events, queue):
         await _fit(repo)
         dispatch = await plan_dispatch(_config(repo), _MODULES, _tree(repo), now=NOW)
+        assert dispatch is not None
         landing = self._landing(repo, dispatch)
         await record_landing(_config(repo), landing, event_store=events, escalation_queue=queue, now=NOW)
         assert _moves(repo)[-1] == (landing.tip_commit, 2, dispatch.run_key, 'log')

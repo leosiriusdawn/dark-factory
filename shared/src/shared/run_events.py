@@ -258,6 +258,14 @@ class EventType(StrEnum):
     # batch_size the entry's own member count (absent before task 11056).
     # verify_cancellation.py::read_merge_verify_cancelled decodes it.
     merge_verify_cancelled = 'merge_verify_cancelled'
+    # A landing moved main past a test file the merge test schedule left out
+    # although N-1 moves had missed it (plans/rotating-merge-test-schedule-prd.md
+    # S2, task 12427). One row per breaching move, task_id-keyed, phase='merge';
+    # emitted by orchestrator/src/orchestrator/merge_test_schedule/record.py::
+    # record_landing. data {run_key, tip_commit, count, breaches: [{path,
+    # uncovered, bound}]}: every breach, uncapped; uncovered is null when the
+    # file has no usable coverage.
+    merge_schedule_bound_breach = 'merge_schedule_bound_breach'
     # A merge-role scoped-verify red that the isolated-rerun-confirm gate
     # (verify.apply_merge_flake_suppression, PRD task α) demonstrated was a
     # CPU-starvation flake and suppressed so the merge could proceed.

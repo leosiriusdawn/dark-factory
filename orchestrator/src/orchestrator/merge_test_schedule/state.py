@@ -989,15 +989,19 @@ def _read_mode_state_sync(store: ScheduleStore) -> ModeState | ScheduleUnavailab
         return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc}')
     if row is None:
         return _UNTRIPPED
-    tripped_at, trip_reason, rearmed_at = row
     try:
-        return ModeState(
-            tripped_at=None if tripped_at is None else datetime.fromisoformat(tripped_at),
-            trip_reason=trip_reason,
-            rearmed_at=None if rearmed_at is None else datetime.fromisoformat(rearmed_at),
-        )
+        return _mode_state_from_row(row)
     except (ValueError, TypeError) as exc:
         return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: mode_state: {exc!r}')
+
+
+def _mode_state_from_row(row: Sequence[Any]) -> ModeState:
+    tripped_at, trip_reason, rearmed_at = row
+    return ModeState(
+        tripped_at=None if tripped_at is None else datetime.fromisoformat(tripped_at),
+        trip_reason=trip_reason,
+        rearmed_at=None if rearmed_at is None else datetime.fromisoformat(rearmed_at),
+    )
 
 
 async def read_mode_state(store: ScheduleStore) -> ModeState | ScheduleUnavailable:
@@ -1010,3 +1014,32 @@ def effective_mode(configured: Mode, state: ModeState) -> Mode:
     if not state.tripped:
         return configured
     return min(configured, Mode.LOG, key=list(Mode).index)
+
+
+@dataclass(frozen=True)
+class StoreStatus:
+    cursor: int
+    latest_fit_id: int | None
+    mode_state: ModeState
+
+
+def read_store_status(store: ScheduleStore) -> StoreStatus | ScheduleUnavailable:
+    """The cursor, the newest fit's id and the trip state, in one read; a cold store reads as untouched.
+
+    Synchronous, for a status call on the loop thread: give *store* a short busy timeout.
+    """
+    try:
+        with _reading(store) as conn:
+            if conn is None:
+                return StoreStatus(cursor=0, latest_fit_id=None, mode_state=_UNTRIPPED)
+            cursor_row = conn.execute('SELECT value FROM rotation_cursor WHERE id = 1').fetchone()
+            fit_row = conn.execute('SELECT MAX(fit_id) FROM model_fit').fetchone()
+            mode_row = conn.execute('SELECT tripped_at, trip_reason, rearmed_at FROM mode_state WHERE id = 1').fetchone()
+        mode_state = _UNTRIPPED if mode_row is None else _mode_state_from_row(mode_row)
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc!r}')
+    return StoreStatus(
+        cursor=0 if cursor_row is None else cursor_row[0],
+        latest_fit_id=None if fit_row is None else fit_row[0],
+        mode_state=mode_state,
+    )

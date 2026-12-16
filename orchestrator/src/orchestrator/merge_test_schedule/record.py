@@ -7,39 +7,81 @@ It imports nothing of verify_runner or of the merge lane's runtime, so both can 
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import logging
+import uuid
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from escalation.categories import EscalationCategory
+from escalation.dedupe import DedupeConfig, content_fingerprint_key, submit_or_dedupe_off_loop
+from escalation.models import Escalation
+from shared.run_events import EventType
+
+from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import Mode, RunReason, ScheduleParams
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
     MergeTestSelection,
     ScheduleSnapshot,
     ScheduleUnavailable,
+    ScheduleUnavailableReason,
     excluded_bits,
     is_rotation_turn,
     is_under_module,
     owning_module,
+    select_or_unavailable,
 )
 from orchestrator.merge_test_schedule.run_reason_code import (
     RUN_REASONS_FIELD,
     FileRunCode,
     encode_run_reasons,
 )
+from orchestrator.merge_test_schedule.state import (
+    BoundCheck,
+    ScheduleStore,
+    WouldLeakRow,
+    advance_cursor,
+    effective_mode,
+    read_mode_state,
+    read_model_fit,
+    read_snapshot,
+    read_store_status,
+    recent_red_rows,
+    record_move,
+    record_verdict,
+    record_would_leaks,
+    schedule_db_path,
+    settle_would_leaks,
+)
 from orchestrator.merge_test_schedule.wire import WireSelection, encode
 from orchestrator.verify_evidence import Leg, UnitOutcome, VerifyUnit, module_leg_name
 
 if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
+    from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.event_store import EventStore
     from orchestrator.merge_lane.tested_tree import TestedTree
     from orchestrator.verify import VerifyResult
+
+logger = logging.getLogger(__name__)
 
 #: The most failing files a block lists; the rest are counted in ``failing_overflow`` (S11).
 FAILING_CAP = 20
 #: The most breached files a bound-breach event or escalation lists.
 BREACH_LIST_CAP = 10
+
+#: How long the synchronous status read waits on a locked store; it runs on the loop thread (INV-8).
+STATUS_BUSY_TIMEOUT_MS = 50
+#: The one fingerprint every bound-breach escalation carries, so a breach while one is open folds into it.
+BOUND_BREACH_FINGERPRINT = 'merge_schedule_bound_breach'
+_NO_TREE = 'no tested tree reached this dispatch'
 
 #: The unit outcomes of a test leg that ran green (would_hit and unavailable ran; a cache hit is a replay).
 _RAN_GREEN = frozenset({UnitOutcome.RAN_GREEN, UnitOutcome.WOULD_HIT, UnitOutcome.UNAVAILABLE})
@@ -79,6 +121,7 @@ class ScheduledDispatch:
     snapshot: ScheduleSnapshot | None
     planned: MergeTestSelection | ScheduleUnavailable
     tree: ScheduleTree | None
+    store: ScheduleStore | None = None
 
     @property
     def selection(self) -> MergeTestSelection | None:
@@ -259,3 +302,327 @@ def _failing_entries(
         for path in _failing_paths(verdict, tuple(decisions))
         if path in states
     ]
+
+
+def _store_of(config: OrchestratorConfig, busy_timeout_ms: int | None = None) -> ScheduleStore:
+    path = schedule_db_path(Path(config.project_root))
+    return ScheduleStore(path) if busy_timeout_ms is None else ScheduleStore(path, busy_timeout_ms=busy_timeout_ms)
+
+
+def _git_of(config: OrchestratorConfig) -> GitCli:
+    return GitCli(Path(config.project_root), config.git.main_branch)
+
+
+async def plan_dispatch(
+    config: OrchestratorConfig,
+    module_configs: Sequence[ModuleConfig],
+    tree: ScheduleTree | None,
+    *,
+    now: datetime,
+) -> ScheduledDispatch | None:
+    """The one plan of one merge verify: None in mode off, before any read; otherwise never raises (S1).
+
+    It advances the rotation cursor once and plans at the advanced value, whatever another dispatch does to
+    the stored cursor meanwhile.
+    """
+    return await _plan(config, module_configs, tree, cursor=None, now=now)
+
+
+async def plan_at(
+    config: OrchestratorConfig,
+    module_configs: Sequence[ModuleConfig],
+    tree: ScheduleTree | None,
+    cursor: int,
+    *,
+    now: datetime,
+) -> ScheduledDispatch | None:
+    """``plan_dispatch`` at a given cursor, without advancing it: the pure re-plan of a dispatch (S6)."""
+    return await _plan(config, module_configs, tree, cursor=cursor, now=now)
+
+
+async def _plan(
+    config: OrchestratorConfig,
+    module_configs: Sequence[ModuleConfig],
+    tree: ScheduleTree | None,
+    *,
+    cursor: int | None,
+    now: datetime,
+) -> ScheduledDispatch | None:
+    schedule = config.merge_test_schedule
+    configured = schedule.mode
+    if configured is Mode.OFF:
+        return None
+    params = schedule.schedule_params()
+    store = _store_of(config)
+    dispatch = ScheduledDispatch(
+        run_key=uuid.uuid4().hex, configured=configured, mode=configured, params=params, snapshot=None,
+        planned=ScheduleUnavailable(ScheduleUnavailableReason.STATE_UNREADABLE, 'not planned'), tree=tree,
+        store=store,
+    )
+    try:
+        return await _planned(dispatch, config, module_configs, cursor, now)
+    except Exception as exc:  # S1: a schedule fault never fails a merge verify
+        logger.warning('merge test schedule: dispatch %s unplanned: %r', dispatch.run_key, exc, exc_info=True)
+        detail = f'planning raised {exc!r}'
+        return dataclasses.replace(
+            dispatch, planned=ScheduleUnavailable(ScheduleUnavailableReason.STATE_UNREADABLE, detail),
+        )
+
+
+async def _planned(
+    dispatch: ScheduledDispatch,
+    config: OrchestratorConfig,
+    module_configs: Sequence[ModuleConfig],
+    cursor: int | None,
+    now: datetime,
+) -> ScheduledDispatch:
+    store = dispatch.store
+    assert store is not None
+    schedule = config.merge_test_schedule
+    mode_state = await read_mode_state(store)
+    if isinstance(mode_state, ScheduleUnavailable):
+        return dataclasses.replace(dispatch, planned=mode_state)
+    mode = effective_mode(dispatch.configured, mode_state)
+    dispatch = dataclasses.replace(dispatch, mode=mode)
+    at = await advance_cursor(store) if cursor is None else cursor
+    if isinstance(at, ScheduleUnavailable):
+        return dataclasses.replace(dispatch, planned=at)
+    if dispatch.tree is None:
+        logger.warning('merge test schedule: dispatch %s: %s', dispatch.run_key, _NO_TREE)
+        return dataclasses.replace(
+            dispatch, planned=ScheduleUnavailable(ScheduleUnavailableReason.TIP_UNRESOLVED, _NO_TREE),
+        )
+    project_root = Path(config.project_root)
+    since = now - timedelta(days=schedule.older_red_days)
+    flake_rows = await asyncio.to_thread(recent_red_rows, project_root, since)
+    snapshot = await read_snapshot(
+        store, _git_of(config), flake_rows, dispatch.tree.tree, dispatch.tree.in_flight_below, module_configs,
+        frozenset(), False, now, config=schedule,
+    )
+    if isinstance(snapshot, ScheduleUnavailable):
+        return dataclasses.replace(dispatch, planned=snapshot)
+    snapshot = dataclasses.replace(snapshot, cursor=at)
+    planned = select_or_unavailable(mode, snapshot, await read_model_fit(store), dispatch.params)
+    return dataclasses.replace(dispatch, snapshot=snapshot, planned=planned)
+
+
+async def record_verdict_outcome(
+    dispatch: ScheduledDispatch | None,
+    verdict: VerifyResult,
+    module_configs: Sequence[ModuleConfig],
+    *,
+    tip_commit: str,
+    infrastructure_red: bool,
+    now: datetime,
+) -> None:
+    """Cover what the verdict credits; under log, record the would-leaks of a red only left-out files failed.
+
+    Never raises: a store fault is a WARNING.
+    """
+    if dispatch is None or dispatch.store is None or dispatch.snapshot is None:
+        return
+    try:
+        await _record_verdict_outcome(dispatch, dispatch.store, dispatch.snapshot, verdict, module_configs,
+                                      tip_commit, infrastructure_red, now)
+    except Exception as exc:  # S1: recording never fails a merge verify
+        logger.warning('merge test schedule: verdict of %s unrecorded: %r', dispatch.run_key, exc, exc_info=True)
+
+
+async def _record_verdict_outcome(
+    dispatch: ScheduledDispatch,
+    store: ScheduleStore,
+    snapshot: ScheduleSnapshot,
+    verdict: VerifyResult,
+    module_configs: Sequence[ModuleConfig],
+    tip_commit: str,
+    infrastructure_red: bool,
+    now: datetime,
+) -> None:
+    enumeration = tuple(state.path for state in snapshot.files)
+    selection = dispatch.selection
+    credits = credited(selection, enumeration, (module.prefix for module in module_configs), verdict)
+    if credits:
+        await record_verdict(store, selection, credits, tip_commit, dispatch.run_key, dispatch.mode, now=now)
+    if dispatch.mode is not Mode.LOG or selection is None or verdict.passed or infrastructure_red:
+        return
+    leaked = _would_leaked_files(verdict, enumeration, selection)
+    if leaked:
+        await record_would_leaks(store, _would_leak_rows(dispatch, selection, leaked, now))
+
+
+def _would_leaked_files(
+    verdict: VerifyResult, enumeration: Sequence[str], selection: MergeTestSelection,
+) -> tuple[str, ...]:
+    """The failing files of a red when every failing id maps to a file and every such file was left out."""
+    failing: set[str] = set()
+    for module, ids in (verdict.failing_test_ids_by_module or {}).items():
+        for test_id in ids:
+            files = _files_of_test_id(test_id, module, enumeration)
+            if not files:
+                return ()
+            failing.update(files)
+    if not failing or not failing <= selection.excluded:
+        return ()
+    return tuple(sorted(failing))
+
+
+def _would_leak_rows(
+    dispatch: ScheduledDispatch, selection: MergeTestSelection, files: Sequence[str], now: datetime,
+) -> list[WouldLeakRow]:
+    own = () if dispatch.tree is None else dispatch.tree.tree.own_members
+    classes = {decision.path: decision.cls.value for decision in selection.decisions}
+    period = dispatch.params.bound_main_moves
+    return [
+        WouldLeakRow(
+            run_key=dispatch.run_key,
+            file=path,
+            cls=classes[path],
+            cursor=selection.cursor,
+            heat_from_cursor=next_heat_cursor(path, selection.cursor, period),
+            settled=False,
+            joined_to=None,
+            observed_at=now,
+            request_ids=frozenset(member.request_id for member in own),
+            task_ids=frozenset(member.task_id for member in own),
+        )
+        for path in files
+    ]
+
+
+async def main_probe_answered(dispatch: ScheduledDispatch | None, *, preexisting: bool) -> None:
+    """Main's probe answered for a red of *dispatch*: unless main was already red, its would-leaks settle.
+
+    A probe that was skipped or raised never calls this, so its would-leaks stay unsettled.
+    """
+    if dispatch is None or dispatch.store is None or preexisting:
+        return
+    try:
+        await settle_would_leaks(dispatch.store, dispatch.run_key)
+    except Exception as exc:  # S1
+        logger.warning('merge test schedule: would-leaks of %s unsettled: %r', dispatch.run_key, exc, exc_info=True)
+
+
+@dataclass(frozen=True)
+class ScheduleLanding:
+    """One verdict's landing: main moved from *moved_from* to *tip_commit* with *members* requests."""
+
+    dispatch: ScheduledDispatch | None
+    tip_commit: str
+    moved_from: str | None
+    members: int
+    task_id: str
+
+
+async def record_landing(
+    config: OrchestratorConfig,
+    landing: ScheduleLanding,
+    *,
+    event_store: EventStore | None,
+    escalation_queue: EscalationQueue | None,
+    now: datetime,
+) -> BoundCheck | None:
+    """Record one move of main; a left-out file the move took past the bound is an event and an L1 (S2).
+
+    Nothing in configured mode off. Never raises.
+    """
+    schedule = config.merge_test_schedule
+    if schedule.mode is Mode.OFF:
+        return None
+    dispatch = landing.dispatch
+    run_key = uuid.uuid4().hex if dispatch is None else dispatch.run_key
+    try:
+        check = await record_move(
+            _store_of(config), _git_of(config), landing.tip_commit, landing.members, run_key,
+            schedule.mode if dispatch is None else dispatch.mode,
+            None if dispatch is None else dispatch.selection,
+            now=now, config=schedule, moved_from=landing.moved_from,
+        )
+        if check.breaches:
+            await _announce_breach(check, run_key, landing, event_store, escalation_queue)
+    except Exception as exc:  # S1
+        logger.warning('merge test schedule: landing at %s unrecorded: %r', landing.tip_commit, exc, exc_info=True)
+        return None
+    return check
+
+
+async def _announce_breach(
+    check: BoundCheck,
+    run_key: str,
+    landing: ScheduleLanding,
+    event_store: EventStore | None,
+    escalation_queue: EscalationQueue | None,
+) -> None:
+    breaches = [{'path': b.path, 'uncovered': b.uncovered, 'bound': b.bound} for b in check.breaches]
+    logger.warning(
+        'merge test schedule: move to %s left out %d bound-due file(s)', landing.tip_commit, len(breaches),
+    )
+    if event_store is not None:
+        event_store.emit(
+            EventType.merge_schedule_bound_breach, task_id=landing.task_id, phase='merge',
+            data={'run_key': run_key, 'tip_commit': landing.tip_commit, 'count': len(breaches), 'breaches': breaches},
+        )
+    if escalation_queue is None:
+        return
+    shown = check.breaches[:BREACH_LIST_CAP]
+    overflow = len(check.breaches) - len(shown)
+    lines = [
+        f'- {b.path}: {"no usable coverage" if b.uncovered is None else f"{b.uncovered} moves uncovered"}, '
+        f'bound N={b.bound}'
+        for b in shown
+    ]
+    if overflow:
+        lines.append(f'- and {overflow} more (the merge_schedule_bound_breach event lists every one)')
+    detail = (
+        f'Main moved to {landing.tip_commit} (run key {run_key}) past {len(check.breaches)} test file(s) the '
+        f'merge test schedule left out although N-1 moves had missed them (PRD S2).\n' + '\n'.join(lines)
+    )
+    escalation = Escalation(
+        id=escalation_queue.make_id(landing.task_id),
+        task_id=landing.task_id,
+        agent_role='orchestrator',
+        severity='blocking',
+        category=EscalationCategory.MERGE_SCHEDULE_BOUND_BREACH,
+        summary=f'merge test schedule bound breached: {len(check.breaches)} file(s), first {shown[0].path}',
+        detail=detail,
+        suggested_action='review_schedule_bound',
+        dedupe_fingerprint=BOUND_BREACH_FINGERPRINT,
+        level=1,
+    )
+    await submit_or_dedupe_off_loop(
+        escalation_queue,
+        escalation,
+        DedupeConfig(
+            infra_dedupe_enabled=True,
+            infra_dedupe_window_secs=float('inf'),
+            infra_dedupe_categories=(EscalationCategory.MERGE_SCHEDULE_BOUND_BREACH,),
+            key_fn=content_fingerprint_key,
+        ),
+    )
+
+
+_LAST_BLOCK_KEYS = ('status', 'mode', 'run_key', 'cursor', 'fit_id', 'reason', 'by_reason', 'failing_overflow')
+
+
+def schedule_status(config: OrchestratorConfig, newest_merge_verify: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The halt-status entry: configured and effective mode, cursor, newest fit id and the newest block.
+
+    Synchronous and on the loop thread, so the store is read with a short busy timeout; an unreadable store
+    reports 'unknown' and the reason.
+    """
+    configured = config.merge_test_schedule.mode
+    data = None if newest_merge_verify is None else newest_merge_verify.get('data')
+    block = data.get('schedule') if isinstance(data, Mapping) else None
+    last_block = None if not isinstance(block, Mapping) else {k: block[k] for k in _LAST_BLOCK_KEYS if k in block}
+    status = read_store_status(_store_of(config, STATUS_BUSY_TIMEOUT_MS))
+    if isinstance(status, ScheduleUnavailable):
+        return {
+            'configured_mode': configured.value, 'effective_mode': 'unknown', 'cursor': 'unknown',
+            'latest_fit_id': 'unknown', 'last_block': last_block, 'reason': status.detail,
+        }
+    return {
+        'configured_mode': configured.value,
+        'effective_mode': effective_mode(configured, status.mode_state).value,
+        'cursor': status.cursor,
+        'latest_fit_id': status.latest_fit_id,
+        'last_block': last_block,
+    }
