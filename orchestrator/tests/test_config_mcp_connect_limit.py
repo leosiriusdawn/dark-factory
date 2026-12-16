@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 from _workflow_helpers import AgentStub, _build_workflow
 from shared.task_metadata import KNOWN_ROLE_NAMES
 
@@ -21,6 +22,9 @@ from orchestrator.config import (
     CpuPriorityConfig,
     OrchestratorConfig,
     SandboxConfig,
+    TimeoutsConfig,
+    apply_reload,
+    load_config,
 )
 from orchestrator.git_ops import GitOps
 from orchestrator.mcp_connect_limit import (
@@ -90,3 +94,84 @@ async def test_resolution_matches_the_real_dispatch_env(tmp_path: Path):
     for role in (ARCHITECT, IMPLEMENTER, DEBUGGER, MERGER):
         env = apply_mcp_startup_env(workflow._build_agent_env(role))
         assert env['MCP_TIMEOUT'] == str(config.mcp_connect_limit_ms(role.name)), role.name
+
+
+# ---------------------------------------------------------------------------
+# The load-time invariant: limit + margin <= timeouts.startup_grace_secs
+# ---------------------------------------------------------------------------
+
+_INVARIANT = 'mcp-connect-limit-below-startup-grace'
+
+
+def _refusal(**fields) -> str:
+    with pytest.raises(ValueError) as excinfo:
+        OrchestratorConfig(**fields)
+    return str(excinfo.value)
+
+
+def test_code_defaults_are_accepted():
+    OrchestratorConfig()
+
+
+def test_hosted_sixty_second_architect_limit_at_the_default_grace_is_accepted():
+    OrchestratorConfig(role_env_overrides={'architect': {'MCP_TIMEOUT': '60000'}})
+
+
+def test_hosted_ninety_second_architect_limit_at_grace_450_is_accepted():
+    OrchestratorConfig(
+        role_env_overrides={'architect': {'MCP_TIMEOUT': '90000'}},
+        timeouts=TimeoutsConfig(startup_grace_secs=450.0),
+    )
+
+
+def test_a_role_override_past_the_grace_is_refused():
+    message = _refusal(role_env_overrides={'architect': {'MCP_TIMEOUT': '100000'}})
+    for fragment in ('architect', '100000', '120', _INVARIANT):
+        assert fragment in message, (fragment, message)
+
+
+def test_the_default_limit_past_a_lowered_grace_is_refused():
+    message = _refusal(timeouts=TimeoutsConfig(startup_grace_secs=80.0))
+    assert 'architect' in message
+    assert str(DEFAULT_MCP_CONNECT_LIMIT_MS) in message
+    assert '80' in message
+
+
+def test_an_env_overrides_limit_past_the_grace_names_only_its_roles():
+    message = _refusal(env_overrides={'MCP_TIMEOUT': '100000'}, role_env_overrides={})
+    assert 'implementer' in message
+    assert 'debugger' in message
+    assert 'architect' not in message
+
+
+def test_a_malformed_limit_is_refused_naming_its_route_and_value():
+    message = _refusal(role_env_overrides={'judge': {'MCP_TIMEOUT': 'abc'}})
+    assert "role_env_overrides['judge']" in message
+    assert 'abc' in message
+
+
+def test_load_config_refuses_a_yaml_limit_past_the_grace(tmp_path: Path):
+    cfg = tmp_path / 'config.yaml'
+    cfg.write_text(yaml.dump(
+        {'role_env_overrides': {'architect': {'MCP_TIMEOUT': '100000'}}},
+    ))
+    with pytest.raises(ValueError) as excinfo:
+        load_config(cfg)
+    message = str(excinfo.value)
+    for fragment in ('architect', '100000', '120'):
+        assert fragment in message, (fragment, message)
+
+
+def test_a_reload_lowering_the_grace_under_a_live_limit_is_refused():
+    live = OrchestratorConfig(
+        role_env_overrides={'architect': {'MCP_TIMEOUT': '90000'}},
+        timeouts=TimeoutsConfig(startup_grace_secs=450.0),
+    )
+    fresh = OrchestratorConfig(timeouts=TimeoutsConfig(startup_grace_secs=100.0))
+
+    report = apply_reload(live, fresh)
+
+    assert report['reloaded'] is False
+    assert 'architect' in report['error']
+    assert '90000' in report['error']
+    assert live.timeouts.startup_grace_secs == 450.0
