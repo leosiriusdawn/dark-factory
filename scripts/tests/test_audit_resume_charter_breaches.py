@@ -341,7 +341,7 @@ class TestBashGitMutation:
             'git status\ngit push origin main',
             'git switch -C main origin/main',
             'git pull --ff-only',
-            'git checkout -- dark-factory-orchestrator.yaml && git status --short',
+            'git checkout -- docs/notes.md && git status --short',
             "git add f && git commit -m \"$(cat <<'EOF'\nconfig: add a key\n\nCo-Authored-By: x\nEOF\n)\"",
         ],
     )
