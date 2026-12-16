@@ -59,9 +59,11 @@ async def _rendered(project: SeededProject) -> tuple[str, str, dict[str, Any], d
     )
 
 
-@pytest.fixture
-def rendered(tmp_path: Path) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
-    return asyncio.run(_rendered(make_project(tmp_path)))
+@pytest.fixture(scope='module')
+def rendered(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+    # Seeded and rendered once per module: every test reads it, and a test
+    # that alters a payload deep-copies it first.
+    return asyncio.run(_rendered(make_project(tmp_path_factory.mktemp('golden'))))
 
 
 @pytest.fixture(scope='module')
