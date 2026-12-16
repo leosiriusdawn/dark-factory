@@ -171,6 +171,8 @@ class GreenRun:
     summary_path: str
     cmd: str
     role: str | None
+    # The remote runner that ran the leg (scripts/verify_budget_census.py::RecordPath.runner), None for this host.
+    runner: str | None
 
 
 @dataclass(frozen=True)
@@ -450,7 +452,7 @@ def _is_green_test(command: object) -> bool:
 
 
 def worst_green_legs(corpus: Corpus, infixes: Iterable[str]) -> dict[str, GreenRun]:
-    """Per wanted infix, the longest green ``test`` command of any record, any role and any command."""
+    """Per wanted infix, the longest green ``test`` command of any record, any role, any runner and any command."""
     wanted = frozenset(infixes)
     worst: dict[str, GreenRun] = {}
     for record in corpus.records:
@@ -472,6 +474,7 @@ def worst_green_legs(corpus: Corpus, infixes: Iterable[str]) -> dict[str, GreenR
                 summary_path=str(record.where.path),
                 cmd=str(command.get('cmd', '')),
                 role=record.role,
+                runner=record.where.runner,
             )
     return worst
 
@@ -698,7 +701,11 @@ def _anchor_line(report: AnchorReport) -> str:
 
 
 def _leg_line(report: LegReport) -> str:
-    worst = 'no green run' if report.worst_run is None else f'W {report.worst_run.seconds:.2f}s'
+    run = report.worst_run
+    worst = (
+        'no green run' if run is None
+        else f'W {run.seconds:.2f}s ({_LOCAL_RUNNER_LABEL if run.runner is None else run.runner})'
+    )
     held = report.held_ceiling
     holds = 'no anchored ceiling' if held is None else f'holds {held.anchor_id} {held.ceiling_secs:g}s'
     return (
