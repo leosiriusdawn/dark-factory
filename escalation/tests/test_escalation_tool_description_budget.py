@@ -36,7 +36,7 @@ ESCALATION_BUDGET = DescriptionBudget(
         'declare_pin': 4750,
         'ensure_main_fix_task': 500,
         'escalate_blocker': 3000,
-        'escalate_info': 3750,
+        'escalate_info': 2250,
         'evict_workflow': 1250,
         'get_escalation': 250,
         'get_merge_halt_status': 500,
