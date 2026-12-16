@@ -15,8 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from pathlib import Path
+from types import MappingProxyType
 from typing import TypeVar
 
 import pytest
@@ -165,10 +166,8 @@ class TestConfigReloads:
         assert [row.event_id for row in rows] == [2, 3]
         assert all(isinstance(row, ConfigReloadRow) for row in rows)
         report = rows[0].report
-        assert isinstance(report, Mapping)
+        assert isinstance(report, MappingProxyType)
         assert report['applied'] == applied
-        with pytest.raises(TypeError):
-            report['applied'] = {}  # type: ignore[index]
 
     @pytest.mark.parametrize('data', ['{not json', '[1, 2]', '"text"'])
     def test_a_row_whose_data_is_not_a_json_object_has_no_report(self, tmp_path, data):
