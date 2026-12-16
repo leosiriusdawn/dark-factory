@@ -597,6 +597,42 @@ class TestCheckedReaderRow:
             for record in caplog.records
         )
 
+    def test_a_runs_db_that_is_not_a_database_serves_the_snapshot_and_names_the_refusal(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_snapshot(tmp_path, _paused_snapshot('halted', 'operator'))
+        path = runs_db(tmp_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'these bytes are not an sqlite database, not even close' * 40)
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
+            view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        assert (view.is_paused, view.pause_reason, view.pause_class) == (True, 'halted', 'operator')
+        assert view.pause_row is None
+        assert view.pause_disagreement is False
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == 'shared.scheduler_state'
+        ]
+        assert len(warnings) == 1
+        assert str(path.resolve()) in warnings[0]
+        assert 'TaskDbUnreadable' in warnings[0]
+
+    def test_a_runs_db_that_is_a_directory_serves_the_snapshot_and_warns_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_snapshot(tmp_path, _paused_snapshot('halted', 'operator'))
+        runs_db(tmp_path).mkdir(parents=True)
+        with caplog.at_level(logging.WARNING, logger='shared.scheduler_state'):
+            view = read_scheduler_state_checked(tmp_path, now=_NOW)
+        assert (view.is_paused, view.pause_reason, view.pause_class) == (True, 'halted', 'operator')
+        assert view.pause_row is None
+        assert view.pause_disagreement is False
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == 'shared.scheduler_state'
+        ]
+        assert len(warnings) == 1
+
     def test_the_reader_never_creates_runs_db(self, tmp_path: Path) -> None:
         _write_snapshot(tmp_path, _paused_snapshot())
         read_scheduler_state_checked(tmp_path, now=_NOW)
