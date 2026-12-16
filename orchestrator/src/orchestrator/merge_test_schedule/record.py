@@ -8,6 +8,8 @@ It imports nothing of verify_runner or of the merge lane's runtime, so both can 
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import dataclasses
 import logging
 import uuid
@@ -608,7 +610,47 @@ async def _announce_breach(
     )
 
 
-_LAST_BLOCK_KEYS = ('status', 'mode', 'run_key', 'cursor', 'fit_id', 'reason', 'by_reason', 'failing_overflow')
+#: How many of the newest merge_verify rows the status call scans for one carrying a block (INV-8: it is on the loop).
+STATUS_ROW_SCAN = 20
+
+
+def newest_schedule_row(event_store: EventStore | None) -> Mapping[str, Any] | None:
+    """The newest of the last ``STATUS_ROW_SCAN`` merge_verify rows that carries a ``schedule`` block, if any."""
+    if event_store is None:
+        return None
+    rows = event_store.fetch_recent_events_by_type(EventType.merge_verify, limit=STATUS_ROW_SCAN)
+    return next(
+        (row for row in reversed(rows) if isinstance(row.get('data'), Mapping) and 'schedule' in row['data']),
+        None,
+    )
+
+
+def _block_summary(block: object) -> dict[str, Any] | None:
+    """The status's view of one block: its identity and reason, and how many files it enumerated and left out."""
+    if not isinstance(block, Mapping):
+        return None
+    code = block.get(RUN_REASONS_FIELD)
+    return {
+        'run_key': block.get('run_key'),
+        'status': block.get('status'),
+        'mode': block.get('mode'),
+        'fit_id': block.get('fit_id'),
+        'cursor': block.get('cursor'),
+        'files': len(code) if isinstance(code, str) else None,
+        'excluded': _set_bits(block.get('excluded_bits')),
+        'reason': block.get('reason'),
+    }
+
+
+def _set_bits(bits: object) -> int | None:
+    """How many files ``excluded_bits`` leaves out; None when it is absent or no bitmap."""
+    if not isinstance(bits, str):
+        return None
+    try:
+        bitmap = base64.b64decode(bits, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return sum(byte.bit_count() for byte in bitmap)
 
 
 def schedule_status(config: OrchestratorConfig, newest_merge_verify: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -619,8 +661,7 @@ def schedule_status(config: OrchestratorConfig, newest_merge_verify: Mapping[str
     """
     configured = config.merge_test_schedule.mode
     data = None if newest_merge_verify is None else newest_merge_verify.get('data')
-    block = data.get('schedule') if isinstance(data, Mapping) else None
-    last_block = None if not isinstance(block, Mapping) else {k: block[k] for k in _LAST_BLOCK_KEYS if k in block}
+    last_block = _block_summary(data.get('schedule') if isinstance(data, Mapping) else None)
     status = read_store_status(_store_of(config, STATUS_BUSY_TIMEOUT_MS))
     if isinstance(status, ScheduleUnavailable):
         return {
