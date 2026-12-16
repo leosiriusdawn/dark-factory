@@ -1856,6 +1856,11 @@ class TaskWorkflow:
         # first submission (MergeRequest.submitted_by_settle) is still owed.
         self._settle: QueuedWorkSettle | None = None
         self._settle_submission_owed = False
+        # The lane's stacked-on-unlanded-base reason that the last merge
+        # attempt's backstop arm (_handle_blocked_merge_outcome) requeued on,
+        # or None. Reset at the top of each _merge_attempt; _run_merge_phase
+        # reads it to tell a backstop REQUEUED from a steward-resolved one.
+        self._backstop_refusal: str | None = None
         recorded_base = (self.task.get('metadata') or {}).get('branch_base_sha')
         self._recorded_branch_base: str | None = (
             recorded_base if isinstance(recorded_base, str) else None
@@ -4854,6 +4859,9 @@ class TaskWorkflow:
         With ``repair_first`` the first attempt replays that recorded outcome
         instead of rebasing and submitting; it counts as one of
         ``max_merge_retries``, standing for the failed attempt it records.
+        A backstop REQUEUED (the lane refused the branch as built on unlanded
+        work, and it settles in its slot) is not one of ``max_merge_retries``;
+        a second backstop refusal in one merge phase blocks the task.
         """
         assert self.worktree is not None  # guaranteed by _setup_worktree_and_artifacts
         # Train members hold at merge-deferred instead of merging;
@@ -4961,7 +4969,9 @@ class TaskWorkflow:
             return _r
 
         replay = repair_first
-        for attempt in range(self.config.max_merge_retries):
+        counted = 0
+        backstop_taken = False
+        while counted < self.config.max_merge_retries:
             merge_outcome = await self._merge_attempt(branch_name, replay)
             replay = None
             if merge_outcome == WorkflowOutcome.DONE:
@@ -4971,7 +4981,7 @@ class TaskWorkflow:
                     await self._clear_merge_retry_pending()
                     await self._clear_merge_phase_entered()
                     return merge_outcome
-                break
+                return None
             if merge_outcome != WorkflowOutcome.REQUEUED:
                 # BLOCKED / ESCALATED — exit slot. A soft-cancel inside
                 # _submit_to_merge_queue no longer surfaces as a
@@ -4993,6 +5003,29 @@ class TaskWorkflow:
             # it propagates to run()'s single WorkflowCancelled catch.
             if self._cancel_event.is_set():
                 raise WorkflowCancelled('soft')
+
+            # Only a steward-resolved REQUEUED is one of max_merge_retries: a
+            # backstop REQUEUED involved no steward.
+            backstop = self._backstop_refusal is not None
+            if backstop and backstop_taken:
+                # Its settle dropped the record, so a second refusal means the
+                # record was written again behind it: not another retry. The
+                # steward triages the block first; like the settle's own
+                # blocks it spawns no dry-run unblock, since a code fix cannot
+                # answer a ledger record. Exits the slot
+                # (MERGE_PHASE_RATIONALE in _merge_attempt), so never
+                # merge_phase=True.
+                return await self._mark_blocked(
+                    'Merge lane refused the branch as built on unlanded work a '
+                    'second time in one merge phase, after its settle; only '
+                    'the first refusal is settled in slot. The second refusal: '
+                    f'{self._backstop_refusal}',
+                    dry_run_spawn=DryRunSpawn.NEVER,
+                )
+            if backstop:
+                backstop_taken = True
+            else:
+                counted += 1
 
             # The backstop (plans/start-on-queued-work-prd.md 5.8): a branch
             # the lane refused as built on unlanded work settles here, in its
@@ -5033,21 +5066,27 @@ class TaskWorkflow:
             if settled is not None:
                 return settled
             # Retry merge
-            logger.info(
-                'Task %s: retrying merge (attempt %d/%d)',
-                self.task_id, attempt + 1,
-                self.config.max_merge_retries,
-            )
-        else:
-            return await self._mark_blocked(
-                'Merge retries exhausted after steward resolutions'
-            )
-        return None
+            if backstop:
+                logger.info(
+                    'Task %s: resubmitting after the backstop settle '
+                    '(not counted; %d/%d merge retries used)',
+                    self.task_id, counted, self.config.max_merge_retries,
+                )
+            else:
+                logger.info(
+                    'Task %s: retrying merge (attempt %d/%d)',
+                    self.task_id, counted,
+                    self.config.max_merge_retries,
+                )
+        return await self._mark_blocked(
+            'Merge retries exhausted after steward resolutions'
+        )
 
     async def _merge_attempt(
         self, branch_name: str, replay: MergeOutcome | None,
     ) -> WorkflowOutcome:
         """One attempt of the merge phase: replay a recorded blocked outcome, or rebase and submit."""
+        self._backstop_refusal = None
         if replay is not None:
             # A rejoin's recorded red verify (merge_rejoin.py::merge_entry): no
             # rebase and no submit before the repair, and the merge-entry
@@ -14136,8 +14175,8 @@ class TaskWorkflow:
                     #       — what must never happen is a SECOND task_failure
                     #       record, and that is what the test asserts.
                     #   (b) A StewardResolved verdict returns REQUEUED into
-                    #       _run_merge_phase's `for attempt in
-                    #       range(self.config.max_merge_retries)` loop, which
+                    #       _run_merge_phase's merge-retry loop (counted
+                    #       against self.config.max_merge_retries), which
                     #       re-enters this arm on the same legitimately-empty
                     #       branch.  BOUNDED by max_merge_retries and then
                     #       terminal — a capped re-check, not the unbounded
@@ -14486,6 +14525,7 @@ class TaskWorkflow:
                 'Task %s: the lane refused a branch built on queued work (%s); settling it in its slot',
                 self.task_id, result.reason[:200],
             )
+            self._backstop_refusal = result.reason
             return WorkflowOutcome.REQUEUED
         if result.reason.startswith(DROPPED_PLAN_TARGETS_REASON_PREFIX):
             self._write_merge_failure_review('dropped_plan_targets', result.reason)
@@ -19427,7 +19467,8 @@ class TaskWorkflow:
     ) -> WorkflowOutcome:
         """Mark task as blocked and optionally create an escalation entry.
 
-        *reason* is used as the escalation summary (truncated to 200 chars).
+        *reason* is used as the escalation summary (clipped to
+        triage_text.py::SUMMARY_CHARS by triage_text.py::clip_summary).
         *detail* is the full diagnostic context persisted in the escalation
         file; defaults to *reason* when not provided.
         *evidence* is the structured raw observations attached to every

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ from orchestrator.branch_stack import (
 )
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.queued_work_settle import (
     SETTLE_AGENT_ROLE,
     UNKNOWN_CATEGORY,
@@ -692,22 +694,80 @@ def _write_record_late(
     return late
 
 
+async def _queue_s_and_start_n_with_a_late_record(
+    scene: BoundaryScene, monkeypatch: pytest.MonkeyPatch,
+    then: Callable[[_LateRecord], object] | None = None,
+) -> tuple[Any, _LateRecord, asyncio.Task[TaskReport | None]]:
+    """S queued on f.py, N built on it with a late record, started and settling after the lane's refusal.
+
+    *then* runs once the late record is arranged, before N starts.
+    """
+    s_request = await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
+    scene.agents.work['N'] = {'f.py': 's\nn\n'}
+    late = _write_record_late(scene, monkeypatch, 'N')
+    if then is not None:
+        then(late)
+    n_slot = scene.start(pending('N', 'f.py'))
+    await scene.until(
+        lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')),
+        label='N settles after the lane refuses its branch', slot=n_slot,
+    )
+    return s_request, late, n_slot
+
+
+def _record_refs_at_merge_entry(
+    scene: BoundaryScene, monkeypatch: pytest.MonkeyPatch, task_id: str, late: _LateRecord,
+) -> dict[str, str]:
+    """*task_id*'s record and its base's edge refs (refname -> object), as written back at its first merge entry."""
+    snapshot: dict[str, str] = {}
+    root = scene.git_ops.project_root
+    entered = scene.scheduler.note_merge_phase_entered
+
+    def snapshot_after_write_back(entering: str, *args: Any, **kwargs: Any) -> Any:
+        result = entered(entering, *args, **kwargs)
+        if entering == task_id and late.base is not None and late.tip_at_entry is not None and not snapshot:
+            listed = _git_now(
+                root, 'for-each-ref', '--format=%(refname) %(objectname)',
+                f'{STACK_BASE_REF_NAMESPACE}task/{task_id}', f'{BASE_EDGES_REF_NAMESPACE}{late.base}/',
+            )
+            for line in listed.splitlines():
+                ref, _, obj = line.partition(' ')
+                snapshot[ref] = obj
+        return result
+
+    monkeypatch.setattr(scene.scheduler, 'note_merge_phase_entered', snapshot_after_write_back)
+    return snapshot
+
+
+def _restore_refs_at_next_put(
+    scene: BoundaryScene, monkeypatch: pytest.MonkeyPatch, task_id: str, refs: dict[str, str],
+) -> None:
+    """At *task_id*'s next merge request from now on, *refs* are written back before the request is put."""
+    root = scene.git_ops.project_root
+    put = scene.merge_queue.put_nowait
+    restored: list[str] = []
+
+    def restoring_put(item: Any) -> None:
+        if getattr(item, 'task_id', None) == task_id and not restored:
+            restored.append(task_id)
+            for ref, obj in refs.items():
+                _git_now(root, 'update-ref', ref, obj)
+        put(item)
+
+    monkeypatch.setattr(scene.merge_queue, 'put_nowait', restoring_put)
+
+
 class TestRow32TheBackstop:
     """Row 32, PRD 5.8 first paragraph: a branch that reaches the lane still built on unlanded work settles in its slot."""
 
+    @pytest.mark.defect('followup:12590:cb58effb0bf2e54c')
     async def test_the_lanes_refusal_files_no_escalation_and_n_settles_resubmits_and_lands(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        """On N's only merge attempt: the backstop settle is not counted against max_merge_retries."""
         async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
-            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': 's\n'})
-            scene.agents.work['N'] = {'f.py': 's\nn\n'}
-            late = _write_record_late(scene, monkeypatch, 'N')
-            n_slot = scene.start(pending('N', 'f.py'))
-
-            await scene.until(
-                lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')),
-                label='N settles after the lane refuses its branch', slot=n_slot,
-            )
+            monkeypatch.setattr(scene.launch.harness.config, 'max_merge_retries', 1)
+            s_request, late, n_slot = await _queue_s_and_start_n_with_a_late_record(scene, monkeypatch)
             [refused] = _requests_of(scene, 'N')
             answer = refused.result.result()
             assert answer.status == 'blocked' and answer.reason.startswith(STACKED_ON_UNLANDED_BASE_REASON_PREFIX), answer
@@ -724,6 +784,38 @@ class TestRow32TheBackstop:
             [_, settled] = _requests_of(scene, 'N')
             assert settled.submitted_by_settle is True
             assert (await ledger_of(scene.git_ops).read('task/N')).state is StackRecordState.ABSENT
+
+    async def test_a_second_refusal_as_stacked_in_one_merge_phase_blocks_n_naming_it_without_a_third_submission(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            monkeypatch.setattr(scene.launch.harness.config, 'max_merge_retries', 1)
+            snapshots: list[dict[str, str]] = []
+            s_request, _late, n_slot = await _queue_s_and_start_n_with_a_late_record(
+                scene, monkeypatch,
+                then=lambda late: snapshots.append(_record_refs_at_merge_entry(scene, monkeypatch, 'N', late)),
+            )
+            [refs] = snapshots
+            assert f'{STACK_BASE_REF_NAMESPACE}task/N' in refs and len(refs) > 1, refs
+            scene.answers['N'] = [MergeOutcome(
+                'blocked',
+                reason=f'{STACKED_ON_UNLANDED_BASE_REASON_PREFIX}: task/N carries commits of an unlanded base (scripted second refusal)',
+            )]
+            _restore_refs_at_next_put(scene, monkeypatch, 'N', refs)
+
+            await scene.land_changed('S', {'f.py': 's\n'}, s_request)
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.BLOCKED, report
+            [_, resubmitted] = _requests_of(scene, 'N')
+            assert resubmitted.submitted_by_settle is True
+            assert len(_row_ids(scene, EventType.early_start_settled, 'N')) == 1
+            filed = scene.escalations.get_by_task('N')
+            assert not any('Merge retries exhausted' in f'{esc.summary} {esc.detail}' for esc in filed), filed
+            assert any(STACKED_ON_UNLANDED_BASE_REASON_PREFIX in esc.summary for esc in filed), filed
+            # The record still standing is what shows the second-refusal block
+            # ran: the ordinary blocked path settles again and drops it.
+            assert (await ledger_of(scene.git_ops).read('task/N')).state is not StackRecordState.ABSENT
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_a_record_naming_no_edge_keeps_todays_blocked_handling(
