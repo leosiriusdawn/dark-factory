@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import statistics
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -21,6 +23,7 @@ from _shadow_report_seed import (
     make_project,
     seed_architect_cell,
     seed_cell,
+    seed_consequence_chain,
     seed_scored_cell,
 )
 
@@ -28,11 +31,18 @@ from orchestrator.evals.shadow_arms import (
     ArmComparison,
     ArmKey,
     ArmTag,
+    BlockCompleteness,
+    BlockGap,
+    block_completeness,
     compare_arms,
+    read_arm_skips,
     render_arm_pairs,
+    render_completeness,
     render_headline,
 )
-from orchestrator.evals.shadow_cell_readings import read_shape_cells
+from orchestrator.evals.shadow_cell_readings import CellWindow, read_shape_cells
+from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 CTL = 'ctl'
@@ -45,6 +55,15 @@ ARM_COLUMNS = (
     'shape', 'arm', 'against', 'shared', 'Δ [95% CI]', 'var', '$/outcome Δ [95% CI]',
     '$/outcome arm', '$/outcome against', 'credits/outcome arm', 'credits/outcome against',
     'active min Δ', 'waited min Δ', 'tags',
+)
+COMPLETENESS_TITLE = (
+    "block completeness: a block is a task with a cell or an arm skip; each arm's missed blocks "
+    'by why'
+)
+COMPLETENESS_COLUMNS = (
+    'shape', 'candidate', 'blocks', 'complete', 'missing', 'cap_excluded', 'stuck', 'failed',
+    'lost_to_restarts', 'expired', 'in_flight', 'unreviewed', 'result_missing', 'no_credentials',
+    'credits_exhausted', 'no_cell',
 )
 
 
@@ -300,3 +319,250 @@ class TestText:
         _seed(project, BETA, 't1')
 
         assert render_headline(_arms(project, control=None)) == []
+
+
+def _skip(
+    project: SeededProject,
+    candidate: str,
+    task: str,
+    reason: ShadowSkipReason,
+    *,
+    shape: ShadowShape = ShadowShape.IMPLEMENTER,
+) -> None:
+    """One skip as ShadowCoordinator._emit_skip writes it."""
+    written = EventStore(project.db_path, 'run-shadow').emit(
+        EventType.shadow_cell_skipped,
+        task_id=task,
+        data={'reason': reason.value, 'shape': shape.value, 'candidate': candidate},
+    )
+    assert written is not None
+
+
+def _completeness(
+    project: SeededProject,
+    *,
+    shape: ShadowShape = ShadowShape.IMPLEMENTER,
+    candidate: str | None = None,
+    window: CellWindow | None = None,
+) -> BlockCompleteness:
+    cells = read_shape_cells(project.store, PROJECT_ID, shape, None, window=window)
+    skips = read_arm_skips(project.db_path, shape, window)
+    return block_completeness(cells, skips, candidate=candidate)
+
+
+def _gaps(completeness: BlockCompleteness, candidate: str) -> dict[BlockGap, int]:
+    [arm] = [arm for arm in completeness.arms if arm.candidate == candidate]
+    return {gap: count for gap, count in arm.gaps.items() if count}
+
+
+class TestBlockCompleteness:
+    def test_a_block_is_a_task_with_a_cell_or_an_arm_gate_skip(self, project):
+        _seed(project, CTL, 't1')
+        _skip(project, ALPHA, 't2', ShadowSkipReason.NO_CREDENTIALS)
+        _skip(project, ALPHA, 't3', ShadowSkipReason.CREDITS_EXHAUSTED)
+        _skip(project, ALPHA, 't4', ShadowSkipReason.SAMPLED_OUT)
+        _skip(project, ALPHA, 't5', ShadowSkipReason.HOST_SATURATED)
+        _skip(project, 'ghost', 't6', ShadowSkipReason.UNKNOWN_CANDIDATE)
+        _skip(project, ALPHA, 't7', ShadowSkipReason.NO_CREDENTIALS, shape=ShadowShape.ARCHITECT)
+
+        completeness = _completeness(project)
+
+        assert completeness.blocks == 3
+        assert [arm.candidate for arm in completeness.arms] == [ALPHA, CTL]
+
+    def test_a_complete_block_has_a_scored_cell_for_every_slate_candidate(self, project):
+        _seed(project, CTL, 't1')
+        _seed(project, ALPHA, 't1', reference_kind=ReferenceKind.NONE)
+        _seed(project, CTL, 't2')
+        _seed(project, ALPHA, 't2', metrics=_FAILING)
+        _seed(project, CTL, 't3')
+
+        completeness = _completeness(project)
+
+        assert (completeness.blocks, completeness.complete) == (3, 2)
+        assert _gaps(completeness, ALPHA) == {BlockGap.NO_CELL: 1}
+        assert _gaps(completeness, CTL) == {}
+
+    @pytest.mark.parametrize(('cell', 'gap'), [
+        ({'state': ShadowCellState.CAP_EXCLUDED}, BlockGap.CAP_EXCLUDED),
+        ({'state': ShadowCellState.CAP_EXCLUDED, 'reason': CellEndReason.STUCK.value}, BlockGap.STUCK),
+        ({'state': ShadowCellState.FAILED}, BlockGap.FAILED),
+        ({'state': ShadowCellState.FAILED, 'reason': CellEndReason.LOST_TO_RESTARTS.value},
+         BlockGap.LOST_TO_RESTARTS),
+        ({'state': ShadowCellState.EXPIRED}, BlockGap.EXPIRED),
+        ({'state': ShadowCellState.OPENED}, BlockGap.IN_FLIGHT),
+        ({'state': ShadowCellState.RUNNING}, BlockGap.IN_FLIGHT),
+        ({'state': ShadowCellState.AWAITING_REFERENCE}, BlockGap.IN_FLIGHT),
+        ({'metrics': UNREVIEWED_METRICS}, BlockGap.UNREVIEWED),
+        ({'missing': True}, BlockGap.RESULT_MISSING),
+    ])
+    def test_a_missed_block_with_a_cell_is_read_from_how_that_cell_ended(self, project, cell, gap):
+        _seed(project, CTL, 't1')
+        if 'state' in cell:
+            seed_cell(project.store, candidate=ALPHA, task_id='t1', **cell)
+        elif 'missing' in cell:
+            gone = _seed(project, ALPHA, 't1')
+            assert gone.result_path is not None
+            gone.result_path.unlink()
+        else:
+            _seed(project, ALPHA, 't1', metrics=cell['metrics'])
+
+        completeness = _completeness(project)
+
+        assert (completeness.blocks, completeness.complete) == (1, 0)
+        assert _gaps(completeness, ALPHA) == {gap: 1}
+
+    @pytest.mark.parametrize(('reason', 'gap'), [
+        (ShadowSkipReason.NO_CREDENTIALS, BlockGap.NO_CREDENTIALS),
+        (ShadowSkipReason.CREDITS_EXHAUSTED, BlockGap.CREDITS_EXHAUSTED),
+    ])
+    def test_a_missed_block_with_only_an_arm_skip_is_read_from_the_skip(self, project, reason, gap):
+        _seed(project, CTL, 't1')
+        _skip(project, ALPHA, 't1', reason)
+
+        assert _gaps(_completeness(project), ALPHA) == {gap: 1}
+
+    def test_the_gaps_sum_to_the_missed_blocks(self, project):
+        for task in ('t1', 't2', 't3', 't4'):
+            _seed(project, CTL, task)
+        _seed(project, ALPHA, 't1')
+        seed_cell(project.store, candidate=ALPHA, task_id='t2', state=ShadowCellState.FAILED)
+        _skip(project, ALPHA, 't3', ShadowSkipReason.NO_CREDENTIALS)
+        _skip(project, BETA, 't5', ShadowSkipReason.CREDITS_EXHAUSTED)
+
+        completeness = _completeness(project)
+
+        assert completeness.blocks == 5
+        for arm in completeness.arms:
+            assert sum(arm.gaps.values()) == arm.missing
+        assert {arm.candidate: arm.missing for arm in completeness.arms} == {ALPHA: 4, BETA: 5, CTL: 1}
+        assert _gaps(completeness, ALPHA) == {
+            BlockGap.FAILED: 1, BlockGap.NO_CREDENTIALS: 1, BlockGap.NO_CELL: 2,
+        }
+        assert _gaps(completeness, BETA) == {BlockGap.CREDITS_EXHAUSTED: 1, BlockGap.NO_CELL: 4}
+
+    def test_a_cell_decides_the_gap_over_a_skip_for_the_same_task(self, project):
+        _seed(project, CTL, 't1')
+        _seed(project, CTL, 't2')
+        _skip(project, ALPHA, 't1', ShadowSkipReason.NO_CREDENTIALS)
+        seed_cell(project.store, candidate=ALPHA, task_id='t1', state=ShadowCellState.EXPIRED)
+        _skip(project, ALPHA, 't2', ShadowSkipReason.NO_CREDENTIALS)
+        _seed(project, ALPHA, 't2')
+
+        completeness = _completeness(project)
+
+        assert completeness.complete == 1
+        assert _gaps(completeness, ALPHA) == {BlockGap.EXPIRED: 1}
+
+    def test_with_several_skips_and_no_cell_the_latest_skip_decides(self, project):
+        _seed(project, CTL, 't1')
+        _skip(project, ALPHA, 't1', ShadowSkipReason.NO_CREDENTIALS)
+        _skip(project, ALPHA, 't1', ShadowSkipReason.CREDITS_EXHAUSTED)
+
+        assert _gaps(_completeness(project), ALPHA) == {BlockGap.CREDITS_EXHAUSTED: 1}
+
+    def test_a_restart_refused_rerun_is_lost_to_restarts_with_no_skip(self, project):
+        _seed(project, CTL, 't1')
+        seed_cell(
+            project.store, candidate=ALPHA, task_id='t1', state=ShadowCellState.FAILED,
+            reason=CellEndReason.LOST_TO_RESTARTS.value, attempts=2,
+        )
+
+        assert _gaps(_completeness(project), ALPHA) == {BlockGap.LOST_TO_RESTARTS: 1}
+
+    def test_a_consequence_leg_one_that_warranted_no_leg_two_is_no_cell(self, project):
+        for candidate in (ALPHA, CTL):
+            seed_consequence_chain(project, terminal_kind='planned', candidate=candidate, task_id='t1')
+        seed_consequence_chain(project, terminal_kind='planned', candidate=ALPHA, task_id='t2')
+        seed_consequence_chain(
+            project, terminal_kind='declined', candidate=CTL, task_id='t2', with_leg_two=False,
+        )
+
+        completeness = _completeness(project, shape=ShadowShape.ARCHITECT_CONSEQUENCE)
+
+        assert (completeness.blocks, completeness.complete) == (2, 1)
+        assert _gaps(completeness, CTL) == {BlockGap.NO_CELL: 1}
+
+    def test_the_candidate_filters_the_rows_but_not_the_block_totals(self, project):
+        _seed(project, CTL, 't1')
+        _seed(project, ALPHA, 't1')
+        _seed(project, CTL, 't2')
+
+        completeness = _completeness(project, candidate=ALPHA)
+
+        assert (completeness.blocks, completeness.complete) == (2, 1)
+        assert [arm.candidate for arm in completeness.arms] == [ALPHA]
+
+    def test_a_dated_window_keeps_a_skip_by_its_event_timestamp(self, project):
+        _skip(project, ALPHA, 't1', ShadowSkipReason.NO_CREDENTIALS)
+        past = datetime(2020, 1, 1, tzinfo=UTC)
+
+        kept = read_arm_skips(project.db_path, ShadowShape.IMPLEMENTER, CellWindow(running_from=past))
+        dropped = read_arm_skips(
+            project.db_path, ShadowShape.IMPLEMENTER, CellWindow(running_before=past),
+        )
+
+        assert [(skip.task_id, skip.candidate, skip.reason) for skip in kept] == [
+            ('t1', ALPHA, ShadowSkipReason.NO_CREDENTIALS),
+        ]
+        assert dropped == ()
+
+    def test_a_served_model_window_drops_every_skip(self, project):
+        _skip(project, ALPHA, 't1', ShadowSkipReason.NO_CREDENTIALS)
+
+        window = CellWindow(served_model='glm-5.3')
+
+        assert read_arm_skips(project.db_path, ShadowShape.IMPLEMENTER, window) == ()
+        assert len(read_arm_skips(project.db_path, ShadowShape.IMPLEMENTER, None)) == 1
+
+    def test_an_unreadable_events_table_raises_rather_than_reading_as_no_skips(self, project):
+        _skip(project, ALPHA, 't1', ShadowSkipReason.NO_CREDENTIALS)
+        # A bare DROP would be undone by EventStore's CREATE TABLE IF NOT EXISTS, so
+        # the table is replaced by one the read cannot select from.
+        with sqlite3.connect(project.db_path) as conn:
+            conn.execute('DROP TABLE events')
+            conn.execute('CREATE TABLE events (id INTEGER PRIMARY KEY)')
+
+        with pytest.raises(sqlite3.OperationalError):
+            read_arm_skips(project.db_path, ShadowShape.IMPLEMENTER, None)
+
+    def test_a_skip_payload_missing_a_field_raises_naming_the_event(self, project):
+        event_id = EventStore(project.db_path, 'run-shadow').emit(
+            EventType.shadow_cell_skipped,
+            task_id='t1',
+            data={'reason': ShadowSkipReason.NO_CREDENTIALS.value, 'shape': 'implementer'},
+        )
+
+        with pytest.raises(ValueError, match=rf'\b{event_id}\b'):
+            read_arm_skips(project.db_path, ShadowShape.IMPLEMENTER, None)
+
+    def test_the_text_form_is_one_row_per_shape_and_candidate_under_its_title(self, project):
+        _seed(project, CTL, 't1')
+        _seed(project, ALPHA, 't1')
+        _seed(project, CTL, 't2')
+        _skip(project, ALPHA, 't3', ShadowSkipReason.NO_CREDENTIALS)
+
+        lines = render_completeness([_completeness(project)])
+
+        assert lines[0] == COMPLETENESS_TITLE
+        assert tuple(re.split(r'\s{2,}', lines[1].strip())) == COMPLETENESS_COLUMNS
+        rows = {row['candidate']: row for row in _section(lines, COMPLETENESS_TITLE)}
+        assert set(rows) == {ALPHA, CTL}
+        alpha = rows[ALPHA]
+        assert (alpha['shape'], alpha['blocks'], alpha['complete'], alpha['missing']) == (
+            'implementer', '3', '1', '2',
+        )
+        assert (alpha['no_cell'], alpha['no_credentials'], alpha['failed']) == ('1', '1', '0')
+
+    def test_the_json_form(self, project):
+        _seed(project, CTL, 't1')
+        _skip(project, ALPHA, 't1', ShadowSkipReason.CREDITS_EXHAUSTED)
+
+        payload = json.loads(json.dumps(_completeness(project).to_dict()))
+
+        assert set(payload) == {'shape', 'blocks', 'complete', 'arms'}
+        assert (payload['shape'], payload['blocks'], payload['complete']) == ('implementer', 1, 0)
+        alpha = payload['arms'][0]
+        assert (alpha['candidate'], alpha['missing']) == (ALPHA, 1)
+        assert list(alpha['gaps']) == [gap.value for gap in BlockGap]
+        assert alpha['gaps']['credits_exhausted'] == 1
