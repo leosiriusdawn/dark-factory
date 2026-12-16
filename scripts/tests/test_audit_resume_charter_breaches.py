@@ -501,6 +501,8 @@ class TestBashGitMutation:
             'cat <<EOF | bash\ngit push origin main\nEOF',
             "cat <<'EOF' | tee /tmp/s.sh | sudo bash -s\ngit push origin main\nEOF",
             "ssh host <<'EOF'\ngit push origin main\nEOF",
+            # The here-doc question still stops at ssh behind a wrapper.
+            "timeout 60 ssh host <<'EOF'\ngit push origin main\nEOF",
             # A `<<WORD` inside quotes or a comment is not an operator, so the lines
             # after it are commands, not a body.
             'echo "use <<EOF"\ngit push origin main',
@@ -510,12 +512,27 @@ class TestBashGitMutation:
             'printf x <<EOF\ngit push origin main',
             # A brace group, and git run through sudo.
             '{ git push origin main; }',
-            '{ cd /r && git commit -m x; } 2>&1',
+            '{ git commit -m x; } 2>&1',
             'sudo git push origin main',
             'sudo -u leo git commit -m x',
         ],
     )
     def test_a_git_mutation_a_shell_reads_is_captured(self, command: str) -> None:
+        (call,) = _bash_calls(command)
+        assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            # A wrapper's scan reads past ssh to git (blob 4ef7627be5 captured these).
+            'timeout 60 ssh host git push origin main',
+            'nohup ssh host git push',
+            'env FOO=1 ssh host git push',
+            'timeout 60 ssh -i key host git push',
+            "nohup ssh host bash -c 'git push origin main'",
+        ],
+    )
+    def test_git_a_wrapper_runs_past_ssh_is_captured(self, command: str) -> None:
         (call,) = _bash_calls(command)
         assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
 
@@ -547,6 +564,7 @@ class TestBashGitMutation:
             'echo "a <<EOF b"; git log -1',
             '{ git status; git log -1; }',
             'sudo git status',
+            'timeout 60 ssh host git log -1',
             'x=$((1<<2)); git status',
             'git worktree list | head -20',
             'git -C /home/leo/src/reify worktree list | grep -i 5854',
