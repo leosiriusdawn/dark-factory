@@ -10136,19 +10136,43 @@ exit 0
         )
 
     @pytest.mark.asyncio
-    async def test_script_exits_nonzero_returns_false(self, tmp_path: Path):
-        """Script present but exits non-zero → False (full gate not required)."""
+    @pytest.mark.parametrize(
+        ('rc', 'expected'),
+        [
+            (0, True),     # guard: full gate required
+            (1, False),    # guard: fast-path safe — the ONLY fail-open code
+            (2, True),     # guard: usage error → fail closed
+            (127, True),   # e.g. broken interpreter / command not found
+        ],
+    )
+    async def test_exit_code_mapping(self, tmp_path: Path, rc: int, expected: bool):
+        """Only exit 1 reads as fast-path safe; every other code requires the full gate."""
         from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
 
-        self._write_guard_script(tmp_path, """\
-#!/usr/bin/env bash
-exit 1
-""")
+        self._write_guard_script(tmp_path, f"#!/usr/bin/env bash\nexit {rc}\n")
 
         result = await _verify_pipeline_guard_requires_full_gate(
             tmp_path, ['scripts/verify.sh'],
         )
-        assert result is False
+        assert result is expected
+
+    @pytest.mark.asyncio
+    async def test_exception_on_present_script_returns_true(self, tmp_path: Path):
+        """Spawn failure on a present script → True (fail closed).
+
+        The shebang names a missing interpreter, so the real spawn raises
+        FileNotFoundError (cwd exists, so it is not re-classified as
+        WorktreeMissing).  The body is ``exit 1``: a script that somehow ran
+        would give False, so True can only come from the exception path.
+        """
+        from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
+
+        self._write_guard_script(tmp_path, "#!/nonexistent/interp\nexit 1\n")
+
+        result = await _verify_pipeline_guard_requires_full_gate(
+            tmp_path, ['scripts/verify.sh'],
+        )
+        assert result is True
 
     @pytest.mark.asyncio
     async def test_script_absent_returns_false(self, tmp_path: Path):
@@ -10176,19 +10200,23 @@ exit 0
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_non_executable_script_returns_false(self, tmp_path: Path):
-        """Non-executable script → False (fail-open); exception absorbed by broad except."""
+    async def test_non_executable_script_returns_true(self, tmp_path: Path):
+        """Non-executable script → True (fail closed); exception absorbed by broad except.
+
+        The body is ``exit 1`` so a script that somehow ran would give False:
+        True can only come from the PermissionError reaching the broad except.
+        """
         from orchestrator.verify import _verify_pipeline_guard_requires_full_gate
 
         self._write_guard_script(tmp_path, """\
 #!/usr/bin/env bash
-exit 0
+exit 1
 """, executable=False)
 
         result = await _verify_pipeline_guard_requires_full_gate(
             tmp_path, ['scripts/verify.sh'],
         )
-        assert result is False
+        assert result is True
 
 
 class TestMergeConfigOnlyDiffForcesFullGate:

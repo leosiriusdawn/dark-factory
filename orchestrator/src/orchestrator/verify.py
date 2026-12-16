@@ -4768,16 +4768,23 @@ async def _verify_pipeline_guard_requires_full_gate(
     """Return True iff reify's verify-pipeline-guard.sh says the full gate is required.
 
     Shells out to ``<worktree>/scripts/verify-pipeline-guard.sh requires-full-gate
-    <changed_files...>`` and returns ``True`` when the script exits 0 (conventional
-    Unix predicate: exit 0 ⟹ condition is true ⟹ full gate is required).
+    <changed_files...>``.  The guard's exit-code contract is 0 = full gate
+    required, 1 = fast-path safe, 2 = usage error.
 
-    Fail-open contract — returns False for ANY of:
+    Only exit 1 is read as "fast-path safe" (returns False).  Fail-closed
+    contract — returns True for ANY of:
+    - Script exits 0 (guard says the full gate is required).
+    - Script exits 2 (usage error / flag mismatch) or any other code (crash,
+      127 command-not-found from a broken interpreter, signal): a broken guard
+      must never make its own inputs fast-path-safe.
+    - Spawn fails, script non-executable, WorktreeMissing, or any other
+      exception on a present script (log WARNING, return True).
+
+    Returns False only when there is nothing to consult:
     - ``scripts/verify-pipeline-guard.sh`` absent in the worktree (backward-compat:
       dark-factory's own merges, pre-4626 reify, non-reify projects).
     - ``changed_files`` is empty.
-    - Script exits non-zero (guard says fast-path is safe).
-    - Script non-executable, spawn fails, WorktreeMissing, or any other exception
-      (guard hiccup must never wedge the merge pipeline → log WARNING, return False).
+    - Script exits 1 (guard says fast-path is safe).
 
     Mirrors GitOps._provision_reify_debug_port (the canonical cross-repo seam).
     """
@@ -4790,13 +4797,13 @@ async def _verify_pipeline_guard_requires_full_gate(
             [str(script), 'requires-full-gate', *changed_files],
             cwd=worktree,
         )
-        return rc == 0
+        return rc != 1
     except Exception:
         logger.warning(
             '_verify_pipeline_guard_requires_full_gate: unexpected error for %s',
             worktree, exc_info=True,
         )
-        return False
+        return True
 
 
 def _merge_config_only_diff_forces_full_gate(
