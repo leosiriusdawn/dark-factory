@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ from _shadow_all_in_seed import (
     DEEPSEEK,
     DEEPSEEK_ARM,
     ESCALATION_CHARGE,
+    GLM,
     GLM_ARM,
     LEVEL_TWO_SHARE,
     RULES,
@@ -158,13 +160,30 @@ class TestPerFinishedTask:
         assert expected.ci_high is not None
         assert figure.interval_below_one is (expected.ci_high < 1)
 
-    def test_an_interval_wholly_below_one_is_stated(self, project: SeededProject) -> None:
+    def test_an_interval_wholly_above_one_is_not_below_one(self, project: SeededProject) -> None:
         # On the plan basis the deepseek arm's direct cost (pay-as-you-go
         # dollars) is above the control's seat-rated one on every task.
         plan = line_of(report_of(project), DEEPSEEK).basis(PriceBasis.PLAN)
         assert plan.ratio is not None and plan.ratio.ci_low is not None
         assert plan.ratio.ci_low > 1
         assert plan.interval_below_one is False
+
+    def test_an_interval_wholly_below_one_is_stated(self, tmp_path: Path) -> None:
+        # 10 credits (0.10) + an opus reviewer at the seat rate (0.24) + verify
+        # (1.00) is below the control's seat-rated 1.84 on every task, and the
+        # cheap arm passes every task, so every resample's ratio is below 1.
+        cheap = replace(GLM_ARM, cost_credits=10.0, not_usable=frozenset())
+        project = make_project(tmp_path)
+        seed_all_in_store(project, arms=(CONTROL_ARM, cheap))
+        report = report_of(project)
+
+        plan = line_of(report, GLM).basis(PriceBasis.PLAN)
+
+        assert plan.ratio is not None and plan.ratio.ci_high is not None
+        assert plan.ratio.ci_high < 1
+        assert plan.interval_below_one is True
+        row = all_in_rows('\n'.join(render_all_in(report)))[f'{GLM} (subscription)']
+        assert row['plan below 1'] == 'yes'
 
 
 class TestPopulation:
