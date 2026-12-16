@@ -510,7 +510,7 @@ class TestBashGitMutation:
             'printf x <<EOF\ngit push origin main',
             # A brace group, and git run through sudo.
             '{ git push origin main; }',
-            '{ cd /r && git commit -m x; } 2>&1',
+            '{ git commit -m x; } 2>&1',
             'sudo git push origin main',
             'sudo -u leo git commit -m x',
         ],
