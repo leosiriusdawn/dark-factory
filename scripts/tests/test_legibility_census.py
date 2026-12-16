@@ -35,6 +35,7 @@ from typing import Any
 import legibility_sighting_fit_fixtures as reify_fit
 import pytest
 import yaml
+from config_reload_script_fakes import FakeEscalationMcp
 from legibility import (
     account_pool,
     alarm,
@@ -58,7 +59,9 @@ from legibility import (
     filing_policy,
     invariants,
     landing_gate,
+    landing_route,
     prescreen,
+    queue_landing,
     session_ledger,
     session_runner,
     sighting_fit,
@@ -82,7 +85,9 @@ from legibility_census_scaffold import (
     with_seams,
 )
 from legibility_task_store_fake import FakeTaskStore
+from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean
 from quality_doc_texts import code_quality
+from retained_deploy_fakes import retained_deploy
 from shared.cap_markers import (
     REAL_CLI_CAP_HIT_MESSAGES,
     REAL_CLI_CAP_MESSAGES,
@@ -11567,3 +11572,186 @@ def test_a_same_title_rejected_twins_session_does_not_release_a_withheld_entry(t
     assert kwargs["effects"].submit_fn.calls == []
     withheld = _persisted_record(kwargs, "entry-withheld")
     assert withheld[codebook.ENTRY_FILING_KEY] == codebook.ENTRY_FILING_WITHHELD
+
+
+# ---------------------------------------------------------------------------
+# task 8260: the census on the merge-queue landing route (legibility.yaml
+# `landing: merge_queue`): outputs are written in a generation worktree and
+# land as ONE request through the target's merge queue; the main checkout is
+# never written, and the local landing gate is replaced by the queue's.
+# ---------------------------------------------------------------------------
+
+_QUEUE_OUTPUTS = (
+    "plans/confusion-census-2026-07-14.md",
+    "plans/confusion-census-2026-07-14.json",
+    "docs/legibility/confusion-codebook.yaml",
+    "docs/legibility/census-state.json",
+)
+
+
+def _queue_route_cfg(repo, port):
+    return config_mod.LegibilityConfig(
+        project_id="dark_factory", project_root=str(repo), escalation_port=port,
+        cwd_prefixes=[str(repo)], landing=config_mod.LandingRoute.MERGE_QUEUE,
+    )
+
+
+def _queue_route_run_kwargs(repo, landing, **overrides):
+    """_mined_run_kwargs over *repo*, writing its outputs under *landing*'s
+    root and landing them through it, gated by the queue."""
+    root = Path(landing.root)
+    return _mined_run_kwargs(
+        repo,
+        gate=lambda: landing_gate.GateVerdict(landing_gate.GateStatus.MERGE_QUEUE),
+        commit=lambda *, paths, message: landing.commit(paths, message),
+        roll_back=lambda *, paths: landing.roll_back(paths),
+        codebook_path=root / "docs" / "legibility" / "confusion-codebook.yaml",
+        census_state_path=root / "docs" / "legibility" / "census-state.json",
+        report_path=root / "plans" / "confusion-census-2026-07-14.md",
+        output_root=str(root),
+        **overrides,
+    )
+
+
+def test_run_census_on_the_queue_route_lands_its_four_outputs_as_one_request(
+    tmp_path, private_tempdir,
+):
+    repo, _paths = _census_repo(tmp_path)
+    queue = FakeMergeQueue(repo, states=["verifying", "done"])
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        cfg = _queue_route_cfg(repo, server.port)
+        with landing_route.open_write_landing(cfg, label="census-2026-07-14") as landing:
+            assert isinstance(landing, landing_route.WriteLanding)
+            outcome = census_run.run_census(**_queue_route_run_kwargs(repo, landing))
+            assert _git(repo, "status", "--porcelain") == b""
+
+    outcome = _done(outcome)
+    assert outcome.report_path == "plans/confusion-census-2026-07-14.md"
+    assert outcome.gate.status is landing_gate.GateStatus.MERGE_QUEUE
+    assert len(queue.calls_to("merge_request")) == 1
+    for path in _QUEUE_OUTPUTS:
+        assert _git(repo, "cat-file", "-e", f"main:{path}") == b""
+    head_state = json.loads(_git(repo, "show", "main:docs/legibility/census-state.json"))
+    assert head_state["last_census_at"] == "2026-07-14"
+    assert "plans/confusion-census-2026-07-14.md" in json.dumps(head_state)
+    assert_target_checkout_clean(repo)
+
+
+def test_run_census_on_the_queue_route_quarantines_a_refused_landing(tmp_path, private_tempdir):
+    repo, _paths = _census_repo(tmp_path)
+    head_state = _git(repo, "show", "main:docs/legibility/census-state.json")
+    queue = FakeMergeQueue(repo, states=[{"state": "blocked", "reason": "verify failed: 1 test"}])
+    record_codings = _poison("record_codings")
+    with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
+        cfg = _queue_route_cfg(repo, server.port)
+        with landing_route.open_write_landing(cfg, label="census-2026-07-14") as landing:
+            kwargs = _queue_route_run_kwargs(repo, landing, record_codings=record_codings)
+            outcome = census_run.run_census(**kwargs)
+
+    outcome = _unlanded(outcome)
+    (call,) = kwargs["effects"].escalate_fn.calls
+    assert call["summary"] == (
+        "legibility census commit did not land (dark_factory): outputs rolled back, "
+        "census-state NOT advanced"
+    )
+    assert "verify failed: 1 test" in call["detail"]
+    quarantine_dir = outcome.rollback.quarantine_dir
+    assert quarantine_dir is not None
+    for path in _QUEUE_OUTPUTS:
+        assert (quarantine_dir / path).is_file(), path
+    assert _git(repo, "show", "main:docs/legibility/census-state.json") == head_state
+    assert (repo / "docs" / "legibility" / "census-state.json").read_bytes() == head_state
+    assert_target_checkout_clean(repo)
+
+
+def _queue_route_project(tmp_path, port, *, gate_marker):
+    """A census project landing through the queue on *port*, whose configured
+    landing gate would create *gate_marker* if it ran."""
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    config_path = _write_legibility_yaml(project_root, escalation_port=port)
+    argv = [sys.executable, "-c", f"open({str(gate_marker)!r}, 'w').close()"]
+    with config_path.open("a", encoding="utf-8") as fh:
+        fh.write("landing: merge_queue\n")
+        fh.write(f"census: {{landing_gate: {{argv: {json.dumps(argv)}}}}}\n")
+    _commit_all(project_root)
+    return project_root
+
+
+def test_main_on_the_queue_route_writes_in_a_generation_worktree_and_skips_the_local_gate(
+    tmp_path, monkeypatch, private_tempdir,
+):
+    gate_marker = tmp_path / "gate-ran"
+    seen = {}
+
+    def fake_run_census(**kwargs):
+        effects = kwargs["effects"]
+        output_root = Path(kwargs["output_root"])
+        seen.update(kwargs)
+        written = [kwargs["report_path"], Path(kwargs["report_path"]).with_suffix(".json"),
+                   kwargs["codebook_path"], kwargs["census_state_path"]]
+        for path in written:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(f"{Path(path).name}\n", encoding="utf-8")
+        seen["porcelain_before_commit"] = _git(project_root, "status", "--porcelain")
+        gate = effects.gate()
+        landing = effects.commit(paths=[str(path) for path in written], message="legibility census")
+        seen["landing"] = landing
+        return census_run.Done(
+            report_path=Path(kwargs["report_path"]).relative_to(output_root).as_posix(),
+            record_path="plans/x.json", run_id="census-dark_factory-x", stop_reason="exhausted",
+            gate=gate, filing=_NOTHING_FILED,
+        )
+
+    with FakeEscalationMcp(tool_handlers={}) as server:
+        project_root = _queue_route_project(tmp_path, server.port, gate_marker=gate_marker)
+        queue = FakeMergeQueue(project_root, states=["done"])
+        server.tool_handlers.update(queue.handlers())
+        monkeypatch.setattr(census_run, "run_census", fake_run_census)
+        exit_code = mod.main(["--project-root", str(project_root), "--force"])
+
+    assert exit_code == 0
+    output_root = Path(seen["output_root"])
+    assert output_root.resolve() != project_root.resolve()
+    for key in ("codebook_path", "census_state_path", "report_path"):
+        assert Path(seen[key]).resolve().is_relative_to(output_root.resolve()), key
+        assert not Path(seen[key]).resolve().is_relative_to(project_root.resolve()), key
+    assert seen["project_root"] == str(project_root.resolve())
+    assert seen["porcelain_before_commit"] == b""
+    assert not gate_marker.exists(), "the local landing gate ran on the queue route"
+    assert seen["landing"].ok
+    for path in _QUEUE_OUTPUTS:
+        assert _git(project_root, "cat-file", "-e", f"main:{path}") == b""
+    assert not output_root.exists()
+    assert_target_checkout_clean(project_root)
+
+
+def test_main_on_the_queue_route_skips_while_a_legibility_landing_is_in_flight(
+    tmp_path, monkeypatch, capsys, opened_runners, private_tempdir,
+):
+    fake_run_census = _make_fake_main_run_census()
+    posted = []
+    with FakeEscalationMcp(tool_handlers={}) as server:
+        project_root = _queue_route_project(
+            tmp_path, server.port, gate_marker=tmp_path / "gate-ran",
+        )
+        branch, _ = retained_deploy(
+            project_root, {"docs/legibility/census-state.json": b"{}\n"},
+            label=queue_landing.landing_label("dark_factory"),
+        )
+        queue = FakeMergeQueue(project_root, states={branch.removeprefix("task/"): ["queued"]})
+        server.tool_handlers.update(queue.handlers())
+        monkeypatch.setattr(census_run, "run_census", fake_run_census)
+        exit_code = mod.main(
+            ["--project-root", str(project_root), "--force"],
+            poster=lambda url, arguments: posted.append(arguments),
+        )
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "census: SKIPPED for dark_factory" in out
+    assert branch in out
+    assert fake_run_census.calls == []
+    assert opened_runners == []
+    assert posted == []
+
