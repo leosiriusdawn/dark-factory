@@ -1766,18 +1766,11 @@ class TaskInterceptor:
         carrying dispositions) runs the cancel-children gate, anything else goes straight on.
         The outcome is recorded under client_op_id, which a batch member never carries.
         reason_required says the call names no reason while the call's one reading of
-        cancel_reason.enforce is on. A cancel of an id the gate never sees (a subtask id) is
-        then refused here: the store refuses the id before the transition could."""
+        cancel_reason.enforce is on. The gate reads it for a top-level cancel; any other id's
+        reasonless cancel is refused by plan_stamp at the transition."""
         carried = (children, superseded_by, co_cancelled)
         cancelling = status == TaskStatus.CANCELLED
         gated = cancelling and task_id.isdecimal()
-        if cancelling and not gated and reason_required:
-            return await self._journal_cancel_reason_refusal(
-                cancel_reason_gate.required_refusal(task_id),
-                project_root,
-                {'task_id': task_id, 'status': status, 'tag': tag},
-                agent_id,
-            )
         if not gated and all(arg is None for arg in carried):
             result = await transition(None)
             await self._idempotency_record(client_op_id, 'set_task_status', result)
