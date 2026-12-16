@@ -44,17 +44,17 @@ def _merge_phase_with_attempts(
     monkeypatch.setattr('orchestrator.workflow._run', fake_run)
     wf.plan = {'files': ['a.py']}
     wf.event_store = None
-    wf._maybe_defer_as_train_member = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    wf._enter_phase = MagicMock()  # type: ignore[method-assign]
-    wf._read_settle_entry = AsyncMock(return_value=SimpleNamespace(applies=False))  # type: ignore[method-assign]
-    wf._stamp_merge_phase_entered = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    wf._check_scope_invariant = AsyncMock()  # type: ignore[method-assign]
-    wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
-    wf._settle_unmergeable_branch = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    wf._recover_before_merge = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    wf._merge_attempt = attempt  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_maybe_defer_as_train_member', AsyncMock(return_value=None))
+    monkeypatch.setattr(wf, '_enter_phase', MagicMock())
+    monkeypatch.setattr(wf, '_read_settle_entry', AsyncMock(return_value=SimpleNamespace(applies=False)))
+    monkeypatch.setattr(wf, '_stamp_merge_phase_entered', AsyncMock(return_value=None))
+    monkeypatch.setattr(wf, '_check_scope_invariant', AsyncMock())
+    monkeypatch.setattr(wf, '_check_escalations', MagicMock(return_value=[]))
+    monkeypatch.setattr(wf, '_settle_unmergeable_branch', AsyncMock(return_value=None))
+    monkeypatch.setattr(wf, '_recover_before_merge', AsyncMock(return_value=None))
+    monkeypatch.setattr(wf, '_merge_attempt', attempt)
     blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-    wf._mark_blocked = blocked  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_mark_blocked', blocked)
     return attempts, blocked
 
 
