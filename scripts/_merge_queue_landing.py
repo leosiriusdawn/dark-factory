@@ -35,8 +35,10 @@ queue landed it as. Any other outcome raises `LandingNotConfirmed`: `.failure`
 is a wire tag a caller may print, `.state` the last merge state seen, and
 `.reason` the queue's own stated reason for a terminal refusal.
 
-Every landing takes the normal lane, unverified, so it pays the target's full
-merge gate; nothing is special-cased for docs.
+A caller never names a lane. A docs-only landing is placed in the docs lane by
+the queue itself (orchestrator/src/orchestrator/merge_lane/lane_assignment.py::LaneAssignment.lane),
+and pays the narrow docs gate when every path is on the target's
+`narrow_merge_gate.docs_paths`, else the full gate.
 
 The change is committed on a short-lived `task/deploy-<label>-<UTC stamp>`
 branch, in a worktree outside the target checkout, submitted through

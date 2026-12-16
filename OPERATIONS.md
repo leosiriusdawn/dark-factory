@@ -2606,9 +2606,9 @@ Contrast the two categories above, and `stash_failed` (which *does* halt:
 `project_root` carries dirty tracked files that could not be parked — a
 shared hygiene fault that recurs identically for every subsequent task).
 `park_lock_contended` is the opposite and **never halts the queue**: a
-foreign git process held `project_root`'s `.git/index.lock` — dominantly a
-`git commit --only` holding it across its pre-commit hook (see CLAUDE.md
-§"Working in the main checkout"). `advance_main` stands off for up to
+foreign git process held `project_root`'s `.git/index.lock` — typically a
+red-main fix's `git commit --only`, or any other foreign git commit, holding it
+across its pre-commit hook (see CLAUDE.md §"Working in the main checkout"). `advance_main` stands off for up to
 `git.merge_park_lock_grace_seconds` (default 300s) and, if the lock is
 still held, gives up having modified **nothing** — no ref move, no tree
 write, no park, and the foreign lock left strictly alone.
@@ -2634,8 +2634,8 @@ whether real WIP is implicated:
 That clause is absent on the ordinary gate path, where the dirty snapshot
 has not been taken yet and no WIP is known to be at risk.
 
-A normal `git commit --only` whose pre-commit hook outlives the 300s
-grace produces exactly that: a blocked merge, **no** destructive advice,
+A foreign `git commit --only` (a red-main fix, say) whose pre-commit hook
+outlives the 300s grace produces exactly that: a blocked merge, **no** destructive advice,
 and **nothing for you to do** — it is retried on re-dispatch.
 
 The reason's last sentence comes from a holder check on the lock
@@ -6594,9 +6594,13 @@ The dark-factory repo's own `project_root` checkout is **machine-operated**
 — the merge worker, the startup reconciler, and git hooks all act on it
 directly, not just interactive sessions. Treat it accordingly:
 
-- For a direct-to-main commit under contention, use
-  `git commit --only <path>` (not a bare `git commit`) so you don't sweep
-  up unrelated staged or dirty state from a concurrent process.
+- Docs reach main through the merge queue from a branch in a worktree, never
+  by a commit in this checkout; a direct commit to main is for a red-main fix
+  only. The rule's one home is CLAUDE.md §"Working in the main checkout"; the
+  rest of this section is what such a red-main fix needs.
+- A red-main fix commits with `git commit --only <path>` (not a bare
+  `git commit`), hooks running, so it does not sweep up unrelated staged or
+  dirty state from a concurrent process.
 - On main, `pre-commit` runs the merge gate's own checks for what the
   commit stages, plus the hook's own `root:type` unit for repo-root Python
   that no module owns (task 8531; `scripts/hook_module_checks.py` derives
@@ -6631,8 +6635,8 @@ directly, not just interactive sessions. Treat it accordingly:
     `plans/merge-pre-verify-screen-prd.md` §3, decision 4.
   - **Nothing above** — the hook prints `pre-commit: merge-gate checks
     skipped (no staged file maps to a module, a reader or the screen) in Ns`. A
-    commit like that needs no bumped timeout: reach for a plain gated
-    `git commit --only <paths>` first.
+    red-main fix like that needs no bumped timeout: a plain gated
+    `git commit --only <paths>` is enough.
 
   The hook prints each unit it runs and the elapsed time. A module type
   check can take minutes: the measurements are recorded at
@@ -6646,19 +6650,13 @@ directly, not just interactive sessions. Treat it accordingly:
   consumed by the merge worker's own advance path, so a stash you push can
   be popped out from under you by an unrelated process. Park work-in-progress
   as commits on a branch instead.
-- A pure docs-only commit landing under contention (index lock held by a
-  concurrent process) may use `--no-verify` — docs changes don't need the
-  code-quality hooks, and retrying past a lock contest is safe for a
-  no-code change. Reach for `--only` first regardless. A docs-only commit
-  pays for the screen (about 10 s warm) when it stages anything under
-  `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md` outside a
-  workspace package, root-level docs such as this file included. A
-  yaml or data file the reader map names also runs its `reader:` unit, up
-  to about a minute for `dark-factory-orchestrator.yaml`, so pass a
-  `300000` ms timeout for that commit. Other docs-only commits skip the
-  merge-gate checks. Either way, `--no-verify`
-  is a last resort for genuine index-lock contention, not a way to dodge
-  a slow hook.
+- There is no docs-only `--no-verify` licence: a docs change no longer
+  commits on main at all, it lands through the merge queue. A red-main fix
+  that stages docs pays the screen (about 10 s warm) when it stages anything
+  under `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md`
+  outside a workspace package, and a yaml or data file the reader map names
+  also runs its `reader:` unit, up to about a minute for
+  `dark-factory-orchestrator.yaml`, so pass a `300000` ms timeout for it.
 
 ---
 
