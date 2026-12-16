@@ -1271,14 +1271,16 @@ the four phase shapes (implementer, architect, architect-consequence, end-to-end
 narrows it to one, and `--shape steward` still prints the steward view. Its sections, in order:
 
 1. headline: each arm against `shadow_eval.control`;
-2. arm against arm;
-3. block completeness;
-4. against production (the paired table above), where the control's own line is
+2. all-in cost per finished task (implementer; "All-in cost per finished task (task 11779)"
+   below);
+3. arm against arm;
+4. block completeness;
+5. against production (the paired table above), where the control's own line is
    control-against-production;
-5. architect (leg 1);
-6. per stratum;
-7. all settled;
-8. side-by-side judging (implementer, §"Blind side-by-side judging (task 11771)").
+6. architect (leg 1);
+7. per stratum;
+8. all settled;
+9. side-by-side judging (implementer, §"Blind side-by-side judging (task 11771)").
 
 `orchestrator eval-shadow consequence-view --candidate <architect> --against <architect>` is
 the Fable-as-architect gate view. Both commands take `--running-from`, `--running-before` and
@@ -1290,6 +1292,122 @@ judging dict `eval-shadow judge --json` prints, lives only in
 the one home of the `n_min` comparison
 (`orchestrator/src/orchestrator/evals/shadow_figures.py::is_underpowered`); the arm comparisons
 and the consequence view carry it too.
+
+#### All-in cost per finished task (task 11779)
+
+The measure the adoption gate reads (Leo's rulings, 2026-11-25): what production would pay
+per finished task with each candidate as the implementer, against the control
+(`shadow_eval.control`), printed right after the headline, implementer shape only. The view
+states facts; **it makes no adopt decision** and prints no adopt wording.
+
+**Population.** A candidate's line covers the tasks where it and the control both have a
+decided scored cell (settled, readable, usable or not usable by C4): the headline's population,
+one definition in `evals/shadow_arms.py::scored_by_arm`. Tasks with an unreviewed or unsettled
+cell, or no control cell, are counted in `not shared`; a task whose cell lacks an input
+(`role_usage`, `dispatched_models`, or `verify_wall_secs` when a sheet was read) is counted in
+`unmeasured` with its cell id and left out of the figures, never priced as zero. The control's
+own line covers all of its scored tasks and carries no ratio.
+
+**The formula.** For an arm on task `t`, with `E` the escalation charge and `s` the level-2
+share (both from the price sheet):
+
+    direct(arm, t)      = sum over the cell's workflow roles, except the eval judge, of that
+                          role's price on the basis + verify_wall_secs / 3600 x verify price
+    control_all_in(t)   = direct(control, t)
+                          + [control not usable on t] x (direct(control, t) + E x s)
+    arm_all_in(t)       = direct(arm, t)
+                          + [arm not usable on t] x (control_all_in(t) + E x s)
+    all-in per finished task = sum over shared t of all_in(t) / N
+
+Every shared task counts once: it is finished by the arm's own usable pass or by the fallback.
+A failed cell's redo is the control's all-in cost on the same task plus the expected escalation
+charge (`E` per implementer-caused level-2 escalation, times the share that reaches level 2).
+Applied to the control itself that rule would recurse without end on a task the incumbent
+fails, so the control's base case charges its failure one more control run plus `E x s`, and the
+redo is taken to finish. A candidate that fails where the control also failed therefore pays for
+the control's failure too.
+
+**Excluded, and why.** The eval judge's spend (role `judge`,
+`evals/metrics.py::CANDIDATE_WORKFLOW_ROLES[RoleUnderTest.JUDGE]`) is an instrument cost the
+eval adds to every arm alike (§"Production's conditions (task 11768)"), not something production
+would pay. Abandoned attempts are restarts of the eval coordinator, reported in their own
+column, not the model's work. Every production workflow role the cell ran (implementer,
+debugger, reviewer and any other) is included.
+
+**Two bases, side by side on every line.**
+
+- *List basis*: each role's recorded list dollars (`EvalMetrics.role_usage[role].cost_usd`)
+  plus the verify term. A role whose `cost_source` is `unpriced_proxy` has no list price, so
+  the cell is unpriced on this basis. A subscription arm's list dollars are modelled and carry
+  `[imputed]` where printed (decision 16).
+- *Plan basis*: what the operator's purchases make each role cost. How a role's model is bought
+  is decided by ordered rules over tracked tables, never by a candidate's name
+  (`evals/shadow_cell_pricing.py::purchase_of`):
+  1. a credit-tariff model (`evals/credits.py::CREDIT_TARIFFS`): the row's `cost_credits` x the
+     plan's dollars per credit, counted once per cell;
+  2. a metered endpoint model (`evals/configs.py::CANDIDATE_ENDPOINT_PRICES`): pay as you go,
+     at its metered (list) dollars;
+  3. a codex-backend candidate model (`evals/configs.py::codex_pi_candidates`): the ChatGPT
+     login, list dollars x weekly login price / measured weekly capacity in list dollars, and
+     unpriced while that capacity is unmeasured. Codex arms are taken to run on the ChatGPT
+     login; a cell cannot show which codex credential served it;
+  4. a model with its own weekly limit (`shared/usage_gate.py::scope_for` over
+     `usage_cap.scoped_cap_models`, i.e. Fable): the Claude seat at the scoped rate, list dollars
+     x weekly seat price / the scoped weekly limit;
+  5. a model in `routing.allowed_models`: the Claude seat, list dollars x (monthly seat price x
+     currency rate x 12/52 / weekly limit in list dollars);
+  6. anything else: unpriced, naming the model.
+
+  A role dispatched on models bought differently is unpriced, naming the role.
+
+**The unpriced rule.** One unpriced cell makes that line's basis unpriced; the report prints
+`unpriced: <reason>` in that basis's columns, never a partial figure. The other basis is
+unaffected.
+
+**The ratio.** Candidate over control, `sum(arm_all_in) / sum(control_all_in)` over the shared
+tasks (equal to the ratio of the per-finished-task means, since both are over the same `N`),
+with a 90% percentile bootstrap interval resampling tasks (`evals/paired_stats.py::
+bootstrap_ratio_of_sums`, seeded like its siblings). The `below 1` column says `yes` exactly
+when the interval's upper end is below 1. Beside both bases the line carries the blind
+side-by-side judging record against the control (task 11771) and both arms' landed-test shares
+(task 11772); active minutes per finished task, by the same fallback rule, come last.
+
+**The price sheet.** Prices are instance-specific, so they live outside the repo in a private
+YAML: `$ORCH_EVAL_PRICE_SHEET`, else `$XDG_CONFIG_HOME/orchestrator/eval-price-sheet.yaml`,
+else `~/.config/orchestrator/eval-price-sheet.yaml` (the directory resolved once, in
+`orchestrator/operator_config_home.py`, shared with the verify-host roster); `orchestrator
+eval-shadow report --price-sheet PATH` overrides both for one run. Its schema is
+`evals/price_sheet.py`'s; `config/eval-price-sheet.example.yaml` shows its shape with
+placeholder prices, and a test loads that example so the two cannot drift. The report has no
+built-in prices:
+
+- *missing sheet*: the plan basis is unavailable, with the reason naming the path; the list basis
+  prints model spend plus fallback only, flagged partial, saying the verify and escalation terms
+  are excluded because no sheet was read;
+- *malformed sheet* (an unknown key, a non-positive price, a share outside [0, 1], an unordered
+  window, an unknown credit plan, an empty or non-mapping document): an error naming the file
+  and field, no report printed. It is never read as missing.
+
+The section's preamble prints the sheet path it read, the escalation charge, the level-2 share
+with its window and population, and the verify price. `--json` carries it as `all_in` (null for
+a shape other than implementer); its one home is `evals/shadow_report.schema.json`.
+
+**The level-2 share, measured** (read-only, 2026-12-16, from the main checkout's
+`data/orchestrator/runs.db` and `data/escalations/`): **0.25 = 5 / 20**, window 2026-11-16
+(inclusive) to 2026-12-16 (exclusive). Method:
+
+- population: `dark_factory` rows of `task_results` with `execute_iterations > 0` (the
+  implementer ran) and `outcome` `blocked` or `escalated`, `completed_at` in the window, one
+  count per task id. `block_phase` cannot isolate an implementer failure (most `dark_factory`
+  blocked rows since 2026-11-01 have `block_phase` plan, merge or NULL), so `execute_iterations`
+  stands in for it;
+- numerator: those tasks with an escalation record (`data/escalations/*.json` and its dated
+  `archive/` subdirectories) for that `task_id` whose `category` is `task_failure` or
+  `review_issues` and that reached level 2: its own `level` is 2, or its id is in the `members`
+  of a level-2 record.
+
+The population is small, so the share is coarse; re-measure it the same way and copy the
+result, with its window, into the private sheet. The example sheet carries this measured value.
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
 

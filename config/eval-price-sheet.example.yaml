@@ -46,11 +46,15 @@ chatgpt_login:
 verify_usd_per_hour: 1.0        # what one hour of merge verify costs
 escalation_charge_usd: 10       # charge per implementer-caused level-2 escalation
 
-# The share of implementer-caused failures that reach level 2, measured from
-# production. PLACEHOLDER until measured (task 11779 step-13 replaces it).
+# The share of implementer-caused failures that reach level 2. Unlike the
+# prices above, this is the MEASURED production value (task 11779, read-only,
+# 2026-12-16): 5 of 20 failed implementer runs in the 30-day window reached
+# level 2. The method is in plans/live-shadow-eval-prd.md C5, "All-in cost per
+# finished task (task 11779)"; re-measure it the same way and copy the result
+# into the private sheet.
 level_two_share:
-  share: 0.5
-  window_from: 2026-01-01
-  window_before: 2026-02-01
-  failed_runs: 1
-  method: "PLACEHOLDER: not yet measured"
+  share: 0.25
+  window_from: 2026-11-16       # inclusive
+  window_before: 2026-12-16     # exclusive
+  failed_runs: 20               # the population the share is over
+  method: "dark_factory task_results rows (runs.db) with execute_iterations > 0 and outcome blocked or escalated, completed in the window, one per task; numerator: those whose task has a task_failure or review_issues escalation (archive included) at level 2 or folded into a level-2 record's members"
