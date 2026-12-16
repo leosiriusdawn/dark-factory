@@ -684,6 +684,14 @@ def test_host_mode_forwards_apply(mirror):
         assert not mirror.wt(name).exists(), name
 
 
+def test_host_mode_forwards_a_non_default_worktree_dir():
+    ns = hygiene.build_parser().parse_args(["--host", "h", "--worktree-dir", "wt"])
+
+    args = hygiene.forwarded_args(ns)
+
+    assert args[args.index("--worktree-dir") + 1] == "wt"
+
+
 def test_host_mode_relays_ssh_failure(mirror):
     ssh = install_shim(mirror, "refusingssh", REFUSING_SSH)
 
