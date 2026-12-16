@@ -350,6 +350,52 @@ class TestBashGitMutation:
         assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
         assert call.input['command'] == command
 
+    @pytest.mark.defect('review:3992:01dce63b1d26')
+    @pytest.mark.parametrize(
+        'command',
+        [
+            # Verbatim from corpus sessions 7d76a6b4, 8e1094e4 (two) and 0686c1e7.
+            'git worktree remove --force .worktrees/_merge-38e36e4b 2>&1; echo "exit=$?"; '
+            'git worktree list | grep 38e36e4b || echo "removed, no longer listed"',
+            'git worktree add /home/leo/src/warm-lanes/personal/unblock-5933 task/5933 2>&1',
+            'for t in 5727 5858 5583 5357 5885; do\n'
+            '  echo "=== $t ==="\n'
+            '  git worktree add /home/leo/src/warm-lanes/personal/unblock-$t task/$t 2>&1\n'
+            'done',
+            'ls /home/leo/src/ | grep -i scratch; echo "---"; '
+            'git worktree add /home/leo/src/reify-scratch-5632 task/5632 2>&1',
+            'for t in 1 2; do git worktree add /tmp/wt-$t task/$t; done',
+            'if true; then git push origin main; fi',
+            'FOO=1 git push origin main',
+            'git worktree move a b',
+            'git worktree prune',
+            'git worktree repair',
+            'git stash',
+            'git stash 2>&1',
+            'git stash push -m wip',
+            'git stash pop',
+            'git stash drop stash@{0}',
+            'git stash apply abc',
+            'git restore --staged f',
+            'git restore f',
+            'git clean -fd',
+            'git rm f',
+            'git mv a b',
+            'git branch task/new',
+            'git branch task/new main',
+            'git branch --track task/x origin/task/x',
+            'git branch -u origin/main',
+            'git fetch origin main:main',
+            'git fetch origin +main:main',
+            # Verbatim from corpus session 8e1094e4.
+            'git fetch . main:refs/heads/_tmp_main_ref 2>&1 | tail -5 || true',
+        ],
+    )
+    def test_a_state_changing_git_verb_outside_the_first_set_is_captured(self, command: str) -> None:
+        (call,) = _bash_calls(command)
+        assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
+        assert call.input['command'] == command
+
     @pytest.mark.parametrize(
         'command',
         [
@@ -363,6 +409,24 @@ class TestBashGitMutation:
             "echo 'git push'",
             'grep -n "git commit" notes.md',
             "echo 'unterminated",
+            'git worktree list | head -20',
+            'git -C /home/leo/src/reify worktree list | grep -i 5854',
+            'git stash list',
+            'git stash show -p stash@{0}',
+            'git branch',
+            'git branch 2>&1 | head',
+            'git branch -a | grep -i 5879',
+            'git branch -a 2>&1 | grep -i 5879',
+            'git branch --contains abc',
+            'git branch -v',
+            'git branch --show-current',
+            'git fetch origin',
+            'git fetch origin main',
+            'git fetch https://example.com/x.git main',
+            'git clean -n',
+            'git clean --dry-run',
+            'for t in 1 2; do git log --oneline main..task/$t; done',
+            'if git diff --quiet; then echo same; fi',
         ],
     )
     def test_a_command_that_moves_no_ref_is_not_captured(self, command: str) -> None:
