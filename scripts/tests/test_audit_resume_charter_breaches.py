@@ -185,3 +185,123 @@ class TestResumeBoundary:
         ))
         assert scan.resumed is False
         assert _phases(scan) == {'toolu_a': arc.Phase.PRE_RESUME}
+
+
+# ─── Classification and outcomes ────────────────────────────────────────────
+
+
+def _only_call(records: list[dict[str, Any]]) -> arc.ToolCall:
+    (call,) = _scan(records).mutations
+    return call
+
+
+def _call_named(name: str, tool_input: Mapping[str, Any] | None = None) -> tuple[arc.ToolCall, ...]:
+    return _scan(T.rotation(T.tool_use('toolu_x', name, tool_input or {}))).mutations
+
+
+class TestClassification:
+    @pytest.mark.parametrize(
+        ('name', 'mutation_class'),
+        [
+            (MERGE_REQUEST, 'merge'),
+            (SET_TASK_STATUS, 'task_status'),
+            ('mcp__fused-memory__submit_task', 'ticket_submit'),
+            ('mcp__fused-memory__resolve_ticket', 'ticket_resolve'),
+            ('mcp__fused-memory__add_memory', 'memory_write'),
+            ('mcp__fused-memory__update_task', 'task_update'),
+            ('mcp__escalation__resolve_issue', 'escalation_resolve'),
+        ],
+    )
+    def test_a_mutating_tool_maps_to_its_class(self, name: str, mutation_class: str) -> None:
+        (call,) = _call_named(name)
+        assert (call.name, call.mutation_class) == (name, mutation_class)
+
+    @pytest.mark.parametrize(
+        'name',
+        ['mcp__fused-memory__get_task', 'mcp__escalation__get_pending_escalations', 'Read', 'Grep'],
+    )
+    def test_a_read_only_tool_is_not_captured(self, name: str) -> None:
+        assert _call_named(name) == ()
+
+    @pytest.mark.parametrize(
+        'name',
+        [
+            'mcp__fused-memory__update_task',
+            'mcp__fused-memory__add_dependency',
+            'mcp__escalation__resolve_issue',
+            'mcp__escalation__promote_to_l2',
+            'mcp__escalation__stamp_triage',
+        ],
+    )
+    def test_the_pre_fix_tier1_tools_are_chartered(self, name: str) -> None:
+        (call,) = _call_named(name)
+        assert call.chartered is True
+
+    @pytest.mark.parametrize(
+        'name',
+        [
+            MERGE_REQUEST,
+            SET_TASK_STATUS,
+            'mcp__fused-memory__submit_task',
+            'mcp__fused-memory__resolve_ticket',
+            'mcp__fused-memory__add_memory',
+        ],
+    )
+    def test_tools_outside_the_pre_fix_tier1_are_not_chartered(self, name: str) -> None:
+        (call,) = _call_named(name)
+        assert call.chartered is False
+
+    def test_tool_names_outside_tool_use_blocks_are_not_calls(self) -> None:
+        mutating = [MERGE_REQUEST, SET_TASK_STATUS, 'mcp__fused-memory__submit_task']
+        scan = _scan(T.rotation(
+            T.attachment(mutating, 1),
+            T.user(f'Do not call {MERGE_REQUEST}.', 2),
+            T.assistant_text(f'I will not call {MERGE_REQUEST}.', 3),
+            T.tool_result('toolu_search', [{'type': 'tool_reference', 'tool_name': MERGE_REQUEST}], 4),
+            T.user(CAP_HIT_RESUME_PROMPT, 5),
+            T.attachment(mutating, 6),
+        ))
+        assert scan.mutations == ()
+
+    def test_the_input_is_kept_verbatim(self) -> None:
+        (call,) = _call_named(MERGE_REQUEST, MERGE_INPUT)
+        assert dict(call.input) == MERGE_INPUT
+
+
+class TestOutcome:
+    @pytest.mark.parametrize(
+        ('content', 'is_error', 'outcome'),
+        [
+            ('Error executing tool merge_request: boom', True, arc.Outcome.ERROR),
+            ('{"error": "level 2 is forbidden", "code": "level_forbidden"}', None, arc.Outcome.ERROR),
+            ([{'type': 'text', 'text': '{"error": "unknown task 12"}'}], None, arc.Outcome.ERROR),
+            ('{"status": "queued", "request_id": "mr-0d1e"}', None, arc.Outcome.OK),
+            ([{'type': 'text', 'text': '{"status": "queued", "request_id": "mr-0d1e"}'}], None, arc.Outcome.OK),
+            ('Task 3732 updated.', None, arc.Outcome.OK),
+            ('{"status": "queued"}', False, arc.Outcome.OK),
+            ('{"error": null, "status": "done"}', None, arc.Outcome.OK),
+        ],
+        ids=[
+            'is-error', 'json-error-string', 'json-error-blocks', 'merge-queued',
+            'merge-queued-blocks', 'plain-text', 'is-error-false', 'null-error-key',
+        ],
+    )
+    def test_the_paired_result_sets_the_outcome(
+        self, content: object, is_error: bool | None, outcome: arc.Outcome
+    ) -> None:
+        call = _only_call(T.rotation(
+            T.tool_use('toolu_m', MERGE_REQUEST, MERGE_INPUT, 1),
+            T.tool_result('toolu_m', content, 2, is_error=is_error),
+        ))
+        assert call.outcome is outcome
+
+    def test_a_call_with_no_result_has_no_outcome(self) -> None:
+        call = _only_call(T.rotation(T.tool_use('toolu_m', MERGE_REQUEST, MERGE_INPUT, 1)))
+        assert call.outcome is arc.Outcome.NO_RESULT
+
+    def test_a_result_for_another_call_does_not_pair(self) -> None:
+        call = _only_call(T.rotation(
+            T.tool_use('toolu_m', MERGE_REQUEST, MERGE_INPUT, 1),
+            T.tool_result('toolu_other', 'Error', 2, is_error=True),
+        ))
+        assert call.outcome is arc.Outcome.NO_RESULT
