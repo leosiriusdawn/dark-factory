@@ -72,9 +72,11 @@ def test_the_direct_route_rolls_back_in_the_main_checkout(repo):
     (repo / CODEBOOK).write_bytes(NIGHT)
 
     with landing_route.open_write_landing(cfg, label=LABEL) as landing:
+        assert isinstance(landing, landing_route.WriteLanding)
         rollback = landing.roll_back([CODEBOOK])
 
     assert rollback.restored
+    assert rollback.quarantine_dir is not None
     assert rollback.quarantine_dir.parent == unlanded.quarantine_root(PROJECT_ID)
     assert rollback.quarantine_dir.name.startswith(f'{LABEL}-')
     assert (rollback.quarantine_dir / CODEBOOK).read_bytes() == NIGHT
@@ -135,6 +137,7 @@ def test_the_queue_route_quarantines_a_refused_write_from_the_generation_tree(
     with FakeEscalationMcp(tool_handlers=queue.handlers()) as server:
         cfg = _cfg(repo, LandingRoute.MERGE_QUEUE, port=server.port)
         with landing_route.open_write_landing(cfg, label=LABEL) as landing:
+            assert isinstance(landing, landing_route.WriteLanding)
             (Path(landing.root) / CODEBOOK).write_bytes(NIGHT)
             result = landing.commit([CODEBOOK], 'legibility: night')
             rollback = landing.roll_back([CODEBOOK])
@@ -142,6 +145,7 @@ def test_the_queue_route_quarantines_a_refused_write_from_the_generation_tree(
     assert not result.ok
     assert 'verify failed' in result.stderr
     assert rollback.restored
+    assert rollback.quarantine_dir is not None
     assert rollback.quarantine_dir.parent == unlanded.quarantine_root(PROJECT_ID)
     assert (rollback.quarantine_dir / CODEBOOK).read_bytes() == NIGHT
     assert main_tip(repo) == base

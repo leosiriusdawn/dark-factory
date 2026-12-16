@@ -189,7 +189,7 @@ def test_an_unchanged_path_is_dropped_from_the_landing(repo, private_tempdir):
         (tree.root / other).write_bytes(b'{"last": "2026-12-15"}\n')
         result = _land(repo, tree, queue, paths=[CODEBOOK, other])
 
-    assert result.ok
+    assert result.ok and result.sha is not None
     landed = git(repo, 'show', '--name-only', '--format=', result.sha + '^2').split()
     assert landed == [other]
 
@@ -256,4 +256,5 @@ def test_a_landing_is_made_on_a_deploy_branch_of_the_projects_label(repo, privat
 
     (submitted,) = queue.calls_to('merge_request')
     assert submitted['branch'].startswith(f'deploy-legibility-{PROJECT_ID}-'), submitted
+    assert queue.branch is not None
     assert queue.branch.startswith(f'task/deploy-legibility-{PROJECT_ID}-')
