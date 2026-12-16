@@ -291,3 +291,82 @@ class TestLegsAreFilteredToTheResolvedWindow:
         )
 
         assert within_window(legs, window) == ()
+
+
+def _write_by_runner_root(root):
+    """One local and two laptop archive records, each a green role-'task' FULL_SUITE leg inside run_main's window."""
+    from verify_budget_census_fixture import (
+        STAMP_US,
+        summary_payload,
+        write_archived_summary,
+        write_module_yaml,
+    )
+
+    write_module_yaml(root)
+    for task_id, name, duration in (
+        ('8001', f'attempt-1.orchestrator.summary-{STAMP_US}.json', 1000.0),
+        ('8002', f'attempt-1.remote-laptop.orchestrator.summary-{STAMP_US}.json', 1500.0),
+        ('8003', f'attempt-2.remote-laptop.orchestrator.summary-{STAMP_US}.json', 2500.0),
+    ):
+        write_archived_summary(
+            root, task_id, name,
+            summary_payload(command_entry(duration_secs=duration), role='task', rc=0, category='passed'),
+        )
+
+
+class TestByRunner:
+    """Task 14087: a remote runner's green legs are reported apart from this host's."""
+
+    def test_one_row_per_runner_local_first(self, tmp_path):
+        from verify_budget_census import (
+            by_runner,
+            load_records,
+            select_full_suite_legs,
+            summarise_legs,
+        )
+
+        _write_by_runner_root(tmp_path)
+        legs = select_full_suite_legs(
+            load_records([tmp_path]), expected=FULL_SUITE, prefix='orchestrator', role='task',
+        ).legs
+
+        rows = by_runner(legs)
+
+        assert [row['runner'] for row in rows] == [None, 'laptop']
+        local, laptop = rows
+        assert (local['durations']['n'], local['durations']['max']) == (1, 1000.0)
+        assert (laptop['durations']['n'], laptop['durations']['max']) == (2, 2500.0)
+        assert (laptop['timed_out'], laptop['failed']) == (0, 0)
+        assert sum(row['durations']['n'] for row in rows) == summarise_legs(legs)['durations']['n']
+
+    def test_build_report_carries_the_rows(self, tmp_path):
+        from datetime import UTC, datetime
+
+        from verify_budget_census import (
+            build_report,
+            by_runner,
+            load_records,
+            select_full_suite_legs,
+        )
+
+        _write_by_runner_root(tmp_path)
+        window = (datetime(2026, 9, 1, tzinfo=UTC), datetime(2026, 9, 14, 12, 0, tzinfo=UTC))
+
+        report = build_report([tmp_path], module='orchestrator', window=window, role='task')
+
+        legs = select_full_suite_legs(
+            load_records([tmp_path]), expected=FULL_SUITE, prefix='orchestrator', role='task',
+        ).legs
+        assert report['by_runner'] == by_runner(legs)
+
+    def test_the_text_report_has_a_by_runner_section(self, tmp_path, capsys):
+        from verify_budget_census_fixture import run_main
+
+        _write_by_runner_root(tmp_path)
+
+        code, out, _err = run_main(capsys, '--root', str(tmp_path))
+
+        assert code == 0
+        section = out.split('BY RUNNER', 1)[1].splitlines()
+        rows = [line.split()[0] for line in section[1:] if line.startswith('  ') and 'n=' in line]
+        assert rows == ['local', 'laptop']
