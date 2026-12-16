@@ -1025,15 +1025,19 @@ soft-cancels every in-flight task, so an abandoned claim is the common case, not
 > - **On start each held cell of a gone run is re-opened in place**
 >   (`run_store.py::RunStore.reopen_shadow_cell`, the lifecycle's one backward edge, a CAS
 >   back to `sampled`). The fresh attempt runs from scratch, from the same `base_sha` and the
->   plan frozen at open (table `shadow_cell_plans`, written in the insert's transaction), in
->   a new worktree, with the old worktree released first. The row keeps `opened_at` and
+>   task record and plan frozen at open, in table `shadow_cell_inputs`
+>   (`run_store.py::RunStore.shadow_cell_inputs`), written in the insert's transaction, in a
+>   new worktree, with the old worktree released first. A re-run reads no live task record:
+>   production's planning architect may have corrected or retitled it since the cell opened,
+>   and a re-run handed that text would no longer be paired with production's run. The row keeps `opened_at` and
 >   `settle_deadline`, so a landing made while the cell was interrupted settles it at once.
 >   The re-open skips the per-task gates (sampling, already-open, base) and respects
 >   `shadow_eval` `enabled`/shapes, the pause, isolation, the daily budget and the host
 >   (`shadow_open_policy.py::decide_reopen`).
 > - **Some cells end `failed` with reason `lost_to_restarts`:** one interrupted by three
 >   restarts, a steward cell (its comparison context does not survive the process), one whose
->   re-run is refused, and one that lacks its candidate, plan or task record. Its
+>   re-run is refused, and one whose candidate no longer resolves, or whose task record or
+>   required plan was not kept at open. Its
 >   `shadow_cell_ended` event names why. The rules and their order have one home:
 >   `orchestrator/src/orchestrator/shadow_restart_policy.py`. The reasons
 >   `orphaned_by_restart` and `cancelled_at_shutdown` are retired; nothing writes them.
