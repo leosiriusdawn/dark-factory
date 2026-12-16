@@ -259,7 +259,7 @@ All satisfied at authoring time:
 | 3989 | (R3 decision) | **cancelled** — superseded by D4 | — | — |
 | 3990 | (recon transcript question) | **to cancel at decompose** — answered: Landlock (§2, D7); resolution recorded in-task before the flip | — | — |
 | 3991 | 6 — false-belief + kill-switch remediation | pending | 3983 | all §9 sites corrected; kill-switches decided + documented in OPERATIONS.md; **amended at decompose to add §9 item 9** (escalation-watcher SKILL.md's inverse-differential incident note) |
-| 3992 | 8 — damage audit (scope sign-off first) | pending | 3986 | scoping proposal → human sign-off → audit of ~30 recent breaches first |
+| 3992 | 8 — damage audit (scope sign-off first) | **scoped** — Deliverable 1 is `docs/resume-charter-breach-audit-2026-12/scoping-proposal.md`, with the frozen roster `population.json` from `scripts/audit_resume_charter_breaches.py`. Deliverable 2 continues as 14162 (human sign-off) → 14164 (the audit). | 3986 | scoping proposal → human sign-off → audit. *(The "~30 recent breaches" were measured on 2026-08-10; the proposal's window is the 14 days ending at Fix A: 14 breached rotations, 46 unchartered post-resume calls.)* |
 | 3993 | (defence-in-depth) deny `Skill` to watcher-auto | pending | — | `Skill` in `_WATCHER_DISALLOWED_TOOLS` + test |
 | 3994 | (defence-in-depth) lease ownership checks | pending | — | `lease-release`/`heartbeat` enforce holder-only mutation via `--slug`; contention message legible. *(Task 4248 later moved the slug into the CLI — `--slug` is now derived, not required; the ownership check is unchanged.)* |
 
