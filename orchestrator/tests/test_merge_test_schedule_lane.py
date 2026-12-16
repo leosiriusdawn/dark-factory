@@ -181,6 +181,7 @@ async def _land_one_locally(scene: LaneScene, name: str) -> None:
 
 async def test_one_request_is_planned_covered_and_one_move(tmp_path: Path) -> None:
     scene = await _open_scene(tmp_path)
+    seeded = scene.head()
 
     await _land_one_locally(scene, 'T1')
 
@@ -190,11 +191,13 @@ async def test_one_request_is_planned_covered_and_one_move(tmp_path: Path) -> No
     assert await read_would_leaks(scene.store) == ()
     landed = scene.head()
     assert scene.coverage() == dict.fromkeys(TEST_FILES, landed)
-    assert scene.moves() == [(landed, 1, block['run_key'])]
+    # The store's first move records main's head before it as an advance the lane did not make, with no key.
+    assert scene.moves() == [(seeded, 1, None), (landed, 1, block['run_key'])]
 
 
 async def test_chain_landing_is_one_move_scenario_44_lane(tmp_path: Path) -> None:
     scene = await _open_scene(tmp_path)
+    seeded = scene.head()
     reqs = {name: await scene.request(name) for name in ('H', 'S', 'F1', 'F2')}
     head_host, s_host = _Host('head-host'), _Host('s-host')
     queue: asyncio.Queue[Any] = asyncio.Queue()
@@ -220,6 +223,7 @@ async def test_chain_landing_is_one_move_scenario_44_lane(tmp_path: Path) -> Non
     h_block, s_block = scene.row_of('H')['data']['schedule'], scene.row_of('S')['data']['schedule']
     assert s_block['new_members'] == 4
     assert scene.moves() == [
+        (seeded, 1, None),
         (head_host.runner.calls[0], 1, h_block['run_key']),
         (scene.head(), 3, s_block['run_key']),
     ]

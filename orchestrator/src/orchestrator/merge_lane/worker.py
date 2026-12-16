@@ -38,7 +38,7 @@ from collections.abc import (
     MutableSet,
     Sequence,
 )
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
@@ -333,6 +333,7 @@ from orchestrator.merge_lane.vouching_verdict import (
     resting_verdict,
 )
 from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.merge_test_schedule import record as schedule_record
 from orchestrator.merge_verify_facts import (
     ChainDepthReason,
 )
@@ -14505,8 +14506,11 @@ class SpeculativeMergeWorker:
         verdict: VouchingVerdict | None,
         *,
         tip_coverage: TypecheckCoverage | None = None,
-    ) -> None:
+    ) -> tuple[str, int]:
         """Land ``entry.chain.links`` on main, in order, by CAS (task 3186, PRD δ).
+
+        Returns the last sha the walk put on main (*head_sha* when it landed no
+        link) and how many links it landed.
         Each link lands on *verdict*, the green tip's or, for an adopted entry,
         the adopting verify's, and names it (tasks 7810, 10995).
 
@@ -14574,7 +14578,7 @@ class SpeculativeMergeWorker:
         """
         chain = entry.chain
         if chain is None or not chain.links:
-            return
+            return head_sha, 0
 
         expected_main = head_sha
         landed = 0
@@ -14803,6 +14807,7 @@ class SpeculativeMergeWorker:
         self._end_chain_reservation(
             entry.item.request.request_id, all_landed=landed == len(chain.links),
         )
+        return expected_main, landed
 
     def _clear_unlanded_links(self, chain: ChainResult, landed: int) -> None:
         """A green batch's links the walk did not land are cleared at the tips it
@@ -15565,6 +15570,7 @@ class SpeculativeMergeWorker:
                     own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
                     chain_vouch=chain_links_vouch(vr, entry.vouch),
                     typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
+                    schedule_dispatch=vr.schedule_dispatch if vr is not None else None,
                 ))
             return advanced
 
@@ -15836,9 +15842,18 @@ class SpeculativeMergeWorker:
         # `entry.chain` is read HERE for the first time — γ wrote
         # the field (in `VerifyDispatcher.dispatch`) and left it write-only
         # precisely for this consumer (`types.py::InflightEntry`).
-        await self._land_chain_prefix(
+        last_landed, links_landed = await self._land_chain_prefix(
             entry, advanced_sha or merge_commit, candidate.chain_vouch,
             tip_coverage=candidate.typecheck_coverage,
+        )
+        # One verdict's landing is one move of main, however many links it carried (task 12427).
+        await schedule_record.record_landing(
+            req.config,
+            schedule_record.ScheduleLanding(
+                candidate.schedule_dispatch, tip_commit=last_landed, moved_from=item.base_sha,
+                members=1 + links_landed, task_id=req.task_id,
+            ),
+            event_store=self._event_store, escalation_queue=self._escalation_queue, now=datetime.now(UTC),
         )
 
     async def _land_rebased_or_park_gate(

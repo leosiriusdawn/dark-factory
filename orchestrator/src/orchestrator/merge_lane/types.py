@@ -61,6 +61,7 @@ from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.lane_assignment import LaneAssignment
+    from orchestrator.merge_test_schedule.record import ScheduledDispatch
     from orchestrator.verify_runner import HostLease
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -2019,6 +2020,9 @@ class LandingCandidate:
     adopted the entry (task 10995); ``None`` when there is no chain.
     ``typecheck_coverage`` is the passed type gate this landing may rest on,
     which decides its post-landing type-check (task 10998).
+    ``schedule_dispatch`` is the rotating merge test schedule's plan of the
+    verdict this landing rests on, which records the landing as one move of
+    main (task 12427); ``None`` in mode off and when no verdict carried one.
     """
 
     item: RealMergeItem
@@ -2031,6 +2035,7 @@ class LandingCandidate:
     own_verify_passed: bool = False
     chain_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
+    schedule_dispatch: ScheduledDispatch | None = None
 
     @property
     def built_commit(self) -> str | None:
@@ -2749,6 +2754,9 @@ class InflightVerifyResult:
     typecheck_coverage: the passed verify's type gate, on the commit it
                   verified (the tip on a chain), when its runner reported the
                   tree; ``None`` otherwise (task 10998).
+    schedule_dispatch: the rotating merge test schedule's plan of the delivered
+                  verdict, which its landing records as one move (task 12427);
+                  ``None`` in mode off or when no verdict was delivered.
     """
 
     outcome: MergeOutcome | None
@@ -2761,6 +2769,7 @@ class InflightVerifyResult:
     identity: GateIdentityPair | None = None
     tip_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
+    schedule_dispatch: ScheduledDispatch | None = None
 
     def __post_init__(self) -> None:
         """Enforce status is restricted to the 3 verify-result sentinels (task
