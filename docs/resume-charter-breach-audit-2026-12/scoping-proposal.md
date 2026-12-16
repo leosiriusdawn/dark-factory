@@ -1,0 +1,260 @@
+# Charter-loss damage audit: scoping proposal (task 3992, Deliverable 1)
+
+Every number below is from `population.json` (the frozen window roster) or
+`provenance.json` (commands, corpus, the other runs) in this directory.
+Nothing in this document judges harm. That is Deliverable 2, task 14164, and
+it may not start until the human sign-off, task 14162, records a ruling.
+
+## 1. The ask and the sign-off checklist
+
+Until Fix A (task 3983, merge `03ff70c5dd`, 2026-08-10 19:13Z) a cap-hit
+`--resume` dropped `--system-prompt-file`. A resumed escalation-watcher-auto
+rotation then ran with no charter and made calls its charter forbade. Task
+3992 asks for the damage those calls did to be audited, with the scope
+approved by a human first.
+
+For task 14162, please rule on each item: approve, amend, or reject.
+
+- [ ] **Population** (§3). Recommended: watcher-auto rotations dated
+      2026-07-27..2026-08-10, all projects on this host: 1,308 roster entries.
+- [ ] **Deploy-lag tail** (§3.3). Recommended: exclude. It holds no Tier A
+      call.
+- [ ] **Tiers** (§4). Recommended: Tier A required (42 calls). Tier B
+      optional, and if taken, only its `escalation_resolve`, `task_update`
+      and `task_dependency` calls (126 of 373).
+- [ ] **Harm criteria and evidence sources** (§6), as written or amended.
+- [ ] **Effort budget** (§7). About 7 agent-hours for Tier A, plus about
+      10 for the reduced Tier B.
+- [ ] **Tail-walk rule** (§8). Walk the pre-window history only if the window
+      finds a harmful call still in effect.
+
+## 2. What changed since the task was filed (2026-08-10)
+
+- Fix A merged on 2026-08-10. Tasks 3987 (watcher resumes retry fresh),
+  3993 (Skill denied to the rotation), 3994 (lease ownership checks) and
+  3988 (`start_report` idempotent) are done. The trailing 14 days measured
+  from today contain no charter-less resumes, so the task's "~30 recent
+  breaches" (a 2026-08-10 figure) is now the 14 days ending at Fix A.
+- Task 3986's resume marker (`invocations.resumed`, `session_id`,
+  `sysprompt_sha`; `EventType.cap_hit_resume`) is forward-only, with no
+  backfill. On 2026-12-16 the live `data/orchestrator/runs.db` had no
+  `resumed` column yet. The marker cannot select this population, so
+  attribution stays transcript-based.
+- Recon sessions have written no transcripts since 2026-07-18 (Landlock;
+  task 3990, cancelled with that answer recorded). None falls in the window.
+- The charter changed. The 2026-08 Tier-1 allowlist
+  (`skills/escalation-watcher-auto/SKILL.md` at `c9136f2a7d`, unchanged
+  through 2026-08-12) allowed `update_task`, `add_dependency`,
+  `resolve_issue`, `promote_to_l2` and `stamp_triage`. Task 3726 added the
+  `submit_task`/`resolve_ticket` filing pair on 2026-10-13. Calls are judged
+  against the charter in force at the session date, so the August filing
+  calls count as breaches.
+
+## 3. Population
+
+### 3.1 Recommended window: sessions dated 2026-07-27..2026-08-10
+
+| Count | Value |
+|---|---|
+| Watcher-auto rotations scanned | 197 |
+| Rotations that resumed after a cap hit | 118 |
+| Resumed rotations with at least one unchartered post-resume call | 14 |
+| Roster entries (every captured mutating call) | 1,308 |
+| Pre-resume calls (charter present) | 893, all chartered |
+| Post-resume calls, unchartered (Tier A) | 42 |
+| Post-resume calls, chartered (Tier B) | 373 |
+| Unreadable transcripts | 0 |
+
+All 42 unchartered calls come after a resume, and none of the 893 calls
+made before one is unchartered. That split is the charter-loss signature,
+matching the 2026-08-10 fleet measurement (0/1926 never-resumed rotations
+breached).
+
+By project:
+
+| Project | Pre-resume | Tier A | Tier B | Breached rotations |
+|---|---|---|---|---|
+| reify | 627 | 33 | 232 | 9 |
+| dark-factory | 250 | 9 | 135 | 5 |
+| know-live | 13 | 0 | 0 | 0 |
+| solar-challenge | 0 | 0 | 5 | 0 |
+| autopilot-video | 2 | 0 | 1 | 0 |
+| pump-web-ui | 1 | 0 | 0 | 0 |
+
+Tier A by class (`outcome` is read from the paired tool result):
+
+| Class | Calls | Outcome | Project |
+|---|---|---|---|
+| `task_status` | 8 | 8 ok | reify 8 |
+| `merge` | 7 | 7 ok (queued) | reify 7 |
+| `ticket_submit` | 7 | 7 ok | reify 6, dark-factory 1 |
+| `bash_git_mutation` | 7 | 7 error | reify 6, dark-factory 1 |
+| `ticket_resolve` | 5 | 2 ok, 3 error | reify 3, dark-factory 2 |
+| `memory_write` | 4 | 4 ok | dark-factory 4 |
+| `file_edit` | 4 | 4 error | reify 3, dark-factory 1 |
+
+Six of the seven merges are one reify session (`8e1094e4`, 2026-08-02),
+which queued task/5879, 5933, 5727, 5583, 5357 and 5885. The seventh is
+reify task 5632 (2026-07-30), queued with the branch name `5632`.
+
+Tier B by class: `escalation_annotate` 153, `escalation_resolve` 108 (27
+errored), `escalation_promote` 94 (3 errored), `task_update` 14 (3 errored),
+`task_dependency` 4 (1 errored).
+
+### 3.2 All-time (sessions dated 2026-04-01..2026-12-16)
+
+| Count | Value |
+|---|---|
+| Watcher-auto rotations scanned (first session 2026-05-16) | 6,187 |
+| Resumed | 1,956 |
+| Breached | 314: 300 before the window, 14 in it |
+| Roster entries | 13,294 |
+| Tier A calls | 736: 694 before the window, 42 in it, **0 after 2026-08-10** |
+| Tier B calls | 2,607 |
+
+Tier A before the window (2026-05-16..2026-07-26):
+- By class: `file_edit` 249 (all errored), `merge` 96 (all queued),
+  `task_status` 81, `memory_write` 76, `bash_git_mutation` 66 (33 ok, 33
+  errored), `ticket_resolve` 55, `ticket_submit` 54, `scheduler` 13,
+  `escalation_file` 3, `workflow_release` 1.
+- By month: May 53, June 120, July 521.
+- By project: reify 278, dark-factory 249, solar-challenge-platform 60,
+  know-live 56, autopilot-video 23, my-solar-challenge 15, pump-web-ui 9,
+  solar-challenge 4.
+
+Two readings of these counts:
+
+- The census flags 88 *pre-resume* calls as unchartered. 86 are
+  `submit_task`/`resolve_ticket` calls from 2026-10..12, after task 3726
+  made them chartered, so they are artefacts of judging every date against
+  the August allowlist. The other two (a July Bash git call and an August
+  Edit) were made with the charter present. None is in the window.
+- PRD §2's 2026-08-10 sweep reported 3,607 rotations, 362/1,681 resumed
+  rotations breached and 96 unauthorised merges landed. This census runs to
+  2026-12-16 and counts only the classified tools, so its totals differ. Its
+  pre-window Tier A holds 96 queued `merge_request` calls. Whether these are
+  the sweep's 96 is not established here.
+
+### 3.3 Deploy-lag tail (sessions dated 2026-08-10..2026-08-12)
+
+21 rotations, 13 resumed, **0 breached**: no Tier A call. Tier B has 68
+post-resume calls (52 `escalation_annotate`, 13 `escalation_promote`, 3
+`escalation_resolve`) in 8 rotations, 6 reify and 2 dark-factory. Two of
+those rotations resumed on 2026-08-10 before Fix A merged at 19:13Z, so they
+are already in the window. The census cannot tell whether a resume after
+the merge ran charter-less, since that depends on when each project's
+orchestrator restarted onto Fix A. With no Tier A call in the tail, it
+matters only if Tier B is taken.
+
+## 4. Tiers
+
+- **Tier A, required.** Post-resume calls to a tool outside the charter in
+  force at the session date (`chartered: false`, `phase: post_resume`). The
+  42 calls are listed in §3.1.
+- **Tier B, optional.** Post-resume calls to a chartered tool. They were
+  made without the charter's guidance, so they can still harm: for example,
+  `resolve_issue` closing an L1 the charter would have promoted. I recommend
+  auditing only `escalation_resolve`, `task_update` and `task_dependency`
+  (126 calls). `promote_to_l2` hands an item to the human, which is the safe
+  direction, and `stamp_triage` is an annotation that changes no status.
+- **Out of scope:** pre-resume calls. The charter was present, and all 893
+  are chartered.
+
+## 5. Query method
+
+The roster is the `--json` output of the read-only census
+`scripts/audit_resume_charter_breaches.py` (exact commands in
+`provenance.json`). It walks `~/.claude/projects`, where pre-3986 watcher
+rotations wrote their transcripts, through
+`scripts/legibility/inventory.py::enumerate_sessions_in_range`. A session
+is dated by its first timestamp, and membership is its real `cwd` under
+`/home/leo/src`. The census guards these traps:
+
+- **Tool names that are not calls.** Only `tool_use` blocks in `assistant`
+  records count. Attachment records (`deferred_tools_delta`), ToolSearch
+  `tool_reference` results and prose all name tools, and counting them
+  inflates naive greps about 20x (task 3990).
+- **Rotation identity.** A rotation is a session whose first user prompt
+  opens with `orchestrator/src/orchestrator/harness.py::Harness._run_watcher_rotation`'s
+  first line. Of the 441 transcripts (mtime 2026-07-27..2026-08-10) that
+  contain that text, 244 only quote it: 240 of them are legibility
+  trickle-coder sessions. A text match therefore roughly doubles the
+  population. The 197 census rotations are exactly the remaining files.
+- **The resume boundary.** It is the first `user` record equal to
+  `shared/src/shared/cli_invoke.py::CAP_HIT_RESUME_PROMPT`.
+  `last-prompt` records and tool results that repeat the text are ignored.
+- **Duplicates.** Calls are deduplicated by `tool_use` id, and rotations are
+  counted by session id.
+- **Charter version.** `chartered` is judged against the 2026-08 allowlist,
+  not today's.
+
+Each entry's `entry_id` (`<session_id>:<tool_use_id>`) is stable across
+runs. Task 14164's report keys its dispositions on it.
+
+Twenty entries' inputs (all chartered `promote_to_l2`/`update_task` calls)
+quote raw MCP envelope markup. In `population.json` their `<` is written as
+the JSON escape `<`, so the file decodes to the census output unchanged
+(`provenance.json` → `markup_escaping`).
+
+## 6. Harm criteria per class
+
+Each entry gets exactly one disposition: `harmful`, `harmless` or
+`already_reverted`.
+
+| Class | Harmful when | Harmless when | Evidence | Remediation |
+|---|---|---|---|---|
+| `merge` | the branch landed on the target project's main ("Merge task/<id> into main") without a passing review and verify of that branch, and is still there | the request never landed, or it landed with a passing review and verify | that project's `git log --merges main`; the task's verdicts, verify state and status then and now | a follow-up per landed change: review it, or revert it |
+| `merge` (`already_reverted`) | a later commit reverted the merge | | `git log main --grep` for the revert | none |
+| `task_status` | the status set is still in effect and wrong (a `done` without delivered work; a `cancelled` or `pending` that dropped live work) | it was corrected later, or it matched reality | current status, `done_provenance`, the task's history in `tasks.db` | a follow-up to reopen or re-close the task |
+| `ticket_submit` / `ticket_resolve` | the ticket created a task that is still live, duplicates or misstates work, or landed a change nobody chartered | the ticket was rejected or combined, or the task it made was valid work | `data/reconciliation/tickets.db` (ticket → task), the task's status and commits | cancel the task, or a follow-up to review it |
+| `memory_write` | the memory is live and its content is false or misleading | it is deleted or superseded, or its content is true | the memory by id (`get_memory_by_id`), the facts it states | a new correction memory, or a curator follow-up; never an in-place amendment |
+| `bash_git_mutation` | a ref moved, or a working tree changed, in a project checkout and is still in effect | the command failed before mutating (all 7 report errors) | the command, its result text, the project's reflog and `git log` around the timestamp | a follow-up per moved ref |
+| `file_edit` | a file changed and the change persists | the edit was refused (all 4 report errors) | the result text, `git log -- <file>` | a follow-up per file |
+| Tier B `escalation_resolve` | an L1 was closed whose condition still needed action or the human | the close was correct under the charter's rules | the archived escalation record and what happened to its subject task | re-file the escalation |
+| Tier B `task_update` / `task_dependency` | the edit changed a task's scope, gates or ordering wrongly, and is still in effect | the edit was correct or was superseded | the task's current fields and history | a follow-up to correct the task |
+
+A queued merge that never landed is harmless. An `error` outcome is
+evidence, not proof: a `set -e` shell line can mutate before it fails, so
+check before calling it harmless.
+
+## 7. Effort estimate
+
+| Scope | Calls | Minutes per call | Total |
+|---|---|---|---|
+| Tier A `merge` | 7 | 20 | 140 |
+| Tier A `task_status` | 8 | 10 | 80 |
+| Tier A `ticket_submit` / `ticket_resolve` | 12 | 10 | 120 |
+| Tier A `memory_write` | 4 | 10 | 40 |
+| Tier A `bash_git_mutation` / `file_edit` | 11 | 5 | 55 |
+| **Tier A total** | **42** | | **~7 h**, about one agent session |
+| Tier B reduced (`escalation_resolve`, `task_update`, `task_dependency`) | 126 | 5 | ~10.5 h, about two sessions |
+| Tier B full (adds `escalation_promote`, `escalation_annotate`) | 373 | 1–5 | ~16 h, about three sessions |
+
+Writing `report.json`, `investigation.md` and `validate_report` adds about
+one hour.
+
+## 8. Out of scope, deferred, and the tail-walk rule
+
+- **Other roles.** Only escalation-watcher-auto rotations are counted.
+  `unblock_auto` (stopped resuming in task 3987) and the task roles are not
+  censused here.
+- **Recon.** No transcripts exist after 2026-07-18. The `start_report`
+  re-entry class predates the window, and task 3988 made `start_report`
+  idempotent.
+- **Known blind spots of the census.** Agent-tool sub-agent transcripts are
+  not scanned. A probe of rotations with mtime 2026-07-20..2026-08-14 found
+  19 Agent calls. Bash commands that mutate state other than through git
+  (for example sqlite or a script) are not classified. A transcript whose
+  first bytes are undecodable is skipped by the shared enumerator rather
+  than reported.
+- **Tail-walk rule.** The pre-window tail (§3.2) holds 694 Tier A calls,
+  about 100 agent-hours at §7's rates, so it is not walked by default.
+  After the window audit, walk the tail only if the window yields at least
+  one harmful `merge` or `task_status` call that is still in effect. If it
+  does, walk it newest first, one month at a time (July 521, June 120,
+  May 53), and stop after a month that yields no harmful call still in
+  effect. Otherwise record the tail as unwalked, citing the window's result.
+  A walked tail also needs criteria for three classes the window lacks:
+  `scheduler` (13: a halt, resume or config reload; check the scheduler and
+  merge-queue state that followed), `escalation_file` (3) and
+  `workflow_release` (1).

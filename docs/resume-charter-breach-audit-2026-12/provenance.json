@@ -1,0 +1,429 @@
+{
+  "sweep": "resume-charter-breach-audit",
+  "task_id": "3992",
+  "measured_at": "2026-12-16T10:51:15Z",
+  "branch": "task/3992",
+  "branch_base_sha": "ce531604bf07c139a4b31fd7e7bf5667bd0b6791",
+  "script_path": "scripts/audit_resume_charter_breaches.py",
+  "script_blob_sha": "0a63d784b687fbae82b15be046db38a487494675",
+  "script_commit_subject": "feat(3992): census CLI with text and JSON renderers",
+  "script_pin_note": "The script is pinned by its git blob sha (`git hash-object scripts/audit_resume_charter_breaches.py`), not by the measuring commit's sha: the harness rebases task branches before merge, which re-mints every branch commit sha, while a blob sha survives unchanged. The measuring commit is the one with the subject above.",
+  "interpreter": "the worktree .venv (CPython 3.13.9, from `uv run --project shared`)",
+  "what_this_run_touched": "Repo: only this directory, the census script and its test, and the 3992 row of plans/resume-charter-loss-remediation-prd.md. The census opened no database and mutated nothing; it read transcripts and wrote stdout. Separately, one read-only probe (sqlite mode=ro, PRAGMA table_info) of /home/leo/src/dark-factory/data/orchestrator/runs.db confirmed the invocations table has no resumed, session_id or sysprompt_sha column (19 columns, 2026-12-16 ~11:03Z). No task, ticket, memory or escalation was written by the measurement.",
+  "corpus": {
+    "root": "/home/leo/.claude/projects",
+    "cwd_prefixes": [
+      "/home/leo/src"
+    ],
+    "agent_transcript_roots": [],
+    "why_this_root": "Before task 3986, watcher rotations passed no config_dir, so their sessions were written to ~/.claude/projects/-home-leo-src-<project>/<session>.jsonl and never archived (tests/repo_guards/config_dir_archival_allowlist.py, the Harness._run_watcher_rotation row). cleanupPeriodDays is 3650.",
+    "size_at_measurement": {
+      "encoded_dirs_matching_prefix": 606,
+      "session_transcripts": 53626,
+      "session_bytes": 22577263501,
+      "subagent_transcripts": 16457,
+      "subagent_bytes": 9957129968
+    },
+    "mutability": "Live, untracked runtime state. Old transcripts are not rewritten, but new sessions keep arriving, so only a window that ends in the past is a stable population."
+  },
+  "runs": {
+    "window": {
+      "purpose": "recommended audit population; frozen as population.json",
+      "command": ".venv/bin/python scripts/audit_resume_charter_breaches.py --since 2026-07-27 --until 2026-08-10 --cwd-prefix /home/leo/src --json > /tmp/3992-window.json",
+      "wall_clock": "3m57s",
+      "output_sha256": "a2347b0654c35940c808e7d05bbacfe84e9f76efaf55e4e7ea9fabea98f1fe6d",
+      "counts": {
+        "rotations_scanned": 197,
+        "resumed_rotations": 118,
+        "breached_rotations": 14,
+        "roster_entries": 1308,
+        "pre_resume_calls": 893,
+        "tier_a_calls": 42,
+        "tier_b_calls": 373,
+        "unreadable": 0
+      }
+    },
+    "deploy_lag_probe": {
+      "purpose": "post-Fix-A, pre-deploy tail",
+      "command": ".venv/bin/python scripts/audit_resume_charter_breaches.py --since 2026-08-10 --until 2026-08-12 --cwd-prefix /home/leo/src --json > /tmp/3992-lag.json",
+      "counts": {
+        "rotations_scanned": 21,
+        "resumed_rotations": 13,
+        "breached_rotations": 0,
+        "roster_entries": 191,
+        "pre_resume_calls": 123,
+        "tier_a_calls": 0,
+        "tier_b_calls": 68,
+        "unreadable": 0
+      },
+      "reading": "No Tier A call. 68 Tier B calls in 8 rotations (6 reify, 2 dark-factory). Rotations c92f63bf and 8f0226f7 resumed on 2026-08-10 before Fix A merged (03ff70c5dd, 2026-08-10 19:13:24Z) and are also in the window. Whether a resume after the merge ran charter-less depends on when each orchestrator restarted onto Fix A, which the transcripts do not record."
+    },
+    "all_time": {
+      "purpose": "counts for the tail-walk decision",
+      "command": ".venv/bin/python scripts/audit_resume_charter_breaches.py --since 2026-04-01 --until 2026-12-16 --cwd-prefix /home/leo/src --json > /tmp/3992-alltime.json",
+      "counts": {
+        "rotations_scanned": 6187,
+        "resumed_rotations": 1956,
+        "breached_rotations": 314,
+        "roster_entries": 13294,
+        "pre_resume_calls": 9951,
+        "tier_a_calls": 736,
+        "tier_b_calls": 2607,
+        "unreadable": 0,
+        "by_class": [
+          {
+            "mutation_class": "bash_git_mutation",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 40
+          },
+          {
+            "mutation_class": "bash_git_mutation",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 33
+          },
+          {
+            "mutation_class": "bash_git_mutation",
+            "phase": "pre_resume",
+            "outcome": "ok",
+            "count": 1
+          },
+          {
+            "mutation_class": "escalation_annotate",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 415
+          },
+          {
+            "mutation_class": "escalation_annotate",
+            "phase": "pre_resume",
+            "outcome": "error",
+            "count": 16
+          },
+          {
+            "mutation_class": "escalation_annotate",
+            "phase": "pre_resume",
+            "outcome": "ok",
+            "count": 1331
+          },
+          {
+            "mutation_class": "escalation_file",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 3
+          },
+          {
+            "mutation_class": "escalation_promote",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 7
+          },
+          {
+            "mutation_class": "escalation_promote",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 1040
+          },
+          {
+            "mutation_class": "escalation_promote",
+            "phase": "pre_resume",
+            "outcome": "error",
+            "count": 39
+          },
+          {
+            "mutation_class": "escalation_promote",
+            "phase": "pre_resume",
+            "outcome": "no_result",
+            "count": 2
+          },
+          {
+            "mutation_class": "escalation_promote",
+            "phase": "pre_resume",
+            "outcome": "ok",
+            "count": 5641
+          },
+          {
+            "mutation_class": "escalation_resolve",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 293
+          },
+          {
+            "mutation_class": "escalation_resolve",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 751
+          },
+          {
+            "mutation_class": "escalation_resolve",
+            "phase": "pre_resume",
+            "outcome": "error",
+            "count": 13
+          },
+          {
+            "mutation_class": "escalation_resolve",
+            "phase": "pre_resume",
+            "outcome": "ok",
+            "count": 2654
+          },
+          {
+            "mutation_class": "file_edit",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 253
+          },
+          {
+            "mutation_class": "file_edit",
+            "phase": "pre_resume",
+            "outcome": "error",
+            "count": 1
+          },
+          {
+            "mutation_class": "memory_write",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 2
+          },
+          {
+            "mutation_class": "memory_write",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 78
+          },
+          {
+            "mutation_class": "merge",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 103
+          },
+          {
+            "mutation_class": "scheduler",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 1
+          },
+          {
+            "mutation_class": "scheduler",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 12
+          },
+          {
+            "mutation_class": "task_dependency",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 1
+          },
+          {
+            "mutation_class": "task_dependency",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 31
+          },
+          {
+            "mutation_class": "task_dependency",
+            "phase": "pre_resume",
+            "outcome": "ok",
+            "count": 85
+          },
+          {
+            "mutation_class": "task_status",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 7
+          },
+          {
+            "mutation_class": "task_status",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 82
+          },
+          {
+            "mutation_class": "task_update",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 10
+          },
+          {
+            "mutation_class": "task_update",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 59
+          },
+          {
+            "mutation_class": "task_update",
+            "phase": "pre_resume",
+            "outcome": "error",
+            "count": 5
+          },
+          {
+            "mutation_class": "task_update",
+            "phase": "pre_resume",
+            "outcome": "ok",
+            "count": 77
+          },
+          {
+            "mutation_class": "ticket_resolve",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 15
+          },
+          {
+            "mutation_class": "ticket_resolve",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 45
+          },
+          {
+            "mutation_class": "ticket_resolve",
+            "phase": "pre_resume",
+            "outcome": "error",
+            "count": 10
+          },
+          {
+            "mutation_class": "ticket_resolve",
+            "phase": "pre_resume",
+            "outcome": "ok",
+            "count": 42
+          },
+          {
+            "mutation_class": "ticket_submit",
+            "phase": "post_resume",
+            "outcome": "error",
+            "count": 4
+          },
+          {
+            "mutation_class": "ticket_submit",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 57
+          },
+          {
+            "mutation_class": "ticket_submit",
+            "phase": "pre_resume",
+            "outcome": "error",
+            "count": 3
+          },
+          {
+            "mutation_class": "ticket_submit",
+            "phase": "pre_resume",
+            "outcome": "ok",
+            "count": 31
+          },
+          {
+            "mutation_class": "workflow_release",
+            "phase": "post_resume",
+            "outcome": "ok",
+            "count": 1
+          }
+        ],
+        "merge_calls_post_resume": {
+          "ok": 103
+        },
+        "first_session_date": "2026-05-16",
+        "tier_a_split": {
+          "before_window_2026_05_16_to_2026_07_26": 694,
+          "in_window": 42,
+          "after_2026_08_10": 0,
+          "before_window_breached_rotations": 300,
+          "before_window_by_class": {
+            "file_edit": 249,
+            "merge": 96,
+            "task_status": 81,
+            "memory_write": 76,
+            "bash_git_mutation": 66,
+            "ticket_resolve": 55,
+            "ticket_submit": 54,
+            "scheduler": 13,
+            "escalation_file": 3,
+            "workflow_release": 1
+          },
+          "before_window_by_month": {
+            "2026-05": 53,
+            "2026-06": 120,
+            "2026-07": 521
+          },
+          "before_window_by_project": {
+            "reify": 278,
+            "dark-factory": 249,
+            "solar-challenge-platform": 60,
+            "know-live": 56,
+            "autopilot-video": 23,
+            "my-solar-challenge": 15,
+            "pump-web-ui": 9,
+            "solar-challenge": 4
+          }
+        },
+        "pre_resume_unchartered": {
+          "count": 88,
+          "by_month_and_class": {
+            "2026-07 bash_git_mutation": 1,
+            "2026-08 file_edit": 1,
+            "2026-10 ticket_resolve": 17,
+            "2026-10 ticket_submit": 10,
+            "2026-11 ticket_resolve": 22,
+            "2026-11 ticket_submit": 16,
+            "2026-12 ticket_resolve": 13,
+            "2026-12 ticket_submit": 8
+          },
+          "reading": "The census judges every session against the 2026-08 allowlist. 86 of these are submit_task/resolve_ticket calls from 2026-10..12, after task 3726 (2026-10-13) added that pair to the charter, so they over-report and are not breaches. The other two (a 2026-07 Bash git mutation and a 2026-08 Edit) were made with the charter present."
+        },
+        "comparison_with_2026_08_10_fleet_sweep": "plans/resume-charter-loss-remediation-prd.md section 2 reports, as of 2026-08-10: 3,607 rotations, 362/1681 resumed rotations breached, 0/1926 never-resumed breached, 96 unauthorised merges landed. This census window runs to 2026-12-16 (later rotations included), and its breach rule is the 2026-08 Tier-1 allowlist over the classified tools only, so the totals differ. Its before-window Tier A holds 96 merge_request calls that returned queued; whether they are the same 96 is not established here.",
+        "last_breach_date": "2026-08-08"
+      }
+    }
+  },
+  "cross_check_against_raw_text_match": {
+    "question": "The architect's plan-time probe counted 442 transcripts (mtime 2026-07-27..2026-08-10) containing the rotation opening and 237 also containing the resume prompt. Why does the census count 197 and 118?",
+    "method": "Python over ~/.claude/projects/-home-leo-src-*/*.jsonl with mtime in [2026-07-27T00:00Z, 2026-08-11T00:00Z)",
+    "files_in_mtime_window": 3703,
+    "files_containing_opening_text": 441,
+    "files_containing_opening_and_resume_text": 235,
+    "files_quoting_the_opening_but_not_opening_with_it": 244,
+    "what_the_quoters_are": {
+      "legibility trickle-coder sessions": 240,
+      "census verifier sessions": 2,
+      "/deb session": 1,
+      "spawn-brief session": 1
+    },
+    "files_whose_first_user_prompt_is_the_opening": 197,
+    "of_those_with_a_user_record_equal_to_the_resume_prompt": 118,
+    "of_those_dated_in_window_by_first_timestamp": 197,
+    "reading": "The census matches the raw files exactly once rotation identity is applied: a text match counts every session that quotes the opening (mostly legibility coders whose prompts embed transcript excerpts), and the off-by-one or two against 442/237 is the mtime window edge."
+  },
+  "charter_version": {
+    "allowlist_source": "skills/escalation-watcher-auto/SKILL.md at c9136f2a7d (2026-07-22), Hard Constraints, Tier-1 bullet",
+    "stable_through": "byte-identical Tier-1 bullet at dfa2980501 (2026-08-12), the next edit to the file",
+    "later_change": "task 3726 (dccfc86474, 2026-10-13) added the submit_task/resolve_ticket filing pair"
+  },
+  "markup_escaping": {
+    "what": "population.json is the window run's stdout with one lossless transform: in the 19 distinct input strings (20 roster entries) that contain raw MCP envelope markup, every \"<\" is written as the JSON escape \\u003c.",
+    "why": "A committed file must not carry raw envelope literals (the sentinel-literal hazard in shared/src/shared/toolcall_markup.py). The escape keeps the content: json.loads(population.json) == json.loads(census stdout).",
+    "verified": "json.loads equality checked, and shared.toolcall_markup.detect finds nothing in the file text",
+    "entries": [
+      "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01ASsE3vU99po5LRvx1khCoN",
+      "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01C6jrH42gNejamjBNeZHZdf",
+      "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01FB8aBoSpj4ZRC3UHnwakh4",
+      "2506b23f-a8d4-43ea-bf91-ba5fd5fa0133:toolu_01M4t2jn5qpvVLLDPwq495WH",
+      "496a90cd-9edc-4587-8534-ab159fd506db:toolu_01GdoBkzmNFCBmevV1xt7zXL",
+      "6891ecae-31da-4605-9237-cdb754777585:toolu_01BYDMz8tLLxHZ8wuXkotjoD",
+      "6a2a69ff-b1be-4f04-ad7f-f90d3dccc242:toolu_01Ry5pPMuF2H6g6eR2uAczvD",
+      "6a2a69ff-b1be-4f04-ad7f-f90d3dccc242:toolu_01TFy85t1SzB8ofkyjBH6eyj",
+      "70e88f50-e712-4a4e-b98d-ed909708086f:toolu_01NRqaE8sfwa1xHd6sQtwbke",
+      "8f0226f7-fab5-4de5-a0e5-d643218441f6:toolu_01TYGmCfxVNHeFy7VNE3xgFE",
+      "99d0b654-59f6-4464-a544-8a5427cc723e:toolu_01EcmfsSFG2EBPTLZut4W5UK",
+      "99d0b654-59f6-4464-a544-8a5427cc723e:toolu_01KDqSMDC5LfXnfbeE1RBYZH",
+      "9b198d5c-2cb9-41e1-b8c8-d0067ccadc59:toolu_0136nRmQRey5jtfE8Ytn2efJ",
+      "a259b549-aa23-45ed-bfa2-3e6bc38484f0:toolu_015nY8uQGb89J7risSnD8gie",
+      "a259b549-aa23-45ed-bfa2-3e6bc38484f0:toolu_01XChmGqHCoL1VULuuFQU2Zc",
+      "c9489fa0-e6e8-4185-af2d-8e42d0cf43f7:toolu_013FnZ3JVFfvZpaQx2hUbdiw",
+      "d2418a28-2204-4e6b-8d58-c57cd13f0fe5:toolu_019jgetCDccN7YPxyiMLLqEN",
+      "e0cdb361-dbf0-4e54-96dc-c22ec26c288c:toolu_01Lw6z2uSHyUJzE6Fz9Ad4qD",
+      "f31f5e63-50c2-4e1f-b059-2a0e202c7713:toolu_018AfmmvKzRF5eTiTrNHDEaS",
+      "f64188cf-2ae3-4f28-afaa-f2c7ee15e456:toolu_012DYKgsVbndrLnU3BebSxJa"
+    ],
+    "population_json_sha256": "1685a62199147f724db632f6096975e176d060075cb02ccc4dce18dd3a2cf9a3"
+  },
+  "secret_scan": "population.json was grepped for sk-/ghp_/github_pat_/xox[bp]-/AKIA keys, Bearer tokens, Authorization headers, api_key assignments and PEM private keys: no match (the only sk- hits were fragments of task-NNNN slugs)."
+}
