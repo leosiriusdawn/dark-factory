@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -257,16 +256,12 @@ class TestChainTipHosts:
         with pytest.raises(ValidationError):
             MergeDeepConfig(chain_tip_hosts=bad_value)
 
-    @pytest.mark.usefixtures("code_default_config")
-    def test_unknown_value_rejected_at_load(self):
-        """The nested dict shape a project YAML deserializes into fails at load,
-        not at the first dispatch (mirrors test_negative_cap_rejected_at_load).
-        """
-        # Typed Any: this is the untyped dict a project YAML deserializes
-        # into, so the static checker has no say over its values.
-        yaml_merge_deep: Any = {'chain_tip_hosts': 'remote'}
+    def test_unknown_value_rejected_at_load(self, tmp_path):
+        """A bad value in a project YAML fails at load_config, not at the first dispatch."""
+        project_cfg = tmp_path / 'orchestrator.yaml'
+        project_cfg.write_text(yaml.dump({'merge_deep': {'chain_tip_hosts': 'remote'}}))
         with pytest.raises(ValidationError):
-            OrchestratorConfig(merge_deep=yaml_merge_deep)
+            load_config(project_cfg)
 
     def test_project_yaml_loads_through_and_censuses_clean(self, tmp_path):
         project_cfg = tmp_path / 'orchestrator.yaml'
