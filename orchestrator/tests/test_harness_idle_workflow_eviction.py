@@ -442,3 +442,55 @@ class TestIdleWorkflowReaperService:
             assert rig.harness.is_workflow_active(TID)
         finally:
             await rig.retire()
+
+
+@virtual_clock_test
+async def test_an_operator_eviction_is_attributed_to_the_operator(rig: _Rig):
+    try:
+        with _no_terminal_write(rig):
+            await rig.launch(_ignores_soft_cancel)
+
+            result = await rig.harness.operator_evict_workflow(TID, target='pending', reason='unwedge fleet')
+
+            assert result['evicted'] is True
+            assert result['target'] == 'pending'
+            assert result['cleared_by'] == 'hard'
+            assert [(r.task_id, r.block_reason) for r in rig.reports] == [(TID, 'operator_eviction')]
+            [event] = rig.emitted(EventType.workflow_idle_evicted)
+            assert event.kwargs['data']['reason'] == 'unwedge fleet'
+            assert event.kwargs['data']['cause'] == 'operator_eviction'
+    finally:
+        await rig.retire()
+
+
+@virtual_clock_test
+async def test_an_operator_hold_cleared_by_the_soft_cancel_files_nothing(rig: _Rig):
+    try:
+        with _no_terminal_write(rig):
+            await rig.launch(_honours_soft_cancel(rig))
+
+            result = await rig.harness.operator_evict_workflow(TID, target='infra-hold', reason='park it')
+
+            assert result['evicted'] is True
+            assert result['cleared_by'] == 'soft'
+            assert rig.status_writes == ['infra-hold']
+            assert rig.queue.get_by_task(TID, status='pending') == []
+    finally:
+        await rig.retire()
+
+
+@pytest.mark.parametrize('target', ['done', 'cancelled', 'bogus'])
+@virtual_clock_test
+async def test_an_operator_target_outside_the_eviction_targets_is_refused(rig: _Rig, target: str):
+    try:
+        _, _, workflow = await rig.launch(_honours_soft_cancel(rig))
+
+        result = await rig.harness.operator_evict_workflow(TID, target=target, reason='finish it')
+
+        assert result['evicted'] is False
+        assert result['refusal'] == 'invalid_target'
+        assert rig.status_writes == []
+        assert workflow.cancel_event is not None and not workflow.cancel_event.is_set()
+        assert rig.harness.is_workflow_active(TID)
+    finally:
+        await rig.retire()
