@@ -13,6 +13,7 @@ revert leaves, carrying its metadata.  Edges compare as ``(task, kind, tip)``.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -322,6 +323,87 @@ class TestUnknownsInARow:
         assert report.counts_against_requeue_cap is False
         assert report.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN
         assert [r.lane for r in rig.scheduler.requeue_history('D')] == [RequeueLane.NON_COUNTING]
+
+    async def test_a_recut_whose_ruling_the_store_refuses_is_an_unknown_in_the_row(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A re-cut that cannot be issued requeues as unknown: uncounted, until the row is past the alert."""
+        rig, d_tip, _p_tip = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
+        rig.queued['P'] = _cancelled('P', 'p.py')
+        task = _interrupted('D', 'd.py', on=('P',))
+        rig.scheduler.config.early_start.requeue_streak_alert = 1
+        _the_store_refuses_rulings(rig)
+
+        reports = []
+        for _ in range(2):
+            assignment = await rig.claim(task)
+            assert assignment is not None and assignment.task_id == 'D'
+            run = await rig.run_slot(assignment)
+            assert run.agent.view is None
+            assert run.report is not None and run.report.outcome == WorkflowOutcome.REQUEUED
+            reports.append(run.report)
+            rig.past_the_requeue_cooldown()
+
+        first, second = reports
+        assert first.counts_against_requeue_cap is False
+        assert first.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN
+        assert first.block_detail is not None
+        assert first.block_detail.startswith('issuing the re-cut for dependency P failed: '), first.block_detail
+        assert any(w.task_id == 'D' and w.status == 'pending' for w in rig.status_writes)
+        assert second.counts_against_requeue_cap is True
+        assert second.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS
+        assert [r.lane for r in rig.scheduler.requeue_history('D')] == [RequeueLane.NON_COUNTING, RequeueLane.GENUINE]
+        assert await rig.tip('D') == d_tip
+        assert _recut_writes(rig, 'D') == []
+
+    async def test_a_ruling_still_to_execute_ends_the_row(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A start carrying a ruling is not asked: it gets past the question, so the next unknown is the first in a row.
+
+        The ruling is malformed, so the gate refuses it and moves nothing: D
+        is still built on P, and the next start asks again.
+        """
+        rig, _d_tip, _p_tip = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
+        rig.queued['P'] = _cancelled('P', 'p.py')
+        task = _interrupted('D', 'd.py', on=('P',))
+        rig.scheduler.config.early_start.requeue_streak_alert = 1
+
+        with pytest.MonkeyPatch.context() as faults:
+            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+            assignment = await rig.claim(task)
+            assert assignment is not None and assignment.task_id == 'D'
+            report = (await rig.run_slot(assignment)).report
+            assert report is not None and report.counts_against_requeue_cap is False
+            rig.past_the_requeue_cooldown()
+
+            ruled = _interrupted('D', 'd.py', on=('P',), **{RECUT_RULING_KEY: {'ruling_id': 'operator-1'}})
+            assignment = await rig.claim(ruled)
+            assert assignment is not None and assignment.task_id == 'D'
+            report = (await rig.run_slot(assignment)).report
+            assert report is not None and report.outcome == WorkflowOutcome.BLOCKED
+            assert report.block_reason == 'recut_ruling_refused'
+            rig.past_the_requeue_cooldown()
+
+            assignment = await rig.claim(task)
+            assert assignment is not None and assignment.task_id == 'D'
+            report = (await rig.run_slot(assignment)).report
+
+        assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
+        assert report.counts_against_requeue_cap is False
+        assert report.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN
+
+
+def _the_store_refuses_rulings(rig: LaunchRig) -> None:
+    """The task store reports failure for a metadata patch that issues a re-cut ruling, and stores every other."""
+    update_task = rig.scheduler.update_task
+
+    async def refusing(task_id: str, metadata: str | dict, **kwargs: Any) -> bool:
+        if isinstance(metadata, dict) and RECUT_RULING_KEY in metadata:
+            return False
+        return await update_task(task_id, metadata, **kwargs)
+
+    rig.monkeypatch.setattr(rig.scheduler, 'update_task', refusing)
 
 
 class TestARulingStillToExecute:
