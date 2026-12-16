@@ -74,7 +74,6 @@ async def _watch(
     config_dir = tmp_path / 'cfg'
     _write_transcript(config_dir, records)
     child = proc if proc is not None else make_watchdog_proc()
-    watch_kwargs = {} if required_mcp_servers is None else {'required_mcp_servers': required_mcp_servers}
     with (
         patch('shared.cli_invoke.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
         patch('shared.cli_invoke.terminate_process_group', AsyncMock()),
@@ -88,7 +87,7 @@ async def _watch(
                 session_id=_SESSION_ID,
                 config_dir=config_dir,
                 startup_grace_secs=startup_grace_secs,
-                **watch_kwargs,
+                required_mcp_servers=required_mcp_servers if required_mcp_servers is not None else frozenset(),
             ),
         )
 
