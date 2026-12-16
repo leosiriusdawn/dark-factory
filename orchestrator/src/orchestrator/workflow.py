@@ -5005,23 +5005,23 @@ class TaskWorkflow:
                 raise WorkflowCancelled('soft')
 
             # Only a steward-resolved REQUEUED is one of max_merge_retries: a
-            # backstop REQUEUED involved no steward, and counting it blocked a
-            # settle on the last attempt as 'retries exhausted' (task 14115).
+            # backstop REQUEUED involved no steward.
             backstop = self._backstop_refusal is not None
             if backstop and backstop_taken:
                 # Its settle dropped the record, so a second refusal means the
-                # record was written again behind it: an anomaly for a human,
-                # not another retry. Exits the slot (MERGE_PHASE_RATIONALE in
-                # _merge_attempt), so never merge_phase=True.
-                # Kept short enough that the 200-char summary still carries
-                # the lane's reason prefix.
-                second = (
-                    'Merge lane refused the branch as built on unlanded work '
-                    'twice in one merge phase; only the first is settled in '
-                    "slot, so no resubmit. The lane's second refusal: "
-                    f'{self._backstop_refusal}'
+                # record was written again behind it: not another retry. The
+                # steward triages the block first; like the settle's own
+                # blocks it spawns no dry-run unblock, since a code fix cannot
+                # answer a ledger record. Exits the slot
+                # (MERGE_PHASE_RATIONALE in _merge_attempt), so never
+                # merge_phase=True.
+                return await self._mark_blocked(
+                    'Merge lane refused the branch as built on unlanded work a '
+                    'second time in one merge phase, after its settle; only '
+                    'the first refusal is settled in slot. The second refusal: '
+                    f'{self._backstop_refusal}',
+                    dry_run_spawn=DryRunSpawn.NEVER,
                 )
-                return await self._mark_blocked(second, detail=second)
             if backstop:
                 backstop_taken = True
             else:
@@ -19467,7 +19467,8 @@ class TaskWorkflow:
     ) -> WorkflowOutcome:
         """Mark task as blocked and optionally create an escalation entry.
 
-        *reason* is used as the escalation summary (truncated to 200 chars).
+        *reason* is used as the escalation summary (clipped to
+        triage_text.py::SUMMARY_CHARS by triage_text.py::clip_summary).
         *detail* is the full diagnostic context persisted in the escalation
         file; defaults to *reason* when not provided.
         *evidence* is the structured raw observations attached to every
