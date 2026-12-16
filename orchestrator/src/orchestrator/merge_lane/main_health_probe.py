@@ -157,6 +157,20 @@ def _classification_skipped(req: MergeRequest, verify: VerifyResult) -> bool:
     )
 
 
+#: Told whether bare main fails alike, once a probe has answered; a skipped or raising probe never calls it.
+ProbeAnswer = Callable[[bool], Awaitable[None]]
+
+
+async def _tell_probe_answer(on_answer: ProbeAnswer | None, req: MergeRequest, is_preexisting: bool) -> None:
+    """Hand *on_answer* the probe's answer; a raising hook is logged and changes nothing."""
+    if on_answer is None:
+        return
+    try:
+        await on_answer(is_preexisting)
+    except Exception:
+        logger.warning('Task %s: the main-health probe answer hook raised', req.task_id, exc_info=True)
+
+
 async def _bare_main_fails_alike(
     git_ops: GitOps,
     req: MergeRequest,
@@ -182,8 +196,12 @@ async def classify_main_health_red(
     event_store: EventStore | None = None,
     *,
     escalation_queue: Any = None,
+    on_answer: ProbeAnswer | None = None,
 ) -> MergeOutcome | None:
     """Probe whether *verify* is a pre-existing break already on bare main HEAD.
+
+    *on_answer* is told whether bare main fails alike once the probe answers; never when it is
+    skipped or raises (the merge test schedule settles its would-leaks on it).
 
     Returns a :class:`MergeOutcome` with reason starting with
     :data:`MAIN_HEALTH_RED_REASON_PREFIX` when the break is confirmed
@@ -210,6 +228,7 @@ async def classify_main_health_red(
         )
     except Exception:
         return None
+    await _tell_probe_answer(on_answer, req, is_preexisting)
     if not is_preexisting:
         return None
     outcome = _build_main_health_outcome(verify, probe_sha)
@@ -290,8 +309,11 @@ async def _run_deferred_main_health_probe(
     event_store: EventStore | None = None,
     auto_heal: AutoHeal | None = None,
     origin_is_local: bool = True,
+    on_answer: ProbeAnswer | None = None,
 ) -> None:
     """Off-critical-path main-health classification (task 2564).
+
+    *on_answer* is told the probe's answer as :func:`classify_main_health_red` tells it.
 
     LEASE-SAFETY & HOST-AFFINITY (task 2565): this probe is a leaseless,
     local-only detective classifier.  It verifies via the local
@@ -381,6 +403,7 @@ async def _run_deferred_main_health_probe(
             exc_info=True,
         )
         return
+    await _tell_probe_answer(on_answer, req, is_preexisting)
     if not is_preexisting or not await _main_is_still_at(git_ops, req, probe_sha):
         return
 
@@ -483,6 +506,7 @@ def spawn_main_health_probe(
     escalation_queue: Any = None,
     event_store: EventStore | None = None,
     origin_is_local: bool = True,
+    on_answer: ProbeAnswer | None = None,
 ) -> bool:
     """Fire-and-forget: spawn the deferred (off-critical-path) main-health
     classification for a post-merge-verify failure.
@@ -555,6 +579,7 @@ def spawn_main_health_probe(
                     escalation_queue=escalation_queue, event_store=event_store,
                     auto_heal=handles.auto_heal,
                     origin_is_local=origin_is_local,
+                    on_answer=on_answer,
                 ),
                 limit=lambda: req.config.deferred_main_probe_max_concurrent,
                 label=req.task_id,

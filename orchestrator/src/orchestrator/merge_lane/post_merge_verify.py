@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import logging
 import time
 from collections.abc import Callable, Collection
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -43,8 +45,16 @@ from orchestrator.merge_lane.verify_cross_check import CrossCheck, cross_check_r
 from orchestrator.merge_lane.verify_failure_outcome import (
     DryRunInvestigationHandles,
     RedVerifyContext,
+    infra_red,
     red_verify_outcome,
     verify_hit_enospc,
+)
+from orchestrator.merge_test_schedule.record import (
+    ScheduledDispatch,
+    ScheduleTree,
+    main_probe_answered,
+    plan_dispatch,
+    record_verdict_outcome,
 )
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution
@@ -70,6 +80,7 @@ from orchestrator.verify_runner import (
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
+    from orchestrator.merge_test_schedule.wire import WireSelection
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -204,6 +215,7 @@ async def run_post_merge_verify(
     dispatch_facts: MergeVerifyDispatchFacts | None = None,
     narrow_gate_base: str | None = None,
     decided_gate: DecidedGate | None = None,
+    schedule_tree: ScheduleTree | None = None,
 ) -> MergeOutcome | None:
     """Run post-merge verification for a single task.
 
@@ -340,6 +352,11 @@ async def run_post_merge_verify(
             ``merge_gate_resolution`` event naming its base and
             ``decided_by: reverify_gate``.  Exclusive with
             *narrow_gate_base* and *history_leg_command*.
+        schedule_tree: The tested tree this verify runs, for the rotating merge test
+            schedule (plans/rotating-merge-test-schedule-prd.md §6.3), which plans once per
+            call through ``merge_test_schedule/record.py::plan_dispatch``.  ``None`` plans
+            no tree: the schedule records the plan unavailable, and everything runs.
+            Mode off plans nothing at all.
     """
     # THE merge-request boundary resolution (flake-ledger PRD §8.2, task 3787
     # γ), resolved ONCE here so the local runner, the wire spec (and hence the
@@ -366,7 +383,7 @@ async def run_post_merge_verify(
         chain_build_ms=chain_build_ms, merge_base_sha=merge_base_sha,
         main_sha=main_sha, history_leg_command=history_leg_command,
         dispatch_facts=dispatch_facts, narrow_gate_base=narrow_gate_base,
-        decided_gate=decided_gate,
+        decided_gate=decided_gate, schedule_tree=schedule_tree,
     ).run()
 
 
@@ -407,7 +424,9 @@ class _PostMergeVerify:
     dispatch_facts: MergeVerifyDispatchFacts | None
     narrow_gate_base: str | None
     decided_gate: DecidedGate | None
+    schedule_tree: ScheduleTree | None = None
     gate_decision: NarrowGateDecision | None = None
+    schedule: ScheduledDispatch | None = None
 
     def __post_init__(self) -> None:
         if self.decided_gate is None:
@@ -474,6 +493,21 @@ class _PostMergeVerify:
         return dataclasses.replace(self, gate_decision=decision, runner=runner)
 
     async def _verify(self) -> MergeOutcome | None:
+        return await dataclasses.replace(self, schedule=await self._plan_schedule())._verify_planned()
+
+    async def _plan_schedule(self) -> ScheduledDispatch | None:
+        """The schedule's one plan for this call (S5): None in mode off, and for a narrow gate or a history leg."""
+        if _narrow(self.gate_decision) is not None or self.history_leg_command is not None:
+            return None
+        return await plan_dispatch(
+            self.req.config, self.effective_module_configs, self.schedule_tree, now=datetime.now(UTC),
+        )
+
+    @property
+    def _test_selection(self) -> WireSelection | None:
+        return None if self.schedule is None else self.schedule.wire
+
+    async def _verify_planned(self) -> MergeOutcome | None:
         task_files = await self._task_files()
         # Projected from the SAME effective set the LocalRunner receives
         # (INV-5), so the remote's reconstruction of it yields the identical
@@ -482,6 +516,9 @@ class _PostMergeVerify:
         # (test_merge_boundary_effective_module_configs.py::
         # TestMergeBoundaryLeavesTheZeroModuleTaskAlone).
         spec = build_merge_verify_spec(self.req.config, self.effective_module_configs, task_files)
+        if self.runner is not None and self._test_selection is not None:
+            # Only a remote reads the selection off the spec; the local runners get it by constructor.
+            spec = dataclasses.replace(spec, test_selection=self._test_selection)
         started = time.monotonic()
         attempts = await self._dispatch_attempts(self._pool(task_files), spec)
         duration_ms = int((time.monotonic() - started) * 1000)
@@ -496,6 +533,12 @@ class _PostMergeVerify:
         if remote is not None:
             verify = await cross_check_remote_green(
                 verify, self._cross_check(spec, task_files, remote),
+            )
+        if self.schedule is not None:
+            verify = dataclasses.replace(verify, schedule_dispatch=self.schedule)
+            await record_verdict_outcome(
+                self.schedule, verify, self.effective_module_configs, tip_commit=self.merge_sha,
+                infrastructure_red=infra_red(verify) is not None, now=datetime.now(UTC),
             )
         self._record_gate_resolution(verify, duration_ms=duration_ms)
         self._deliver_verdict(verify, dispatched=attempts[-1], started=started)
@@ -586,6 +629,7 @@ class _PostMergeVerify:
             narrow_gate=narrow_gate,
             chain_task_ids=None if members is None else members.task_ids,
             dispatch_reason=dispatch_reason,
+            test_selection=self._test_selection,
         )
 
     def _holds_merge_lane_lease(self) -> bool:
@@ -619,7 +663,7 @@ class _PostMergeVerify:
             first = await pool.dispatch(
                 self.merge_sha, spec, depth=self.depth, speculative=self.speculative,
                 chain_items=self.chain_items, chain_build_ms=self.chain_build_ms,
-                dispatch_facts=self.dispatch_facts,
+                dispatch_facts=self.dispatch_facts, schedule=self.schedule,
             )
             if not first.passed and verify_hit_enospc(first):
                 return [first, *await self._retry_after_enospc(pool, spec)]
@@ -635,6 +679,7 @@ class _PostMergeVerify:
             speculative=self.speculative, chain_items=self.chain_items,
             chain_build_ms=self.chain_build_ms,
             dispatch_facts=(self.dispatch_facts or MergeVerifyDispatchFacts()).as_retry(),
+            schedule=self.schedule,
         )
 
     async def _retry_after_enospc(
@@ -862,6 +907,9 @@ class _PostMergeVerify:
             merge_base_sha=self.merge_base_sha, main_sha=self.main_sha,
             origin_is_local=self.runner is None or getattr(self.runner, 'is_local', True),
             own_members=self.chain_items,
+            on_main_probe_answer=(
+                None if self.schedule is None else functools.partial(main_probe_answered, self.schedule)
+            ),
         )
 
     async def _pass_outcome(self, verify: VerifyResult) -> MergeOutcome | None:

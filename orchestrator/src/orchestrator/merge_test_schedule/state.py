@@ -309,9 +309,12 @@ def _read_history(git: ScheduleGit, tree: TestedTree, history_cap: int) -> _Hist
 
 
 def _read_store(
-    store: ScheduleStore, history: _History, enumeration: Sequence[str],
+    store: ScheduleStore, history: _History, enumeration: Sequence[str], plan_cursor: int | None,
 ) -> _StoreView | ScheduleUnavailable:
-    """The rows bearing on *history*'s tree: its test files' coverage and guard flags, and the moves on its listing."""
+    """The rows bearing on *history*'s tree: its test files' coverage and guard flags, and the moves on its listing.
+
+    Would-leaks are heated at *plan_cursor*, the cursor the plan is made at, or at the stored cursor when None.
+    """
     try:
         with _reading(store) as conn:
             if conn is None:
@@ -325,6 +328,8 @@ def _read_store(
                 return _unavailable(
                     ScheduleUnavailableReason.CURSOR_UNAVAILABLE, f'{store.path}: rotation_cursor holds {cursor!r}',
                 )
+            if plan_cursor is not None:
+                cursor = plan_cursor
             unheated = _unheated_since(conn, cursor)
     except sqlite3.Error as exc:
         return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc}')
@@ -513,6 +518,7 @@ def _read_snapshot_sync(
     full_breadth: bool,
     now: datetime,
     params: _StateParams,
+    plan_cursor: int | None,
 ) -> ScheduleSnapshot | ScheduleUnavailable:
     if not any(module.test_command for module in module_configs):
         return _unavailable(
@@ -523,7 +529,7 @@ def _read_snapshot_sync(
     if isinstance(history, ScheduleUnavailable):
         return history
     enumeration = enumerate_test_files(history.entries)
-    view = _read_store(store, history, enumeration)
+    view = _read_store(store, history, enumeration, plan_cursor)
     if isinstance(view, ScheduleUnavailable):
         return view
     line = _main_line(view.moves, history.listing)
@@ -575,16 +581,19 @@ async def read_snapshot(
     now: datetime,
     *,
     config: MergeTestScheduleConfig,
+    cursor: int | None = None,
 ) -> ScheduleSnapshot | ScheduleUnavailable:
     """Everything plan_selection needs about *tree*, from the store, git and the flake ledger's rows.
 
+    The snapshot is taken at *cursor*, the dispatch cursor the plan is made at, or at the stored cursor when
+    None; a would-leak heats by it, so a re-plan at a dispatch's cursor sees what the dispatch saw (S6).
     A naive *now* is a caller's bug, not a degraded read, so it raises ValueError before any read.
     """
     require_aware('read_snapshot now', now)
     return await asyncio.to_thread(
         _read_snapshot_sync,
         store, git, tuple(flake_rows), tree, in_flight_below, tuple(module_configs), must_run, full_breadth, now,
-        _state_params(config),
+        _state_params(config), cursor,
     )
 
 

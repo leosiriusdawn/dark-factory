@@ -304,6 +304,15 @@ def _failing_entries(
     ]
 
 
+def _schedules(configured: object) -> bool:
+    """Whether a configured mode asks for the schedule: a mode other than off.
+
+    Anything that is no ``Mode`` (a config double that never set the section) reads as off, so it creates no
+    store and changes no verify.
+    """
+    return isinstance(configured, Mode) and configured is not Mode.OFF
+
+
 def _store_of(config: OrchestratorConfig, busy_timeout_ms: int | None = None) -> ScheduleStore:
     path = schedule_db_path(Path(config.project_root))
     return ScheduleStore(path) if busy_timeout_ms is None else ScheduleStore(path, busy_timeout_ms=busy_timeout_ms)
@@ -350,7 +359,7 @@ async def _plan(
 ) -> ScheduledDispatch | None:
     schedule = config.merge_test_schedule
     configured = schedule.mode
-    if configured is Mode.OFF:
+    if not _schedules(configured):
         return None
     params = schedule.schedule_params()
     store = _store_of(config)
@@ -397,11 +406,10 @@ async def _planned(
     flake_rows = await asyncio.to_thread(recent_red_rows, project_root, since)
     snapshot = await read_snapshot(
         store, _git_of(config), flake_rows, dispatch.tree.tree, dispatch.tree.in_flight_below, module_configs,
-        frozenset(), False, now, config=schedule,
+        frozenset(), False, now, config=schedule, cursor=at,
     )
     if isinstance(snapshot, ScheduleUnavailable):
         return dataclasses.replace(dispatch, planned=snapshot)
-    snapshot = dataclasses.replace(snapshot, cursor=at)
     planned = select_or_unavailable(mode, snapshot, await read_model_fit(store), dispatch.params)
     return dataclasses.replace(dispatch, snapshot=snapshot, planned=planned)
 
@@ -489,7 +497,7 @@ def _would_leak_rows(
     ]
 
 
-async def main_probe_answered(dispatch: ScheduledDispatch | None, *, preexisting: bool) -> None:
+async def main_probe_answered(dispatch: ScheduledDispatch | None, preexisting: bool) -> None:
     """Main's probe answered for a red of *dispatch*: unless main was already red, its would-leaks settle.
 
     A probe that was skipped or raised never calls this, so its would-leaks stay unsettled.
@@ -526,7 +534,7 @@ async def record_landing(
     Nothing in configured mode off. Never raises.
     """
     schedule = config.merge_test_schedule
-    if schedule.mode is Mode.OFF:
+    if not _schedules(schedule.mode):
         return None
     dispatch = landing.dispatch
     run_key = uuid.uuid4().hex if dispatch is None else dispatch.run_key

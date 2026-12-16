@@ -44,12 +44,15 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.main_health_probe import classify_main_health_red
 from orchestrator.merge_test_schedule.model import FileClass, RunReason
 from orchestrator.merge_test_schedule.plan import (
+    FileDecision,
+    MergeTestSelection,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
     excluded_bits,
     is_rotation_turn,
 )
 from orchestrator.merge_test_schedule.record import (
+    ScheduledDispatch,
     ScheduleTree,
     main_probe_answered,
     next_heat_cursor,
@@ -88,18 +91,25 @@ async def _covered_and_landed(scene: GateScene, task_id: str = 'cold') -> str:
     return merged.merge_sha
 
 
-async def _plan(scene: GateScene, tree, *, cursor: int | None = None):
+async def _plan(scene: GateScene, tree, *, cursor: int | None = None) -> Planned:
+    """The schedule's plan for *tree*: a fresh dispatch, or the pure re-plan at *cursor*."""
     schedule_tree = ScheduleTree.of(tree, [tree])
     if cursor is None:
         dispatch = await plan_dispatch(scene.config, scene.modules, schedule_tree, now=_now())
     else:
         dispatch = await plan_at(scene.config, scene.modules, schedule_tree, cursor, now=_now())
     assert dispatch is not None and dispatch.selection is not None, dispatch
-    return dispatch
+    return Planned(dispatch, dispatch.selection)
 
 
-def _decision(dispatch, path: str):
-    return next(decision for decision in dispatch.selection.decisions if decision.path == path)
+@dataclasses.dataclass(frozen=True)
+class Planned:
+    dispatch: ScheduledDispatch
+    selection: MergeTestSelection
+
+
+def _decision(planned: Planned, path: str) -> FileDecision:
+    return next(decision for decision in planned.selection.decisions if decision.path == path)
 
 
 async def _advance_cursor_to(scene: GateScene, value: int) -> None:
@@ -134,11 +144,11 @@ async def test_scenario_2_no_fit_is_unavailable_and_the_verdict_stands(tmp_path)
     verified = await scene.verify(merged, answering(green()))
 
     assert verified.outcome is None
-    assert verified.result is not None and verified.result.passed
+    assert verified.verdict.passed
     block = scene.block()
     assert (block['status'], block['reason'], block['mode']) == ('unavailable', 'no_model_fit', 'log')
     assert 'run_reasons' not in block
-    planned = verified.dispatch.planned
+    planned = verified.scheduled.planned
     assert isinstance(planned, ScheduleUnavailable)
     assert planned.reason is ScheduleUnavailableReason.NO_MODEL_FIT
 
@@ -155,7 +165,7 @@ async def test_scenario_2_a_locked_store_is_unavailable_and_nothing_raises(tmp_p
         conn.close()
 
     assert verified.outcome is None
-    planned = verified.dispatch.planned
+    planned = verified.scheduled.planned
     assert isinstance(planned, ScheduleUnavailable)
     assert planned.reason in {ScheduleUnavailableReason.STATE_UNREADABLE, ScheduleUnavailableReason.CURSOR_UNAVAILABLE}
     block = scene.block()
@@ -248,7 +258,9 @@ async def test_scenario_8_a_left_out_bound_due_file_is_a_breach_event_and_one_l1
         dataclasses.replace(decision, run=None) if decision.path == f else decision
         for decision in planned.selection.decisions
     )
-    hand_built = dataclasses.replace(planned, planned=dataclasses.replace(planned.selection, decisions=left_out))
+    hand_built = dataclasses.replace(
+        planned.dispatch, planned=dataclasses.replace(planned.selection, decisions=left_out),
+    )
 
     moved_from = scene.head()
     git(scene.root, 'merge', '-q', '--ff-only', merged.merge_sha)
@@ -313,7 +325,7 @@ async def test_scenario_11_log_a_remote_reports_on_the_selection_and_runs_everyt
     assert excluded
     assert block['remote_report'] == {'digest_matched': True, 'would_exclude': len(excluded)}
     (spec,) = remote.specs
-    assert spec.test_selection == verified.dispatch.wire
+    assert spec.test_selection == verified.scheduled.wire
     assert remote.scoped_modules == [PREFIXES]
 
 
@@ -333,7 +345,8 @@ async def test_scenario_11_log_a_local_dispatch_carries_no_selection_in_its_spec
     verified = await scene.verify(merged, answering(green()))
 
     assert [spec.test_selection for spec in specs] == [None]
-    assert verified.result.schedule_report is not None and verified.result.schedule_report.digest_matched
+    report = verified.verdict.schedule_report
+    assert report is not None and report.digest_matched
     assert scene.block()['remote_report'] is None
 
 
@@ -393,14 +406,14 @@ async def test_scenario_14_a_red_only_left_out_files_failed_is_a_would_leak(tmp_
     rows = await read_would_leaks(scene.store)
     assert sorted(row.file for row in rows) == sorted(leaked)
     assert {row.settled for row in rows} == {False}
-    assert {row.run_key for row in rows} == {first.dispatch.run_key}
+    assert {row.run_key for row in rows} == {first.scheduled.run_key}
 
     probing = dataclasses.replace(
         merged.req, config=scene.config.model_copy(update={'escalate_preexisting_main_break': True}),
     )
     answered = await classify_main_health_red(
-        scene.git_ops, probing, first.result, scene.events, escalation_queue=scene.escalations,
-        on_answer=lambda preexisting: main_probe_answered(first.dispatch, preexisting=preexisting),
+        scene.git_ops, probing, first.verdict, scene.events, escalation_queue=scene.escalations,
+        on_answer=lambda preexisting: main_probe_answered(first.scheduled, preexisting=preexisting),
     )
     assert answered is None
     assert {row.settled for row in await read_would_leaks(scene.store)} == {True}
@@ -409,19 +422,20 @@ async def test_scenario_14_a_red_only_left_out_files_failed_is_a_would_leak(tmp_
     second = await scene.verify(again, answering(red({A: list(leaked)})))
     with pytest.raises(_ProbeAborted):
         await classify_main_health_red(
-            _AbortingGitOps(scene.config.git, scene.root), probing, second.result, scene.events,
+            _AbortingGitOps(scene.config.git, scene.root), probing, second.verdict, scene.events,
             escalation_queue=scene.escalations,
-            on_answer=lambda preexisting: main_probe_answered(second.dispatch, preexisting=preexisting),
+            on_answer=lambda preexisting: main_probe_answered(second.scheduled, preexisting=preexisting),
         )
-    later = [row for row in await read_would_leaks(scene.store) if row.run_key == second.dispatch.run_key]
+    later = [row for row in await read_would_leaks(scene.store) if row.run_key == second.scheduled.run_key]
     assert sorted(row.file for row in later) == sorted(leaked)
     assert {row.settled for row in later} == {False}
-    assert {row.joined_to for row in later} == {first.dispatch.run_key}
+    assert {row.joined_to for row in later} == {first.scheduled.run_key}
 
     _isolation_reds(scene, leaked, _now())
     tree = scene.tree(again)
     for path in leaked:
         (row,) = (row for row in later if row.file == path)
+        assert row.heat_from_cursor is not None
         below = await _plan(scene, tree, cursor=row.heat_from_cursor - 1)
         at = await _plan(scene, tree, cursor=row.heat_from_cursor)
         assert _decision(below, path).cls is not FileClass.RECENT_RED
@@ -442,7 +456,7 @@ async def test_scenario_44_a_batch_and_a_cut_walk_are_one_move_each(tmp_path):
 
     moves = scene.moves()
     assert [(tip, members) for tip, members, _key in moves[-2:]] == [(batch.merge_sha, 8), (walk.merge_sha, 2)]
-    assert [key for _tip, _members, key in moves[-2:]] == [v_batch.dispatch.run_key, v_walk.dispatch.run_key]
+    assert [key for _tip, _members, key in moves[-2:]] == [v_batch.scheduled.run_key, v_walk.scheduled.run_key]
     following = scene.merge('next', {'README.md': '# next\n'})
     planned = await _plan(scene, scene.tree(following))
     assert {_decision(planned, path).run for path in left_out} <= {None, RunReason.ROTATION}
@@ -497,8 +511,26 @@ async def test_mode_off_is_byte_identical(tmp_path):
     in_off, in_log = verified
 
     assert in_off.outcome == in_log.outcome
-    assert in_off.result == in_log.result
-    assert in_off.result.schedule_report is None and in_off.result.schedule_dispatch is None
+    assert in_off.verdict == in_log.verdict
+    assert in_off.verdict.schedule_report is None and in_off.verdict.schedule_dispatch is None
     assert all('schedule' not in row['data'] for row in off.merge_verify_rows())
     assert 'schedule' in log.merge_verify_rows()[-1]['data']
     assert not schedule_db_path(off.root).exists()
+
+
+async def test_a_raising_probe_answer_hook_changes_no_outcome(tmp_path):
+    scene = await open_gate_scene(tmp_path, escalate_preexisting_main_break=True)
+    merged = scene.merge('t1', {'README.md': '# t1\n'})
+    failing = red({A: [A_FILES[0]]})
+    heard: list[bool] = []
+
+    async def raising(preexisting: bool) -> None:
+        heard.append(preexisting)
+        raise RuntimeError('the hook broke')
+
+    answered = await classify_main_health_red(
+        scene.git_ops, merged.req, failing, scene.events, escalation_queue=scene.escalations, on_answer=raising,
+    )
+
+    assert answered is None
+    assert heard == [False]

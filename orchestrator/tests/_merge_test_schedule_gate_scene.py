@@ -146,6 +146,17 @@ class Verified:
     def dispatch(self) -> ScheduledDispatch | None:
         return None if self.result is None else self.result.schedule_dispatch
 
+    @property
+    def verdict(self) -> VerifyResult:
+        assert self.result is not None, 'the verify delivered no verdict'
+        return self.result
+
+    @property
+    def scheduled(self) -> ScheduledDispatch:
+        dispatch = self.dispatch
+        assert dispatch is not None, 'the verdict carries no schedule dispatch'
+        return dispatch
+
 
 @dataclasses.dataclass
 class GateScene:

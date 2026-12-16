@@ -36,6 +36,7 @@ from orchestrator.merge_lane.disposition import (
 )
 from orchestrator.merge_lane.main_health_probe import (
     MainHealthProbeHandles,
+    ProbeAnswer,
     classify_main_health_red,
     spawn_main_health_probe,
 )
@@ -481,7 +482,8 @@ class RedVerifyContext:
     spawn a no-op and runs the main-health probe synchronously.
     *merge_base_sha* and *main_sha* are the dispatch-time base facts; both
     must be set for merge-skew attribution to run.  *origin_is_local* records
-    (but never steers by) where the verify ran (task 2565).  *own_members*
+    (but never steers by) where the verify ran (task 2565).  *on_main_probe_answer*
+    is told main's probe answer, synchronous or deferred (the merge test schedule's would-leaks).  *own_members*
     counts the requests the verified entry carries as its own; an owner of
     two or more is investigated by the culprit scan, not here, so every
     investigation of the owner goes through a method that owns that rule:
@@ -501,6 +503,7 @@ class RedVerifyContext:
     main_sha: str | None
     origin_is_local: bool
     own_members: int = 1
+    on_main_probe_answer: ProbeAnswer | None = None
 
     @property
     def investigates_owner(self) -> bool:
@@ -528,6 +531,7 @@ class RedVerifyContext:
             return None
         return await classify_main_health_red(
             self.git_ops, self.req, verify, self.event_store, escalation_queue=self.escalation_queue,
+            on_answer=self.on_main_probe_answer,
         )
 
     def spawn_main_health_probe(self, verify: VerifyResult) -> bool:
@@ -537,7 +541,7 @@ class RedVerifyContext:
         return spawn_main_health_probe(
             self.main_health_probe_handles, self.git_ops, self.req, verify,
             escalation_queue=self.escalation_queue, event_store=self.event_store,
-            origin_is_local=self.origin_is_local,
+            origin_is_local=self.origin_is_local, on_answer=self.on_main_probe_answer,
         )
 
 
