@@ -67,6 +67,7 @@ from escalation.abandon_children import (
     unverified,
 )
 from escalation.action_effects import effect_for
+from escalation.agent_tool_descriptions import RESOLVE_ISSUE_DESCRIPTION
 from escalation.authority import (
     PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
@@ -2546,7 +2547,7 @@ def create_server(
             )
         return payload
 
-    @mcp.tool()
+    @mcp.tool(description=RESOLVE_ISSUE_DESCRIPTION)
     def resolve_issue(
         escalation_id: str,
         resolution: str,
@@ -2905,7 +2906,7 @@ def create_server(
                 'error': (
                     "'terminate' was removed; state your intent: "
                     "action='resume'|'restart'|'park'|'abandon'|'close_only' "
-                    "— see resolve_issue docstring."
+                    "— see resolve_issue's description."
                 )
             }
 
