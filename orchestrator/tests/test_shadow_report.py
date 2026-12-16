@@ -48,6 +48,7 @@ from shared.project_layout import runs_db
 from orchestrator.evals.landed_test_records import ArmRecord, landed_tests_path
 from orchestrator.evals.landed_test_report import line_shares
 from orchestrator.evals.results import ResultStore
+from orchestrator.evals.shadow_cell_readings import UnsupportedShapeError
 from orchestrator.evals.shadow_judge_records import JudgeName, PairJudgement, Side, judgements_path
 from orchestrator.evals.shadow_judge_report import JUDGING_TITLE, build_judging_report
 from orchestrator.evals.shadow_report import (
@@ -55,7 +56,6 @@ from orchestrator.evals.shadow_report import (
     ReportLine,
     RunsDbMissingError,
     ShadowReport,
-    UnsupportedShapeError,
     read_shadow_report,
     render_text,
 )

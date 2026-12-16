@@ -21,9 +21,9 @@ from typing import Any
 
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.results import ResultLoadError
+from orchestrator.evals.shadow_cell_readings import MissingResult
 from orchestrator.evals.shadow_report import (
     LineTag,
-    MissingResult,
     RunsDbMissingError,
     underpowered_wording,
 )

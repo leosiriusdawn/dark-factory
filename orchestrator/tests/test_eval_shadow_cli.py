@@ -58,6 +58,7 @@ from orchestrator.evals.cli import JudgeSeatsHook
 from orchestrator.evals.judge import PairwiseJudge
 from orchestrator.evals.landed_test_records import ArmRecord, ArmUnmeasured, landed_tests_path
 from orchestrator.evals.landed_test_report import build_landed_test_report
+from orchestrator.evals.shadow_cell_readings import UnsupportedShapeError
 from orchestrator.evals.shadow_judge_records import (
     JudgeName,
     PairJudgement,
@@ -67,7 +68,6 @@ from orchestrator.evals.shadow_judge_records import (
     swap_sampled,
 )
 from orchestrator.evals.shadow_judge_report import build_judging_report
-from orchestrator.evals.shadow_report import UnsupportedShapeError
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_types import ReferenceKind
 

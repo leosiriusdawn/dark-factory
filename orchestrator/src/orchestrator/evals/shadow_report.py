@@ -13,11 +13,10 @@ implementer shape closes with the stored side-by-side judgements
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
 from shared.cost_store import CostStore
@@ -29,38 +28,40 @@ from orchestrator.evals.landed_test_report import (
     line_shares,
     read_arm_records,
 )
-from orchestrator.evals.metrics import EvalMetrics, terminal_kind_of
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
-from orchestrator.evals.results import ResultLoadError, load_result
+from orchestrator.evals.shadow_cell_readings import (
+    MissingResult,
+    Reading,
+    ScoredCell,
+    ShapeCells,
+    UnsettledEnd,
+    read_shape_cells,
+    shape_rule,
+    unsettled_end,
+)
 from orchestrator.evals.shadow_judge_report import (
     JudgingReport,
+    StoredJudgements,
     build_judging_report,
-    read_judgements,
     render_judging,
 )
-from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
-from orchestrator.shadow_run_contract import CellEndReason
-from orchestrator.shadow_scoring import CellVerdict, ShadowReference, score_implementer_cell
+from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_storm_policy import PRODUCTION_COST_BASIS
-from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
+from orchestrator.shadow_types import CostBasis, ShadowShape
 
 __all__ = [
     'AllSettled',
     'CostPerUsable',
     'LineKey',
     'LineTag',
-    'MissingResult',
     'ReportLine',
     'RunsDbMissingError',
     'ShadowReport',
-    'UnsettledEnd',
-    'UnsupportedShapeError',
     'read_shadow_report',
     'render_text',
     'underpowered_wording',
 ]
 
-UNMEASURED_KIND = 'unmeasured'
 _NO_FIGURE = '-'
 _UNREADABLE_FIGURE = '?'
 _UNMEASURED_FIGURE = 'unmeasured'
@@ -87,59 +88,12 @@ class LineTag(StrEnum):
     LANDED_TESTS_UNREADABLE = 'landed_tests_unreadable'
 
 
-class UnsettledEnd(StrEnum):
-    """How a cell that never settled ended, as the report counts it, in column order.
-
-    A cap_excluded cell the stuck-catcher ended is ``STUCK``, apart from the
-    limits that ended the others. Likewise a failed cell that orchestrator
-    restarts ended is ``LOST_TO_RESTARTS``, apart from the runs that failed.
-    """
-
-    CAP_EXCLUDED = ShadowCellState.CAP_EXCLUDED.value
-    STUCK = CellEndReason.STUCK.value
-    EXPIRED = ShadowCellState.EXPIRED.value
-    FAILED = ShadowCellState.FAILED.value
-    LOST_TO_RESTARTS = CellEndReason.LOST_TO_RESTARTS.value
-
-
-_UNSETTLED_ENDS: Mapping[ShadowCellState, UnsettledEnd] = MappingProxyType({
-    ShadowCellState.CAP_EXCLUDED: UnsettledEnd.CAP_EXCLUDED,
-    ShadowCellState.EXPIRED: UnsettledEnd.EXPIRED,
-    ShadowCellState.FAILED: UnsettledEnd.FAILED,
-})
-
-
-def _unsettled_end(cell: ShadowCell) -> UnsettledEnd | None:
-    """How *cell* ended without settling, None while it is in flight or once it settled."""
-    end = _UNSETTLED_ENDS.get(cell.state)
-    if end is UnsettledEnd.CAP_EXCLUDED and _cap_reason(cell) is CellEndReason.STUCK:
-        return UnsettledEnd.STUCK
-    # A FAILED reason such as runner_raised:X is no CellEndReason, so compare the string.
-    if end is UnsettledEnd.FAILED and cell.reason == CellEndReason.LOST_TO_RESTARTS.value:
-        return UnsettledEnd.LOST_TO_RESTARTS
-    return end
-
-
-def _cap_reason(cell: ShadowCell) -> CellEndReason:
-    try:
-        return CellEndReason(cell.reason)
-    except ValueError:
-        raise ValueError(
-            f'shadow cell {cell.cell_id!r} is cap_excluded with reason {cell.reason!r}, '
-            f'which is no CellEndReason'
-        ) from None
-
-
 class RunsDbMissingError(FileNotFoundError):
     """The runs.db to report on does not exist; reading never creates one."""
 
     def __init__(self, db_path: Path) -> None:
         super().__init__(f'no runs.db at {db_path}')
         self.db_path = db_path
-
-
-class UnsupportedShapeError(ValueError):
-    """The report has no rule for the requested shape; the message names the supported ones."""
 
 
 @dataclass(frozen=True, order=True)
@@ -183,48 +137,6 @@ class CostPerUsable:
 
 
 @dataclass(frozen=True)
-class MissingResult:
-    """A settled cell whose result could not be read, so it is neither paired nor unpaired."""
-
-    cell_id: str
-    task_id: str
-    result_path: Path | None
-    detail: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            'cell_id': self.cell_id,
-            'task_id': self.task_id,
-            'result_path': None if self.result_path is None else str(self.result_path),
-            'detail': self.detail,
-        }
-
-
-@dataclass(frozen=True)
-class _ScoredCell:
-    """A settled cell read back from its result: its verdict, whether it pairs, and its outcome.
-
-    An unreviewed cell never pairs, whatever its reference.
-    """
-
-    cell: ShadowCell
-    verdict: CellVerdict
-    paired: bool
-    terminal_kind: str
-
-    @property
-    def usable(self) -> bool:
-        return self.verdict is CellVerdict.USABLE
-
-    @property
-    def unreviewed(self) -> bool:
-        return self.verdict is CellVerdict.UNREVIEWED
-
-
-_Reading = _ScoredCell | MissingResult
-
-
-@dataclass(frozen=True)
 class AllSettled:
     """A line's readable settled cells, referenced or not, by C4's verdict; unreviewed ones are neither usable nor not."""
 
@@ -240,7 +152,7 @@ class AllSettled:
             )
 
     @classmethod
-    def of(cls, scored: Sequence[_ScoredCell]) -> AllSettled:
+    def of(cls, scored: Sequence[ScoredCell]) -> AllSettled:
         return cls(len(scored), sum(r.unreviewed for r in scored), sum(r.usable for r in scored))
 
     @property
@@ -257,9 +169,6 @@ class AllSettled:
             'usable_rate': self.rate,
         }
 
-_FindCells = Callable[[ShadowShape], Sequence[ShadowCell]]
-
-
 _EndCounts = tuple[tuple[UnsettledEnd, int], ...]
 
 
@@ -274,11 +183,6 @@ class _KindSplit:
     counts: tuple[tuple[str, int], ...] = ()
     missing: tuple[MissingResult, ...] = ()
     leg_one_ended: _EndCounts = ()
-
-
-_KindSource = Callable[
-    [Sequence[ShadowCell], Mapping[str, _Reading], _FindCells], Mapping['LineKey', _KindSplit],
-]
 
 
 @dataclass(frozen=True)
@@ -338,7 +242,7 @@ class ReportLine:
             'abandoned_cost_usd': self.abandoned_cost_usd,
             'abandoned_cost_credits': self.abandoned_cost_credits,
             'primary_outcome': {
-                'name': _shape_rule(self.key.shape).outcome_name,
+                'name': shape_rule(self.key.shape).outcome_name,
                 'n': self.primary.n,
                 'mean_difference': self.primary.mean,
                 'ci95_low': self.primary.ci_low,
@@ -382,40 +286,28 @@ class ShadowReport:
         }
 
 
-@dataclass(frozen=True)
-class _ShapeRule:
-    """How a settled cell of one shape becomes a paired outcome."""
-
-    outcome_name: str
-    needs_reference: bool
-    verdict: Callable[[EvalMetrics, ShadowReference], CellVerdict]
-    terminal_kinds: _KindSource
-
-    def pairs(self, reference: ShadowReference) -> bool:
-        return not self.needs_reference or reference.kind is ReferenceKind.LANDED
-
-
-def _implementer_verdict(metrics: EvalMetrics, reference: ShadowReference) -> CellVerdict:
-    return score_implementer_cell(metrics, reference).verdict
+def _terminal_kinds(shape_cells: ShapeCells) -> dict[LineKey, _KindSplit]:
+    """Each line's split: over its own cells, or over its parents' for a shape whose rule names a parent shape."""
+    if shape_rule(shape_cells.shape).parent_shape is None:
+        return _own_terminal_kinds(shape_cells.cells, shape_cells.readings)
+    return _leg_one_terminal_kinds(shape_cells)
 
 
 def _own_terminal_kinds(
-    cells: Sequence[ShadowCell], readings: Mapping[str, _Reading], find: _FindCells,
+    cells: Sequence[ShadowCell], readings: Mapping[str, Reading],
 ) -> dict[LineKey, _KindSplit]:
     """Each line's split over its own readable settled cells."""
     return {
         key: _KindSplit(counts=_counted(
             reading.terminal_kind
             for cell in group
-            if isinstance(reading := readings.get(cell.cell_id), _ScoredCell)
+            if isinstance(reading := readings.get(cell.cell_id), ScoredCell)
         ))
         for key, group in _group_by_line(cells).items()
     }
 
 
-def _leg_one_terminal_kinds(
-    cells: Sequence[ShadowCell], readings: Mapping[str, _Reading], find: _FindCells,
-) -> dict[LineKey, _KindSplit]:
+def _leg_one_terminal_kinds(shape_cells: ShapeCells) -> dict[LineKey, _KindSplit]:
     """Each consequence line's split over its candidate's leg-1 architect cells.
 
     Leg 2 runs only on a plan, so its own results would hide every decline;
@@ -423,20 +315,20 @@ def _leg_one_terminal_kinds(
     cell that ended without settling has no terminal kind, so it is counted by
     how it ended, keeping a candidate whose architect never finishes in view too.
     """
-    leg_one = find(ShadowShape.ARCHITECT)
-    _require_parents(cells, {cell.cell_id for cell in leg_one})
+    leg_one = shape_cells.parents
+    _require_parents(shape_cells.cells, {cell.cell_id for cell in leg_one})
     kinds: defaultdict[LineKey, list[str]] = defaultdict(list)
     missing: defaultdict[LineKey, list[MissingResult]] = defaultdict(list)
     ended: defaultdict[LineKey, Counter[UnsettledEnd]] = defaultdict(Counter)
     for parent in leg_one:
-        key = replace(LineKey.of(parent), shape=ShadowShape.ARCHITECT_CONSEQUENCE)
+        key = replace(LineKey.of(parent), shape=shape_cells.shape)
         found = kinds[key]
-        end = _unsettled_end(parent)
+        end = unsettled_end(parent)
         if end is not None:
             ended[key][end] += 1
-        if parent.state is not ShadowCellState.SETTLED:
+        read = shape_cells.parent_kinds.get(parent.cell_id)
+        if read is None:
             continue
-        read = _read_terminal_kind(parent)
         if isinstance(read, MissingResult):
             missing[key].append(read)
         else:
@@ -466,34 +358,6 @@ def _counted(kinds: Iterable[str]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted(Counter(kinds).items()))
 
 
-_SHAPE_RULES: Mapping[ShadowShape, _ShapeRule] = MappingProxyType({
-    ShadowShape.IMPLEMENTER: _ShapeRule(
-        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
-        terminal_kinds=_own_terminal_kinds,
-    ),
-    # Leg 2 is the incumbent implementer on the candidate's plan, scored as an implementer cell (C4).
-    ShadowShape.ARCHITECT_CONSEQUENCE: _ShapeRule(
-        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
-        terminal_kinds=_leg_one_terminal_kinds,
-    ),
-    # The candidate's own plan executed by itself, scored as the implementer shape (C4).
-    ShadowShape.END_TO_END: _ShapeRule(
-        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
-        terminal_kinds=_own_terminal_kinds,
-    ),
-})
-
-
-def _shape_rule(shape: ShadowShape) -> _ShapeRule:
-    try:
-        return _SHAPE_RULES[shape]
-    except KeyError:
-        raise UnsupportedShapeError(
-            f'the shadow report has no rule for shape {shape.value!r}; '
-            f'supported shapes: {", ".join(sorted(_SHAPE_RULES))}'
-        ) from None
-
-
 async def read_shadow_report(
     db_path: Path,
     *,
@@ -503,92 +367,44 @@ async def read_shadow_report(
     n_min: int,
 ) -> ShadowReport:
     """Report *project_id*'s *shape* cells in the runs.db at *db_path*, optionally one candidate's."""
-    rule = _shape_rule(shape)
+    shape_rule(shape)
     if not db_path.is_file():
         raise RunsDbMissingError(db_path)
-    store = RunStore(db_path)
-    query = ShadowCellQuery(project_id, shape=shape, candidate=candidate)
-    cells = store.find_shadow_cells(query)
-    readings = {
-        cell.cell_id: _read_settled_cell(cell, rule)
-        for cell in cells
-        if cell.state is ShadowCellState.SETTLED
-    }
-    splits = rule.terminal_kinds(
-        cells, readings, lambda other: store.find_shadow_cells(replace(query, shape=other)),
-    )
-    pairs = [r.cell for r in readings.values() if isinstance(r, _ScoredCell) and r.paired]
+    shape_cells = read_shape_cells(RunStore(db_path), project_id, shape, candidate)
+    pairs = [
+        r.cell for r in shape_cells.readings.values() if isinstance(r, ScoredCell) and r.paired
+    ]
     production_costs = await _production_costs(db_path, project_id, pairs)
-    groups = _group_by_line(cells)
+    return _summarise(shape_cells, project_id, db_path, production_costs, n_min)
+
+
+def _summarise(
+    shape_cells: ShapeCells,
+    project_id: str,
+    db_path: Path,
+    production_costs: Mapping[str, float],
+    n_min: int,
+) -> ShadowReport:
+    """The report from one shape's readings and production's cost on each pair."""
+    splits = _terminal_kinds(shape_cells)
+    groups = _group_by_line(shape_cells.cells)
     lines = tuple(
         _summarise_line(
-            key, groups.get(key, ()), readings, splits.get(key, _KindSplit()),
+            key, groups.get(key, ()), shape_cells.readings, splits.get(key, _KindSplit()),
             production_costs, n_min,
         )
         for key in sorted(groups.keys() | splits.keys())
     )
-    return ShadowReport(project_id, db_path, shape, n_min, lines, _judging(shape, cells))
-
-
-def _judging(shape: ShadowShape, cells: Iterable[ShadowCell]) -> JudgingReport | None:
-    """The judgements stored beside the cells' results: implementer cells only, where the control runs."""
-    if shape is not ShadowShape.IMPLEMENTER:
-        return None
-    stored = read_judgements(cells)
-    if not stored.records and not stored.unreadable:
-        return None
-    return build_judging_report(stored.records, unreadable=stored.unreadable)
-
-
-def _read_settled_cell(cell: ShadowCell, rule: _ShapeRule) -> _Reading:
-    reference = _reference_of(cell)
-    loaded = _load_cell_result(cell)
-    if isinstance(loaded, MissingResult):
-        return loaded
-    metrics, raw = loaded
-    verdict = rule.verdict(metrics, reference)
-    return _ScoredCell(
-        cell=cell,
-        verdict=verdict,
-        paired=rule.pairs(reference) and verdict is not CellVerdict.UNREVIEWED,
-        terminal_kind=_kind_of(raw),
+    return ShadowReport(
+        project_id, db_path, shape_cells.shape, n_min, lines, _judging(shape_cells.judgements),
     )
 
 
-def _read_terminal_kind(cell: ShadowCell) -> str | MissingResult:
-    loaded = _load_cell_result(cell)
-    return loaded if isinstance(loaded, MissingResult) else _kind_of(loaded[1])
-
-
-def _kind_of(raw: dict[str, Any]) -> str:
-    kind = terminal_kind_of(raw)
-    return UNMEASURED_KIND if kind is None else kind
-
-
-def _load_cell_result(cell: ShadowCell) -> tuple[EvalMetrics, dict[str, Any]] | MissingResult:
-    if cell.result_path is None:
-        return MissingResult(cell.cell_id, cell.task_id, None, 'the row names no result_path')
-    try:
-        return _load_metrics(cell.result_path)
-    except ResultLoadError as e:
-        return MissingResult(cell.cell_id, cell.task_id, cell.result_path, e.detail)
-
-
-def _reference_of(cell: ShadowCell) -> ShadowReference:
-    if cell.reference_kind is None:
-        raise ValueError(f'shadow cell {cell.cell_id!r} is settled but carries no reference_kind')
-    try:
-        return ShadowReference(cell.reference_kind, cell.reference_sha)
-    except ValueError as e:
-        raise ValueError(f'shadow cell {cell.cell_id!r}: {e}') from e
-
-
-def _load_metrics(path: Path) -> tuple[EvalMetrics, dict[str, Any]]:
-    raw = load_result(path).metrics
-    try:
-        return EvalMetrics.from_dict(raw), raw
-    except (ValueError, TypeError, AttributeError) as e:
-        raise ResultLoadError(path, f'unreadable metrics: {type(e).__name__}: {e}') from e
+def _judging(stored: StoredJudgements) -> JudgingReport | None:
+    """The stored side-by-side judgements as a report, None when none is stored, readable or not."""
+    if not stored.records and not stored.unreadable:
+        return None
+    return build_judging_report(stored.records, unreadable=stored.unreadable)
 
 
 async def _production_costs(
@@ -625,18 +441,18 @@ def _group_by_line(cells: Iterable[ShadowCell]) -> dict[LineKey, list[ShadowCell
 def _summarise_line(
     key: LineKey,
     cells: Sequence[ShadowCell],
-    readings: Mapping[str, _Reading],
+    readings: Mapping[str, Reading],
     split: _KindSplit,
     production_costs: Mapping[str, float],
     n_min: int,
 ) -> ReportLine:
     """One line from its cells, their settled readings, its terminal_kind split and production's cost on each pair."""
     read = [readings[cell.cell_id] for cell in cells if cell.cell_id in readings]
-    scored = [r for r in read if isinstance(r, _ScoredCell)]
+    scored = [r for r in read if isinstance(r, ScoredCell)]
     pairs = [r for r in scored if r.paired]
     all_settled = AllSettled.of(scored)
     unreviewed = all_settled.unreviewed
-    ends = Counter(end for cell in cells if (end := _unsettled_end(cell)) is not None)
+    ends = Counter(end for cell in cells if (end := unsettled_end(cell)) is not None)
     landed = read_arm_records(pair.cell for pair in pairs)
     return ReportLine(
         key=key,
@@ -675,7 +491,7 @@ def _abandoned(spends: Iterable[float | None]) -> float | None:
     return total
 
 
-def _candidate_cost(basis: CostBasis, pairs: Sequence[_ScoredCell]) -> CostPerUsable:
+def _candidate_cost(basis: CostBasis, pairs: Sequence[ScoredCell]) -> CostPerUsable:
     """The row's own spend is the authority (PRD decision 11), never the result JSON's."""
     usable = sum(pair.usable for pair in pairs)
     credits = sum(pair.cell.cost_credits for pair in pairs)

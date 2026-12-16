@@ -722,9 +722,9 @@ def eval_shadow_report_cmd(config, shape, candidate, as_json):
     cell's result is missing, in either form, so a short table never reads as
     a complete measurement.
     """
+    from orchestrator.evals.shadow_cell_readings import UnsupportedShapeError
     from orchestrator.evals.shadow_report import (
         RunsDbMissingError,
-        UnsupportedShapeError,
         read_shadow_report,
         render_text,
     )
