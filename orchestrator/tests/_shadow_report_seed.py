@@ -78,6 +78,18 @@ ALL_SETTLED_TITLE = (
 )
 ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
 
+# The architect (leg 1) section's title and columns, pinned like CONTRACTED_COLUMNS.
+ARCHITECT_TITLE = (
+    'architect (leg 1): planned over the pairs, plan_quality the secondary reference-judged '
+    'score; no production cost, since production\'s architect spend cannot be separated'
+)
+ARCHITECT_COLUMNS = (
+    'candidate', 'incumbent', 'settled', 'pairs', 'unpaired', 'cap_excluded', 'stuck', 'expired',
+    'failed', 'lost to restarts', 're-run', 'planned \u0394 [95% CI]', 'pair var',
+    'plan_quality (n)', '$/planned cand', 'abandoned $', 'credits/planned cand', 'terminal_kind',
+    'tags',
+)
+
 FINAL_TREE = 'f' * 40
 
 USABLE_METRICS: Mapping[str, Any] = {
@@ -279,6 +291,48 @@ def seed_consequence_chain(
         **overrides,
     )
     return ConsequenceChain(leg_one, leg_two)
+
+
+def seed_architect_cell(
+    project: SeededProject,
+    *,
+    terminal_kind: str,
+    plan_steps: int = 0,
+    plan_quality: float | None = None,
+    metrics: Mapping[str, Any] | None = None,
+    **overrides: Any,
+) -> ShadowCell:
+    """A settled leg-1 architect cell whose result carries what an architect run measures.
+
+    *metrics* adds further measured fields, such as judged_without_reference.
+    """
+    cell = build_cell(shape=ShadowShape.ARCHITECT, **overrides)
+    measured = {
+        'terminal_kind': terminal_kind, 'plan_steps': plan_steps, 'plan_quality': plan_quality,
+        **(metrics or {}),
+    }
+    seeded = replace(cell, result_path=_save_result(project.results_dir, cell, measured))
+    project.store.insert_shadow_cell(seeded)
+    return seeded
+
+
+def architect_rows(text: str) -> list[dict[str, str]]:
+    """The architect section's rows, each keyed by its header's column names."""
+    lines = text.splitlines()
+    [title] = [index for index, line in enumerate(lines) if line == ARCHITECT_TITLE]
+    header = _row_cells(lines[title + 1])
+    rows = []
+    for line in lines[title + 2:]:
+        if not line.strip():
+            break
+        rows.append(dict(zip(header, _row_cells(line), strict=True)))
+    return rows
+
+
+def architect_header(text: str) -> tuple[str, ...]:
+    lines = text.splitlines()
+    [title] = [index for index, line in enumerate(lines) if line == ARCHITECT_TITLE]
+    return tuple(_row_cells(lines[title + 1]))
 
 
 def seed_two_lines(project: SeededProject) -> ShadowCell:
