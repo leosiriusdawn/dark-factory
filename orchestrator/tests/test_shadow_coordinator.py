@@ -488,7 +488,7 @@ async def test_on_phase_never_raises_on_a_malformed_task(tmp_path, costs):
 
 
 @pytest.mark.asyncio
-async def test_shutdown_fails_a_running_cell_before_releasing_it(tmp_path, costs):
+async def test_shutdown_releases_a_running_cell_and_leaves_it_held(tmp_path, costs):
     rig = build_coordinator(tmp_path, costs)
     rig.runner.script(ShadowShape.IMPLEMENTER, 'claude-sonnet-max', block=asyncio.Event())
 
@@ -499,9 +499,8 @@ async def test_shutdown_fails_a_running_cell_before_releasing_it(tmp_path, costs
     await asyncio.wait_for(rig.coordinator.aclose(), timeout=5)
 
     cell = _only_cell(rig)
-    assert cell.state is _S.FAILED
-    assert cell.reason == 'cancelled_at_shutdown'
-    assert len(_ended_events(rig)) == 1
+    assert (cell.state, cell.run_id) == (_S.RUNNING, RUN_ID)
+    assert _ended_events(rig) == []
     assert rig.runner.released_cell_ids() == [cell.cell_id]
 
 
@@ -1045,7 +1044,7 @@ async def test_without_the_consequence_shape_a_planned_leg_opens_no_leg_two(tmp_
 
 
 @pytest.mark.asyncio
-async def test_shutdown_during_the_leg_two_open_still_fails_leg_two(tmp_path, costs, monkeypatch):
+async def test_shutdown_during_the_leg_two_open_leaves_leg_two_held(tmp_path, costs, monkeypatch):
     rig = _consequence_rig(tmp_path, costs)
     _script_leg_one(rig, terminal_kind='planned', plan_steps=3, plan=_CANDIDATE_PLAN)
     loop = asyncio.get_running_loop()
@@ -1073,8 +1072,7 @@ async def test_shutdown_during_the_leg_two_open_still_fails_leg_two(tmp_path, co
 
     [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
     assert [request.cell.shape for request in rig.runner.prepared] == [ShadowShape.ARCHITECT]
-    assert (leg_two.state, leg_two.reason) == (_S.FAILED, 'cancelled_at_shutdown')
-    assert not any(cell.state.held_by_run for cell in _cells(rig))
+    assert (leg_two.state, leg_two.run_id) == (_S.SAMPLED, RUN_ID)
 
 
 def _mixed_role_rig(tmp_path, costs, *extra: str) -> CoordinatorRig:

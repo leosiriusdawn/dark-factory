@@ -253,7 +253,7 @@ class TestShadowEvalService:
 
         row = run_store.get_shadow_cell(own.cell_id)
         assert row is not None
-        assert (row.state, row.reason) == (ShadowCellState.FAILED, 'cancelled_at_shutdown')
+        assert (row.state, row.run_id) == (ShadowCellState.RUNNING, _RUN_ID)
 
     async def test_a_failed_start_hosts_no_coordinator_and_does_not_raise(
         self, run_harness, monkeypatch,

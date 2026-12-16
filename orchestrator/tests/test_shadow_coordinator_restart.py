@@ -7,19 +7,23 @@ run is gone re-runs from scratch or ends lost to restarts (task 11773).
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _orch_helpers import wait_responsive
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
     RUN_ID,
     START,
     CoordinatorRig,
+    FakeRunner,
     build_coordinator,
     make_task,
+    restarted,
     shadow_config,
 )
 from _steward_shadow_doubles import steward_cell
@@ -448,3 +452,86 @@ async def test_an_orphan_that_may_not_re_run_is_lost_to_restarts_naming_why(
     assert ended['data']['reason'] == 'lost_to_restarts'
     assert ended['data']['rerun_refused'] == refusal
     assert ended['data']['attempts'] == orphan.attempts
+
+
+# --------------------------------------------------------------------------- #
+# A graceful shutdown leaves held cells for the next start (task 11773)        #
+# --------------------------------------------------------------------------- #
+
+_CANDIDATE = 'claude-sonnet-max'
+
+
+def _blocked_runner(tmp_path) -> FakeRunner:
+    """A runner whose implementer run waits until the coordinator is closed under it."""
+    runner = FakeRunner(tmp_path / 'eval-worktrees')
+    runner.script(ShadowShape.IMPLEMENTER, _CANDIDATE, block=asyncio.Event())
+    return runner
+
+
+async def _close_while_running(rig: CoordinatorRig) -> None:
+    await wait_responsive(rig.runner.run_started.wait(), label='the shadow run starts')
+    await asyncio.wait_for(rig.coordinator.aclose(), timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_a_graceful_restart_re_runs_the_cell_it_interrupted(tmp_path, costs):
+    rig = build_coordinator(tmp_path, costs, runner=_blocked_runner(tmp_path))
+    rig.reader.tasks['5387'] = make_task('5387')
+    rig.plans.plans['5387'] = _PLAN_A
+    [cell_id] = await rig.coordinator.on_phase(
+        make_task('5387'), WorkflowState.PLAN, entering=False, production_plan=_PLAN_A,
+    )
+
+    await _close_while_running(rig)
+
+    closed = _row(rig, cell_id)
+    assert (closed.state, closed.run_id) == (_S.RUNNING, RUN_ID)
+    assert ('release', cell_id, closed.worktree_path) in rig.runner.ops
+    assert rig.events_of(EventType.shadow_cell_ended) == []
+
+    rig.plans.plans['5387'] = _PLAN_LIVE
+    after = restarted(rig, tmp_path, costs, run_id='run-2')
+    sweep = await after.coordinator.reconcile_on_start()
+    await after.coordinator.join()
+
+    assert sweep == RestartSweep(reopened=(cell_id,), lost=())
+    [request] = after.runner.prepared
+    assert request.cell.base_sha == closed.base_sha
+    assert request.plan == _PLAN_A
+    final = _row(after, cell_id)
+    assert (final.state, final.attempts, final.run_id) == (_S.AWAITING_REFERENCE, 2, 'run-2')
+
+
+@pytest.mark.asyncio
+async def test_a_cell_interrupted_by_three_restarts_is_lost_without_pausing_the_storm(
+    tmp_path, costs,
+):
+    config = shadow_config(failure_streak_pause=1)
+    rig = build_coordinator(tmp_path, costs, config=config, runner=_blocked_runner(tmp_path))
+    rig.reader.tasks['5387'] = make_task('5387')
+    [cell_id] = await rig.coordinator.on_phase(
+        make_task('5387'), WorkflowState.PLAN, entering=False, production_plan=_PLAN_A,
+    )
+    await _close_while_running(rig)
+    rigs = [rig]
+    for attempt in (2, 3):
+        rigs.append(restarted(
+            rigs[-1], tmp_path, costs, run_id=f'run-{attempt}', runner=_blocked_runner(tmp_path),
+        ))
+        assert await rigs[-1].coordinator.reconcile_on_start() == RestartSweep(
+            reopened=(cell_id,), lost=(),
+        )
+        await _close_while_running(rigs[-1])
+        assert _row(rig, cell_id).attempts == attempt
+
+    fourth = restarted(rigs[-1], tmp_path, costs, run_id='run-4')
+    sweep = await fourth.coordinator.reconcile_on_start()
+    await fourth.coordinator.join()
+
+    assert sweep == RestartSweep(reopened=(), lost=(cell_id,))
+    row = _row(fourth, cell_id)
+    assert (row.state, row.reason, row.attempts) == (_S.FAILED, 'lost_to_restarts', 3)
+    assert fourth.runner.prepared == []
+    assert sum(len(each.runner.prepared) for each in rigs) == 3
+    assert fourth.store.get_shadow_storm(PROJECT_ID).paused is False
+    assert [trip for each in (*rigs, fourth) for trip in each.escalator.trips] == []
