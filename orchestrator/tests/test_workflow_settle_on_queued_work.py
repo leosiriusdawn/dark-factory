@@ -446,6 +446,53 @@ async def _go_back_after_the_replay(scene: BoundaryScene) -> _WayBackAfterTheRep
     return _WayBackAfterTheReplay(at_debugger, stamped, s_landed, report)
 
 
+@dataclass(frozen=True)
+class _WayBackAfterARestack:
+    """How N's way back after a re-stack went: what held at its debugger, its first-enqueue stamps, S's resubmitted tip,
+    N's request count while it waited again, and N's report."""
+
+    at_debugger: _AtDebugger
+    stamped: set[str]
+    s_resubmitted: str
+    n_requests_while_waiting_again: int
+    report: TaskReport | None
+
+
+async def _go_back_after_a_restack(scene: BoundaryScene) -> _WayBackAfterARestack:
+    """S resubmits on a new tip while N waits; N's verify after the re-stack onto it is red, so N goes back to its debug
+    loop, waits again at merge entry, then lands once S does."""
+    await _seed(scene, 'f.py')
+    s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+    scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+    # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
+    scene.verify.script['N'] = [True, False, False]
+    at_debugger = _watch_debugger(scene)
+    n_slot = scene.start(pending('N', 'f.py'))
+    await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+    stamped = _first_enqueue_times(scene, 'N')
+
+    s_request = await _resubmit(scene, 'S', s_request, {'s.txt': 's again\n'})
+    s_resubmitted = await scene.tip('S')
+    await scene.until(lambda: bool(at_debugger.states), label='N goes back to its debugger', slot=n_slot)
+    await scene.until(
+        lambda: _attempt_state(scene, 'N') is AttemptState.SEALED and _at_merge_entry(scene, 'N'),
+        label='N waits again at merge entry', slot=n_slot,
+    )
+    n_requests_while_waiting_again = len(_requests_of(scene, 'N'))
+    await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's again\n'}, s_request)
+    report = await wait_responsive(n_slot, label="N's slot ends")
+    return _WayBackAfterARestack(at_debugger, stamped, s_resubmitted, n_requests_while_waiting_again, report)
+
+
+def _debug_loop_green(scene: BoundaryScene) -> dict[str, Any]:
+    """The data of N's last implement-site workflow_verify row: the debug loop's green."""
+    greens = [
+        row['data'] for row in scene.events(EventType.workflow_verify)
+        if row['task_id'] == 'N' and row['data']['site'] == 'implement'
+    ]
+    return greens[-1]
+
+
 class TestRow28TheWayBackToTheDebugLoop:
     """Row 28, PRD 5.6 step 5: a red verify at the settle sends the task back to its debug loop, not out of its slot."""
 
@@ -453,34 +500,45 @@ class TestRow28TheWayBackToTheDebugLoop:
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
-            await _seed(scene, 'f.py')
-            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
-            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
-            # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
-            scene.verify.script['N'] = [True, False, False]
-            at_debugger = _watch_debugger(scene)
-            n_slot = scene.start(pending('N', 'f.py'))
-            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
-            stamped = _first_enqueue_times(scene, 'N')
+            way_back = await _go_back_after_a_restack(scene)
 
-            s_request = await _resubmit(scene, 'S', s_request, {'s.txt': 's again\n'})
-            await scene.until(lambda: bool(at_debugger.states), label='N goes back to its debugger', slot=n_slot)
-            await scene.until(
-                lambda: _attempt_state(scene, 'N') is AttemptState.SEALED and _at_merge_entry(scene, 'N'),
-                label='N waits again at merge entry', slot=n_slot,
-            )
-            assert _requests_of(scene, 'N') == []
-            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's again\n'}, s_request)
-            report = await wait_responsive(n_slot, label="N's slot ends")
-
+            report = way_back.report
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
-            assert at_debugger.states == [AttemptState.WORKING]
-            assert at_debugger.requests == [0]
+            assert way_back.n_requests_while_waiting_again == 0
+            assert way_back.at_debugger.states == [AttemptState.WORKING]
+            assert way_back.at_debugger.requests == [0]
             assert _reviewed_after_debugger(scene, 'N')
             assert await _on_main(scene, 'f.py') == _text(l1='s', l10='n')
             [n_request] = _requests_of(scene, 'N')
             assert n_request.submitted_by_settle is True
-            assert _first_enqueue_times(scene, 'N') == stamped and len(stamped) == 1
+            assert _first_enqueue_times(scene, 'N') == way_back.stamped and len(way_back.stamped) == 1
+
+    @pytest.mark.defect('followup:14114:e91dfd6f0e07b1c4')
+    async def test_a_red_verify_after_a_restack_leaves_the_base_commit_on_the_new_stack_base_for_the_debug_loop(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The re-stack put the branch on a new stack base that carries S's resubmitted tip, so that is the base.
+
+        Both copies of the base are read: the artifacts' at the debugger call,
+        and the workflow's own on the workflow_verify row of the debug loop's green.
+        """
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            way_back = await _go_back_after_a_restack(scene)
+
+            report = way_back.report
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            root = scene.git_ops.project_root
+            [base] = way_back.at_debugger.bases
+            [head] = way_back.at_debugger.heads
+            assert base is not None
+            # On the history of the tip the debug loop works on, and carrying S's resubmitted tip, which neither the
+            # dispatch-time stacked base nor main has.
+            assert is_ancestor(root, base, head), (base, head)
+            assert is_ancestor(root, way_back.s_resubmitted, base), (way_back.s_resubmitted, base)
+            green = _debug_loop_green(scene)
+            # The debug loop's green: its tip is the debugger's work on the tip the debugger was handed.
+            assert green['tip_sha'] != head and is_ancestor(root, head, green['tip_sha']), green
+            assert is_ancestor(root, green['base_sha'], green['tip_sha']), green
 
     async def test_a_red_verify_after_the_replay_goes_back_and_the_later_submission_is_the_settles(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -519,14 +577,10 @@ class TestRow28TheWayBackToTheDebugLoop:
             # On the history of the tip the debug loop works on, and no older than S's landing on main.
             assert is_ancestor(root, base, head), (base, head)
             assert is_ancestor(root, way_back.s_landed, base), (way_back.s_landed, base)
-            greens = [
-                row['data'] for row in scene.events(EventType.workflow_verify)
-                if row['task_id'] == 'N' and row['data']['site'] == 'implement'
-            ]
-            debug_loop_green = greens[-1]
+            green = _debug_loop_green(scene)
             # The debug loop's green: its tip is the debugger's work on the tip the debugger was handed.
-            assert debug_loop_green['tip_sha'] != head and is_ancestor(root, head, debug_loop_green['tip_sha']), greens
-            assert is_ancestor(root, debug_loop_green['base_sha'], debug_loop_green['tip_sha']), debug_loop_green
+            assert green['tip_sha'] != head and is_ancestor(root, head, green['tip_sha']), green
+            assert is_ancestor(root, green['base_sha'], green['tip_sha']), green
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_a_verify_budget_spent_on_the_way_back_blocks_n_as_verification_attempts_exhausted(
