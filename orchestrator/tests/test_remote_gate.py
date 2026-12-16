@@ -106,6 +106,21 @@ def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     )
 
 
+def test_the_schedule_wire_classes_are_wire_classes():
+    from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
+
+    assert {WireSelection, ScheduleReport} <= set(wire_classes())
+
+
+def test_the_schedule_dispatch_record_is_off_wire_and_its_report_on_wire():
+    from orchestrator.verify import VerifyResult
+
+    shipped = {f.name for f in wire_fields(VerifyResult)}
+    assert {'schedule_report', 'schedule_dispatch'} <= {f.name for f in dataclasses.fields(VerifyResult)}
+    assert 'schedule_report' in shipped
+    assert 'schedule_dispatch' not in shipped
+
+
 def _one_class(name: str, *fields_: tuple[str, object] | tuple[str, object, object]) -> type:
     return dataclasses.make_dataclass(name, list(fields_))
 

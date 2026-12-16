@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
+import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from _merge_test_schedule_fit import model_fit
 from _merge_test_schedule_fixtures import SchedRepo
 
-from orchestrator.merge_test_schedule import wire
+from orchestrator import verify_runner
+from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_test_schedule import record, wire
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import (
     FileClass,
@@ -30,7 +36,19 @@ from orchestrator.merge_test_schedule.plan import (
     excluded_bits,
     plan_selection,
 )
+from orchestrator.merge_test_schedule.record import ScheduledDispatch
 from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
+from orchestrator.verify import VerifyResult, run_scoped_verification
+from orchestrator.verify_runner import (
+    LocalRunner,
+    MergeVerifySpec,
+    VerifyRunnerPool,
+    build_merge_verify_spec,
+    result_from_dict,
+    result_to_json,
+    spec_from_json,
+    spec_to_json,
+)
 
 _PATHS = ('A/tests/test_a.py', 'A/tests/test_b.py', 'B/tests/test_c.py', 'B/tests/test_d.py', 'B/tests/test_e.py')
 
@@ -198,3 +216,217 @@ def _tree_paths(repo: SchedRepo) -> list[str]:
     entries = GitCli(repo.root).tree_entries('HEAD')
     assert entries is not None
     return list(entries)
+
+
+# ---------------------------------------------------------------------------
+# The runner and the wire: the spec, the remote entry, the local runner, the codec and the pool
+# ---------------------------------------------------------------------------
+
+_RUNNER_FILES = {
+    'alpha/core.py': 'x = 1\n',
+    'alpha/tests/test_a.py': 'def test_a(): pass\n',
+    'alpha/tests/test_b.py': 'def test_b(): pass\n',
+    'beta/tests/test_c.py': 'def test_c(): pass\n',
+}
+
+
+def _runner_modules() -> list[ModuleConfig]:
+    return [
+        ModuleConfig(prefix=prefix, test_command='true', lint_command='true', type_check_command='true')
+        for prefix in ('alpha', 'beta')
+    ]
+
+
+def _runner_config(repo: SchedRepo) -> OrchestratorConfig:
+    return OrchestratorConfig(
+        project_root=repo.root, merge_verify_workspace=True, merge_verify_breadth='full',
+        verify_cold_preprovision_command='',
+    )
+
+
+def _tree_selection(repo: SchedRepo) -> MergeTestSelection:
+    """A selection over *repo*'s HEAD enumeration that leaves every other file out."""
+    return _selection(tuple(enumerate_test_files(_tree_paths(repo))))
+
+
+def _green_result() -> VerifyResult:
+    return VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
+
+
+def _passed_gate():
+    async def _run_unscoped(*_args, **_kwargs) -> SimpleNamespace:
+        return SimpleNamespace(broken=False, failing_subprojects=[], timed_out_subprojects=[])
+    return _run_unscoped
+
+
+class _RecordingScoped:
+    def __init__(self, result: VerifyResult) -> None:
+        self.result = result
+        self.calls: list[tuple[tuple, dict]] = []
+
+    async def __call__(self, *args, **kwargs) -> VerifyResult:
+        self.calls.append((args, kwargs))
+        return self.result
+
+    def module_configs_and_task_files(self) -> tuple[list, object]:
+        ((args, kwargs),) = self.calls
+        return list(args[2]), kwargs['task_files']
+
+
+class TestSpecCarriesTheSelection:
+    def _spec(self, tmp_path, **fields) -> MergeVerifySpec:
+        config = OrchestratorConfig(project_root=tmp_path)
+        spec = build_merge_verify_spec(config, _runner_modules(), None)
+        return dataclasses.replace(spec, **fields)
+
+    def test_round_trips_as_a_wire_selection(self, tmp_path):
+        selection = wire.encode(_selection(), Mode.LOG)
+        restored = spec_from_json(spec_to_json(self._spec(tmp_path, test_selection=selection)))
+        assert isinstance(restored.test_selection, WireSelection)
+        assert restored.test_selection == selection
+
+    def test_a_pre_a2_spec_dict_decodes_to_none(self, tmp_path):
+        legacy = self._spec(tmp_path).to_dict()
+        legacy.pop('test_selection', None)
+        assert MergeVerifySpec.from_dict(legacy).test_selection is None
+
+    def test_the_default_spec_json_carries_no_key(self, tmp_path):
+        """Pinned choice: a None selection leaves the key out, so today's spec JSON is unchanged."""
+        spec = self._spec(tmp_path)
+        assert spec.test_selection is None
+        assert 'test_selection' not in json.loads(spec_to_json(spec))
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestRemoteEntry:
+    async def _run(self, repo: SchedRepo, spec: MergeVerifySpec) -> tuple[VerifyResult, _RecordingScoped]:
+        scoped = _RecordingScoped(_green_result())
+        result = await verify_runner.run_merge_verify_on_worktree(
+            repo.root, _runner_config(repo), spec, merge_sha=repo.head(),
+            run_scoped=scoped, run_unscoped=_passed_gate(),
+        )
+        return result, scoped
+
+    async def test_remote_reports_and_excludes_nothing_scenario_11_log(self, tmp_path):
+        repo = SchedRepo.init(tmp_path / 'repo', _RUNNER_FILES)
+        selection = _tree_selection(repo)
+        spec = build_merge_verify_spec(_runner_config(repo), _runner_modules(), ('alpha/core.py',))
+        scheduled = dataclasses.replace(spec, test_selection=wire.encode(selection, Mode.LOG))
+
+        with_selection, scoped_with = await self._run(repo, scheduled)
+        without_selection, scoped_without = await self._run(repo, spec)
+
+        assert with_selection.schedule_report == ScheduleReport(
+            digest_matched=True, would_exclude=len(selection.excluded),
+        )
+        assert selection.excluded
+        assert without_selection.schedule_report is None
+        assert scoped_with.module_configs_and_task_files() == scoped_without.module_configs_and_task_files()
+
+    async def test_a_selection_over_another_enumeration_is_unmatched(self, tmp_path):
+        repo = SchedRepo.init(tmp_path / 'repo', _RUNNER_FILES)
+        other = _selection(('alpha/tests/test_a.py', 'gamma/tests/test_z.py'))
+        spec = dataclasses.replace(
+            build_merge_verify_spec(_runner_config(repo), _runner_modules(), None),
+            test_selection=wire.encode(other, Mode.LOG),
+        )
+        result, _ = await self._run(repo, spec)
+        assert result.schedule_report == ScheduleReport(digest_matched=False, would_exclude=0)
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestLocalRunner:
+    def _runner(self, repo: SchedRepo, scoped, **kwargs) -> LocalRunner:
+        return LocalRunner(
+            repo.root, _runner_config(repo), _runner_modules(), None,
+            run_scoped=scoped, run_unscoped=_passed_gate(), **kwargs,
+        )
+
+    async def test_no_selection_is_byte_identical_to_today(self, tmp_path):
+        repo = SchedRepo.init(tmp_path / 'repo', _RUNNER_FILES)
+        canned = _green_result()
+        spec = build_merge_verify_spec(_runner_config(repo), _runner_modules(), None)
+        result = await self._runner(repo, _RecordingScoped(canned), test_selection=None).run_merge_verify(
+            repo.head(), spec,
+        )
+        assert result is canned
+        assert result.schedule_report is None
+
+    async def test_a_selection_reports_on_its_own_worktree(self, tmp_path):
+        repo = SchedRepo.init(tmp_path / 'repo', _RUNNER_FILES)
+        selection = _tree_selection(repo)
+        spec = build_merge_verify_spec(_runner_config(repo), _runner_modules(), None)
+        runner = self._runner(
+            repo, _RecordingScoped(_green_result()), test_selection=wire.encode(selection, Mode.LOG),
+        )
+        result = await runner.run_merge_verify(repo.head(), spec)
+        assert result.schedule_report == ScheduleReport(digest_matched=True, would_exclude=len(selection.excluded))
+
+
+class TestResultCodec:
+    def test_schedule_report_survives_the_codec_typed(self):
+        report = ScheduleReport(digest_matched=True, would_exclude=3)
+        result = dataclasses.replace(_green_result(), schedule_report=report)
+        restored = result_from_dict(json.loads(result_to_json(result)))
+        assert isinstance(restored.schedule_report, ScheduleReport)
+        assert restored.schedule_report == report
+
+    def test_no_report_decodes_to_none(self):
+        restored = result_from_dict(json.loads(result_to_json(_green_result())))
+        assert restored.schedule_report is None
+
+
+def _scheduled_over(repo: SchedRepo) -> ScheduledDispatch:
+    selection = _tree_selection(repo)
+    states = tuple(
+        FileState(decision.path, uncovered_members=1, uncovered_moves=0, last_red_at=None, guard=False,
+                  gate_only=False, changed=False)
+        for decision in selection.decisions
+    )
+    snapshot = ScheduleSnapshot(
+        tip_commit=selection.tip_commit, new_members=1, cursor=selection.cursor, files=states,
+        helper_changed_modules=frozenset(), root_input_changed=False, must_run=frozenset(), full_breadth=False,
+        taken_at=_NOW,
+    )
+    return ScheduledDispatch(
+        run_key='rk-pool', configured=Mode.LOG, mode=Mode.LOG, params=_PARAMS, snapshot=snapshot,
+        planned=selection, tree=None,
+    )
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestPoolRow:
+    def _pool(self, repo: SchedRepo, store: EventStore) -> tuple[VerifyRunnerPool, MergeVerifySpec]:
+        config = _runner_config(repo)
+        local = LocalRunner(
+            repo.root, config, _runner_modules(), None,
+            run_scoped=run_scoped_verification, run_unscoped=_passed_gate(),
+        )
+        pool = VerifyRunnerPool([local], event_store=store, task_id='12427')
+        return pool, build_merge_verify_spec(config, _runner_modules(), None)
+
+    async def test_the_row_carries_the_schedule_block(self, tmp_path):
+        repo = SchedRepo.init(tmp_path / 'repo', _RUNNER_FILES)
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        pool, spec = self._pool(repo, store)
+        dispatch = _scheduled_over(repo)
+
+        result = await pool.dispatch(repo.head(), spec, schedule=dispatch)
+
+        (row,) = store.fetch_events_by_type(EventType.merge_verify)
+        assert row['data']['schedule'] == json.loads(
+            json.dumps(record.schedule_block(dispatch, result, runner_is_local=True)),
+        )
+
+    async def test_without_a_schedule_the_row_has_no_schedule_key(self, tmp_path):
+        repo = SchedRepo.init(tmp_path / 'repo', _RUNNER_FILES)
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        pool, spec = self._pool(repo, store)
+
+        await pool.dispatch(repo.head(), spec)
+
+        (row,) = store.fetch_events_by_type(EventType.merge_verify)
+        assert 'schedule' not in row['data']
