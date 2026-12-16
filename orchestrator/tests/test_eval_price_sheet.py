@@ -101,8 +101,9 @@ class TestLoading:
     def test_a_valid_sheet_loads_frozen(self, tmp_path: Path) -> None:
         loaded = load_price_sheet(write_sheet(tmp_path, sheet_document()))
         assert isinstance(loaded, PriceSheet)
+        field = 'verify_usd_per_hour'
         with pytest.raises(ValidationError, match='frozen'):
-            loaded.verify_usd_per_hour = 1.0  # type: ignore[misc]
+            setattr(loaded, field, 1.0)
 
     def test_the_seat_rate_is_the_weekly_seat_price_over_the_weekly_list_limit(
         self, tmp_path: Path,
