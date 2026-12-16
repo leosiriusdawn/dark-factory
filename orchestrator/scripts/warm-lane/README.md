@@ -72,6 +72,7 @@ Copied at reify HEAD `638d97d8aba4de09a603494bfb5f239426fa73ef`
 | `lib_live_refs.sh` | `434fd5a181` | 2026-07-28 |
 | `lib_portable.sh` | `473217c346` | 2026-06-10 |
 | `lib_task_citation.sh` | `d1fea3e2c0` | 2026-09-17 |
+| `lib_warm_lane_worktrees.sh` | `e1543a544f` / `dffe35b355` (reify branch `task/8635`) | 2026-12-16 |
 | `lib_lane_state.sh` | — **dark-factory-native** | 2026-07-30 |
 | `lib_lane_seed.sh` | — **dark-factory-native** | 2026-11-01 |
 
@@ -96,6 +97,15 @@ deliberately NOT ported: `888c7a5fae`, `028779089e`, `84f1b33853` and
 `2c24e35c25`. All four are comment-only, and the 7227 pair cites files that
 exist only in reify. Diffing this file against reify therefore shows Delta 13
 plus those four commits' comment drift. See Delta 13.
+
+**`lib_warm_lane_worktrees.sh` was vendored from a reify BRANCH, not from
+reify main.** **Task 14277** copied it from reify branch `task/8635`:
+`e1543a544f` introduced it, and `dffe35b355` was that branch's tip. Reify task
+8635 had not merged when the copy was made, so a rebase there may rewrite both
+SHAs; diff a later re-sync against the landed form, not against them. The same
+task ported the behaviour of that branch's `warm-lane-gc.sh` and
+`warm-lane-gc-sweep.sh` changes, a further behaviour-only partial re-sync of
+those two scripts; their rows above stay at their old anchors. See Delta 21.
 
 The copy includes reify task 5572's per-lane live-consumer `/proc` check
 (merged as reify `a4bddeaa51`), which is why `lib_live_refs.sh` travels here.
@@ -125,7 +135,9 @@ none. No code path branches on anything reify-specific. (The eleventh,
 coupling it carries runs the other way, to
 `orchestrator/src/orchestrator/`. A twelfth, `lib_lane_seed.sh`, is also
 dark-factory-native: task 7859's skip-unchanged predicate, sourced by
-`warm-lane-gc.sh` — see Delta 14.)
+`warm-lane-gc.sh` — see Delta 14. A thirteenth, `lib_warm_lane_worktrees.sh`,
+is a reify relocation, added by task 14277; the token grep finds nothing in
+it — see Delta 21.)
 
 Five of the eleven source a sibling lib, and none of those libs is among the
 seven scripts the task named — copying only seven would ship five scripts that
@@ -134,7 +146,9 @@ cannot execute:
 - `warm-lane-gc.sh` and `warm-lane-gc-sweep.sh` `source
   "$SCRIPT_DIR/lib_live_refs.sh"` and deliberately `exit 2` when it is absent
   (reify 5572 made that fail-loud so a silently-missing liveness guard cannot
-  recur).
+  recur). Since task 14277 both also source
+  `$SCRIPT_DIR/lib_warm_lane_worktrees.sh` behind the same `exit 2` guard,
+  ordered after every earlier guard. See Delta 21.
 - `warm-lane-audit.sh` sources **two**: `$SCRIPT_DIR/lib_portable.sh`, and —
   since task 3074 — `$SCRIPT_DIR/lib_lane_state.sh`. Both sit behind a guard
   copied in shape from `warm-lane-gc.sh`'s; `lib_portable.sh`'s was added by
@@ -1774,6 +1788,60 @@ this file must re-apply this hunk along with Deltas 15 and 18.
 **Pinned by:** `orchestrator/tests/test_live_refs_lib.py` —
 `TestMountNamespaceTranslation` for the verdicts, `TestScanFootprint` for what
 a negative verdict may list.
+
+### Delta 21 — `warm-lane-gc.sh` / `warm-lane-gc-sweep.sh` take reify task 8635's worktrees-dir env contract
+
+Added by **task 14277**. It is a behaviour-only partial re-sync of both
+scripts at reify branch `task/8635`, tip `dffe35b355`, plus a new vendored lib,
+`lib_warm_lane_worktrees.sh`. Their Provenance rows keep their old anchors.
+
+**The contract.** It is from reify PRD
+`docs/prds/v0_6/warm-lane-scripts-one-lock-one-env-one-oracle.md` L2, D4/D5.
+- `REIFY_WARM_LANE_WORKTREES` names the worktrees dir.
+  `REIFY_WARM_LANE_MOUNT` keeps its one meaning, the XFS mount; with only it
+  set, the worktrees dir is `<mount>/worktrees`. An explicit `--mount` beats
+  both. `warm_lane_worktrees_resolve` does that defaulting.
+- Four alias names are retired: `REIFY_WARM_LANE_GC_MOUNT`,
+  `REIFY_WARM_LANE_GC_WORKTREES_DIR`, `REIFY_WARM_LANE_GC_SWEEP_MOUNT` and
+  `REIFY_LANE_LEAK_WORKTREES`. Setting any of them exits 2, naming it and
+  `REIFY_WARM_LANE_WORKTREES`. `warm_lane_worktrees_refuse_retired` does that.
+  Both scripts call it right after argv and before acting, so `--help` still
+  exits 0.
+- In `warm-lane-gc.sh` the env value is a **DESTRUCTIVE AMBIENT DEFAULT**
+  (reify R7 m8): with either name exported, `reclaim` without `--mount`
+  reclaims that live pool instead of exiting 2. The header and `--help` both
+  say so. The default never fills HALF of the explicit pair: an explicit
+  `--worktrees-dir` or `--base-target` flag switches it off. Otherwise an
+  exported mount would turn a lone `--base-target X` into "reset the live
+  pool's FREE lanes from base X".
+- `warm-lane-gc-sweep.sh` loses its built-in
+  `/home/leo/src/warm-lanes/worktrees` default. With no `--mount` and neither
+  env name set it exits 2, a wiring error, rather than failing open. Fail-open
+  stays reserved for a RESOLVED dir that does not exist, the cold-host case.
+
+**What was left out of the lib.** Reify's copy has a third function,
+`warm_lane_worktrees_warn_if_mount`. It needs `lane_lock_path` from reify's
+`lib_lane_lock.sh`, which dark-factory does not ship and no script here
+defines, so here it could only report that function missing and return 2. Its
+only callers are reify's `warm-lane-audit.sh` and `warm-lane-lock-guard.sh`,
+whose contract was not ported. It is omitted, and the lib's header names this
+directory's two consumers instead of reify's five.
+
+**What was kept rather than ported.** `warm-lane-gc.sh` derives the parent of
+`$MOUNT` by Delta 7's parameter expansion, not reify's `$(dirname "$MOUNT")`.
+The fork gate in `test_warm_lane_scripts_shipped.py` scans every shipped
+`.sh`. In each script the new guard sits after every existing sibling guard,
+so each older missing-sibling test still names its own lib.
+
+**Runtime is unchanged.** No producer sets a retired name. The installed
+`reify-warm-lane-gc.service` drop-in passes `--mount` to the sweep
+explicitly, and `git_ops.py::GitOps._run_warm_lane_gc_reclaim` always passes
+`--mount` to gc. Both facts were read from the unit files and the source on
+2026-12-16; the running unit's environment was not inspected.
+
+**Pinned by:** `test_warm_lane_gc.sh` A5, A13 and H7-H10;
+`test_warm_lane_gc_sweep.sh` Block E; and the `SOURCED_LIBS` and
+`FAIL_LOUD_FRAGMENTS` entries in `test_warm_lane_scripts_shipped.py`.
 
 ## Sibling-seed defaults, and who resolves them
 

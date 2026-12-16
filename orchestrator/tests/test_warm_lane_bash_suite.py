@@ -284,7 +284,7 @@ _HOSTILE_ENV_KEYS = ('GIT_DIR', 'GIT_WORK_TREE')
 #: A PREFIX rule, not a name list.  The relocated scripts read ~30 ``REIFY_*``
 #: override/seam variables (``REIFY_WARM_LANE_MOUNT``,
 #: ``REIFY_WARM_LANE_AUDIT_STATE_DIR``, ``REIFY_WARM_LANE_AUDIT_SAFETY``,
-#: ``REIFY_WARM_LANE_GC_PROTECT_GLOB``, ``REIFY_WARM_LANE_GC_MOUNT``,
+#: ``REIFY_WARM_LANE_GC_PROTECT_GLOB``, ``REIFY_WARM_LANE_WORKTREES``,
 #: ``REIFY_WARM_LANE_SUDO``, ``REIFY_WARM_LANE_ALLOW_MKFS``, …), and the reasoning
 #: that made ``REIFY_WARM_LANE_MOUNT`` hostile applies unchanged to every sibling:
 #: this host also develops reify, so an operator debugging warm lanes there may
@@ -417,7 +417,9 @@ def test_every_invocable_script_has_ported_coverage() -> None:
       relocated scripts) and therefore travels UNEXERCISED — the standing gap
       ``lib_portable.sh``'s ``allocate_free_port`` and ``portable_timeout``
       already carry, recorded in
-      ``orchestrator/scripts/warm-lane/README.md`` Delta 11 (task 5566).
+      ``orchestrator/scripts/warm-lane/README.md`` Delta 11 (task 5566);
+    * ``lib_warm_lane_worktrees.sh`` by ``test_warm_lane_gc.sh`` A13 and
+      H7-H10, and by ``test_warm_lane_gc_sweep.sh`` Block E (task 14277).
     """
     invocable = {
         p.name for p in WARM_LANE_SCRIPT_DIR.glob('*.sh')
