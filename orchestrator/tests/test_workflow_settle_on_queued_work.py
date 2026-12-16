@@ -50,6 +50,7 @@ from orchestrator.queued_work_settle import (
     UNKNOWN_CATEGORY,
     WAIT_CATEGORY,
 )
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import RequeueLane
 from orchestrator.workflow import WorkflowOutcome
 
@@ -386,10 +387,12 @@ def _first_enqueue_times(scene: BoundaryScene, task_id: str) -> set[str]:
 
 @dataclass
 class _AtDebugger:
-    """What held when N's debugger was called: N's attempt state and whether N had submitted."""
+    """What held when N's debugger was called: N's attempt state, whether N had submitted, its base commit and its tip."""
 
     states: list[AttemptState | None] = field(default_factory=list)
     requests: list[int] = field(default_factory=list)
+    bases: list[str | None] = field(default_factory=list)
+    heads: list[str] = field(default_factory=list)
 
 
 def _watch_debugger(scene: BoundaryScene) -> _AtDebugger:
@@ -399,6 +402,8 @@ def _watch_debugger(scene: BoundaryScene) -> _AtDebugger:
         if call.task_id == 'N' and call.role == 'debugger':
             seen.states.append(_attempt_state(scene, 'N'))
             seen.requests.append(len(_requests_of(scene, 'N')))
+            seen.bases.append(TaskArtifacts.for_task(call.cwd, 'N').read_base_commit())
+            seen.heads.append(call.head)
 
     scene.agents.on_call = on_call
     return seen
@@ -410,6 +415,33 @@ def _reviewed_after_debugger(scene: BoundaryScene, task_id: str) -> bool:
     return any(
         call.role.startswith('reviewer') and call.head != calls[debugger].head for call in calls[debugger + 1:]
     )
+
+
+@dataclass(frozen=True)
+class _WayBackAfterTheReplay:
+    """How N's way back after the replay went: what held at its debugger, its first-enqueue stamps, S's landing and N's report."""
+
+    at_debugger: _AtDebugger
+    stamped: set[str]
+    s_landed: str
+    report: TaskReport | None
+
+
+async def _go_back_after_the_replay(scene: BoundaryScene) -> _WayBackAfterTheReplay:
+    """S lands changed while N waits; N's verify after the replay onto main is red, so N goes back to its debug loop, then lands."""
+    await _seed(scene, 'f.py')
+    s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+    scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+    # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
+    scene.verify.script['N'] = [True, False, False]
+    at_debugger = _watch_debugger(scene)
+    n_slot = scene.start(pending('N', 'f.py'))
+    await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+    stamped = _first_enqueue_times(scene, 'N')
+
+    s_landed = await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
+    report = await wait_responsive(n_slot, label="N's slot ends")
+    return _WayBackAfterTheReplay(at_debugger, stamped, s_landed, report)
 
 
 class TestRow28TheWayBackToTheDebugLoop:
@@ -452,55 +484,47 @@ class TestRow28TheWayBackToTheDebugLoop:
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
-            await _seed(scene, 'f.py')
-            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
-            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
-            # Green at the task verify, red at the settle, red again in the debug loop until the debugger fixes it.
-            scene.verify.script['N'] = [True, False, False]
-            at_debugger = _watch_debugger(scene)
-            n_slot = scene.start(pending('N', 'f.py'))
-            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
-            stamped = _first_enqueue_times(scene, 'N')
+            way_back = await _go_back_after_the_replay(scene)
 
-            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
-            report = await wait_responsive(n_slot, label="N's slot ends")
-
+            report = way_back.report
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
-            assert at_debugger.states == [AttemptState.WORKING]
-            assert at_debugger.requests == [0]
+            assert way_back.at_debugger.states == [AttemptState.WORKING]
+            assert way_back.at_debugger.requests == [0]
             assert _reviewed_after_debugger(scene, 'N')
             assert await _on_main(scene, 'f.py') == _text(l1='s', l10='n')
             [n_request] = _requests_of(scene, 'N')
             assert n_request.submitted_by_settle is True
-            assert _first_enqueue_times(scene, 'N') == stamped and len(stamped) == 1
+            assert _first_enqueue_times(scene, 'N') == way_back.stamped and len(way_back.stamped) == 1
 
     @pytest.mark.defect('followup:12590:5dde09c7693b593b')
     async def test_a_red_verify_after_the_replay_leaves_the_base_commit_on_main_for_the_debug_loop(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The replay put the branch on main and dropped the stack-base record, so the base is main's, not the stacked base."""
+        """The replay put the branch on main and dropped the stack-base record, so the base is main's, not the stacked base.
+
+        Both copies of the base are read: the artifacts' at the debugger call,
+        and the workflow's own on the workflow_verify row of the debug loop's green.
+        """
         async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
-            await _seed(scene, 'f.py')
-            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
-            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
-            scene.verify.script['N'] = [True, False, False]
-            base_at_debugger: list[str] = []
+            way_back = await _go_back_after_the_replay(scene)
 
-            def on_call(call: AgentCall) -> None:
-                if call.task_id == 'N' and call.role == 'debugger':
-                    base = TaskArtifacts.for_task(call.cwd, 'N').read_base_commit()
-                    base_at_debugger.append(base or '')
-
-            scene.agents.on_call = on_call
-            n_slot = scene.start(pending('N', 'f.py'))
-            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
-
-            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's as landed\n'}, s_request)
-            report = await wait_responsive(n_slot, label="N's slot ends")
-
+            report = way_back.report
             assert report is not None and report.outcome == WorkflowOutcome.DONE, report
-            [base] = base_at_debugger
-            assert is_ancestor(scene.git_ops.project_root, base, 'main'), base
+            root = scene.git_ops.project_root
+            [base] = way_back.at_debugger.bases
+            [head] = way_back.at_debugger.heads
+            assert base is not None
+            # On the history of the tip the debug loop works on, and no older than S's landing on main.
+            assert is_ancestor(root, base, head), (base, head)
+            assert is_ancestor(root, way_back.s_landed, base), (way_back.s_landed, base)
+            greens = [
+                row['data'] for row in scene.events(EventType.workflow_verify)
+                if row['task_id'] == 'N' and row['data']['site'] == 'implement'
+            ]
+            debug_loop_green = greens[-1]
+            # The debug loop's green: its tip is the debugger's work on the tip the debugger was handed.
+            assert debug_loop_green['tip_sha'] != head and is_ancestor(root, head, debug_loop_green['tip_sha']), greens
+            assert is_ancestor(root, debug_loop_green['base_sha'], debug_loop_green['tip_sha']), debug_loop_green
 
     @pytest.mark.mocks_dry_run_unblock
     async def test_a_verify_budget_spent_on_the_way_back_blocks_n_as_verification_attempts_exhausted(
