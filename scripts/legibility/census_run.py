@@ -710,13 +710,14 @@ def _unlanded(
             "fire again."
         )
     else:
+        left_in = rollback.left_in if rollback.left_in is not None else "the checkout"
         summary = (
             f"{refusal.headline} ({project_id}): rollback "
-            "INCOMPLETE, outputs still dirty in the checkout"
+            f"INCOMPLETE, outputs left in {left_in}"
         )
         state_line = (
-            "census-state.json may still carry the advanced last_census_at "
-            "in the working tree."
+            f"census-state.json in {left_in} may still carry the advanced "
+            "last_census_at; main's census-state was not advanced by this run."
         )
     detail = (
         f"{refusal.cause}\n\n"
