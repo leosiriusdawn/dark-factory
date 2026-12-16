@@ -239,6 +239,72 @@ class TestMergeDeepReloadDisposition:
         assert submodel.chain_cap == 6
 
 
+class TestChainTipHosts:
+    """``merge_deep.chain_tip_hosts`` (task 7825): which verify hosts may run a
+    deep chain's tip. ``any`` (the default) or ``remote_only``; validated at
+    load, green-tier, and its meaning lives in ``allows_chain_tip``.
+
+    The default is declared on the Field only (the task's S16 amendment), so no
+    test here reads defaults.yaml for this leaf.
+    """
+
+    def test_default_is_any(self):
+        assert MergeDeepConfig().chain_tip_hosts == 'any'
+
+    @pytest.mark.parametrize('bad_value', ['remote', 'local_only', 'ANY', ''])
+    def test_unknown_value_rejected_at_construction(self, bad_value):
+        with pytest.raises(ValidationError):
+            MergeDeepConfig(chain_tip_hosts=bad_value)  # type: ignore[arg-type]
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_unknown_value_rejected_at_load(self):
+        """The nested dict shape a project YAML deserializes into fails at load,
+        not at the first dispatch (mirrors test_negative_cap_rejected_at_load).
+        """
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(merge_deep={'chain_tip_hosts': 'remote'})  # type: ignore[arg-type]
+
+    def test_project_yaml_loads_through_and_censuses_clean(self, tmp_path):
+        project_cfg = tmp_path / 'orchestrator.yaml'
+        project_cfg.write_text(yaml.dump({'merge_deep': {'chain_tip_hosts': 'remote_only'}}))
+        cfg = load_config(project_cfg)
+        assert cfg.merge_deep.chain_tip_hosts == 'remote_only'
+        assert census_config_keys(project_cfg).unknown == []
+
+    @pytest.mark.parametrize(
+        ('hosts', 'is_local', 'allowed'),
+        [
+            ('any', True, True),
+            ('any', False, True),
+            ('remote_only', True, False),
+            ('remote_only', False, True),
+        ],
+        ids=['any-local', 'any-remote', 'remote_only-local', 'remote_only-remote'],
+    )
+    def test_allows_chain_tip_truth_table(self, hosts, is_local, allowed):
+        assert MergeDeepConfig(chain_tip_hosts=hosts).allows_chain_tip(is_local=is_local) is allowed
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_reload_applies_in_place(self):
+        """Green tier: an edit is an applied candidate, never restart-required,
+        and lands on the HELD submodel (invariant I3), so the next dispatch
+        reads it.
+        """
+        live = OrchestratorConfig(merge_deep=MergeDeepConfig(chain_cap=6))
+        fresh = OrchestratorConfig(
+            merge_deep=MergeDeepConfig(chain_cap=6, chain_tip_hosts='remote_only'),
+        )
+        diff = diff_config(live, fresh)
+        assert 'merge_deep.chain_tip_hosts' in diff.applied_candidates
+        assert 'merge_deep.chain_tip_hosts' not in diff.restart_required
+
+        submodel = live.merge_deep
+        report = apply_reload(live, fresh)
+        assert report['applied']['merge_deep.chain_tip_hosts'] == {'old': 'any', 'new': 'remote_only'}
+        assert live.merge_deep is submodel
+        assert submodel.chain_tip_hosts == 'remote_only'
+
+
 @pytest.mark.usefixtures("code_default_config")
 class TestHarnessReloadAppliesChainCap:
     """The user-observable signal named in the task description: an operator
