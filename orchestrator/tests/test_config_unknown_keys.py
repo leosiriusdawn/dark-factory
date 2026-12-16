@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _shipped_config import REPO_ROOT
 from click.testing import CliRunner
 from shared.task_metadata import RETIRED_ROLE_NAMES
 
@@ -40,6 +41,20 @@ def _write_yaml(tmp_path: Path, data, name: str = 'orchestrator.yaml') -> Path:
     p = tmp_path / name
     p.write_text(yaml.dump(data))
     return p
+
+
+# --- retired sections (task 12326) -------------------------------------------
+
+
+def test_a_fairness_block_is_an_unknown_key(tmp_path):
+    """The retired fairness section is reported, so an operator deletes it."""
+    p = _write_yaml(tmp_path, {'fairness': {'skip_threshold': 3}})
+    assert 'fairness' in [uk.path for uk in census_unknown_config_keys(p)]
+
+
+def test_the_shipped_config_has_no_unknown_keys():
+    """dark-factory-orchestrator.yaml carries no retired or misspelled key."""
+    assert census_unknown_config_keys(REPO_ROOT / 'dark-factory-orchestrator.yaml') == []
 
 
 # --- (a) clean config → empty census -----------------------------------------
