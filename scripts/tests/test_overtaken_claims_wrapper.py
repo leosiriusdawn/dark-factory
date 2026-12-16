@@ -7,7 +7,9 @@ harness is a copy of scripts/tests/test_link_heal_sweep_wrapper.py's, with a
 recorder that answers ``roots`` and fails the commands a row asks it to.
 
 An autouse fixture puts a fake ``systemctl`` first on PATH, so no row reaches
-the host's real fused-memory.service when the wrapper reads its roots.
+the host's real fused-memory.service when the wrapper reads its roots. Its
+Environment lines come from
+scripts/tests/fused_memory_unit_environment.py::unit_environment_line.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fused_memory_unit_environment import unit_environment_line
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -66,22 +69,6 @@ _UNIT = 'fused-memory.service'
 _UNIT_ROOTS = '/srv/a,/srv/b'
 
 
-def _unit_environment_line(roots_token: str | None = None) -> str:
-    """One `systemctl show -p Environment` line in the measured real shape.
-
-    The roots assignment sits mid-line and a double-quoted token holding
-    spaces follows it (tests/scripts/test_find_escalation_port.py pins the
-    real line). None leaves the variable out: a bare `Environment=`.
-    """
-    if roots_token is None:
-        return 'Environment=\n'
-    return (
-        'Environment=CONFIG_PATH=/opt/fake/fused-memory/config/config.yaml '
-        f'MEM0_TELEMETRY=false {roots_token} '
-        '"FUSED_MEMORY_PREDONE_HOOK_X=/opt/x --task {id}"\n'
-    )
-
-
 @pytest.fixture(autouse=True)
 def fake_unit(tmp_path, monkeypatch, fake_recorder):
     """A fake `systemctl` first on PATH, its unit declaring no roots; returns its installer.
@@ -92,7 +79,7 @@ def fake_unit(tmp_path, monkeypatch, fake_recorder):
     """
     bin_dir = tmp_path / 'systemctl-bin'
 
-    def _install(environment_line: str = _unit_environment_line()):
+    def _install(environment_line: str = unit_environment_line()):
         return fake_recorder(
             'systemctl', bin_dir=bin_dir, exit_code=1,
             replies={'show': {'stdout': environment_line, 'exit_code': 0}},
@@ -317,7 +304,7 @@ def test_a_uv_bin_pin_that_is_not_executable_never_falls_through(tmp_path):
 
 def test_every_command_gets_the_roots_of_the_installed_fused_memory_unit(tmp_path, fake_unit):
     """`roots`, every rebuild and `sweep` build their project map from these roots."""
-    systemctl = fake_unit(_unit_environment_line(f'{_ROOTS_VAR}={_UNIT_ROOTS}'))
+    systemctl = fake_unit(unit_environment_line(f'{_ROOTS_VAR}={_UNIT_ROOTS}'))
 
     result, repo, state_path = _seamed_run(tmp_path, roots=('/srv/a', '/srv/b'))
     assert result.returncode == 0, _diag(result)
@@ -336,7 +323,7 @@ def test_every_command_gets_the_roots_of_the_installed_fused_memory_unit(tmp_pat
 
 def test_the_units_roots_replace_a_differing_inherited_value(tmp_path, fake_unit, monkeypatch):
     """The inherited value stands in for a hand-made drop-in on the timer's unit."""
-    fake_unit(_unit_environment_line(f'{_ROOTS_VAR}={_UNIT_ROOTS}'))
+    fake_unit(unit_environment_line(f'{_ROOTS_VAR}={_UNIT_ROOTS}'))
     monkeypatch.setenv(_ROOTS_VAR, '/srv/stale')
 
     result, _, state_path = _seamed_run(tmp_path, roots=('/srv/a',))

@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fused_memory_unit_environment import unit_environment_line
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -69,10 +70,10 @@ def _run_wrapper(
     env["PATH"] = f"{recorder.bin_dir}{os.pathsep}{env['PATH']}"
     env["FLAG_MARKER_SWEEP_CMD"] = "fake-sweep-recorder"
     env["REPO"] = str(fake_repo)
-    # Always scrubbed first so the suite is hermetic: the wrapper's registry
-    # import only fires when this is empty, and an inherited value from the
-    # developer's shell would make the resolution tests environment-dependent.
-    # `extra_env` can still set it back.
+    # Always scrubbed first so the suite is hermetic: the wrapper always reads
+    # the unit and WARNs when an inherited value differs from the unit's, so a
+    # value inherited from the developer's shell would add that WARNING to
+    # every resolution row. `extra_env` can still set it back.
     env.pop("DASHBOARD_KNOWN_PROJECT_ROOTS", None)
     if project_ids is None:
         env.pop("FLAG_MARKER_SWEEP_PROJECT_IDS", None)
@@ -522,13 +523,10 @@ if args[:1] == ["show"]:
 sys.exit(1)
 '''
 
-# The value the fake unit reports, mirroring the MEASURED shape of the real
-# `systemctl --user show fused-memory.service -p Environment` output: a single
-# space-separated Environment= line with the roots comma-joined.
+# The line the fake unit reports, with the roots comma-joined.
 _FAKE_UNIT_ROOTS = "/a/dark-factory,/b/reify"
-_FAKE_UNIT_ENVIRONMENT_LINE = (
-    "Environment=CONFIG_PATH=/x/config.yaml "
-    f"DASHBOARD_KNOWN_PROJECT_ROOTS={_FAKE_UNIT_ROOTS} MEM0_TELEMETRY=false"
+_FAKE_UNIT_ENVIRONMENT_LINE = unit_environment_line(
+    f"DASHBOARD_KNOWN_PROJECT_ROOTS={_FAKE_UNIT_ROOTS}",
 )
 
 
@@ -678,15 +676,22 @@ def test_wrapper_warns_loud_when_registry_resolution_is_empty(fake_recorder, tmp
     assert swept == ["dark_factory"], (
         f"Expected the dark_factory fallback sweep; swept={swept!r} calls={calls!r}"
     )
-    assert "WARNING" in result.stderr, (
-        f"Expected a WARNING on stderr so the narrowing is visible in the "
-        f"journal; stderr={result.stderr!r}"
+    # Asserted on the wrapper's own fallback line: the roots lib's WARNING
+    # and the per-project "sweeping" line also name the variable and the
+    # project, so stderr as a whole would pass without it.
+    fallback_lines = [
+        line for line in result.stderr.splitlines() if "narrowing this drain" in line
+    ]
+    assert len(fallback_lines) == 1, (
+        f"Expected one narrowed-fallback line on stderr so the narrowing is "
+        f"visible in the journal; stderr={result.stderr!r}"
     )
-    assert "dark_factory" in result.stderr, (
-        f"Expected the WARNING to name the narrowed fallback; "
-        f"stderr={result.stderr!r}"
+    fallback = fallback_lines[0]
+    assert "WARNING" in fallback, f"fallback={fallback!r}"
+    assert "project_id=dark_factory" in fallback, (
+        f"Expected the WARNING to name the narrowed fallback; fallback={fallback!r}"
     )
-    assert "DASHBOARD_KNOWN_PROJECT_ROOTS" in result.stderr, (
+    assert "DASHBOARD_KNOWN_PROJECT_ROOTS" in fallback, (
         f"Expected the WARNING to name the likely cause so it is actionable; "
-        f"stderr={result.stderr!r}"
+        f"fallback={fallback!r}"
     )

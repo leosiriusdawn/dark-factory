@@ -7,10 +7,8 @@ import_known_project_roots, then prints DASHBOARD_KNOWN_PROJECT_ROOTS (or
 its caller's `set -e`.
 
 The fake `systemctl` is scripts/tests/conftest.py::fake_recorder. Its
-Environment lines mirror the measured shape pinned in
-tests/scripts/test_find_escalation_port.py: one `Environment=` prefix, the
-roots assignment in the middle, and a double-quoted token holding spaces
-after it.
+Environment lines come from
+scripts/tests/fused_memory_unit_environment.py::unit_environment_line.
 """
 from __future__ import annotations
 
@@ -20,6 +18,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fused_memory_unit_environment import unit_environment_line
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -43,23 +42,6 @@ _PROBE_SRC = (
 )
 
 _UNIT_ROOTS = "/srv/a,/srv/b"
-
-
-def _environment_line(roots_token: str | None) -> str:
-    """One `systemctl show -p Environment` line, with *roots_token* mid-line.
-
-    *roots_token* is the whole token as systemd prints it, quotes included;
-    None leaves the variable out of the unit.
-    """
-    tokens = [
-        "Environment=CONFIG_PATH=/opt/fake/fused-memory/config/config.yaml",
-        "PROJECT_ROOT=/opt/fake/dark-factory",
-        "MEM0_TELEMETRY=false",
-    ]
-    if roots_token is not None:
-        tokens.append(roots_token)
-    tokens.append('"FUSED_MEMORY_PREDONE_HOOK_X=/opt/x --task {id}"')
-    return " ".join(tokens) + "\n"
 
 
 def _run_probe(
@@ -109,10 +91,14 @@ def _assert_warns_naming_var_and_unit(result: subprocess.CompletedProcess[str]) 
     assert UNIT in result.stderr, _diag(result)
 
 
-def test_imports_the_units_roots_from_one_show_call(tmp_path, fake_recorder):
+_POSITIONS = ("first", "middle", "last")
+
+
+@pytest.mark.parametrize("position", _POSITIONS)
+def test_imports_the_units_roots_from_one_show_call(tmp_path, fake_recorder, position):
     result, recorder = _run_probe(
         tmp_path, fake_recorder,
-        stdout=_environment_line(f"{VAR}={_UNIT_ROOTS}"),
+        stdout=unit_environment_line(f"{VAR}={_UNIT_ROOTS}", position=position),
     )
 
     assert result.returncode == 0, _diag(result)
@@ -121,14 +107,15 @@ def test_imports_the_units_roots_from_one_show_call(tmp_path, fake_recorder):
     assert "WARNING" not in result.stderr, _diag(result)
 
 
-def test_reads_a_quoted_assignment_whole(tmp_path, fake_recorder):
+@pytest.mark.parametrize("position", _POSITIONS)
+def test_reads_a_quoted_assignment_whole(tmp_path, fake_recorder, position):
     """systemd double-quotes an assignment whose value holds whitespace; the
     value must not be truncated at the space."""
     quoted_roots = "/srv/with space,/srv/b"
 
     result, _recorder = _run_probe(
         tmp_path, fake_recorder,
-        stdout=_environment_line(f'"{VAR}={quoted_roots}"'),
+        stdout=unit_environment_line(f'"{VAR}={quoted_roots}"', position=position),
     )
 
     assert result.returncode == 0, _diag(result)
@@ -139,7 +126,7 @@ def test_reads_a_quoted_assignment_whole(tmp_path, fake_recorder):
 def test_units_value_replaces_a_differing_inherited_value(tmp_path, fake_recorder):
     result, _recorder = _run_probe(
         tmp_path, fake_recorder,
-        stdout=_environment_line(f"{VAR}={_UNIT_ROOTS}"),
+        stdout=unit_environment_line(f"{VAR}={_UNIT_ROOTS}"),
         inherited="/srv/stale",
     )
 
@@ -151,7 +138,7 @@ def test_units_value_replaces_a_differing_inherited_value(tmp_path, fake_recorde
 def test_an_inherited_value_equal_to_the_units_is_kept_quietly(tmp_path, fake_recorder):
     result, _recorder = _run_probe(
         tmp_path, fake_recorder,
-        stdout=_environment_line(f"{VAR}={_UNIT_ROOTS}"),
+        stdout=unit_environment_line(f"{VAR}={_UNIT_ROOTS}"),
         inherited=_UNIT_ROOTS,
     )
 
@@ -186,7 +173,7 @@ def test_a_failing_systemctl_keeps_the_inherited_value_and_warns(
 ):
     result, _recorder = _run_probe(
         tmp_path, fake_recorder,
-        stdout=_environment_line(f"{VAR}={_UNIT_ROOTS}"),
+        stdout=unit_environment_line(f"{VAR}={_UNIT_ROOTS}"),
         show_exit_code=1,
         inherited=inherited,
     )
@@ -194,6 +181,7 @@ def test_a_failing_systemctl_keeps_the_inherited_value_and_warns(
     assert result.returncode == 0, _diag(result)
     assert result.stdout == (UNSET if inherited is None else inherited), _diag(result)
     _assert_warns_naming_var_and_unit(result)
+    assert "exited 1" in result.stderr, _diag(result)
 
 
 @pytest.mark.parametrize("inherited", [None, "/srv/inherited"])
@@ -201,13 +189,15 @@ def test_a_quoted_value_with_a_backslash_escape_is_refused(
     tmp_path, fake_recorder, inherited,
 ):
     """A systemd escape sequence is never decoded, so the value is refused
-    rather than exported mis-decoded."""
+    rather than exported mis-decoded. The WARNING says it was refused, not
+    missing: a unit that declares no roots leaves the same outcome."""
     result, _recorder = _run_probe(
         tmp_path, fake_recorder,
-        stdout=_environment_line(f'"{VAR}=/srv/with\\"quote,/srv/b"'),
+        stdout=unit_environment_line(f'"{VAR}=/srv/with\\"quote,/srv/b"'),
         inherited=inherited,
     )
 
     assert result.returncode == 0, _diag(result)
     assert result.stdout == (UNSET if inherited is None else inherited), _diag(result)
     _assert_warns_naming_var_and_unit(result)
+    assert "backslash" in result.stderr, _diag(result)
