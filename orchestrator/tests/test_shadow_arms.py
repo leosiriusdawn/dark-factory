@@ -536,6 +536,23 @@ class TestBlockCompleteness:
         with pytest.raises(ValueError, match=rf'\b{event_id}\b'):
             read_arm_skips(project.db_path, ShadowShape.IMPLEMENTER, None)
 
+    @pytest.mark.parametrize('data', [
+        {'reason': 'concurrency_full', 'shape': 'implementer', 'candidate': ALPHA},
+        {'reason': ShadowSkipReason.NO_CREDENTIALS.value, 'shape': 'retired-shape', 'candidate': ALPHA},
+    ])
+    def test_a_skip_of_a_retired_reason_or_shape_is_not_parsed(self, project, data):
+        # Task 11756 retired concurrency_full: a skip outside this shape's
+        # arm gates never reaches the strict parse, so a retired vocabulary
+        # entry cannot crash the report.
+        EventStore(project.db_path, 'run-shadow').emit(
+            EventType.shadow_cell_skipped, task_id='t1', data=data,
+        )
+        _skip(project, ALPHA, 't2', ShadowSkipReason.NO_CREDENTIALS)
+
+        skips = read_arm_skips(project.db_path, ShadowShape.IMPLEMENTER, None)
+
+        assert [skip.task_id for skip in skips] == ['t2']
+
     def test_the_text_form_is_one_row_per_shape_and_candidate_under_its_title(self, project):
         _seed(project, CTL, 't1')
         _seed(project, ALPHA, 't1')

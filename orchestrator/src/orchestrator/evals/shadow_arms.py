@@ -370,21 +370,34 @@ def read_arm_skips(
 
     A failed read raises rather than reading as no skips (INV-11). A dated
     window keeps a skip by its event timestamp; a served_model window keeps
-    none, because a skipped arm served nothing.
+    none, because a skipped arm served nothing. Only the events whose raw
+    payload names *shape* and an arm-gate reason are parsed strictly, so a
+    skip in a vocabulary since retired (a block-gate reason such as task
+    11756's concurrency_full, or a retired shape) cannot crash the report.
     """
     if not db_path.is_file():
         raise RunsDbMissingError(db_path)
     events = EventStore(db_path, _SKIP_READER).fetch_events_by_type_all_runs(
         EventType.shadow_cell_skipped, fire_safe=False,
     )
-    skips = [ArmSkip.from_event(event) for event in events]
+    skips = [ArmSkip.from_event(event) for event in events if _may_be_arm_skip_of(event, shape)]
     if window is not None and window.served_model is not None:
         return ()
     return tuple(
         skip for skip in skips
-        if skip.shape is shape and skip.reason in ARM_SKIP_REASONS
-        and (window is None or window.admits_instant(skip.timestamp))
+        if window is None or window.admits_instant(skip.timestamp)
     )
+
+
+_ARM_SKIP_REASON_VALUES = frozenset(reason.value for reason in ARM_SKIP_REASONS)
+
+
+def _may_be_arm_skip_of(event: Mapping[str, Any], shape: ShadowShape) -> bool:
+    """Whether *event*'s raw payload names *shape* and an arm-gate reason; a payload that is not a mapping is kept, so its parse raises."""
+    data = event['data']
+    if not isinstance(data, Mapping):
+        return True
+    return data.get('shape') == shape.value and data.get('reason') in _ARM_SKIP_REASON_VALUES
 
 
 @dataclass(frozen=True)
