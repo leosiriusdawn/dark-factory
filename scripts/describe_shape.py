@@ -73,6 +73,10 @@ class Presence(enum.StrEnum):
     REQUIRED = 'required'
     DEFAULT = 'default'
     MAY_BE_ABSENT = 'may be absent'
+    NOT_INIT = 'not an __init__ parameter'
+
+
+_UNANNOTATED = '(unannotated)'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -92,11 +96,16 @@ class ModelField:
     default_text: str | None
 
     def __post_init__(self) -> None:
-        if (self.default_text is not None) != (self.presence is Presence.DEFAULT):
+        # A default is mandatory for DEFAULT, optional for NOT_INIT (a dataclass
+        # field(init=False) may or may not have one), and meaningless otherwise.
+        has_default = self.default_text is not None
+        if has_default != (self.presence is Presence.DEFAULT) and (
+            self.presence is not Presence.NOT_INIT
+        ):
             raise ValueError(
-                f'ModelField {self.name!r}: default_text must be set exactly when '
-                f'presence is default (presence={self.presence.value!r}, '
-                f'default_text={self.default_text!r})'
+                f'ModelField {self.name!r}: default_text must be set when presence is '
+                f'default, may be set when it is not-init, and never otherwise '
+                f'(presence={self.presence.value!r}, default_text={self.default_text!r})'
             )
 
     @property
@@ -166,14 +175,35 @@ def resolve_target(text: str) -> object:
 # --- model description --------------------------------------------------------
 
 
+_FORWARD_REF_REPR = re.compile(r"ForwardRef\((['\"])(.*?)\1[^()]*\)")
+
+
 def _type_text(annotation: object) -> str:
     if isinstance(annotation, str):
         return annotation
+    if isinstance(annotation, typing.ForwardRef):
+        return annotation.__forward_arg__
     if annotation is type(None):
         return 'None'
     if isinstance(annotation, type) and not isinstance(annotation, types.GenericAlias):
         return annotation.__name__
-    return repr(annotation).replace('typing.', '')
+    return _FORWARD_REF_REPR.sub(r'\2', repr(annotation).replace('typing.', ''))
+
+
+def _annotation_texts(klass: type) -> dict[str, object]:
+    """A class's own annotations without evaluating them, so a missing name cannot raise.
+
+    Before 3.14 ``inspect.get_annotations`` returns what the class body stored:
+    strings under postponed annotations, or ForwardRef objects a TypedDict made
+    of quoted ones. From 3.14 (PEP 649) the default format evaluates the
+    annotations again and raises the NameError being recovered from, so the
+    source text is asked for instead.
+    """
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return dict(annotationlib.get_annotations(klass, format=annotationlib.Format.STRING))
+    return dict(inspect.get_annotations(klass))
 
 
 _QUALIFIERS = (typing.Required, typing.NotRequired)
@@ -201,7 +231,7 @@ def _resolve_hints(cls: type) -> _Hints:
         resolved = typing.get_type_hints(cls, include_extras=True)
     except NameError as exc:  # an annotation names a symbol absent at runtime (TYPE_CHECKING)
         return _Hints(
-            dict(inspect.get_annotations(cls)),
+            _annotation_texts(cls),
             {},
             f'annotations unresolvable ({exc}): types are raw annotation text',
         )
@@ -219,7 +249,7 @@ def _resolve_hints(cls: type) -> _Hints:
 def _all_annotations(cls: type) -> dict[str, object]:
     merged: dict[str, object] = {}
     for klass in reversed(cls.__mro__):
-        merged.update(inspect.get_annotations(klass))
+        merged.update(_annotation_texts(klass))
     return merged
 
 
@@ -272,7 +302,10 @@ def _read_dataclass(cls: type) -> ModelShape:
         elif field.default_factory is not dataclasses.MISSING:
             default = _factory_text(field.default_factory)
         type_text = _type_text(hints.types.get(field.name, field.type))
-        presence = Presence.REQUIRED if default is None else Presence.DEFAULT
+        if not field.init:
+            presence = Presence.NOT_INIT
+        else:
+            presence = Presence.REQUIRED if default is None else Presence.DEFAULT
         fields.append(ModelField(field.name, type_text, presence, default))
     return ModelShape(ModelKind.DATACLASS, None, tuple(fields), hints.fallback_note)
 
@@ -283,7 +316,7 @@ def _read_namedtuple(cls: type) -> ModelShape:
     fields = tuple(
         ModelField(
             name,
-            _type_text(hints.types.get(name, 'object')),
+            _type_text(hints.types.get(name, _UNANNOTATED)),
             Presence.DEFAULT if name in defaults else Presence.REQUIRED,
             repr(defaults[name]) if name in defaults else None,
         )
@@ -358,6 +391,10 @@ def _status_text(field: ModelField) -> str:
             return f'default {field.default_text}'
         case Presence.MAY_BE_ABSENT:
             return 'optional (may be absent)'
+        case Presence.NOT_INIT:
+            if field.default_text is None:
+                return 'not an __init__ parameter'
+            return f'not an __init__ parameter, default {field.default_text}'
 
 
 def render_model(target_text: str, shape: ModelShape) -> str:
@@ -449,10 +486,10 @@ class Documents:
 
 
 def _read_text(source: Path | typing.TextIO, name: str) -> str:
-    if not isinstance(source, Path):
-        return source.read()
     try:
-        return source.read_text(encoding='utf-8')
+        if isinstance(source, Path):
+            return source.read_text(encoding='utf-8')
+        return source.read()
     except (OSError, UnicodeDecodeError) as exc:
         raise DataUnreadable(f'cannot read {name}: {exc}') from exc
 

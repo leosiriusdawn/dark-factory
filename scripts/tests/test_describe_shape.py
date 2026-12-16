@@ -93,6 +93,15 @@ def _fields_by_name(shape):
     return {field.name: field for field in shape.fields}
 
 
+def _line(text, first_token):
+    """The first line after the header whose first token is *first_token*, or None."""
+    for line in text.splitlines()[1:]:
+        tokens = line.split()
+        if tokens and tokens[0] == first_token:
+            return line
+    return None
+
+
 def _unique_module(tmp_path, monkeypatch, body):
     name = f"shape_fixture_{uuid.uuid4().hex}"
     (tmp_path / f"{name}.py").write_text(body, encoding="utf-8")
@@ -258,13 +267,6 @@ def test_render_model_header_names_target_and_kind():
     assert "forbid" in header
 
 
-def _rendered_line(text, name):
-    lines = text.splitlines()[1:]
-    matches = [line for line in lines if line.split() and line.split()[0] == name]
-    assert len(matches) == 1, (name, lines)
-    return matches[0]
-
-
 @pytest.mark.defect("review:14067:ac820f5a512f")
 @pytest.mark.parametrize(
     ("cls", "key"),
@@ -274,11 +276,12 @@ def _rendered_line(text, name):
 def test_render_model_marks_a_typeddict_key_that_may_be_absent_without_claiming_a_default(cls, key):
     text = render_model("x:P", describe_model(cls))
 
-    line = _rendered_line(text, key)
+    line = _line(text, key)
+    assert line is not None, text
     assert "default" not in line, line
     assert "may be absent" in line, line
     for required_key in cls.__required_keys__:
-        assert _rendered_line(text, required_key).endswith("required"), (required_key, text)
+        assert (_line(text, required_key) or "").endswith("required"), (required_key, text)
 
 
 def test_typeddict_qualifiers_are_honoured_under_postponed_annotations(tmp_path, monkeypatch):
@@ -299,10 +302,10 @@ def test_typeddict_qualifiers_are_honoured_under_postponed_annotations(tmp_path,
     loose_text = render_model("m:Loose", describe_model(loose))
     strict_text = render_model("m:Strict", describe_model(strict))
 
-    assert _rendered_line(loose_text, "pinned").endswith("required"), loose_text
-    assert "may be absent" in _rendered_line(loose_text, "loose"), loose_text
-    assert _rendered_line(strict_text, "strict").endswith("required"), strict_text
-    assert "may be absent" in _rendered_line(strict_text, "maybe"), strict_text
+    assert (_line(loose_text, "pinned") or "").endswith("required"), loose_text
+    assert "may be absent" in (_line(loose_text, "loose") or ""), loose_text
+    assert (_line(strict_text, "strict") or "").endswith("required"), strict_text
+    assert "may be absent" in (_line(strict_text, "maybe") or ""), strict_text
 
 
 def test_render_model_status_column_names_required_fields_and_each_default():
@@ -310,10 +313,10 @@ def test_render_model_status_column_names_required_fields_and_each_default():
 
     for name, info in _Sub.model_fields.items():
         if info.is_required():
-            assert _rendered_line(text, name).endswith("required"), (name, text)
+            assert (_line(text, name) or "").endswith("required"), (name, text)
     note_default = _Sub.model_fields["note"].default
-    assert _rendered_line(text, "note").endswith(f"default {note_default!r}"), text
-    assert _rendered_line(text, "paths").endswith("default list()"), text
+    assert (_line(text, "note") or "").endswith(f"default {note_default!r}"), text
+    assert (_line(text, "paths") or "").endswith("default list()"), text
 
 
 @pytest.mark.parametrize(
@@ -343,6 +346,148 @@ def test_main_model_missing_dependency_exits_unanswered(tmp_path, monkeypatch, c
     assert "surely_absent_dependency_14067" in captured.err
 
 
+# (g) unresolvable annotations, presence labels and import refusals ---------
+
+_UNRESOLVABLE = (
+    "from __future__ import annotations\n"
+    "import dataclasses\n"
+    "from typing import TYPE_CHECKING, NotRequired, TypedDict\n"
+    "if TYPE_CHECKING:\n"
+    "    from decimal import Decimal\n"
+    "class Td(TypedDict):\n"
+    "    amount: Decimal\n"
+    "    maybe: NotRequired[str]\n"
+    "@dataclasses.dataclass\n"
+    "class Dc:\n"
+    "    amount: Decimal\n"
+    "    count: int = 0\n"
+)
+
+
+@pytest.mark.defect("review:14067:f26f46ec4af8")
+def test_unresolvable_typeddict_annotation_is_described_and_says_status_is_unverified(
+    tmp_path, monkeypatch
+):
+    module = _unique_module(tmp_path, monkeypatch, _UNRESOLVABLE)
+
+    text = render_model("m:Td", describe_model(resolve_target(f"{module}:Td")))
+
+    header = text.splitlines()[0]
+    assert "unresolvable" in header and "Decimal" in header, header
+    assert "__required_keys__" in header, header
+    assert "Decimal" in (_line(text, "amount") or ""), text
+
+
+@pytest.mark.defect("review:14067:f26f46ec4af8")
+def test_unresolvable_dataclass_annotation_shows_raw_text_and_says_so(tmp_path, monkeypatch):
+    module = _unique_module(tmp_path, monkeypatch, _UNRESOLVABLE)
+
+    text = render_model("m:Dc", describe_model(resolve_target(f"{module}:Dc")))
+
+    assert "unresolvable" in text.splitlines()[0], text
+    assert "Decimal" in (_line(text, "amount") or ""), text
+    assert (_line(text, "count") or "").endswith("default 0"), text
+
+
+def test_resolvable_model_carries_no_fallback_note():
+    assert describe_model(_Frozen).note is None
+    assert describe_model(_Mixed).note is None
+
+
+@pytest.mark.parametrize(
+    ("presence", "default_text"),
+    ((Presence.REQUIRED, "1"), (Presence.DEFAULT, None), (Presence.MAY_BE_ABSENT, "1")),
+)
+def test_model_field_refuses_a_default_text_that_disagrees_with_presence(presence, default_text):
+    with pytest.raises(ValueError, match="'x'"):
+        ModelField("x", "int", presence, default_text)
+
+
+def test_an_import_error_inside_the_target_module_is_a_refusal(tmp_path, monkeypatch, capsys):
+    module = _unique_module(tmp_path, monkeypatch, "from json import NoSuchName_14067\n")
+
+    assert describe_shape.main(["model", f"{module}:X"]) == EXIT_UNANSWERED
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert module in captured.err and "NoSuchName_14067" in captured.err
+
+
+def test_quoted_typeddict_annotation_without_postponed_annotations_shows_its_text(
+    tmp_path, monkeypatch
+):
+    # A class-syntax TypedDict turns a quoted annotation into a ForwardRef object,
+    # whose repr is not annotation text.
+    body = (
+        "from typing import TypedDict\n"
+        "class Tq(TypedDict):\n"
+        "    amount: 'Decimal'\n"
+        "    refs: list['Decimal']\n"
+    )
+    module = _unique_module(tmp_path, monkeypatch, body)
+
+    text = render_model("m:Tq", describe_model(resolve_target(f"{module}:Tq")))
+
+    assert "ForwardRef" not in text, text
+    assert "Decimal" in (_line(text, "amount") or ""), text
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="PEP 649 deferred annotations are 3.14+")
+@pytest.mark.parametrize("target", ("Td", "Dc"))
+def test_unresolvable_deferred_annotation_falls_back_without_re_raising(
+    target, tmp_path, monkeypatch
+):
+    # No `from __future__ import annotations`: under PEP 649 reading the
+    # annotations in the default format evaluates them again and re-raises.
+    body = (
+        "import dataclasses\n"
+        "from typing import TYPE_CHECKING, TypedDict\n"
+        "if TYPE_CHECKING:\n"
+        "    from decimal import Decimal\n"
+        "class Td(TypedDict):\n"
+        "    amount: Decimal\n"
+        "@dataclasses.dataclass\n"
+        "class Dc:\n"
+        "    amount: Decimal\n"
+    )
+    module = _unique_module(tmp_path, monkeypatch, body)
+
+    text = render_model(f"m:{target}", describe_model(resolve_target(f"{module}:{target}")))
+
+    assert "unresolvable" in text.splitlines()[0], text
+    assert "Decimal" in (_line(text, "amount") or ""), text
+
+
+def test_an_unannotated_namedtuple_field_says_so_rather_than_naming_a_type():
+    import collections
+
+    point = collections.namedtuple("point", "x y")
+
+    text = render_model("m:point", describe_model(point))
+
+    for name in point._fields:
+        assert "(unannotated)" in (_line(text, name) or ""), text
+    assert "object" not in text, text
+
+
+@dataclasses.dataclass
+class _WithNonInit:
+    given: int
+    derived: int = dataclasses.field(init=False)
+    cached: int = dataclasses.field(init=False, default=5)
+
+
+def test_a_dataclass_field_outside_init_is_not_called_required():
+    text = render_model("m:W", describe_model(_WithNonInit))
+
+    assert (_line(text, "given") or "").endswith("required"), text
+    for name in ("derived", "cached"):
+        line = _line(text, name) or ""
+        assert "not an __init__ parameter" in line, text
+        assert "required" not in line, text
+    assert (_line(text, "cached") or "").endswith("default 5"), text
+
+
 # ===========================================================================
 # data half
 # ===========================================================================
@@ -357,15 +502,6 @@ def _run_data(capsys, *args):
     code = describe_shape.main(["data", *map(str, args)])
     captured = capsys.readouterr()
     return code, captured.out, captured.err
-
-
-def _line(out, path):
-    """The output line whose first token is *path*, or None."""
-    for line in out.splitlines()[1:]:
-        tokens = line.split()
-        if tokens and tokens[0] == path:
-            return line
-    return None
 
 
 # (a) loading ----------------------------------------------------------------
@@ -429,6 +565,37 @@ def test_dash_reads_stdin(monkeypatch, capsys):
 
     assert code == EXIT_OK
     assert "JSONL" in out.splitlines()[0]
+
+
+class _UnreadableStream(io.StringIO):
+    def read(self, size=-1):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+
+def test_an_undecodable_stdin_is_a_refusal_not_a_traceback(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", _UnreadableStream())
+
+    code, out, err = _run_data(capsys, "-")
+
+    assert code == EXIT_UNANSWERED
+    assert out == ""
+    assert "<stdin>" in err
+
+
+def test_a_document_whose_root_is_a_list_reports_item_paths(tmp_path, capsys):
+    path = tmp_path / "rows.json"
+    path.write_text(json.dumps([{"a": 1}, {"a": 2, "b": "x"}]), encoding="utf-8")
+
+    code, out, _ = _run_data(capsys, path)
+
+    assert code == EXIT_OK
+    assert "list 1" in (_line(out, ".") or ""), out
+    assert "dict 2" in (_line(out, ".[]") or ""), out
+    assert "present 1/2" in (_line(out, ".[].b") or ""), out
+
+    code, out, _ = _run_data(capsys, path, "--path", ".[].a")
+    assert code == EXIT_OK
+    assert "present 2/2" in (_line(out, ".[].a") or ""), out
 
 
 # (b) sighting 3: the type a value arrives as ---------------------------------
@@ -520,7 +687,7 @@ def test_render_path_notation():
     assert render_path((key("steps"), items())) == ".steps[]"
 
 
-@pytest.mark.parametrize("text", (".", ".message.content[]", '."a b"[].x'))
+@pytest.mark.parametrize("text", (".", ".message.content[]", '."a b"[].x', ".[]", ".[].a"))
 def test_parse_path_is_the_inverse_of_render_path(text):
     assert render_path(parse_path(text)) == text
 
@@ -589,6 +756,18 @@ def test_focus_on_an_absent_path_is_refused_naming_the_parents_keys(tmp_path, ca
     assert "type" in err and "message" in err
 
 
+def test_the_elision_note_path_survives_a_shell_paste(tmp_path, capsys):
+    path = tmp_path / "doc.json"
+    path.write_text(json.dumps({"content-type": {"a": {"b": 1}}}), encoding="utf-8")
+
+    _, out, _ = _run_data(capsys, path)
+    note = next(line for line in out.splitlines() if "--path" in line)
+    argument = shlex.split(note.split("--path ", 1)[1].removesuffix(" to expand)"))
+
+    code, _, err = _run_data(capsys, path, "--path", *argument)
+    assert code == EXIT_OK, err
+
+
 def test_a_depth_below_one_is_a_usage_error(tmp_path):
     path = _write_jsonl(tmp_path / "t.jsonl", [{"a": 1}])
 
@@ -631,80 +810,3 @@ def test_render_shape_matches_main_output(tmp_path, capsys):
 
     _, out, _ = _run_data(capsys, path)
     assert text == out.rstrip("\n")
-
-
-# (g) review fixes (esc-14067-1) ----------------------------------------------
-
-_UNRESOLVABLE = (
-    "from __future__ import annotations\n"
-    "import dataclasses\n"
-    "from typing import TYPE_CHECKING, NotRequired, TypedDict\n"
-    "if TYPE_CHECKING:\n"
-    "    from decimal import Decimal\n"
-    "class Td(TypedDict):\n"
-    "    amount: Decimal\n"
-    "    maybe: NotRequired[str]\n"
-    "@dataclasses.dataclass\n"
-    "class Dc:\n"
-    "    amount: Decimal\n"
-    "    count: int = 0\n"
-)
-
-
-def test_unresolvable_typeddict_annotation_is_described_and_says_status_is_unverified(
-    tmp_path, monkeypatch
-):
-    module = _unique_module(tmp_path, monkeypatch, _UNRESOLVABLE)
-
-    text = render_model("m:Td", describe_model(resolve_target(f"{module}:Td")))
-
-    header = text.splitlines()[0]
-    assert "unresolvable" in header and "Decimal" in header, header
-    assert "__required_keys__" in header, header
-    assert "Decimal" in _rendered_line(text, "amount"), text
-
-
-def test_unresolvable_dataclass_annotation_shows_raw_text_and_says_so(tmp_path, monkeypatch):
-    module = _unique_module(tmp_path, monkeypatch, _UNRESOLVABLE)
-
-    text = render_model("m:Dc", describe_model(resolve_target(f"{module}:Dc")))
-
-    assert "unresolvable" in text.splitlines()[0], text
-    assert "Decimal" in _rendered_line(text, "amount"), text
-    assert _rendered_line(text, "count").endswith("default 0"), text
-
-
-def test_resolvable_model_carries_no_fallback_note():
-    assert describe_model(_Frozen).note is None
-    assert describe_model(_Mixed).note is None
-
-
-@pytest.mark.parametrize(
-    ("presence", "default_text"),
-    ((Presence.REQUIRED, "1"), (Presence.DEFAULT, None), (Presence.MAY_BE_ABSENT, "1")),
-)
-def test_model_field_refuses_a_default_text_that_disagrees_with_presence(presence, default_text):
-    with pytest.raises(ValueError, match="'x'"):
-        ModelField("x", "int", presence, default_text)
-
-
-def test_an_import_error_inside_the_target_module_is_a_refusal(tmp_path, monkeypatch, capsys):
-    module = _unique_module(tmp_path, monkeypatch, "from json import NoSuchName_14067\n")
-
-    assert describe_shape.main(["model", f"{module}:X"]) == EXIT_UNANSWERED
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert module in captured.err and "NoSuchName_14067" in captured.err
-
-
-def test_the_elision_note_path_survives_a_shell_paste(tmp_path, capsys):
-    path = tmp_path / "doc.json"
-    path.write_text(json.dumps({"content-type": {"a": {"b": 1}}}), encoding="utf-8")
-
-    _, out, _ = _run_data(capsys, path)
-    note = next(line for line in out.splitlines() if "--path" in line)
-    argument = shlex.split(note.split("--path ", 1)[1].removesuffix(" to expand)"))
-
-    code, _, err = _run_data(capsys, path, "--path", *argument)
-    assert code == EXIT_OK, err
