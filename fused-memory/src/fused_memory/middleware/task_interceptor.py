@@ -197,6 +197,7 @@ from fused_memory.middleware.operational_routing_guard import (
     inject_operational_routing,
     pure_gate_routing_notice,
 )
+from fused_memory.middleware.path_hold import path_hold_kwargs
 from fused_memory.middleware.path_scope_guard import (
     PathGuardVerdict,
     all_files_foreign_owner,
@@ -2838,6 +2839,27 @@ class TaskInterceptor:
             return FOLLOWUP_MARKERS
         return registered_markers(self._config.holders.markers)
 
+    async def _apply_path_hold(
+        self,
+        tm: TaskBackendProtocol,
+        project_root: str,
+        project_id: str,
+        kwargs: Mapping[str, Any],
+        metadata: object,
+    ) -> dict[str, Any]:
+        """A birth's ``add_task`` arguments under its project's path hold, if one is configured.
+
+        Called under the write lock, after the parent edge and before the follow-up hold, so a
+        :class:`~fused_memory.middleware.path_hold.PathHoldUnavailableError` fails the filing
+        before the follow-up holder can be minted (docs/task-authoring.md §3.4).
+        """
+        rule = None if self._config is None else self._config.holders.path_holds.get(project_id)
+        if rule is None:
+            return dict(kwargs)
+        return await path_hold_kwargs(
+            tm, project_root, project_id, rule, kwargs, metadata, markers=self._holder_markers(),
+        )
+
     def hold_emit(self, project_root: str) -> HoldEmit:
         """Journal a hold or promotion event for *project_root*; the emitter every ``followup_hold`` call takes."""
 
@@ -5010,8 +5032,11 @@ class TaskInterceptor:
         async with self._write_lock(project_id):
             try:
                 parent_kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, normalized_metadata)
+                path_kwargs = await self._apply_path_hold(
+                    tm, project_root, project_id, parent_kwargs, normalized_metadata,
+                )
                 held_kwargs, held_metadata, birth_holder = await hold_birth(
-                    tm, project_root, self._followup_holders, parent_kwargs, normalized_metadata,
+                    tm, project_root, self._followup_holders, path_kwargs, normalized_metadata,
                 )
                 add_result = await tm.add_task(
                     project_root=project_root,
@@ -5705,6 +5730,7 @@ class TaskInterceptor:
 
         async with self._write_lock(project_id):
             kwargs = await with_unfinished_parent_edge(tm, project_root, kwargs, metadata)
+            kwargs = await self._apply_path_hold(tm, project_root, project_id, kwargs, metadata)
             kwargs, metadata, birth_holder = await hold_birth(
                 tm, project_root, self._followup_holders, kwargs, metadata,
             )

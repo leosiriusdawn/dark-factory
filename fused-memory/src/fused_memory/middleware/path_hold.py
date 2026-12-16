@@ -10,14 +10,30 @@ the filing rather than letting it through unheld.
 from __future__ import annotations
 
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
-from fused_memory.backends.task_backend_errors import TASKMASTER_TOOL_ERROR, TaskmasterError
+from shared.task_statuses import ACTIVE
+
+from fused_memory.backends.task_backend_errors import (
+    TASKMASTER_TOOL_ERROR,
+    TaskmasterError,
+    TaskNotFoundError,
+)
+from fused_memory.config.holders import PathHoldConfig
+from fused_memory.middleware.add_task_dependencies import with_dependency_edge
+from fused_memory.middleware.followup_hold import holder_marker
+from fused_memory.middleware.lock_charter_guard import extract_files
+from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.scope import resolve_project_id
 
-__all__ = ['PathHoldUnavailableError', 'held_paths', 'matches_held_path']
+if TYPE_CHECKING:
+    from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+
+__all__ = ['PathHoldUnavailableError', 'held_paths', 'matches_held_path', 'path_hold_kwargs']
+
+_METADATA_SOURCE = 'path_hold'
 
 _HINT = (
     'This project holds filings by path, and its path hold cannot be applied, so the filing was '
@@ -106,3 +122,43 @@ def matches_held_path(files: Iterable[str], held: Iterable[str]) -> bool:
         for file in files
         for path in listed
     )
+
+
+async def path_hold_kwargs(
+    tm: TaskBackendProtocol,
+    project_root: str,
+    project_id: str,
+    rule: PathHoldConfig,
+    kwargs: Mapping[str, object],
+    metadata: object,
+    *,
+    markers: Collection[str],
+) -> dict[str, Any]:
+    """The ``add_task`` arguments of a filing under *rule*: with the holder edge appended when it is held.
+
+    A filing whose metadata carries a truthy ``rule.release_key``, or names no files, comes back
+    unchanged before the list is read. One naming a listed path is held behind ``rule.holder``
+    while that holder is active. Raises :class:`PathHoldUnavailableError`, so the filing creates
+    no task, when the list cannot be read or the holder is missing or carries no registered marker
+    under *markers*. The caller holds the project's write lock.
+    """
+    fields = raw_metadata_dict(metadata, source=_METADATA_SOURCE)
+    files = extract_files(fields)
+    if fields.get(rule.release_key) or not files:
+        return dict(kwargs)
+    if not matches_held_path(files, held_paths(project_root, rule.paths_file)):
+        return dict(kwargs)
+    try:
+        holder = await tm.get_task(str(rule.holder), project_root)
+    except TaskNotFoundError as exc:
+        raise PathHoldUnavailableError(
+            project_id=project_id, paths_file=rule.paths_file, reason=f'its holder task {rule.holder} does not exist',
+        ) from exc
+    if holder_marker(holder.get('metadata'), markers) is None:
+        raise PathHoldUnavailableError(
+            project_id=project_id, paths_file=rule.paths_file,
+            reason=f'its holder task {rule.holder} carries no registered holder marker (holders.markers)',
+        )
+    if holder.get('status') not in ACTIVE:
+        return dict(kwargs)
+    return {**kwargs, 'dependencies': with_dependency_edge(kwargs.get('dependencies'), rule.holder)}
