@@ -15,6 +15,7 @@ import pytest
 
 from shared.billing_mode import BillingMode
 from shared.cost_store import CapReason, CostStore
+from shared.invocation_attempts import returned_attempt_sql
 
 
 def _conn(store: CostStore) -> aiosqlite.Connection:
@@ -1294,7 +1295,10 @@ CREATE INDEX IF NOT EXISTS idx_inv_run ON invocations(run_id);
 _NEW_INVOCATION_COLUMNS = ('model_id', 'capped_reason')
 _NEW_INVOCATION_COLUMNS_SET = set(_NEW_INVOCATION_COLUMNS)
 _RESUME_PROVENANCE_COLUMNS = ('resumed', 'session_id', 'sysprompt_sha')
-_ADDED_COLUMNS_IN_ORDER = (*_NEW_INVOCATION_COLUMNS, 'billing_mode', *_RESUME_PROVENANCE_COLUMNS)
+_ATTEMPT_COLUMNS = ('invocation_id', 'attempt', 'returned')
+_ADDED_COLUMNS_IN_ORDER = (
+    *_NEW_INVOCATION_COLUMNS, 'billing_mode', *_RESUME_PROVENANCE_COLUMNS, *_ATTEMPT_COLUMNS,
+)
 
 
 def _legacy_cost_db(path: Path) -> None:
@@ -1338,6 +1342,15 @@ def _invocation_columns(path: Path) -> list[str]:
     conn = sqlite3.connect(str(path))
     try:
         return [r[1] for r in conn.execute('PRAGMA table_info(invocations)')]
+    finally:
+        conn.close()
+
+
+def _invocation_rows(path: Path, sql: str) -> list[tuple[Any, ...]]:
+    """Run *sql* on its own sqlite3 connection to the file, not the store's."""
+    conn = sqlite3.connect(str(path))
+    try:
+        return conn.execute(sql).fetchall()
     finally:
         conn.close()
 
@@ -1746,7 +1759,8 @@ class TestInvocationsResumeProvenanceColumns:
             pass
 
         columns = _invocation_columns(db)
-        assert columns[-4:] == ['billing_mode', *_RESUME_PROVENANCE_COLUMNS], columns
+        start = columns.index('billing_mode')
+        assert columns[start:start + 4] == ['billing_mode', *_RESUME_PROVENANCE_COLUMNS], columns
 
     async def test_each_is_nullable_with_no_default(self, tmp_path: Path):
         db = tmp_path / 'fresh.db'
@@ -1820,6 +1834,133 @@ class TestSaveInvocationResumeProvenance:
 
         assert row is not None
         assert row[1] is None
+
+
+class TestInvocationsAttemptColumns:
+    """``invocation_id``, ``attempt`` and ``returned`` are the last three columns (S20 ζ)."""
+
+    async def test_fresh_db_appends_them_last(self, tmp_path: Path):
+        db = tmp_path / 'fresh.db'
+        async with CostStore(db):
+            pass
+
+        assert _invocation_columns(db)[-3:] == list(_ATTEMPT_COLUMNS)
+
+    async def test_id_is_nullable_and_the_counters_default_to_one(self, tmp_path: Path):
+        """A NULL id is an unlinked single-shot call; a defaulted row is its returned attempt 1."""
+        db = tmp_path / 'fresh.db'
+        async with CostStore(db):
+            pass
+
+        specs = _invocation_column_specs(db)
+        assert specs['invocation_id'] == (0, None)
+        assert specs['attempt'] == (1, '1')
+        assert specs['returned'] == (1, '1')
+
+
+def _pre_attempt_cost_db(path: Path) -> None:
+    """Create a cost DB at the post-3986, pre-S20-ζ shape, carrying one row.
+
+    Built with plain ``sqlite3`` for the same reason as :func:`_legacy_cost_db`.
+    """
+    _pre_resume_provenance_cost_db(path)
+    conn = sqlite3.connect(str(path))
+    for column, ddl in (('resumed', 'INTEGER'), ('session_id', 'TEXT'), ('sysprompt_sha', 'TEXT')):
+        conn.execute(f'ALTER TABLE invocations ADD COLUMN {column} {ddl}')
+    conn.commit()
+    conn.close()
+
+
+class TestInvocationsAttemptMigration:
+    """``CostStore.open()`` brings a pre-ζ table up to the per-attempt shape."""
+
+    async def test_pre_attempt_row_reads_as_its_returned_first_attempt(self, tmp_path: Path):
+        db = tmp_path / 'pre-attempt.db'
+        _pre_attempt_cost_db(db)
+        assert not set(_ATTEMPT_COLUMNS) & set(_invocation_columns(db))
+
+        async with CostStore(db):
+            pass
+
+        assert _invocation_rows(
+            db, 'SELECT run_id, invocation_id, attempt, returned FROM invocations'
+        ) == [('legacy-run', None, 1, 1)]
+
+    async def test_migrated_columns_match_a_fresh_db(self, tmp_path: Path):
+        fresh = tmp_path / 'fresh.db'
+        async with CostStore(fresh):
+            pass
+        db = tmp_path / 'pre-attempt.db'
+        _pre_attempt_cost_db(db)
+
+        async with CostStore(db):
+            pass
+
+        assert _invocation_columns(db) == _invocation_columns(fresh)
+
+    async def test_reopening_adds_each_column_once(self, tmp_path: Path):
+        db = tmp_path / 'pre-attempt.db'
+        _pre_attempt_cost_db(db)
+        async with CostStore(db):
+            pass
+        async with CostStore(db):
+            pass
+
+        columns = _invocation_columns(db)
+        for column in _ATTEMPT_COLUMNS:
+            assert columns.count(column) == 1, columns
+
+
+class TestSaveInvocationAttempt:
+    """``save_invocation`` records which attempt of which call a row is, and whether it returned."""
+
+    async def _saved(self, tmp_path: Path, **overrides: Any) -> tuple[Any, ...]:
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await store.save_invocation(**_invocation_kwargs(**overrides))
+        [row] = _invocation_rows(
+            db, 'SELECT invocation_id, attempt, returned, typeof(returned) FROM invocations'
+        )
+        return row
+
+    async def test_recorded_values_round_trip(self, tmp_path: Path):
+        row = await self._saved(tmp_path, invocation_id='inv-1', attempt=2, returned=False)
+
+        assert row == ('inv-1', 2, 0, 'integer')
+
+    async def test_omitted_fields_are_a_returned_unlinked_first_attempt(self, tmp_path: Path):
+        row = await self._saved(tmp_path)
+
+        assert row == (None, 1, 1, 'integer')
+
+    @pytest.mark.parametrize(
+        'fields,named',
+        [
+            ({'invocation_id': 'inv-1', 'attempt': 0}, 'attempt=0'),
+            ({'invocation_id': 'inv-1', 'attempt': True}, 'attempt=True'),
+            ({'invocation_id': ''}, "invocation_id=''"),
+            ({'invocation_id': None, 'attempt': 2}, 'attempt=2'),
+            ({'invocation_id': None, 'returned': False}, 'returned=False'),
+            # Every reader keeps ``returned = 1``: a truthy 2 would pass as
+            # returned here yet be excluded there, so only a bool is stored.
+            ({'invocation_id': 'inv-1', 'returned': 2}, 'returned=2'),
+            ({'invocation_id': 'inv-1', 'returned': 1}, 'returned=1'),
+            ({'invocation_id': 'inv-1', 'returned': None}, 'returned=None'),
+        ],
+        ids=['attempt_zero', 'attempt_bool', 'empty_id', 'later_attempt_without_id',
+             'discarded_without_id', 'returned_int_two', 'returned_int_one',
+             'returned_none'],
+    )
+    async def test_contradicting_fields_are_rejected_and_write_nothing(
+        self, tmp_path: Path, fields: dict[str, Any], named: str,
+    ):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            with pytest.raises(ValueError) as excinfo:
+                await store.save_invocation(**_invocation_kwargs(**fields))
+
+        assert named in str(excinfo.value)
+        assert _invocation_rows(db, 'SELECT COUNT(*) FROM invocations') == [(0,)]
 
 
 class TestSaveInvocationBillingMode:
@@ -1946,6 +2087,61 @@ class TestCostByTaskInWindow:
         store = CostStore(tmp_path / 'costs.db')
         with pytest.raises(RuntimeError, match='CostStore not opened'):
             await store.cost_by_task_in_window(BillingMode.API, _WINDOW_START, _WINDOW_END)
+
+
+class TestAttemptRowsAreSummedButCountedOnce:
+    """The sum readers add every attempt's spend; a row count keeps the returned one.
+
+    One invocation, three attempts: the first two discarded (0.5 and 0.25 spent
+    anyway), the third returned (1.25). Every cost reader of this store is
+    sum-only, so each reports 2.0, not 1.25.
+    """
+
+    async def _seed_three_attempts(self, store: CostStore) -> None:
+        for attempt, cost_usd in ((1, 0.5), (2, 0.25), (3, 1.25)):
+            completed_at = f'2026-12-01T12:00:0{attempt}+00:00'
+            await store.save_invocation(
+                **_invocation_kwargs(
+                    task_id='142',
+                    model='opus',
+                    cost_usd=cost_usd,
+                    billing_mode=BillingMode.API,
+                    started_at=completed_at,
+                    completed_at=completed_at,
+                    invocation_id='inv-1',
+                    attempt=attempt,
+                    returned=attempt == 3,
+                ),
+            )
+
+    async def test_every_sum_reader_adds_the_discarded_attempts(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'costs.db') as store:
+            await self._seed_three_attempts(store)
+
+            totals = await store.cost_totals_in_window(_WINDOW_START, _WINDOW_END)
+            model_cost = await store.model_cost_in_window('opus', _WINDOW_START, _WINDOW_END)
+            by_task = await store.cost_by_task_in_window(
+                BillingMode.API, _WINDOW_START, _WINDOW_END,
+            )
+            task_cost = await store.tasks_invocation_cost('dark_factory', ['142'])
+
+        assert totals == (pytest.approx(2.0), 0.0)
+        assert model_cost == pytest.approx(2.0)
+        assert by_task == {'142': pytest.approx(2.0)}
+        assert task_cost == pytest.approx(2.0)
+
+    async def test_the_returned_attempt_predicate_counts_one_invocation(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await self._seed_three_attempts(store)
+        async with aiosqlite.connect(db) as conn:
+            returned = await returned_attempt_sql(conn)
+            rows = await conn.execute_fetchall(
+                f'SELECT COUNT(*), SUM(cost_usd) FROM invocations WHERE {returned}'
+            )
+
+        assert returned == 'returned = 1'
+        assert [tuple(row) for row in rows] == [(1, 1.25)]
 
 
 async def _drain_worker_queue(store: CostStore) -> None:
