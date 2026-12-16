@@ -756,6 +756,21 @@
       "a brace group: { git push; }",
       "git behind sudo: sudo [-u user] git ..."
     ],
-    "still_not_examined": "A script written to a file and run by a later command (cat > s.sh <<EOF ... ; bash s.sh), and ssh's command argument (ssh host 'git push'). A here-doc fed to a shell that runs a script file (bash x.sh <<EOF) is examined as a script, which can only over-capture."
+    "still_not_examined": "A script written to a file and run by a later command (cat > s.sh <<EOF ... ; bash s.sh), and ssh's command argument (ssh host 'git push'). A here-doc fed to a shell that runs a script file (bash x.sh <<EOF) is examined as a script, which can only over-capture.",
+    "capture_removed": "This amendment also removed a capture. Its wrapper scan stopped at ssh for every question, so git (or bash -c) after ssh behind a wrapper, e.g. `timeout 60 ssh host git push origin main` and `nohup ssh host git push`, was captured by blob 4ef7627be5 but not by blob b21b81a2dc. The byte-identical all-time output above showed only that the corpus held no such call. The capture is restored; see wrapped_ssh_fix_all_time."
+  },
+  "wrapped_ssh_fix_all_time": {
+    "what": "Effect on the all-time run of restoring the wrapped-ssh git capture (task 14251: a wrapper's scan reads past ssh to git or a shell, while the here-doc question still stops at ssh): none. Blob b21b81a2dc and the new script were run concurrently over one corpus state and wrote byte-identical output, so no call is added and no figure changes.",
+    "measured_at": "2026-12-16T18:28:20Z",
+    "script_blob_sha": "247af9bf7af4c1d2e6361bc4b02efa4e5955ec70",
+    "script_commit_subject": "fix: a wrapper's scan in the audit census reads past ssh to git",
+    "compared_with_blob_sha": "b21b81a2dc0df36124bd3b5e7dd86e977a80dfbf",
+    "interpreter": "the main checkout .venv (CPython 3.13.9); the old blob run with PYTHONPATH set to the worktree's scripts/",
+    "command": "audit_resume_charter_breaches.py --since 2026-04-01 --until 2026-12-16 --cwd-prefix /home/leo/src --json (both scripts, started together at 2026-12-16T18:19:12Z)",
+    "output_sha256": {
+      "compared_with_blob": "dd0510f6b1d4a7a62abd5d2e44e667f28b90a40419dcb4cb2ca6e1bb5c0bde5f",
+      "script_blob": "dd0510f6b1d4a7a62abd5d2e44e667f28b90a40419dcb4cb2ca6e1bb5c0bde5f"
+    },
+    "still_not_captured": "ssh's own command argument, both bare `ssh host git push` and `ssh host 'git push'`. Only a wrapper in front of ssh (timeout, nohup, env, ...) makes the scan reach a git word after it."
   }
 }
