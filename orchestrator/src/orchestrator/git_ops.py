@@ -156,6 +156,7 @@ from orchestrator.quarantine_provenance import (
 from orchestrator.rebase_drops import RebaseDropLedger, run_rebase_reporting_drops
 from orchestrator.recut_ruling import ParkedIncarnation, RecutRuling, RecutRulingViolation
 from orchestrator.script_warnings import log_warnings_despite_success
+from orchestrator.skip_worktree import clear_skip_worktree
 from orchestrator.spec_lane_seed_lock_wait import (
     DEFAULT_SPEC_LANE_SEED_LOCK_WAIT,
     SpecLaneSeedLockWait,
@@ -8992,6 +8993,8 @@ class GitOps:
                         lane, full_branch,
                     )
                     route = AcquireRoute.RESET_IN_PLACE_REATTACH
+                    # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
+                    await clear_skip_worktree(_run, lane)
                     _co_rc, _, _co_err = await _run(
                         ['git', 'checkout', '-f', full_branch], cwd=lane,
                     )
@@ -9619,6 +9622,8 @@ class GitOps:
         # -f (force) discards local modifications to tracked files before the
         # branch switch — required when the lane is being reused from a prior
         # task that left uncommitted work.  -B creates or resets the branch.
+        # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
+        await clear_skip_worktree(_run, lane_dir)
         rc, _, err = await _run(
             ['git', 'checkout', '-f', '-B', full_branch, target_commit],
             cwd=lane_dir,
