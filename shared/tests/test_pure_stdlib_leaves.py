@@ -76,6 +76,7 @@ PURE_STDLIB_LEAVES = (
     'git_async',
     'governed_exceptions',
     'host_half',
+    'invocation_attempts',
     'junit_cases',
     'locking',
     'mcp_envelope',
