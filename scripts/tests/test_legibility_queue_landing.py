@@ -118,7 +118,7 @@ def test_a_changed_codebook_lands_on_main_as_one_commit_through_the_queue(repo, 
     with queue_landing.open_generation_tree(repo) as tree:
         (tree.root / CODEBOOK).write_bytes(NIGHT)
         result = _land(repo, tree, queue)
-        assert_target_checkout_clean(repo)
+        assert git(repo, 'status', '--porcelain') == ''
 
     assert result == CommitResult(ok=True, sha=main_tip(repo), stderr='', attempts=1)
     assert result.sha == queue.merge_sha
