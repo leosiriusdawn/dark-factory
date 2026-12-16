@@ -484,13 +484,38 @@ class TestBashGitMutation:
             "cd /r; cat > /tmp/m.msg <<'MSGEOF'\nfix: the sweep's reported count\nMSGEOF\n"
             'out=$(git commit --only a.py -F /tmp/m.msg)',
             "cd /r && git add a && git commit -F - <<'EOF'\nThe test's intent\nEOF",
-            # A here-doc fed to a shell is a script.
-            "bash <<'EOF'\ngit push origin main\nEOF",
             # Still untokenisable after the here-doc pass: fail closed on the raw text.
             "echo 'unterminated; git -C /r commit -m x",
         ],
     )
     def test_an_untokenisable_or_here_doc_git_mutation_is_captured(self, command: str) -> None:
+        (call,) = _bash_calls(command)
+        assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            # A here-doc body a shell reads is a script: fed to it directly, through
+            # a pipe later on the operator's line, or to ssh's remote shell.
+            "bash <<'EOF'\ngit push origin main\nEOF",
+            'cat <<EOF | bash\ngit push origin main\nEOF',
+            "cat <<'EOF' | tee /tmp/s.sh | sudo bash -s\ngit push origin main\nEOF",
+            "ssh host <<'EOF'\ngit push origin main\nEOF",
+            # A `<<WORD` inside quotes or a comment is not an operator, so the lines
+            # after it are commands, not a body.
+            'echo "use <<EOF"\ngit push origin main',
+            "echo 'use <<EOF'\ngit push origin main\nEOF",
+            '# write the message with a <<EOF here-doc\ngit commit -F - <<EOF\nmsg\nEOF',
+            # A here-doc whose delimiter never comes is examined as command text.
+            'printf x <<EOF\ngit push origin main',
+            # A brace group, and git run through sudo.
+            '{ git push origin main; }',
+            '{ cd /r && git commit -m x; } 2>&1',
+            'sudo git push origin main',
+            'sudo -u leo git commit -m x',
+        ],
+    )
+    def test_a_git_mutation_a_shell_reads_is_captured(self, command: str) -> None:
         (call,) = _bash_calls(command)
         assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
 
@@ -514,6 +539,14 @@ class TestBashGitMutation:
             # A here-doc body not fed to a shell is data, whatever git it mentions.
             "cat > notes.md <<'EOF'\nthen run git push origin main, it's safe\nEOF",
             "git log -1 > /dev/null; cat > m <<EOF\ngit commit -m x\nEOF",
+            "cat <<'EOF' | grep -c push\ngit push origin main\nEOF",
+            "cat <<'EOF' > notes.md || bash -c 'git log -1'\ngit push origin main\nEOF",
+            # The operator sits in a substitution inside double quotes; the quote
+            # spans the body and closes after it.
+            "git log --grep \"$(cat <<'EOF'\nit's a fix\nEOF\n)\"",
+            'echo "a <<EOF b"; git log -1',
+            '{ git status; git log -1; }',
+            'sudo git status',
             'x=$((1<<2)); git status',
             'git worktree list | head -20',
             'git -C /home/leo/src/reify worktree list | grep -i 5854',

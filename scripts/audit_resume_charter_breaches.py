@@ -235,12 +235,19 @@ GIT_MUTATION_RULES: Mapping[str, GitRule] = MappingProxyType({
 
 BASH_GIT_MUTATION = 'bash_git_mutation'
 
-_SHELL_PUNCTUATION = '();<>|&\n'
-_SHELL_COMMAND_PREFIXES = frozenset({'do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', 'time'})
+#: The characters that end a simple command: the one definition of a command
+#: boundary on the shell axis. With the redirection characters they make the
+#: punctuation the tokeniser splits on.
+_COMMAND_SEPARATORS = '();|&\n'
+_SHELL_PUNCTUATION = _COMMAND_SEPARATORS + '<>'
+_COMMAND_SEPARATOR_RUN = re.compile(f'([{re.escape(_COMMAND_SEPARATORS)}]+)')
+_SHELL_COMMAND_PREFIXES = frozenset({'do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{', '}'})
 #: Commands that run another command given later on their line (`setsid git commit`,
 #: `timeout 60 git push`): everything from the wrapper up to `git` is skipped.
-_COMMAND_WRAPPERS = frozenset({'setsid', 'nohup', 'env', 'timeout', 'nice', 'command', 'exec', 'xargs'})
+_COMMAND_WRAPPERS = frozenset({'setsid', 'nohup', 'env', 'timeout', 'nice', 'command', 'exec', 'xargs', 'sudo'})
 _SHELLS = frozenset({'bash', 'sh'})
+#: Commands that run a here-doc body fed to them as a script: a shell, or ssh's remote shell.
+_SCRIPT_READERS = _SHELLS | {'ssh'}
 #: A redirection's fd digit: a number directly adjoining `<` or `>` (`2>&1`), never
 #: one separated from it by whitespace (`git branch 5879 > /dev/null`).
 _REDIRECTION_FD = re.compile(r'(?<![\w-])\d+(?=[<>])')
@@ -372,23 +379,81 @@ _RAW_GIT_SUBCOMMAND = re.compile(
 )
 
 
-def _feeds_a_shell(line: str, operator_at: int) -> bool:
-    """Whether the here-doc operator at *operator_at* feeds a shell (`bash <<EOF`)."""
-    words = re.split(r'[;&|()]', line[:operator_at])[-1].split()
+def _heredoc_operators(line: str, open_contexts: list[str]) -> list[re.Match[str]]:
+    """The here-doc operators on *line* that stand outside quotes and comments.
+
+    *open_contexts* holds what is still open where *line* starts, innermost last:
+    a quote (`'` or `"`) or a `$(` substitution (`)`). It is updated in place, so
+    a quote that spans lines carries over. As in bash, a `<<` inside `$( )` is an
+    operator even within double quotes (`"$(cat <<'EOF'`).
+    """
+    operators: list[re.Match[str]] = []
+    index = 0
+    while index < len(line):
+        char = line[index]
+        context = open_contexts[-1] if open_contexts else None
+        step = 1
+        if context == "'":
+            if char == "'":
+                open_contexts.pop()
+        elif char == '\\':
+            step = 2
+        elif line.startswith('$(', index):
+            open_contexts.append(')')
+            step = 2
+        elif context == '"':
+            if char == '"':
+                open_contexts.pop()
+        elif char in '\'"':
+            open_contexts.append(char)
+        elif char == ')' and context == ')':
+            open_contexts.pop()
+        elif char == '#' and (index == 0 or line[index - 1] in f' \t{_COMMAND_SEPARATORS}'):
+            break
+        elif (match := _HEREDOC.match(line, index)) is not None:
+            operators.append(match)
+            step = match.end() - index
+        index += step
+    return operators
+
+
+def _reads_a_script(command: str) -> bool:
+    """Whether the simple command *command* runs its stdin as a script (`bash`, `sudo sh -s`, `ssh host`)."""
+    words = _shell_tokens(command)
+    if words is None:
+        words = command.split()
     start = _command_start(words)
-    return start < len(words) and words[start] in _SHELLS
+    return start < len(words) and words[start] in _SCRIPT_READERS
+
+
+def _feeds_a_shell(line: str, operator: re.Match[str]) -> bool:
+    """Whether the here-doc *operator* on *line* feeds a script reader: the command it
+    belongs to (`bash <<EOF`), or a later command of its pipeline (`cat <<EOF | bash`)."""
+    if _reads_a_script(_COMMAND_SEPARATOR_RUN.split(line[:operator.start()])[-1]):
+        return True
+    after = _COMMAND_SEPARATOR_RUN.split(line[operator.end():])
+    for separator, command in zip(after[1::2], after[2::2], strict=True):
+        if separator not in ('|', '|&'):
+            return False
+        if _reads_a_script(command):
+            return True
+    return False
 
 
 def _split_heredocs(command: str) -> tuple[str, list[str]]:
-    """*command* with every here-doc body removed, and the bodies fed to a shell.
+    """*command* with every here-doc body removed, and the bodies a shell reads.
 
     shlex does not understand here-docs, so a body line holding a lone apostrophe
-    (`fix: don't drop the lane`) would make the whole command untokenisable. A
-    body fed to `bash`/`sh` is a script and is returned for examination; any
-    other body (a commit message, a file written with `cat >`) is data.
+    (`fix: don't drop the lane`) would make the whole command untokenisable. Only
+    an operator outside quotes and comments opens a body (_heredoc_operators). A
+    body a script reader is fed (_feeds_a_shell) is a script and is returned for
+    examination; any other body (a commit message, a file written with `cat >`)
+    is data. A body whose delimiter never comes stays in the command text, so a
+    misread operator cannot hide the lines after it.
     """
     kept: list[str] = []
     scripts: list[str] = []
+    open_contexts: list[str] = []
     pending: list[tuple[str, bool, bool]] = []
     body: list[str] = []
     for line in command.split('\n'):
@@ -404,11 +469,10 @@ def _split_heredocs(command: str) -> tuple[str, list[str]]:
             continue
         kept.append(line)
         pending = [
-            (match[3], bool(match[1]), _feeds_a_shell(line, match.start()))
-            for match in _HEREDOC.finditer(line)
+            (match[3], bool(match[1]), _feeds_a_shell(line, match))
+            for match in _heredoc_operators(line, open_contexts)
         ]
-    if pending and pending[0][2]:
-        scripts.append('\n'.join(body))
+    kept.extend(body)
     return '\n'.join(kept), scripts
 
 
@@ -450,7 +514,7 @@ def _command_start(segment: list[str]) -> int:
         start += 1
     if start < len(segment) and segment[start] in _COMMAND_WRAPPERS:
         wrapped = next(
-            (i for i in range(start + 1, len(segment)) if segment[i] == 'git' or segment[i] in _SHELLS),
+            (i for i in range(start + 1, len(segment)) if segment[i] == 'git' or segment[i] in _SCRIPT_READERS),
             None,
         )
         if wrapped is not None:
@@ -488,8 +552,9 @@ def _mutates(git_args: list[str]) -> bool:
 def is_git_mutation(command: str) -> bool:
     """Whether any simple command in a shell line runs a mutating git subcommand.
 
-    The script of a `bash -c` / `sh -lc` segment, and a here-doc body fed to a
-    shell, are examined the same way; any other here-doc body is data. A line the tokeniser still cannot
+    The script of a `bash -c` / `sh -lc` segment, and a here-doc body a shell
+    reads (_feeds_a_shell), are examined the same way; any other here-doc body is
+    data. A line the tokeniser still cannot
     read (an unterminated quote) fails closed: it is captured when its raw text
     names a mutating git subcommand (_raw_git_mutation), since for an audit
     population omission is the dangerous direction.
