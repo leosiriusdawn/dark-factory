@@ -113,7 +113,9 @@ _ALL_SETTLED_TITLE = (
     'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
     '(the paired table above is the headline)'
 )
-_ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
+_ALL_SETTLED_COLUMNS = (
+    'shape', 'candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided',
+)
 _ARCHITECT_TITLE = (
     'architect (leg 1): planned over the pairs, plan_quality the secondary reference-judged '
     "score; no production cost, since production's architect spend cannot be separated"
@@ -935,7 +937,12 @@ def render_strata_section(lines: Sequence[ReportLine | ArchitectLine]) -> list[s
 
 
 def render_all_settled_section(lines: Sequence[ReportLine]) -> list[str]:
-    """Every workflow line's all-settled figures under their title; none without a line."""
+    """Every workflow line's all-settled figures under their title; none without a line.
+
+    The rows of every shape share one table, each named by its shape: a real
+    slate reuses one candidate name across shapes, so the name alone does not
+    identify a line.
+    """
     if not lines:
         return []
     return [_ALL_SETTLED_TITLE, _aligned([_ALL_SETTLED_COLUMNS, *map(_all_settled_cells, lines)])]
@@ -1046,7 +1053,7 @@ def _all_settled_cells(line: ReportLine) -> tuple[str, ...]:
     everything = line.all_settled
     rate = _NO_FIGURE if everything.rate is None else f'{everything.rate:.2f}'
     return (
-        line.key.candidate, line.key.incumbent,
+        line.key.shape.value, line.key.candidate, line.key.incumbent,
         str(everything.settled), str(everything.unreviewed), str(everything.usable), rate,
     )
 

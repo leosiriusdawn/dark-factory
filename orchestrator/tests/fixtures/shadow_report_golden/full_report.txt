@@ -31,7 +31,7 @@ architect              architect-fable52-max           4       3         1      
 architect              architect-opus-max              4       3         0        0             0      0       0                 0        0          0           0               0               0                  0
 architect-consequence  architect-fable52-max           3       2         1        0             0      0       0                 0        0          0           0               0               0                  1
 architect-consequence  architect-opus-max              3       2         0        0             0      0       0                 0        0          0           0               0               0                  0
-end-to-end             end-to-end-fable52-opus         2       2         0        0             0      0       0                 0        0          0           0               0               0                  0
+end-to-end             kimi-k2-endpoint                2       2         0        0             0      0       0                 0        0          0           0               0               0                  0
 
 against production (secondary): each line paired against production's landed run on the same task
 shape                  candidate                       incumbent         pairs  unpaired  unreviewed  cap_excluded  stuck  expired  failed  lost to restarts  re-run  usable Δ [95% CI]        pair var  $/usable cand   $/usable inc  abandoned $  credits/usable cand  credits/usable inc  terminal_kind                             landed unmod/adapt/np/fail  iter/step        active min  waited min  tags
@@ -41,7 +41,7 @@ implementer            implementer-opus-xhigh-control  claude-opus-high  4      
 implementer            kimi-k2-endpoint                claude-opus-high  4      0         0           0             0      0        0       0                 1       -0.250 [-0.750, +0.000]  0.250     3.33            5.00          0.40         -                    -                   unmeasured:4                              -                           1.50 (max 1.50)  10.0 (n=4)  5.0 (n=4)   -
 architect-consequence  architect-fable52-max           claude-opus-high  2      0         0           0             0      0        0       0                 0       -0.500 [-1.000, +0.000]  0.500     6.50            5.00          -            -                    -                   declined:1,planned:2,leg1_cap_excluded:1  -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
 architect-consequence  architect-opus-max              claude-opus-high  3      0         0           0             0      0        0       0                 0       -0.333 [-1.000, +0.000]  0.333     6.75            5.00          -            -                    -                   declined:1,planned:3                      -                           1.50 (max 1.50)  15.0 (n=3)  5.0 (n=3)   -
-end-to-end             end-to-end-fable52-opus         claude-opus-high  2      0         0           0             0      0        0       0                 0       -0.500 [-1.000, +0.000]  0.500     13.00           5.00          -            -                    -                   unmeasured:2                              -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
+end-to-end             kimi-k2-endpoint                claude-opus-high  2      0         0           0             0      0        0       0                 0       -0.500 [-1.000, +0.000]  0.500     13.00           5.00          -            -                    -                   unmeasured:2                              -                           1.50 (max 1.50)  15.0 (n=2)  5.0 (n=2)   UNDERPOWERED
 
 architect (leg 1): planned over the pairs, plan_quality the secondary reference-judged score; no production cost, since production's architect spend cannot be separated
 candidate              incumbent         settled  pairs  unpaired  cap_excluded  stuck  expired  failed  lost to restarts  re-run  planned Δ [95% CI]       pair var  plan_quality (n)  $/planned cand  abandoned $  credits/planned cand  terminal_kind         tags
@@ -59,19 +59,19 @@ implementer            kimi-k2-endpoint                df/feature/full      3   
 implementer            kimi-k2-endpoint                reify/bugfix/scoped  1      +0.000                   -         2.50            5.00           UNDERPOWERED
 architect-consequence  architect-fable52-max           df/feature/full      2      -0.500 [-1.000, +0.000]  0.500     6.50            5.00           UNDERPOWERED
 architect-consequence  architect-opus-max              df/feature/full      3      -0.333 [-1.000, +0.000]  0.333     6.75            5.00           -
-end-to-end             end-to-end-fable52-opus         df/feature/full      2      -0.500 [-1.000, +0.000]  0.500     13.00           5.00           UNDERPOWERED
+end-to-end             kimi-k2-endpoint                df/feature/full      2      -0.500 [-1.000, +0.000]  0.500     13.00           5.00           UNDERPOWERED
 architect              architect-fable52-max           df/feature/full      3      -0.333 [-1.000, +0.000]  0.333     2.25            -              -
 architect              architect-opus-max              df/feature/full      4      -0.250 [-0.750, +0.000]  0.250     2.00            -              -
 
 all settled cells, referenced or not: usable over decided, unreviewed counted apart (the paired table above is the headline)
-candidate                       incumbent         settled  unreviewed  usable  usable/decided
-glm-5.3-endpoint                claude-opus-high  3        1           2       1.00
-glm-5.3-endpoint@one-step       claude-opus-high  2        0           2       1.00
-implementer-opus-xhigh-control  claude-opus-high  4        0           4       1.00
-kimi-k2-endpoint                claude-opus-high  4        0           3       0.75
-architect-fable52-max           claude-opus-high  2        0           1       0.50
-architect-opus-max              claude-opus-high  3        0           2       0.67
-end-to-end-fable52-opus         claude-opus-high  2        0           1       0.50
+shape                  candidate                       incumbent         settled  unreviewed  usable  usable/decided
+implementer            glm-5.3-endpoint                claude-opus-high  3        1           2       1.00
+implementer            glm-5.3-endpoint@one-step       claude-opus-high  2        0           2       1.00
+implementer            implementer-opus-xhigh-control  claude-opus-high  4        0           4       1.00
+implementer            kimi-k2-endpoint                claude-opus-high  4        0           3       0.75
+architect-consequence  architect-fable52-max           claude-opus-high  2        0           1       0.50
+architect-consequence  architect-opus-max              claude-opus-high  3        0           2       0.67
+end-to-end             kimi-k2-endpoint                claude-opus-high  2        0           1       0.50
 
 Blind side-by-side judging: each candidate against the control, by opus and by sol
 Pre-registered: plans/live-shadow-eval-prd.md §"Blind side-by-side judging (task 11771)"

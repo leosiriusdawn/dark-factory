@@ -20,7 +20,10 @@ measured abandoned spend, judged against the control), a subscription
 candidate whose dollars are `[imputed]` (a stuck cell, an unreviewed cell)
 and its `@one-step` variant (a cell lost to restarts, a `no_credentials`
 arm skip), two strata, the Fable and Opus architect chains (declines and a
-leg-1 cap_excluded), end-to-end cells and production spend.
+leg-1 cap_excluded), end-to-end cells and production spend. The end-to-end
+cells run under the metered implementer candidate's name, as a real slate
+requires (`config.py::ShadowEvalConfig.end_to_end_candidates` must be a subset
+of `candidates`), so the all-settled section shows one name in two shapes.
 
 ## Regenerating
 

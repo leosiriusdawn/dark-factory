@@ -1259,8 +1259,9 @@ per-arm-vs-control view of §"Production's landed tests (task 11772)".
 
 All-settled section (task 7995), printed after the paired table, which stays the headline.
 Its title is "all settled cells, referenced or not: usable over decided, unreviewed counted
-apart (the paired table above is the headline)" and its columns are `candidate`,
-`incumbent`, `settled`, `unreviewed`, `usable` and `usable/decided`. It counts every
+apart (the paired table above is the headline)" and its columns are `shape`, `candidate`,
+`incumbent`, `settled`, `unreviewed`, `usable` and `usable/decided`; the full report holds
+every shape's lines in one table, so each row names its shape. It counts every
 readable settled cell of the line, referenced or not, by C4's verdict; its rate is usable
 over decided, where decided is settled minus unreviewed. `--json` carries it on each line as
 `all_settled` `{settled, unreviewed, usable, usable_rate}`.
