@@ -13,7 +13,7 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractContextManager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
@@ -76,6 +76,7 @@ if TYPE_CHECKING:
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s [%(name)s] %(message)s'
 DATE_FORMAT = '%Y-%m-%d %H:%M:%S'
+HOST_HYGIENE_SCRIPT = PurePosixPath('scripts/verify_host_hygiene.py')
 
 # How long after asyncio.run() returns to wait before force-exiting.
 # The watchdog is armed AFTER asyncio.run() returns (not before) so that
@@ -1864,6 +1865,40 @@ def cancel_verify(request_id: str, config: OrchestratorConfig):
             err=True,
         )
     sys.exit(rc)
+
+
+@main.command('reap-verify-worktrees')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Selects the project whose worktree dir '
+                  'is swept.')
+def reap_verify_worktrees(config: OrchestratorConfig):
+    """Reclaim the stale ``_merge-<8hex>`` worktrees that dead verifies left, and exit.
+
+    Runs ON a verify host against that host's project config;
+    ``RemoteRunner.launch_remote_reapers`` starts it hourly through the gate
+    binary. It runs this checkout's scripts/verify_host_hygiene.py
+    ``--class merge-worktree --apply``, so the worktrees remote verifies left
+    when they died before their ``finally`` are reclaimed under that tool's
+    liveness rules, and relays its output and exit code. ``.merge_verify_pgids``
+    records are left to task 4196. The rules: OPERATIONS.md, "Verify-host disk
+    hygiene".
+    """
+    import subprocess
+
+    from orchestrator.deployed_sha import resolve_code_checkout
+
+    checkout = resolve_code_checkout()
+    if checkout is None:
+        click.echo('Error: no git checkout holds this orchestrator code', err=True)
+        sys.exit(1)
+    proc = subprocess.run(
+        [sys.executable, '-I', str(checkout / HOST_HYGIENE_SCRIPT),
+         '--repo', str(config.project_root), '--worktree-dir', config.git.worktree_dir,
+         '--class', 'merge-worktree', '--apply'],
+        capture_output=True, text=True,
+    )
+    click.echo(proc.stdout, nl=False)
+    click.echo(proc.stderr, nl=False, err=True)
+    sys.exit(proc.returncode)
 
 
 for command in eval_cli.commands.values():

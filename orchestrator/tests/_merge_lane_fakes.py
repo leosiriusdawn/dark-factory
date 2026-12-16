@@ -527,7 +527,7 @@ class FakeRemoteRunner:
     *cancel_rc*. ``live`` is set while a verify runs, as ``RemoteRunner``'s
     in-flight id is; ``cancels`` records whether each remote cancel found a
     verify still live to abort, and ``clean_probes`` counts clean-probes.
-    ``reap_idle_gates`` is the no-op a running lane's reprobe loop calls on
+    ``launch_remote_reapers`` is the no-op a running lane's reprobe loop calls on
     every remote. With *gate_tree_repo* a passing verify reports the tree of
     the merge commit it verified, resolved in that repository, as the tree
     its type gate passed on; without one it reports none.
@@ -571,7 +571,7 @@ class FakeRemoteRunner:
         self.cancels.append(self.live)
         return self.cancel_rc
 
-    async def reap_idle_gates(self) -> None:
+    async def launch_remote_reapers(self) -> None:
         return None
 
     async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:

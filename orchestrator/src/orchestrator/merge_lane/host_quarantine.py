@@ -80,8 +80,8 @@ class HostQuarantine:
     # MAX_INFLIGHT_DEAD_VERIFY_ABORTS).
     REPROBE_STILL_DOWN_INFO_SWEEPS: int = 3
     REPROBE_STILL_DOWN_INFO_PERIOD_SECS: float = 1800.0
-    # How often the sweep launches the remotes' detached gate reapers
-    # (task 6565, design D2: at most hourly per process).
+    # How often the sweep launches the remotes' detached gate AND _merge-*
+    # worktree reapers (task 6565 design D2, task 9949): at most hourly.
     GATE_REAP_INTERVAL_SECS: float = 3600.0
 
     def __init__(
@@ -154,7 +154,7 @@ class HostQuarantine:
         # (task 6565, design D6).  A readmit pops the tracker entry, so the
         # count that makes a host's second skew bench sticky lives here.
         self._skew_benches: dict[tuple[str, str | None], int] = {}
-        # When _reap_idle_gates last launched the remote gate reapers.
+        # When _reap_idle_gates last launched the remote gate and worktree reapers.
         self._last_gate_reap_at: float | None = None
         # Task 8520: judges each launch's reap-stamp reading per host.
         self._gate_reaper_watch = GateReaperWatch(escalation_queue=escalation_queue)
@@ -566,9 +566,9 @@ class HostQuarantine:
         the tracker-driven :meth:`_reprobe_quarantined_hosts` next, which
         skips the hosts the watch has just benched (their battery was read a
         moment ago), then :meth:`_reprobe_untracked_parked_slots`, the
-        backstop for PARKED hosts with no tracker entry, then the
-        at-most-hourly :meth:`_reap_idle_gates`, which also checks each
-        host's reaper still completes its runs.
+        backstop for PARKED hosts with no tracker entry, then the at-most-hourly
+        :meth:`_reap_idle_gates`: it launches the gate AND ``_merge-*`` worktree
+        reapers, and checks each host's gate reaper still completes its runs.
 
         Each step is fault-isolated: an unexpected exception is logged and
         swallowed (same pattern as the worker's heartbeat loop), so a probe
@@ -1030,11 +1030,11 @@ class HostQuarantine:
         )
 
     async def _reap_idle_gates(self, now: float) -> None:
-        """At most hourly, launch the detached gate reaper of each remote in the pool (design D2).
+        """At most hourly, launch each admitted remote's detached reapers (design D2).
 
-        A benched host (tracked unavailable, or quarantined for any reason,
-        verdict divergence included) is skipped.  Each launch's reap-stamp
-        reading goes to the gate reaper watch (task 8520).
+        They reap idle gates and leaked verify worktrees, the latter's ONLY recurring
+        bound (task 9949). A benched host (tracked unavailable or quarantined, verdict
+        divergence included) is skipped; reap-stamp readings go to the gate reaper watch (8520).
         """
         allocator = self._host_allocator()
         if allocator is None:
@@ -1048,7 +1048,7 @@ class HostQuarantine:
             if runner is not None and self._is_admitted(allocator, name):
                 probe = allocator.health_probe(name)
                 self._gate_reaper_watch.observe(
-                    name, await runner.reap_idle_gates(),
+                    name, await runner.launch_remote_reapers(),
                     launched_at=now, ssh_target=probe.ssh_target if probe is not None else None,
                 )
 

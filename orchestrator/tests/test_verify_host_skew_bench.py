@@ -74,7 +74,7 @@ class _Remote:
     async def cancel_verify(self) -> int:
         return self.cancel_rc
 
-    async def reap_idle_gates(self) -> None:
+    async def launch_remote_reapers(self) -> None:
         self.reaps += 1
 
     async def run_merge_verify(self, merge_sha: str, spec: MergeVerifySpec) -> VerifyResult:
