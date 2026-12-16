@@ -11,6 +11,7 @@ import pytest
 from quality_series_fixtures import (
     LandingScenario,
     LateClaimScenario,
+    RunsDbBuilder,
     at_hour,
     build_landing_scenario,
     build_late_claim_scenario,
@@ -642,3 +643,14 @@ class TestUnitShape:
         batch[index] = dataclasses.replace(batch[index], late_claim=False, unit_id=s.x)
         with pytest.raises(QualityRowInvariantError, match=s.x):
             rows_for(batch, s.db.conn, s.repo.root, git_budget_s=60)
+
+
+async def test_rows_for_reads_runs_db_through_run_query_off_the_event_loop(tmp_path: Path):
+    """rows_for reads the source epochs on every call, even for an empty prefix, through
+    runs_read's run_query, which refuses an event-loop thread (C5, INV-8)."""
+    db = RunsDbBuilder(tmp_path / 'runs.db')
+    db.merge_verify(at_hour(1.0), '101', 'a' * 40, passed=True)
+
+    with pytest.raises(RuntimeError, match='INV-8'):
+        rows_for([], db.conn, tmp_path, git_budget_s=1.0)
+    db.close()
