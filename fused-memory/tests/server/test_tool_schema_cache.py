@@ -233,9 +233,9 @@ class TestPerClosureDefaultsAndDescriptions:
 
 
 def _make_mutable_schema_tool():
-    async def mutable_schema_tool(query: str, limit: int = 3) -> dict[str, Any]:
-        """A tool whose listed schema a consumer mutates."""
-        return {'query': query, 'limit': limit}
+    async def mutable_schema_tool(query: str, limit: int = 3) -> _Reply:
+        """A tool whose listed schemas a consumer mutates."""
+        return _Reply(count=limit, label=query)
 
     return mutable_schema_tool
 
@@ -246,6 +246,7 @@ class TestNoSharedMutableSchema:
         plain = FastMCP('plain')
         plain.tool()(_make_mutable_schema_tool())
         expected = (await _listed(plain, 'mutable_schema_tool')).inputSchema
+        expected_output = (await _listed(plain, 'mutable_schema_tool')).outputSchema
 
         mutated = SchemaCachingFastMCP('mutated')
         mutated.tool()(_make_mutable_schema_tool())
@@ -256,12 +257,17 @@ class TestNoSharedMutableSchema:
         schema['properties']['query']['title'] = 'MUTATED'
         schema['properties'].pop('limit')
         schema['required'].append('MUTATED')
+        output = (await _listed(mutated, 'mutable_schema_tool')).outputSchema
+        output['properties']['count']['title'] = 'MUTATED'
+        output['required'].append('MUTATED')
 
         latecomer = SchemaCachingFastMCP('latecomer')
         latecomer.tool()(_make_mutable_schema_tool())
 
-        assert (await _listed(bystander, 'mutable_schema_tool')).inputSchema == expected
-        assert (await _listed(latecomer, 'mutable_schema_tool')).inputSchema == expected
+        for server in (bystander, latecomer):
+            listed = await _listed(server, 'mutable_schema_tool')
+            assert listed.inputSchema == expected
+            assert listed.outputSchema == expected_output
 
 
 # --- (f) duplicates ----------------------------------------------------------
