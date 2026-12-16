@@ -14,15 +14,26 @@ To run just this suite:
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
 import tool_surface_report as tsr
-from shared.project_layout import agent_transcripts_dir
+from markdown_tables import MarkdownTable, markdown_tables
+from shared.project_layout import agent_transcripts_dir, default_project_root
+
+# One test spawns the script itself (a first-party script subprocess).
+pytestmark = pytest.mark.medium
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / 'scripts' / 'tool_surface_report.py'
+_RUN_TIMEOUT_SECS = 60
 
 SID = 'b976febe-1c2d-4e3f-8a9b-0c1d2e3f4a5b'
 TS = '2026-12-10T12:00:00.000Z'
@@ -872,3 +883,161 @@ def test_every_cell_is_kept_in_a_deterministic_order() -> None:
         ('projB', 'reviewer-other', 1),
     ]
     assert tsr.aggregate(list(reversed(sessions))) == report
+
+
+# ----------------------------------------------------------------------------- rendering
+
+PER_TYPE_HEADER = [
+    'session type', 'project', 'sessions', 'offered tools/session', 'called tools/session',
+    'unused share (schemas)', 'unused share (all-in)', 'listing tokens/session',
+]
+PER_TOOL_HEADER = ['tool', 'sessions offered', 'loads', 'calls', 'error calls', 'ToolSearch misses']
+
+
+def _params(tmp_path: Path) -> tsr.ReportParams:
+    return tsr.ReportParams(
+        since=date(2026, 12, 8), until=date(2026, 12, 10), project_roots=(str(tmp_path / 'projA'),),
+        claude_projects_dir=str(tmp_path / 'claude-projects'), generated_at='2026-12-16T10:00:00+00:00',
+    )
+
+
+def _table(text: str, header: list[str]) -> MarkdownTable:
+    [table] = [t for t in markdown_tables(text) if t.header == header]
+    return table
+
+
+def test_render_json_carries_params_ratios_cells_and_tools(tmp_path: Path) -> None:
+    report = tsr.aggregate([_session(SCAN_B, 'planner', 'projB'), _session(SCAN_A), _session(SCAN_B)])
+
+    doc = json.loads(json.dumps(tsr.render_json(report, _params(tmp_path))))
+
+    assert doc['schema_version'] == tsr.SCHEMA_VERSION
+    assert doc['params'] == {
+        'since': '2026-12-08', 'until': '2026-12-10', 'project_roots': [str(tmp_path / 'projA')],
+        'claude_projects_dir': str(tmp_path / 'claude-projects'), 'generated_at': '2026-12-16T10:00:00+00:00',
+    }
+    assert doc['token_ratios'] == {
+        'TOOL_JSON_CHARS_PER_TOKEN': 2.5, 'NAME_LIST_CHARS_PER_TOKEN': 3.0, 'PROSE_CHARS_PER_TOKEN': 4.0,
+    }
+    assert (doc['exclusions'], doc['sessions_scanned']) == ({}, 3)
+    assert [(c['project'], c['session_type']) for c in doc['cells']] == [('projA', 'implementer'), ('projB', 'planner')]
+    implementer = doc['cells'][0]
+    assert set(implementer) == {f.name for f in dataclasses.fields(tsr.Cell)}
+    assert implementer['unused_share_schemas'] == round((A_UNUSED_SCHEMA + B_UNUSED) / 11_000, 4)
+    assert implementer['unused_allin_tokens'] == round(A_UNUSED_ALLIN + B_UNUSED)
+    assert isinstance(implementer['listing_tokens'], int)
+    rows = {row['tool']: row for row in implementer['tools']}
+    assert rows['mcp__srv__u'] == {
+        'tool': 'mcp__srv__u', 'server': 'srv', 'sessions_offered': 1, 'sessions_eager': 0, 'loads': 1,
+        'sessions_called': 1, 'calls': 1, 'error_calls': 1, 'toolsearch_misses': 0,
+    }
+    assert rows['Bash']['server'] is None
+    assert [row['tool'] for row in doc['tools']] == sorted(row['tool'] for row in doc['tools'])
+    assert {row['tool']: row['sessions_offered'] for row in doc['tools']}['Bash'] == 3
+
+
+def test_render_markdown_has_a_per_type_and_a_per_tool_table() -> None:
+    report = tsr.aggregate([_session(SCAN_A), _session(SCAN_B), _session(SCAN_B, 'planner', 'projB')])
+
+    text = tsr.render_markdown(report)
+
+    per_type = _table(text, PER_TYPE_HEADER)
+    assert [row[:3] for row in per_type.body] == [['implementer', 'projA', '2'], ['planner', 'projB', '1']]
+    per_tool = _table(text, PER_TOOL_HEADER)
+    # Every tool with calls, error calls or misses; Read and WebFetch have none.
+    assert {row[0] for row in per_tool.body} == {'Bash', 'mcp__srv__u', 'Hallucinated', 'Grep'}
+    assert next(row for row in per_tool.body if row[0] == 'mcp__srv__u') == ['mcp__srv__u', '1', '1', '1', '1', '0']
+
+
+# ----------------------------------------------------------------------------- CLI
+
+
+def _cli_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / 'projA'
+    home = tmp_path / 'claude-projects'
+    implementer = write_transcript(agent_transcripts_dir(root) / '7' / '-work-projA' / f'{SID}.jsonl', [
+        shape_record([BASH, tool(ADD_MEMORY)]),
+        api_request(),
+        assistant('msg_1', content=[tool_use(f'toolu_{n}', ADD_MEMORY) for n in range(3)]),
+        user([
+            tool_result('toolu_0', json.dumps(REFUSAL)),
+            tool_result('toolu_1', 'Input validation error', is_error=True),
+            tool_result('toolu_2', json.dumps({'memory_ids': ['m1'], 'store_errors': {}})),
+        ]),
+    ])
+    interactive = write_transcript(home / '-elsewhere' / f'{SID2}.jsonl', [
+        shape_record([BASH, READ], system=(CLAUDE_CODE_PREAMBLE,)),
+        api_request(),
+        assistant('msg_9', entrypoint='cli', cwd='/elsewhere', content=[tool_use('toolu_9', 'Read')]),
+    ])
+    stamp = _utc(2026, 12, 9, 12).timestamp()
+    for path in (implementer, interactive):
+        os.utime(path, (stamp, stamp))
+    return root, home
+
+
+def _cli_args(root: Path, home: Path, *extra: str) -> list[str]:
+    return [
+        '--project-root', str(root), '--claude-projects-dir', str(home),
+        '--since', '2026-12-08', '--until', '2026-12-10', *extra,
+    ]
+
+
+def test_main_writes_json_and_prints_the_per_type_table(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, home = _cli_fixture(tmp_path)
+    out = tmp_path / 'report.json'
+
+    assert tsr.main(_cli_args(root, home, '--json', str(out))) == 0
+
+    doc = json.loads(out.read_text(encoding='utf-8'))
+    fleet = {row['tool']: row for row in doc['tools']}
+    assert (fleet[ADD_MEMORY]['calls'], fleet[ADD_MEMORY]['error_calls']) == (3, 2)
+    per_type = _table(capsys.readouterr().out, PER_TYPE_HEADER)
+    assert [row[:3] for row in per_type.body] == [['interactive', 'other', '1'], ['implementer', 'projA', '1']]
+
+
+def test_main_writes_markdown_to_md_instead_of_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, home = _cli_fixture(tmp_path)
+    md = tmp_path / 'report.md'
+
+    assert tsr.main(_cli_args(root, home, '--md', str(md))) == 0
+
+    assert capsys.readouterr().out == ''
+    assert len(_table(md.read_text(encoding='utf-8'), PER_TYPE_HEADER).body) == 2
+
+
+@pytest.mark.parametrize('argv', [
+    ['--since', '2026-13-01'],
+    ['--since', '2026-12-10', '--until', '2026-12-09'],
+    ['--jobs', '0'],
+])
+def test_argument_errors_exit_2(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        tsr.parse_args(argv)
+
+    assert excinfo.value.code == 2
+
+
+def test_the_project_root_defaults_to_the_enclosing_main_checkout() -> None:
+    args = tsr.parse_args(['--since', '2026-12-08', '--until', '2026-12-10'])
+
+    assert args.project_root == [default_project_root().resolve()]
+
+
+def test_a_process_pool_run_matches_the_in_process_run(tmp_path: Path) -> None:
+    root, home = _cli_fixture(tmp_path)
+    serial, pooled = tmp_path / 'serial.json', tmp_path / 'pooled.json'
+    fake_home = tmp_path / 'home'
+    fake_home.mkdir()
+
+    assert tsr.main(_cli_args(root, home, '--json', str(serial), '--md', str(tmp_path / 's.md'))) == 0
+    completed = subprocess.run(
+        [sys.executable, str(SCRIPT), *_cli_args(root, home, '--json', str(pooled), '--jobs', '2')],
+        env={**os.environ, 'HOME': str(fake_home)}, capture_output=True, text=True, timeout=_RUN_TIMEOUT_SECS,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    docs = [json.loads(path.read_text(encoding='utf-8')) for path in (serial, pooled)]
+    for doc in docs:
+        del doc['params']['generated_at']
+    assert docs[0] == docs[1]
