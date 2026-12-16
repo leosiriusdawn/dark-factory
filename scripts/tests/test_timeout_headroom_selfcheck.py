@@ -271,6 +271,7 @@ def _record(infix: str, *commands: dict, task_id: str = '9000', role: str | None
         task_id=task_id,
         attempt=1,
         module_prefix=infix,
+        runner=None,
         role=None,
         corpus='archive',
         archived_at='20261120T145849Z',

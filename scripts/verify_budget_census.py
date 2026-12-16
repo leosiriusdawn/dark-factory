@@ -25,8 +25,13 @@ a fixed date; `--window <iso>..<iso>` is the mechanism for that. The GATE that
 holds a budget up lives in tests/scripts/test_module_verify_budgets.py; do not
 read this report as that gate.
 
-TWO FACTS COME ONLY FROM THE PATH. A summary.json carries no task id and no
-module prefix, so `parse_record_path` recovers them from where the file sits.
+THREE FACTS COME ONLY FROM THE PATH. A summary.json carries no task id, no
+module prefix and no runner, so `parse_record_path` recovers them from where
+the file sits. The runner is the archive name's optional `.remote-<runner>`
+first qualifier, which a remote verify's records carry
+(orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._archive_attempt_summaries
+writes a green's per-module records) and which
+scripts/verify_log_junits.py::ArchiveName reads by the same grammar.
 The role comes from the record itself (stamped since task 5671); only a record
 written before that falls back to the role its path implies (`Record.role`).
 The two corpora spell the filename differently and the difference is
@@ -65,11 +70,12 @@ import yaml
 
 # `attempt-<N>[.<infix>].summary.json` — the live worktree spelling.
 _WORKTREE_RE = re.compile(r'^attempt-(\d+)(?:\.(.+))?\.summary\.json$')
-# `attempt-<N>[.<infix>].summary-<STAMP>.json` — the archive spelling. Both
-# live stamp resolutions are accepted: `20260914T123016_283575Z` (microseconds)
-# and the older `20260816T080255Z`.
+# `attempt-<N>[.remote-<runner>][.<infix>].summary-<STAMP>.json` — the archive
+# spelling; the runner qualifier marks a record a remote runner's verify wrote.
+# Both live stamp resolutions are accepted: `20260914T123016_283575Z`
+# (microseconds) and the older `20260816T080255Z`.
 _ARCHIVE_RE = re.compile(
-    r'^attempt-(\d+)(?:\.(.+))?\.summary-(\d{8}T\d{6}(?:_\d+)?Z)\.json$',
+    r'^attempt-(\d+)(?:\.remote-([^.]+))?(?:\.(.+))?\.summary-(\d{8}T\d{6}(?:_\d+)?Z)\.json$',
 )
 
 # A non-task lane is `_<kind>-<hex>`. The two kinds D17 names get the ruling's
@@ -160,12 +166,21 @@ class RecordPath:
     worktree lane name. ``None`` is the honest reading: defaulting it to
     ``'task'`` would fold merge legs, which run a different breadth on a
     different budget, into a task distribution and call the result measured.
+
+    ``runner`` is the remote runner the archive name marks with its
+    ``.remote-<runner>`` first qualifier, ``None`` for a run this host made
+    (every worktree record, and an unqualified archive name). ``module_prefix``
+    is the infix AFTER that qualifier, so a remote record keys on its module as
+    a local one does. The grammar's other reader is
+    ``scripts/verify_log_junits.py::ArchiveName``; the writer is
+    ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._archive_attempt_summaries``.
     """
 
     path: Path
     task_id: str
     attempt: int
     module_prefix: str | None
+    runner: str | None
     role: str | None
     corpus: str
     archived_at: str | None
@@ -215,12 +230,13 @@ def parse_record_path(path: Path) -> RecordPath | None:
 
     archive_match = _ARCHIVE_RE.match(name)
     if archive_match and _ARCHIVE_ANCHOR in parts:
-        attempt, infix, stamp = archive_match.groups()
+        attempt, runner, infix, stamp = archive_match.groups()
         return RecordPath(
             path=path,
             task_id=path.parent.name,
             attempt=int(attempt),
             module_prefix=infix,
+            runner=runner,
             # Not knowable from an archive path — see RecordPath.role.
             role=None,
             corpus='archive',
@@ -236,6 +252,8 @@ def parse_record_path(path: Path) -> RecordPath | None:
             task_id=lane,
             attempt=int(attempt),
             module_prefix=infix,
+            # Remote artefacts exist only in the archive.
+            runner=None,
             role=_lane_role(lane),
             corpus='worktree',
             archived_at=None,
