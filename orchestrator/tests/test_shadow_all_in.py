@@ -48,6 +48,7 @@ from _shadow_report_seed import (
 )
 
 from orchestrator.evals import configs
+from orchestrator.evals.landed_test_records import landed_tests_path
 from orchestrator.evals.paired_stats import bootstrap_ratio_of_sums
 from orchestrator.evals.price_sheet import MissingPriceSheet
 from orchestrator.evals.shadow_all_in import (
@@ -61,7 +62,7 @@ from orchestrator.evals.shadow_all_in import (
 from orchestrator.evals.shadow_arms import ArmKey
 from orchestrator.evals.shadow_cell_pricing import PriceBasis
 from orchestrator.evals.shadow_cell_readings import read_shape_cells
-from orchestrator.evals.shadow_judge_records import JudgeName, Side
+from orchestrator.evals.shadow_judge_records import JudgeName, Side, judgements_path
 from orchestrator.shadow_types import CostBasis, ShadowShape
 
 SHEET_PATH = Path('/sheets/eval-price-sheet.yaml')
@@ -306,6 +307,43 @@ class TestJudgingBeside:
         assert (rows[CODEX]['opus win (n)'], rows[CODEX]['sol win (n)']) == ('-', '-')
         assert line_of(report, CODEX).judging is None
 
+    def test_only_the_lines_own_tasks_are_judged(self, tmp_path: Path) -> None:
+        project = make_project(tmp_path)
+        cells = seed_all_in_store(project)
+        unreviewed = seed_arm_cell(project, DEEPSEEK_ARM, '7201', metrics=UNREVIEWED_METRICS)
+        control = seed_arm_cell(project, CONTROL_ARM, '7201')
+        for candidate, against in ((cells[(DEEPSEEK, TASKS[0])], cells[(CONTROL, TASKS[0])]), (unreviewed, control)):
+            write_judgement(
+                candidate, against,
+                seat(candidate, JudgeName.OPUS, Side.CANDIDATE), seat(candidate, JudgeName.SOL, Side.CONTROL),
+            )
+
+        line = line_of(report_of(project), DEEPSEEK)
+
+        assert '7201' not in line.tasks
+        assert line.judging is not None and line.judging.tasks == 1
+
+    def test_an_unreadable_judgement_is_named_and_marked(self, tmp_path: Path) -> None:
+        project = make_project(tmp_path)
+        cells = seed_all_in_store(project)
+        candidate = cells[(DEEPSEEK, TASKS[0])]
+        write_judgement(
+            candidate, cells[(CONTROL, TASKS[0])],
+            seat(candidate, JudgeName.OPUS, Side.CANDIDATE), seat(candidate, JudgeName.SOL, Side.CONTROL),
+        )
+        broken = cells[(DEEPSEEK, TASKS[1])]
+        assert broken.result_path is not None
+        judgements_path(broken.result_path).write_text('{not json')
+
+        report = report_of(project)
+
+        line = line_of(report, DEEPSEEK)
+        assert line.judging_unreadable == (broken.cell_id,)
+        assert line.to_dict()['judging_unreadable'] == [broken.cell_id]
+        rows = all_in_rows('\n'.join(render_all_in(report)))
+        assert rows[DEEPSEEK]['opus win (n)'] == '1.00 (n=1) [1 unreadable]'
+        assert rows[CODEX]['opus win (n)'] == '-'
+
 
 class TestLandedBeside:
     def test_the_candidates_and_controls_landed_shares_sit_on_its_line(self, tmp_path: Path) -> None:
@@ -322,6 +360,24 @@ class TestLandedBeside:
         assert rows[DEEPSEEK]['landed cand unmod/adapt/np/fail'] == '100.0%/100.0%/0.0%/0.0%'
         assert rows[DEEPSEEK]['landed ctl unmod/adapt/np/fail'] == '100.0%/100.0%/0.0%/0.0%'
         assert rows[CODEX]['landed cand unmod/adapt/np/fail'] == '-'
+
+    def test_an_unreadable_landed_record_is_named_and_marked(self, tmp_path: Path) -> None:
+        project = make_project(tmp_path)
+        cells = seed_all_in_store(project)
+        for candidate in (DEEPSEEK, CONTROL):
+            write_landed_record(cells[(candidate, TASKS[0])], passing_landed_test('test_sum'))
+        broken = cells[(CONTROL, TASKS[1])]
+        assert broken.result_path is not None
+        landed_tests_path(broken.result_path).write_text('{not json')
+
+        report = report_of(project)
+
+        assert line_of(report, DEEPSEEK).landed_unreadable == (broken.cell_id,)
+        assert line_of(report, CODEX).landed_unreadable == (broken.cell_id,)
+        rows = all_in_rows('\n'.join(render_all_in(report)))
+        assert rows[DEEPSEEK]['landed cand unmod/adapt/np/fail'] == '100.0%/100.0%/0.0%/0.0% [1 unreadable]'
+        assert rows[DEEPSEEK]['landed ctl unmod/adapt/np/fail'] == '100.0%/100.0%/0.0%/0.0% [1 unreadable]'
+        assert rows[CODEX]['landed cand unmod/adapt/np/fail'] == '- [1 unreadable]'
 
 
 class TestRendered:

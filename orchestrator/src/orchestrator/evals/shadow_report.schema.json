@@ -1979,7 +1979,9 @@
         "list",
         "active_minutes",
         "judging",
-        "landed"
+        "judging_unreadable",
+        "landed",
+        "landed_unreadable"
       ],
       "properties": {
         "arm": {
@@ -2041,6 +2043,14 @@
             }
           ]
         },
+        "judging_unreadable": {
+          "type": "array",
+          "description": "The line's cells whose stored judgement could not be read, left out of judging.",
+          "items": {
+            "type": "string",
+            "description": "A cell id."
+          }
+        },
         "landed": {
           "description": "Production's landed tests on the line's tasks; null for none.",
           "oneOf": [
@@ -2051,6 +2061,14 @@
               "type": "null"
             }
           ]
+        },
+        "landed_unreadable": {
+          "type": "array",
+          "description": "The line's cells whose stored landed-test record could not be read, left out of landed.",
+          "items": {
+            "type": "string",
+            "description": "A cell id."
+          }
         }
       }
     },

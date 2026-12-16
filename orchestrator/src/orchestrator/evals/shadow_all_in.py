@@ -27,6 +27,7 @@ from typing import Any
 
 from orchestrator.evals.landed_test_report import (
     LandedTestLine,
+    StoredRecords,
     build_landed_test_report,
     headline_shares,
     read_arm_records,
@@ -151,6 +152,10 @@ class AllInLine:
     """The blind side-by-side judging of this arm against the control (task 11771); None when none is stored."""
     landed: LandedTestLine | None = None
     """Production's landed tests on this arm and the control, over this line's tasks (task 11772)."""
+    judging_unreadable: tuple[str, ...] = ()
+    """This line's cells whose stored judgement could not be read, so *judging* leaves them out."""
+    landed_unreadable: tuple[str, ...] = ()
+    """This line's cells whose stored landed-test record could not be read, so *landed* leaves them out."""
 
     def basis(self, basis: PriceBasis) -> BasisFigure:
         return self.plan_basis if basis is PriceBasis.PLAN else self.list_basis
@@ -177,7 +182,9 @@ class AllInLine:
             },
             'active_minutes': self.active_minutes,
             'judging': None if self.judging is None else self.judging.to_dict(),
+            'judging_unreadable': list(self.judging_unreadable),
             'landed': None if self.landed is None else self.landed.to_dict(),
+            'landed_unreadable': list(self.landed_unreadable),
         }
 
 
@@ -253,14 +260,14 @@ def build_all_in(
         if arm.candidate != control and candidate in (None, arm.candidate)
     )
     no_control = None if controls else f'the control {control} scored no task'
-    judging = build_judging_report(shape_cells.judgements.records).lines
+    landed = read_arm_records(shape_cells.cells)
     return AllInReport(
         control=control,
         no_control=no_control,
         lines=tuple(
             _beside(
                 _line(arm, scored[arm], against, scored[against], tasks_by_arm[arm], pricing),
-                shape_cells, judging,
+                shape_cells, landed,
             )
             for arm in others for against in controls
         ),
@@ -271,23 +278,43 @@ def build_all_in(
     )
 
 
-def _beside(line: AllInLine, shape_cells: ShapeCells, judging: Sequence[JudgingLine]) -> AllInLine:
-    """*line* with the judging and landed-test figures of its arm against the control."""
+def _beside(line: AllInLine, shape_cells: ShapeCells, landed: StoredRecords) -> AllInLine:
+    """*line* with the judging and landed-test figures of its arm against the control, over the line's tasks.
+
+    Both read the same population, the line's own cells on its measured tasks,
+    and each names the cells whose record could not be read rather than
+    shrinking silently. *landed* is every record of the shape, read once per report.
+    """
     control = line.control
     assert control is not None
-    judged = [j for j in judging if (j.candidate, j.control) == (line.arm.candidate, control.candidate)]
     tasks = set(line.tasks)
-    cells = [
-        cell for cell in shape_cells.cells
-        if cell.task_id in tasks and ArmKey(cell.candidate, cell.cost_basis) in (line.arm, control)
+    arm_cells, control_cells = (
+        {
+            cell.cell_id for cell in shape_cells.cells
+            if cell.task_id in tasks and ArmKey(cell.candidate, cell.cost_basis) == key
+        }
+        for key in (line.arm, control)
+    )
+    cells = arm_cells | control_cells
+    judged = [
+        record for record in shape_cells.judgements.records
+        if record.candidate_cell_id in arm_cells and record.control_cell_id in control_cells
     ]
-    landed = build_landed_test_report(
-        read_arm_records(cells).records, control=control.candidate,
+    judging = [
+        item for item in build_judging_report(judged).lines
+        if (item.candidate, item.control) == (line.arm.candidate, control.candidate)
+    ]
+    landed_lines = build_landed_test_report(
+        [record for record in landed.records if record.cell_id in cells], control=control.candidate,
     ).lines
     return replace(
         line,
-        judging=judged[0] if judged else None,
-        landed=next((item for item in landed if item.candidate == line.arm.candidate), None),
+        judging=judging[0] if judging else None,
+        landed=next((item for item in landed_lines if item.candidate == line.arm.candidate), None),
+        judging_unreadable=tuple(sorted(
+            arm.cell_id for arm in shape_cells.judgements.unreadable if arm.cell_id in cells
+        )),
+        landed_unreadable=tuple(sorted(gap.cell_id for gap in landed.unreadable if gap.cell_id in cells)),
     )
 
 
@@ -494,11 +521,14 @@ def _row(line: AllInLine) -> dict[str, str]:
     }
     for basis in PriceBasis:
         row.update(_basis_cells(basis, line.basis(basis), *line.imputed(basis)))
-    row.update(_judging_cells(line.judging))
-    row['landed cand unmod/adapt/np/fail'] = NO_FIGURE if line.landed is None else headline_shares(line.landed.arm)
+    row.update(_judging_cells(line.judging, line.judging_unreadable))
+    landed_mark = _unreadable_mark(line.landed_unreadable)
+    row['landed cand unmod/adapt/np/fail'] = (
+        NO_FIGURE if line.landed is None else headline_shares(line.landed.arm)
+    ) + landed_mark
     row['landed ctl unmod/adapt/np/fail'] = (
         NO_FIGURE if line.landed is None else headline_shares(line.landed.control)
-    )
+    ) + landed_mark
     row['active min/finished'] = NO_FIGURE if line.active_minutes is None else f'{line.active_minutes:.1f}'
     return row
 
@@ -533,11 +563,17 @@ def _ratio(ratio: RatioOfSums | None) -> str:
     return f'{ratio.ratio:.2f} [{ratio.ci_low:.2f}, {ratio.ci_high:.2f}]'
 
 
-def _judging_cells(judging: JudgingLine | None) -> dict[str, str]:
+def _judging_cells(judging: JudgingLine | None, unreadable: Sequence[str]) -> dict[str, str]:
+    mark = _unreadable_mark(unreadable)
     return {
-        f'{judge.value} win (n)': _win_rate(None if judging is None else judging.tallies[judge].win_rate)
+        f'{judge.value} win (n)': _win_rate(None if judging is None else judging.tallies[judge].win_rate) + mark
         for judge in (JudgeName.OPUS, JudgeName.SOL)
     }
+
+
+def _unreadable_mark(unreadable: Sequence[str]) -> str:
+    """A figure's suffix when some of its records could not be read; the machine form names the cells."""
+    return f' [{len(unreadable)} unreadable]' if unreadable else ''
 
 
 def _win_rate(rate: PairedDifference | None) -> str:
