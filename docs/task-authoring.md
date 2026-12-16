@@ -2255,7 +2255,8 @@ pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at, premise_correction,
 main_health_signature, ptodo_fingerprints, superseded_by,
 cancel_dispositions, cancel_reason, trigger_chain, predicate_recheck,
-predicate_verdict, filed_from_project, review_suggestions_not_filed
+predicate_verdict, filed_from_project, review_suggestions_not_filed,
+merge_carrier_hold
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 
