@@ -70,7 +70,7 @@ class TestLocalCopies:
 
         for path in (legacy, migrated):
             with closing(sqlite3.connect(path)) as conn:
-                assert report.returned_attempt_sql(conn) == returned_attempt_sql_sync(conn), path
+                assert report.returned_attempt_sql_sync(conn) == returned_attempt_sql_sync(conn), path
 
     def test_default_calendar_is_the_shipped_default_block(self):
         calendar = report.DEFAULT_CALENDAR
@@ -229,21 +229,25 @@ def _pre_attempt_store(make_runs_db, name: str) -> Path:
     return path
 
 
-def _save_attempts_of_one_call(path: Path) -> None:
-    """Project alpha's one call on the reserve, as three attempts: 0.5 and 0.25 discarded, 1.25 returned."""
-    async def write() -> None:
-        async with CostStore(path) as store:
-            for attempt, cost_usd in ((1, 0.5), (2, 0.25), (3, 1.25)):
-                completed_at = (AFTER_RELEASE + timedelta(minutes=attempt)).isoformat()
-                await store.save_invocation(
-                    run_id='run-a1', task_id='t1', project_id='alpha', account_name=RESERVE,
-                    model='opus', role='implementer', cost_usd=cost_usd, input_tokens=None,
-                    output_tokens=None, cache_read_tokens=None, cache_create_tokens=None,
-                    duration_ms=1000, capped=False, started_at=completed_at, completed_at=completed_at,
-                    invocation_id='inv-1', attempt=attempt, returned=attempt == 3,
-                )
-
-    asyncio.run(write())
+# Project alpha's one call on the reserve, as three attempts: 0.5 and 0.25 discarded, 1.25 returned.
+# The keyword arguments of the save_invocation_attempts fixture (scripts/tests/conftest.py).
+ALPHA_CALL = {
+    'model': 'opus',
+    'task_id': 't1',
+    'invocation_id': 'inv-1',
+    'attempts': [
+        (
+            cost_usd,
+            (AFTER_RELEASE + timedelta(minutes=attempt, seconds=-1)).isoformat(),
+            (AFTER_RELEASE + timedelta(minutes=attempt)).isoformat(),
+        )
+        for attempt, cost_usd in ((1, 0.5), (2, 0.25), (3, 1.25))
+    ],
+    'role': 'implementer',
+    'project_id': 'alpha',
+    'account_name': RESERVE,
+    'run_id': 'run-a1',
+}
 
 
 def _seed_legacy_calls(path: Path, costs: Sequence[float]) -> None:
@@ -268,9 +272,11 @@ def _invocations_report(*paths: Path) -> report.Report:
 
 
 class TestCallsAreReturnedAttempts:
-    def test_three_attempts_of_one_call_are_one_call_costing_all_three(self, make_runs_db):
+    def test_three_attempts_of_one_call_are_one_call_costing_all_three(
+        self, make_runs_db, save_invocation_attempts,
+    ):
         path = _pre_attempt_store(make_runs_db, 'alpha.db')
-        _save_attempts_of_one_call(path)
+        save_invocation_attempts(path, **ALPHA_CALL)
 
         rep = _invocations_report(path)
 
@@ -278,9 +284,11 @@ class TestCallsAreReturnedAttempts:
         assert report.render_spend_by_window(rep, WEEK)[-1] == '  alpha: 1 call, $2.00'
         assert f'recorded spend on {RESERVE} $2.00 ' in report.render_limit(rep, WEEK)
 
-    def test_an_unmigrated_store_still_counts_every_row_as_a_call(self, make_runs_db):
+    def test_an_unmigrated_store_still_counts_every_row_as_a_call(
+        self, make_runs_db, save_invocation_attempts,
+    ):
         migrated = _pre_attempt_store(make_runs_db, 'alpha.db')
-        _save_attempts_of_one_call(migrated)
+        save_invocation_attempts(migrated, **ALPHA_CALL)
         unmigrated = _pre_attempt_store(make_runs_db, 'beta.db')
         _seed_legacy_calls(unmigrated, (0.5, 0.75))
 

@@ -769,14 +769,18 @@ def make_seeding_runs_db(make_runs_db):
 def save_invocation_attempts():
     """Factory: write one invocation's attempts into a runs.db through the production writer.
 
-    ``_save(path, *, model, task_id, invocation_id, attempts, role='merger')``.
+    ``_save(path, *, model, task_id, invocation_id, attempts, role='merger',
+    project_id='dark_factory', account_name='max-b', run_id='run-1')``.
     *attempts* is ``(cost_usd, started_at, completed_at)`` per attempt, in order;
     only the last is written ``returned=True``. Each attempt's ``duration_ms`` is
     its own ``completed_at - started_at``, so attempts carry distinct durations.
     ``CostStore.open()`` migrates the legacy-shaped :data:`RUNS_DB_SCHEMA` table
     first, as it does a live runs.db (S20 ζ, task 9812).
     """
-    def _save(path, *, model, task_id, invocation_id, attempts, role='merger'):
+    def _save(
+        path, *, model, task_id, invocation_id, attempts, role='merger',
+        project_id='dark_factory', account_name='max-b', run_id='run-1',
+    ):
         async def write():
             async with CostStore(path) as store:
                 for attempt, (cost_usd, started_at, completed_at) in enumerate(attempts, start=1):
@@ -784,8 +788,8 @@ def save_invocation_attempts():
                         datetime.fromisoformat(completed_at) - datetime.fromisoformat(started_at)
                     )
                     await store.save_invocation(
-                        run_id='run-1', task_id=task_id, project_id='dark_factory',
-                        account_name='max-b', model=model, role=role, cost_usd=cost_usd,
+                        run_id=run_id, task_id=task_id, project_id=project_id,
+                        account_name=account_name, model=model, role=role, cost_usd=cost_usd,
                         input_tokens=None, output_tokens=None, cache_read_tokens=None,
                         cache_create_tokens=None,
                         duration_ms=int(elapsed.total_seconds() * 1000), capped=False,

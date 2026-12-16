@@ -441,7 +441,7 @@ def read_account_events(conn: sqlite3.Connection, store: Store, lower: datetime)
     ]
 
 
-def returned_attempt_sql(conn: sqlite3.Connection) -> str:
+def returned_attempt_sql_sync(conn: sqlite3.Connection) -> str:
     """The SQL that keeps a call's returned attempt: 'returned = 1', or '1' on a table older than the column.
 
     A local copy of shared/src/shared/invocation_attempts.py::returned_attempt_sql_sync, pinned to it by
@@ -453,7 +453,7 @@ def returned_attempt_sql(conn: sqlite3.Connection) -> str:
 
 def read_invocations(conn: sqlite3.Connection, store: Store, account: str, lower: datetime) -> list[InvocationRow]:
     rows = conn.execute(
-        f'SELECT project_id, COALESCE(model_id, model), cost_usd, completed_at, {returned_attempt_sql(conn)} '
+        f'SELECT project_id, COALESCE(model_id, model), cost_usd, completed_at, {returned_attempt_sql_sync(conn)} '
         'FROM invocations WHERE account_name = ? AND completed_at >= ?',
         (account, lower.isoformat()),
     ).fetchall()
