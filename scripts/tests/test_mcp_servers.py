@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import functools
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 import mcp_servers
 import pytest
@@ -103,3 +105,91 @@ def test_call_tool_with_a_client_name_bound_is_a_post_callable() -> None:
 def test_a_tool_error_reply_raises_the_mcp_call_error_unchanged() -> None:
     with StubMcpServer(stateful=False, answer=StubAnswer.IS_ERROR) as stub, pytest.raises(McpCallError):
         mcp_servers.call_tool(stub.url, 'get_tasks', {'project_root': '/r'}, client_name='probe', timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# The store error boundary.
+
+_ARGUMENTS: Mapping[str, Any] = {'project_root': '/r', 'id': '7'}
+
+
+def _answering(reply: object) -> Callable[..., object]:
+    def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> object:
+        return reply
+
+    return post
+
+
+def _store_reply(post: Callable[..., object], parse: Callable[[Any], object] = lambda reply: reply) -> object:
+    return mcp_servers.store_reply(post, 'http://fm', 'get_tasks', dict(_ARGUMENTS), parse, timeout=7)
+
+
+def _store_answer(reply: object, parse: Callable[[Any], object] = lambda reply: reply) -> object:
+    return mcp_servers.store_answer(_answering(reply), 'http://fm', 'get_tasks', dict(_ARGUMENTS), parse, timeout=7)
+
+
+def test_store_reply_posts_the_url_tool_arguments_and_timeout() -> None:
+    received: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def post(*args: object, **kwargs: object) -> object:
+        received.append((args, kwargs))
+        return {'tasks': []}
+
+    assert _store_reply(post) == {'tasks': []}
+    assert received == [(('http://fm', 'get_tasks', dict(_ARGUMENTS)), {'timeout': 7})]
+
+
+def test_a_raising_post_is_store_unreachable_naming_the_call_and_chaining_the_cause() -> None:
+    refusal = ConnectionError('refused')
+
+    def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> object:
+        raise refusal
+
+    with pytest.raises(mcp_servers.StoreUnreachable) as excinfo:
+        _store_reply(post)
+
+    text = str(excinfo.value)
+    assert all(part in text for part in ('get_tasks', '/r', 'ConnectionError', 'refused'))
+    assert excinfo.value.__cause__ is refusal
+
+
+def test_a_parse_value_error_is_a_malformed_reply() -> None:
+    def parse(reply: object) -> object:
+        raise ValueError('bad')
+
+    with pytest.raises(mcp_servers.StoreUnreachable, match='malformed reply: bad'):
+        _store_reply(_answering({}), parse)
+
+
+def test_a_parse_raising_store_unreachable_propagates_as_the_same_object() -> None:
+    raised = mcp_servers.StoreUnreachable('already explained')
+
+    def parse(reply: object) -> object:
+        raise raised
+
+    with pytest.raises(mcp_servers.StoreUnreachable) as excinfo:
+        _store_reply(_answering({}), parse)
+
+    assert excinfo.value is raised
+
+
+def test_an_error_reply_is_store_unreachable_naming_its_type_text_and_root() -> None:
+    with pytest.raises(mcp_servers.StoreUnreachable) as excinfo:
+        _store_answer({'error': 'store exploded', 'error_type': 'BoomError'})
+
+    text = str(excinfo.value)
+    assert all(part in text for part in ('BoomError', 'store exploded', '/r'))
+
+
+def test_a_success_false_reply_is_store_unreachable() -> None:
+    with pytest.raises(mcp_servers.StoreUnreachable):
+        _store_answer({'success': False})
+
+
+def test_a_reply_that_is_not_an_object_is_a_malformed_reply() -> None:
+    with pytest.raises(mcp_servers.StoreUnreachable, match='malformed reply'):
+        _store_answer(['not', 'an', 'object'])
+
+
+def test_a_good_reply_is_parsed() -> None:
+    assert _store_answer({'tasks': [1]}, lambda reply: reply['tasks']) == [1]
