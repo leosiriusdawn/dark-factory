@@ -1774,11 +1774,12 @@ class MergeDeepConfig(BaseModel):
         description=(
             'Which verify hosts may run a deep chain\'s tip. "any" (the default) '
             'chains on whichever host lease the dispatch holds. "remote_only" '
-            'declines the chain when the dispatch\'s lease is local, before any '
-            'queue scan, lane or seed, and the dispatch takes the ordinary '
-            'adjacent verify. With every remote host quarantined or parked, '
-            'remote_only means no chains at all, which is intended. Read live '
-            'per dispatch; validated at load.'
+            'declines the chain when the dispatch\'s lease is local, and the '
+            'dispatch takes the ordinary adjacent verify. With every remote host '
+            'quarantined or parked, remote_only means no chains at all, which is '
+            'intended. Read live per dispatch; validated at load. How it '
+            'combines with verify_host_policy: OPERATIONS.md section "Deep '
+            'merge-ahead chains".'
         ),
     )
 

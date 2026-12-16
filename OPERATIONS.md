@@ -2311,7 +2311,12 @@ default: a chain goes to whichever host lease the dispatch holds) or
 `remote_only`. Under `remote_only` a dispatch holding the LOCAL lease builds
 no chain and takes the ordinary adjacent verify, logged at INFO; it pays no
 queue scan, lane or seed. With every remote host quarantined or parked,
-`remote_only` means no chains at all, by design. It is green-tier: a
+`remote_only` means no chains at all, by design. The lease is taken before
+this check, under `verify_host_policy`. Under the code default
+`prefer_local` the local slot is taken whenever it is free, so `remote_only`
+chains only when verifies overflow to a remote, even with the laptop idle.
+Pair it with `verify_host_policy: prefer_remote` if chains should normally
+run remotely. It is green-tier: a
 `reload_config` takes effect at the next dispatch. The motive: a project whose
 local tips run far longer than its remote ones (reify) keeps long tips off the
 warm lanes. The field is
