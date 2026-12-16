@@ -2969,6 +2969,118 @@ candidate, so a member can show a skip count or a park from that phase.
   the next pass's gates would refuse is still listed.
 - A host-load deferral of a member shows as `dispatch_deferred` naming it.
 
+### Starts on queued work (`early_start`, plans/start-on-queued-work-prd.md)
+
+A start on queued work starts a pending task although some of its files are
+held, because every holder that would refuse it has finished and is waiting to
+merge. Its branch starts from main merged with those holders' branch tips. The
+design, its terms and its rulings live in `plans/start-on-queued-work-prd.md`;
+this section is only how to read and steer it.
+
+**Writer and sealed** (PRD §1, §5.2). An attempt is one run of a task from a
+start until its slot ends. An attempt is **sealed** while it has a live merge
+request, or while it waits at merge entry with every edge in order; any other
+holder is a **writer**. A sealed holder is not changing its branch, so a task
+can start on top of it: the task is then **built on** that attempt, through a
+`lock` edge (they share a file) or a `dependency` edge (it is an unfinished
+dependency). A writer still refuses the key as before. The register of
+attempts is `orchestrator/src/orchestrator/attempt_register.py`; the edges are
+in the lock table and, durably, in the stack-base ledger keyed by the base
+commit.
+
+**The events** (`shared/src/shared/run_events.py`, which documents each
+payload):
+
+- `lock_acquired` carries `built_on` (`[{task_id, kind}]`) when the start was
+  built on other work; an ordinary start has no such key.
+- `early_start_dispatched`: the branch was started on a base built from main
+  and the tips (`base`, `main`, `edges`).
+- `early_start_base_refused`: the start was abandoned before its first agent
+  ran, back to `pending` without a count. `reason` is one of
+  `orchestrator/src/orchestrator/queued_work_launch.py::LaunchRefusal`
+  (`tips_do_not_merge`, `replay_conflicts`, `not_sealed`, `tip_unreadable`,
+  `worktree_dirty`, `git_failed`, `ledger_failed`).
+- `early_start_waiting`: the task reached merge entry and is sealed, waiting
+  for the attempts it names to land.
+- `early_start_settled`: its own commits were replayed onto main and its
+  ledger record dropped; it now submits like any task.
+- `early_start_returned`: a dependency it was built on dropped out, so it went
+  back to `pending` with its branch and record.
+- `early_start_paused`: the self-pause below.
+
+**Reading the live state.**
+
+- `get_scheduler_state` field `holder_roles` maps each held key to its
+  `writers` and `sealed` holders; field `built_on` maps each task to the edges
+  of its live attempt (`task_id`, `kind`); `held_by_task` names every holder.
+- `get_task_runtime_state` gives each in-flight task an optional `queued_work`
+  facet (`shared/src/shared/task_runtime_state.py::QueuedWorkEntry`), absent
+  when there is nothing to show: `built_on` lists each edge with the built-on
+  task, its attempt serial, the kind and that attempt's state (`working`,
+  `sealed`, `ended`); `sealed_holders` maps each of the task's files to the
+  other tasks that hold it sealed; `merge_entry_wait` lists the live attempts
+  the task waits on at merge entry, empty when it is not waiting. The rule for
+  that wait has one home,
+  `orchestrator/src/orchestrator/queued_work_view.py::merge_entry_waits`,
+  shared with the idle-workflow reaper.
+- The dashboard's Task Detail shows the same facet as a **Built on** section:
+  one chip per edge, the sealed holders per file, and the attempts it waits
+  on.
+
+**Escalations.** A wait at merge entry holds the task's slot and files, and
+its owners are the live attempts it waits on. After
+`early_start.merge_entry_alert_secs` (36 h) one L1 escalation, category
+`merge_request_stuck`, agent role `harness-queued-work-settle`, names them; it
+stays open while the wait lasts and is resolved when the wait ends. After
+`early_start.unknown_streak_alert` unknown answers in a row to "where is that
+work?" (git failed), one escalation of category `landing_detector_git_error`.
+Neither gates the task; it keeps asking every `early_start.settle_poll_secs`.
+To unstick a long wait, unstick the attempt it names: the waiting task moves
+when that one lands, is submitted again or drops out.
+
+**The switch.** `early_start.enabled` gates new starts on queued work only; a
+task that already has edges finishes its settle whatever it says. Check its
+tier with `uv run --project orchestrator orchestrator describe-config-key
+early_start.enabled` (green: an edit hot-reloads), then edit
+`dark-factory-orchestrator.yaml` and call `reload_config`, reading `applied`.
+With it off, everything this section describes is a read: no scheduling
+decision changes.
+
+**The self-pause.** When `early_start.refusal_streak_pause` starts on queued
+work in a row, across tasks, are abandoned for a fault (`tip_unreadable`,
+`git_failed`, `ledger_failed`; the other refusals are expected and do not
+count, per `orchestrator/src/orchestrator/queued_work_launch.py::_POLICY`), the feature pauses
+itself: it emits
+`early_start_paused` with the reasons and files one `infra_issue` escalation
+(sentinel `__queued_work_paused__`). Ordinary starts go on. To resume, fix the
+fault, then switch `early_start.enabled` off and reload, then on and reload. The
+pause escalation is resolved when the switch is seen off. A restart also ends
+the pause, since it is kept in memory only, and closes an orphaned pause
+escalation.
+
+**The storm escape.** A task that goes back to `pending` without a count (an
+abandoned start, a widening, a return) `early_start.requeue_streak_alert`
+times in a row is offered only ordinary starts until it next starts, and one
+`risk_identified` escalation says so (sentinel prefix
+`__queued_work_requeue_storm__:`). It is resolved when the escape ends: at
+the task's next start, when its requeue history is cleared, when it is done or
+cancelled, and at a restart. Logic:
+`orchestrator/src/orchestrator/queued_work_claim.py::StormEscapes`.
+
+**The wait report.** `scripts/start_wait_report.py` prints the wait from ready
+to first start, by priority and by declared-file class, plus the tasks still
+waiting at the window's end; its docstring defines every term. It opens
+`runs.db` and `tasks.db` read-only. Run it with the checkout's own
+interpreter:
+
+```bash
+.venv/bin/python scripts/start_wait_report.py --days 14 --project-root /home/leo/src/dark-factory
+.venv/bin/python scripts/start_wait_report.py --days 14 --priority high,critical
+```
+
+PRD §2 item 5 (Gate 2) compares a fortnight before the switch is turned on
+with one after; `--since`/`--until` pin a window and `--json` dumps the rows.
+
 ### A merge phase stranded before enqueue (`merge_phase_stranded`, task 4589)
 
 A workflow in the merge phase can stall before it ever enqueues a merge
