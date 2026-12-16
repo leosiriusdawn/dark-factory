@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sqlite3
 import time
@@ -20,7 +21,7 @@ from _runs_db_fixture import EventRow, write_runs_db
 from shared.project_id import project_id_for_root
 from shared.project_layout import runs_db
 from shared.runs_read.query import open_runs_db
-from shared.tasks_db_readonly import TaskDbUnreadable
+from shared.tasks_db_readonly import SqliteStore, TaskDbProblem, TaskDbUnreadable
 
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
@@ -254,6 +255,26 @@ async def test_an_absent_runs_db_records_the_refusal_and_keeps_the_previous_stat
         derived=previous, attempted_at=later,
         failure=f'TaskDbUnreadable: {refusal.value.path}: absent',
     )
+
+
+async def test_an_absent_runs_db_is_refused_as_a_runs_db(
+    conn: aiosqlite.Connection, project: Root, factory: Path, no_curated: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    project.runs_db.unlink()
+
+    with caplog.at_level(logging.WARNING, logger='dashboard.data.quality_marker_sampler'):
+        await _tick(conn, [project.root], factory, no_curated)
+
+    (record,) = [r for r in caplog.records if r.getMessage().startswith('Quality marker refresh failed')]
+    assert record.exc_info is not None
+    refusal = record.exc_info[1]
+    assert isinstance(refusal, TaskDbUnreadable)
+    assert refusal.store is SqliteStore.RUNS
+    assert refusal.reason is TaskDbProblem.ABSENT
+    stored = await read_marker_state(conn, project.project_id)
+    assert stored is not None
+    assert stored.failure == f'TaskDbUnreadable: {refusal.path}: absent'
 
 
 def _put_git_first_on_path(monkeypatch: pytest.MonkeyPatch, directory: Path, body: str) -> None:
