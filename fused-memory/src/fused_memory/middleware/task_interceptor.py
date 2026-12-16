@@ -6781,7 +6781,7 @@ class TaskInterceptor:
                 promotion = await judge_update(
                     tm, project_root, task_id, before,
                     metadata=kwargs.get('metadata'), dependencies=kwargs.get('dependencies'),
-                    agent_id=agent_id, emit=self.hold_emit(project_root),
+                    agent_id=agent_id, emit=self.hold_emit(project_root), markers=self._holder_markers(),
                 )
             except (HolderEdgeStripRefusedError, PromotionDeferredError) as e:
                 return e.to_error_dict()

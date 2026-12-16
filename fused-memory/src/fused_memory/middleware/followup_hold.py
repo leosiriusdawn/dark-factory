@@ -76,6 +76,7 @@ __all__ = [
     'backfill',
     'carry_hold_record',
     'citation_ref',
+    'edge_strip_refusal',
     'external_dependencies',
     'external_dependencies_to_promote',
     'filed_as_followup',
@@ -482,27 +483,78 @@ _HOLDER_EDGE_STRIP_HINT = (
 )
 
 
+_REGISTERED_HOLDER_EDGE_STRIP_HINT = (
+    'This task waits behind a registered holder by a dependency edge, and a machine caller may not '
+    'drop that edge with a dependencies replacement. Keep the holder id in the dependencies list. '
+    'A human releases one task with remove_dependency(task, holder). See docs/task-authoring.md §3.4.'
+)
+
+
 class HolderEdgeStripRefusedError(TaskmasterError):
-    """A machine-role ``update_task`` whose dependencies replacement drops a held task's holder edge."""
+    """A machine-role ``update_task`` whose dependencies replacement drops a held task's holder edge.
+
+    ``marker`` is the registered key of the holder whose edge would go. The follow-up holder keeps
+    its wire token :attr:`ERROR` and its hint; any other holder answers
+    :attr:`REGISTERED_HOLDER_ERROR`. ``error_type`` is this class's name either way.
+    """
 
     ERROR: ClassVar[str] = 'followup_holder_edge_strip_refused'
+    REGISTERED_HOLDER_ERROR: ClassVar[str] = 'holder_edge_strip_refused'
 
-    def __init__(self, *, task_id: str, holder_id: str, agent_id: str | None) -> None:
+    def __init__(
+        self, *, task_id: str, holder_id: str, agent_id: str | None, marker: str = FOLLOWUP_HOLDER_METADATA_KEY,
+    ) -> None:
         self.task_id = task_id
         self.holder_id = holder_id
         self.agent_id = agent_id
+        self.marker = marker
         super().__init__(TASKMASTER_TOOL_ERROR, f'task {task_id} would lose its holder edge to {holder_id}')
 
     def to_error_dict(self) -> dict[str, Any]:
+        follow_up = self.marker == FOLLOWUP_HOLDER_METADATA_KEY
         return {
             'success': False,
-            'error': self.ERROR,
+            'error': self.ERROR if follow_up else self.REGISTERED_HOLDER_ERROR,
             'error_type': type(self).__name__,
             'task_id': self.task_id,
             'holder_id': self.holder_id,
             'agent_id': self.agent_id,
-            'hint': _HOLDER_EDGE_STRIP_HINT,
+            'marker': self.marker,
+            'hint': _HOLDER_EDGE_STRIP_HINT if follow_up else _REGISTERED_HOLDER_EDGE_STRIP_HINT,
         }
+
+
+async def edge_strip_refusal(
+    tm: TaskBackendProtocol,
+    project_root: str,
+    row: Mapping[str, object],
+    dependencies: Sequence[object],
+    agent_id: str | None,
+    *,
+    markers: Collection[str],
+) -> HolderEdgeStripRefusedError | None:
+    """The refusal for a machine replacement of *row*'s dependencies that drops an edge onto an active registered holder.
+
+    Judged on the edge alone: every local dependency the replacement leaves out is read, and the
+    first that is active and carries a registered marker refuses the write. A held task needs no
+    ``followup_hold`` record, so a task parked behind a holder by a bare edge is covered. None for
+    a human caller, who may drop the edge (open question 2).
+    """
+    if may_strip_holder_edge(agent_id):
+        return None
+    kept = {str(dependency).strip() for dependency in dependencies}
+    for dropped in (dependency.strip() for dependency in _local_dependencies(row)):
+        if dropped in kept:
+            continue
+        dependency = await _live_row(tm, project_root, dropped)
+        if dependency is None or dependency.get('status') not in ACTIVE:
+            continue
+        marker = holder_marker(dependency.get('metadata'), markers)
+        if marker is not None:
+            return HolderEdgeStripRefusedError(
+                task_id=str(row['id']), holder_id=dropped, agent_id=agent_id, marker=marker,
+            )
+    return None
 
 
 def protected_update(
@@ -801,11 +853,13 @@ async def judge_update(
     dependencies: Sequence[object] | None,
     agent_id: str | None,
     emit: HoldEmit,
+    markers: Collection[str],
 ) -> UpdatePromotion:
     """Decision 14 for an update, judged before its write; *before* is the row already read, if any.
 
     A ``dependencies`` replacement that leaves out a held task's holder edge is a human promotion
-    (open question 2). A machine caller gets :class:`HolderEdgeStripRefusedError`, and a guard's
+    (open question 2). A machine caller that drops an edge onto any active holder under *markers*
+    gets :class:`HolderEdgeStripRefusedError` (:func:`edge_strip_refusal`), and a guard's
     deferral emits ``followup_promotion_deferred`` and raises :class:`PromotionDeferredError`;
     either way the caller must write nothing. The promotion is carried out only once the write
     lands (:func:`promote_after_update`), so a write the backend refuses leaves the task held.
@@ -815,6 +869,10 @@ async def judge_update(
     if dependencies is not None:
         row = before if before is not None else await _live_row(tm, project_root, task_id)
         if row is not None:
+            if (refusal := await edge_strip_refusal(
+                tm, project_root, row, dependencies, agent_id, markers=markers,
+            )) is not None:
+                raise refusal
             human_release = await _replacement_release(row, dependencies, agent_id, emit)
     return UpdatePromotion(
         task_id=task_id,
