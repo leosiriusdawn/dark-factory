@@ -8908,8 +8908,12 @@ quarantine dir FIRST, and only then restores those paths to HEAD in the index
 and the worktree; a path HEAD does not track is deleted. On the direct route
 that is the main checkout, and if the copy cannot be made, the checkout is
 left untouched (dirty) instead. On the queue route the copies come from the
-generation worktree, which is then removed, so the main checkout is never
-dirty. `census-state.json`
+generation worktree, which is removed once the roll-back completes, so the
+main checkout is never dirty. If the quarantine cannot be written there, or
+the restore fails, that worktree is KEPT
+(`scripts/legibility/queue_landing.py::roll_back`): detached, registered in
+the target repo's `git worktree list`, under a `legibility-generation-*`
+scratch dir, and the escalation names it. `census-state.json`
 rolls back with the rest, so `last_census_at` and the session watermark do not
 move, and the trigger fires again on its next evaluation. Three effects are
 not undone, or were never made:
@@ -8932,7 +8936,7 @@ not undone, or were never made:
 
 - `legibility census commit did not land (<project_id>): outputs rolled back, census-state NOT advanced`
 - `legibility census refused by its landing gate (<project_id>): outputs rolled back, census-state NOT advanced`
-- either census headline followed by `(<project_id>): rollback INCOMPLETE, outputs still dirty in the checkout` (direct route only)
+- either census headline followed by `(<project_id>): rollback INCOMPLETE, outputs left in <dir>`, where `<dir>` is the main checkout on the direct route and the kept generation worktree on the queue route (`unlanded.py::Rollback.left_in`)
 - `legibility trickle codebook commit failed`
 - `legibility trickle did not run for <project_id>: it cannot land tonight` (queue route: the `landing_in_flight` alarm, its detail naming the in-flight deploy branches or why no generation worktree)
 
@@ -8993,12 +8997,21 @@ what one holds, `find <dir> -type f`.
 **Cleaning up.** Once the content is on main, or you have decided to drop it,
 `rm -r <dir>`. Nothing else reads a quarantine dir, and nothing expires one.
 
-**Rollback INCOMPLETE** (direct route only). The paths are still dirty in the main checkout, which
-blocks the target's redeploys and trips the dirty-tree guard
-([§10](#10-troubleshooting)), so fix this first. If a quarantine dir is named,
-confirm it holds every written file by comparing it with the checkout; if none
-is named, copy the files out yourself. Then restore those paths to HEAD as in
-step 4.
+**Rollback INCOMPLETE.** The escalation names `<dir>`, where the written
+outputs still are.
+
+- Direct route: `<dir>` is the main checkout. The paths are still dirty
+  there, which blocks the target's redeploys and trips the dirty-tree guard
+  ([§10](#10-troubleshooting)), so fix this first. If a quarantine dir is
+  named, confirm it holds every written file by comparing it with the
+  checkout; if none is named, copy the files out yourself. Then restore those
+  paths to HEAD as in step 4.
+- Queue route: the main checkout is clean and main's census-state did not
+  advance. `<dir>` is the kept generation worktree. Copy the outputs out of
+  it, into a quarantine dir or into a branch worktree to re-apply per step 4.
+  Then remove the tree with
+  `git -C <project_root> worktree remove --force <dir>` and `rm -r` its
+  `legibility-generation-*` parent. Nothing expires a kept tree.
 
 **Breaking a repeated-unlanded-census loop.** The signs: the same census
 escalation recurs on every FIRE night, each adding a `census-<date>-*` dir
