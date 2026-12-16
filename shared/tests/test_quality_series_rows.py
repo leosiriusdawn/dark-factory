@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import json
 from collections.abc import Sequence
@@ -15,9 +14,10 @@ from quality_series_fixtures import (
     at_hour,
     build_landing_scenario,
     build_late_claim_scenario,
+    save_attempts_of_one_invocation,
 )
 
-from shared.cost_store import CapReason, CostStore
+from shared.cost_store import CapReason
 from shared.quality_series import Landing, LandingRow, landings, rows_for, unit_heads
 from shared.quality_series.git_lines import landed_lines
 from shared.quality_series.rows import (
@@ -250,27 +250,11 @@ class TestInvocationCost:
         assert (cost.all_role_usd, cost.implementer_invocations, cost.by_role) == (None, None, ())
 
 
-async def _save_attempts_of_one_invocation(db_path: Path) -> None:
-    """Task 107's one implementer invocation, written as three attempts: 0.5 and 0.25
-    discarded, 1.25 returned. CostStore.open() migrates the legacy-shaped table first."""
-    async with CostStore(db_path) as store:
-        for attempt, cost_usd in ((1, 0.5), (2, 0.25), (3, 1.25)):
-            started_at = at_hour(13.0 + attempt / 10).isoformat()
-            await store.save_invocation(
-                run_id='run-attempts', task_id='107', project_id='fixture_project',
-                account_name='fixture-account', model='opus', role='implementer',
-                cost_usd=cost_usd, input_tokens=None, output_tokens=None,
-                cache_read_tokens=None, cache_create_tokens=None, duration_ms=1000,
-                capped=False, started_at=started_at, completed_at=started_at,
-                invocation_id='inv-107', attempt=attempt, returned=attempt == 3,
-            )
-
-
 @pytest.fixture(scope='module')
 def attempt_scenario(tmp_path_factory: pytest.TempPathFactory) -> LandingScenario:
     """The step-11 history whose runs.db the writer migrated, then one invocation in three attempts."""
     s = build_landing_scenario(tmp_path_factory.mktemp('attempts') / 'proj')
-    asyncio.run(_save_attempts_of_one_invocation(s.db.path))
+    save_attempts_of_one_invocation(s.db.path)
     return s
 
 
