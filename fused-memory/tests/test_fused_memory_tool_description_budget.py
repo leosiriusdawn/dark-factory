@@ -79,7 +79,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'request_park_eviction': 1500,
         'resolve_ticket': 2250,
         'scan_memory_content': 4000,
-        'search': 7250,
+        'search': 3250,
         'search_tasks': 2250,
         'set_entity_summary': 1500,
         'set_task_claimant': 1000,
