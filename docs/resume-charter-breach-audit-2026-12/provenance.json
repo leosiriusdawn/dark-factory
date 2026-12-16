@@ -1,12 +1,12 @@
 {
   "sweep": "resume-charter-breach-audit",
   "task_id": "3992",
-  "measured_at": "2026-12-16T15:42:25Z",
+  "measured_at": "2026-12-16T16:48:45Z",
   "branch": "task/3992",
   "branch_base_sha": "ce531604bf07c139a4b31fd7e7bf5667bd0b6791",
   "script_path": "scripts/audit_resume_charter_breaches.py",
-  "script_blob_sha": "4ef7627be5f64bc24e2a98998e9f17153808b971",
-  "script_commit_subject": "fix(3992): examine a here-doc body as a script only when it feeds a shell",
+  "script_blob_sha": "b21b81a2dc0df36124bd3b5e7dd86e977a80dfbf",
+  "script_commit_subject": "amend: read here-docs and shell wrappers the census missed",
   "script_pin_note": "The script is pinned by its git blob sha (`git hash-object scripts/audit_resume_charter_breaches.py`), not by the measuring commit's sha: the harness rebases task branches before merge, which re-mints every branch commit sha, while a blob sha survives unchanged. The measuring commit is the one with the subject above.",
   "interpreter": "the worktree .venv (CPython 3.13.9, from `uv run --project shared`)",
   "what_this_run_touched": "Repo: only this directory, the census script and its test, and the 3992 row of plans/resume-charter-loss-remediation-prd.md. The census opened no database and mutated nothing; it read transcripts and wrote stdout. The git blind-spot probe (throwaway, uncommitted) read the same transcripts and wrote stdout. Separately, at the first measurement, one read-only probe (sqlite mode=ro, PRAGMA table_info) of /home/leo/src/dark-factory/data/orchestrator/runs.db confirmed the invocations table has no resumed, session_id or sysprompt_sha column (19 columns, 2026-12-16 ~11:03Z). No task, ticket, memory or escalation was written by either measurement.",
@@ -30,7 +30,7 @@
     "window": {
       "purpose": "recommended audit population; frozen as population.json",
       "command": ".venv/bin/python scripts/audit_resume_charter_breaches.py --since 2026-07-27 --until 2026-08-10 --cwd-prefix /home/leo/src --json > /tmp/3992-window.json",
-      "wall_clock": "3m09s (concurrent with the deploy-lag and all-time runs)",
+      "wall_clock": "3m09s at the 15:42Z measurement; not re-timed at this one, whose output is byte-identical",
       "output_sha256": "034d4255a3d197d3bb7ffc3a65476d01845beebbbf86fcaccc5771c1dcad5f62",
       "counts": {
         "rotations_scanned": 197,
@@ -57,18 +57,18 @@
         "unreadable": 0
       },
       "reading": "No Tier A call. 68 Tier B calls in 8 rotations (6 reify, 2 dark-factory). Rotations c92f63bf and 8f0226f7 resumed on 2026-08-10 before Fix A merged (03ff70c5dd, 2026-08-10 19:13:24Z) and are also in the window. Whether a resume after the merge ran charter-less depends on when each orchestrator restarted onto Fix A, which the transcripts do not record.",
-      "wall_clock": "2m49s (concurrent with the window and all-time runs)",
+      "wall_clock": "2m49s at the 15:42Z measurement; not re-timed at this one, whose output is byte-identical",
       "output_sha256": "4352de71e7ad3ad443d31a8078589f8619a1aa758bd8fd8188f94a23860f94d6"
     },
     "all_time": {
       "purpose": "counts for the tail-walk decision",
       "command": ".venv/bin/python scripts/audit_resume_charter_breaches.py --since 2026-04-01 --until 2026-12-16 --cwd-prefix /home/leo/src --json > /tmp/3992-alltime.json",
       "counts": {
-        "rotations_scanned": 6190,
+        "rotations_scanned": 6191,
         "resumed_rotations": 1956,
         "breached_rotations": 332,
-        "roster_entries": 13435,
-        "pre_resume_calls": 9962,
+        "roster_entries": 13438,
+        "pre_resume_calls": 9965,
         "tier_a_calls": 866,
         "tier_b_calls": 2607,
         "unreadable": 0,
@@ -143,7 +143,7 @@
             "mutation_class": "escalation_promote",
             "phase": "pre_resume",
             "outcome": "ok",
-            "count": 5649
+            "count": 5652
           },
           {
             "mutation_class": "escalation_resolve",
@@ -409,9 +409,9 @@
         "comparison_with_2026_08_10_fleet_sweep": "plans/resume-charter-loss-remediation-prd.md section 2 reports, as of 2026-08-10: 3,607 rotations, 362/1681 resumed rotations breached, 0/1926 never-resumed breached, 96 unauthorised merges landed. This census window runs to 2026-12-16 (later rotations included), and its breach rule is the 2026-08 Tier-1 allowlist over the classified tools only, so the totals differ. Its before-window Tier A holds 96 merge_request calls that returned queued; whether they are the same 96 is not established here.",
         "last_breach_date": "2026-08-08"
       },
-      "wall_clock": "3m03s (concurrent with the window and deploy-lag runs)",
-      "output_sha256": "3c85f939319e9ceb5e97bb786cdb8efc37e7e51932765879bd56020bbe49e0d2",
-      "rotations_note": "The corpus is live: this re-measure found one more rotation than the first measurement (6,188 against 6,187), with the resumed count unchanged at 1,956."
+      "wall_clock": "3m03s at the 15:42Z measurement; not re-timed at this one",
+      "output_sha256": "93e735a79818314a2672127dcefcb07f1b2b36d093d34a298e48df13b57d4345",
+      "rotations_note": "The corpus is live: this re-measure found 6,191 rotations and 9,965 pre-resume calls against 6,190 and 9,962 at the 15:42Z measurement, with the resumed count unchanged at 1,956 and every post-resume figure unchanged. The three added roster entries are pre-resume chartered calls timestamped 2026-12-16."
     }
   },
   "cross_check_against_raw_text_match": {
@@ -610,6 +610,25 @@
   },
   "superseded_measurement": [
     {
+      "measured_at": "2026-12-16T15:42:25Z",
+      "script_blob_sha": "4ef7627be5f64bc24e2a98998e9f17153808b971",
+      "window": {
+        "roster_entries": 1312,
+        "tier_a_calls": 46,
+        "tier_b_calls": 373,
+        "breached_rotations": 14
+      },
+      "all_time": {
+        "roster_entries": 13435,
+        "tier_a_calls": 866,
+        "tier_a_before_window": 820,
+        "breached_rotations": 332
+      },
+      "changed_by": {
+        "amend: read here-docs and shell wrappers the census missed": "the here-doc split failed open on a here-doc piped into a shell later on its line (`cat <<EOF | bash`), a `<<WORD` inside quotes or a comment (it swallowed the lines after it as a body), and a here-doc fed to ssh; a brace group (`{ git push; }`) and sudo-wrapped git were never captured. Fixed in _heredoc_operators, _feeds_a_shell, _SHELL_COMMAND_PREFIXES and _COMMAND_WRAPPERS. No corpus call changed (see shell_reader_fix_all_time)"
+      }
+    },
+    {
       "measured_at": "2026-12-16T13:46:40Z",
       "script_blob_sha": "625a8bc6446acddd39dd89a93d679bb3747e5bd3",
       "window": {
@@ -681,10 +700,10 @@
       }
     },
     "post_resume_tier_a_bash_commands_running_checkout_or_switch": {
-      "count": 35,
+      "count": 36,
       "ok": 9,
-      "error": 26,
-      "note": "Raw count of captured Tier A Bash commands whose text runs git checkout or git switch, all-time; some were already captured by another verb in the same command. They include `git checkout -b` on the dark-factory and reify main checkouts and `git switch main` (session 173365e1, 2026-07-14)."
+      "error": 27,
+      "note": "Raw count of captured Tier A Bash commands whose text runs git checkout or git switch, all-time; some were already captured by another verb in the same command. They include `git checkout -b` on the dark-factory and reify main checkouts and `git switch main` (session 173365e1, 2026-07-14). Re-counted at the 16:48Z measurement: 36 (35 when first counted at 12:56Z). The added command is session 0a62d361's 2026-07-08T15:52:41Z `git checkout -b fix/stale-enforce-default-test && ... git commit -F - <<EOF` (error), captured since review:3992:f57c53cf27bc. Counted over the all-time roster as post-resume unchartered Bash entries whose command names git with the subcommand checkout or switch."
     },
     "corpus_drift": "pre_resume_calls moved 9,955 -> 9,957 between measurements with the git axis unchanged for pre-resume Tier A; the corpus is live (sessions dated 2026-12-16 are still arriving)."
   },
@@ -724,7 +743,19 @@
       "error": 55,
       "ok": 87
     },
-    "rejected_first_pass": "Examining every here-doc body as a script also captured 10 data writes (cat > afk-digest.md / memory notes whose text mentions git); bodies are now examined only when fed to bash/sh.",
+    "rejected_first_pass": "Examining every here-doc body as a script also captured 10 data writes (cat > afk-digest.md / memory notes whose text mentions git); a body is now examined only when a script reader (bash, sh, ssh) is fed it, directly or through a pipe later on the operator line (see shell_reader_fix_all_time).",
     "not_captured_by_design": "A git subcommand GIT_MUTATION_RULES does not list (for example git add, git update-index) is not captured on either path; see the deferred review suggestion on add/update-index."
+  },
+  "shell_reader_fix_all_time": {
+    "what": "Effect of the review suggestion on _split_heredocs (the commit named in script_commit_subject) on the all-time run: none. The pre-amendment script (blob 4ef7627be5) and this one (blob b21b81a2dc) were run concurrently over one corpus state and wrote byte-identical output (sha256 93e735a7...). Window and deploy-lag outputs are byte-identical to the prior measurement.",
+    "shapes_now_read": [
+      "a here-doc piped into a shell later on the operator line: cat <<EOF | bash, ... | sudo bash -s",
+      "a here-doc fed to ssh: ssh host <<EOF",
+      "a <<WORD inside quotes or a comment is not an operator, so the following lines stay commands",
+      "a here-doc whose delimiter never comes stays in the command text",
+      "a brace group: { git push; }",
+      "git behind sudo: sudo [-u user] git ..."
+    ],
+    "still_not_examined": "A script written to a file and run by a later command (cat > s.sh <<EOF ... ; bash s.sh), and ssh's command argument (ssh host 'git push'). A here-doc fed to a shell that runs a script file (bash x.sh <<EOF) is examined as a script, which can only over-capture."
   }
 }

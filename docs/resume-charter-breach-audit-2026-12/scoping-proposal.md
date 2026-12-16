@@ -113,10 +113,10 @@ errored), `escalation_promote` 94 (3 errored), `task_update` 14 (3 errored),
 
 | Count | Value |
 |---|---|
-| Watcher-auto rotations scanned (first session 2026-05-16) | 6,190 |
+| Watcher-auto rotations scanned (first session 2026-05-16) | 6,191 |
 | Resumed | 1,956 |
 | Breached | 332: 318 before the window, 14 in it |
-| Roster entries | 13,435 |
+| Roster entries | 13,438 |
 | Tier A calls | 866: 820 before the window, 46 in it, **0 after 2026-08-10** |
 | Tier B calls | 2,607 |
 
@@ -207,14 +207,19 @@ is dated by its first timestamp, and membership is its real `cwd` under
   commands runs a git subcommand listed in `GIT_MUTATION_RULES` and that
   subcommand's rule holds: for example `worktree add/remove`, `stash` other
   than `list`/`show`, a `branch` create or delete, or a `fetch` into a local
-  ref. Leading shell keywords (`do`, `then`) and `NAME=value` prefixes are
-  skipped, and the `2` of `2>&1` is not read as an argument.
+  ref. Leading shell keywords (`do`, `then`), brace-group braces and
+  `NAME=value` prefixes are skipped, and the `2` of `2>&1` is not read as an
+  argument.
 - **Lines the tokeniser cannot read.** shlex does not understand
   here-docs, so one apostrophe in a commit-message body (`the test's
   intent`) used to make a whole Bash line unreadable, and the line answered
   "not a mutation" (review:3992:f57c53cf27bc). Here-doc bodies are now split
-  off before tokenising: a body fed to `bash`/`sh` is examined as a script,
-  any other body (a commit message, a file written with `cat >`) is data. A
+  off before tokenising. A body that a script reader (`bash`, `sh`, `ssh`)
+  is fed, directly or through a pipe later on the operator's line
+  (`cat <<EOF | bash`), is examined as a script. Any other body (a commit
+  message, a file written with `cat >`) is data. Only a `<<` outside quotes
+  and comments opens a body, and a body whose delimiter never comes stays in
+  the command text. A
   line that still cannot be tokenised fails closed: it is captured when its
   raw text names git with a subcommand `GIT_MUTATION_RULES` lists. The fix
   left the window and deploy-lag outputs byte-identical and added 4 Tier A
@@ -291,9 +296,17 @@ one hour.
 - **Known blind spots of the census.** Agent-tool sub-agent transcripts are
   not scanned. A probe of rotations with mtime 2026-07-20..2026-08-14 found
   19 Agent calls. Bash commands that mutate state other than through git
-  (for example sqlite or a script) are not classified. A here-doc body that is
-  not fed to `bash`/`sh` is treated as data, so a script written with
-  `cat >` and run later is not examined. Git subcommands outside
+  (for example sqlite or a script) are not classified. A here-doc body that
+  no script reader is fed (no `bash`, `sh` or `ssh`, directly or through a
+  later `| bash` on the operator's line) is treated as data, so a script
+  written with `cat > s.sh` and run by a later command is not examined.
+  Nor is the command argument of `ssh host '<command>'`. A here-doc fed to a
+  shell that runs a script file (`bash x.sh <<EOF`) is examined as a script,
+  which can only over-capture. Adding these shapes (`| bash`, `ssh`, a `<<`
+  inside quotes or a comment, brace groups and `sudo`) changed no figure:
+  the scripts from before and after that change wrote byte-identical
+  all-time output over one corpus state (`provenance.json` →
+  `shell_reader_fix_all_time`). Git subcommands outside
   `GIT_MUTATION_RULES` (for example `add` or `update-index`) are not
   captured on any path. A transcript whose
   first bytes are undecodable is skipped by the shared enumerator rather
@@ -313,12 +326,14 @@ one hour.
 - **Branch switches and wrapped git (tail).** The census captures any
   `checkout` or `switch` with an argument (a branch create, a branch
   switch or a path restore), git behind a wrapper (`setsid`, `nohup`,
-  `env`, `timeout`, `nice`, `command`, `exec`, `xargs`) and git inside a
-  `bash -c` script (review:3992:2a8574abbcb0). Widening it left the window
-  and deploy-lag outputs byte-identical and added 17 Tier A
-  `bash_git_mutation` calls to the tail, all in July. 35 captured Tier A
-  commands run `checkout` or `switch` (9 ok, 26 errored), some already
-  captured by another verb, among them `git checkout -b` and
+  `env`, `timeout`, `nice`, `command`, `exec`, `xargs`, `sudo`) and git
+  inside a `bash -c` script (review:3992:2a8574abbcb0). Widening it left the
+  window and deploy-lag outputs byte-identical and added 17 Tier A
+  `bash_git_mutation` calls to the tail, all in July. 36 captured Tier A
+  commands run `checkout` or `switch` (9 ok, 27 errored), some already
+  captured by another verb. The 36th, an errored `git checkout -b ... &&
+  git commit -F - <<EOF` in session 0a62d361, has been captured since
+  review:3992:f57c53cf27bc. Among them are `git checkout -b` and
   `git switch main` on the dark-factory and reify main checkouts
   (`provenance.json` → `git_axis_widening_all_time`). A walked tail must
   check whether each such checkout was left off `main`.
