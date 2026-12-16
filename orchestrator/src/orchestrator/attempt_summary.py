@@ -57,7 +57,9 @@ def attempt_summaries_from_wire(raw: object) -> tuple[AttemptSummary, ...] | Non
     cost record is not worth (``leg_timings.case_timings_from_wire``'s rule).
     """
     try:
-        if not isinstance(raw, list):
+        # A tuple too: ``verify_runner.result_to_dict`` (``dataclasses.asdict``) keeps
+        # the field's tuple, and only JSON turns it into a list.
+        if not isinstance(raw, list | tuple):
             raise TypeError(f'expected a list of attempt summaries, got {raw!r}')
         return tuple(AttemptSummary.from_wire(summary) for summary in raw)
     except (TypeError, ValueError) as exc:
