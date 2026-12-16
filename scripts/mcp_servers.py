@@ -8,9 +8,10 @@ shared and dashboard, so every script can import it and none is imported back.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final, TypeVar
 
@@ -29,6 +30,7 @@ __all__ = [
     'escalation_url',
     'fused_memory_url',
     'store_answer',
+    'session_post',
     'store_reply',
     'tool_call',
 ]
@@ -87,6 +89,56 @@ def call_tool(base_url: str, tool: str, arguments: Mapping[str, Any], *, client_
 def tool_call(base_url: str, *, client_name: str, timeout: float) -> ToolCall:
     """A :data:`ToolCall` bound to the server at *base_url*, opening one session per call."""
     return functools.partial(call_tool, base_url, client_name=client_name, timeout=timeout)
+
+
+class _SessionPost:
+    """A :data:`Post` that carries its calls over one session, opened by the first call.
+
+    The session's timeout is the one its opening call passed. A failed call
+    closes the session, so the next call handshakes afresh.
+    """
+
+    def __init__(self, *, client_name: str) -> None:
+        self._client_name = client_name
+        self._open: tuple[str, SyncMcpSession, contextlib.ExitStack] | None = None
+
+    def __call__(self, url: str, tool: str, arguments: Mapping[str, Any], *, timeout: float) -> dict:
+        session = self._session_for(url, timeout)
+        try:
+            return session.call_tool(tool, arguments)
+        except Exception:
+            self.close()
+            raise
+
+    def _session_for(self, url: str, timeout: float) -> SyncMcpSession:
+        if self._open is None:
+            stack = contextlib.ExitStack()
+            session = stack.enter_context(
+                SyncMcpSession(mcp_server_base(url), client_name=self._client_name, timeout=timeout)
+            )
+            self._open = (url, session, stack)
+            return session
+        open_url, session, _ = self._open
+        if mcp_server_base(url) != mcp_server_base(open_url):
+            raise ValueError(f'a call to {url} cannot ride the session open to {open_url}')
+        return session
+
+    def close(self) -> None:
+        """Release the open session, if any."""
+        if self._open is not None:
+            _, _, stack = self._open
+            self._open = None
+            stack.close()
+
+
+@contextlib.contextmanager
+def session_post(*, client_name: str) -> Iterator[Post]:
+    """A :data:`Post` for the with-block that carries every call over one session, released on exit."""
+    post = _SessionPost(client_name=client_name)
+    try:
+        yield post
+    finally:
+        post.close()
 
 
 # ---------------------------------------------------------------------------
