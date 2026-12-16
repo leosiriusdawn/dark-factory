@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from shared.cli_invoke import build_claude_argv, no_mcp_servers_config
+from shared.claude_argv import build_claude_argv, no_mcp_servers_config
 
 _AUTH_ENV_VARS = ('CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN')
 _INIT_DEADLINE_SECS = 60.0

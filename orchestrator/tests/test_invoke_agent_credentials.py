@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import resolve_claude_binary
 from shared.secret_env import is_secret_env_name
 
 from orchestrator.agents.invoke import invoke_agent

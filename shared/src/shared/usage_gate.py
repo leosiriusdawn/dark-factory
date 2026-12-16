@@ -52,7 +52,7 @@ from shared.account_reserve import (
     wait_ended_details,
     wait_started_details,
 )
-from shared.cli_invoke import claude_binary_spec
+from shared.claude_argv import claude_binary_spec
 from shared.cli_result import AgentResult, CliSubtype, parse_claude_cli_output
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,

@@ -19,8 +19,9 @@ from pathlib import Path
 
 import pytest
 
+from shared.claude_argv import resolve_claude_binary
 from shared.claude_endpoint import ClaudeEndpoint
-from shared.cli_invoke import invoke_claude_agent, resolve_claude_binary
+from shared.cli_invoke import invoke_claude_agent
 from shared.secret_env import is_secret_env_name
 
 pytestmark = pytest.mark.medium
