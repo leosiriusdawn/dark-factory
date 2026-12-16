@@ -8,19 +8,29 @@ repos and pin that a committed ``.mcp.json`` change no longer breaks them.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
+from _lane_test_helpers import acquire_lane, add_warm_lane_scripts, make_warm_lane_repo
 from _review_merge_repo import commit_on_main
 from _scene_git import commit, git
-from _skip_worktree_scene import MCP_FILE, flag_patched, scene_run, skip_worktree_paths
+from _skip_worktree_scene import (
+    MCP_FILE,
+    PATCHING_DEBUG_PORT_STUB,
+    flag_patched,
+    scene_run,
+    skip_worktree_paths,
+)
 from _workflow_helpers import _make_git_ops
 
 from orchestrator.branch_stack import rebase_own_delta
-from orchestrator.git_ops import GitOps
+from orchestrator.config import GitConfig
+from orchestrator.git_ops import GitOps, WorktreeInfo
+from orchestrator.lane_lifecycle import AcquireRoute
 
 pytestmark = pytest.mark.medium
 
@@ -99,3 +109,93 @@ class TestLaneRebaseOverAFlaggedFile:
         assert _carries(wt, main_tip)
         assert _own_subjects(wt) == 'own work'
         assert (wt / MCP_FILE).read_text() == 'v2\n'
+
+
+DEBUG_PORT_SCRIPT = 'scripts/setup-worktree-debug-port.sh'
+LANE_PATCH = 'lane-port 39411\n'
+
+
+@dataclass(frozen=True)
+class WarmRepo:
+    """A repo with warm-lane scripts, whose main (S0) carries .mcp.json 'v1'
+    and a setup-worktree-debug-port.sh that patches and flags it, and a
+    one-lane pooled GitOps over it."""
+
+    repo: Path
+    git_ops: GitOps
+    s0: str
+
+
+@pytest_asyncio.fixture
+async def warm_repo(tmp_path: Path) -> WarmRepo:
+    repo = make_warm_lane_repo(tmp_path)
+    await add_warm_lane_scripts(repo)
+    script = repo / DEBUG_PORT_SCRIPT
+    script.write_text(PATCHING_DEBUG_PORT_STUB)
+    script.chmod(0o755)
+    s0 = commit_on_main(
+        repo, {MCP_FILE: 'v1\n', DEBUG_PORT_SCRIPT: PATCHING_DEBUG_PORT_STUB},
+        'patching debug-port stub',
+    )
+    config = GitConfig(
+        main_branch='main', branch_prefix='task/', remote='origin',
+        worktree_dir='.worktrees', push_after_advance=False, warm_lane_pool=True,
+    )
+    return WarmRepo(repo, GitOps(config, repo, warm_lane_pool_size=1), s0)
+
+
+def _assert_route(caplog: pytest.LogCaptureFixture, route: AcquireRoute) -> None:
+    needle = f'route={route.value} edge='
+    assert needle in caplog.text, f'expected {needle!r} in caplog:\n{caplog.text}'
+
+
+def _assert_reprovisioned_over(lane: Path, committed: str) -> None:
+    """The lane's .mcp.json is *committed* plus the stub's patch, and flagged."""
+    assert (lane / MCP_FILE).read_text() == committed + LANE_PATCH
+    assert MCP_FILE in skip_worktree_paths(lane)
+
+
+@pytest.mark.asyncio
+class TestWarmLaneAcquireAfterACommittedChange:
+    async def test_recycle_resets_over_the_flagged_file_and_reprovisions(
+        self, warm_repo: WarmRepo, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        git_ops = warm_repo.git_ops
+        lane = await acquire_lane(git_ops, 'A', warm_repo.s0)
+        _assert_reprovisioned_over(lane, 'v1\n')
+        await git_ops.release_warm_lane(lane, 'A')
+        s1 = commit_on_main(warm_repo.repo, {MCP_FILE: 'v2\n'}, 'mcp v2')
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.git_ops'):
+            result = await git_ops.acquire_warm_lane('B', s1)
+
+        assert isinstance(result, WorktreeInfo), f'acquire failed: {result!r}'
+        assert result.path == lane
+        _assert_route(caplog, AcquireRoute.RECYCLE)
+        assert git(lane, 'rev-parse', 'HEAD') == s1
+        assert git(lane, 'symbolic-ref', '--short', 'HEAD') == 'task/B'
+        _assert_reprovisioned_over(lane, 'v2\n')
+
+    async def test_reset_in_place_reattach_checks_out_over_the_flagged_file(
+        self, warm_repo: WarmRepo, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        git_ops = warm_repo.git_ops
+        repo = warm_repo.repo
+        lane = await acquire_lane(git_ops, 'seed', warm_repo.s0)
+        assert git_ops.warm_lane_pool is not None
+        await git_ops.warm_lane_pool.release(lane)
+        s1 = commit_on_main(repo, {MCP_FILE: 'v2\n'}, 'mcp v2')
+        orphan = tmp_path / 'orphan_f'
+        git(repo, 'worktree', 'add', '-b', 'task/F', str(orphan), s1)
+        wip = commit(orphan, 'wip', {'wip.txt': 'wip\n'})
+        git(repo, 'worktree', 'remove', '--force', str(orphan))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.git_ops'):
+            result = await git_ops.acquire_warm_lane('F', s1)
+
+        assert isinstance(result, WorktreeInfo), f'acquire failed: {result!r}'
+        assert result.path == lane
+        _assert_route(caplog, AcquireRoute.RESET_IN_PLACE_REATTACH)
+        assert git(lane, 'symbolic-ref', '--short', 'HEAD') == 'task/F'
+        assert git(lane, 'merge-base', 'HEAD', wip) == wip
+        _assert_reprovisioned_over(lane, 'v2\n')
