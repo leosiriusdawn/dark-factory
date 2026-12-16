@@ -15,7 +15,11 @@ from _git_fixtures import seed_repo
 from _scene_git import commit, git
 from _skip_worktree_scene import MCP_FILE, flag_patched, scene_run, skip_worktree_paths
 
-from orchestrator.skip_worktree import clear_skip_worktree, skip_worktree_cleared
+from orchestrator.skip_worktree import (
+    clear_skip_worktree,
+    reflag_unchanged,
+    skip_worktree_cleared,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -138,3 +142,44 @@ class TestClearSkipWorktree:
         assert cleared.worktree == scene.repo
         assert MCP_FILE not in skip_worktree_paths(scene.repo)
         assert (scene.repo / MCP_FILE).read_text() == 'v1\n'
+
+    async def test_a_failed_listing_clears_nothing_and_runs_nothing_else(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        calls: list[list[str]] = []
+
+        async def failing(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+            calls.append(cmd)
+            return 128, '', 'fatal: index file corrupt'
+
+        cleared = await clear_skip_worktree(failing, tmp_path)
+        assert cleared.paths == ()
+        assert calls == [['git', 'ls-files', '-v', '-z']]
+        assert 'index file corrupt' in caplog.text
+
+    async def test_a_failed_flag_change_clears_nothing(
+        self, scene: Scene, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        async def refusing(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+            if 'update-index' in cmd:
+                return 128, '', 'fatal: Unable to create index.lock'
+            return await scene_run(cmd, cwd=cwd)
+
+        cleared = await clear_skip_worktree(refusing, scene.repo)
+        assert cleared.paths == ()
+        assert MCP_FILE in skip_worktree_paths(scene.repo)
+        assert 'index.lock' in caplog.text
+
+
+@pytest.mark.asyncio
+class TestReflagUnchanged:
+    async def test_a_runner_that_raises_is_logged_not_raised(
+        self, scene: Scene, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        cleared = await clear_skip_worktree(scene_run, scene.repo)
+
+        async def vanished(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+            raise FileNotFoundError(cwd)
+
+        assert await reflag_unchanged(vanished, cleared) == ()
+        assert 'Could not re-flag' in caplog.text
