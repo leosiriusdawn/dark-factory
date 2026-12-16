@@ -69,6 +69,10 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 )
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.mcp_connect_limit import (
+    MCP_TIMEOUT_ENV_VAR,
+    parse_mcp_connect_limit_ms,
+)
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
@@ -7161,6 +7165,19 @@ class OrchestratorConfig(BaseSettings):
                 ', '.join(key_routes),
             )
         return self
+
+    def mcp_connect_limit_ms(self, role_name: str) -> int:
+        """*role_name*'s MCP connect limit: role_env_overrides, else env_overrides for ENV_OVERRIDE_ROLES, else the default (mirrors workflow.py::TaskWorkflow._build_agent_env then mcp_connect_limit.py::apply_mcp_startup_env)."""
+        role_env = self.role_env_overrides.get(role_name, {})
+        if MCP_TIMEOUT_ENV_VAR in role_env:
+            return parse_mcp_connect_limit_ms(
+                role_env[MCP_TIMEOUT_ENV_VAR], source=f"role_env_overrides['{role_name}']",
+            )
+        if role_name in ENV_OVERRIDE_ROLES and MCP_TIMEOUT_ENV_VAR in self.env_overrides:
+            return parse_mcp_connect_limit_ms(
+                self.env_overrides[MCP_TIMEOUT_ENV_VAR], source='env_overrides',
+            )
+        return parse_mcp_connect_limit_ms(None, source='default')
 
     @model_validator(mode='after')
     def _default_verify_admission_slots_dir(self) -> 'OrchestratorConfig':

@@ -52,7 +52,7 @@ def test_env_overrides_reaches_only_the_env_override_roles():
     config = OrchestratorConfig(
         env_overrides={'MCP_TIMEOUT': '45000'}, role_env_overrides={},
     )
-    assert ENV_OVERRIDE_ROLES == {'implementer', 'debugger'}
+    assert {'implementer', 'debugger'} == ENV_OVERRIDE_ROLES
     assert config.mcp_connect_limit_ms('implementer') == 45000
     assert config.mcp_connect_limit_ms('debugger') == 45000
     for role in ('architect', 'merger', 'judge'):
