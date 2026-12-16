@@ -14,12 +14,17 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
-from escalation.models import Escalation
+from escalation.models import Escalation, EvidenceEntry
 
-from orchestrator.verify import VerifyResult
+from orchestrator.verify import VerifyResult, node_ids_of, parse_pytest_failures
 
 # The drift escalation's dedup namespace: one open L1 at a time.
 DRIFT_ESCALATION_TASK_ID = '__drift__'
+
+# How much of one run's evidence the escalation detail shows. The full list of
+# failing names travels on the drift_check_* events and on DriftCheckResult.
+DETAIL_NAME_LIMIT = 20
+DETAIL_CAUSE_HINT_LIMIT = 300
 
 
 class DriftLeg(StrEnum):
@@ -51,7 +56,15 @@ class NoResultReason(StrEnum):
 
 @dataclass(frozen=True)
 class DriftLegRun:
-    """One full-gate run of a drift leg on its host at one commit."""
+    """One full-gate run of a drift leg on its host at one commit.
+
+    ``failing_names`` are the tests the run failed: junit ids (or, with no
+    junit collected, the ids parsed from the pytest text), then the run_all
+    members that failed. A pass names nothing, ``()``; a failure names at
+    least one test, or is ``None`` when nothing it printed names one (a lint
+    failure, say). ``archive_paths`` are the run's archived logs on the
+    dispatching host, and ``cause_hint`` is the run's own failure line.
+    """
 
     leg: DriftLeg
     host: str
@@ -59,6 +72,18 @@ class DriftLegRun:
     passed: bool
     category: str
     incomplete_causes: tuple[str, ...]
+    failing_names: tuple[str, ...] | None
+    archive_paths: tuple[str, ...]
+    cause_hint: str
+
+    def __post_init__(self) -> None:
+        names_nothing = self.failing_names == ()
+        if self.passed != names_nothing:
+            raise ValueError(
+                'a passing drift run names no failing tests, and a failing one names at '
+                'least one or None; got '
+                f'passed={self.passed!r} failing_names={self.failing_names!r}'
+            )
 
     @property
     def completed(self) -> bool:
@@ -74,6 +99,9 @@ class DriftLegRun:
             passed=result.passed,
             category=result.category,
             incomplete_causes=tuple(str(cause) for cause in result.incomplete_causes or ()),
+            failing_names=_failing_names(result),
+            archive_paths=tuple(result.archive_log_paths),
+            cause_hint=result.cause_hint,
         )
 
     def to_wire(self) -> dict[str, Any]:
@@ -85,7 +113,21 @@ class DriftLegRun:
             'category': self.category,
             'completed': self.completed,
             'incomplete_causes': list(self.incomplete_causes),
+            'failing_names': None if self.failing_names is None else list(self.failing_names),
+            'archive_paths': list(self.archive_paths),
+            'cause_hint': self.cause_hint,
         }
+
+
+def _failing_names(result: VerifyResult) -> tuple[str, ...] | None:
+    """The tests *result* failed, ``()`` for a pass, ``None`` for a failure that names none."""
+    if result.passed:
+        return ()
+    ids = result.failing_test_ids
+    if ids is None:
+        ids = node_ids_of(parse_pytest_failures(result.test_output))
+    names: tuple[str, ...] = tuple(dict.fromkeys([*ids, *(result.run_all_failed_members or [])]))
+    return names or None
 
 
 class DivergenceProbe(Protocol):
@@ -212,6 +254,10 @@ def divergence_escalation(finding: DriftFinding, *, escalation_id: str) -> Escal
             + _suppression_note(runs)
         ),
         suggested_action=_suggested_action(failing, passing),
+        evidence=[
+            EvidenceEntry(observation=_describe(run), measured_at=f'sha={run.sha}', ref=f'{run.leg}@{run.host}')
+            for run in runs
+        ],
     )
 
 
@@ -225,7 +271,25 @@ def _divergent_pair(finding: DriftFinding) -> tuple[DriftLegRun, DriftLegRun]:
 
 
 def _describe(run: DriftLegRun) -> str:
-    return f'{run.leg} on {run.host} at {run.sha}: passed={run.passed} category={run.category!r}'
+    text = f'{run.leg} on {run.host} at {run.sha}: passed={run.passed} category={run.category!r}'
+    if not run.passed:
+        text += _describe_failure(run)
+    if run.archive_paths:
+        return text + '; archived logs: ' + ', '.join(run.archive_paths)
+    return text + '; no logs archived'
+
+
+def _describe_failure(run: DriftLegRun) -> str:
+    if run.failing_names is None:
+        text = '; no parseable failing test names'
+    else:
+        shown = ', '.join(run.failing_names[:DETAIL_NAME_LIMIT])
+        hidden = len(run.failing_names) - DETAIL_NAME_LIMIT
+        text = f'; failing tests: {shown}' + (f' (+{hidden} more)' if hidden > 0 else '')
+    hint = run.cause_hint.strip()
+    if hint:
+        text += f'; failure: {hint[:DETAIL_CAUSE_HINT_LIMIT]}'
+    return text
 
 
 def _suppression_note(runs: list[DriftLegRun]) -> str:
