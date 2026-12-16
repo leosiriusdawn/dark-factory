@@ -505,3 +505,111 @@ class TestRoster:
         first = [entry.entry_id for entry in _census(tmp_path).roster()]
         second = [entry.entry_id for entry in _census(tmp_path).roster()]
         assert first == second == ['s-1:toolu_s-1', 's-2:toolu_s-2']
+
+
+# ─── main() ─────────────────────────────────────────────────────────────────
+
+WINDOW_ARGS = ['--since', '2026-07-27', '--until', '2026-08-10']
+
+
+def _corpus(root: Path) -> None:
+    """One breached rotation (an unpaired post-resume merge) and one that never resumed."""
+    breached, steady = Transcript(session_id='s-breached'), Transcript(session_id='s-steady')
+    _write(root, breached, _breached(breached))
+    _write(root, steady, steady.rotation(
+        steady.tool_use('toolu_steady', SET_TASK_STATUS, STATUS_INPUT, 1),
+        steady.tool_result('toolu_steady', 'Task 3732 set to done.', 2),
+    ))
+
+
+def _run(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    code = arc.main(argv)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+class TestMain:
+    def test_the_text_summary_names_the_window_and_every_count(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _corpus(tmp_path)
+        code, out, _ = _run(['--projects-root', str(tmp_path), '--cwd-prefix', SRC, *WINDOW_ARGS], capsys)
+        assert code == 0
+        for expected in (
+            '2026-07-27', '2026-08-10',
+            'rotations_scanned: 2', 'resumed_rotations: 1', 'breached_rotations: 1',
+            'merge post_resume no_result: 1', 'task_status pre_resume ok: 1',
+            'unreadable: 0',
+        ):
+            assert expected in out
+
+    def test_json_carries_the_window_counts_residue_and_roster(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _corpus(tmp_path)
+        code, out, _ = _run(
+            ['--projects-root', str(tmp_path), '--cwd-prefix', SRC, *WINDOW_ARGS, '--json'], capsys
+        )
+        assert code == 0
+        report = json.loads(out)
+        assert report['window'] == {'since': '2026-07-27', 'until': '2026-08-10'}
+        assert (report['projects_root'], report['cwd_prefixes']) == (str(tmp_path), [SRC])
+        counts = report['counts']
+        assert (counts['rotations_scanned'], counts['resumed_rotations'], counts['breached_rotations']) == (2, 1, 1)
+        assert sorted(counts['by_class'], key=lambda row: row['mutation_class']) == [
+            {'mutation_class': 'merge', 'phase': 'post_resume', 'outcome': 'no_result', 'count': 1},
+            {'mutation_class': 'task_status', 'phase': 'pre_resume', 'outcome': 'ok', 'count': 1},
+        ]
+        assert report['unreadable'] == []
+        merge_entry = next(entry for entry in report['roster'] if entry['tool'] == MERGE_REQUEST)
+        assert merge_entry == {
+            'entry_id': 's-breached:toolu_s-breached',
+            'session_id': 's-breached',
+            'path': str(tmp_path / encode_cwd(T.cwd) / 's-breached.jsonl'),
+            'cwd': T.cwd,
+            'timestamp': T.ts(6),
+            'phase': 'post_resume',
+            'tool': MERGE_REQUEST,
+            'mutation_class': 'merge',
+            'chartered': False,
+            'outcome': 'no_result',
+            'input': MERGE_INPUT,
+        }
+
+    def test_cwd_prefix_is_repeatable(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        prefixes = [f'{SRC}/reify', f'{SRC}/know-live']
+        for cwd in (*prefixes, f'{SRC}/pump-web-ui'):
+            transcript = Transcript(session_id=f's-{cwd.rsplit("/", 1)[-1]}', cwd=cwd)
+            _write(tmp_path, transcript, _breached(transcript))
+        argv = ['--projects-root', str(tmp_path), *WINDOW_ARGS, '--json']
+        for prefix in prefixes:
+            argv += ['--cwd-prefix', prefix]
+        code, out, _ = _run(argv, capsys)
+        report = json.loads(out)
+        assert code == 0
+        assert report['cwd_prefixes'] == prefixes
+        assert report['counts']['rotations_scanned'] == 2
+
+    def test_a_missing_projects_root_exits_2_naming_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        missing = tmp_path / 'nowhere'
+        code, out, err = _run(['--projects-root', str(missing), '--cwd-prefix', SRC, *WINDOW_ARGS], capsys)
+        assert (code, out) == (2, '')
+        assert str(missing) in err
+
+    def test_a_window_that_ends_before_it_starts_exits_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        argv = ['--projects-root', str(tmp_path), '--since', '2026-08-10', '--until', '2026-07-27']
+        code, out, err = _run(argv, capsys)
+        assert (code, out) == (2, '')
+        assert '2026-08-10' in err and '2026-07-27' in err
+
+    def test_the_default_projects_root_is_under_home(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('HOME', str(tmp_path))
+        code, _, err = _run(WINDOW_ARGS, capsys)
+        assert code == 2
+        assert str(tmp_path / '.claude' / 'projects') in err
