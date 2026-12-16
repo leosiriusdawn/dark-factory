@@ -131,7 +131,9 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
         try:
             with open(self.config_path, encoding='utf-8') as f:
                 raw_config = yaml.load(f, Loader=SAFE_YAML_LOADER) or {}
-        except (yaml.YAMLError, OSError) as e:
+        # Bytes that are not UTF-8 fail in the text handle's codec, before YAML
+        # sees them, as a UnicodeDecodeError: neither a YAMLError nor an OSError.
+        except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             raise RuntimeError(f'Failed to load configuration from {self.config_path}: {e}') from e
         if isinstance(raw_config, dict) and PROVENANCE_FIELD in raw_config:
             raise _provenance_forged(str(self.config_path))
