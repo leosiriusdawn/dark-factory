@@ -139,7 +139,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.IN_PROGRESS,
             TaskStatus.PENDING,
-        ),  # workflow.py::TaskWorkflow._repend_for_requeue (callers include _requeue_on_server_error, task 3316) / _plan / _handle_blocking_dep_report; blast-radius scheduler.py::Scheduler.handle_blast_radius_expansion; stranded-revert harness.py::Harness._revert_in_progress_if_no_live_claimant; Table B restart harness.py::Harness._action_teardown_and_set_status
+        ),  # workflow.py::TaskWorkflow._repend_for_requeue (callers include _requeue_on_server_error, task 3316) / _plan / _handle_blocking_dep_report; blast-radius scheduler.py::Scheduler.handle_blast_radius_expansion; stranded-revert harness.py::Harness._revert_in_progress_if_no_live_claimant; Table B restart harness.py::Harness._action_teardown_and_set_status; idle/operator eviction harness.py::Harness.evict_workflow
         (
             TaskStatus.BLOCKED,
             TaskStatus.PENDING,
@@ -201,8 +201,10 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (TaskStatus.BLOCKED, TaskStatus.IN_PROGRESS),
         # infra-hold (D3). in-progress -> infra-hold is
         # workflow.py::TaskWorkflow._mark_blocked(block_status='infra-hold'),
-        # from _execute_verify_review_loop's verify-infra stamp; infra-hold ->
-        # pending is the infra resume in
+        # from _execute_verify_review_loop's verify-infra stamp, and
+        # harness.py::Harness.evict_workflow (the idle-workflow reaper's hold
+        # after repeated idle evictions, or an operator evict_workflow with
+        # target 'infra-hold'); infra-hold -> pending is the infra resume in
         # harness.py::Harness._cascade_unblock_member. The other infra-hold
         # edges are forward-compat, with no enumerated writer.
         (TaskStatus.IN_PROGRESS, TaskStatus.INFRA_HOLD),
