@@ -1253,8 +1253,7 @@ tag it omits the dollar figure rather than printing it bare); `terminal_kind` sp
 (contract: a line whose `pairs < n_min` is printed with an `UNDERPOWERED` tag, not hidden).
 Machine form: `--json` emits the same rows, `cost_basis` included so a machine consumer can also
 tell a measured cost from a modelled one. Each workflow cell's result JSON also carries
-`active_secs`, `waited_secs` and `verify_wall_secs` (task 11768); the report does not show
-them yet, and they are carried for report task 5392. Each `eval-shadow report` line also carries
+`active_secs`, `waited_secs` and `verify_wall_secs` (task 11768). Each `eval-shadow report` line also carries
 its cells' landed-test shares, and `orchestrator eval-shadow landed-tests` prints the
 per-arm-vs-control view of §"Production's landed tests (task 11772)".
 
@@ -1265,6 +1264,29 @@ apart (the paired table above is the headline)" and its columns are `candidate`,
 readable settled cell of the line, referenced or not, by C4's verdict; its rate is usable
 over decided, where decided is settled minus unreviewed. `--json` carries it on each line as
 `all_settled` `{settled, unreviewed, usable, usable_rate}`.
+
+**The full report (task 5392).** `orchestrator eval-shadow report` with no `--shape` reports
+the four phase shapes (implementer, architect, architect-consequence, end-to-end); `--shape`
+narrows it to one, and `--shape steward` still prints the steward view. Its sections, in order:
+
+1. headline: each arm against `shadow_eval.control`;
+2. arm against arm;
+3. block completeness;
+4. against production (the paired table above), where the control's own line is
+   control-against-production;
+5. architect (leg 1);
+6. per stratum;
+7. all settled;
+8. side-by-side judging (implementer, §"Blind side-by-side judging (task 11771)").
+
+`orchestrator eval-shadow consequence-view --candidate <architect> --against <architect>` is
+the Fable-as-architect gate view. Both commands take `--running-from`, `--running-before` and
+`--served-model`, and both exit 1 when incomplete. The machine form of both, and of the
+judging dict `eval-shadow judge --json` prints, lives only in
+`orchestrator/src/orchestrator/evals/shadow_report.schema.json`. The `UNDERPOWERED` tag stays
+the one home of the `n_min` comparison
+(`orchestrator/src/orchestrator/evals/shadow_report.py::is_underpowered`); the arm comparisons
+and the consequence view carry it too.
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
 
@@ -1541,6 +1563,34 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   committed golden output rendered from that store (INV-10 tier 1: it executes the renderer);
   `--json` validates against a committed schema. Prereqs: ζ, η.
 
+  > **As built (task 5392, 2026-12-16).** Where this bullet and the code differ, the code is authoritative.
+  >
+  > - **Layering, each layer importing only downward:** per-cell reads
+  >   (`orchestrator/src/orchestrator/evals/shadow_cell_readings.py::read_shape_cells`), lines
+  >   against production (`orchestrator/src/orchestrator/evals/shadow_report.py::summarise_against_production`),
+  >   arm against arm (`orchestrator/src/orchestrator/evals/shadow_arms.py::compare_arms`), the
+  >   consequence view (`orchestrator/src/orchestrator/evals/shadow_consequence_view.py::read_consequence_view`)
+  >   and the one composer (`orchestrator/src/orchestrator/evals/shadow_full_report.py::read_full_report`).
+  > - **The architect line** (`orchestrator/src/orchestrator/evals/shadow_report.py::ArchitectLine`)
+  >   takes `planned` as its primary outcome, with `plan_quality` secondary. It has no production
+  >   cost column, because production's architect spend cannot be separated from its other spend
+  >   (ticket `tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C`).
+  > - **Decision 12's split** is delivered as filter options, not as separate segment axes:
+  >   `orchestrator/src/orchestrator/evals/shadow_cell_readings.py::CellWindow`, set by
+  >   `--running-from`, `--running-before` and `--served-model`.
+  > - **A block** is a task with a cell or an arm skip of the shape. Each arm's missed blocks are
+  >   counted by one `orchestrator/src/orchestrator/evals/shadow_arms.py::BlockGap`, with
+  >   `lost_to_restarts` a gap of its own. A cell of the arm on the task decides the gap over any
+  >   arm skip (`orchestrator/src/orchestrator/evals/shadow_arms.py::block_completeness`).
+  > - **The consequence view's cost is all-in per chain**
+  >   (`orchestrator/src/orchestrator/evals/shadow_consequence_view.py::ArmChain`): every leg-1
+  >   and leg-2 cell's spend, declines and ended cells included, over the usable leg-2 outcomes.
+  >   Abandoned spend (task 11773) is shown beside it and never folded into it.
+  > - **The incumbent cost-per-usable divisor** was already numerically right: on a pair,
+  >   production is usable, so the count of pairs equals production's usable outcomes. Both
+  >   sides now go through `orchestrator/src/orchestrator/evals/shadow_report.py::cost_per_outcome`,
+  >   so the two columns are one quantity by construction rather than by coincidence.
+
 **Phase 4 — operator gates and companion corrections**
 
 The PRD originally carried a single κ. It is **split**: one task would hold an open L2 for the
@@ -1629,7 +1679,8 @@ Resolved at decompose on 2026-09-11 are struck through with their resolution; th
 2. **`n_min` calibration.** 12 pairs is a screen floor chosen for legibility, not a power
    calculation — **confirmed unchanged by Leo at decompose**. **Suggested resolution:** θ2
    prints the observed pair variance so κ2's ruling can state the power it had; recalibrate in a
-   follow-up.
+   follow-up. **θ2 (task 5392) now prints it**: the `pair var` / `var` columns, and `variance`
+   on every paired difference in `orchestrator/src/orchestrator/evals/shadow_report.schema.json`.
 3. ~~**Where the coordinator reads production's paired metrics.**~~ **RESOLVED** — and the
    substrate was mis-stated when the question was written **[S1]**. The invocation ledger is
    `shared/src/shared/cost_store.py::CostStore`'s `invocations` table, not part of
@@ -1665,4 +1716,6 @@ Resolved at decompose on 2026-09-11 are struck through with their resolution; th
 7. **One-step bound values.** The per-invocation `max_turns`/`budget_usd` under
    `one-step` and the iteration `slack`. **Suggested resolution:** turns and budget at
    one third of the whole-plan role defaults, slack of 3; ν records the chosen values
-   with their basis and θ2 reports iterations-per-step so κ2 can recalibrate.
+   with their basis and θ2 reports iterations-per-step so κ2 can recalibrate. **θ2 (task 5392)
+   now prints it**: the `iter/step` column, and `iterations_per_step` on each line in
+   `orchestrator/src/orchestrator/evals/shadow_report.schema.json`.
