@@ -19,16 +19,9 @@ _LOGGER = 'orchestrator.attempt_summary'
 
 
 def _record(prefix: str | None) -> dict[str, Any]:
-    """A record shaped as verify.py::_build_summary_payload shapes one: role 'task', one green test command."""
-    command = {
-        'label': 'test', 'cmd': f'pytest {prefix or "."}', 'rc': 0, 'timed_out': False,
-        'started_at': '2026-12-15T13:00:00+00:00', 'duration_secs': 12.5, 'category': 'pass',
-        'segments': None, 'load': None, 'carried_over': None, 'resources': None,
-    }
-    return {
-        'role': 'task', 'category': 'pass', 'cause_hint': '', 'label': 'test', 'rc': 0, 'cmd': command['cmd'],
-        'timed_out': False, 'started_at': command['started_at'], 'duration_secs': 12.5, 'commands': [command],
-    }
+    """An opaque attempt summary record for *prefix*, nested as JSON nests: the carrier never reads it."""
+    command = {'cmd': f'pytest {prefix or "."}', 'rc': 0, 'duration_secs': 12.5, 'load': None}
+    return {'role': 'task', 'category': 'pass', 'commands': [command]}
 
 
 _SUMMARIES = (AttemptSummary('orchestrator', _record('orchestrator')), AttemptSummary(None, _record(None)))

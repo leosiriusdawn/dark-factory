@@ -114,8 +114,6 @@ _CLI_TIMEOUT = pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 _DISPATCH_LOGGER = 'orchestrator.task_verify_dispatch'
 _REMOTE_MINE = {'verify_task_host_policy': 'remote_modules', 'verify_task_remote_modules': [MODULE]}
 _TEST_LEG = f'test-{MODULE}'
-# MODULE sanitised as orchestrator/src/orchestrator/verify.py::_make_infix sanitises a prefix.
-MODULE_INFIX = MODULE.replace('/', '_').replace(' ', '_')
 
 
 def _verdict_fields(result) -> tuple[bool, str, str, bool]:
@@ -362,7 +360,7 @@ class TestHarnessDispatcher:
             assert all(
                 Path(path).is_relative_to(scene.archive_root) for path in result.archive_log_paths
             )
-            module_summary = f'attempt-1.remote-{LAPTOP}.{MODULE_INFIX}.summary-*.json'
+            module_summary = f'attempt-1.remote-{LAPTOP}.{MODULE}.summary-*.json'
             assert _matches(
                 scene.archived_files(),
                 'attempt-1.dispatch-*.json', f'attempt-1.remote-{LAPTOP}.pass-summary-*.json', module_summary,

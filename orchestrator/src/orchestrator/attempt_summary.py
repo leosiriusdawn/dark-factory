@@ -31,13 +31,13 @@ class AttemptSummary:
     module_prefix: str | None
     record: dict[str, Any]
 
-    def to_wire(self) -> dict[str, object]:
-        """Plain JSON values, shaped as ``dataclasses.asdict`` shapes them."""
-        return {'module_prefix': self.module_prefix, 'record': dict(self.record)}
-
     @classmethod
     def from_wire(cls, raw: object) -> AttemptSummary:
-        """The summary :meth:`to_wire` shaped as *raw*; TypeError or ValueError naming the field it refuses."""
+        """The summary *raw* encodes; TypeError or ValueError naming the field it refuses.
+
+        *raw* is one summary as ``verify_runner.result_to_dict`` (``dataclasses.asdict``)
+        encodes it, after a JSON round trip.
+        """
         if not isinstance(raw, Mapping):
             raise TypeError(f'attempt summary = {raw!r}: expected a mapping')
         module_prefix = _present(raw, 'module_prefix')

@@ -681,7 +681,7 @@ class TestRunTaskVerifyArchive:
 
 
 def _attempt_record(prefix: str) -> dict:
-    """A record shaped as verify.py::_build_summary_payload shapes one: role 'task', one green test command."""
+    """An opaque attempt summary record for *prefix*: the dispatcher archives it unread."""
     command = {
         'label': 'test', 'cmd': f'pytest {prefix}', 'rc': 0, 'timed_out': False,
         'started_at': '2026-12-15T13:00:00+00:00', 'duration_secs': 12.5, 'category': 'passed',

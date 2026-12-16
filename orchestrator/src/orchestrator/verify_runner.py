@@ -1243,6 +1243,17 @@ def _undotted(value: str, what: str) -> str:
     return value
 
 
+def _archive_infix(module_prefix: str | None) -> str:
+    """The archive-name infix for *module_prefix*: ``verify._make_infix`` of it, a dotted one refused.
+
+    The one rule both remote cost records (a leg's timings table and a module's
+    attempt summary) name their module by, so the census and
+    ``scripts/verify_log_junits.py::ArchiveName`` join the two on one infix.
+    Raises the :func:`_undotted` ValueError for a dotted *module_prefix*.
+    """
+    return verify._make_infix(None if module_prefix is None else _undotted(module_prefix, 'module prefix'))
+
+
 def _safe_name_component(name: str) -> str:
     """*name*, a runner name, made safe as one component of an archive filename.
 
@@ -2659,7 +2670,7 @@ class RemoteRunner:
         module, segment = timings.module_prefix, timings.segment_label
 
         def name_tail(stamp: str) -> str:
-            infix = verify._make_infix(None if module is None else _undotted(module, 'module prefix'))
+            infix = _archive_infix(module)
             qualifier = '' if segment is None else f'.{_undotted(segment, "segment label")}'
             return f'{infix}{qualifier}.timings-{stamp}.json'
 
@@ -2683,7 +2694,7 @@ class RemoteRunner:
         module = summary.module_prefix
 
         def name_tail(stamp: str) -> str:
-            infix = verify._make_infix(None if module is None else _undotted(module, 'module prefix'))
+            infix = _archive_infix(module)
             return f'{infix}.summary-{stamp}.json'
 
         self._archive_file(
