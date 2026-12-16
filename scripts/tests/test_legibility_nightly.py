@@ -27,6 +27,7 @@ from typing import Any
 
 import pytest
 import yaml
+from config_reload_script_fakes import FakeEscalationMcp
 from legibility import (
     account_pool,
     census_trigger,
@@ -40,6 +41,7 @@ from legibility import (
     layout,
     nightly,
     plan_deviation_census,
+    queue_landing,
     session_ledger,
     session_runner,
     state_docs,
@@ -50,8 +52,10 @@ from legibility import (
     config as config_mod,
 )
 from legibility.config import TrickleCensusCaps, load_config
+from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean
 from pydantic import ValidationError
 from quality_doc_texts import definition_body, heuristic_headlines
+from retained_deploy_fakes import retained_deploy
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import resolve_claude_binary
 from shared.testing_mcp_stub import StubMcpServer
@@ -6738,3 +6742,146 @@ class TestRunNightlyInvariantSlugs:
         assert definition_body() in prompt
         for headline in heuristic_headlines():
             assert headline not in prompt
+
+
+# ---------------------------------------------------------------------------
+# task 8260: the merge-queue landing route (legibility.yaml `landing: merge_queue`)
+# ---------------------------------------------------------------------------
+
+_QUEUE_CODEBOOK = 'docs/legibility/confusion-codebook.yaml'
+
+
+def _git_porcelain(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'status', '--porcelain'], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout
+
+
+def _main_sha(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', 'main'], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _queue_route_repo(tmp_path: Path, port: int) -> tuple[Path, Path, Path]:
+    """The e2e repo with its committed config landing through the merge queue
+    whose escalation MCP listens on *port*, plus one transcript for the
+    night. Returns (repo, config_path, projects_root)."""
+    work_cwd = str(tmp_path / 'work')
+    repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
+    _write_config(repo, project_id='testproj', escalation_port=port, cwd_prefixes=[work_cwd])
+    with config_path.open('a', encoding='utf-8') as handle:
+        handle.write('landing: merge_queue\n')
+    subprocess.run(['git', 'commit', '-q', '-am', 'land through the queue'], cwd=repo, check=True)
+    projects_root = tmp_path / 'projects'
+    _write_transcript(
+        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
+    )
+    return repo, config_path, projects_root
+
+
+def _queue_route_night(config_path, projects_root, **kwargs):
+    return nightly.run_nightly(
+        config_path=config_path, projects_root=projects_root, target_date=date(2026, 7, 13),
+        now=datetime(2026, 7, 14, 3, 0, 0, tzinfo=UTC), invoke=_fake_invoke_known_cause,
+        completion_runner=_passing_completion_runner, pass_kind=nightly.PassKind.MANUAL,
+        **kwargs,
+    )
+
+
+class TestRunNightlyMergeQueueRoute:
+
+    def test_a_mutating_night_lands_its_codebook_through_the_queue(self, tmp_path, private_tempdir):
+
+        porcelain_at_submit = []
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(repo, states=['verifying', 'done'])
+            handlers = queue.handlers()
+            submit = handlers['merge_request']
+
+            def observed_submit(arguments):
+                porcelain_at_submit.append(_git_porcelain(repo))
+                return submit(arguments)
+
+            server.tool_handlers.update({**handlers, 'merge_request': observed_submit})
+            base = _main_sha(repo)
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.exit_code == 0, result
+        assert result.commit_made is True
+        assert posted == []
+        assert porcelain_at_submit == ['']
+        assert _main_sha(repo) != base
+        [entry] = [e for e in _committed_codebook(repo)['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert result.census_line is not None
+        assert_target_checkout_clean(repo)
+
+    def test_a_refused_landing_fails_the_night_and_quarantines_the_dump(
+            self, tmp_path, private_tempdir):
+
+        launcher, launches = _recording_census_launcher()
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            queue = FakeMergeQueue(
+                repo, states=[{'state': 'blocked', 'reason': 'verify failed: 2 tests'}],
+            )
+            server.tool_handlers.update(queue.handlers())
+            base = _main_sha(repo)
+            head_bytes = (repo / _QUEUE_CODEBOOK).read_bytes()
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, census_launcher=launcher,
+            )
+
+        assert result.outcome is _Outcome.FAILED
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.COMMIT_FAILED]
+        detail = _one_escalation(posted)['detail']
+        assert 'verify failed: 2 tests' in detail
+        rollback = result.rollback
+        assert rollback is not None and rollback.quarantine_dir is not None
+        assert str(rollback.quarantine_dir) in detail
+        quarantined = codebook.load(rollback.quarantine_dir / _QUEUE_CODEBOOK)
+        [entry] = [e for e in quarantined['entries'] if e['id'] == 'known-cause']
+        assert [s['session'] for s in entry['sightings']] == ['session-1']
+        assert _main_sha(repo) == base
+        assert (repo / _QUEUE_CODEBOOK).read_bytes() == head_bytes
+        assert launches == []
+        assert_target_checkout_clean(repo)
+
+    def test_a_night_that_finds_a_landing_in_flight_ends_before_sampling(
+            self, tmp_path, private_tempdir):
+
+        selected = []
+
+        def selector(*args, **kwargs):
+            selected.append(args)
+            return nightly.select_digest_sessions(*args, **kwargs)
+
+        poster, posted = _capture_poster()
+        with FakeEscalationMcp(tool_handlers={}) as server:
+            repo, config_path, projects_root = _queue_route_repo(tmp_path, server.port)
+            branch, _ = retained_deploy(
+                repo, {_QUEUE_CODEBOOK: b'version: 2\n'},
+                label=queue_landing.landing_label('testproj'),
+            )
+            queue = FakeMergeQueue(repo, states={branch.removeprefix('task/'): ['queued']})
+            server.tool_handlers.update(queue.handlers())
+            result = _queue_route_night(
+                config_path, projects_root, poster=poster, selector=selector,
+                census_launcher=_no_census_launch,
+            )
+
+        assert selected == []
+        assert result.outcome is _Outcome.FAILED
+        assert result.reason is not None and branch in result.reason
+        assert [alarm.kind for alarm in result.alarms] == [_Kind.LANDING_IN_FLIGHT]
+        escalation = _one_escalation(posted)
+        assert 'testproj' in escalation['summary']
+        assert branch in escalation['detail']
