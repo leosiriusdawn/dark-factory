@@ -119,8 +119,21 @@ def parse_producer_timestamp(text: str) -> datetime:
     return parsed
 
 
+def decode_first_timestamp(rows: Sequence[sqlite3.Row]) -> datetime | None:
+    """The ``first_at`` column of an epoch query's one row, parsed; None when it is NULL.
+
+    The epoch constructors select ``MIN(<timestamp>) AS first_at``.
+    """
+    first = rows[0]['first_at'] if rows else None
+    return None if first is None else parse_producer_timestamp(first)
+
+
+TASK_ID_IN_JSON_ARRAY = 'task_id IN (SELECT value FROM json_each(?))'
+"""The WHERE fragment that keeps the task ids :func:`task_ids_param` binds to its ``?``."""
+
+
 def task_ids_param(task_ids: Collection[str]) -> str:
-    """*task_ids* as the one JSON-array parameter of ``task_id IN (SELECT value FROM json_each(?))``.
+    """*task_ids* as the one JSON-array parameter of :data:`TASK_ID_IN_JSON_ARRAY`.
 
     A bare str is refused: it is a collection of characters, not of ids.
     """

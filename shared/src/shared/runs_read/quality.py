@@ -10,8 +10,9 @@ Decoders are pure. Every timestamp goes through parse_producer_timestamp, so
 a row's time is aware or the read fails naming the text.
 
 The per-landing source timelines take the task ids they answer for and bind
-them as ONE JSON-array parameter (``task_id IN (SELECT value FROM
-json_each(?))``), so an id set has no SQL variable limit. Each timeline is
+them as ONE JSON-array parameter
+(shared/src/shared/runs_read/query.py::TASK_ID_IN_JSON_ARRAY), so an id set
+has no SQL variable limit. Each timeline is
 ordered by rowid, the order the reader's stable sort keeps for tied times.
 
 The invocations table is read in two S20 C7 classes, one query each:
@@ -28,9 +29,15 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from shared.invocation_attempts import ATTEMPT_COLUMNS, returned_attempt_predicate
+from shared.invocation_attempts import returned_attempt_predicate
 from shared.run_events import EventType
-from shared.runs_read.query import RunsQuery, parse_producer_timestamp, task_ids_param
+from shared.runs_read.query import (
+    TASK_ID_IN_JSON_ARRAY,
+    RunsQuery,
+    decode_first_timestamp,
+    parse_producer_timestamp,
+    task_ids_param,
+)
 
 __all__ = [
     'AttemptCost',
@@ -256,8 +263,6 @@ class ReturnedInvocation:
     role: str
 
 
-_IN_TASKS = 'task_id IN (SELECT value FROM json_each(?))'
-"""Filled by shared/src/shared/runs_read/query.py::task_ids_param."""
 
 
 def _decode_instants(rows: Sequence[sqlite3.Row]) -> list[TaskInstant]:
@@ -326,18 +331,13 @@ def _decode_returned(rows: Sequence[sqlite3.Row]) -> list[ReturnedInvocation]:
     ]
 
 
-def _decode_first(rows: Sequence[sqlite3.Row]) -> datetime | None:
-    first = rows[0]['first_at'] if rows else None
-    return None if first is None else parse_producer_timestamp(first)
-
-
 def post_merge_rejections(task_ids: Collection[str]) -> RunsQuery[list[TaskInstant]]:
     """The named tasks' merge_blocked events of category 'post_merge_verify', by id."""
     return RunsQuery(
         sql=f"""
 SELECT task_id, timestamp AS at FROM events
  WHERE event_type = ? AND json_extract(data, '$.category') = 'post_merge_verify'
-   AND {_IN_TASKS}
+   AND {TASK_ID_IN_JSON_ARRAY}
  ORDER BY id
 """,
         params=(EventType.merge_blocked.value, task_ids_param(task_ids)),
@@ -350,7 +350,7 @@ def merge_verify_results(task_ids: Collection[str]) -> RunsQuery[list[VerifyResu
     return RunsQuery(
         sql=f"""
 SELECT task_id, timestamp AS at, json_extract(data, '$.passed') AS passed FROM events
- WHERE event_type = ? AND {_IN_TASKS}
+ WHERE event_type = ? AND {TASK_ID_IN_JSON_ARRAY}
  ORDER BY id
 """,
         params=(EventType.merge_verify.value, task_ids_param(task_ids)),
@@ -365,7 +365,7 @@ def review_results(task_ids: Collection[str]) -> RunsQuery[list[ReviewResult]]:
 SELECT task_id, timestamp AS at, json_extract(data, '$.cycle') AS cycle,
        json_extract(data, '$.has_blocking_issues') AS blocking
   FROM events
- WHERE event_type = ? AND {_IN_TASKS}
+ WHERE event_type = ? AND {TASK_ID_IN_JSON_ARRAY}
  ORDER BY id
 """,
         params=(EventType.review_completed.value, task_ids_param(task_ids)),
@@ -393,7 +393,7 @@ SELECT task_id, timestamp AS at, json_extract(data, '$.turns') AS turns,
  WHERE event_type = ?
    AND role IN ({', '.join('?' for _ in chosen)})
    AND json_extract(data, '$.turns') IS NOT NULL
-   AND {_IN_TASKS}
+   AND {TASK_ID_IN_JSON_ARRAY}
  ORDER BY id
 """,
         params=(EventType.invocation_end.value, *chosen, task_ids_param(task_ids)),
@@ -403,7 +403,7 @@ SELECT task_id, timestamp AS at, json_extract(data, '$.turns') AS turns,
 
 _DISPATCH_COLUMNS = 'task_id, completed_at, outcome, execute_iterations, block_reason'
 _DISPATCH_WHERE = (
-    f"FROM task_results WHERE completed_at IS NOT NULL AND completed_at != '' AND {_IN_TASKS}"
+    f"FROM task_results WHERE completed_at IS NOT NULL AND completed_at != '' AND {TASK_ID_IN_JSON_ARRAY}"
     ' ORDER BY rowid'
 )
 
@@ -436,14 +436,15 @@ def invocation_attempt_costs(task_ids: Collection[str]) -> RunsQuery[list[Attemp
     count these rows as invocations: :func:`returned_invocations` is that class.
     """
     return RunsQuery(
-        sql=f'SELECT task_id, started_at, role, cost_usd FROM invocations WHERE {_IN_TASKS}'
+        sql=f'SELECT task_id, started_at, role, cost_usd FROM invocations WHERE {TASK_ID_IN_JSON_ARRAY}'
             ' ORDER BY id',
         params=(task_ids_param(task_ids),),
         decode=_decode_attempt_costs,
     )
 
 
-_ATTEMPT_COLUMN_NAMES = frozenset(name for name, _ in ATTEMPT_COLUMNS)
+_RETURNED_REQUIRES = frozenset({'returned'})
+"""The invocations columns the returned-attempt variant both reads and declares."""
 
 
 def returned_invocations(task_ids: Collection[str]) -> RunsQuery[list[ReturnedInvocation]]:
@@ -458,15 +459,15 @@ def returned_invocations(task_ids: Collection[str]) -> RunsQuery[list[ReturnedIn
     def variant(columns: frozenset[str]) -> str:
         return (
             'SELECT task_id, started_at, role FROM invocations'
-            f' WHERE {returned_attempt_predicate(columns)} AND {_IN_TASKS} ORDER BY id'
+            f' WHERE {returned_attempt_predicate(columns)} AND {TASK_ID_IN_JSON_ARRAY} ORDER BY id'
         )
 
     every_row = RunsQuery(sql=variant(frozenset()), params=params, decode=_decode_returned)
     return RunsQuery(
-        sql=variant(_ATTEMPT_COLUMN_NAMES),
+        sql=variant(_RETURNED_REQUIRES),
         params=params,
         decode=_decode_returned,
-        requires_columns={'invocations': frozenset({'returned'})},
+        requires_columns={'invocations': _RETURNED_REQUIRES},
         fallback=every_row,
     )
 
@@ -481,7 +482,7 @@ def first_categorised_block_at() -> RunsQuery[datetime | None]:
         sql="SELECT MIN(timestamp) AS first_at FROM events WHERE event_type = ?"
             " AND json_extract(data, '$.category') IS NOT NULL",
         params=(EventType.merge_blocked.value,),
-        decode=_decode_first,
+        decode=decode_first_timestamp,
     )
 
 
@@ -490,7 +491,7 @@ def first_merge_verify_at() -> RunsQuery[datetime | None]:
     return RunsQuery(
         sql='SELECT MIN(timestamp) AS first_at FROM events WHERE event_type = ?',
         params=(EventType.merge_verify.value,),
-        decode=_decode_first,
+        decode=decode_first_timestamp,
     )
 
 
@@ -499,7 +500,7 @@ def first_review_completed_at() -> RunsQuery[datetime | None]:
     return RunsQuery(
         sql='SELECT MIN(timestamp) AS first_at FROM events WHERE event_type = ?',
         params=(EventType.review_completed.value,),
-        decode=_decode_first,
+        decode=decode_first_timestamp,
     )
 
 
@@ -509,7 +510,7 @@ def first_turns_report_at() -> RunsQuery[datetime | None]:
         sql="SELECT MIN(timestamp) AS first_at FROM events WHERE event_type = ?"
             " AND json_extract(data, '$.turns') IS NOT NULL",
         params=(EventType.invocation_end.value,),
-        decode=_decode_first,
+        decode=decode_first_timestamp,
     )
 
 
@@ -518,5 +519,5 @@ def first_invocation_started_at() -> RunsQuery[datetime | None]:
     return RunsQuery(
         sql='SELECT MIN(started_at) AS first_at FROM invocations',
         params=(),
-        decode=_decode_first,
+        decode=decode_first_timestamp,
     )

@@ -13,7 +13,13 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from shared.runs_read.query import RunsQuery, parse_producer_timestamp, task_ids_param
+from shared.runs_read.query import (
+    TASK_ID_IN_JSON_ARRAY,
+    RunsQuery,
+    decode_first_timestamp,
+    parse_producer_timestamp,
+    task_ids_param,
+)
 
 __all__ = ['FlakeObservation', 'first_flake_observed_at', 'flake_verdicts']
 
@@ -36,16 +42,11 @@ def _decode_observations(rows: Sequence[sqlite3.Row]) -> list[FlakeObservation]:
     ]
 
 
-def _decode_first(rows: Sequence[sqlite3.Row]) -> datetime | None:
-    first = rows[0]['first_at'] if rows else None
-    return None if first is None else parse_producer_timestamp(first)
-
-
 def flake_verdicts(task_ids: Collection[str]) -> RunsQuery[list[FlakeObservation]]:
     """The named tasks' flake_occurrence rows, by id."""
     return RunsQuery(
         sql='SELECT task_id, observed_at, verdict FROM flake_occurrence'
-            ' WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY id',
+            f' WHERE {TASK_ID_IN_JSON_ARRAY} ORDER BY id',
         params=(task_ids_param(task_ids),),
         decode=_decode_observations,
     )
@@ -56,5 +57,5 @@ def first_flake_observed_at() -> RunsQuery[datetime | None]:
     return RunsQuery(
         sql='SELECT MIN(observed_at) AS first_at FROM flake_occurrence',
         params=(),
-        decode=_decode_first,
+        decode=decode_first_timestamp,
     )
