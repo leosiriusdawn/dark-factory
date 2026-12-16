@@ -106,6 +106,18 @@ def producer_timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
+def parse_producer_timestamp(text: str) -> datetime:
+    """A runs.db timestamp *text* as an aware datetime: the dual of :func:`producer_timestamp`.
+
+    The producers always write the offset, so a naive *text* is refused rather
+    than guessed.
+    """
+    parsed = datetime.fromisoformat(text)
+    if parsed.utcoffset() is None:
+        raise ValueError(f"a runs.db timestamp must carry its offset (timestamp={text!r})")
+    return parsed
+
+
 def _no_requirements() -> Mapping[str, frozenset[str]]:
     return MappingProxyType({})
 
