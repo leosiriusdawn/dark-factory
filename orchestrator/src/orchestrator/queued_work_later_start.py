@@ -32,6 +32,18 @@ branch's recorded base), and the first-enqueue time from
 clears (``recut_ruling.py::first_enqueue_cleared``).  Rows 34 and 36 in
 ``orchestrator/tests/test_restart_start_on_queued_work.py`` restart through a
 fresh scheduler.
+
+INV-15 (c), dropped (plans/start-on-queued-work-prd.md 5.8): the row of
+unknowns in a row (:class:`UnknownStreaks`, held by the scheduler,
+``scheduler.py::Scheduler.observe_later_start``) is dropped at a restart.  The
+row then starts again from zero, so a task gets up to
+``early_start.requeue_streak_alert`` more uncounted unknowns before one
+counts.  The row also starts from zero whenever the scheduler clears the
+task's requeue history (``scheduler.py::Scheduler.clear_requeue_count``, e.g.
+a human resolution of an exhausted cap), and once the task store reports the
+task done or cancelled
+(``scheduler.py::Scheduler._end_finished_tracked_state``), so a reopened task
+starts from zero.  Owner: task 12591 (T7).
 """
 
 from __future__ import annotations
@@ -136,26 +148,40 @@ class UnknownStreaks:
     before the slot asks the later-start question.  So a task whose question
     keeps answering unknown would open and close its escape, and the
     escape's escalation, at every claim, unbounded.  This row survives those
-    starts: it ends only when a later start gets past the question.  Once it
-    is longer than *threshold* (``early_start.requeue_streak_alert``, passed
-    per note so a reload applies), the requeue counts against the requeue
-    cap, whose exhaustion blocks the task with an escalation that holds.  A
-    start that waits on an unsealed dependency neither lengthens nor ends
-    the row.  In memory only, like the storm escape: dropped at a restart.
+    starts.  Each later start's FINAL verdict is folded in once, through
+    :meth:`observe`: a Proceed or a Recut gets past the question and ends
+    the row; an unknown lengthens it; a start that waits on an unsealed
+    dependency neither lengthens nor ends it.  Once the row is longer than
+    *threshold* (``early_start.requeue_streak_alert``, passed per observe so
+    a reload applies), the requeue counts against the requeue cap, whose
+    exhaustion blocks the task with an escalation that holds.
+    :meth:`forget` ends the row from outside a later start; :attr:`tasks`
+    names the tasks with a row, so their holder can end those that finish.
     """
 
     def __init__(self) -> None:
         self._counts: dict[str, int] = {}
 
-    def note(self, task_id: str, threshold: int) -> bool:
-        """Count one unknown answer; True when this one is past *threshold* in a row, so it counts."""
+    def observe(self, task_id: str, verdict: LaterStartVerdict, threshold: int) -> bool:
+        """Fold one later start's final *verdict* into *task_id*'s row; True when it is an unknown past *threshold* in a row, so its requeue counts."""
+        if not isinstance(verdict, Requeue):
+            self._counts.pop(task_id, None)
+            return False
+        if verdict.reason is not LaterStartRequeue.UNKNOWN:
+            return False
         count = self._counts.get(task_id, 0) + 1
         self._counts[task_id] = count
         return count > threshold
 
-    def passed(self, task_id: str) -> None:
-        """A later start of *task_id* got past the question: the row ends."""
+    def forget(self, task_id: str) -> None:
+        """End *task_id*'s row: its next unknown is the first in a row."""
         self._counts.pop(task_id, None)
+
+    @property
+    def tasks(self) -> frozenset[str]:
+        """The tasks with a row: an unknown observed and not yet ended."""
+        return frozenset(self._counts)
+
 
 _FINISHED: frozenset[str] = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED})
 
@@ -222,7 +248,6 @@ class LaterStartRows(LandingRows, Protocol):
 async def ask_later_start(
     task_id: str,
     *,
-    marked: bool,
     git_ops: GitOps,
     run: GitRunner,
     scheduler: LaterStartScheduler,
@@ -230,19 +255,17 @@ async def ask_later_start(
 ) -> LaterStartVerdict:
     """Ask PRD 5.8's later-start question of *task_id*'s branch. Never raises.
 
-    Only a task carrying the early-start mark (*marked*) is asked: the mark
-    is what a launch writes once it has recorded a stack base (PRD 5.3), so
-    every other dispatch reads no git here and starts exactly as before
-    (invariant 12).  A marked task whose ledger cannot be read answers
-    unknown, as the settle's entry does
+    The caller asks this only of a task carrying the early-start mark, which
+    a launch writes once it has recorded a stack base (PRD 5.3).  The one
+    gate is ``harness.py::Harness._ask_later_start``, so every other dispatch
+    reads no git and starts exactly as before (invariant 12).  A marked task
+    whose ledger cannot be read answers unknown, as the settle's entry does
     (``queued_work_settle.py::classify_settle_entry``).  With no *rows* every
     dependency edge answers unknown.
     """
-    if not marked:
-        return Proceed()
     try:
         full_branch = f'{git_ops.config.branch_prefix}{task_id}'
-        entry = await read_settle_entry(StackBaseLedger(git_ops.project_root, run), full_branch, marked=marked)
+        entry = await read_settle_entry(StackBaseLedger(git_ops.project_root, run), full_branch, marked=True)
     except Exception as exc:
         logger.warning('Task %s: reading its stack-base record at a later start raised', task_id, exc_info=True)
         return Requeue(LaterStartRequeue.UNKNOWN, f'the stack-base record of task {task_id} is unreadable: {exc!r}')

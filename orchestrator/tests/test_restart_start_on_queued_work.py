@@ -13,6 +13,7 @@ revert leaves, carrying its metadata.  Edges compare as ``(task, kind, tip)``.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -70,9 +71,12 @@ def _dispatched(rig: LaunchRig, task_id: str) -> list[dict]:
 
 async def _restart(
     schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: LaunchRig,
+    *, requeue_cap: int | None = None,
 ) -> LaunchRig:
     """A fresh Scheduler and Harness over *before*'s repository and stores, after the start-up prune."""
-    after = await build_launch_rig(schedulers, tmp_path, monkeypatch, git_ops=before.git_ops)
+    after = await build_launch_rig(
+        schedulers, tmp_path, monkeypatch, git_ops=before.git_ops, requeue_cap=requeue_cap,
+    )
     await ledger_of(after.git_ops).prune_orphans()
     return after
 
@@ -153,10 +157,10 @@ class TestRow34RestartWhileWorking:
 
 
 async def _built_on_a_dependency_that_failed(
-    schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, requeue_cap: int | None = None,
 ) -> tuple[LaunchRig, str, str]:
     """D was launched built on queued P and committed; P's request failed and P was cancelled. The restarted rig, D's tip and P's tip."""
-    first = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+    first = await build_launch_rig(schedulers, tmp_path, monkeypatch, requeue_cap=requeue_cap)
     request = await first.queue('P', ('p.py',), {'p.py': 'p\n'}, workflow=False)
     p_tip = await first.tip('P')
     _seen((await first.launch(_interrupted('D', 'd.py', on=('P',)))).agent.view)
@@ -166,7 +170,7 @@ async def _built_on_a_dependency_that_failed(
     await first.answer(request, ok=False)
     assert first.scheduler.attempts.current('P') is None
 
-    second = await _restart(schedulers, tmp_path, monkeypatch, first)
+    second = await _restart(schedulers, tmp_path, monkeypatch, first, requeue_cap=requeue_cap)
     _statuses(second, {'P': 'cancelled'})
     return second, await second.tip('D'), p_tip
 
@@ -254,7 +258,7 @@ class TestRow36ADependencyThatWillNeverLand:
 
         # The requeue cooldown is armed: D is not offered again until it passes.
         assert await rig.claim(task) is None
-        rig.clock.now += rig.scheduler.config.requeue_cooldown_secs + 1.0
+        rig.past_the_requeue_cooldown()
         again = await rig.claim(task)
         assert again is not None and again.task_id == 'D'
 
@@ -278,13 +282,128 @@ class TestUnknownsInARow:
                 report = (await rig.run_slot(assignment)).report
                 assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
                 reports.append(report)
-                rig.clock.now += rig.scheduler.config.requeue_cooldown_secs * 1000 + 1.0
+                rig.past_the_requeue_cooldown()
 
         assert [r.counts_against_requeue_cap for r in reports] == [False] * alert + [True]
         assert reports[-1].requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS
         assert [r.lane for r in rig.scheduler.requeue_history('D')] == (
             [RequeueLane.NON_COUNTING] * alert + [RequeueLane.GENUINE]
         )
+
+    async def test_a_cap_exhausted_by_counted_unknowns_starts_the_row_again_from_zero(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Cap exhaustion clears the requeue history so a human resolution starts from zero; the row of unknowns too."""
+        rig, _d_tip, _p_tip = await _built_on_a_dependency_that_failed(
+            schedulers, tmp_path, monkeypatch, requeue_cap=2,
+        )
+        rig.queued['P'] = _cancelled('P', 'p.py')
+        task = _interrupted('D', 'd.py', on=('P',))
+        alert = rig.scheduler.config.early_start.requeue_streak_alert
+
+        with pytest.MonkeyPatch.context() as faults:
+            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+            for _ in range(alert + 2):
+                assignment = await rig.claim(task)
+                assert assignment is not None and assignment.task_id == 'D'
+                report = (await rig.run_slot(assignment)).report
+                assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
+                rig.past_the_requeue_cooldown()
+
+            assert report.counts_against_requeue_cap is True
+            assert any(w.task_id == 'D' and w.status == 'blocked' for w in rig.status_writes), rig.status_writes
+            assert rig.scheduler.requeue_history('D') == []
+
+            # The operator unblocks D: it is pending again.
+            assignment = await rig.claim(task)
+            assert assignment is not None and assignment.task_id == 'D'
+            report = (await rig.run_slot(assignment)).report
+
+        assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
+        assert report.counts_against_requeue_cap is False
+        assert report.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN
+        assert [r.lane for r in rig.scheduler.requeue_history('D')] == [RequeueLane.NON_COUNTING]
+
+    async def test_a_recut_whose_ruling_the_store_refuses_is_an_unknown_in_the_row(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A re-cut that cannot be issued requeues as unknown: uncounted, until the row is past the alert."""
+        rig, d_tip, _p_tip = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
+        rig.queued['P'] = _cancelled('P', 'p.py')
+        task = _interrupted('D', 'd.py', on=('P',))
+        rig.scheduler.config.early_start.requeue_streak_alert = 1
+        _the_store_refuses_rulings(rig)
+
+        reports = []
+        for _ in range(2):
+            assignment = await rig.claim(task)
+            assert assignment is not None and assignment.task_id == 'D'
+            run = await rig.run_slot(assignment)
+            assert run.agent.view is None
+            assert run.report is not None and run.report.outcome == WorkflowOutcome.REQUEUED
+            reports.append(run.report)
+            rig.past_the_requeue_cooldown()
+
+        first, second = reports
+        assert first.counts_against_requeue_cap is False
+        assert first.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN
+        assert first.block_detail is not None
+        assert first.block_detail.startswith('issuing the re-cut for dependency P failed: '), first.block_detail
+        assert any(w.task_id == 'D' and w.status == 'pending' for w in rig.status_writes)
+        assert second.counts_against_requeue_cap is True
+        assert second.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN_PERSISTS
+        assert [r.lane for r in rig.scheduler.requeue_history('D')] == [RequeueLane.NON_COUNTING, RequeueLane.GENUINE]
+        assert await rig.tip('D') == d_tip
+        assert _recut_writes(rig, 'D') == []
+
+    async def test_a_ruling_still_to_execute_ends_the_row(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A start carrying a ruling is not asked: it gets past the question, so the next unknown is the first in a row.
+
+        The ruling is malformed, so the gate refuses it and moves nothing: D
+        is still built on P, and the next start asks again.
+        """
+        rig, _d_tip, _p_tip = await _built_on_a_dependency_that_failed(schedulers, tmp_path, monkeypatch)
+        rig.queued['P'] = _cancelled('P', 'p.py')
+        task = _interrupted('D', 'd.py', on=('P',))
+        rig.scheduler.config.early_start.requeue_streak_alert = 1
+
+        with pytest.MonkeyPatch.context() as faults:
+            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+            assignment = await rig.claim(task)
+            assert assignment is not None and assignment.task_id == 'D'
+            report = (await rig.run_slot(assignment)).report
+            assert report is not None and report.counts_against_requeue_cap is False
+            rig.past_the_requeue_cooldown()
+
+            ruled = _interrupted('D', 'd.py', on=('P',), **{RECUT_RULING_KEY: {'ruling_id': 'operator-1'}})
+            assignment = await rig.claim(ruled)
+            assert assignment is not None and assignment.task_id == 'D'
+            report = (await rig.run_slot(assignment)).report
+            assert report is not None and report.outcome == WorkflowOutcome.BLOCKED
+            assert report.block_reason == 'recut_ruling_refused'
+            rig.past_the_requeue_cooldown()
+
+            assignment = await rig.claim(task)
+            assert assignment is not None and assignment.task_id == 'D'
+            report = (await rig.run_slot(assignment)).report
+
+        assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
+        assert report.counts_against_requeue_cap is False
+        assert report.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN
+
+
+def _the_store_refuses_rulings(rig: LaunchRig) -> None:
+    """The task store reports failure for a metadata patch that issues a re-cut ruling, and stores every other."""
+    update_task = rig.scheduler.update_task
+
+    async def refusing(task_id: str, metadata: str | dict, **kwargs: Any) -> bool:
+        if isinstance(metadata, dict) and RECUT_RULING_KEY in metadata:
+            return False
+        return await update_task(task_id, metadata, **kwargs)
+
+    rig.monkeypatch.setattr(rig.scheduler, 'update_task', refusing)
 
 
 class TestARulingStillToExecute:

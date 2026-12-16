@@ -8,12 +8,15 @@ asked: the claim rebuilds them.
 
 The pure decisions are tested on their own; :func:`ask_later_start` is also
 asked of the settle's module scene (``_queued_work_settle_rig``), a real
-repository and ledger restarted through a fresh scheduler.
+repository and ledger restarted through a fresh scheduler.  The row of
+unknowns the scheduler holds is also checked against a real scheduler's tick
+(``_queued_work_rig``): it ends with its task.
 """
 
 from __future__ import annotations
 
 import pytest
+from _queued_work_rig import Rig, build_rig, offer, running, store_rows
 from _queued_work_settle_rig import (
     N,
     Settling,
@@ -150,24 +153,96 @@ class TestTheEdgesALaterStartAsks:
         assert 'ledger down' in verdict.detail
 
 
+_UNKNOWN = Requeue(LaterStartRequeue.UNKNOWN)
+_WAITS = Requeue(LaterStartRequeue.DEPENDENCY_UNSEALED)
+
+
 class TestUnknownStreaks:
     def test_only_an_unknown_past_the_threshold_in_a_row_counts(self) -> None:
         streaks = UnknownStreaks()
 
-        assert [streaks.note('7', 2) for _ in range(4)] == [False, False, True, True]
+        assert [streaks.observe('7', _UNKNOWN, 2) for _ in range(4)] == [False, False, True, True]
 
-    def test_getting_past_the_question_ends_the_row(self) -> None:
+    @pytest.mark.parametrize('verdict', [Proceed(), Recut(_edge('1'))], ids=['proceed', 'recut'])
+    def test_getting_past_the_question_ends_the_row(self, verdict: Proceed | Recut) -> None:
         streaks = UnknownStreaks()
-        streaks.note('7', 1)
-        streaks.passed('7')
+        streaks.observe('7', _UNKNOWN, 1)
+        streaks.observe('7', _UNKNOWN, 1)
 
-        assert streaks.note('7', 1) is False
+        assert streaks.observe('7', verdict, 1) is False
+        assert streaks.observe('7', _UNKNOWN, 1) is False
+
+    def test_a_wait_does_not_lengthen_the_row(self) -> None:
+        streaks = UnknownStreaks()
+
+        assert [streaks.observe('7', _WAITS, 1) for _ in range(5)] == [False] * 5
+        assert streaks.observe('7', _UNKNOWN, 1) is False
+
+    def test_a_wait_does_not_end_the_row(self) -> None:
+        streaks = UnknownStreaks()
+        streaks.observe('7', _UNKNOWN, 1)
+        streaks.observe('7', _WAITS, 1)
+
+        assert streaks.observe('7', _UNKNOWN, 1) is True
 
     def test_rows_are_per_task(self) -> None:
         streaks = UnknownStreaks()
-        streaks.note('7', 1)
+        streaks.observe('7', _UNKNOWN, 1)
 
-        assert streaks.note('8', 1) is False
+        assert streaks.observe('8', _UNKNOWN, 1) is False
+
+    def test_forgetting_a_task_ends_its_row(self) -> None:
+        streaks = UnknownStreaks()
+        streaks.observe('7', _UNKNOWN, 1)
+        streaks.observe('7', _UNKNOWN, 1)
+
+        streaks.forget('7')
+
+        assert streaks.observe('7', _UNKNOWN, 1) is False
+
+    def test_the_tasks_in_a_row_are_those_with_an_unknown_not_yet_ended(self) -> None:
+        streaks = UnknownStreaks()
+        streaks.observe('7', _UNKNOWN, 1)
+        streaks.observe('8', _UNKNOWN, 1)
+        streaks.observe('9', _WAITS, 1)
+        streaks.observe('8', Proceed(), 1)
+
+        assert streaks.tasks == frozenset({'7'})
+
+
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.asyncio
+@pytest.mark.medium
+class TestTheSchedulersRowEndsWithItsTask:
+    """The scheduler forgets the row of a task the store reports finished, as it does the storm escape: a reopened task starts from zero."""
+
+    def _in_a_row(self, schedulers, tmp_path, monkeypatch) -> tuple[Rig, int]:
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
+        alert = rig.scheduler.config.early_start.requeue_streak_alert
+        assert [rig.scheduler.observe_later_start('N', _UNKNOWN) for _ in range(alert)] == [False] * alert
+        return rig, alert
+
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
+    async def test_a_task_the_store_reports_finished_starts_its_row_again_from_zero(
+        self, schedulers, tmp_path, monkeypatch, status: str,
+    ) -> None:
+        rig, _alert = self._in_a_row(schedulers, tmp_path, monkeypatch)
+        store_rows(rig.scheduler, statuses={'N': status})
+        offer(rig.scheduler, running('S', 's.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        # Reopened by an operator: its next unknown is the first in a row.
+        assert rig.scheduler.observe_later_start('N', _UNKNOWN) is False
+
+    async def test_a_task_absent_but_not_finished_keeps_its_row(self, schedulers, tmp_path, monkeypatch) -> None:
+        rig, _alert = self._in_a_row(schedulers, tmp_path, monkeypatch)
+        store_rows(rig.scheduler, statuses={'N': 'blocked'})
+        offer(rig.scheduler, running('S', 's.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.observe_later_start('N', _UNKNOWN) is True
 
 
 class TestRequeueCauseOf:
@@ -204,7 +279,7 @@ class TestALaterStartAfterARestack:
         after = await restart_settle_scene(scene, schedulers, tmp_path, monkeypatch)
 
         verdict = await ask_later_start(
-            N, marked=True, git_ops=after.git_ops, run=_run, scheduler=after.rig.scheduler, rows=after.store,
+            N, git_ops=after.git_ops, run=_run, scheduler=after.rig.scheduler, rows=after.store,
         )
 
         assert verdict == Proceed(), "P's current attempt is sealed, so its work is covered"

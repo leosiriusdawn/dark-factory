@@ -183,6 +183,7 @@ from orchestrator.queued_work_claim import (
     dependency_start_refusal,
     plan_built_on,
 )
+from orchestrator.queued_work_later_start import LaterStartVerdict, UnknownStreaks
 from orchestrator.recovery_emission import (
     LeaveReason,
     RecoverySite,
@@ -1760,6 +1761,10 @@ class Scheduler:
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
         )
+        # Later starts that answered unknown in a row (task 12591): the bound
+        # the storm escape cannot give, as each start ends that escape.
+        # Folded by :meth:`observe_later_start`.
+        self._later_start_unknowns = UnknownStreaks()
         self._queued_work_pause = RefusalStreakPause(
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
@@ -4480,13 +4485,16 @@ class Scheduler:
         return {tid: statuses[tid] for tid in absent if statuses.get(tid) in TERMINAL_STATUSES}
 
     async def _end_finished_tracked_state(self, ctx: TickContext) -> None:
-        """Drop the first-eligible stamp and end the storm escape of each task read done or cancelled.
+        """Drop the first-eligible stamp, and end the storm escape and the later-start row, of each task read done or cancelled.
 
-        Ending a storm escape also resolves its escalation.
+        Ending a storm escape also resolves its escalation.  Ending the row
+        of later-start unknowns (:meth:`observe_later_start`) means a task
+        reopened after it finished starts that row from zero.
         """
         stamped = self._eligibility.first_eligible_ids()
         escaped = self._storm_escapes.escaped_tasks
-        finished = await self._terminal_among_absent(stamped | escaped, ctx)
+        in_a_row = self._later_start_unknowns.tasks
+        finished = await self._terminal_among_absent(stamped | escaped | in_a_row, ctx)
         if not finished:
             return
         self._eligibility.drop_first_eligible(sorted(stamped & finished.keys()))
@@ -4494,6 +4502,8 @@ class Scheduler:
             self._storm_escapes.forget(
                 tid, f'Task {tid} is {finished[tid]}, which ends its storm escape.',
             )
+        for tid in in_a_row & finished.keys():
+            self._later_start_unknowns.forget(tid)
 
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
@@ -9760,6 +9770,16 @@ class Scheduler:
         """
         self._storm_escapes.note(task_id, self.config.early_start.requeue_streak_alert)
 
+    def observe_later_start(self, task_id: str, verdict: LaterStartVerdict) -> bool:
+        """Fold a later start's final *verdict* into *task_id*'s row of unknowns; True when that requeue counts against the cap.
+
+        Reads ``early_start.requeue_streak_alert`` live, as
+        :meth:`note_uncounted_requeue` does, so a reload applies.  Called once
+        per later start by ``harness.py::Harness._ask_later_start``; the row's
+        rules are ``queued_work_later_start.py::UnknownStreaks.observe``.
+        """
+        return self._later_start_unknowns.observe(task_id, verdict, self.config.early_start.requeue_streak_alert)
+
     def _arm_requeue_cooldown(self, task_id: str, armed_n: int | None) -> None:
         """Write *task_id*'s re-dispatch cooldown deadline and snapshot meta.
 
@@ -10806,11 +10826,14 @@ class Scheduler:
 
         Invoked on a DONE outcome (task recovered) and at the end of
         ``trigger_retry_cap_exhausted`` (human-resolution starts from zero).
+        It also ends the task's row of later-start unknowns
+        (:meth:`observe_later_start`), so that row starts from zero too.
         """
         self._requeue_counts.pop(task_id, None)
         self._transient_requeue_counts.pop(task_id, None)
         self._requeue_history.pop(task_id, None)
         self._storm_escapes.forget(task_id, f'Task {task_id}\'s requeue history was cleared, which ends its storm escape.')
+        self._later_start_unknowns.forget(task_id)
         # Drop any un-armed cooldown stamp too (task 3317): it is keyed off a
         # count that no longer exists, so leaving it would arm a backoff sized
         # from a cleared history.
