@@ -561,6 +561,62 @@ _ABANDONED_LAUNCH_RECORDS = [
 ]
 
 
+class TestMcpWatchReadOffLoop:
+    """The MCP-watch read in ``run_cli_subprocess`` — ``read_transcript_records``
+    inside the poll loop while ``TranscriptWatch.required_mcp_servers`` is armed
+    (task 14083) — must run off the loop.
+
+    ``count_transcript_turns`` is patched to None so every recorded call comes
+    from ``read_transcript_records`` directly: the MCP watch in the loop, then
+    the normal-exit read once the process completes. The records returned hold
+    nothing stamped after spawn, so the watch never settles and reads on every
+    poll; the process stays pending until one such in-loop read is observed.
+    """
+
+    async def test_mcp_watch_reads_transcript_off_the_loop_thread(self, tmp_path):
+        loop_ident = threading.get_ident()
+        sid = str(uuid.uuid4())
+        cfg_dir = tmp_path / 'cfg'
+        cfg_dir.mkdir()
+
+        recorded: list[int] = []
+        proc = _make_delayed_success_proc(0.05, reads_observed=recorded, min_reads=2)
+
+        with (
+            patch(
+                'shared.cli_invoke.asyncio.create_subprocess_exec',
+                side_effect=_fake_exec_returning(proc),
+            ),
+            patch('shared.cli_invoke.terminate_process_group', AsyncMock()),
+            patch('shared.cli_invoke.count_transcript_turns', return_value=None),
+            patch(
+                'shared.cli_invoke.read_transcript_records',
+                side_effect=_ident_recorder(recorded, []),
+            ),
+            patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(
+                    session_id=sid,
+                    config_dir=cfg_dir,
+                    required_mcp_servers=frozenset({'plan-tools'}),
+                ),
+            )
+
+        assert result.timed_out is False, 'Expected a normal exit, not a kill'
+        assert len(recorded) >= 3, (
+            f'Expected at least two MCP-watch reads in the loop plus the normal-exit '
+            f'read; got {len(recorded)}'
+        )
+        assert loop_ident not in recorded, (
+            f'read_transcript_records ran on the event-loop thread ({loop_ident}) — '
+            f'the MCP-watch read in run_cli_subprocess blocks the shared loop. '
+            f'Recorded idents: {sorted(set(recorded))}'
+        )
+
+
 class TestNormalExitReadOffLoop:
     """The normal-exit ``read_transcript_records`` call in ``run_cli_subprocess`` —
     after the watchdog loop, outside both try blocks — must run off the loop.

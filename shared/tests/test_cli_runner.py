@@ -191,6 +191,9 @@ class TestNegativeBounds:
         with pytest.raises(ValueError, match=rf'{bound}.*-450\.0'):
             build()
 
+    def test_transcript_watch_requires_no_mcp_server_by_default(self) -> None:
+        assert TranscriptWatch().required_mcp_servers == frozenset()
+
     async def test_a_negative_timeout_raises_and_spawns_nothing(self, tmp_path: Path) -> None:
         fake = install_fake_claude_cli(tmp_path, ['out'])
 

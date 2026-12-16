@@ -8,7 +8,7 @@ predicates read one: ``is_zero_output_timeout``, ``is_timed_out_with_progress``,
 ``is_resume_rejected`` and ``classify_cap_kill``.
 
 A leaf: it imports only ``shared.process_cost``, ``shared.vllm_bridge_route``,
-``shared.cost_store`` and the standard library, so ``shared.invocation_outcome``
+``shared.cost_store``, ``shared.mcp_connect_status`` and the standard library, so ``shared.invocation_outcome``
 and ``shared.agent_failure`` can build on it without importing
 ``shared.cli_invoke`` (``shared/tests/test_cli_invoke_layering.py``).
 """
@@ -23,6 +23,7 @@ from enum import StrEnum
 from typing import Any, TypeGuard
 
 from shared.cost_store import CapReason
+from shared.mcp_connect_status import FailedMcpServer
 from shared.process_cost import ProcessCostBasis, derive_process_cost
 from shared.vllm_bridge_route import BridgeSettings
 
@@ -310,6 +311,12 @@ class AgentResult:
     """Per-invocation MCP servers the caller required that the session's
     transcript shows never registered. Stamped by the orchestrator; empty means
     none missing or not checked."""
+    failed_mcp_servers: tuple[FailedMcpServer, ...] = ()
+    """The required MCP servers this process's transcript reported failed to
+    connect. Set only when the watchdog ended the run for that reason
+    (``MCP_CONNECT_FAILED``), and such a run is never a success. Distinct from
+    ``unregistered_mcp_servers``, which the orchestrator stamps once its
+    recovery gives up."""
     bridge_settings: BridgeSettings | None = None
     resumed: bool = False
     """True when the returned attempt was dispatched with ``--resume``.  A
@@ -359,6 +366,10 @@ class SubprocessResult:
     """The model round-trips this process made, the quantity ``--max-turns``
     bounds; None when unknown. Definition:
     ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
+    failed_mcp_servers: tuple[FailedMcpServer, ...] = ()
+    """The required MCP servers this process's transcript reported failed to
+    connect. Only an ``MCP_CONNECT_FAILED`` watchdog kill sets it
+    (``shared/src/shared/watchdog_bounds.py::KillRegime``)."""
 
 
 def is_zero_output_timeout(result: AgentResult) -> bool:
@@ -742,7 +753,8 @@ def parse_claude_output(
     """Parse Claude Code JSON output into AgentResult.
 
     timed_out, transcript_turns, model_id and agentic_turns are propagated
-    directly from result on every return path.
+    directly from result on every return path.  So is failed_mcp_servers, and
+    a run carrying it is never a success, whatever its output says.
 
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
     actually spawned: a resumed process reports its session's running total,
@@ -777,6 +789,7 @@ def parse_claude_output(
         )
         return AgentResult(
             success=False,
+            failed_mcp_servers=result.failed_mcp_servers,
             output='Agent produced no output',
             subtype=empty_output_subtype,
             stderr=result.stderr,
@@ -796,7 +809,8 @@ def parse_claude_output(
         data = None
     if not isinstance(data, dict):
         return AgentResult(
-            success=result.returncode == 0,
+            success=result.returncode == 0 and not result.failed_mcp_servers,
+            failed_mcp_servers=result.failed_mcp_servers,
             output=result.stdout,
             subtype=CliSubtype.TEXT_OUTPUT,
             stderr=result.stderr,
@@ -864,6 +878,12 @@ def parse_claude_output(
         is_success = True
         schema_salvaged = True
 
+    # A required MCP server failed to connect and the watchdog ended the run
+    # (task 14083): applied after the downgrade and the salvage above, so a
+    # salvaged payload cannot rescue a session that ran without its tools.
+    if result.failed_mcp_servers:
+        is_success = False
+
     # Schema-tool-denied detection (CLI 2.1.168 regression guard): is_error with
     # NO structured payload AND a ``StructuredOutput`` permission denial means the
     # synthetic schema tool itself was blocked — a systemic config break, not a
@@ -878,6 +898,7 @@ def parse_claude_output(
 
     return AgentResult(
         success=is_success,
+        failed_mcp_servers=result.failed_mcp_servers,
         output=output_text,
         cost_usd=process_cost.cost_usd,
         duration_ms=duration,

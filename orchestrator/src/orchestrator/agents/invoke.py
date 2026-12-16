@@ -134,6 +134,7 @@ async def invoke_agent(
     setting_sources: list[str] | None = None,
     claude_md_in_system_prompt: bool = False,
     server_error_startup_grace_secs: float | None = None,
+    required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner = run_cli_subprocess,
     canon_root: str = '',
 ) -> AgentResult:
@@ -174,6 +175,9 @@ async def invoke_agent(
     *server_error_startup_grace_secs* (claude backend only) extends the
     pre-turn-1 bound for a proven-started session; see
     ``shared.cli_invoke.TranscriptWatch``.
+    *required_mcp_servers* (claude backend only) are the MCP servers whose
+    connect failure, reported in the transcript, ends the run early with
+    ``AgentResult.failed_mcp_servers`` set; the other backends ignore it.
     *prices*, when set (codex/gemini/zcode/mimo backends only — claude reports native
     cost), is forwarded to the parser's cost estimator in place of the
     packaged default price table; see ``_estimate_cost``.
@@ -208,6 +212,7 @@ async def invoke_agent(
             setting_sources=setting_sources,
             claude_md_in_system_prompt=claude_md_in_system_prompt,
             server_error_startup_grace_secs=server_error_startup_grace_secs,
+            required_mcp_servers=required_mcp_servers,
             runner=runner,
             canon_root=canon_root,
         )
@@ -362,6 +367,7 @@ async def _invoke_claude_with_sandbox(
     setting_sources: list[str] | None = None,
     claude_md_in_system_prompt: bool = False,
     server_error_startup_grace_secs: float | None = None,
+    required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner,
     canon_root: str = '',
 ) -> AgentResult:
@@ -454,6 +460,7 @@ async def _invoke_claude_with_sandbox(
                         working_idle_secs=working_idle_secs,
                         absolute_cap_secs=absolute_cap_secs,
                         server_error_startup_grace_secs=server_error_startup_grace_secs,
+                        required_mcp_servers=required_mcp_servers,
                     ),
                 )
                 agent_result = parse_claude_output(
@@ -490,6 +497,7 @@ async def _invoke_claude_with_sandbox(
         resume_prior_total_cost_usd=resume_prior_total_cost_usd,
         setting_sources=setting_sources,
         server_error_startup_grace_secs=server_error_startup_grace_secs,
+        required_mcp_servers=required_mcp_servers,
         runner=runner,
     )
 

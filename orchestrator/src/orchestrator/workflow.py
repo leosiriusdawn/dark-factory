@@ -405,9 +405,14 @@ from orchestrator.scope_drift import (
 )
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.session_mcp_registration import (
+    MCP_RECOVERY_MAX_ATTEMPTS,
     PLAN_TOOLS_MCP_SERVER,
     VERDICT_TOOLS_MCP_SERVER,
-    unregistered_session_servers,
+    SessionMcpLoss,
+    escalations_about_lost_servers,
+    mcp_reconnect_resume_prompt,
+    required_session_servers,
+    session_mcp_loss,
 )
 from orchestrator.session_records import build_session_slug
 from orchestrator.simple_task_gate import is_declared_simple_task
@@ -1708,6 +1713,29 @@ def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> st
     if charter_class is None:
         return detail
     return f'charter_class: {charter_class.value}\n{detail}'
+
+
+@dataclass(frozen=True)
+class SessionResume:
+    """The session ``TaskWorkflow._invoke_session`` resumes, with its continuation prompt."""
+
+    session_id: str
+    prompt: str
+    prior_resume_count: int
+
+
+@dataclass(frozen=True)
+class RanSession:
+    """One ``TaskWorkflow._invoke_session``: its result and the session it ran.
+
+    The session and its resume count are the invocation's own, never the
+    shared ``_last_invoke_session_id`` / ``_last_invoke_resume_count`` that
+    concurrent reviewers overwrite.
+    """
+
+    result: AgentResult
+    session_id: str
+    resume_count: int
 
 
 class TaskWorkflow:
@@ -16370,9 +16398,14 @@ class TaskWorkflow:
         every retry, so a retry is briefed from current state; it may return
         None only to cancel a retry.
 
-        A session whose transcript shows a required per-invocation MCP server
-        never registered is re-dispatched once; if the last session still
-        lacks it, the result comes back failed, naming the servers.
+        A session that lost a required per-invocation MCP server, caught by
+        the watchdog's startup MCP watch or by its transcript afterwards, is
+        resumed (the SAME session, so the agent keeps its work) with a
+        reconnect prompt, up to ``MCP_RECOVERY_MAX_ATTEMPTS`` sessions. When
+        the backend cannot resume, the prompt builder declines, or the last
+        session still lacks a server, the result comes back failed, naming the
+        servers. After a recovery, the agent's own pending infra_issue
+        escalations about the lost servers are dismissed.
         """
         build_prompt = self._with_queued_work_brief(build_prompt)
         prompt = await build_prompt()
@@ -16382,39 +16415,55 @@ class TaskWorkflow:
                 f'the first dispatch; a prompt builder may decline only a retry '
                 f'— check for work before invoking'
             )
-        result = await self._invoke_session(role, prompt, build_prompt, cwd, output_schema)
-        missing = await self._check_session_mcp_registration(role, result, attempt=1)
-        if not missing:
-            return result
-        retry_prompt = await build_prompt()
-        if retry_prompt is not None:
-            result = await self._invoke_session(role, retry_prompt, build_prompt, cwd, output_schema)
-            missing = await self._check_session_mcp_registration(role, result, attempt=2)
-        if not missing:
-            return result
-        return replace(result, success=False, unregistered_mcp_servers=missing)
+        first_started = datetime.now(UTC)
+        ran = await self._invoke_session(role, prompt, build_prompt, cwd, output_schema)
+        lost: set[str] = set()
+        for attempt in range(1, MCP_RECOVERY_MAX_ATTEMPTS + 1):
+            loss = await session_mcp_loss(
+                role, ran.result,
+                config_dir=self._config_dir.path if self._config_dir else None,
+                session_id=ran.session_id,
+            )
+            if loss is None:
+                break
+            lost |= loss.servers
+            retry_prompt = (
+                await build_prompt()
+                if attempt < MCP_RECOVERY_MAX_ATTEMPTS and self._resumes_killed_sessions(role)
+                else None
+            )
+            self._report_mcp_loss(role, loss, attempt=attempt, resumed=retry_prompt is not None)
+            if retry_prompt is None:
+                return replace(ran.result, success=False, unregistered_mcp_servers=loss.servers)
+            ran = await self._invoke_session(
+                role, retry_prompt, build_prompt, cwd, output_schema,
+                resume=SessionResume(
+                    session_id=loss.session_id,
+                    prompt=mcp_reconnect_resume_prompt(loss.servers),
+                    prior_resume_count=ran.resume_count,
+                ),
+            )
+        if lost:
+            self._dismiss_mcp_loss_escalations(role, frozenset(lost), since=first_started)
+        return ran.result
 
-    async def _check_session_mcp_registration(
-        self, role: AgentRole, result: AgentResult, *, attempt: int,
-    ) -> frozenset[str]:
-        """The required servers the session never registered, reported loudly when any."""
-        session_id = getattr(result, 'session_id', '') or self._last_invoke_session_id or ''
-        missing = await unregistered_session_servers(
-            role, self._config_dir.path if self._config_dir else None, session_id,
-        )
-        if not missing:
-            return missing
-        servers = sorted(missing)
+    def _report_mcp_loss(
+        self, role: AgentRole, loss: SessionMcpLoss, *, attempt: int, resumed: bool,
+    ) -> None:
+        """Log and emit one session's loss of required per-invocation MCP servers."""
+        servers = sorted(loss.servers)
         logger.error(
-            'Task %s [%s]: required MCP server(s) %s never registered in session %s '
-            '(attempt %d of 2)',
-            self.task_id, role.name, servers, session_id, attempt,
+            'Task %s [%s]: required MCP server(s) %s lost in session %s (%s, codes %s; '
+            'attempt %d of %d; %s)',
+            self.task_id, role.name, servers, loss.session_id, loss.path.value,
+            dict(loss.error_codes), attempt, MCP_RECOVERY_MAX_ATTEMPTS,
+            'resuming it' if resumed else 'not resuming',
             extra={
                 'event': 'mcp_server_unregistered',
                 'task_id': str(self.task_id),
                 'role': role.name,
                 'servers': servers,
-                'session_id': session_id,
+                'session_id': loss.session_id,
                 'attempt': attempt,
             },
         )
@@ -16427,11 +16476,61 @@ class TaskWorkflow:
                 data={
                     'role': role.name,
                     'servers': servers,
-                    'session_id': session_id,
+                    'session_id': loss.session_id,
                     'attempt': attempt,
+                    'path': loss.path.value,
+                    'error_codes': dict(loss.error_codes),
+                    'resumed': resumed,
                 },
             )
-        return missing
+
+    def _dismiss_mcp_loss_escalations(
+        self, role: AgentRole, servers: frozenset[str], *, since: datetime,
+    ) -> None:
+        """Dismiss the role's pending infra_issue L0s about *servers* a resume just recovered.
+
+        A cleanup of the agent's own L0s: a queue fault is logged, never
+        raised, so it cannot fail the run the resume recovered.
+        """
+        if self.escalation_queue is None:
+            return
+        named = ', '.join(sorted(servers))
+        try:
+            pending = self.escalation_queue.get_by_task(
+                self.task_id, status='pending', level=0, agent_role=role.name,
+            )
+        except Exception:
+            logger.warning(
+                'Task %s [%s]: could not read pending escalations to dismiss those '
+                'about recovered MCP server(s) %s',
+                self.task_id, role.name, named, exc_info=True,
+            )
+            return
+        dismissed: list[str] = []
+        for escalation in escalations_about_lost_servers(
+            pending, role_name=role.name, servers=servers, since=since,
+        ):
+            try:
+                self.escalation_queue.resolve(
+                    escalation.id,
+                    f'Auto-dismissed: MCP server(s) {named} failed to connect, and the '
+                    f'orchestrator resumed the session, which registered them',
+                    dismiss=True,
+                    resolved_by='auto-dismissed',
+                )
+            except Exception:
+                logger.warning(
+                    'Task %s [%s]: could not dismiss escalation %s about recovered '
+                    'MCP server(s) %s',
+                    self.task_id, role.name, escalation.id, named, exc_info=True,
+                )
+                continue
+            dismissed.append(escalation.id)
+        if dismissed:
+            logger.info(
+                'Task %s [%s]: dismissed %s about MCP server(s) %s after a resume recovered them',
+                self.task_id, role.name, dismissed, named,
+            )
 
     async def _invoke_session(
         self,
@@ -16440,9 +16539,16 @@ class TaskWorkflow:
         build_prompt: PromptBuilder,
         cwd: Path,
         output_schema: dict | None = None,
-    ) -> AgentResult:
+        *,
+        resume: SessionResume | None = None,
+    ) -> RanSession:
         """Run one agent session from an already-built *prompt*; *build_prompt*
-        briefs any retry ``invoke_with_cap_retry`` makes within it."""
+        briefs any retry ``invoke_with_cap_retry`` makes within it.
+
+        *resume*, when given, resumes that session with its prompt, in
+        preference to a pending crash-recovery resume; *prompt* is then the
+        fresh fallback should the CLI reject the resume.
+        """
         timeouts_cfg = self.config.timeouts
 
         # Full-name lookup is deliberate (routing alpha, task 2531) — do NOT
@@ -16591,8 +16697,18 @@ class TaskWorkflow:
         # briefed by build_prompt, handed down as rebuild_prompt.
         resume_session_id: str | None = None
         resume_prompt: str | None = None
-        pending_session_id = self._pending_resume_for(role)
-        if pending_session_id is not None:
+        pending_session_id = None if resume is not None else self._pending_resume_for(role)
+        if resume is not None:
+            # An explicit resume (MCP recovery): the transcript was just written
+            # under this config dir, so there is nothing to rehydrate.
+            session_id_val = resume_session_id = resume.session_id
+            resume_prompt = resume.prompt
+            resume_count_to_write = resume.prior_resume_count + 1
+            logger.info(
+                'Task %s [%s]: resuming session %s via --resume',
+                self.task_id, role.name, session_id_val,
+            )
+        elif pending_session_id is not None:
             session_id_val = pending_session_id
             # REHYDRATE FIRST, then corroborate — the order is load-bearing, so
             # the check below sees the restored state rather than vetoing a
@@ -16906,6 +17022,9 @@ class TaskWorkflow:
                     # extended idle bound is always >= the old per-role ceiling.
                     working_idle_secs=timeouts_cfg.working_idle_secs,
                     absolute_cap_secs=self.config.invocation_timeout,
+                    # The watchdog ends a session whose required per-invocation
+                    # MCP server failed to connect (task 14083); _invoke resumes it.
+                    required_mcp_servers=required_session_servers(role),
                     session_id=session_id_val,
                     resume_session_id=resume_session_id,
                     resume_prompt=resume_prompt,
@@ -16952,7 +17071,10 @@ class TaskWorkflow:
             # _last_invoke_session_id field: concurrent reviewers share that
             # field. Before any attempt starts it is the planned session, which
             # has no transcript yet.
-            archived_session_id = sidecar.started_session_id or session_id_val
+            ran_session_id = archived_session_id = sidecar.started_session_id or session_id_val
+            # The count InvocationSidecar.record_start gives the session that ran:
+            # the planned count for the planned session, 0 for a fresh retry's.
+            ran_resume_count = resume_count_to_write if ran_session_id == session_id_val else 0
             ta = self.config.transcript_archive
             if ta.enabled and self._config_dir is not None and archived_session_id:
                 # SYNCHRONOUS, and that is the fix. This was
@@ -17216,7 +17338,7 @@ class TaskWorkflow:
             except Exception:
                 logger.warning('Failed to save invocation cost', exc_info=True)
 
-        return result
+        return RanSession(result, ran_session_id, ran_resume_count)
 
     async def _record_routing_decision(
         self,

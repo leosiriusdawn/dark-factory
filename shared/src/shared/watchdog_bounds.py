@@ -1,12 +1,16 @@
-"""Kill-bound vocabulary for ``shared/src/shared/cli_invoke.py::run_cli_subprocess``'s liveness watchdog, and the invariant that its server-error startup extension never undercuts the startup grace.
+"""Kill vocabulary for ``shared/src/shared/cli_invoke.py::run_cli_subprocess``'s liveness watchdog, and the invariant that its server-error startup extension never undercuts the startup grace.
 
-It is also the single home of the stderr wording a watchdog kill surfaces.
+Most kills fire on a wall-clock bound; ``MCP_CONNECT_FAILED`` fires on what
+the transcript says instead. It is also the single home of the stderr wording
+a watchdog kill surfaces.
 """
 
 from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
+
+from shared.mcp_connect_status import FailedMcpServer
 
 __all__ = [
     'KillRegime',
@@ -43,14 +47,21 @@ class KillRegime(enum.StrEnum):
     ABSOLUTE_CAP = 'absolute_cap'
     ROLE_CEILING = 'role_ceiling'
     SERVER_ERROR_STARTUP_GRACE = 'server_error_startup_grace'
+    MCP_CONNECT_FAILED = 'mcp_connect_failed'
+
+    @property
+    def is_time_bound(self) -> bool:
+        """Whether a wall-clock bound fired; False only when the transcript reported a required MCP server failed."""
+        return self is not KillRegime.MCP_CONNECT_FAILED
 
 
 @dataclass(frozen=True)
 class WatchdogKill:
     """Which bound a watchdog kill fired on, its value, and when it fired.
 
-    ``bound_secs`` is None only for an unattributed ``ROLE_CEILING`` kill: a
-    ceiling-shaped timeout raised when no role ceiling was configured.
+    ``bound_secs`` is None for an unattributed ``ROLE_CEILING`` kill (a
+    ceiling-shaped timeout raised when no role ceiling was configured), and
+    always for ``MCP_CONNECT_FAILED``, which no clock bounds.
 
     ``elapsed_secs`` is measured from the watchdog's start to the KILL
     DECISION, so it reads slightly below the result's ``duration_ms``, which
@@ -60,19 +71,34 @@ class WatchdogKill:
     since the transcript last gained a turn. Every ``WORKING_IDLE`` kill
     carries it and no other kill does, since the other bounds govern
     ``elapsed_secs`` itself.
+
+    ``failed_mcp_servers`` names the required servers whose connect failure
+    ended the run. Exactly the ``MCP_CONNECT_FAILED`` kill carries them.
     """
 
     regime: KillRegime
     bound_secs: float | None
     elapsed_secs: float
     idle_secs: float | None = None
+    failed_mcp_servers: tuple[FailedMcpServer, ...] = ()
 
     def __post_init__(self) -> None:
         regime = repr(self.regime.value)
-        if self.bound_secs is None and self.regime is not KillRegime.ROLE_CEILING:
+        if not self.regime.is_time_bound:
+            if self.bound_secs is not None:
+                raise ValueError(
+                    f'WatchdogKill regime {regime} has bound_secs={self.bound_secs}; '
+                    f'no wall-clock bound fires a non-time kill, so it must be None'
+                )
+        elif self.bound_secs is None and self.regime is not KillRegime.ROLE_CEILING:
             raise ValueError(
                 f'WatchdogKill regime {regime} requires a bound_secs; '
                 f'only {KillRegime.ROLE_CEILING.value!r} may be unattributed (None)'
+            )
+        if bool(self.failed_mcp_servers) is self.regime.is_time_bound:
+            raise ValueError(
+                f'WatchdogKill regime {regime} has failed_mcp_servers={self.failed_mcp_servers!r}; '
+                f'exactly the {KillRegime.MCP_CONNECT_FAILED.value!r} regime carries them'
             )
         require_non_negative_bound(f'WatchdogKill regime {regime} bound_secs', self.bound_secs)
         if self.elapsed_secs < 0:
@@ -101,12 +127,20 @@ def render_kill_stderr(kill: WatchdogKill, *, sigkilled: bool, cli_stderr: str =
     The prefixes ``'Process terminated after'`` (SIGTERM was enough) and
     ``'Process killed after'`` (SIGKILL was needed) and the ``'timeout'`` token
     are a cross-module contract: ``orchestrator/src/orchestrator/steward.py::_is_timeout_kill``
-    matches them as its duck-typed fallback.
+    matches them as its duck-typed fallback. The ``'timeout'`` token is
+    reserved for time-bound kills, so a non-time kill (an MCP connect failure)
+    names its servers and their error codes instead.
     """
-    figures = ['bound=unset' if kill.bound_secs is None else f'bound={kill.bound_secs}s']
-    if kill.idle_secs is not None:
-        figures.append(f'idle={kill.idle_secs:.1f}s')
-    attribution = f'{kill.elapsed_secs:.1f}s: {kill.regime.value} timeout ({", ".join(figures)})'
+    if kill.regime.is_time_bound:
+        figures = ['bound=unset' if kill.bound_secs is None else f'bound={kill.bound_secs}s']
+        if kill.idle_secs is not None:
+            figures.append(f'idle={kill.idle_secs:.1f}s')
+        detail = f'timeout ({", ".join(figures)})'
+    else:
+        detail = '(' + ', '.join(
+            f'{server.name}: {server.error_code or "unknown"}' for server in kill.failed_mcp_servers
+        ) + ')'
+    attribution = f'{kill.elapsed_secs:.1f}s: {kill.regime.value} {detail}'
     if sigkilled:
         line = f'Process killed after {attribution} (SIGTERM+SIGKILL)'
     else:

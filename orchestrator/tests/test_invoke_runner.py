@@ -15,7 +15,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import patch
 
 import pytest
@@ -277,7 +277,15 @@ async def test_the_agent_result_is_the_parsers_reading_of_the_runner_result(
 
 
 SANDBOX_PREFIX = ['SANDBOX', '--']
-CLAUDE_TRANSCRIPT = dict(startup_grace_secs=7.0, working_idle_secs=60.0, absolute_cap_secs=600.0)
+class _ClaudeTranscriptBounds(TypedDict):
+    startup_grace_secs: float
+    working_idle_secs: float
+    absolute_cap_secs: float
+
+
+CLAUDE_TRANSCRIPT = _ClaudeTranscriptBounds(
+    startup_grace_secs=7.0, working_idle_secs=60.0, absolute_cap_secs=600.0,
+)
 
 
 @pytest.fixture

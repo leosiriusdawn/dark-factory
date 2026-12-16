@@ -16,7 +16,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from datetime import datetime
 
-from shared.transcript_fields import SYNTHETIC_MODEL_SENTINEL, is_non_empty_str, record_field
+from shared.transcript_fields import (
+    SYNTHETIC_MODEL_SENTINEL,
+    aware_timestamp,
+    is_non_empty_str,
+    record_field,
+)
 
 __all__ = ['count_agentic_turns', 'describe_uncountable_record']
 
@@ -77,17 +82,8 @@ def _is_model_reply(record: Mapping[str, object]) -> bool:
 
 def _message_stamp(record: Mapping[str, object]) -> tuple[str, datetime] | None:
     message_id = record_field(record, 'id', is_non_empty_str)
-    stamped_at = _aware_timestamp(record.get('timestamp'))
+    stamped_at = aware_timestamp(record.get('timestamp'))
     if message_id is None or stamped_at is None:
         return None
     return message_id, stamped_at
 
-
-def _aware_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else None
