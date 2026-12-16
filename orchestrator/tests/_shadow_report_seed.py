@@ -2,8 +2,9 @@
 
 One home for what ``test_shadow_report.py``, ``test_steward_shadow_report.py``
 and ``test_eval_shadow_cli.py`` share: the seeded cells, their result JSONs and
-production spend, and the C5 table's contracted columns with a parser for the
-rendered rows. Steward cells carry a written ``StewardCellResult``, and
+production spend, and the C5 table's contracted columns and section titles, with
+a parser that finds each rendered table through its title (``titled_rows``).
+``rendered`` renders one shape through the full report, as the CLI prints it. Steward cells carry a written ``StewardCellResult``, and
 production's steward handlings are ``invocation_end`` events. A landed-test
 record sits beside a cell's result, as the landed-test check writes it, and
 the landed-test table is read back like the C5 one. Everything is
@@ -42,6 +43,7 @@ from orchestrator.evals.landed_test_records import (
 )
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.evals.shadow_cell_readings import CellWindow
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_run_contract import CellEndReason
@@ -71,6 +73,12 @@ CONTRACTED_COLUMNS = (
     'terminal_kind', 'landed unmod/adapt/np/fail', 'iter/step', 'active min', 'waited min', 'tags',
 )
 
+# The paired table's title, spelled out as the pin like CONTRACTED_COLUMNS.
+PAIRED_TITLE = (
+    "against production (secondary): each line paired against production's landed run "
+    'on the same task'
+)
+
 # The all-settled section's title and columns, spelled out as the pin like CONTRACTED_COLUMNS.
 ALL_SETTLED_TITLE = (
     'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
@@ -81,7 +89,7 @@ ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usabl
 # The per-stratum section's title and columns, pinned like CONTRACTED_COLUMNS.
 STRATA_TITLE = "per stratum: each line's own figures over one stratum's cells (repo/kind/path)"
 STRATA_COLUMNS = (
-    'candidate', 'stratum', 'pairs', 'outcome \u0394 [95% CI]', 'pair var', '$/outcome cand',
+    'shape', 'candidate', 'stratum', 'pairs', 'outcome \u0394 [95% CI]', 'pair var', '$/outcome cand',
     '$/outcome inc', 'tags',
 )
 
@@ -324,34 +332,39 @@ def seed_architect_cell(
 
 def architect_rows(text: str) -> list[dict[str, str]]:
     """The architect section's rows, each keyed by its header's column names."""
-    lines = text.splitlines()
-    [title] = [index for index, line in enumerate(lines) if line == ARCHITECT_TITLE]
-    header = _row_cells(lines[title + 1])
-    rows = []
-    for line in lines[title + 2:]:
-        if not line.strip():
-            break
-        rows.append(dict(zip(header, _row_cells(line), strict=True)))
-    return rows
+    return section_rows(text, ARCHITECT_TITLE)
 
 
 def titled_rows(text: str, title: str) -> tuple[tuple[str, ...], list[dict[str, str]]]:
-    """The header and rows of the section under *title*, each row keyed by the header."""
+    """The header and rows of the section under *title*, each row keyed by the header.
+
+    A dash rule under the header, as ``render_fixed_table`` draws one, is skipped.
+    """
     lines = text.splitlines()
     [index] = [i for i, line in enumerate(lines) if line == title]
     header = tuple(_row_cells(lines[index + 1]))
+    body = lines[index + 2:]
+    if body and _is_dash_rule(body[0]):
+        body = body[1:]
     rows = []
-    for line in lines[index + 2:]:
+    for line in body:
         if not line.strip():
             break
         rows.append(dict(zip(header, _row_cells(line), strict=True)))
     return header, rows
 
 
+def section_rows(text: str, title: str) -> list[dict[str, str]]:
+    """The rows of the section under *title*, each keyed by its header's column names."""
+    return titled_rows(text, title)[1]
+
+
+def _is_dash_rule(line: str) -> bool:
+    return bool(line.strip()) and all(set(cell) == {'-'} for cell in _row_cells(line))
+
+
 def architect_header(text: str) -> tuple[str, ...]:
-    lines = text.splitlines()
-    [title] = [index for index, line in enumerate(lines) if line == ARCHITECT_TITLE]
-    return tuple(_row_cells(lines[title + 1]))
+    return titled_rows(text, ARCHITECT_TITLE)[0]
 
 
 def seed_two_lines(project: SeededProject) -> ShadowCell:
@@ -398,26 +411,14 @@ def _row_cells(line: str) -> list[str]:
     return re.split(r'\s{2,}', line.strip())
 
 
-def _header_index(lines: list[str]) -> int:
-    [index] = [i for i, line in enumerate(lines) if _row_cells(line)[0] == 'shape']
-    return index
-
-
 def table_header(text: str) -> tuple[str, ...]:
-    lines = text.splitlines()
-    return tuple(_row_cells(lines[_header_index(lines)]))
+    """The paired table's header, found through its section title."""
+    return titled_rows(text, PAIRED_TITLE)[0]
 
 
 def table_rows(text: str) -> list[dict[str, str]]:
-    """The rendered table's rows, each keyed by the header's column names."""
-    lines = text.splitlines()
-    start = _header_index(lines)
-    rows = []
-    for line in lines[start + 1:]:
-        if not line.strip():
-            break
-        rows.append(dict(zip(_row_cells(lines[start]), _row_cells(line), strict=True)))
-    return rows
+    """The paired table's rows, each keyed by the header's column names."""
+    return section_rows(text, PAIRED_TITLE)
 
 
 def table_row(text: str, candidate: str) -> dict[str, str]:
@@ -427,15 +428,27 @@ def table_row(text: str, candidate: str) -> dict[str, str]:
 
 def all_settled_rows(text: str) -> list[dict[str, str]]:
     """The all-settled section's rows, each keyed by its header's column names."""
-    lines = text.splitlines()
-    [title] = [index for index, line in enumerate(lines) if line == ALL_SETTLED_TITLE]
-    header = _row_cells(lines[title + 1])
-    rows = []
-    for line in lines[title + 2:]:
-        if not line.strip():
-            break
-        rows.append(dict(zip(header, _row_cells(line), strict=True)))
-    return rows
+    return section_rows(text, ALL_SETTLED_TITLE)
+
+
+async def rendered(
+    project: SeededProject,
+    *,
+    shape: ShadowShape = ShadowShape.IMPLEMENTER,
+    candidate: str | None = None,
+    n_min: int = 12,
+    control: str | None = None,
+    window: CellWindow | None = None,
+) -> str:
+    """The full report's text over *project*'s *shape* cells, as ``eval-shadow report --shape`` prints it."""
+    # Imported here so a module that only seeds never loads the report stack.
+    from orchestrator.evals.shadow_full_report import read_full_report, render_full_text
+
+    report = await read_full_report(
+        project.db_path, project_id=PROJECT_ID, shapes=(shape,), candidate=candidate,
+        control=control, n_min=n_min, window=window,
+    )
+    return render_full_text(report)
 
 
 KEPT_TIP = 'e' * 40

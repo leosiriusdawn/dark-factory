@@ -1,7 +1,9 @@
 """The C5 implementer-shape report over shadow_cells rows (evals/shadow_report.py).
 
 Driven through ``read_shadow_report`` against a real runs.db, real result JSONs
-and real production invocations, all seeded through ``_shadow_report_seed``.
+and real production invocations, all seeded through ``_shadow_report_seed``. The
+text is the full report's (``_shadow_report_seed.rendered``), read back through
+its section titles.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from _shadow_report_seed import (
     make_project,
     not_portable_landed_test,
     passing_landed_test,
+    rendered,
     seed_architect_cell,
     seed_cell,
     seed_consequence_chain,
@@ -66,7 +69,6 @@ from orchestrator.evals.shadow_report import (
     RunsDbMissingError,
     ShadowReport,
     read_shadow_report,
-    render_text,
 )
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_run_contract import CellEndReason
@@ -142,7 +144,7 @@ class TestCounts:
         line = _line(report, CANDIDATE)
         assert (line.stuck, line.cap_excluded, line.failed) == (1, 1, 0)
         assert (line.to_dict()['stuck'], line.to_dict()['cap_excluded']) == (1, 1)
-        row = table_row(render_text(report), CANDIDATE)
+        row = table_row(await rendered(project), CANDIDATE)
         assert (row['stuck'], row['cap_excluded'], row['failed']) == ('1', '1', '0')
 
     @pytest.mark.asyncio
@@ -188,7 +190,7 @@ class TestRestarts:
 
         line = _line(report, CANDIDATE)
         assert (line.failed, line.lost_to_restarts) == (1, 1)
-        row = table_row(render_text(report), CANDIDATE)
+        row = table_row(await rendered(project), CANDIDATE)
         assert (row['failed'], row['lost to restarts']) == ('1', '1')
 
     @pytest.mark.asyncio
@@ -198,7 +200,7 @@ class TestRestarts:
         report = await _report(project)
 
         assert _line(report, CANDIDATE).rerun == 2
-        assert table_row(render_text(report), CANDIDATE)['re-run'] == '2'
+        assert table_row(await rendered(project), CANDIDATE)['re-run'] == '2'
 
     @pytest.mark.asyncio
     async def test_an_unmeasured_abandoned_attempt_renders_the_line_unmeasured(self, project):
@@ -208,7 +210,7 @@ class TestRestarts:
 
         line = _line(report, CANDIDATE)
         assert (line.abandoned_cost_usd, line.abandoned_cost_credits) == (None, None)
-        assert table_row(render_text(report), CANDIDATE)['abandoned $'] == 'unmeasured'
+        assert table_row(await rendered(project), CANDIDATE)['abandoned $'] == 'unmeasured'
 
     @pytest.mark.asyncio
     async def test_a_cell_lost_at_its_first_attempt_renders_the_line_unmeasured(self, project):
@@ -223,7 +225,7 @@ class TestRestarts:
         line = _line(report, CANDIDATE)
         assert (line.rerun, line.lost_to_restarts) == (0, 1)
         assert (line.abandoned_cost_usd, line.abandoned_cost_credits) == (None, None)
-        assert table_row(render_text(report), CANDIDATE)['abandoned $'] == 'unmeasured'
+        assert table_row(await rendered(project), CANDIDATE)['abandoned $'] == 'unmeasured'
         [payload] = json.loads(json.dumps(report.to_dict()))['lines']
         assert payload['abandoned_cost_usd'] is None
 
@@ -237,7 +239,7 @@ class TestRestarts:
 
         line = _line(report, CANDIDATE)
         assert (line.rerun, line.abandoned_cost_usd) == (1, 0.5)
-        assert table_row(render_text(report), CANDIDATE)['abandoned $'] == '0.50'
+        assert table_row(await rendered(project), CANDIDATE)['abandoned $'] == '0.50'
 
     @pytest.mark.asyncio
     async def test_a_line_with_no_re_run_cell_shows_no_abandoned_spend(self, project):
@@ -248,7 +250,7 @@ class TestRestarts:
 
         line = _line(report, CANDIDATE)
         assert (line.rerun, line.lost_to_restarts, line.abandoned_cost_usd) == (0, 0, 0.0)
-        row = table_row(render_text(report), CANDIDATE)
+        row = table_row(await rendered(project), CANDIDATE)
         assert (row['re-run'], row['lost to restarts'], row['abandoned $']) == ('0', '0', '-')
 
     @pytest.mark.asyncio
@@ -258,7 +260,7 @@ class TestRestarts:
         report = await _report(project)
 
         assert _line(report, CANDIDATE).candidate_cost.usd_per_outcome == 2.0
-        assert table_row(render_text(report), CANDIDATE)['$/usable cand'] == '2.00'
+        assert table_row(await rendered(project), CANDIDATE)['$/usable cand'] == '2.00'
 
     @pytest.mark.asyncio
     async def test_the_json_line_carries_the_restart_counts_and_abandoned_spend(self, project):
@@ -274,7 +276,7 @@ class TestRestarts:
     async def test_the_header_names_the_restart_columns(self, project):
         seed_restart_line(project)
 
-        header = table_header(render_text(await _report(project)))
+        header = table_header(await rendered(project))
 
         assert {'lost to restarts', 're-run', 'abandoned $'} <= set(header)
         assert header.index('lost to restarts') == header.index('failed') + 1
@@ -326,7 +328,7 @@ class TestReviewVerdict:
         assert line.candidate_cost.usd_per_outcome == 4.0
         assert line.incumbent_cost.usd_per_outcome == 0.0
         assert line.to_dict()['unreviewed'] == 1
-        assert table_row(render_text(report), CANDIDATE)['unreviewed'] == '1'
+        assert table_row(await rendered(project), CANDIDATE)['unreviewed'] == '1'
 
     @pytest.mark.asyncio
     async def test_an_unreviewed_cell_without_a_landing_is_unreviewed_not_unpaired(self, project):
@@ -562,7 +564,7 @@ class TestRenderText:
     async def test_the_table_header_is_exactly_the_contracted_columns(self, project):
         seed_two_lines(project)
 
-        text = render_text(await _report(project, n_min=_N_MIN))
+        text = await rendered(project, n_min=_N_MIN)
 
         assert table_header(text) == CONTRACTED_COLUMNS
 
@@ -570,7 +572,7 @@ class TestRenderText:
     async def test_the_preamble_names_the_store_shape_and_n_min_basis(self, project):
         seed_two_lines(project)
 
-        text = render_text(await _report(project, n_min=_N_MIN))
+        text = await rendered(project, n_min=_N_MIN)
         preamble = text.split('\n\n')[0]
 
         for fact in (PROJECT_ID, str(project.db_path), 'implementer', f'n_min {_N_MIN}'):
@@ -582,7 +584,7 @@ class TestRenderText:
     async def test_an_underpowered_line_prints_tagged_never_hidden(self, project):
         seed_two_lines(project)
 
-        text = render_text(await _report(project, n_min=_N_MIN))
+        text = await rendered(project, n_min=_N_MIN)
 
         assert 'UNDERPOWERED' in table_row(text, OTHER_CANDIDATE)['tags']
         assert table_row(text, CANDIDATE)['tags'] == '-'
@@ -591,7 +593,7 @@ class TestRenderText:
     async def test_only_an_imputed_dollar_figure_is_tagged_imputed(self, project):
         seed_two_lines(project)
 
-        text = render_text(await _report(project, n_min=_N_MIN))
+        text = await rendered(project, n_min=_N_MIN)
 
         assert 'imputed' in table_row(text, OTHER_CANDIDATE)['$/usable cand']
         assert 'imputed' not in table_row(text, CANDIDATE)['$/usable cand']
@@ -601,7 +603,7 @@ class TestRenderText:
     async def test_a_figure_that_does_not_exist_prints_a_dash(self, project):
         seed_two_lines(project)
 
-        text = render_text(await _report(project, n_min=_N_MIN))
+        text = await rendered(project, n_min=_N_MIN)
 
         assert table_row(text, CANDIDATE)['credits/usable cand'] == '-'
         assert {row['credits/usable inc'] for row in table_rows(text)} == {'-'}
@@ -615,7 +617,7 @@ class TestRenderText:
         assert gone.result_path is not None
         gone.result_path.unlink()
 
-        text = render_text(await _report(project, n_min=_N_MIN))
+        text = await rendered(project, n_min=_N_MIN)
 
         assert 'result_missing' in table_row(text, CANDIDATE)['tags']
         [detail] = [line for line in text.splitlines() if line.startswith('result_missing:')]
@@ -625,7 +627,7 @@ class TestRenderText:
 
     @pytest.mark.asyncio
     async def test_a_report_with_no_lines_says_so(self, project):
-        text = render_text(await _report(project))
+        text = await rendered(project)
 
         assert 'no shadow cells match' in text
         assert 'INCOMPLETE' not in text
@@ -695,7 +697,7 @@ class TestToDict:
         from_text = [
             (row['candidate'], row['incumbent'], int(row['pairs']),
              [] if row['tags'] == '-' else row['tags'].split(','))
-            for row in table_rows(render_text(report))
+            for row in table_rows(await rendered(project, n_min=_N_MIN))
         ]
         assert from_json == from_text
 
@@ -791,7 +793,7 @@ class TestArchitectConsequence:
         line = _line(report, CANDIDATE)
         assert line.leg_one_ended == ((capped, 1), (expired, 1), (failed, 2))
         assert (line.cap_excluded, line.expired, line.failed) == (0, 0, 0)
-        assert table_row(render_text(report), CANDIDATE)['terminal_kind'] == (
+        assert table_row(await rendered(project, shape=ShadowShape.ARCHITECT_CONSEQUENCE), CANDIDATE)['terminal_kind'] == (
             'leg1_cap_excluded:1,leg1_expired:1,leg1_failed:2'
         )
         [payload] = json.loads(json.dumps(report.to_dict()))['lines']
@@ -810,7 +812,7 @@ class TestArchitectConsequence:
         line = _line(report, CANDIDATE)
         assert line.leg_one_ended == (('cap_excluded', 1), ('stuck', 1))
         assert (line.cap_excluded, line.stuck) == (0, 0)
-        assert table_row(render_text(report), CANDIDATE)['terminal_kind'] == (
+        assert table_row(await rendered(project, shape=ShadowShape.ARCHITECT_CONSEQUENCE), CANDIDATE)['terminal_kind'] == (
             'leg1_cap_excluded:1,leg1_stuck:1'
         )
         [payload] = json.loads(json.dumps(report.to_dict()))['lines']
@@ -850,7 +852,7 @@ class TestArchitectConsequence:
     async def test_the_text_and_json_forms_carry_the_consequence_line(self, seeded):
         report = await _consequence_report(seeded)
 
-        row = table_row(render_text(report), CANDIDATE)
+        row = table_row(await rendered(seeded, shape=ShadowShape.ARCHITECT_CONSEQUENCE), CANDIDATE)
         payload = json.loads(json.dumps(report.to_dict()))
 
         assert row['shape'] == 'architect-consequence'
@@ -951,7 +953,7 @@ class TestLandedTests:
     async def test_the_table_prints_the_unmod_adapt_np_fail_shares_or_a_dash(self, project):
         _seed_landed_line(project)
 
-        text = render_text(await _report(project, n_min=_N_MIN))
+        text = await rendered(project, n_min=_N_MIN)
 
         assert table_row(text, CANDIDATE)[_LANDED_COLUMN] == '50.0%/50.0%/25.0%/25.0%'
         assert table_row(text, OTHER_CANDIDATE)[_LANDED_COLUMN] == '-'
@@ -964,7 +966,7 @@ class TestLandedTests:
         landed_tests_path(broken.result_path).write_text('{"tests": []}', encoding='utf-8')
 
         report = await _report(project, n_min=_N_MIN)
-        text = render_text(report)
+        text = await rendered(project, n_min=_N_MIN)
 
         line = _line(report, CANDIDATE)
         assert line.landed_tests is None
@@ -1040,7 +1042,7 @@ class TestAllSettled:
         seed_scored_cell(project, metrics=UNREVIEWED_METRICS, candidate=OTHER_CANDIDATE)
         report = await _report(project)
 
-        text = render_text(report)
+        text = await rendered(project)
 
         assert table_header(text) == CONTRACTED_COLUMNS
         lines = text.splitlines()
@@ -1114,10 +1116,10 @@ def _judged_store(project: SeededProject) -> list[PairJudgement]:
 @pytest.mark.asyncio
 async def test_the_implementer_report_prints_each_candidates_judge_tallies_and_agreement(project):
     seeded = _seed_judgeable(project)
-    before = render_text(await _report(project))
+    before = await rendered(project)
     _judge(seeded)
 
-    text = render_text(await _report(project))
+    text = await rendered(project)
 
     assert JUDGING_TITLE in text
     rows = judging_rows(text)
@@ -1148,7 +1150,7 @@ async def test_a_store_without_judgements_renders_no_judging_section(project):
 
     assert report.judging is None
     assert report.to_dict()['judging'] is None
-    assert JUDGING_TITLE not in render_text(report)
+    assert JUDGING_TITLE not in await rendered(project)
 
 
 @pytest.mark.asyncio
@@ -1160,7 +1162,7 @@ async def test_an_unreadable_judgement_is_listed_and_leaves_the_c5_lines_alone(p
     judgements_path(broken.result_path).write_text('{not json')
 
     report = await _report(project)
-    text = render_text(report)
+    text = await rendered(project)
 
     judging = text[text.index(JUDGING_TITLE):]
     assert broken.cell_id in judging and str(judgements_path(broken.result_path)) in judging
@@ -1181,7 +1183,7 @@ class TestPairVariance:
         assert line.primary.variance == statistics.variance([0.0, 0.0, 0.0, -1.0])
         [payload] = report.to_dict()['lines']
         assert payload['primary_outcome']['variance'] == line.primary.variance
-        assert table_row(render_text(report), CANDIDATE)['pair var'] == '0.250'
+        assert table_row(await rendered(project), CANDIDATE)['pair var'] == '0.250'
 
     @pytest.mark.asyncio
     async def test_below_two_pairs_the_variance_prints_a_dash(self, project):
@@ -1190,7 +1192,7 @@ class TestPairVariance:
         report = await _report(project)
 
         assert _line(report, CANDIDATE).primary.variance is None
-        assert table_row(render_text(report), CANDIDATE)['pair var'] == '-'
+        assert table_row(await rendered(project), CANDIDATE)['pair var'] == '-'
 
 
 class TestIterationsPerStep:
@@ -1207,7 +1209,7 @@ class TestIterationsPerStep:
         assert (figure.cells, figure.ratio, figure.max) == (2, 7 / 5, 2.0)
         [payload] = report.to_dict()['lines']
         assert payload['iterations_per_step'] == {'cells': 2, 'ratio': 7 / 5, 'max': 2.0}
-        cell = table_row(render_text(report), CANDIDATE)['iter/step']
+        cell = table_row(await rendered(project), CANDIDATE)['iter/step']
         assert '1.40' in cell and '2.00' in cell
 
     @pytest.mark.asyncio
@@ -1218,7 +1220,7 @@ class TestIterationsPerStep:
 
         assert _line(report, CANDIDATE).iterations_per_step is None
         assert report.to_dict()['lines'][0]['iterations_per_step'] is None
-        assert table_row(render_text(report), CANDIDATE)['iter/step'] == '-'
+        assert table_row(await rendered(project), CANDIDATE)['iter/step'] == '-'
 
     @pytest.mark.asyncio
     async def test_each_harness_variant_is_its_own_line_without_parsing_its_name(self, project):
@@ -1250,7 +1252,7 @@ class TestCellTime:
         [payload] = report.to_dict()['lines']
         assert payload['active_secs'] == {'mean': 900.0, 'cells': 2}
         assert payload['waited_secs'] == {'mean': 60.0, 'cells': 1}
-        row = table_row(render_text(report), CANDIDATE)
+        row = table_row(await rendered(project), CANDIDATE)
         assert row['active min'].startswith('15.0')
         assert row['waited min'].startswith('1.0')
 
@@ -1262,14 +1264,14 @@ class TestCellTime:
         line = _line(report, CANDIDATE)
 
         assert (line.active_time.mean, line.active_time.cells) == (None, 0)
-        row = table_row(render_text(report), CANDIDATE)
+        row = table_row(await rendered(project), CANDIDATE)
         assert (row['active min'], row['waited min']) == ('-', '-')
 
     @pytest.mark.asyncio
     async def test_time_columns_come_after_the_cost_columns(self, project):
         seed_scored_cell(project)
 
-        header = table_header(render_text(await _report(project)))
+        header = table_header(await rendered(project))
 
         assert header.index('active min') > header.index('credits/usable inc')
         assert header.index('waited min') > header.index('active min')
@@ -1378,7 +1380,7 @@ class TestArchitect:
         line = _architect_line(report, CANDIDATE)
 
         assert (line.rerun, line.abandoned_cost_usd) == (1, None)
-        assert architect_rows(render_text(report))[0]['abandoned $'] == 'unmeasured'
+        assert architect_rows(await rendered(project, shape=ShadowShape.ARCHITECT))[0]['abandoned $'] == 'unmeasured'
 
     @pytest.mark.asyncio
     async def test_a_measured_abandoned_spend_is_summed_and_nothing_abandoned_prints_a_dash(
@@ -1392,7 +1394,7 @@ class TestArchitect:
         )
 
         report = await _architect_report(project)
-        rows = {row['candidate']: row for row in architect_rows(render_text(report))}
+        rows = {row['candidate']: row for row in architect_rows(await rendered(project, shape=ShadowShape.ARCHITECT))}
 
         assert _architect_line(report, CANDIDATE).abandoned_cost_usd == 1.5
         assert rows[CANDIDATE]['abandoned $'] == '1.50'
@@ -1439,7 +1441,7 @@ class TestArchitect:
         [payload] = report.to_dict()['architect_lines']
         assert payload['plan_quality']['n'] == 2
         assert payload['plan_quality']['mean'] == pytest.approx(0.7)
-        assert architect_rows(render_text(report))[0]['plan_quality (n)'] == '0.70 (2)'
+        assert architect_rows(await rendered(project, shape=ShadowShape.ARCHITECT))[0]['plan_quality (n)'] == '0.70 (2)'
 
     @pytest.mark.asyncio
     async def test_the_candidate_is_costed_per_planned_outcome_and_production_not_at_all(
@@ -1463,7 +1465,7 @@ class TestArchitect:
         assert imputed.candidate_cost.credits_per_outcome == 4.0
         assert not hasattr(metered, 'incumbent_cost')
         assert all('incumbent_cost' not in line for line in report.to_dict()['architect_lines'])
-        rows = {row['candidate']: row for row in architect_rows(render_text(report))}
+        rows = {row['candidate']: row for row in architect_rows(await rendered(project, shape=ShadowShape.ARCHITECT))}
         assert rows[CANDIDATE]['$/planned cand'] == '3.00'
         assert rows[OTHER_CANDIDATE]['$/planned cand'] == '0.50 [imputed]'
         assert rows[OTHER_CANDIDATE]['credits/planned cand'] == '4.00'
@@ -1500,7 +1502,7 @@ class TestArchitect:
         seed_architect_cell(project, terminal_kind='planned', plan_steps=3)
         seed_architect_cell(project, terminal_kind='declined')
 
-        text = render_text(await _architect_report(project))
+        text = await rendered(project, shape=ShadowShape.ARCHITECT)
 
         assert ARCHITECT_TITLE in text.splitlines()
         assert architect_header(text) == ARCHITECT_COLUMNS
@@ -1518,7 +1520,7 @@ class TestArchitect:
 
         assert report.complete is False
         assert LineTag.RESULT_MISSING in _architect_line(report, CANDIDATE).tags
-        assert gone.cell_id in render_text(report)
+        assert gone.cell_id in await rendered(project, shape=ShadowShape.ARCHITECT)
 
 
 _DF = ('df', 'feature', 'full')
@@ -1603,7 +1605,7 @@ class TestStrata:
     async def test_the_text_renders_a_titled_per_stratum_section(self, project):
         await _seed_two_strata(project)
 
-        text = render_text(await _report(project, n_min=3))
+        text = await rendered(project, n_min=3)
         header, rows = titled_rows(text, STRATA_TITLE)
 
         assert header == STRATA_COLUMNS
