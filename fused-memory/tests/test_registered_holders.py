@@ -132,7 +132,9 @@ def test_the_general_refusal_names_the_marker() -> None:
 
 
 def test_no_marker_is_registered_by_default() -> None:
-    assert FusedMemoryConfig().holders.markers == []
+    # The model default; FusedMemoryConfig() would read the deployed config.yaml, which registers one.
+    assert HoldersConfig().markers == []
+    assert HoldersConfig().path_holds == {}
 
 
 def test_a_registered_marker_is_kept() -> None:
@@ -174,8 +176,7 @@ async def _depend_on(stack: Stack, task_id: str, holder: str) -> None:
 
 async def _arrange_registered(stack: Stack, *, register: bool = True) -> tuple[str, list[str]]:
     """A registered holder and its two live dependents; a third dependent is cancelled."""
-    if register:
-        stack.config.holders = HoldersConfig(markers=[_OLD_CORE])
+    stack.config.holders = HoldersConfig(markers=[_OLD_CORE] if register else [])
     holder = await _seed_holder(stack)
     held = [await stack.seed('Rework the engine', {}), await stack.seed('Port the evaluator', {})]
     dropped = await stack.seed('Retire the shim', {})

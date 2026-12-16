@@ -32,6 +32,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+#### Holder tasks as a class, and a project can hold filings by path (task 11766)
+
+A holder is now any task whose metadata carries a registered marker, not only
+the follow-up holder. Before, a second holder built the same way (reify task
+10510, marker `old_core_holder`) had no protection: one `set_task_status` to
+`done` or `cancelled` released everything behind it. See
+`docs/task-authoring.md` §3.4.
+
+- New fused-memory config section `holders`, restart-only
+  (`fused_memory/config/holders.py::HoldersConfig`). `holders.markers` lists
+  the metadata keys, besides the built-in `followup_holder`, that make a task a
+  holder. The deployed `fused-memory/config/config.yaml` registers
+  `old_core_holder`.
+- Every registered holder gets the follow-up holder's refusals: `done`,
+  `cancelled` and `deferred` need `release_holder=True`, and `update_task` may
+  not strip the marker or `deferred_watch` nor set `trigger_met`. Any holder
+  other than the follow-up holder answers the new `holder_protected`
+  (`HolderProtectedError`, naming its `marker`) and journals the new event
+  type `holder_protected {holder_id, marker, attempted_status, protection,
+  held_count}`. Its release only lets the status through, with no promotion.
+  The follow-up holder's `followup_holder_protected` is unchanged.
+- A machine actor's `update_task` dependencies replacement that drops an edge
+  onto an active registered holder is now refused on the edge alone, with no
+  `followup_hold` record needed (`followup_hold.py::edge_strip_refusal`). Any
+  holder other than the follow-up holder answers the new
+  `holder_edge_strip_refused`, with `error_type`
+  `HolderEdgeStripRefusedError` and its `marker`; the follow-up holder keeps
+  `followup_holder_edge_strip_refused`.
+- New config `holders.path_holds.<project_id>` = `{holder, paths_file,
+  release_key}` (`config/holders.py::PathHoldConfig`). A filing on either
+  creation path whose `metadata.files` names a path listed in the project's
+  tracked TOML `paths_file` (`files` array; a trailing slash names a
+  directory) is created depending on `holder`, unless its metadata carries a
+  truthy `release_key`. The rule is independent of the follow-up hold rule:
+  every priority, `prd_path` and planning-mode births are held. It writes no
+  record. A list that cannot be read, or a holder that is missing or carries
+  no registered marker, fails any filing that names files with the new
+  `path_hold_unavailable` (`PathHoldUnavailableError`) and creates no task
+  (`fused_memory/middleware/path_hold.py`). No project enables a path hold
+  yet.
+
 #### A merge phase stranded before enqueue is recovered (task 4589)
 
 A live workflow could sit in the merge phase before it enqueued a merge
