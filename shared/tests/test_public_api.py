@@ -18,6 +18,7 @@ class TestTopLevelImports:
             AgentResult,
             AgentVerdict,
             AllAccountsCappedException,
+            CliSubtype,
             CostStore,
             IllegalTransitionError,
             ProbeSpawnError,
@@ -44,6 +45,8 @@ class TestTopLevelImports:
         )
 
         assert AgentResult is not None
+        # S20 β: the subtype vocabulary is public from the top level.
+        assert CliSubtype.ERROR_MAX_BUDGET_USD == 'error_max_budget_usd'
         assert invoke_claude_agent is not None
         assert invoke_with_cap_retry is not None
         assert is_zero_output_timeout is not None
@@ -93,19 +96,15 @@ class TestModuleLevelAll:
 
         assert hasattr(cli_invoke, '__all__'), 'cli_invoke must define __all__'
         assert set(cli_invoke.__all__) == {
+            # The transitional alias of CliSubtype.ERROR_MAX_BUDGET_USD; ο3
+            # (task 9898) deletes it.
             'BUDGET_EXHAUSTED_SUBTYPE',
             'CAP_HIT_RESUME_PROMPT',
             'CRASH_RECOVERY_RESUME_PROMPT',
             'PROGRESS_TIMEOUT_RESUME_PROMPT',
-            'AgentFailureClass',
-            'AgentFailureKind',
-            'AgentResult',
             'PromptBuilder',
             'AllAccountsCappedException',
             'TranscriptEvidence',
-            'build_failure_message',
-            'classify_agent_failure',
-            'classify_cap_kill',
             'claude_binary_spec',
             'count_transcript_turns',
             'detect_ended_awaiting_background',
@@ -114,10 +113,6 @@ class TestModuleLevelAll:
             'ended_awaiting_background_for_session',
             'invoke_claude_agent',
             'invoke_with_cap_retry',
-            'is_cli_invocation_rejected',
-            'is_server_error_status',
-            'is_timed_out_with_progress',
-            'is_zero_output_timeout',
             'note_unreadable_transcript',
             'read_transcript_records',
             'require_non_blank_prompt',
@@ -127,6 +122,29 @@ class TestModuleLevelAll:
             'transcript_evidence_for_session',
             'transcript_exists',
             'transcript_model_id_for_session',
+        }
+
+    def test_cli_result_all(self):
+        from shared import cli_result
+
+        assert set(cli_result.__all__) == {
+            'AgentResult',
+            'CliSubtype',
+            'classify_cap_kill',
+            'is_cli_invocation_rejected',
+            'is_server_error_status',
+            'is_timed_out_with_progress',
+            'is_zero_output_timeout',
+        }
+
+    def test_agent_failure_all(self):
+        from shared import agent_failure
+
+        assert set(agent_failure.__all__) == {
+            'AgentFailureClass',
+            'AgentFailureKind',
+            'build_failure_message',
+            'classify_agent_failure',
         }
 
     def test_usage_gate_all(self):
@@ -210,9 +228,11 @@ class TestInitAllCompleteness:
     def test_init_all_covers_all_module_symbols(self):
         import shared
         from shared import (
+            agent_failure,
             agent_result,
             async_sqlite_base,
             cli_invoke,
+            cli_result,
             config_models,
             cost_store,
             locking,
@@ -224,7 +244,9 @@ class TestInitAllCompleteness:
 
         union = (
             set(agent_result.__all__)
+            | set(agent_failure.__all__)
             | set(cli_invoke.__all__)
+            | set(cli_result.__all__)
             | set(usage_gate.__all__)
             | set(config_models.__all__)
             | set(cost_store.__all__)
@@ -243,9 +265,11 @@ class TestInitAllCompleteness:
     def test_no_private_symbols_in_any_all(self):
         import shared
         from shared import (
+            agent_failure,
             agent_result,
             async_sqlite_base,
             cli_invoke,
+            cli_result,
             config_models,
             cost_store,
             locking,
@@ -258,7 +282,9 @@ class TestInitAllCompleteness:
         for module, name in [
             (shared, 'shared'),
             (agent_result, 'agent_result'),
+            (agent_failure, 'agent_failure'),
             (cli_invoke, 'cli_invoke'),
+            (cli_result, 'cli_result'),
             (usage_gate, 'usage_gate'),
             (config_models, 'config_models'),
             (cost_store, 'cost_store'),

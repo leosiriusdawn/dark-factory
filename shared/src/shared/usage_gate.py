@@ -52,12 +52,8 @@ from shared.account_reserve import (
     wait_ended_details,
     wait_started_details,
 )
-from shared.cli_invoke import (
-    BUDGET_EXHAUSTED_SUBTYPE,
-    AgentResult,
-    claude_binary_spec,
-    parse_claude_cli_output,
-)
+from shared.cli_invoke import claude_binary_spec
+from shared.cli_result import AgentResult, CliSubtype, parse_claude_cli_output
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
@@ -253,7 +249,7 @@ def _probe_hit_local_budget_cap(result: AgentResult) -> bool:
     tokens — the account is NOT capped. Distinct from account-level cap hits
     (which surface as text prefixes in stderr, not JSON subtypes).
     """
-    return result.subtype == BUDGET_EXHAUSTED_SUBTYPE and result.api_error_status is None
+    return result.subtype == CliSubtype.ERROR_MAX_BUDGET_USD and result.api_error_status is None
 
 
 def _probe_succeeded(returncode: int, result: AgentResult) -> bool:
@@ -268,7 +264,7 @@ def _probe_succeeded(returncode: int, result: AgentResult) -> bool:
     """
     return (
         returncode == 0
-        and result.subtype == 'success'
+        and result.subtype == CliSubtype.SUCCESS
         and result.success
         and not result.schema_salvaged
         and result.api_error_status is None
@@ -3201,7 +3197,7 @@ class UsageGate:
         Returns ``True`` only when the CLI result proves the API served the
         request — a success result, or the local budget cap after real spend —
         and ``False`` otherwise.  The result is parsed once, by
-        ``shared.cli_invoke.parse_claude_cli_output``, and that one parse feeds
+        ``shared.cli_result.parse_claude_cli_output``, and that one parse feeds
         both the cap classification and the served check in
         ``_probe_verdict``.  Uses haiku to minimise cost (~$0.001 per probe).
 

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from shared import cli_invoke as cli_invoke_module
+from shared import cli_result as cli_result_module
 from shared import invocation_outcome as invocation_outcome_module
 from shared import usage_gate as usage_gate_module
 from shared.cli_invoke import AgentResult
@@ -495,6 +496,33 @@ class TestSingleSourceOwnership:
     ])
     def test_invocation_outcome_still_defines_the_table(self, name):
         assert hasattr(invocation_outcome_module, name)
+
+    _MARKER_TABLES = ('CLI_INPUT_REQUIRED_MARKERS', 'RESUME_REJECTED_MARKERS')
+
+    @pytest.mark.parametrize('name', _MARKER_TABLES)
+    def test_cli_result_defines_the_marker_table(self, name):
+        """The two pre-turn rejection tables live in the result leaf (S20 β)."""
+        assert isinstance(getattr(cli_result_module, name), list)
+
+    @pytest.mark.parametrize('name', _MARKER_TABLES)
+    @pytest.mark.parametrize('module', [invocation_outcome_module, cli_invoke_module])
+    def test_other_modules_bind_only_cli_results_table(self, module, name):
+        """A module either does not bind the table or binds cli_result's object.
+
+        Identity, not equality: an equal copy is exactly the drift the
+        single-source collapse removed.
+        """
+        sentinel = object()
+        bound = getattr(module, name, sentinel)
+        assert bound is sentinel or bound is getattr(cli_result_module, name), (
+            f'{module.__name__}.{name} is a copy, not shared.cli_result.{name}'
+        )
+
+    @pytest.mark.parametrize('name', _MARKER_TABLES)
+    def test_marker_table_is_spliced_into_non_cap_markers(self, name):
+        non_cap = invocation_outcome_module.NON_CAP_CLI_ERROR_MARKERS
+        for marker in getattr(cli_result_module, name):
+            assert marker in non_cap
 
 
 class TestClassifyInvocationAuthFailedPrecedence:

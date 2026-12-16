@@ -25,22 +25,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
-from typing import TYPE_CHECKING
 
-# Real (non-TYPE_CHECKING) imports: BOTH predicates are CALLED by tiers below,
-# not just referenced as type annotations, and both stay single-sourced in
-# cli_invoke.py so this module's tiers cannot drift from the definitions their
-# other consumers use — is_zero_output_timeout keeps the
-# transcript-authoritative + legacy-fallback wedge definition, and
-# is_server_error_status keeps the 5xx band (task 3314 / INV-5: the ServerError
-# tier, classify_agent_failure's 5xx rule and the orchestrator consumers all
-# call the same function). Safe: shared.cli_invoke does not import
-# shared.invocation_outcome at module top (only lazily inside functions), so
-# this introduces no import cycle.
-from shared.cli_invoke import is_server_error_status, is_zero_output_timeout
-
-if TYPE_CHECKING:
-    from shared.cli_invoke import AgentResult
+from shared.cli_result import (
+    CLI_INPUT_REQUIRED_MARKERS,
+    RESUME_REJECTED_MARKERS,
+    AgentResult,
+    is_server_error_status,
+    is_zero_output_timeout,
+)
 
 __all__ = [
     'InvocationOutcome',
@@ -427,50 +419,6 @@ def _parse_resets_at(text: str, *, now: datetime | None = None) -> datetime | No
     return None
 
 
-# The CLI rejected the invocation because no prompt ever reached it
-# (esc-3118-1, 2026-07-28 ~16:31Z).  The claude backend is 100%
-# stdin-dependent — ``build_claude_argv`` emits no positional prompt and no
-# ``-`` stdin marker — so when the prompt never lands on the child's stdin the
-# CLI exits on ARGUMENT VALIDATION, *before contacting the API*.  A cap message
-# therefore can never coexist with this text.  Matched case-insensitively.
-# Shared with
-# ``shared.cli_invoke.is_cli_invocation_rejected``, which imports this table
-# lazily (this module imports cli_invoke at module top, so the reverse must
-# stay function-local).
-#
-# Defined ABOVE NON_CAP_CLI_ERROR_MARKERS because it is spliced into it.
-CLI_INPUT_REQUIRED_MARKERS = [
-    'input must be provided either through stdin or as a prompt argument',
-]
-
-# An unresolvable `--resume` (task 3578). Like the --session-id collision
-# below, the CLI resolves the session id against the on-disk transcript store
-# and exits BEFORE contacting the API, so a usage cap can never be the cause.
-# Without this positive non-cap attribution the zero-cost/instant heuristic in
-# invoke_with_cap_retry reports a SYNTHETIC cap hit and churns a HEALTHY
-# account through compounding cooldowns for a local error the API never saw.
-# Shared with ``shared.cli_invoke.is_resume_rejected`` (task 5579), the gate on
-# invoke_with_cap_retry's fresh retry of a resume, so the string that rules out
-# a cap and the string that licenses discarding the session are one definition.
-#
-# A genuine rejection exits in about 1s, inside the net's 5000 ms window, so
-# this marker both prevents a synthetic cap and licenses the fresh retry
-# (task 5579). Third instance of this class, after reify-3604 (--session-id
-# collision) and the 2026-07-29 ServerError escape.
-#
-# Text and its STDERR placement MEASURED against Claude Code CLI 2.1.236 on
-# 2026-08-19, not guessed: the CLI prints
-# `No conversation found with session ID: <uuid>` on stderr and exits 1.
-# classify scans `combined = f'{stderr}\n{output}'`, so stderr is seen.
-# Re-measured on CLI 2.1.314 on 2026-10-31: identical text, stderr, exit 1,
-# empty stdout
-# (shared/src/shared/testing_resume_rejection.py::measured_resume_rejection).
-#
-# Defined ABOVE NON_CAP_CLI_ERROR_MARKERS because it is spliced into it.
-RESUME_REJECTED_MARKERS = [
-    'no conversation found with session id',
-]
-
 # Concrete CLI/usage errors that exit instantly with no output but are NOT
 # usage caps. Matched case-insensitively against stderr/output so the
 # zero-cost cap heuristic doesn't misfire (and loop forever) on a local CLI
@@ -479,9 +427,10 @@ RESUME_REJECTED_MARKERS = [
 # shared/tests/test_invocation_outcome.py::TestSingleSourceOwnership asserts
 # they stay gone).
 #
-# CLI_INPUT_REQUIRED_MARKERS is spliced in (task 3143 / esc-3118-1) rather
-# than listed inline so the "prompt never reached stdin" strings have exactly
-# ONE definition, shared with cli_invoke's subtype minting and predicate.
+# CLI_INPUT_REQUIRED_MARKERS and RESUME_REJECTED_MARKERS are spliced in
+# (tasks 3143 / esc-3118-1 and 3578) rather than listed inline so each has
+# exactly ONE definition, in shared.cli_result, shared with its subtype
+# minting and its pre-turn rejection predicates.
 # They belong here for the same reason as every other entry: the CLI exits on
 # argument validation BEFORE contacting the API, so a usage cap cannot be the
 # cause — and without a positive non-cap attribution, invoke_with_cap_retry's
@@ -745,7 +694,7 @@ def classify_invocation(
         return ServerError(status=result.api_error_status)
 
     # ZeroOutputWedge — a full-timeout invocation that produced no transcript
-    # progress. Delegates to is_zero_output_timeout (cli_invoke.py:357) so the
+    # progress. Delegates to shared/src/shared/cli_result.py::is_zero_output_timeout so the
     # transcript-authoritative (transcript_turns == 0) + legacy fallback
     # (transcript_turns is None and turns == 0 and cost_usd == 0.0) wedge
     # definition stays single-sourced. Placed below cap detection so a cap
