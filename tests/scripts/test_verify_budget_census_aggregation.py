@@ -336,7 +336,8 @@ class TestByRunner:
         local, laptop = rows
         assert (local['durations']['n'], local['durations']['max']) == (1, 1000.0)
         assert (laptop['durations']['n'], laptop['durations']['max']) == (2, 2500.0)
-        assert (laptop['timed_out'], laptop['failed']) == (0, 0)
+        assert (local['timed_out'], local['failed']) == (0, 0)
+        assert (laptop['timed_out'], laptop['failed']) == (None, None)
         assert sum(row['durations']['n'] for row in rows) == summarise_legs(legs)['durations']['n']
 
     def test_build_report_carries_the_rows(self, tmp_path):
@@ -368,5 +369,30 @@ class TestByRunner:
 
         assert code == 0
         section = out.split('BY RUNNER', 1)[1].split('\n\n', 1)[0].splitlines()
-        rows = [line.split()[0] for line in section[1:] if 'n=' in line]
-        assert rows == ['local', 'laptop']
+        rows = {line.split()[0]: line for line in section[1:] if 'n=' in line}
+        assert list(rows) == ['local', 'laptop']
+        assert 'timed_out=0   failed=0' in rows['local']
+        assert 'timed_out=-   failed=-' in rows['laptop']
+        assert any('not measured' in line for line in section)
+
+    def test_the_text_report_notes_unmeasured_failures_only_beside_a_remote_row(self, tmp_path, capsys):
+        from verify_budget_census_fixture import (
+            STAMP_US,
+            run_main,
+            summary_payload,
+            write_archived_summary,
+            write_module_yaml,
+        )
+
+        write_module_yaml(tmp_path)
+        write_archived_summary(
+            tmp_path, '8001', f'attempt-1.orchestrator.summary-{STAMP_US}.json',
+            summary_payload(command_entry(duration_secs=1000.0), role='task', rc=0, category='passed'),
+        )
+
+        code, out, _err = run_main(capsys, '--root', str(tmp_path))
+
+        assert code == 0
+        section = out.split('BY RUNNER', 1)[1].split('\n\n', 1)[0].splitlines()
+        assert [line.split()[0] for line in section[1:] if 'n=' in line] == ['local']
+        assert not any('not measured' in line for line in section)

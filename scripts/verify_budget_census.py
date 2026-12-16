@@ -920,12 +920,23 @@ def by_runner(legs: Iterable[Leg]) -> list[dict[str, Any]]:
     comes first, then the remote runners by name. A list, not a dict keyed by a
     ``'local'`` string, so a runner named ``local`` cannot collide with this
     host's runs.
+
+    A remote runner's red runs are not archived per leg (only a green remote
+    task verify archives its records, task 14087), so a remote row's
+    ``timed_out`` and ``failed`` are ``None``: not measured, never a zero.
     """
     groups: dict[str | None, list[Leg]] = {}
     for leg in legs:
         groups.setdefault(leg.where.runner, []).append(leg)
     ordered = sorted(groups, key=lambda runner: (runner is not None, runner or ''))
-    return [{'runner': runner, **summarise_legs(groups[runner])} for runner in ordered]
+    return [_runner_row(runner, groups[runner]) for runner in ordered]
+
+
+def _runner_row(runner: str | None, legs: Sequence[Leg]) -> dict[str, Any]:
+    row = {'runner': runner, **summarise_legs(legs)}
+    if runner is not None:
+        row.update(timed_out=None, failed=None)
+    return row
 
 
 def by_day(legs: Iterable[Leg]) -> dict[str, dict[str, Any]]:
@@ -1351,9 +1362,13 @@ def _format_cost(cost: dict[str, Any]) -> list[str]:
 
 
 def _format_row(name: str, row: dict[str, Any]) -> str:
+    """Render one row, printing ``-`` for a count that was not measured rather than 0."""
+    def count(key: str) -> str:
+        return '-' if row[key] is None else str(row[key])
+
     return (
         f"  {name:<14} {_format_series(row['durations'])}"
-        f"  timed_out={row['timed_out']:<3} failed={row['failed']}"
+        f"  timed_out={count('timed_out'):<3} failed={count('failed')}"
     )
 
 
@@ -1416,10 +1431,11 @@ def format_report(report: dict[str, Any]) -> str:
 
     lines += ['', 'BY RUNNER (local = this host; any other name is a remote runner)']
     lines += [_format_row(row['runner'] or 'local', row) for row in report['by_runner']]
-    lines.append(
-        "  NOTE: a remote runner's red runs are not archived per leg, so its "
-        'timed_out/failed counts are not measured.',
-    )
+    if any(row['runner'] is not None for row in report['by_runner']):
+        lines.append(
+            "  NOTE: a remote runner's red runs are not archived per leg, so its "
+            'timed_out/failed counts are not measured (-).',
+        )
 
     lines += [
         '',
