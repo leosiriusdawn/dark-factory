@@ -1823,3 +1823,99 @@ dry run consults no escalation store.
   slot is keyed on the budget, which is unchanged; the task 13082 addendum
   records that slot already holding
   `esc-timeout-headroom:leg_budget:orchestrator:7200-1`.
+
+## Task 14178 addendum (2026-12-16): the git-history census sweep made cheaper
+
+### The filing
+
+The task 14174 addendum re-anchored `whole_tree_scan` at 2520 on a 307.709 s
+laptop row of `test_the_sweep_reaches_every_gate_package`, which pays for
+`tests/scripts/git_history_census.py::sweep` over every gate test root. That
+left the orchestrator leg's ceiling floor equal to its D17-capped 7200: zero
+slack. This task cuts the sweep's CPU work instead, with every verdict
+unchanged.
+
+### Baseline, cuts and shares
+
+Unmarked figures in this addendum are CPU seconds (`getrusage` utime+stime).
+The architect's profile of base 0cfdfd91e8 (load 173-216): the sweep
+cost 40.41 with the cyclic GC on and 35.11 with it off. Parsing the 1838
+admitted files cost 24.37 with GC on and 15.91 off, and their walk about 7-8.
+The phase-2 prefilter cost 4.07, because it normalised NFKC once per stem per
+non-ASCII file. Phase 2 re-parses only 27 files.
+
+1. Tighter phase-1 prefilter. Contiguous `git` admits only when no ASCII
+   letter, digit or underscore follows it, and a line continuation admits only
+   when it splits git's letters (proof: the prefilter's docstring). Admitted
+   files: 1838 (71.34 MB) -> 1274 (51.05 MB). The prefilter itself costs
+   0.33 -> 0.46-0.53.
+2. NFKC computed at most once per screen, and skipped for text already NFKC
+   (2068 of 2253 non-ASCII files). The phase-2 prefilter costs
+   4.14-4.44 -> 0.86-0.95.
+3. Cyclic GC paused in `sweep_sources`, with its prior state restored.
+
+From the means below, cuts 1+2 save 12.06 (old minus new-gc-on): about 3.4 for
+cut 2 and 8.7 for cut 1. Cut 3 saves 4.67 (new-gc-on minus new). What is left,
+with GC off: read 0.51, prefilter 0.48, parse 9.23, `history_calls` walk 7.61.
+
+The same change fixes declared defect
+`followup:14178:census-comment-run-backtracking`. The adjacent-literal regex's
+comment branch overlapped its quote class, so a `'g'` literal followed by
+comment lines holding quotes backtracked exponentially: 10 lines cost 4.8 s on
+the base, and 40 outran a 30 s timeout.
+
+Measured and not taken:
+- Parse once across phases: about 0.2 s, since phase 2 parses 27 files.
+- A hand-rolled walk: about 2 of 17 s, which does not justify a custom traversal.
+- Processes or xdist: no CPU saved, and the row ran on a saturated laptop.
+
+### Before and after
+
+Each run is one `sweep()` over the 11 live gate roots, in a fresh process with
+`pytest` imported, in the order old, new-gc-on, new, three times. "old" is
+0cfdfd91e8's census. "new-gc-on" is this branch with `_cyclic_gc_paused`
+swapped for `contextlib.nullcontext`.
+
+| variant | CPU s per run | mean | wall s per run | load at start |
+|---|---|---|---|---|
+| old | 38.96, 38.56, 38.54 | 38.69 | 179.8, 137.3, 286.2 | 215, 226, 290 |
+| new-gc-on | 26.29, 26.75, 26.83 | 26.62 | 88.6, 171.0, 252.5 | 263, 228, 303 |
+| new | 21.23, 22.24, 22.40 | 21.96 | 65.6, 77.4, 146.2 | 244, 266, 296 |
+
+The new sweep costs 57% of the old CPU. Wall time varied 2.1-2.9x within
+each variant as load moved. Every run found the same census: 4434 files, 83 with
+calls, 7 marked.
+Secondary figure: `python -m pytest tests/scripts/test_merge_gate_history_leg.py
+-p no:randomly --durations=5` gave the test 78.68 s (load 250 -> 214) and
+98.71 s (load 268 -> 324), with all 18 tests passing. That is this host, not
+the laptop.
+
+### Equivalence
+
+The check ran in one process, 2026-12-16 15:12-15:17Z, at load 229-235. The
+tree was this task's branch at its step-4 commit ("perf(git-history-census):
+pause the cyclic GC for the sweep") on base 0cfdfd91e8. `old.sweep(roots)` and
+`new.sweep(roots)` were compared over all 4434 files, each projected to rel
+path, root path and config, each call's (line, subcommand), `carries_marker`
+and the sorted imported history modules. The projections are equal: 83 files
+with calls, 7 marked and 26 helper importers. All four `_VERDICTS` return None
+on both. Each of the 564 files the new prefilter newly rejects was parsed and
+holds no call and no marker. The script over all 11 roots exits 0.
+
+Every figure here except the architect's came from the same setup: host
+leo-MS-7C35 (32 cores, not the laptop), main's `.venv` (CPython 3.13.9) with
+this worktree's `tests/scripts`, `orchestrator/src` and `shared/src` first on
+`sys.path`, and load between 200 and 330.
+
+### What the next re-size reads
+
+No anchor, leg budget or retirement moves here. The rows of
+`tests.scripts.test_merge_gate_history_leg` stamped before this task merges
+ran the replaced census. The test runs in the `tests/scripts` and `scripts`
+legs, so the next re-size may register one retirement per leg in
+`shared/src/shared/testing_ceiling_anchors.py::registered_retirements`, with
+`before` at this task's merge.
+
+Hypothesis, not a measurement: the laptop worst becomes about
+307.709 x (21.96 / 38.69) = 174.7 s. Wall time under four-leg load need not
+scale with CPU.
