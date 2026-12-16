@@ -263,17 +263,18 @@ async def test_reload_config_files_and_self_heals_l2(tmp_path: Path, monkeypatch
 
 
 # The measured reify shape: reify-owned knobs living in the SAME yaml blocks as
-# real OrchestratorConfig fields (cpu_governance.enabled, fairness.skip_threshold).
+# real OrchestratorConfig fields (cpu_governance.enabled,
+# starvation_watchdog.skip_threshold).
 _REIFY_HATCHED = {
     'cpu_governance': {
         'enabled': True,
         'weights': {'task': 100},
         'agent_admit': {'enabled': True},
     },
-    'fairness': {'skip_threshold': 3, 'scheduler_v2': True},
+    'starvation_watchdog': {'skip_threshold': 3, 'reify_knob': True},
 }
 _REIFY_ALLOWLIST = {
-    'config_key_census': {'ignore': ['cpu_governance.*', 'fairness.scheduler_v2']}
+    'config_key_census': {'ignore': ['cpu_governance.*', 'starvation_watchdog.reify_knob']}
 }
 
 
@@ -371,7 +372,7 @@ async def test_genuine_signal_survives_the_hatch(tmp_path: Path):
     assert 'warm_lane_pool' in esc.detail
     assert 'git.warm_lane_pool' in esc.detail  # advisory placement hint
     for hatched in ('cpu_governance.weights', 'cpu_governance.agent_admit',
-                    'fairness.scheduler_v2'):
+                    'starvation_watchdog.reify_knob'):
         assert hatched not in esc.detail, f'excused key {hatched} must not be escalated'
 
 

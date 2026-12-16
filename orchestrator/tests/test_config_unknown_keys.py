@@ -416,15 +416,15 @@ def _reify_shape(extra: dict | None = None) -> dict:
     """The measured reify mixed-consumer shape: reify-owned knobs living in the
     SAME yaml blocks as real OrchestratorConfig fields."""
     data = {
-        'config_key_census': {'ignore': ['cpu_governance.*', 'fairness.scheduler_v2']},
+        'config_key_census': {'ignore': ['cpu_governance.*', 'starvation_watchdog.reify_knob']},
         'cpu_governance': {
             'enabled': True,                 # real CpuGovernConfig field
             'weights': {'task': 100},        # reify-owned
             'agent_admit': {'enabled': True},  # reify-owned
         },
-        'fairness': {
-            'skip_threshold': 3,   # real FairnessConfig field
-            'scheduler_v2': True,  # reify-owned
+        'starvation_watchdog': {
+            'skip_threshold': 3,   # real StarvationWatchdogConfig field
+            'reify_knob': True,    # reify-owned
         },
     }
     if extra:
@@ -439,10 +439,10 @@ def test_allowlist_opts_out_mixed_consumer_namespace(tmp_path):
     ignored = {ik.path: ik.reason for ik in census.ignored}
     assert ignored.get('cpu_governance.weights') == 'allowlist'
     assert ignored.get('cpu_governance.agent_admit') == 'allowlist'
-    assert ignored.get('fairness.scheduler_v2') == 'allowlist'
+    assert ignored.get('starvation_watchdog.reify_knob') == 'allowlist'
     # Sibling REAL model keys are never flagged by either list.
     assert 'cpu_governance.enabled' not in ignored
-    assert 'fairness.skip_threshold' not in ignored
+    assert 'starvation_watchdog.skip_threshold' not in ignored
 
 
 # --- (c) self-flag regression guard -------------------------------------------
@@ -491,14 +491,14 @@ def test_exact_path_allowlist_entry_matches(tmp_path):
     p = _write_yaml(
         tmp_path,
         {
-            'config_key_census': {'ignore': ['fairness.scheduler_v2']},
-            'fairness': {'scheduler_v2': True, 'other_bogus': 1},
+            'config_key_census': {'ignore': ['starvation_watchdog.reify_knob']},
+            'starvation_watchdog': {'reify_knob': True, 'other_bogus': 1},
         },
     )
     census = census_config_keys(p)
-    assert ConfigIgnoredKey('fairness.scheduler_v2', 'allowlist') in census.ignored
+    assert ConfigIgnoredKey('starvation_watchdog.reify_knob', 'allowlist') in census.ignored
     # An exact entry opts out ONLY that path — its sibling stays unknown.
-    assert [uk.path for uk in census.unknown] == ['fairness.other_bogus']
+    assert [uk.path for uk in census.unknown] == ['starvation_watchdog.other_bogus']
 
 
 def test_glob_does_not_match_bare_parent_key(tmp_path):
@@ -1162,10 +1162,10 @@ def test_check_config_prints_reason_and_debt_marker(tmp_path):
             'config_key_census': {'ignore': [
                 {'path': 'cpu_governance.weights',
                  'reason': 'read verbatim by scripts/cpu-governed-exec.sh'},
-                'fairness.scheduler_v2',
+                'starvation_watchdog.reify_knob',
             ]},
             'cpu_governance': {'weights': {'task': 100}},
-            'fairness': {'scheduler_v2': True},
+            'starvation_watchdog': {'reify_knob': True},
         },
         name='config.yaml',
     )

@@ -27,7 +27,6 @@ from orchestrator.already_landed_tick_view import AlreadyLandedTickView
 from orchestrator.config import (
     TIER_BASE,
     TIER_WIDTH,
-    FairnessConfig,
     ModuleConfig,
     OrchestratorConfig,
     apply_reload,
@@ -5960,41 +5959,12 @@ class TestGetStatusesPaging:
             assert session.requests[0]['ids'] == ids
 
 
-class TestFairnessConfigSchema:
-    """Schema assertions for FairnessConfig and the scheduler's fairness config."""
+class TestRetiredSchedulerSchema:
+    """Retired scheduler config fields stay gone; a retired event type stays defined.
 
-    def test_scheduler_v2_field_removed(self):
-        """scheduler_v2 must no longer exist on FairnessConfig.
-
-        Regression guard mirroring test_lease_fields_removed_from_fairness_config.
-        """
-        assert not hasattr(FairnessConfig(), 'scheduler_v2'), (
-            'scheduler_v2 field must be removed from FairnessConfig'
-        )
-
-    @pytest.mark.usefixtures("code_default_config")
-    def test_skip_threshold_is_per_tier_dict(self):
-        """Default skip_threshold is a per-tier dict."""
-        cfg = OrchestratorConfig()
-        assert cfg.fairness.skip_threshold == {
-            'critical': 0,
-            'high': 1,
-            'medium': 2,
-            'low': 4,
-            'polish': 9999,
-        }
-
-    def test_lease_fields_removed_from_fairness_config(self):
-        """lease_min_secs, lease_max_secs, lease_multiplier, lease_multiplier_for,
-        and median_window must no longer exist on FairnessConfig."""
-        fc = FairnessConfig()
-        assert not hasattr(fc, 'lease_min_secs'), 'lease_min_secs must be removed'
-        assert not hasattr(fc, 'lease_max_secs'), 'lease_max_secs must be removed'
-        assert not hasattr(fc, 'lease_multiplier'), 'lease_multiplier must be removed'
-        assert not hasattr(fc, 'lease_multiplier_for'), (
-            'lease_multiplier_for must be removed'
-        )
-        assert not hasattr(fc, 'median_window'), 'median_window must be removed'
+    reservation_evicted is no longer emitted but is kept so historical event
+    logs still parse.
+    """
 
     def test_tier_slot_caps_removed_from_orchestrator_config(self):
         """tier_slot_caps, tier_slot_cap_for, and tier_slot_limit must not exist

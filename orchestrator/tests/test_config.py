@@ -2309,7 +2309,7 @@ class TestCpuGovernConfig:
 class TestStarvationWatchdogConfig:
     """Tests for StarvationWatchdogConfig nested config + OrchestratorConfig attachment.
 
-    Mirrors the FairnessConfig / nested-config test pattern:
+    Follows the nested-config test pattern:
       (a) defaults — bare OrchestratorConfig() exposes starvation_watchdog sub-object
           with the expected default values.
       (b) full yaml override — a project config with a top-level starvation_watchdog
@@ -2664,7 +2664,7 @@ class TestParkBackfillConfig:
         """
         assert leaf in RELOADABLE_FIELDS, (
             f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
-            'alongside fairness.skip_threshold in the scheduler-tuning slice)'
+            'in the scheduler-tuning slice)'
         )
 
 
@@ -2832,7 +2832,7 @@ class TestTransientRequeueBackoffConfig:
         """
         assert leaf in RELOADABLE_FIELDS, (
             f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
-            'in the # Scheduler tuning slice alongside fairness.skip_threshold)'
+            'in the # Scheduler tuning slice)'
         )
 
     @pytest.mark.usefixtures("code_default_config")
@@ -3196,7 +3196,6 @@ class TestConfigReload:
         'unblock_auto.enabled',
         'steward_completion_timeout',
         'steward_lifetime_budget',
-        'fairness.skip_threshold',
         'starvation_watchdog.idle_secs',
         'idle_poll_secs',
         'orphan_l0_timeout_secs',
