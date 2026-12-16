@@ -522,6 +522,23 @@ class TestBashGitMutation:
     @pytest.mark.parametrize(
         'command',
         [
+            # A wrapper's scan reads past ssh to git (blob 4ef7627be5 captured these).
+            'timeout 60 ssh host git push origin main',
+            'nohup ssh host git push',
+            'env FOO=1 ssh host git push',
+            'timeout 60 ssh -i key host git push',
+            "nohup ssh host bash -c 'git push origin main'",
+            # The here-doc question still stops at ssh behind a wrapper.
+            "timeout 60 ssh host <<'EOF'\ngit push origin main\nEOF",
+        ],
+    )
+    def test_git_a_wrapper_runs_past_ssh_is_captured(self, command: str) -> None:
+        (call,) = _bash_calls(command)
+        assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
+
+    @pytest.mark.parametrize(
+        'command',
+        [
             'git status',
             'git log --oneline -5',
             'git diff main',
@@ -547,6 +564,7 @@ class TestBashGitMutation:
             'echo "a <<EOF b"; git log -1',
             '{ git status; git log -1; }',
             'sudo git status',
+            'timeout 60 ssh host git log -1',
             'x=$((1<<2)); git status',
             'git worktree list | head -20',
             'git -C /home/leo/src/reify worktree list | grep -i 5854',
