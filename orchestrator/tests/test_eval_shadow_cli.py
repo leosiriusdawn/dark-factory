@@ -185,14 +185,16 @@ def test_a_project_that_has_no_runs_db_is_refused_and_left_without_one(tmp_path)
     assert not runs_db(tmp_path).exists()
 
 
-def test_a_shape_without_a_report_rule_is_refused_naming_the_supported_shapes(project, tmp_path):
+def test_the_architect_shape_is_reported_in_its_own_section(project, tmp_path):
+    # Every phase shape now has a report rule and the steward shape is routed
+    # to its own view, so no --shape value reaches the unsupported-shape refusal.
     result = _report(
         '--config', str(write_config(tmp_path, project.project_root, 3)), '--shape', 'architect',
     )
 
-    assert result.exit_code == 1
-    assert 'Error:' in result.output
-    assert 'implementer' in result.output
+    assert result.exit_code == 0, result.output
+    assert 'Error:' not in result.output
+    assert 'shape architect' in result.output
 
 
 def test_a_corrupt_row_escapes_rather_than_reading_as_a_usage_error(project, tmp_path):

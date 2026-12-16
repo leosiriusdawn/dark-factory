@@ -22,11 +22,17 @@ from orchestrator.evals.results import ResultLoadError, load_result
 from orchestrator.evals.shadow_judge_report import StoredJudgements, read_judgements
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_run_contract import CellEndReason
-from orchestrator.shadow_scoring import CellVerdict, ShadowReference, score_implementer_cell
+from orchestrator.shadow_scoring import (
+    CellVerdict,
+    ShadowReference,
+    consequence_leg_warranted,
+    score_implementer_cell,
+)
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
 
 __all__ = [
     'UNMEASURED_KIND',
+    'CellOutcome',
     'MissingResult',
     'Reading',
     'ScoredCell',
@@ -109,26 +115,39 @@ class MissingResult:
         }
 
 
+class CellOutcome(StrEnum):
+    """A settled cell's primary outcome under its shape's rule.
+
+    Usable or not for a workflow shape, where an unreviewed cell is
+    ``UNDECIDED``; planned or not for the architect, which is always decided.
+    """
+
+    SUCCEEDED = 'succeeded'
+    FAILED = 'failed'
+    UNDECIDED = 'undecided'
+
+
 @dataclass(frozen=True)
 class ScoredCell:
-    """A settled cell read back from its result: its metrics, its verdict, whether it pairs, and its outcome.
+    """A settled cell read back from its result: its reference, metrics and outcome, whether it pairs, and its terminal kind.
 
-    An unreviewed cell never pairs, whatever its reference.
+    An undecided cell never pairs, whatever its reference.
     """
 
     cell: ShadowCell
+    reference: ShadowReference
     metrics: EvalMetrics
-    verdict: CellVerdict
+    outcome: CellOutcome
     paired: bool
     terminal_kind: str
 
     @property
-    def usable(self) -> bool:
-        return self.verdict is CellVerdict.USABLE
+    def succeeded(self) -> bool:
+        return self.outcome is CellOutcome.SUCCEEDED
 
     @property
-    def unreviewed(self) -> bool:
-        return self.verdict is CellVerdict.UNREVIEWED
+    def undecided(self) -> bool:
+        return self.outcome is CellOutcome.UNDECIDED
 
 
 Reading = ScoredCell | MissingResult
@@ -144,30 +163,46 @@ class ShapeRule:
 
     outcome_name: str
     needs_reference: bool
-    verdict: Callable[[EvalMetrics, ShadowReference], CellVerdict]
+    outcome: Callable[[EvalMetrics, ShadowReference], CellOutcome]
     parent_shape: ShadowShape | None = None
 
     def pairs(self, reference: ShadowReference) -> bool:
         return not self.needs_reference or reference.kind is ReferenceKind.LANDED
 
 
-def _implementer_verdict(metrics: EvalMetrics, reference: ShadowReference) -> CellVerdict:
-    return score_implementer_cell(metrics, reference).verdict
+_VERDICT_OUTCOMES: Mapping[CellVerdict, CellOutcome] = MappingProxyType({
+    CellVerdict.USABLE: CellOutcome.SUCCEEDED,
+    CellVerdict.NOT_USABLE: CellOutcome.FAILED,
+    CellVerdict.UNREVIEWED: CellOutcome.UNDECIDED,
+})
+
+
+def _implementer_outcome(metrics: EvalMetrics, reference: ShadowReference) -> CellOutcome:
+    return _VERDICT_OUTCOMES[score_implementer_cell(metrics, reference).verdict]
+
+
+def _architect_outcome(metrics: EvalMetrics, reference: ShadowReference) -> CellOutcome:
+    """Planned exactly when leg 2 would open on the plan; an architect cell is never undecided."""
+    return CellOutcome.SUCCEEDED if consequence_leg_warranted(metrics) else CellOutcome.FAILED
 
 
 _SHAPE_RULES: Mapping[ShadowShape, ShapeRule] = MappingProxyType({
     ShadowShape.IMPLEMENTER: ShapeRule(
-        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
+        outcome_name='usable', needs_reference=True, outcome=_implementer_outcome,
+    ),
+    # Leg 1: production planned every task it landed, so a landed cell pairs as planned - 1.
+    ShadowShape.ARCHITECT: ShapeRule(
+        outcome_name='planned', needs_reference=True, outcome=_architect_outcome,
     ),
     # Leg 2 is the incumbent implementer on the candidate's plan, scored as an
     # implementer cell (C4). Leg 2 runs only on a plan, so its split is leg 1's.
     ShadowShape.ARCHITECT_CONSEQUENCE: ShapeRule(
-        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
+        outcome_name='usable', needs_reference=True, outcome=_implementer_outcome,
         parent_shape=ShadowShape.ARCHITECT,
     ),
     # The candidate's own plan executed by itself, scored as the implementer shape (C4).
     ShadowShape.END_TO_END: ShapeRule(
-        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
+        outcome_name='usable', needs_reference=True, outcome=_implementer_outcome,
     ),
 })
 
@@ -241,12 +276,13 @@ def read_settled_cell(cell: ShadowCell, rule: ShapeRule) -> Reading:
     if isinstance(loaded, MissingResult):
         return loaded
     metrics, raw = loaded
-    verdict = rule.verdict(metrics, reference)
+    outcome = rule.outcome(metrics, reference)
     return ScoredCell(
         cell=cell,
+        reference=reference,
         metrics=metrics,
-        verdict=verdict,
-        paired=rule.pairs(reference) and verdict is not CellVerdict.UNREVIEWED,
+        outcome=outcome,
+        paired=rule.pairs(reference) and outcome is not CellOutcome.UNDECIDED,
         terminal_kind=_kind_of(raw),
     )
 

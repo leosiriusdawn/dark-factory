@@ -8,6 +8,11 @@ line: usable over every readable settled cell, referenced or not. The
 implementer shape closes with the stored side-by-side judgements
 (``shadow_judge_report``), pre-registered in plans/live-shadow-eval-prd.md
 §"Blind side-by-side judging (task 11771)".
+
+The architect shape (leg 1) has its own line, ``ArchitectLine``: its outcome
+is planned, not usable, its plan_quality is a secondary mean, and it carries
+no production cost, since production's architect spend cannot be separated
+from the rest of its run (ticket tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C).
 """
 
 from __future__ import annotations
@@ -46,16 +51,19 @@ from orchestrator.evals.shadow_judge_report import (
     render_judging,
 )
 from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.shadow_scoring import score_architect_cell
 from orchestrator.shadow_storm_policy import PRODUCTION_COST_BASIS
 from orchestrator.shadow_types import CostBasis, ShadowShape
 
 __all__ = [
     'AllSettled',
+    'ArchitectLine',
     'CellTime',
     'CostPerOutcome',
     'IterationsPerStep',
     'LineKey',
     'LineTag',
+    'MeanScore',
     'ReportLine',
     'RunsDbMissingError',
     'ShadowReport',
@@ -80,6 +88,16 @@ _ALL_SETTLED_TITLE = (
     '(the paired table above is the headline)'
 )
 _ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
+_ARCHITECT_TITLE = (
+    'architect (leg 1): planned over the pairs, plan_quality the secondary reference-judged '
+    "score; no production cost, since production's architect spend cannot be separated"
+)
+_ARCHITECT_COLUMNS = (
+    'candidate', 'incumbent', 'settled', 'pairs', 'unpaired', 'cap_excluded', 'stuck', 'expired',
+    'failed', 'lost to restarts', 're-run', 'planned \u0394 [95% CI]', 'pair var',
+    'plan_quality (n)', '$/planned cand', 'abandoned $', 'credits/planned cand', 'terminal_kind',
+    'tags',
+)
 # On a pair production landed, so production's side of the difference is usable.
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
 _LEG_ONE_PREFIX = 'leg1_'
@@ -158,7 +176,7 @@ class AllSettled:
 
     @classmethod
     def of(cls, scored: Sequence[ScoredCell]) -> AllSettled:
-        return cls(len(scored), sum(r.unreviewed for r in scored), sum(r.usable for r in scored))
+        return cls(len(scored), sum(r.undecided for r in scored), sum(r.succeeded for r in scored))
 
     @property
     def decided(self) -> int:
@@ -277,13 +295,10 @@ class ReportLine:
 
     @property
     def tags(self) -> tuple[LineTag, ...]:
-        flagged = (
-            (LineTag.CONTROL, self.key.candidate == self.control),
-            (LineTag.UNDERPOWERED, is_underpowered(self.pairs, self.n_min)),
-            (LineTag.RESULT_MISSING, bool(self.result_missing)),
-            (LineTag.LANDED_TESTS_UNREADABLE, bool(self.landed_tests_unreadable)),
+        return _tags(
+            self.key, self.control, self.pairs, self.n_min, self.result_missing,
+            landed_tests_unreadable=bool(self.landed_tests_unreadable),
         )
-        return tuple(tag for tag, raised in flagged if raised)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -302,14 +317,7 @@ class ReportLine:
             'rerun': self.rerun,
             'abandoned_cost_usd': self.abandoned_cost_usd,
             'abandoned_cost_credits': self.abandoned_cost_credits,
-            'primary_outcome': {
-                'name': shape_rule(self.key.shape).outcome_name,
-                'n': self.primary.n,
-                'mean_difference': self.primary.mean,
-                'ci95_low': self.primary.ci_low,
-                'ci95_high': self.primary.ci_high,
-                'variance': self.primary.variance,
-            },
+            'primary_outcome': _primary_dict(self.key.shape, self.primary),
             'candidate_cost': self.candidate_cost.to_dict(),
             'incumbent_cost': self.incumbent_cost.to_dict(),
             'terminal_kind': dict(self.terminal_kinds),
@@ -327,6 +335,120 @@ class ReportLine:
         }
 
 
+def _tags(
+    key: LineKey,
+    control: str | None,
+    pairs: int,
+    n_min: int,
+    result_missing: Sequence[MissingResult],
+    *,
+    landed_tests_unreadable: bool = False,
+) -> tuple[LineTag, ...]:
+    flagged = (
+        (LineTag.CONTROL, key.candidate == control),
+        (LineTag.UNDERPOWERED, is_underpowered(pairs, n_min)),
+        (LineTag.RESULT_MISSING, bool(result_missing)),
+        (LineTag.LANDED_TESTS_UNREADABLE, landed_tests_unreadable),
+    )
+    return tuple(tag for tag, raised in flagged if raised)
+
+
+@dataclass(frozen=True)
+class MeanScore:
+    """The mean of a score over the ``n`` cells that have one."""
+
+    n: int
+    mean: float | None
+
+    def __post_init__(self) -> None:
+        if (self.mean is None) != (self.n == 0):
+            raise ValueError(
+                f'MeanScore: a mean exists exactly when a cell has a score '
+                f'(got n={self.n!r}, mean={self.mean!r})'
+            )
+
+    @classmethod
+    def of(cls, scores: Iterable[float | None]) -> MeanScore:
+        present = [score for score in scores if score is not None]
+        return cls(len(present), sum(present) / len(present) if present else None)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'n': self.n, 'mean': self.mean}
+
+
+@dataclass(frozen=True)
+class ArchitectLine:
+    """An architect (leg 1) line: planned against production's plan on the pairs, and the candidate's cost per plan.
+
+    It carries no production cost: production's architect spend cannot be
+    separated from the rest of its run (ticket tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C).
+    """
+
+    key: LineKey
+    settled: int
+    """The line's readable settled cells."""
+    unpaired: int
+    cap_excluded: int
+    stuck: int
+    expired: int
+    failed: int
+    lost_to_restarts: int
+    rerun: int
+    abandoned_cost_usd: float | None
+    abandoned_cost_credits: float | None
+    primary: PairedDifference
+    plan_quality: MeanScore
+    """The reference-judged plan quality over the pairs whose judge had a reference."""
+    candidate_cost: CostPerOutcome
+    terminal_kinds: tuple[tuple[str, int], ...]
+    result_missing: tuple[MissingResult, ...]
+    n_min: int
+    control: str | None
+
+    @property
+    def pairs(self) -> int:
+        return self.primary.n
+
+    @property
+    def tags(self) -> tuple[LineTag, ...]:
+        return _tags(self.key, self.control, self.pairs, self.n_min, self.result_missing)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'shape': self.key.shape.value,
+            'candidate': self.key.candidate,
+            'incumbent': self.key.incumbent,
+            'cost_basis': self.key.cost_basis.value,
+            'pairs': self.pairs,
+            'unpaired': self.unpaired,
+            'cap_excluded': self.cap_excluded,
+            'stuck': self.stuck,
+            'expired': self.expired,
+            'failed': self.failed,
+            'lost_to_restarts': self.lost_to_restarts,
+            'rerun': self.rerun,
+            'abandoned_cost_usd': self.abandoned_cost_usd,
+            'abandoned_cost_credits': self.abandoned_cost_credits,
+            'primary_outcome': _primary_dict(self.key.shape, self.primary),
+            'plan_quality': self.plan_quality.to_dict(),
+            'candidate_cost': self.candidate_cost.to_dict(),
+            'terminal_kind': dict(self.terminal_kinds),
+            'tags': [tag.value for tag in self.tags],
+            'result_missing': [gap.to_dict() for gap in self.result_missing],
+        }
+
+
+def _primary_dict(shape: ShadowShape, primary: PairedDifference) -> dict[str, Any]:
+    return {
+        'name': shape_rule(shape).outcome_name,
+        'n': primary.n,
+        'mean_difference': primary.mean,
+        'ci95_low': primary.ci_low,
+        'ci95_high': primary.ci_high,
+        'variance': primary.variance,
+    }
+
+
 @dataclass(frozen=True)
 class ShadowReport:
     project_id: str
@@ -337,10 +459,12 @@ class ShadowReport:
     judging: JudgingReport | None = None
     """The stored side-by-side judgements; None for another shape, or when none is stored."""
     control: str | None = None
+    architect_lines: tuple[ArchitectLine, ...] = ()
+    """The architect shape's lines; empty for every other shape, as ``lines`` is for the architect."""
 
     @property
     def complete(self) -> bool:
-        return not any(line.result_missing for line in self.lines)
+        return not any(line.result_missing for line in (*self.lines, *self.architect_lines))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -350,6 +474,7 @@ class ShadowReport:
             'n_min': self.n_min,
             'complete': self.complete,
             'lines': [line.to_dict() for line in self.lines],
+            'architect_lines': [line.to_dict() for line in self.architect_lines],
             'judging': None if self.judging is None else self.judging.to_dict(),
             'control': self.control,
         }
@@ -447,7 +572,11 @@ async def read_shadow_report(
     pairs = [
         r.cell for r in shape_cells.readings.values() if isinstance(r, ScoredCell) and r.paired
     ]
-    production_costs = await _production_costs(db_path, project_id, pairs)
+    # An architect line carries no production cost, so its pairs read none.
+    production_costs = (
+        {} if shape is ShadowShape.ARCHITECT
+        else await _production_costs(db_path, project_id, pairs)
+    )
     return _summarise(shape_cells, project_id, db_path, production_costs, n_min, control)
 
 
@@ -462,17 +591,27 @@ def _summarise(
     """The report from one shape's readings and production's cost on each pair."""
     splits = _terminal_kinds(shape_cells)
     groups = _group_by_line(shape_cells.cells)
+    keys = sorted(groups.keys() | splits.keys())
+    judging = _judging(shape_cells.judgements)
+    if shape_cells.shape is ShadowShape.ARCHITECT:
+        architect_lines = tuple(
+            _summarise_architect_line(
+                key, groups.get(key, ()), shape_cells.readings, splits.get(key, _KindSplit()),
+                n_min, control,
+            )
+            for key in keys
+        )
+        return ShadowReport(
+            project_id, db_path, shape_cells.shape, n_min, (), judging, control, architect_lines,
+        )
     lines = tuple(
         _summarise_line(
             key, groups.get(key, ()), shape_cells.readings, splits.get(key, _KindSplit()),
             production_costs, n_min, control,
         )
-        for key in sorted(groups.keys() | splits.keys())
+        for key in keys
     )
-    return ShadowReport(
-        project_id, db_path, shape_cells.shape, n_min, lines, _judging(shape_cells.judgements),
-        control,
-    )
+    return ShadowReport(project_id, db_path, shape_cells.shape, n_min, lines, judging, control)
 
 
 def _judging(stored: StoredJudgements) -> JudgingReport | None:
@@ -528,7 +667,7 @@ def _summarise_line(
     pairs = [r for r in scored if r.paired]
     all_settled = AllSettled.of(scored)
     unreviewed = all_settled.unreviewed
-    ends = Counter(end for cell in cells if (end := unsettled_end(cell)) is not None)
+    ends = _ends_of(cells)
     landed = read_arm_records(pair.cell for pair in pairs)
     return ReportLine(
         key=key,
@@ -543,7 +682,7 @@ def _summarise_line(
         abandoned_cost_usd=_abandoned(cell.abandoned_cost_usd for cell in cells),
         abandoned_cost_credits=_abandoned(cell.abandoned_cost_credits for cell in cells),
         primary=bootstrap_mean_ci(
-            [float(pair.usable) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
+            [float(pair.succeeded) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
         ),
         candidate_cost=_candidate_cost(key.cost_basis, pairs),
         incumbent_cost=_incumbent_cost(production_costs, pairs),
@@ -561,6 +700,51 @@ def _summarise_line(
     )
 
 
+def _summarise_architect_line(
+    key: LineKey,
+    cells: Sequence[ShadowCell],
+    readings: Mapping[str, Reading],
+    split: _KindSplit,
+    n_min: int,
+    control: str | None,
+) -> ArchitectLine:
+    """One architect line: planned against production's plan on each landed pair."""
+    read = [readings[cell.cell_id] for cell in cells if cell.cell_id in readings]
+    scored = [r for r in read if isinstance(r, ScoredCell)]
+    pairs = [r for r in scored if r.paired]
+    ends = _ends_of(cells)
+    return ArchitectLine(
+        key=key,
+        settled=len(scored),
+        unpaired=len(scored) - len(pairs),
+        cap_excluded=ends[UnsettledEnd.CAP_EXCLUDED],
+        stuck=ends[UnsettledEnd.STUCK],
+        expired=ends[UnsettledEnd.EXPIRED],
+        failed=ends[UnsettledEnd.FAILED],
+        lost_to_restarts=ends[UnsettledEnd.LOST_TO_RESTARTS],
+        rerun=sum(cell.attempts > 1 for cell in cells),
+        abandoned_cost_usd=_abandoned(cell.abandoned_cost_usd for cell in cells),
+        abandoned_cost_credits=_abandoned(cell.abandoned_cost_credits for cell in cells),
+        # Production planned every task it landed.
+        primary=bootstrap_mean_ci(
+            [float(pair.succeeded) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
+        ),
+        plan_quality=MeanScore.of(
+            score_architect_cell(pair.metrics, pair.reference, plan=None).plan_quality
+            for pair in pairs
+        ),
+        candidate_cost=_candidate_cost(key.cost_basis, pairs),
+        terminal_kinds=split.counts,
+        result_missing=tuple(r for r in read if isinstance(r, MissingResult)),
+        n_min=n_min,
+        control=control,
+    )
+
+
+def _ends_of(cells: Iterable[ShadowCell]) -> Counter[UnsettledEnd]:
+    return Counter(end for cell in cells if (end := unsettled_end(cell)) is not None)
+
+
 def _abandoned(spends: Iterable[float | None]) -> float | None:
     """The summed abandoned spend, None when any attempt's was not measured."""
     total = 0.0
@@ -576,7 +760,7 @@ def _candidate_cost(basis: CostBasis, pairs: Sequence[ScoredCell]) -> CostPerOut
     return _cost_per_outcome(
         usd=sum(pair.cell.cost_usd for pair in pairs),
         credits=sum(pair.cell.cost_credits for pair in pairs) if basis.imputes_dollars else None,
-        outcomes=sum(pair.usable for pair in pairs),
+        outcomes=sum(pair.succeeded for pair in pairs),
         basis=basis,
     )
 
@@ -614,7 +798,9 @@ def render_text(report: ShadowReport) -> str:
     if report.lines:
         sections.append(_aligned([_COLUMNS, *(_row_cells(line) for line in report.lines)]))
         sections.append(_all_settled_section(report.lines))
-    else:
+    if report.architect_lines:
+        sections.append(_architect_section(report.architect_lines))
+    if not report.lines and not report.architect_lines:
         sections.append('no shadow cells match')
     trailer = [*_missing_trailer(report), *_unreadable_landed_trailer(report)]
     if trailer:
@@ -673,6 +859,32 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
     )
 
 
+def _architect_section(lines: Sequence[ArchitectLine]) -> str:
+    return '\n'.join((
+        _ARCHITECT_TITLE, _aligned([_ARCHITECT_COLUMNS, *map(_architect_cells, lines)]),
+    ))
+
+
+def _architect_cells(line: ArchitectLine) -> tuple[str, ...]:
+    quality = line.plan_quality
+    return (
+        line.key.candidate,
+        line.key.incumbent,
+        *(str(count) for count in (
+            line.settled, line.pairs, line.unpaired, line.cap_excluded, line.stuck, line.expired,
+            line.failed, line.lost_to_restarts, line.rerun,
+        )),
+        _difference(line.primary),
+        _variance(line.primary),
+        _NO_FIGURE if quality.mean is None else f'{quality.mean:.2f} ({quality.n})',
+        _dollars(line.candidate_cost),
+        _abandoned_dollars(line),
+        _credits(line.candidate_cost),
+        _joined(f'{kind}:{count}' for kind, count in line.terminal_kinds),
+        _joined(tag.value for tag in line.tags),
+    )
+
+
 def _all_settled_section(lines: Sequence[ReportLine]) -> str:
     return '\n'.join((_ALL_SETTLED_TITLE, _aligned([_ALL_SETTLED_COLUMNS, *map(_all_settled_cells, lines)])))
 
@@ -721,7 +933,7 @@ def _dollars(cost: CostPerOutcome) -> str:
     return _dollar_figure(cost.usd_per_outcome, imputed=cost.usd_imputed)
 
 
-def _abandoned_dollars(line: ReportLine) -> str:
+def _abandoned_dollars(line: ReportLine | ArchitectLine) -> str:
     """'-' when no attempt was abandoned, 'unmeasured' while any abandoned attempt's spend is unknown.
 
     A re-run cell abandoned its earlier attempts; a cell lost to restarts
@@ -770,7 +982,7 @@ def _missing_trailer(report: ShadowReport) -> list[str]:
     trailer = [
         f'result_missing: cell {gap.cell_id} task {gap.task_id} ({line.key.candidate}) '
         f'{_NO_FIGURE if gap.result_path is None else gap.result_path}: {gap.detail}'
-        for line in report.lines
+        for line in (*report.lines, *report.architect_lines)
         for gap in line.result_missing
     ]
     if not report.complete:
