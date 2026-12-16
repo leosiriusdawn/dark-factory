@@ -5201,11 +5201,7 @@ class TaskWorkflow:
                 self._settle = None
                 return None
             case Settled():
-                main = await self.git_ops.get_main_sha()
-                if self.artifacts is not None:
-                    self.artifacts.update_base_commit(main)
-                self._base_commit = main
-                self._settle_submission_owed = True
+                await self._adopt_main_after_replay()
                 return None
             case Returned():
                 return await self._exit_requeued(
@@ -5223,13 +5219,32 @@ class TaskWorkflow:
                 return await self._mark_blocked(verdict.reason, detail=verdict.reason, dry_run_spawn=DryRunSpawn.NEVER)
             case VerifyRed():
                 # After the replay the record is gone, so the next merge entry
-                # reads no settle; its first submission is still the settle's.
+                # reads no settle; its first submission is still the settle's,
+                # and the way-back debug loop works on the branch the replay put on main.
+                # After a re-stack the base is not refreshed and stays on the old
+                # stacked base, off the re-stacked branch (ticket tkt_0RY6X1DRMV8MZNDAKHZX8SJ9FZ).
                 if not verdict.after_restack:
-                    self._settle_submission_owed = True
+                    await self._adopt_main_after_replay()
                 await self._leave_pre_enqueue_window()
                 raise SettleVerifyRed(verdict)
             case _:
                 assert_never(verdict)
+
+    async def _adopt_main_after_replay(self) -> None:
+        """The settle's replay put the own commits on main: main becomes the base, and the next submission is the settle's.
+
+        The one home of that rule, for the Settled arm and for a VerifyRed
+        after the replay, so the merge phase and the way-back debug loop read
+        the same base in the artifacts and in ``_base_commit``.  It re-reads
+        main after the settle's post-replay verify, so a main that moved during
+        that verify is recorded though the branch is not on it (ticket
+        tkt_0RY6X1KT4Q905W4C47AFFWA44E would take the replay's onto sha instead).
+        """
+        main = await self.git_ops.get_main_sha()
+        if self.artifacts is not None:
+            self.artifacts.update_base_commit(main)
+        self._base_commit = main
+        self._settle_submission_owed = True
 
     async def _settle_wait(self, change: Awaitable[int], timeout: float) -> bool:
         """The settle's wait port: the register's change or *timeout*, ended early by a soft cancel."""
