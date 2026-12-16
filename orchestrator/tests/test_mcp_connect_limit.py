@@ -183,6 +183,10 @@ class TestRequireMcpConnectLimitsBelowStartupGrace:
                 startup_grace_secs=120.0,
             )
         message = str(excinfo.value)
-        assert 'architect' in message
-        assert 'debugger' in message
-        assert 'merger' not in message
+        for fragment in (
+            'architect: MCP_TIMEOUT=100000 ms',
+            'debugger: MCP_TIMEOUT=95000 ms',
+        ):
+            assert fragment in message, (fragment, message)
+        fragment = 'merger: MCP_TIMEOUT'
+        assert fragment not in message, (fragment, message)

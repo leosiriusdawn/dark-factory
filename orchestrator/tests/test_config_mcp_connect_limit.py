@@ -139,9 +139,13 @@ def test_the_default_limit_past_a_lowered_grace_is_refused():
 
 def test_an_env_overrides_limit_past_the_grace_names_only_its_roles():
     message = _refusal(env_overrides={'MCP_TIMEOUT': '100000'}, role_env_overrides={})
-    assert 'implementer' in message
-    assert 'debugger' in message
-    assert 'architect' not in message
+    for fragment in (
+        'implementer: MCP_TIMEOUT=100000 ms',
+        'debugger: MCP_TIMEOUT=100000 ms',
+    ):
+        assert fragment in message, (fragment, message)
+    fragment = 'architect: MCP_TIMEOUT'
+    assert fragment not in message, (fragment, message)
 
 
 def test_a_malformed_limit_is_refused_naming_its_route_and_value():
