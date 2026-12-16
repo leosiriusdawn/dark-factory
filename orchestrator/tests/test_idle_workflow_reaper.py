@@ -29,7 +29,7 @@ from orchestrator.idle_workflow_reaper import (
     owned_wait,
 )
 from orchestrator.lock_table import Edge
-from orchestrator.progress_age import HeldSlot, SlotEvents, measure
+from orchestrator.progress_age import HeldSlot, SlotEvents, measure, read_slot_events
 from orchestrator.workflow_eviction import (
     EvictionCause,
     EvictionRefusal,
@@ -257,7 +257,11 @@ class TestEviction:
     async def test_an_event_of_the_task_moves_its_clock(self, rig):
         del rig.slots[OTHER]
         rig.emit(EventType.phase_enter, phase='execute')
-        rig.clock.at(CFG.threshold_secs + GRACE - 50)
+        assert rig.store is not None
+        last = read_slot_events(rig.store.db_path, RUN, [TID])[TID].last
+        assert last is not None
+        # Anchored on the stored row's own stamp, so no wall time elapses into the margin.
+        rig.clock.now = last.timestamp + timedelta(seconds=CFG.threshold_secs + GRACE - 1)
         await rig.reaper.run_pass()
         rig.evict.assert_not_awaited()
 

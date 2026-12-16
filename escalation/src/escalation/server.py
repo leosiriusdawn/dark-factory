@@ -5408,6 +5408,12 @@ def create_server(
         Contrast ``release_workflow``, which only soft-cancels and parks the
         task ``'blocked'`` for a human takeover.
 
+        This path applies none of the idle-workflow reaper's exemptions: it
+        will evict a task whose attempt is sealed, for example one with a live
+        merge request, and that merge can still land after the row reads
+        ``'pending'``. Before evicting a task in the merge phase, check
+        ``get_merge_queue`` and ``get_task_runtime_state``.
+
         Returns ``{task_id, evicted, target, cleared_by, modules, refusal,
         observed_status, culprit}``; ``refusal`` names why nothing was done
         (``no_live_workflow``, ``status_not_in_progress``,

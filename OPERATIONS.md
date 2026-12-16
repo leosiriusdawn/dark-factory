@@ -1893,7 +1893,9 @@ unreadable or the escalation queue cannot be read.
 **Retry once, then hold.** The first idle eviction of a task re-pends it. The
 next (after `retries_before_hold` of them, default 1) parks it on `infra-hold`
 and files one `workflow_slot_wedged` L1 on the real task id, deduped on an open
-L1 of that category. An eviction that had to force-release the slot files that
+L1 of that category. That L1 is filed as soon as the row is written, before the
+slot is cleared, so a stop mid-eviction cannot leave the row held with nothing
+to release it. An eviction that had to force-release the slot files that
 L1 too. To release a held task, resolve that L1: resolution re-pends an
 infra-held task. The count is kept in memory, so a restart starts it again.
 
@@ -1913,6 +1915,12 @@ When nothing was done it names a `refusal` instead: `no_live_workflow`,
 `status_not_in_progress`, `status_write_rejected` or `invalid_target`. Unlike
 `release_workflow`, which soft-cancels and parks the task `blocked` for a
 human takeover, this re-pends or holds it. No reconciliation stage may call it.
+
+The operator path applies none of the reaper's exemptions above. It will evict
+a task whose attempt is sealed, for example one with a live merge request, and
+that merge can still land after the row reads `pending`. Before evicting a task
+in the merge phase, check `mcp__escalation__get_merge_queue` and
+`mcp__escalation__get_task_runtime_state`.
 
 ### Useful MCP reads
 
