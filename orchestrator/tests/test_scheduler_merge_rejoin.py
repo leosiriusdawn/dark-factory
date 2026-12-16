@@ -12,6 +12,7 @@ from _park_test_helpers import make_task
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _task_store_session import AppliedWritesTaskStoreSession
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import (
     MERGE_REJOIN_METADATA_KEY,
     MergeRejoinRecord,
@@ -209,6 +210,97 @@ class TestMarkDoneClearsTheRecord:
         assert _record_on(session).count == 1
         assert any(
             MERGE_REJOIN_METADATA_KEY in rec.getMessage() and rec.levelname == 'WARNING'
+            for rec in caplog.records
+        )
+
+
+def _hold_on(session: AppliedWritesTaskStoreSession) -> object:
+    return session.row(_TID)['metadata'].get(MERGE_CARRIER_HOLD_KEY)
+
+
+@pytest.mark.asyncio
+class TestMarkDoneReleasesACarrierHold:
+    """A landing releases a hand-parked carrier's hold (task 13019)."""
+
+    async def test_the_hold_and_the_record_are_reset_in_one_update_after_the_done_write(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        record = MergeRejoinRecord(count=2, stamp=_stamp()).to_metadata()
+        scheduler, session = _rig(
+            schedulers, tmp_path,
+            {MERGE_REJOIN_METADATA_KEY: record, MERGE_CARRIER_HOLD_KEY: True},
+            status='merge-deferred',
+        )
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        names = [name for name, _arguments in session.writes]
+        assert names[-2:] == ['set_task_status', 'update_task']
+        assert session.count('update_task') == 1
+        _name, reset = session.writes[-1]
+        assert reset['metadata_mode'] == 'merge'
+        assert _metadata_of(reset) == {
+            MERGE_REJOIN_METADATA_KEY: {'count': 0, 'stamp': None},
+            MERGE_CARRIER_HOLD_KEY: False,
+        }
+        assert session.row(_TID)['status'] == 'done'
+        assert _hold_on(session) is False
+        assert _record_on(session) == MergeRejoinRecord()
+
+    async def test_a_hold_alone_is_reset_alone(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, session = _rig(
+            schedulers, tmp_path, {MERGE_CARRIER_HOLD_KEY: True}, status='merge-deferred',
+        )
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.count('update_task') == 1
+        _name, reset = session.writes[-1]
+        assert _metadata_of(reset) == {MERGE_CARRIER_HOLD_KEY: False}
+        assert _hold_on(session) is False
+
+    @pytest.mark.parametrize('metadata', [{}, {MERGE_CARRIER_HOLD_KEY: False}, {MERGE_CARRIER_HOLD_KEY: 'yes'}])
+    async def test_a_task_neither_held_nor_recorded_gets_no_update(
+        self, schedulers: Schedulers, tmp_path: Path, metadata: dict,
+    ) -> None:
+        scheduler, session = _rig(schedulers, tmp_path, metadata, status='merge-deferred')
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.count('update_task') == 0
+        assert session.row(_TID)['status'] == 'done'
+
+    async def test_a_failing_reset_is_logged_and_does_not_fail_the_done_write(
+        self, schedulers: Schedulers, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scheduler, session = _rig(
+            schedulers, tmp_path, {MERGE_CARRIER_HOLD_KEY: True}, status='merge-deferred',
+        )
+        session.failing = {'update_task'}
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.row(_TID)['status'] == 'done'
+        assert _hold_on(session) is True
+        assert any(
+            MERGE_CARRIER_HOLD_KEY in rec.getMessage() and rec.levelname == 'WARNING'
+            for rec in caplog.records
+        )
+
+    async def test_a_refused_reset_is_logged_and_does_not_fail_the_done_write(
+        self, schedulers: Schedulers, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scheduler, session = _rig(
+            schedulers, tmp_path, {MERGE_CARRIER_HOLD_KEY: True}, status='merge-deferred',
+            refuse_metadata_for=(_TID,),
+        )
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.row(_TID)['status'] == 'done'
+        assert _hold_on(session) is True
+        assert any(
+            MERGE_CARRIER_HOLD_KEY in rec.getMessage() and rec.levelname == 'WARNING'
             for rec in caplog.records
         )
 
