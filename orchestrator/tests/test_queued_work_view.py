@@ -7,6 +7,7 @@ No I/O.
 
 from __future__ import annotations
 
+import collections.abc
 import typing
 
 from shared.built_on_edge import EdgeKind
@@ -85,12 +86,7 @@ class TestSealedHolders:
             holder_roles={'a.py': HolderRoles(sealed=('S',))}, held_keys=('a.py',),
         )
         assert view is not None
-        try:
-            typing.cast(typing.Any, view.sealed_holders)['x'] = ('Y',)
-        except TypeError:
-            pass
-        else:
-            raise AssertionError('sealed_holders accepted an assignment')
+        assert not isinstance(view.sealed_holders, collections.abc.MutableMapping)
 
 
 class TestMergeEntryWait:
