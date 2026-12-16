@@ -16,11 +16,13 @@ reverse-dep discipline.
 from __future__ import annotations
 
 import types
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _tool_calls import call_tool
+from shared.built_on_edge import EdgeKind
 
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
@@ -52,6 +54,7 @@ _POOLED_EXPECTED = {
     'phase': 'EXECUTE',
     'lane_state': 'assigned',
     'error': None,
+    'queued_work': None,
 }
 
 # A non-pooled success entry — lane/lane_state are None, distinct from a
@@ -77,6 +80,7 @@ _NON_POOLED_EXPECTED = {
     'phase': 'PLAN',
     'lane_state': None,
     'error': None,
+    'queued_work': None,
 }
 
 # A per-task artifact READ FAILURE entry — loops/attempts/phase/started are
@@ -104,6 +108,7 @@ _HONEST_FAILURE_EXPECTED = {
     'phase': None,
     'lane_state': 'quarantined',
     'error': 'RuntimeError: boom',
+    'queued_work': None,
 }
 
 # A stand-in that omits `error` entirely (every other fixture in this suite
@@ -253,3 +258,111 @@ class TestGetTaskRuntimeStateTool:
         assert bogus['lane_state'] is None
         assert bogus['error'] is not None
         assert 'wire-contract violation' in bogus['error']
+
+
+class _AttemptState(StrEnum):
+    """A str-valued stand-in for orchestrator.attempt_register.AttemptState."""
+
+    WORKING = 'working'
+    SEALED = 'sealed'
+    BOGUS = 'bogus'
+
+
+def _edge(task_id: str, attempt: int, kind: EdgeKind, state: _AttemptState) -> types.SimpleNamespace:
+    return types.SimpleNamespace(task_id=task_id, attempt=attempt, kind=kind, state=state)
+
+
+def _with_queued_work(entry: types.SimpleNamespace, **facet: Any) -> types.SimpleNamespace:
+    return types.SimpleNamespace(**{**vars(entry), 'queued_work': types.SimpleNamespace(**facet)})
+
+
+@pytest.mark.asyncio
+class TestQueuedWorkFacet:
+    """The start-on-queued-work facet (task 12593) carried onto the wire."""
+
+    async def test_facet_is_served_as_the_queued_work_entry_json(self, tmp_path: Path):
+        lock = _edge('41', 3, EdgeKind.LOCK, _AttemptState.SEALED)
+        dependency = _edge('40', 2, EdgeKind.DEPENDENCY, _AttemptState.WORKING)
+        entry = _with_queued_work(
+            _NON_POOLED_ENTRY,
+            built_on=(dependency, lock),
+            sealed_holders=types.MappingProxyType({'f.py': ('41',)}),
+            merge_entry_wait=(lock,),
+        )
+        harness = types.SimpleNamespace(task_runtime_snapshot=lambda: [entry])
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=harness)
+        result = await _call_get_task_runtime_state(server)
+        lock_json = {'task_id': '41', 'attempt': 3, 'kind': 'lock', 'state': 'sealed'}
+        assert result['tasks'] == [{
+            **_NON_POOLED_EXPECTED,
+            'queued_work': {
+                'built_on': [
+                    {'task_id': '40', 'attempt': 2, 'kind': 'dependency', 'state': 'working'},
+                    lock_json,
+                ],
+                'sealed_holders': {'f.py': ['41']},
+                'merge_entry_wait': [lock_json],
+            },
+        }]
+
+    async def test_entry_without_the_attribute_serves_null(self, tmp_path: Path):
+        harness = types.SimpleNamespace(task_runtime_snapshot=lambda: [_NON_POOLED_ENTRY])
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=harness)
+        result = await _call_get_task_runtime_state(server)
+        assert result['tasks'][0]['queued_work'] is None
+
+    async def test_out_of_vocab_edge_state_degrades_to_isolated_error_entry(self, tmp_path: Path):
+        bogus = _with_queued_work(
+            _NON_POOLED_ENTRY,
+            built_on=(_edge('41', 3, EdgeKind.LOCK, _AttemptState.BOGUS),),
+            sealed_holders={},
+            merge_entry_wait=(),
+        )
+        harness = types.SimpleNamespace(task_runtime_snapshot=lambda: [bogus, _POOLED_ENTRY])
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=harness)
+        result = await _call_get_task_runtime_state(server)
+        degraded, healthy = result['tasks']
+        assert degraded['task_id'] == 7
+        assert degraded['queued_work'] is None
+        assert degraded['loops'] is None
+        assert 'wire-contract violation' in degraded['error']
+        assert healthy == _POOLED_EXPECTED
+
+    async def test_a_real_queued_work_view_projects_onto_the_wire(self, tmp_path: Path):
+        """The orchestrator's own view, not a stand-in, passes the projection unchanged."""
+        from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
+        from orchestrator.lock_table import Edge
+        from orchestrator.queued_work_view import queued_work_view
+        from orchestrator.workflow_types import WorkflowState
+        from shared.scheduler_state import HolderRoles
+
+        register = AttemptRegister()
+        sealed = register.create('41', AttemptOrigin.CLAIM)
+        register.seal(sealed)
+        working = register.create('40', AttemptOrigin.CLAIM)
+        mine = register.create('7', AttemptOrigin.CLAIM)
+        facet = queued_work_view(
+            '7',
+            phase=WorkflowState.MERGE,
+            attempts=register,
+            edges=(
+                Edge(attempt=mine, built_on=sealed, kind=EdgeKind.LOCK),
+                Edge(attempt=mine, built_on=working, kind=EdgeKind.DEPENDENCY),
+            ),
+            holder_roles={'f.py': HolderRoles(writers=('7',), sealed=('41',))},
+            held_keys=('f.py',),
+        )
+        entry = types.SimpleNamespace(**{**vars(_NON_POOLED_ENTRY), 'queued_work': facet})
+        harness = types.SimpleNamespace(task_runtime_snapshot=lambda: [entry])
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=harness)
+        result = await _call_get_task_runtime_state(server)
+        edges = [
+            {'task_id': '41', 'attempt': sealed.serial, 'kind': 'lock', 'state': 'sealed'},
+            {'task_id': '40', 'attempt': working.serial, 'kind': 'dependency', 'state': 'working'},
+        ]
+        assert result['tasks'][0]['queued_work'] == {
+            'built_on': edges,
+            'sealed_holders': {'f.py': ['41']},
+            'merge_entry_wait': edges,
+        }
+        assert result['tasks'][0]['error'] is None

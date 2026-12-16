@@ -40,7 +40,12 @@ from shared.mcp_markup_middleware import (
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.merge_state import CANCEL_STATES, MergeReason, MergeState
 from shared.storm_counter import StormCounter
-from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
+from shared.task_runtime_state import (
+    BuiltOnAttempt,
+    QueuedWorkEntry,
+    TaskRuntimeEntry,
+    TaskRuntimeSnapshot,
+)
 from shared.uuid_prefix_guard import (
     FACT_UUID_PREFIX_DETECTED,
     STORM_COUNTED_OUTCOMES,
@@ -796,6 +801,30 @@ def _project_root_refusal(identity: StoreIdentity, project_root: str) -> str | N
     )
 
 
+def _project_queued_work(facet: Any) -> QueuedWorkEntry | None:
+    """Project a duck-typed ``orchestrator.queued_work_view.QueuedWorkView`` (or None) onto the wire.
+
+    Raises ``ValidationError`` for an edge outside the wire vocabulary; the
+    caller's per-task degrade path takes it.
+    """
+    if facet is None:
+        return None
+
+    def edges(views: Any) -> tuple[BuiltOnAttempt, ...]:
+        return tuple(
+            BuiltOnAttempt.model_validate(
+                {'task_id': e.task_id, 'attempt': e.attempt, 'kind': e.kind, 'state': str(e.state)}
+            )
+            for e in views
+        )
+
+    return QueuedWorkEntry(
+        built_on=edges(facet.built_on),
+        sealed_holders={key: tuple(holders) for key, holders in facet.sealed_holders.items()},
+        merge_entry_wait=edges(facet.merge_entry_wait),
+    )
+
+
 def _project_task_runtime_entry(s: Any) -> TaskRuntimeEntry:
     """Project one duck-typed ``TaskRuntimeState``-shaped object into the
     wire-checked ``TaskRuntimeEntry`` (used by ``get_task_runtime_state``).
@@ -812,7 +841,9 @@ def _project_task_runtime_entry(s: Any) -> TaskRuntimeEntry:
     every other task must still render on the dashboard.
     ``TaskRuntimeEntry.model_construct`` (bypasses validation) is used for
     the fallback so a pathological double-fault (e.g. ``task_id`` itself
-    also being malformed) still cannot raise.
+    also being malformed) still cannot raise. The ``queued_work`` facet
+    (task 12593, read with ``getattr`` so older stand-ins without it still
+    project) degrades the same way.
     """
     try:
         return TaskRuntimeEntry(
@@ -825,6 +856,7 @@ def _project_task_runtime_entry(s: Any) -> TaskRuntimeEntry:
             phase=s.phase,
             lane_state=s.lane_state,
             error=getattr(s, 'error', None),
+            queued_work=_project_queued_work(getattr(s, 'queued_work', None)),
         )
     except ValidationError as exc:
         logger.warning(
@@ -842,6 +874,7 @@ def _project_task_runtime_entry(s: Any) -> TaskRuntimeEntry:
             phase=None,
             lane_state=None,
             error=f'wire-contract violation: {exc}'[:200],
+            queued_work=None,
         )
 
 

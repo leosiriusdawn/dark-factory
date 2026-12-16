@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,6 +44,7 @@ from orchestrator.restored_hold import RestoredHoldKind
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
+from orchestrator.task_runtime import TaskRuntimeState
 
 
 class StopAtFirstAgent(RuntimeError):
@@ -59,14 +60,22 @@ class AgentView:
     head: str
     holders: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
     event_types: tuple[str, ...]
+    #: The harness's runtime snapshot at that call, when the rig was given one to read.
+    runtime: tuple[TaskRuntimeState, ...] = ()
 
 
 class FirstAgentCall:
     """Stands in for ``orchestrator.workflow.invoke_with_cap_retry``, the agent CLI and its usage gate: records the first call, then stops the run."""
 
-    def __init__(self, scheduler: Scheduler, store: EventStore) -> None:
+    def __init__(
+        self,
+        scheduler: Scheduler,
+        store: EventStore,
+        runtime: Callable[[], list[TaskRuntimeState]] | None = None,
+    ) -> None:
         self._scheduler = scheduler
         self._store = store
+        self._runtime = runtime
         self.view: AgentView | None = None
 
     async def __call__(self, **kwargs: Any) -> Any:
@@ -81,6 +90,7 @@ class FirstAgentCall:
                     event['event_type']
                     for event in self._store.fetch_events_after(tuple(EventType), 0, 100_000)
                 ),
+                runtime=tuple(self._runtime()) if self._runtime is not None else (),
             )
         raise StopAtFirstAgent('the first agent call is recorded')
 
@@ -205,7 +215,7 @@ class LaunchRig:
         return await self.scheduler.acquire_next()
 
     async def run_slot(self, assignment: TaskAssignment) -> SlotRun:
-        agent = FirstAgentCall(self.scheduler, self.store)
+        agent = FirstAgentCall(self.scheduler, self.store, self.harness.task_runtime_snapshot)
         self.monkeypatch.setattr('orchestrator.workflow.invoke_with_cap_retry', agent)
         permit = asyncio.Semaphore(1)
         await permit.acquire()

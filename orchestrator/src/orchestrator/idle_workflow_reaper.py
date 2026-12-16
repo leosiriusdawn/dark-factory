@@ -40,6 +40,7 @@ from orchestrator.config import IdleWorkflowReaperConfig, ProgressAgeConfig
 from orchestrator.lock_table import Edge
 from orchestrator.pause_floor import PauseFloor
 from orchestrator.progress_age import HeldSlot, ProgressAge, measure, read_slot_events
+from orchestrator.queued_work_view import merge_entry_waits
 from orchestrator.strict_event_reads import EventReadError
 from orchestrator.workflow_eviction import EvictionResult, EvictionTarget
 from orchestrator.workflow_types import WorkflowState
@@ -74,12 +75,11 @@ def owned_wait(
     current = attempts.current(task_id)
     if current is not None and attempts.state(current) is AttemptState.SEALED:
         return f'attempt {current.serial} is sealed'
-    if phase is not WorkflowState.MERGE:
+    waits = merge_entry_waits(phase, attempts, edges)
+    if not waits:
         return None
-    for edge in edges:
-        if attempts.state(edge.built_on) is not AttemptState.ENDED:
-            return f'waits at merge entry on live attempt {edge.built_on.serial} of task {edge.built_on.task_id}'
-    return None
+    first = waits[0].built_on
+    return f'waits at merge entry on live attempt {first.serial} of task {first.task_id}'
 
 
 class IdleEvictionLedger:

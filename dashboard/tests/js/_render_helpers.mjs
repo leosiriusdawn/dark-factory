@@ -1,6 +1,7 @@
 // Plumbing shared by the jsdom render suites (jsx_render.test.mjs,
 // jsx_render_quality.test.mjs, jsx_render_memory.test.mjs,
 // jsx_render_overview.test.mjs, jsx_render_task_deps.test.mjs,
+// jsx_render_task_built_on.test.mjs,
 // jsx_render_escalations.test.mjs, render_app_shell.test.mjs,
 // render_asset_skew.test.mjs): opening a dashboard window that must stay
 // console.error-free, or one whose contained throws the test checks itself;

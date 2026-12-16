@@ -257,6 +257,7 @@ from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
 from orchestrator.queued_work_launch import launch_for
 from orchestrator.queued_work_settle import close_settle_alarms
+from orchestrator.queued_work_view import queued_work_lookup
 from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (
@@ -417,7 +418,7 @@ from orchestrator.workflow_eviction import (
     parks_for_a_human,
     wedged_l1_due,
 )
-from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON
+from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON, WorkflowState
 from orchestrator.worktree_identity import identities_match, read_worktree_title
 from orchestrator.zero_progress_requeue import (
     ZeroProgressRequeueTracker,
@@ -15762,6 +15763,11 @@ class Harness:
         workflow = self._slot_workflow_registry().get(task_id)
         return workflow.claimant_run_id if workflow is not None else None
 
+    def slot_workflow_phase(self, task_id: str) -> WorkflowState | None:
+        """The phase of *task_id*'s built workflow, or None while its slot has built none."""
+        workflow = self._slot_workflow_registry().get(task_id)
+        return workflow.state if workflow is not None else None
+
     def _claimant_lease(self) -> ClaimantLease:
         """This process's claimant lease, lazily created when absent (``_cancel_causes``'s idiom)."""
         lease = getattr(self, '_claimant_lease_instance', None)
@@ -19734,9 +19740,20 @@ class Harness:
         Thin delegator to :func:`orchestrator.task_runtime.build_task_runtime_snapshot`
         — synchronous and side-effect-free, reading local disk via this
         harness's own git_ops/event_store, for a later MCP tool to project
-        to the dashboard's wire schema.
+        to the dashboard's wire schema. Each entry's ``queued_work`` facet is
+        read from one guarded read of the lock table's holder views, the
+        attempt register and the slot workflow's phase
+        (:func:`orchestrator.queued_work_view.queued_work_lookup`).
         """
-        return build_task_runtime_snapshot(git_ops=self.git_ops, event_store=self.event_store)
+        queued_work = queued_work_lookup(
+            self.scheduler.lock_table,
+            attempts=self.scheduler.attempts,
+            built_on_of=self.scheduler.built_on_of,
+            phase_of=self.slot_workflow_phase,
+        )
+        return build_task_runtime_snapshot(
+            git_ops=self.git_ops, event_store=self.event_store, queued_work=queued_work,
+        )
 
     def force_unhalt_merge_queue(self, reason: str) -> dict[str, Any]:
         """Operator escape hatch for orphan halts (no escalation owns the halt).
