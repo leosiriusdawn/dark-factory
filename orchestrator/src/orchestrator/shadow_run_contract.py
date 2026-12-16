@@ -53,7 +53,6 @@ class CellEndReason(StrEnum):
     CREDITS_EXHAUSTED = ShadowSkipReason.CREDITS_EXHAUSTED.value
     PROVIDER_LIMIT = 'provider_limit'
     RUNNER_RAISED = 'runner_raised'
-    CANCELLED_AT_SHUTDOWN = 'cancelled_at_shutdown'
     STUCK = 'stuck'
     LOST_TO_RESTARTS = 'lost_to_restarts'
 

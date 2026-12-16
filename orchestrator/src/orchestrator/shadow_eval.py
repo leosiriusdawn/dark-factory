@@ -1005,8 +1005,8 @@ class ShadowCoordinator:
     def _spawn(self, request: CellRequest) -> None:
         """Start the cell's drive, the one place a drive is created; none once closing.
 
-        A cell inserted after shutdown has begun therefore starts no work, and
-        ``aclose``'s closing sweep writes its successor.
+        A cell inserted after shutdown has begun therefore starts no work and
+        stays held, for the next start's ``reconcile_on_start`` to re-run or end.
         """
         if self._closing:
             return
@@ -1017,18 +1017,17 @@ class ShadowCoordinator:
         drive.add_done_callback(self._drives.discard)
 
     async def _drive(self, request: CellRequest) -> None:
-        """Run one cell through its lifecycle; every exit writes the cell's successor.
+        """Run one cell through its lifecycle; every exit but a cancel writes the cell's successor.
 
-        Every exit also releases the worktree, if ``prepare`` returned one.
+        A cancelled drive (shutdown) leaves its cell held for the next start's
+        ``reconcile_on_start``. Every exit releases the worktree, if
+        ``prepare`` returned one.
         """
         cell_id = request.cell.cell_id
         worktree: Path | None = None
         try:
             worktree = await self._deps.runner.prepare(request)
             await self._run_prepared(request, worktree)
-        except asyncio.CancelledError:
-            await self._fail_held(cell_id, CellEndReason.CANCELLED_AT_SHUTDOWN.value)
-            raise
         except Exception as exc:
             logger.warning('shadow cell %s: runner raised', cell_id, exc_info=True)
             await self._fail_held(cell_id, runner_raised_reason(exc))
@@ -1448,24 +1447,6 @@ class ShadowCoordinator:
         except Exception:
             logger.exception('shadow coordinator: %s failed', doing)
 
-    def _fail_still_held(self) -> list[ShadowCell]:
-        held = self._deps.store.find_shadow_cells(
-            self._query(states=_HELD_STATES, run_id=self.run_id),
-        )
-        return self._fail_cells(held, CellEndReason.CANCELLED_AT_SHUTDOWN)
-
-    def _fail_cells(self, cells: Sequence[ShadowCell], reason: CellEndReason) -> list[ShadowCell]:
-        """Fail each cell from the held state it was read in; one that moved on is skipped."""
-        change = CellChange(ShadowCellState.FAILED, self._deps.clock(), reason=reason.value)
-        failed: list[ShadowCell] = []
-        for cell in cells:
-            successor = self._deps.store.advance_shadow_cell(
-                cell.cell_id, expected=cell.state, change=change,
-            )
-            if successor is not None:
-                failed.append(successor)
-        return failed
-
     # -- storm escape -------------------------------------------------------
 
     def storm_state(self) -> StormState:
@@ -1618,24 +1599,19 @@ class ShadowCoordinator:
             await asyncio.gather(*running, return_exceptions=True)
 
     async def aclose(self) -> None:
-        """Cancel every drive, then fail whatever cell this run still holds (INV-6).
+        """Cancel every trigger, then every drive, releasing each drive's worktree.
 
-        Closing begins before the first await, so no drive starts after it. A
-        cell inserted by a drive cancelled mid-open, such as consequence leg 2,
-        gets no drive, and the closing sweep fails it from ``sampled``; so
-        does a drive cancelled before its first step, which never wrote its
-        own successor. An insert that lands after the sweep, such as one from
-        an ``on_phase`` arriving once closing has begun, is left to the next
-        start's ``reconcile_on_start``; task 7674 makes that open refuse.
-
-        Triggers are cancelled before drives, so none opens a cell mid-close.
-        The steward lineages close last, once no drive holds their worktrees.
+        Every cell this run holds is left held, for the next start's
+        ``reconcile_on_start`` to re-open or end (task 11773). Closing begins
+        before the first await, so no drive starts after it: a cell inserted
+        by a drive cancelled mid-open, such as consequence leg 2, stays
+        ``sampled`` with no drive. Triggers are cancelled before drives, so
+        none opens a cell mid-close. The steward lineages close last, once no
+        drive holds their worktrees.
         """
         self._closing = True
         await _cancel_and_gather(self._triggers)
         await _cancel_and_gather(self._drives)
-        for cell in await asyncio.to_thread(self._fail_still_held):
-            await self._emit_ended(cell)
         await self._steward_lineages('closing steward lineages', lambda lineages: lineages.aclose())
 
     # -- events -------------------------------------------------------------

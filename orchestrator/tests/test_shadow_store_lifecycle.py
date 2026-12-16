@@ -166,7 +166,7 @@ class TestAdvanceShadowCell:
         'stored,change',
         [
             (_S.SAMPLED, CellChange(state=_S.FAILED, at=_AT, reason='runner_raised:OSError')),
-            (_S.OPENED, CellChange(state=_S.FAILED, at=_AT, reason='cancelled_at_shutdown')),
+            (_S.OPENED, CellChange(state=_S.FAILED, at=_AT, reason='lost_to_restarts')),
             (_S.RUNNING, CellChange(state=_S.AWAITING_REFERENCE, at=_AT)),
             (_S.RUNNING, CellChange(state=_S.CAP_EXCLUDED, at=_AT, reason='credits_exhausted')),
         ],
