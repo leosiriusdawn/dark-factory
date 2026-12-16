@@ -361,17 +361,31 @@ class Settling:
     entry: SettleEntry | None = None
     #: The settle's entry reader; the scene's ledger, read for a marked N, when None.
     read_entry: Callable[[], Awaitable[SettleEntry]] | None = None
+    #: The settle; built by the first start().
+    settle: QueuedWorkSettle | None = None
     task: asyncio.Task | None = None
 
     async def _leave_window(self) -> None:
         self.windows_left.append(self.scene.clock.now)
 
     async def start(self) -> None:
+        """Run the settle as a task; a later call runs the SAME settle again.
+
+        That is the workflow's way back: TaskWorkflow._run_settle
+        (orchestrator/src/orchestrator/workflow.py) keeps its settle across
+        merge entries, so a merge entry after a VerifyRed calls run() again
+        on the instance that answered it.
+        """
+        if self.settle is None:
+            self.settle = await self._build()
+        self.task = asyncio.create_task(self.settle.run())
+
+    async def _build(self) -> QueuedWorkSettle:
         entry = self.entry if self.entry is not None else await _entry(self.scene)
         read_entry = self.read_entry or functools.partial(
             read_settle_entry, self.scene.ledger, N_BRANCH, marked=True,
         )
-        settle = QueuedWorkSettle(
+        return QueuedWorkSettle(
             N,
             entry,
             read_entry=read_entry,
@@ -388,10 +402,9 @@ class Settling:
             leave_pre_enqueue_window=self._leave_window,
             monotonic=self.scene.clock,
         )
-        self.task = asyncio.create_task(settle.run())
 
     async def waits(self, count: int) -> None:
-        """Until the settle has begun its *count*-th wait (it is waiting now)."""
+        """Until the settle has begun its *count*-th wait (it is waiting now); counted across runs."""
         await _until(lambda: len(self.wait.timeouts) >= count and self.wait.waiting.is_set())
         assert len(self.wait.timeouts) == count, self.wait.timeouts
 
@@ -966,6 +979,10 @@ def _alerting(scene: SettleScene, monkeypatch: pytest.MonkeyPatch, *, alert_secs
     monkeypatch.setattr(scene.config.early_start, 'merge_entry_alert_secs', alert_secs)
 
 
+#: A second run() of one settle (the workflow's way back) inherited the first run's filed-alarm flags.
+_SECOND_RUN_DEFECT = 'followup:12590:9ed02edd1e879350'
+
+
 class TestTheWaitAlarm:
     async def test_a_long_wait_files_one_non_gating_escalation_that_closes_when_the_wait_ends(
         self, schedulers, tmp_path, monkeypatch,
@@ -1015,6 +1032,45 @@ class TestTheWaitAlarm:
 
         assert _alarms(scene) == []
         assert [esc.status for esc in _alarms(scene, status=None)] == ['resolved']
+
+    @pytest.mark.defect(_SECOND_RUN_DEFECT)
+    async def test_a_second_run_after_the_way_back_files_its_own_wait_alarm(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        _alerting(scene, monkeypatch)
+        settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify([False]))
+        await settling.start()
+
+        # The first run waits long enough to alarm, then re-stacks onto a red verify.
+        await settling.waits(1)
+        await settling.wait.elapse()
+        await settling.waits(2)
+        await settling.wait.elapse()
+        await settling.waits(3)
+        [first] = _alarms(scene, category=queued_work_settle.WAIT_CATEGORY)
+        scene.reopen('S')
+        await settling.waits(4)
+        await scene.reseal('S', new_tip=True)
+        assert settling.task is not None
+        assert await wait_responsive(settling.task, label='the settle returns its verdict') == VerifyRed(after_restack=True)
+        assert _alarms(scene) == []
+        assert [esc.status for esc in _alarms(scene, status=None) if esc.id == first.id] == ['resolved']
+
+        # The way back: the same settle runs again at the next merge entry.
+        await settling.start()
+        await settling.waits(5)
+        assert _alarms(scene, category=queued_work_settle.WAIT_CATEGORY) == []
+        await settling.wait.elapse()
+        await settling.waits(6)
+        assert _alarms(scene, category=queued_work_settle.WAIT_CATEGORY) == [], 'this run has waited only one poll'
+        await settling.wait.elapse()
+        await settling.waits(7)
+
+        [second] = _alarms(scene, category=queued_work_settle.WAIT_CATEGORY)
+        assert second.id != first.id
+        assert len(_waiting_rows(scene)) == 2
+        assert len(settling.windows_left) == 2
+        await settling.stop()
+        assert _alarms(scene) == []
 
 
 class TestTheUnknownStreakAlarm:
@@ -1069,6 +1125,53 @@ class TestTheUnknownStreakAlarm:
 
         assert _alarms(scene) == []
         await settling.stop()
+
+    async def test_a_second_run_after_the_way_back_files_its_own_unknown_alarm(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        streak = scene.config.early_start.unknown_streak_alert
+        assert streak >= 2, 'the second run must have a round before its alarm'
+        scene.reopen('S')
+        await scene.reseal('S', new_tip=True)
+        real = scene.store.latest_merge_finalized
+        faulty = {'on': True}
+
+        def flaky(*args, **kwargs):
+            if faulty['on']:
+                raise RuntimeError('injected read failure')
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(scene.store, 'latest_merge_finalized', flaky)
+        settling = Settling(scene, VirtualWait(scene.clock), verify=ScriptedVerify([False]))
+        await settling.start()
+
+        # The first run alarms on its unknown streak, then re-stacks onto a red verify.
+        await settling.waits(1)
+        for asked in range(2, streak + 1):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+        [first] = _alarms(scene, category=queued_work_settle.UNKNOWN_CATEGORY)
+        faulty['on'] = False
+        await settling.wait.elapse()
+        assert settling.task is not None
+        assert await wait_responsive(settling.task, label='the settle returns its verdict') == VerifyRed(after_restack=True)
+        assert _alarms(scene) == []
+        assert [esc.status for esc in _alarms(scene, status=None) if esc.id == first.id] == ['resolved']
+
+        # The way back: the same settle runs again, and its own streak alarms.
+        faulty['on'] = True
+        await settling.start()
+        await settling.waits(streak + 1)
+        for asked in range(2, streak):
+            await settling.wait.elapse()
+            await settling.waits(streak + asked)
+        assert _alarms(scene, category=queued_work_settle.UNKNOWN_CATEGORY) == []
+        await settling.wait.elapse()
+        await settling.waits(2 * streak)
+
+        [second] = _alarms(scene, category=queued_work_settle.UNKNOWN_CATEGORY)
+        assert second.id != first.id
+        await settling.stop()
+        assert _alarms(scene) == []
 
 
 class TestCloseSettleAlarms:
