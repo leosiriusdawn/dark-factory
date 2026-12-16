@@ -470,7 +470,7 @@ def _blocked_runner(tmp_path) -> FakeRunner:
 
 async def _close_while_running(rig: CoordinatorRig) -> None:
     await wait_responsive(rig.runner.run_started.wait(), label='the shadow run starts')
-    await asyncio.wait_for(rig.coordinator.aclose(), timeout=5)
+    await wait_responsive(rig.coordinator.aclose(), label='the coordinator closes')
 
 
 @pytest.mark.asyncio
