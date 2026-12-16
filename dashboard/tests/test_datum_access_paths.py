@@ -455,10 +455,6 @@ def _producer_modules() -> frozenset[str]:
 _PRODUCER_MODULES = _producer_modules()
 
 
-def _in_producer_package(module: str) -> bool:
-    return module in _PRODUCER_MODULES
-
-
 def _dotted(node: ast.expr) -> str | None:
     """``a.b.c`` for a chain of attributes on a name; None for anything else."""
     if isinstance(node, ast.Name):
@@ -542,7 +538,7 @@ def find_quality_source_uses(source: str) -> list[AccessUse]:
         alias.asname or alias.name: alias.name
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom) and node.module is not None
-        and _in_producer_package(node.module)
+        and node.module in _PRODUCER_MODULES
         for alias in node.names
         if alias.name in GUARDED_QUALITY_READS
     }
