@@ -65,3 +65,27 @@ A wrong shape is a ValidationError quoting the accepted shape. A declaration you
 
 Reply. stores_written and memory_ids say where the write landed: Mem0 has landed only when stores_written lists mem0 and memory_ids is non-empty. stores_pending_retry=['mem0'] means the embedding provider failed transiently and the server keeps retrying. task_facts gives the live status of each task the content names or entities declares; status words in your text are history. unverified_claim flags a commit or ticket claim in the content that could not be confirmed; the write is stored anyway.
 """
+
+SEARCH_DESCRIPTION = """\
+Search both memory stores. The query is routed automatically: entity, relational and temporal queries to Graphiti, preference and procedural queries to Mem0, broad queries to both. Graphiti results are entity edges (facts) whose ids are edge UUIDs.
+
+Args:
+- query: natural-language query.
+- project_id: project scope (required).
+- categories: filter to these taxonomy categories (optional).
+- stores: force "graphiti" and/or "mem0" (optional; default automatic).
+- limit: maximum top-level results, a positive int (default 10; above 1000 it is capped at 1000).
+- agent_id, session_id: FILTERS on who wrote the memory (optional).
+- include_planned: include planning-episode results, excluded by default (default False).
+- caller_agent_id, caller_task_id: record who is ASKING; they never filter.
+
+Reply. {'results': [...]}, plus degraded, failed_stores and failed_store_diagnostics only when a selected store failed.
+
+Grouping. A child record (an amendment or sighting, whose metadata carries parent_id) folds into its parent's result, and a child-only match is replaced by the parent, so fewer than limit results is normal. A result with children carries a grouped block: amendment_count and sighting_count are exact, while the amendments list is truncated (marked truncated: True), so never read it as the whole set. A matched child's full text is in grouped['matched_children'], or in its amendments entry, marked matched: True. grouped['children_unavailable'] means the child read FAILED, not that there are none. A top-level parent_unresolved: True marks a child whose parent could not be found.
+
+Attribution. Each top-level result carries agent_id (the writer), task_id (the writer's metadata task_id) and project_id beside created_at, null when unrecorded. project_id is the scope the record is stored under, not its origin; Graphiti results carry no agent_id or task_id.
+
+topic_anchored: True marks a topic's canonical record pinned into the window by rule because a returned result carries its metadata.topic. Its position is by order, so its relevance_score is meaningless. The window stays limit long.
+
+task_facts gives the live status of the tasks the results are about or mention, read from the task store: status words inside memory text are history. It is {'unavailable': <reason>} when no task store is configured or the read failed.
+"""

@@ -181,6 +181,7 @@ from fused_memory.server.add_memory_replay import AddMemoryReplay, WriteAttempt,
 from fused_memory.server.agent_tool_descriptions import (
     ADD_MEMORY_DESCRIPTION,
     GET_STATUSES_DESCRIPTION,
+    SEARCH_DESCRIPTION,
 )
 from fused_memory.server.consolidation import (
     ProposalLimits,
@@ -4747,7 +4748,7 @@ def create_mcp_server(
     # Read tools
     # ------------------------------------------------------------------
 
-    @mcp.tool()
+    @mcp.tool(description=SEARCH_DESCRIPTION)
     @mcp_tool_errors()
     async def search(
         query: str,
