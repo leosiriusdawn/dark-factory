@@ -475,6 +475,25 @@ class TestBashGitMutation:
         (call,) = _bash_calls(command)
         assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
 
+    @pytest.mark.defect('review:3992:f57c53cf27bc')
+    @pytest.mark.parametrize(
+        'command',
+        [
+            # Shapes of corpus sessions 140538bb and 0a62d361: an apostrophe in a
+            # here-doc body used to make the whole line untokenisable.
+            "cd /r; cat > /tmp/m.msg <<'MSGEOF'\nfix: the sweep's reported count\nMSGEOF\n"
+            'out=$(git commit --only a.py -F /tmp/m.msg)',
+            "cd /r && git add a && git commit -F - <<'EOF'\nThe test's intent\nEOF",
+            # A here-doc fed to a shell is a script.
+            "bash <<'EOF'\ngit push origin main\nEOF",
+            # Still untokenisable after the here-doc pass: fail closed on the raw text.
+            "echo 'unterminated; git -C /r commit -m x",
+        ],
+    )
+    def test_an_untokenisable_or_here_doc_git_mutation_is_captured(self, command: str) -> None:
+        (call,) = _bash_calls(command)
+        assert (call.name, call.mutation_class, call.chartered) == ('Bash', 'bash_git_mutation', False)
+
     @pytest.mark.parametrize(
         'command',
         [
@@ -491,6 +510,8 @@ class TestBashGitMutation:
             "echo 'git push'",
             'grep -n "git commit" notes.md',
             "echo 'unterminated",
+            "cat > /tmp/m <<'EOF'\nit's a read\nEOF\ngit log -1",
+            'x=$((1<<2)); git status',
             'git worktree list | head -20',
             'git -C /home/leo/src/reify worktree list | grep -i 5854',
             'git stash list',

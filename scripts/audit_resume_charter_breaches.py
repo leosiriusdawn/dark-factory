@@ -362,6 +362,49 @@ def text_of(content: object) -> str | None:
     return '\n'.join(texts) if texts else None
 
 
+#: A here-doc operator and its delimiter (`<<EOF`, `<<-'EOF'`, `<< "MSG"`), never a
+#: here-string (`<<<`) nor a shift (`1<<2`): a delimiter starts with a letter or `_`.
+_HEREDOC = re.compile(r"""(?<!<)<<(-?)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2""")
+#: git, its global options, then a subcommand: the fail-closed raw-text test for a
+#: line the tokeniser cannot read.
+_RAW_GIT_SUBCOMMAND = re.compile(
+    r'\bgit((?:[ \t]+(?:-[Cc]|--git-dir|--work-tree|--namespace)[ \t]+\S+|[ \t]+-\S+)*)[ \t]+([a-z][a-z-]*)'
+)
+
+
+def _split_heredocs(command: str) -> tuple[str, list[str]]:
+    """*command* with every here-doc body removed, and the removed bodies.
+
+    shlex does not understand here-docs, so a body line holding a lone apostrophe
+    (`fix: don't drop the lane`) would make the whole command untokenisable.
+    """
+    kept: list[str] = []
+    bodies: list[str] = []
+    pending: list[tuple[str, bool]] = []
+    body: list[str] = []
+    for line in command.split('\n'):
+        if pending:
+            delimiter, strip_tabs = pending[0]
+            if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+                bodies.append('\n'.join(body))
+                body = []
+                pending.pop(0)
+            else:
+                body.append(line)
+            continue
+        kept.append(line)
+        pending = [(match[3], bool(match[1])) for match in _HEREDOC.finditer(line)]
+    if pending:
+        bodies.append('\n'.join(body))
+    return '\n'.join(kept), bodies
+
+
+def _raw_git_mutation(text: str) -> bool:
+    """Fail closed for an untokenisable line: whether its raw text names git with a
+    subcommand GIT_MUTATION_RULES lists, whatever that subcommand's arguments."""
+    return any(match[2] in GIT_MUTATION_RULES for match in _RAW_GIT_SUBCOMMAND.finditer(text))
+
+
 def _shell_tokens(command: str) -> list[str] | None:
     lexer = shlex.shlex(command, posix=True, punctuation_chars=_SHELL_PUNCTUATION)
     lexer.whitespace = ' \t\r'
@@ -432,12 +475,18 @@ def _mutates(git_args: list[str]) -> bool:
 def is_git_mutation(command: str) -> bool:
     """Whether any simple command in a shell line runs a mutating git subcommand.
 
-    The script of a `bash -c` / `sh -lc` segment is examined the same way. An
-    unparseable line (an unterminated quote) answers False.
+    The script of a `bash -c` / `sh -lc` segment, and every here-doc body (it may
+    feed a shell), are examined the same way. A line the tokeniser still cannot
+    read (an unterminated quote) fails closed: it is captured when its raw text
+    names a mutating git subcommand (_raw_git_mutation), since for an audit
+    population omission is the dangerous direction.
     """
-    tokens = _shell_tokens(_REDIRECTION_FD.sub('', command))
+    stripped, bodies = _split_heredocs(command)
+    if any(is_git_mutation(body) for body in bodies):
+        return True
+    tokens = _shell_tokens(_REDIRECTION_FD.sub('', stripped))
     if tokens is None:
-        return False
+        return _raw_git_mutation(stripped)
     for segment in _segments(tokens):
         args = _git_args(segment)
         if args and _mutates(args):
