@@ -17,6 +17,8 @@ from _transcript_fixtures import (
     assistant_record,
     bash_launch,
     bg_launch_result,
+    observed_config_dir,
+    take_hook_errors,
     write_transcript,
 )
 
@@ -106,11 +108,9 @@ class TestBackgroundDetectorReadsBothNestings:
 # ── transcript_path: the locator ───────────────────────────────────────────
 
 
-class _UnreadableDir(type(Path())):
-    """A config dir whose glob raises, as a directory without read permission does."""
-
-    def glob(self, *args, **kwargs):
-        raise PermissionError('denied')
+def _raise_permission_error() -> None:
+    """A lookup hook that fails as globbing a directory without read permission does."""
+    raise PermissionError('denied')
 
 
 class TestTranscriptPath:
@@ -124,7 +124,13 @@ class TestTranscriptPath:
 
     def test_none_when_the_glob_raises(self, tmp_path: Path) -> None:
         write_transcript(tmp_path, 'sid-1', [{'type': 'user'}])
-        assert transcript_path(_UnreadableDir(tmp_path), 'sid-1') is None
+        take_hook_errors()
+        unreadable = observed_config_dir(tmp_path, _raise_permission_error)
+        assert transcript_path(unreadable, 'sid-1') is None
+        errors = take_hook_errors()
+        assert [type(e) for e in errors] == [PermissionError], (
+            f'the locator must have reached the raising glob exactly once; got {errors!r}'
+        )
 
     def test_readers_agree_with_the_locator(self, tmp_path: Path) -> None:
         write_transcript(tmp_path, 'sid-1', [assistant_record([]), {'type': 'user'}])

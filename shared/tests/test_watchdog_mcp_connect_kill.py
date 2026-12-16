@@ -34,7 +34,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _deferred_tools_delta import assistant, delta, failed_entry, user
-from _transcript_fixtures import observed_config_dir
+from _transcript_fixtures import (
+    assert_no_hook_errors,
+    observed_config_dir,
+    take_hook_errors,
+)
 from _watchdog_fakes import make_watchdog_proc
 
 from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
@@ -43,6 +47,14 @@ from shared.mcp_connect_status import FailedMcpServer
 from shared.transcript import read_transcript_records
 
 pytestmark = pytest.mark.medium
+
+
+@pytest.fixture(autouse=True)
+def _no_swallowed_hook_errors():
+    """Fail a test whose ObservedConfigDir hook raised (the locator swallows it)."""
+    take_hook_errors()
+    yield
+    assert_no_hook_errors()
 
 _SESSION_ID = '5020d28c-0000-4000-8000-000000000014'
 _REQUIRED = frozenset({'plan-tools'})

@@ -226,7 +226,8 @@ MOVED: dict[str, str] = {
     'is_resume_rejected': 'shared.cli_result.is_resume_rejected',
     'classify_cap_kill': 'shared.cli_result.classify_cap_kill',
     'BUDGET_EXHAUSTED_SUBTYPE': 'shared.cli_result.CliSubtype.ERROR_MAX_BUDGET_USD',
-    '_SCHEMA_OUTPUT_TOOL': 'shared.cli_result.SCHEMA_OUTPUT_TOOL',
+    # Defined in the transcript leaf since S20 γ; cli_result imports it from there.
+    '_SCHEMA_OUTPUT_TOOL': 'shared.transcript.SCHEMA_OUTPUT_TOOL',
     'AgentFailureClass': 'shared.agent_failure.AgentFailureClass',
     'AgentFailureKind': 'shared.agent_failure.AgentFailureKind',
     'build_failure_message': 'shared.agent_failure.build_failure_message',

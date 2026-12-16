@@ -135,12 +135,47 @@ def append_records(path: Path, records: Iterable[dict]) -> None:
             fh.write(json.dumps(record) + '\n')
 
 
+_HOOK_ERRORS: list[Exception] = []
+
+
+def take_hook_errors() -> list[Exception]:
+    """Every exception an ``on_lookup`` hook has raised since the last call, then clear.
+
+    A hook runs inside the locator's blanket ``except Exception``, which turns
+    the exception into a None read with only a DEBUG log. Without this record a
+    broken hook would show up only as a wrong read count or a run held until
+    its valve, never as its own traceback.
+    """
+    taken = list(_HOOK_ERRORS)
+    _HOOK_ERRORS.clear()
+    return taken
+
+
+def assert_no_hook_errors() -> None:
+    """Fail if an ``ObservedConfigDir`` hook raised since the last ``take_hook_errors``.
+
+    A suite that drives reads through an observed config dir calls
+    ``take_hook_errors()`` before each test and this after it (an autouse
+    fixture), so the failure names the test whose hook raised.
+    """
+    errors = take_hook_errors()
+    assert not errors, (
+        f'an ObservedConfigDir hook raised; the locator swallowed it into a None '
+        f'read, so the run did not see the transcript the test meant: {errors!r}'
+    )
+
+
 class ObservedConfigDir(type(Path())):
     """A config dir whose ``glob`` first calls ``on_lookup()`` on the calling thread.
 
     Every transcript read locates its file with exactly one ``config_dir.glob``,
     so one lookup is one read. The hook can record the thread, count the reads,
     hold a read, or append records the read will then see.
+
+    An exception the hook raises is recorded (``take_hook_errors``) and then
+    re-raised, so the locator under test sees it exactly as it would a failing
+    glob. The locator swallows it into a None read, which is why it is
+    recorded: ``assert_no_hook_errors`` fails a test whose hook raised.
 
     It subclasses ``type(Path())`` because direct ``Path`` subclassing needs
     Python 3.12 and this package supports 3.11. ``on_lookup`` defaults to None
@@ -152,7 +187,11 @@ class ObservedConfigDir(type(Path())):
 
     def glob(self, *args, **kwargs):
         if self.on_lookup is not None:
-            self.on_lookup()
+            try:
+                self.on_lookup()
+            except Exception as exc:
+                _HOOK_ERRORS.append(exc)
+                raise
         return super().glob(*args, **kwargs)
 
 

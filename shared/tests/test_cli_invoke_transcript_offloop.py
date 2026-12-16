@@ -66,9 +66,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _transcript_fixtures import (
     append_records,
+    assert_no_hook_errors,
     assistant_record,
     confirmed_bash_launch,
     observed_config_dir,
+    take_hook_errors,
     write_transcript,
 )
 from _watchdog_fakes import make_watchdog_proc, parse_kill_stderr
@@ -77,6 +79,14 @@ from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
 from shared.watchdog_bounds import KillRegime
 
 pytestmark = pytest.mark.medium
+
+
+@pytest.fixture(autouse=True)
+def _no_swallowed_hook_errors():
+    """Fail a test whose ObservedConfigDir hook raised (the locator swallows it)."""
+    take_hook_errors()
+    yield
+    assert_no_hook_errors()
 
 # ── Fake process builders ───────────────────────────────────────────────────
 # The hanging (watchdog-kill) proc is the shared one in _watchdog_fakes.py;
@@ -394,6 +404,14 @@ class TestStartupCompletionReadOffLoop:
         assert regime == KillRegime.SERVER_ERROR_STARTUP_GRACE.value, (
             f'Expected the kill to name the extended bound, which only a predicate '
             f'read answering True selects; got {regime!r}'
+        )
+        # The kill regime proves the predicate read HAPPENED; this proves the
+        # observed config dir SAW the reads, without which the thread-identity
+        # assertion below would pass vacuously on an empty list.  At least one
+        # 0-turn poll precedes the predicate read, so two lookups is the floor.
+        assert len(recorded) >= 2, (
+            f'Expected the observed config dir to see the 0-turn poll and the '
+            f'startup-completion predicate read; got {len(recorded)} lookup(s).'
         )
         assert loop_ident not in recorded, (
             f'A transcript read (the startup-completion predicate among them) ran on '

@@ -22,10 +22,12 @@ import pytest
 import startup_completion_fixtures as scf
 from _transcript_fixtures import (
     append_records,
+    assert_no_hook_errors,
     assistant_record,
     bash_launch,
     bg_launch_result,
     observed_config_dir,
+    take_hook_errors,
     write_transcript,
 )
 from _watchdog_fakes import ELAPSED_ROUNDING_SECS, make_watchdog_proc, parse_kill_stderr
@@ -72,6 +74,14 @@ from shared.vllm_bridge_route import VLLM_BRIDGE_ENV, BridgeSettings, bridge_off
 from shared.watchdog_bounds import KillRegime
 
 pytestmark = pytest.mark.medium
+
+
+@pytest.fixture(autouse=True)
+def _no_swallowed_hook_errors():
+    """Fail a test whose ObservedConfigDir hook raised (the locator swallows it)."""
+    take_hook_errors()
+    yield
+    assert_no_hook_errors()
 
 
 def _make_result(**overrides: Any) -> AgentResult:
@@ -5414,11 +5424,15 @@ class TestUnreadableTranscriptEscapeWiring:
     ):
         """Run the watchdog loop at millisecond cadence over a scripted real transcript.
 
-        Returns the number of transcript reads the run made.  Every read globs
-        the config dir once, so an observed config dir counts them, and before
-        read *i* it lays the transcript down as ``turns_script(i)`` says: None
-        removes it (the read is unreadable), *n* writes *n* assistant turns.
-        The normal-exit read after the child is released is counted too.
+        Returns the number of transcript POLLS the watchdog loop made.  Every
+        read globs the config dir once, so an observed config dir counts them,
+        and before read *i* it lays the transcript down as ``turns_script(i)``
+        says: None removes it (the read is unreadable), *n* writes *n*
+        assistant turns.  When a transcript is configured (config dir AND
+        session id), the normal-exit path reads it once more after the child is
+        released; that read is not a poll, so it is checked and subtracted
+        here. A watchdog that never polls therefore returns 0, and every
+        caller's ``reads >= required_reads`` precondition keeps its power.
 
         `required_reads` is the caller's stated precondition: the fake child stays
         pending until the watchdog has polled the transcript that many times, or
@@ -5472,7 +5486,12 @@ class TestUnreadableTranscriptEscapeWiring:
         # The process exited normally — no kill decision was taken, which is the
         # invariant the escape must not disturb.
         assert result.timed_out is False, 'the escape must not change the kill decision'
-        return reads[0]
+        exit_reads = 1 if (config_dir is not None and session_id) else 0
+        assert reads[0] >= exit_reads, (
+            f'the normal-exit path must read a configured transcript once; got '
+            f'{reads[0]} lookup(s) in total'
+        )
+        return reads[0] - exit_reads
 
     async def test_a_slow_read_cannot_starve_the_poll_count(self, tmp_path, caplog):
         """One slow transcript read must not decide how many polls a test gets.
