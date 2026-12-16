@@ -267,6 +267,10 @@ class TestClassification:
             'mcp__fused-memory__get_memory_by_id',
             'mcp__escalation__merge_status',
             'mcp__escalation__resolve_escalation_shas',
+            # Names the escalation server never served; each corpus call was refused client-side.
+            'mcp__escalation__get_merge_status',
+            'mcp__escalation__get_scheduler_state',
+            'mcp__escalation__get_task',
             'Read',
             'Grep',
             'ToolSearch',

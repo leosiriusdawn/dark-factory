@@ -116,9 +116,13 @@ MUTATION_CLASSES: Mapping[str, str] = MappingProxyType({
     'NotebookEdit': 'file_edit',
 })
 
-#: The declared reads of both servers: the reads in the union of their tool
-#: lists at c9136f2a7d (the charter commit) and on 2026-12-16.
+#: The MCP tool names the census does not capture: the reads in the union of
+#: both servers' tool lists at c9136f2a7d (the charter commit) and on
+#: 2026-12-16, plus names the escalation server never served that rotations
+#: called anyway. Each such call in the corpus was refused by the client
+#: ('No such tool available'), so it reached no server.
 READ_ONLY_MCP_TOOLS: frozenset[str] = frozenset({
+    *(f'{_ESC}{name}' for name in ('get_merge_status', 'get_scheduler_state', 'get_task')),
     *(f'{_ESC}{name}' for name in (
         'get_escalation', 'get_merge_halt_status', 'get_merge_queue', 'get_pending_escalations',
         'get_task_runtime_state', 'merge_status', 'get_task_escalation_history',
