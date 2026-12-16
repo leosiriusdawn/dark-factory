@@ -54,7 +54,6 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     'HELD_PRIORITIES',
-    'HOLDER_GATE_KEYS',
     'HOLDER_MINT_SOURCE',
     'PROTECTED_STATUSES',
     'WAITING_STATUSES',
@@ -109,7 +108,6 @@ __all__ = [
 
 HELD_PRIORITIES: Final = frozenset({'low', 'polish'})
 PROTECTED_STATUSES: Final = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED, TaskStatus.DEFERRED})
-HOLDER_GATE_KEYS: Final = frozenset({FOLLOWUP_HOLDER_METADATA_KEY, 'deferred_watch', 'trigger_met'})
 FOLLOWUP_MARKERS: Final = frozenset({FOLLOWUP_HOLDER_METADATA_KEY})
 HOLDER_MINT_SOURCE: Final = 'followup-holder-mint'
 WAITING_STATUSES: Final = frozenset(ACTIVE - {TaskStatus.DEFERRED})

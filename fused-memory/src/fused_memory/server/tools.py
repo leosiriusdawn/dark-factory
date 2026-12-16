@@ -10041,14 +10041,17 @@ def create_mcp_server(
                 and a ``deferral`` required: refused ``deferral_changed`` unless
                 the row is ``deferred`` now with the record named by
                 ``expected_stamped_at`` (omitted = no record).
-            release_holder: Must be the literal ``true`` for a follow-up holder to go
-                ``done``, ``cancelled`` or ``deferred``; without it that write is refused
-                ``followup_holder_protected`` with the holder's ``held_count``. Releasing the
-                holder releases every held follow-up at once, so it is a human act: each one
-                is promoted by human, with one ``followup_promoted`` event apiece, before
-                targeted reconciliation runs. A promotion failure after the status write is
-                reported in ``post_write_warnings``; passing it again on a holder already at
-                that status releases whatever is still held. Ignored on any other task. See
+            release_holder: Must be the literal ``true`` for any registered holder to go
+                ``done``, ``cancelled`` or ``deferred``; without it that write is refused with
+                the holder's ``held_count``: ``followup_holder_protected`` for the follow-up
+                holder, ``holder_protected`` (naming its ``marker``) for any other. Releasing a
+                holder releases every task held behind it at once, so it is a human act. Only
+                the follow-up holder's release promotes: each held follow-up is promoted by
+                human, with one ``followup_promoted`` event apiece, before targeted
+                reconciliation runs. Another holder's dependents are released by the satisfied
+                edge alone. A promotion failure after the status write is reported in
+                ``post_write_warnings``; passing it again on a holder already at that status
+                releases whatever is still held. Ignored on any other task. See
                 docs/task-authoring.md §3.4.
             children: Cancel only, single id only: one disposition per live child
                 ``get_cancel_children`` lists, keyed by its ``id`` (or
