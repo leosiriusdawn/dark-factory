@@ -9,19 +9,18 @@ from collections.abc import Callable
 from typing import ParamSpec, TypeVar
 
 import pytest
+from _lane_episode_fakes import Clock
 from _offline_lane_red_path_fixtures import (
-    DRIVE_BOUND_SECS,
+    LANE_COMMAND,
     RED_A,
     A,
     RedPathLane,
     Run,
-    first_set,
     lane_test_timeout,
+    stall_episode_saves,
 )
 
 from orchestrator.offline_lane_episode_state import CommandRecord, EpisodeStore
-
-pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 P = ParamSpec('P')
 T = TypeVar('T')
@@ -62,16 +61,12 @@ class ThreadPerSubmit(concurrent.futures.ThreadPoolExecutor):
 
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(lane_test_timeout(drives=1))
-async def test_a_save_attempted_under_the_stall_is_in_flight_until_the_stall_ends_then_refused(
-    tmp_path, monkeypatch,
-):
-    lane = await RedPathLane.open(tmp_path, monkeypatch)
-    store = EpisodeStore(lane.project_root, clock=lane.clock)
+async def test_a_save_attempted_under_the_stall_is_in_flight_until_the_stall_ends_then_refused(tmp_path):
+    store = EpisodeStore(tmp_path, clock=Clock())
 
-    with lane.stall_episode_saves() as attempted:
-        save = asyncio.ensure_future(asyncio.to_thread(store.save, CommandRecord.empty(lane.command_name)))
-        await first_set((attempted,), DRIVE_BOUND_SECS, 'the stalled episode save')
+    with stall_episode_saves() as attempted:
+        save = asyncio.ensure_future(asyncio.to_thread(store.save, CommandRecord.empty(LANE_COMMAND.name)))
+        await attempted.wait()
         assert not save.done()
 
     with pytest.raises(OSError):
@@ -80,6 +75,8 @@ async def test_a_save_attempted_under_the_stall_is_in_flight_until_the_stall_end
 
 
 @pytest.mark.asyncio
+@pytest.mark.medium
+@pytest.mark.usefixtures('code_default_config')
 @pytest.mark.timeout(lane_test_timeout(drives=2))
 async def test_a_drive_held_on_a_stalled_save_stops_the_worker_mid_save_when_the_save_runs_on_a_fresh_thread(
     tmp_path, monkeypatch,
@@ -88,7 +85,7 @@ async def test_a_drive_held_on_a_stalled_save_stops_the_worker_mid_save_when_the
     await lane.advance(RED_A, RED_A)
     asyncio.get_running_loop().set_default_executor(ThreadPerSubmit())
 
-    with lane.stall_episode_saves() as attempted:
+    with stall_episode_saves() as attempted:
         await lane.rerun(Run(passed=(A,)), until=attempted)
 
     live = lane.episode(A)
