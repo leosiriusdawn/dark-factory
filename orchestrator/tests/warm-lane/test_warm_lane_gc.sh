@@ -17,7 +17,10 @@
 #       reclaim missing --worktrees-dir or --base-target; --status-cmd is now
 #       an unknown flag (A8) — the Tier-3 machinery was removed (task 5326);
 #       a MISSING sibling scripts/lib_live_refs.sh fails LOUD with exit 2
-#       (wiring error) before argv is parsed (A9, task 5572 review)
+#       (wiring error) before argv is parsed (A9, task 5572 review); so does a
+#       missing sibling scripts/lib_warm_lane_worktrees.sh (A13, a port of reify
+#       task 8635's A11, renamed because test_warm_lane_gc_native.sh owns
+#       A10-A12; task 14277)
 #   B — reset a divergent FREE lane (seed-script invoked with resolved gen path)
 #   C — remove an orphaned-landed clean worktree
 #   D — always-reclaim (task 5326): a DIRTY POOL LANE is now RECLAIMED (reset),
@@ -32,6 +35,11 @@
 #       in test_warm_lane_gc_native.sh)
 #   G — combined PRD δ signal: pool lanes (clean + dirty) reset, orphan removed,
 #       ahead orphan + live-consumer lane + protect-glob preserved + summary line
+#   H — --mount derivation (the DF consumer contract), plus the worktrees-dir
+#       env contract (task 8635): REIFY_WARM_LANE_MOUNT / REIFY_WARM_LANE_WORKTREES
+#       are reclaim's AMBIENT default (H8/H9) but never fill half of the
+#       explicit --worktrees-dir/--base-target pair (H10), and the two retired
+#       gc names exit 2 before anything is reset (H7)
 #   K — disk-pressure fast-path: rm -rf target/ instead of an alpha reseed clone
 #       (--disk-pressure / REIFY_WARM_LANE_GC_DISK_PRESSURE); lanes reclaim via
 #       always-reclaim, no --status-cmd needed (task 5167, 5326). K5 pins that
@@ -127,6 +135,17 @@ source "$SCRIPT_DIR/test_helpers.sh"
 source "$SCRIPT_DIR/lib_warm_lane_gc_harness.sh"
 
 echo "=== scripts/warm-lane-gc.sh hermetic tests (task 4717) ==="
+
+# Ambient-env hygiene (task 8635): scrub every warm-lane worktrees name, current
+# and retired, before the first invocation. Once gc reclaim gains an ambient
+# default, an inherited value would point a no-mount CLI case at a real pool.
+# Caller-side inline prefixes are set after this scrub and are unaffected.
+unset REIFY_WARM_LANE_WORKTREES || true
+unset REIFY_WARM_LANE_MOUNT || true
+unset REIFY_WARM_LANE_GC_MOUNT || true
+unset REIFY_WARM_LANE_GC_WORKTREES_DIR || true
+unset REIFY_WARM_LANE_GC_SWEEP_MOUNT || true
+unset REIFY_LANE_LEAK_WORKTREES || true
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Shared temp state + cleanup
@@ -388,6 +407,8 @@ assert "A4: unknown subcommand exits 2" test "$RC" -eq 2
 # A5: reclaim without --worktrees-dir exits 2
 run_helper reclaim --base-target /tmp/some-base
 assert "A5: reclaim without --worktrees-dir exits 2" test "$RC" -eq 2
+assert "A5: the missing-option error names REIFY_WARM_LANE_WORKTREES (task 8635)" \
+    bash -c 'printf "%s\n" "$1" | grep -qF REIFY_WARM_LANE_WORKTREES' _ "$ERR_OUT"
 
 # A6: reclaim without --base-target exits 2
 run_helper reclaim --worktrees-dir /tmp/some-dir
@@ -434,6 +455,26 @@ assert "A9: missing sibling lib_live_refs.sh exits 2 (wiring error, not runtime 
     test "$A9_RC" -eq 2
 assert "A9: stderr names the missing library (fail LOUD, not silent)" \
     bash -c 'printf "%s\n" "$1" | grep -qF "lib_live_refs.sh not found"' _ "$A9_ERR"
+
+# A13 (task 8635; reify's A11, renamed because test_warm_lane_gc_native.sh owns
+# A10-A12): gc reads its worktrees-dir input contract through
+# scripts/lib_warm_lane_worktrees.sh, and a copy carrying the three OTHER
+# sibling libs but not that one is the same fail-LOUD wiring error. Its guard
+# sits after theirs, so this copy stages all three: otherwise an earlier
+# guard's exit 2 would pass this case for the wrong reason.
+A13_DIR="$(mktemp -d /tmp/test-gc-a13-XXXXXX)"
+_TMPDIRS+=("$A13_DIR")
+cp "$SCRIPT" "$A13_DIR/warm-lane-gc.sh"
+cp "$WARM_LANE_SCRIPTS_DIR/lib_live_refs.sh" "$WARM_LANE_SCRIPTS_DIR/lib_lane_state.sh" \
+    "$WARM_LANE_SCRIPTS_DIR/lib_lane_seed.sh" "$A13_DIR/"
+assert "A13: fixture — the copy has the three other libs but no lib_warm_lane_worktrees.sh" \
+    bash -c '[ -f "$1/lib_live_refs.sh" ] && [ -f "$1/lib_lane_state.sh" ] && [ -f "$1/lib_lane_seed.sh" ] && [ ! -e "$1/lib_warm_lane_worktrees.sh" ]' _ "$A13_DIR"
+A13_RC=0
+A13_ERR="$(bash "$A13_DIR/warm-lane-gc.sh" --help 2>&1 >/dev/null)" || A13_RC=$?
+assert "A13: missing sibling lib_warm_lane_worktrees.sh exits 2 (wiring error, even for --help)" \
+    test "$A13_RC" -eq 2
+assert "A13: stderr names the missing worktrees-contract library" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "lib_warm_lane_worktrees.sh not found"' _ "$A13_ERR"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block B — reset a divergent FREE lane
@@ -1007,6 +1048,160 @@ run_helper reclaim \
 
 assert "H6: explicit --base-target overrides --mount derived base (uses alt gen.99)" \
     bash -c 'grep -q "target.gen.99" "$1"' _ "$H6_SEED_LOG"
+
+# ── H7–H9: the worktrees-dir env contract (task 8635; PRD
+# docs/prds/v0_6/warm-lane-scripts-one-lock-one-env-one-oracle.md L2, R7 m8) ──
+# Every fixture is make_gc_fixture's XFS layout (ROOT/worktrees beside
+# ROOT/base/target -> target.gen.1) with one divergent pool lane,
+# ROOT/worktrees/_lane-1, built by make_task_lane. A reclaim that reaches a lane
+# logs it to that case's SEED_LOG and removes its DIVERGENT_MARKER, so "the lane
+# keeps its marker and the log is absent" is the proof nothing was reset.
+
+# H7 (the PRD signal): the two retired gc names are refused BEFORE acting, even
+# beside a valid explicit form that would otherwise reclaim.
+H7_ROOT="$(mktemp -d /tmp/test-gc-h7-XXXXXX)"
+_TMPDIRS+=("$H7_ROOT")
+make_gc_fixture "$H7_ROOT"
+make_task_lane "$H7_ROOT/repo" "$H7_ROOT/worktrees" "_lane-1" "task/8635"
+_seed_stub_body > "$H7_ROOT/seed_stub.sh"
+chmod +x "$H7_ROOT/seed_stub.sh"
+export SEED_LOG="$H7_ROOT/seed_calls.log"
+
+REIFY_WARM_LANE_GC_MOUNT=x run_helper reclaim \
+    --mount "$H7_ROOT/worktrees" --seed-script "$H7_ROOT/seed_stub.sh"
+assert "H7: REIFY_WARM_LANE_GC_MOUNT set exits 2 (retired)" test "$RC" -eq 2
+assert "H7: ...stderr names REIFY_WARM_LANE_GC_MOUNT" \
+    bash -c 'printf "%s\n" "$1" | grep -qF REIFY_WARM_LANE_GC_MOUNT' _ "$ERR_OUT"
+assert "H7: ...stderr names its replacement REIFY_WARM_LANE_WORKTREES" \
+    bash -c 'printf "%s\n" "$1" | grep -qF REIFY_WARM_LANE_WORKTREES' _ "$ERR_OUT"
+assert "H7: ...the seed was never invoked" test ! -e "$SEED_LOG"
+assert "H7: ...and the lane was not reset (marker kept)" \
+    test -f "$H7_ROOT/worktrees/_lane-1/target/DIVERGENT_MARKER"
+
+REIFY_WARM_LANE_GC_WORKTREES_DIR=x run_helper reclaim \
+    --worktrees-dir "$H7_ROOT/worktrees" --base-target "$H7_ROOT/base/target" \
+    --seed-script "$H7_ROOT/seed_stub.sh"
+assert "H7: REIFY_WARM_LANE_GC_WORKTREES_DIR set exits 2 (retired)" test "$RC" -eq 2
+assert "H7: ...stderr names REIFY_WARM_LANE_GC_WORKTREES_DIR" \
+    bash -c 'printf "%s\n" "$1" | grep -qF REIFY_WARM_LANE_GC_WORKTREES_DIR' _ "$ERR_OUT"
+assert "H7: ...stderr names its replacement REIFY_WARM_LANE_WORKTREES" \
+    bash -c 'printf "%s\n" "$1" | grep -qF REIFY_WARM_LANE_WORKTREES' _ "$ERR_OUT"
+assert "H7: ...the seed was never invoked" test ! -e "$SEED_LOG"
+assert "H7: ...and the lane was not reset (marker kept)" \
+    test -f "$H7_ROOT/worktrees/_lane-1/target/DIVERGENT_MARKER"
+
+# H8 (m8, the DESTRUCTIVE AMBIENT DEFAULT): REIFY_WARM_LANE_MOUNT names the XFS
+# mount, and with it exported `reclaim` and NO --mount reclaims
+# <mount>/worktrees against <mount>/base/target instead of exiting 2.
+H8_ROOT="$(mktemp -d /tmp/test-gc-h8-XXXXXX)"
+_TMPDIRS+=("$H8_ROOT")
+make_gc_fixture "$H8_ROOT"
+make_task_lane "$H8_ROOT/repo" "$H8_ROOT/worktrees" "_lane-1" "task/8635"
+_seed_stub_body > "$H8_ROOT/seed_stub.sh"
+chmod +x "$H8_ROOT/seed_stub.sh"
+export SEED_LOG="$H8_ROOT/seed_calls.log"
+
+REIFY_WARM_LANE_MOUNT="$H8_ROOT" run_helper reclaim --seed-script "$H8_ROOT/seed_stub.sh"
+assert "H8: REIFY_WARM_LANE_MOUNT=<XFS mount> and no --mount reclaims (exit 0)" \
+    test "$RC" -eq 0
+assert "H8: ...WORKTREES_DIR derived as <mount>/worktrees (seed ran for its _lane-1)" \
+    bash -c 'test -f "$1" && grep -qF "$2/worktrees/_lane-1" "$1"' _ "$SEED_LOG" "$H8_ROOT"
+assert "H8: ...BASE_TARGET derived as <mount>/base/target (seed got target.gen.1)" \
+    bash -c 'grep -qF "$2/base/target.gen.1" "$1"' _ "$SEED_LOG" "$H8_ROOT"
+assert "H8: ...and the divergent marker is gone" \
+    test ! -e "$H8_ROOT/worktrees/_lane-1/target/DIVERGENT_MARKER"
+
+# H9: REIFY_WARM_LANE_WORKTREES names the worktrees dir outright. Alone it
+# reclaims the same way; it wins over a REIFY_WARM_LANE_MOUNT naming a decoy
+# pool (whose lane must keep its marker); an explicit --mount wins over it.
+H9_DECOY="$(mktemp -d /tmp/test-gc-h9-decoy-XXXXXX)"
+_TMPDIRS+=("$H9_DECOY")
+make_gc_fixture "$H9_DECOY"
+make_task_lane "$H9_DECOY/repo" "$H9_DECOY/worktrees" "_lane-1" "task/8635"
+H9_DECOY_MARKER="$H9_DECOY/worktrees/_lane-1/target/DIVERGENT_MARKER"
+
+for H9_CASE in alone over-mount; do
+    H9_ROOT="$(mktemp -d /tmp/test-gc-h9-XXXXXX)"
+    _TMPDIRS+=("$H9_ROOT")
+    make_gc_fixture "$H9_ROOT"
+    make_task_lane "$H9_ROOT/repo" "$H9_ROOT/worktrees" "_lane-1" "task/8635"
+    _seed_stub_body > "$H9_ROOT/seed_stub.sh"
+    chmod +x "$H9_ROOT/seed_stub.sh"
+    export SEED_LOG="$H9_ROOT/seed_calls.log"
+    if [ "$H9_CASE" = "alone" ]; then
+        REIFY_WARM_LANE_WORKTREES="$H9_ROOT/worktrees" \
+            run_helper reclaim --seed-script "$H9_ROOT/seed_stub.sh"
+    else
+        REIFY_WARM_LANE_WORKTREES="$H9_ROOT/worktrees" REIFY_WARM_LANE_MOUNT="$H9_DECOY" \
+            run_helper reclaim --seed-script "$H9_ROOT/seed_stub.sh"
+    fi
+    assert "H9 ($H9_CASE): REIFY_WARM_LANE_WORKTREES reclaims (exit 0)" test "$RC" -eq 0
+    assert "H9 ($H9_CASE): ...its _lane-1 seeded from its own base/target.gen.1" \
+        bash -c 'test -f "$1" && grep -qF "$2/worktrees/_lane-1" "$1" && grep -qF "$2/base/target.gen.1" "$1"' \
+        _ "$SEED_LOG" "$H9_ROOT"
+    assert "H9 ($H9_CASE): ...and its divergent marker is gone" \
+        test ! -e "$H9_ROOT/worktrees/_lane-1/target/DIVERGENT_MARKER"
+done
+assert "H9: the decoy REIFY_WARM_LANE_MOUNT pool was never touched (marker kept)" \
+    test -f "$H9_DECOY_MARKER"
+
+# ...and an explicit --mount wins over REIFY_WARM_LANE_WORKTREES (now the decoy).
+H9M_ROOT="$(mktemp -d /tmp/test-gc-h9m-XXXXXX)"
+_TMPDIRS+=("$H9M_ROOT")
+make_gc_fixture "$H9M_ROOT"
+make_task_lane "$H9M_ROOT/repo" "$H9M_ROOT/worktrees" "_lane-1" "task/8635"
+_seed_stub_body > "$H9M_ROOT/seed_stub.sh"
+chmod +x "$H9M_ROOT/seed_stub.sh"
+export SEED_LOG="$H9M_ROOT/seed_calls.log"
+REIFY_WARM_LANE_WORKTREES="$H9_DECOY/worktrees" \
+    run_helper reclaim --mount "$H9M_ROOT/worktrees" --seed-script "$H9M_ROOT/seed_stub.sh"
+assert "H9: an explicit --mount wins over REIFY_WARM_LANE_WORKTREES (exit 0)" test "$RC" -eq 0
+assert "H9: ...the --mount pool's lane was reset (marker gone)" \
+    test ! -e "$H9M_ROOT/worktrees/_lane-1/target/DIVERGENT_MARKER"
+assert "H9: ...and the REIFY_WARM_LANE_WORKTREES decoy was not (marker kept)" \
+    test -f "$H9_DECOY_MARKER"
+
+# H10: the ambient default never fills HALF of the explicit pair. A5/A6 rerun
+# with the mount exported: a lone --base-target or a lone --worktrees-dir FLAG
+# still exits 2. If the env-derived value filled the missing half, a lone
+# --base-target would reset the exported pool's FREE lanes from that base, and a
+# lone --worktrees-dir would seed the named dir from the exported pool's base.
+# Each half is checked against BOTH env names, and the exported pool's lane must
+# keep its marker (the seed log stays absent).
+H10_ROOT="$(mktemp -d /tmp/test-gc-h10-XXXXXX)"
+_TMPDIRS+=("$H10_ROOT")
+make_gc_fixture "$H10_ROOT"
+make_task_lane "$H10_ROOT/repo" "$H10_ROOT/worktrees" "_lane-1" "task/8635"
+_seed_stub_body > "$H10_ROOT/seed_stub.sh"
+chmod +x "$H10_ROOT/seed_stub.sh"
+export SEED_LOG="$H10_ROOT/seed_calls.log"
+H10_OTHER="$(mktemp -d /tmp/test-gc-h10-other-XXXXXX)"
+_TMPDIRS+=("$H10_OTHER")
+make_gc_fixture "$H10_OTHER"
+
+for H10_ENV in mount worktrees; do
+    for H10_HALF in base-target worktrees-dir; do
+        if [ "$H10_HALF" = "base-target" ]; then
+            H10_ARGS=(--base-target "$H10_OTHER/base/target")
+        else
+            H10_ARGS=(--worktrees-dir "$H10_OTHER/worktrees")
+        fi
+        rm -f "$SEED_LOG"
+        if [ "$H10_ENV" = "mount" ]; then
+            REIFY_WARM_LANE_MOUNT="$H10_ROOT" \
+                run_helper reclaim "${H10_ARGS[@]}" --seed-script "$H10_ROOT/seed_stub.sh"
+        else
+            REIFY_WARM_LANE_WORKTREES="$H10_ROOT/worktrees" \
+                run_helper reclaim "${H10_ARGS[@]}" --seed-script "$H10_ROOT/seed_stub.sh"
+        fi
+        assert "H10 ($H10_ENV env, lone --$H10_HALF): still exits 2 (no half-fill)" \
+            test "$RC" -eq 2
+        assert "H10 ($H10_ENV env, lone --$H10_HALF): ...the seed was never invoked" \
+            test ! -e "$SEED_LOG"
+    done
+done
+assert "H10: the exported pool's lane was never reset (marker kept)" \
+    test -f "$H10_ROOT/worktrees/_lane-1/target/DIVERGENT_MARKER"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block K — disk-pressure fast-path
