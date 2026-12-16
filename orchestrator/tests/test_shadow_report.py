@@ -20,6 +20,7 @@ from _shadow_report_seed import (
     CANDIDATE,
     CONTRACTED_COLUMNS,
     INCUMBENT,
+    LOST_TO_RESTARTS,
     OPENED_AT,
     OTHER_CANDIDATE,
     PROJECT_ID,
@@ -33,6 +34,7 @@ from _shadow_report_seed import (
     seed_cell,
     seed_consequence_chain,
     seed_production_cost,
+    seed_restart_line,
     seed_scored_cell,
     seed_tipped_cell,
     seed_two_lines,
@@ -162,6 +164,110 @@ class TestCounts:
 
         assert [line.key.shape for line in report.lines] == [ShadowShape.IMPLEMENTER]
         assert report.lines[0].pairs == 1
+
+
+class TestRestarts:
+    """Cells an orchestrator restart touched: re-run, or lost to restarts (task 11773)."""
+
+    @pytest.mark.asyncio
+    async def test_a_cell_lost_to_restarts_is_counted_apart_from_failed(self, project):
+        seed_restart_line(project)
+
+        report = await _report(project)
+
+        line = _line(report, CANDIDATE)
+        assert (line.failed, line.lost_to_restarts) == (1, 1)
+        row = table_row(render_text(report), CANDIDATE)
+        assert (row['failed'], row['lost to restarts']) == ('1', '1')
+
+    @pytest.mark.asyncio
+    async def test_every_cell_with_more_than_one_attempt_counts_as_re_run(self, project):
+        seed_restart_line(project)
+
+        report = await _report(project)
+
+        assert _line(report, CANDIDATE).rerun == 2
+        assert table_row(render_text(report), CANDIDATE)['re-run'] == '2'
+
+    @pytest.mark.asyncio
+    async def test_an_unmeasured_abandoned_attempt_renders_the_line_unmeasured(self, project):
+        seed_restart_line(project)
+
+        report = await _report(project)
+
+        line = _line(report, CANDIDATE)
+        assert (line.abandoned_cost_usd, line.abandoned_cost_credits) == (None, None)
+        assert table_row(render_text(report), CANDIDATE)['abandoned $'] == 'unmeasured'
+
+    @pytest.mark.asyncio
+    async def test_a_cell_lost_at_its_first_attempt_renders_the_line_unmeasured(self, project):
+        seed_scored_cell(project)
+        seed_cell(
+            project.store, state=ShadowCellState.FAILED, reason=LOST_TO_RESTARTS,
+            abandoned_cost_usd=None, abandoned_cost_credits=None,
+        )
+
+        report = await _report(project)
+
+        line = _line(report, CANDIDATE)
+        assert (line.rerun, line.lost_to_restarts) == (0, 1)
+        assert (line.abandoned_cost_usd, line.abandoned_cost_credits) == (None, None)
+        assert table_row(render_text(report), CANDIDATE)['abandoned $'] == 'unmeasured'
+        [payload] = json.loads(json.dumps(report.to_dict()))['lines']
+        assert payload['abandoned_cost_usd'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_measured_abandoned_attempt_renders_its_dollars(self, project):
+        seed_scored_cell(
+            project, attempts=2, abandoned_cost_usd=0.5, abandoned_cost_credits=0.0,
+        )
+
+        report = await _report(project)
+
+        line = _line(report, CANDIDATE)
+        assert (line.rerun, line.abandoned_cost_usd) == (1, 0.5)
+        assert table_row(render_text(report), CANDIDATE)['abandoned $'] == '0.50'
+
+    @pytest.mark.asyncio
+    async def test_a_line_with_no_re_run_cell_shows_no_abandoned_spend(self, project):
+        seed_scored_cell(project)
+        seed_cell(project.store, state=ShadowCellState.FAILED)
+
+        report = await _report(project)
+
+        line = _line(report, CANDIDATE)
+        assert (line.rerun, line.lost_to_restarts, line.abandoned_cost_usd) == (0, 0, 0.0)
+        row = table_row(render_text(report), CANDIDATE)
+        assert (row['re-run'], row['lost to restarts'], row['abandoned $']) == ('0', '0', '-')
+
+    @pytest.mark.asyncio
+    async def test_only_the_finishing_attempts_spend_drives_dollars_per_usable(self, project):
+        seed_restart_line(project)
+
+        report = await _report(project)
+
+        assert _line(report, CANDIDATE).candidate_cost.usd_per_usable == 2.0
+        assert table_row(render_text(report), CANDIDATE)['$/usable cand'] == '2.00'
+
+    @pytest.mark.asyncio
+    async def test_the_json_line_carries_the_restart_counts_and_abandoned_spend(self, project):
+        seed_restart_line(project)
+
+        payload = json.loads(json.dumps((await _report(project)).to_dict()))
+
+        [line] = payload['lines']
+        assert (line['failed'], line['lost_to_restarts'], line['rerun']) == (1, 1, 2)
+        assert (line['abandoned_cost_usd'], line['abandoned_cost_credits']) == (None, None)
+
+    @pytest.mark.asyncio
+    async def test_the_header_names_the_restart_columns(self, project):
+        seed_restart_line(project)
+
+        header = table_header(render_text(await _report(project)))
+
+        assert {'lost to restarts', 're-run', 'abandoned $'} <= set(header)
+        assert header.index('lost to restarts') == header.index('failed') + 1
+        assert header.index('abandoned $') == header.index('$/usable inc') + 1
 
 
 class TestPrimaryOutcome:
@@ -487,7 +593,8 @@ class TestRenderText:
 
 _LINE_KEYS = {
     'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'unreviewed',
-    'cap_excluded', 'stuck', 'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
+    'cap_excluded', 'stuck', 'expired', 'failed', 'lost_to_restarts', 'rerun', 'abandoned_cost_usd',
+    'abandoned_cost_credits', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
     'terminal_kind', 'leg_one_ended', 'tags', 'result_missing', 'landed_tests', 'landed_tests_unreadable',
     'all_settled',
 }

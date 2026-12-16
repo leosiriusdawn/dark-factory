@@ -240,7 +240,7 @@ class TestShadowEvalService:
         assert kwargs['run_id'] == _RUN_ID
         row = run_store.get_shadow_cell(orphan.cell_id)
         assert row is not None
-        assert (row.state, row.reason) == (ShadowCellState.FAILED, 'orphaned_by_restart')
+        assert (row.state, row.reason) == (ShadowCellState.FAILED, 'lost_to_restarts')
 
     async def test_stop_closes_the_coordinator(self, run_harness, run_store):
         service = _managed(run_harness, 'shadow-eval')
@@ -253,7 +253,7 @@ class TestShadowEvalService:
 
         row = run_store.get_shadow_cell(own.cell_id)
         assert row is not None
-        assert (row.state, row.reason) == (ShadowCellState.FAILED, 'cancelled_at_shutdown')
+        assert (row.state, row.run_id) == (ShadowCellState.RUNNING, _RUN_ID)
 
     async def test_a_failed_start_hosts_no_coordinator_and_does_not_raise(
         self, run_harness, monkeypatch,

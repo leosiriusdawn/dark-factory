@@ -26,11 +26,13 @@ from orchestrator.shadow_open_policy import (
     BlockInputs,
     HostVerdict,
     OpenDecision,
+    ReopenInputs,
     budget_exhausted,
     candidate_has_credentials,
     cost_basis_of,
     decide_arm,
     decide_block,
+    decide_reopen,
     enabled_shapes_opened,
     host_verdict,
     phase_edges,
@@ -494,3 +496,74 @@ class TestEnabledShapesOpened:
 
         assert list(opened) == [shape for shape in ShadowShape if shape in opened]
         assert set(opened) <= set(shapes_triggered_by(phase, entering))
+
+
+# --------------------------------------------------------------------------- #
+# The reopen walk (task 11773): the block walk minus its per-task gates        #
+# --------------------------------------------------------------------------- #
+
+
+def _reopen_inputs(**overrides) -> ReopenInputs:
+    """Reopen inputs that pass every gate; each test fails exactly the gates it names."""
+    fields = {
+        'shape': ShadowShape.IMPLEMENTER,
+        'enabled': True,
+        'enabled_shapes': frozenset({ShadowShape.IMPLEMENTER}),
+        'paused': False,
+        'isolation_available': True,
+        'spent_usd': 0.0,
+        'daily_budget_usd': 50.0,
+        'host': HostVerdict.CLEAR,
+    }
+    fields.update(overrides)
+    return ReopenInputs(**fields)
+
+
+# Each case: the shared facts it fails, and the reason the walk gives.
+_REOPEN_REFUSALS = [
+    ({'enabled': False}, _R.SHAPE_DISABLED),
+    ({'enabled_shapes': frozenset({ShadowShape.ARCHITECT})}, _R.SHAPE_DISABLED),
+    ({'paused': True}, _R.PAUSED),
+    ({'isolation_available': False}, _R.ISOLATION_UNAVAILABLE),
+    ({'spent_usd': 50.0}, _R.BUDGET_EXHAUSTED),
+    ({'host': HostVerdict.SATURATED}, _R.HOST_SATURATED),
+    ({'paused': True, 'host': HostVerdict.SATURATED}, _R.PAUSED),
+    ({'isolation_available': False, 'spent_usd': 99.0}, _R.ISOLATION_UNAVAILABLE),
+    ({'enabled': False, 'paused': True}, _R.SHAPE_DISABLED),
+    ({'spent_usd': 99.0, 'host': HostVerdict.SATURATED}, _R.BUDGET_EXHAUSTED),
+]
+
+
+def _facts_id(case) -> str:
+    return ','.join(f'{key}={value!r}' for key, value in case.items())
+
+
+class TestDecideReopen:
+    @pytest.mark.parametrize('host', [HostVerdict.CLEAR, HostVerdict.UNREADABLE])
+    def test_all_clear_opens_recording_the_host(self, host):
+        decision = decide_reopen(_reopen_inputs(host=host))
+        assert decision == OpenDecision(open=True, reason=None, host=host)
+
+    @pytest.mark.parametrize(
+        'facts,reason', _REOPEN_REFUSALS, ids=[_facts_id(f) for f, _ in _REOPEN_REFUSALS],
+    )
+    def test_the_first_refusing_gate_names_the_reason(self, facts, reason):
+        decision = decide_reopen(_reopen_inputs(**facts))
+        assert decision.open is False
+        assert decision.reason is reason
+
+    def test_an_architect_reopen_is_enabled_by_the_consequence_shape(self):
+        decision = decide_reopen(_reopen_inputs(
+            shape=ShadowShape.ARCHITECT,
+            enabled_shapes=frozenset({ShadowShape.ARCHITECT_CONSEQUENCE}),
+        ))
+        assert decision.open is True
+
+    @pytest.mark.parametrize(
+        'facts', [{}, *(f for f, _ in _REOPEN_REFUSALS)],
+        ids=['clear', *(_facts_id(f) for f, _ in _REOPEN_REFUSALS)],
+    )
+    def test_the_reopen_walk_is_the_block_walk_minus_its_per_task_gates(self, facts):
+        reopen = decide_reopen(_reopen_inputs(**facts))
+        block = decide_block(_block_inputs(**facts))
+        assert (reopen.open, reopen.reason, reopen.host) == (block.open, block.reason, block.host)

@@ -199,7 +199,7 @@ class TestNotifiesAreSynchronousAndSafe:
         assert rig.plans.reads == []
         assert _cells(rig) == []
 
-    async def test_close_cancels_a_trigger_blocked_in_the_read_and_fails_held_cells(self, rig):
+    async def test_close_cancels_a_trigger_blocked_in_the_read_and_leaves_held_cells_held(self, rig):
         gate = asyncio.Event()
         rig.runner.script(ShadowShape.IMPLEMENTER, _METERED, block=gate)
         rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.EXECUTE)
@@ -214,8 +214,7 @@ class TestNotifiesAreSynchronousAndSafe:
 
         [cell] = _cells(rig)
         assert cell.task_id == _TASK
-        assert cell.state is _S.FAILED
-        assert cell.reason == 'cancelled_at_shutdown'
+        assert cell.state is _S.RUNNING
 
 
 @pytest.mark.asyncio

@@ -21,7 +21,7 @@ import logging
 import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -41,6 +41,7 @@ from orchestrator.run_store import (
     CellChange,
     RunStore,
     ShadowCell,
+    ShadowCellInputs,
     ShadowCellQuery,
     ShadowStormRecord,
 )
@@ -49,6 +50,7 @@ from orchestrator.shadow_open_policy import (
     BlockInputs,
     HostVerdict,
     OpenDecision,
+    ReopenInputs,
     candidate_has_credentials,
     cost_basis_of,
     decide_arm,
@@ -59,6 +61,7 @@ from orchestrator.shadow_open_policy import (
     shape_admits,
     shape_refused,
 )
+from orchestrator.shadow_restart_policy import RerunRefusal, RestartEnd, restart_end
 from orchestrator.shadow_run_contract import (
     CellEndReason,
     CellRequest,
@@ -111,6 +114,7 @@ __all__ = [
     'CREDIT_WINDOW',
     'EXPIRE_BATCH_LIMIT',
     'ExpireSweep',
+    'RestartSweep',
     'ShadowCoordinator',
     'ShadowCoordinatorDeps',
     'StewardLineages',
@@ -147,6 +151,14 @@ class ExpireSweep:
     deferred: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class RestartSweep:
+    """One start's reconcile: the orphans re-opened as a fresh attempt, and those lost to restarts."""
+
+    reopened: tuple[str, ...]
+    lost: tuple[str, ...]
+
+
 # --------------------------------------------------------------------------- #
 # The coordinator                                                              #
 # --------------------------------------------------------------------------- #
@@ -157,14 +169,16 @@ _UNPAUSED = StormState(paused=False, cause=None, detail=None)
 _HELD_STATES = frozenset(state for state in ShadowCellState if state.held_by_run)
 _LIVE_L0_STATES = _HELD_STATES | {ShadowCellState.AWAITING_REFERENCE}
 
-# The runs a failure streak reads. A cap-excluded run says nothing about the
-# candidate, so it neither extends a streak nor breaks one.
+# The runs a failure streak reads. A cap-excluded run and a cell lost to
+# restarts say nothing about the candidate, so neither extends a streak nor
+# breaks one.
 _RUN_ENDED_STATES = frozenset({
     ShadowCellState.AWAITING_REFERENCE,
     ShadowCellState.SETTLED,
     ShadowCellState.FAILED,
     ShadowCellState.EXPIRED,
 })
+_OUTSIDE_STREAK_REASONS = frozenset({CellEndReason.LOST_TO_RESTARTS.value})
 
 _PLAN_SOURCE_BY_SHAPE: Mapping[ShadowShape, PlanSource] = MappingProxyType({
     ShadowShape.IMPLEMENTER: PlanSource.PRODUCTION,
@@ -270,6 +284,41 @@ class _BlockOpening:
     host: HostVerdict | None = None
     skips: list[tuple[str, ShadowSkipReason]] = field(default_factory=list)
     inserted: list[tuple[ShadowCell, EvalConfig]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _ResourceFacts:
+    """The project and host facts both an open and a re-open read, read the same way."""
+
+    paused: bool
+    isolation_available: bool
+    spent_usd: float
+    host: HostVerdict
+
+
+@dataclass(frozen=True)
+class _Reopened:
+    """An orphan re-opened as a fresh attempt: what drives it, and the worktree it left."""
+
+    request: CellRequest
+    old_worktree: Path | None
+    host: HostVerdict
+
+
+@dataclass(frozen=True)
+class _Lost:
+    """An orphan that ends lost to restarts, and why."""
+
+    cell: ShadowCell
+    end: RestartEnd
+
+
+@dataclass
+class _Restart:
+    """What one start's locked reconcile decided, announced and driven once the lock is released."""
+
+    reopened: list[_Reopened] = field(default_factory=list)
+    lost: list[_Lost] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -804,7 +853,10 @@ class ShadowCoordinator:
                 continue
             cell = self._sampled_cell(block, spec, candidate)
             try:
-                await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
+                await asyncio.to_thread(
+                    self._deps.store.insert_shadow_cell, cell,
+                    inputs=ShadowCellInputs(task=spec.task, plan=spec.plan),
+                )
             except sqlite3.IntegrityError:
                 opening.skips.append((candidate.name, ShadowSkipReason.ALREADY_OPEN))
                 continue
@@ -820,7 +872,10 @@ class ShadowCoordinator:
                 await self._emit_skip(spec.task_id, spec.shape, name, reason)
             for cell, _candidate in opening.inserted:
                 assert opening.host is not None  # only an admitted block inserts (_decide_and_insert)
-                await self._emit(EventType.shadow_cell_opened, cell, host=opening.host.value)
+                await self._emit(
+                    EventType.shadow_cell_opened, cell,
+                    host=opening.host.value, attempt=cell.attempts,
+                )
         finally:
             for cell, candidate in opening.inserted:
                 self._spawn(CellRequest(
@@ -859,10 +914,9 @@ class ShadowCoordinator:
         The block is already open when any cell for its (task, shape,
         escalation) runs a candidate among *arm_names*.
         """
-        config, store, now = self._config, self._deps.store, self._deps.clock()
-        storm = store.get_shadow_storm(self.project_id)
-        since = storm_window_start(now, storm.resumed_at)
-        existing = store.find_shadow_cells(self._query(
+        config = self._config
+        resources = self._resource_facts()
+        existing = self._deps.store.find_shadow_cells(self._query(
             task_id=spec.task_id, shape=spec.shape, escalation_id=spec.escalation_id,
         ))
         return BlockInputs(
@@ -873,13 +927,38 @@ class ShadowCoordinator:
             sample_rate=config.sample_rate,
             enabled=config.enabled,
             enabled_shapes=frozenset(config.shapes),
-            paused=storm.paused,
+            paused=resources.paused,
             already_open=any(cell.candidate in arm_names for cell in existing),
+            isolation_available=resources.isolation_available,
+            spent_usd=resources.spent_usd,
+            daily_budget_usd=config.daily_budget_usd,
+            host=resources.host,
+            parent_cell_id=spec.parent_cell_id,
+        )
+
+    def _resource_facts(self) -> _ResourceFacts:
+        """The pause, the storm window's metered spend, isolation and the host, read once."""
+        store = self._deps.store
+        storm = store.get_shadow_storm(self.project_id)
+        since = storm_window_start(self._deps.clock(), storm.resumed_at)
+        return _ResourceFacts(
+            paused=storm.paused,
             isolation_available=self._deps.isolation(),
             spent_usd=metered_spend(store.find_shadow_cells(self._query(opened_since=since))),
-            daily_budget_usd=config.daily_budget_usd,
             host=self._host(),
-            parent_cell_id=spec.parent_cell_id,
+        )
+
+    def _reopen_inputs(self, cell: ShadowCell, resources: _ResourceFacts) -> ReopenInputs:
+        config = self._config
+        return ReopenInputs(
+            shape=cell.shape,
+            enabled=config.enabled,
+            enabled_shapes=frozenset(config.shapes),
+            paused=resources.paused,
+            isolation_available=resources.isolation_available,
+            spent_usd=resources.spent_usd,
+            daily_budget_usd=config.daily_budget_usd,
+            host=resources.host,
         )
 
     def _query(self, **filters: Any) -> ShadowCellQuery:
@@ -930,8 +1009,8 @@ class ShadowCoordinator:
     def _spawn(self, request: CellRequest) -> None:
         """Start the cell's drive, the one place a drive is created; none once closing.
 
-        A cell inserted after shutdown has begun therefore starts no work, and
-        ``aclose``'s closing sweep writes its successor.
+        A cell inserted after shutdown has begun therefore starts no work and
+        stays held, for the next start's ``reconcile_on_start`` to re-run or end.
         """
         if self._closing:
             return
@@ -942,18 +1021,17 @@ class ShadowCoordinator:
         drive.add_done_callback(self._drives.discard)
 
     async def _drive(self, request: CellRequest) -> None:
-        """Run one cell through its lifecycle; every exit writes the cell's successor.
+        """Run one cell through its lifecycle; every exit but a cancel writes the cell's successor.
 
-        Every exit also releases the worktree, if ``prepare`` returned one.
+        A cancelled drive (shutdown) leaves its cell held for the next start's
+        ``reconcile_on_start``. Every exit releases the worktree, if
+        ``prepare`` returned one.
         """
         cell_id = request.cell.cell_id
         worktree: Path | None = None
         try:
             worktree = await self._deps.runner.prepare(request)
             await self._run_prepared(request, worktree)
-        except asyncio.CancelledError:
-            await self._fail_held(cell_id, CellEndReason.CANCELLED_AT_SHUTDOWN.value)
-            raise
         except Exception as exc:
             logger.warning('shadow cell %s: runner raised', cell_id, exc_info=True)
             await self._fail_held(cell_id, runner_raised_reason(exc))
@@ -1226,22 +1304,151 @@ class ShadowCoordinator:
         await self._evaluate_storm()
         return ExpireSweep(expired=tuple(expired), deferred=tuple(cell.cell_id for cell in rest))
 
-    async def reconcile_on_start(self) -> list[str]:
-        """Fail every held cell whose run is not this one: its run died with its process.
+    async def reconcile_on_start(self) -> RestartSweep:
+        """Re-run or end every held cell whose run is not this one: its run died with its process.
 
-        Uncapped, because every orphan must get its successor (INV-6); each
-        start reconciles the previous run, which held one cell per arm of each
-        block it opened while the host and daily-budget gates let blocks open.
-        An awaiting cell is left alone: settle or expire owns it, not its run.
+        Each such orphan is re-opened in place as a fresh attempt, on its base
+        and the plan frozen at open, or ends lost to restarts when the restart
+        policy (``shadow_restart_policy.py``) or a missing input refuses it.
+        After the start only this run holds cells (INV-6). Uncapped, because
+        every orphan must get its successor; each start reconciles the
+        previous run, which held one cell per arm of each block it opened
+        while the host and daily-budget gates let blocks open. An awaiting
+        cell is left alone: settle or expire owns it, not its run. The
+        decisions and writes happen under the open lock, as an open's do;
+        the re-opened cells are announced and driven once it is released.
         """
-        orphans = await asyncio.to_thread(self._fail_orphans)
-        for cell in orphans:
-            await self._emit_ended(cell)
+        restart = _Restart()
+        try:
+            async with self._open_lock:
+                await self._decide_restarts(restart)
+        finally:
+            await self._announce_and_drive_reopened(restart.reopened)
+        lost = await self._end_lost(restart.lost)
         await self._steward_lineages(
             'reclaiming orphaned lineage worktrees', lambda lineages: lineages.reclaim_orphans(),
         )
         await self._evaluate_storm()
-        return [cell.cell_id for cell in orphans]
+        return RestartSweep(
+            reopened=tuple(item.request.cell.cell_id for item in restart.reopened),
+            lost=tuple(cell.cell_id for cell in lost),
+        )
+
+    async def _decide_restarts(self, restart: _Restart) -> None:
+        """The locked part of a start: re-open each re-runnable orphan, recording the rest as lost."""
+        held = await asyncio.to_thread(
+            self._deps.store.find_shadow_cells, self._query(states=_HELD_STATES),
+        )
+        orphans = [cell for cell in held if cell.run_id != self.run_id]
+        if not orphans:
+            return
+        resources = await asyncio.to_thread(self._resource_facts)
+        for cell in orphans:
+            outcome = await self._restart_orphan(cell, resources)
+            if isinstance(outcome, _Lost):
+                restart.lost.append(outcome)
+            elif outcome is not None:
+                restart.reopened.append(outcome)
+
+    async def _restart_orphan(
+        self, cell: ShadowCell, resources: _ResourceFacts,
+    ) -> _Reopened | _Lost | None:
+        """Re-open one orphan, or say why it is lost; ``None`` when another writer moved it first."""
+        end = restart_end(cell, self._reopen_inputs(cell, resources))
+        if end is not None:
+            return _Lost(cell, end)
+        request = await self._rerun_request(cell)
+        if not isinstance(request, CellRequest):
+            return _Lost(cell, RestartEnd(refusal=request))
+        reopened = await asyncio.to_thread(
+            self._deps.store.reopen_shadow_cell,
+            cell.cell_id, expected=cell.state, expected_run_id=cell.run_id, run_id=self.run_id,
+        )
+        if reopened is None:
+            return None
+        return _Reopened(
+            request=replace(request, cell=reopened),
+            old_worktree=cell.worktree_path,
+            host=resources.host,
+        )
+
+    async def _rerun_request(
+        self, cell: ShadowCell,
+    ) -> CellRequest | RerunRefusal | ShadowSkipReason:
+        """What a re-run of *cell* is driven with, or why it may not run.
+
+        The resolved candidate and what the cell was handed at open: the task
+        record and, for a shape that runs one, the plan. Never the live record
+        or production's plan now. Production's own run changes both, and a
+        planning architect's premise correction rewrites the description and
+        may retitle the task, so a re-run handed either would no longer be
+        paired with production's run.
+
+        The candidate passes the arm gates a fresh open applies
+        (``shadow_open_policy.py::decide_arm``). A restart is when a blanked
+        credential takes effect, and a re-run that then fails at the provider
+        would count toward the failure streak, which restarts must not feed.
+        """
+        try:
+            candidate = self._deps.resolve_candidate(cell.candidate)
+        except Exception:
+            logger.exception('shadow coordinator: resolving candidate %r raised', cell.candidate)
+            candidate = None
+        if candidate is None:
+            return RerunRefusal.UNKNOWN_CANDIDATE
+        [arm] = await asyncio.to_thread(self._arm_inputs, (candidate,))
+        arm_refusal = decide_arm(arm)
+        if arm_refusal is not None:
+            return arm_refusal
+        inputs = await asyncio.to_thread(self._deps.store.shadow_cell_inputs, cell.cell_id)
+        if inputs is None:
+            return RerunRefusal.TASK_NOT_KEPT
+        if cell.shape.requires_plan and inputs.plan is None:
+            return RerunRefusal.PLAN_NOT_KEPT
+        return CellRequest(cell=cell, task=inputs.task, candidate=candidate, plan=inputs.plan)
+
+    async def _announce_and_drive_reopened(self, reopened: Sequence[_Reopened]) -> None:
+        """Release each re-opened cell's old worktree, announce it, then start its drive.
+
+        The old worktree goes before the new attempt's prepare: a re-run keeps
+        its cell_id, so its new worktree is cut under the same cell directory
+        the release removes. The drives start even if an emit fails.
+        """
+        try:
+            for item in reopened:
+                if item.old_worktree is not None:
+                    await self._release(item.request, item.old_worktree)
+            for item in reopened:
+                cell = item.request.cell
+                await self._emit(
+                    EventType.shadow_cell_opened, cell,
+                    host=item.host.value, attempt=cell.attempts,
+                )
+        finally:
+            for item in reopened:
+                self._spawn(item.request)
+
+    async def _end_lost(self, lost: Sequence[_Lost]) -> list[ShadowCell]:
+        """Fail each lost orphan from the held state it was read in; one that moved on is skipped.
+
+        Its ended event names why it may not re-run, and the attempts it took.
+        """
+        now = self._deps.clock()
+        ended: list[ShadowCell] = []
+        for item in lost:
+            successor = await asyncio.to_thread(
+                self._deps.store.advance_shadow_cell,
+                item.cell.cell_id,
+                expected=item.cell.state,
+                change=CellChange(ShadowCellState.FAILED, now, reason=item.end.reason.value),
+            )
+            if successor is None:
+                continue
+            ended.append(successor)
+            await self._emit_ended(
+                successor, rerun_refused=item.end.refusal.value, attempts=successor.attempts,
+            )
+        return ended
 
     async def _steward_lineages(
         self, doing: str, call: Callable[[StewardLineages], Awaitable[None]],
@@ -1254,31 +1461,6 @@ class ShadowCoordinator:
             await call(steward.runner)
         except Exception:
             logger.exception('shadow coordinator: %s failed', doing)
-
-    def _fail_orphans(self) -> list[ShadowCell]:
-        held = self._deps.store.find_shadow_cells(self._query(states=_HELD_STATES))
-        return self._fail_cells(
-            [cell for cell in held if cell.run_id != self.run_id],
-            CellEndReason.ORPHANED_BY_RESTART,
-        )
-
-    def _fail_still_held(self) -> list[ShadowCell]:
-        held = self._deps.store.find_shadow_cells(
-            self._query(states=_HELD_STATES, run_id=self.run_id),
-        )
-        return self._fail_cells(held, CellEndReason.CANCELLED_AT_SHUTDOWN)
-
-    def _fail_cells(self, cells: Sequence[ShadowCell], reason: CellEndReason) -> list[ShadowCell]:
-        """Fail each cell from the held state it was read in; one that moved on is skipped."""
-        change = CellChange(ShadowCellState.FAILED, self._deps.clock(), reason=reason.value)
-        failed: list[ShadowCell] = []
-        for cell in cells:
-            successor = self._deps.store.advance_shadow_cell(
-                cell.cell_id, expected=cell.state, change=change,
-            )
-            if successor is not None:
-                failed.append(successor)
-        return failed
 
     # -- storm escape -------------------------------------------------------
 
@@ -1349,6 +1531,7 @@ class ShadowCoordinator:
             window=tuple(store.find_shadow_cells(self._query(opened_since=since))),
             run_ends_newest_first=tuple(store.find_shadow_cells(self._query(
                 states=_RUN_ENDED_STATES,
+                excluding_reasons=_OUTSIDE_STREAK_REASONS,
                 opened_since=storm.resumed_at,
                 newest_first=True,
                 limit=threshold,
@@ -1432,24 +1615,19 @@ class ShadowCoordinator:
             await asyncio.gather(*running, return_exceptions=True)
 
     async def aclose(self) -> None:
-        """Cancel every drive, then fail whatever cell this run still holds (INV-6).
+        """Cancel every trigger, then every drive, releasing each drive's worktree.
 
-        Closing begins before the first await, so no drive starts after it. A
-        cell inserted by a drive cancelled mid-open, such as consequence leg 2,
-        gets no drive, and the closing sweep fails it from ``sampled``; so
-        does a drive cancelled before its first step, which never wrote its
-        own successor. An insert that lands after the sweep, such as one from
-        an ``on_phase`` arriving once closing has begun, is left to the next
-        start's ``reconcile_on_start``; task 7674 makes that open refuse.
-
-        Triggers are cancelled before drives, so none opens a cell mid-close.
-        The steward lineages close last, once no drive holds their worktrees.
+        Every cell this run holds is left held, for the next start's
+        ``reconcile_on_start`` to re-open or end (task 11773). Closing begins
+        before the first await, so no drive starts after it: a cell inserted
+        by a drive cancelled mid-open, such as consequence leg 2, stays
+        ``sampled`` with no drive. Triggers are cancelled before drives, so
+        none opens a cell mid-close. The steward lineages close last, once no
+        drive holds their worktrees.
         """
         self._closing = True
         await _cancel_and_gather(self._triggers)
         await _cancel_and_gather(self._drives)
-        for cell in await asyncio.to_thread(self._fail_still_held):
-            await self._emit_ended(cell)
         await self._steward_lineages('closing steward lineages', lambda lineages: lineages.aclose())
 
     # -- events -------------------------------------------------------------
@@ -1465,9 +1643,9 @@ class ShadowCoordinator:
             self._deps.events.emit, event_type, task_id=cell.task_id, data=payload,
         )
 
-    async def _emit_ended(self, cell: ShadowCell) -> None:
+    async def _emit_ended(self, cell: ShadowCell, **detail: Any) -> None:
         await self._emit(
-            EventType.shadow_cell_ended, cell, state=cell.state.value, reason=cell.reason,
+            EventType.shadow_cell_ended, cell, state=cell.state.value, reason=cell.reason, **detail,
         )
 
     async def _emit_skip(

@@ -46,7 +46,13 @@ from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
+from orchestrator.run_store import (
+    CellChange,
+    RunStore,
+    ShadowCell,
+    ShadowCellInputs,
+    ShadowCellQuery,
+)
 from orchestrator.shadow_eval import CREDIT_WINDOW, ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of
 from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
@@ -488,7 +494,7 @@ async def test_on_phase_never_raises_on_a_malformed_task(tmp_path, costs):
 
 
 @pytest.mark.asyncio
-async def test_shutdown_fails_a_running_cell_before_releasing_it(tmp_path, costs):
+async def test_shutdown_releases_a_running_cell_and_leaves_it_held(tmp_path, costs):
     rig = build_coordinator(tmp_path, costs)
     rig.runner.script(ShadowShape.IMPLEMENTER, 'claude-sonnet-max', block=asyncio.Event())
 
@@ -499,9 +505,8 @@ async def test_shutdown_fails_a_running_cell_before_releasing_it(tmp_path, costs
     await asyncio.wait_for(rig.coordinator.aclose(), timeout=5)
 
     cell = _only_cell(rig)
-    assert cell.state is _S.FAILED
-    assert cell.reason == 'cancelled_at_shutdown'
-    assert len(_ended_events(rig)) == 1
+    assert (cell.state, cell.run_id) == (_S.RUNNING, RUN_ID)
+    assert _ended_events(rig) == []
     assert rig.runner.released_cell_ids() == [cell.cell_id]
 
 
@@ -733,11 +738,13 @@ class _SecondInsertLocked(RunStore):
         super().__init__(db_path)
         self.inserts = 0
 
-    def insert_shadow_cell(self, cell: ShadowCell) -> None:
+    def insert_shadow_cell(
+        self, cell: ShadowCell, *, inputs: ShadowCellInputs | None = None,
+    ) -> None:
         self.inserts += 1
         if self.inserts == 2:
             raise sqlite3.OperationalError('database is locked')
-        super().insert_shadow_cell(cell)
+        super().insert_shadow_cell(cell, inputs=inputs)
 
 
 @pytest.mark.asyncio
@@ -808,7 +815,7 @@ async def test_a_worktree_whose_cell_was_lost_is_still_released(tmp_path, costs)
         rig.store.advance_shadow_cell(
             request.cell.cell_id,
             expected=_S.SAMPLED,
-            change=CellChange(_S.FAILED, rig.clock.now(), reason='orphaned_by_restart'),
+            change=CellChange(_S.FAILED, rig.clock.now(), reason='lost_to_restarts'),
         )
 
     rig.runner.script(
@@ -819,7 +826,7 @@ async def test_a_worktree_whose_cell_was_lost_is_still_released(tmp_path, costs)
     await rig.coordinator.join()
 
     cell = _only_cell(rig)
-    assert (cell.state, cell.reason) == (_S.FAILED, 'orphaned_by_restart')
+    assert (cell.state, cell.reason) == (_S.FAILED, 'lost_to_restarts')
     assert rig.runner.ran == []
     assert rig.runner.released_cell_ids() == [cell.cell_id]
 
@@ -1045,7 +1052,7 @@ async def test_without_the_consequence_shape_a_planned_leg_opens_no_leg_two(tmp_
 
 
 @pytest.mark.asyncio
-async def test_shutdown_during_the_leg_two_open_still_fails_leg_two(tmp_path, costs, monkeypatch):
+async def test_shutdown_during_the_leg_two_open_leaves_leg_two_held(tmp_path, costs, monkeypatch):
     rig = _consequence_rig(tmp_path, costs)
     _script_leg_one(rig, terminal_kind='planned', plan_steps=3, plan=_CANDIDATE_PLAN)
     loop = asyncio.get_running_loop()
@@ -1073,8 +1080,7 @@ async def test_shutdown_during_the_leg_two_open_still_fails_leg_two(tmp_path, co
 
     [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
     assert [request.cell.shape for request in rig.runner.prepared] == [ShadowShape.ARCHITECT]
-    assert (leg_two.state, leg_two.reason) == (_S.FAILED, 'cancelled_at_shutdown')
-    assert not any(cell.state.held_by_run for cell in _cells(rig))
+    assert (leg_two.state, leg_two.run_id) == (_S.SAMPLED, RUN_ID)
 
 
 def _mixed_role_rig(tmp_path, costs, *extra: str) -> CoordinatorRig:

@@ -356,7 +356,11 @@ tasks:
     verdict: OPEN
     delivered_check:
       kind: grep
-      pattern: orphaned_by_restart
+      # Task 11773 retired orphaned_by_restart: a dead run's held row is now
+      # re-opened or ended lost_to_restarts. The old token stays as an
+      # alternative only so the check reads green both before and after
+      # 11773 lands (esc-11773-1); task 5387's record carries the same pattern.
+      pattern: LOST_TO_RESTARTS|orphaned_by_restart
       paths:
       - orchestrator/src/orchestrator/shadow_eval.py
       - orchestrator/src/orchestrator/shadow_run_contract.py

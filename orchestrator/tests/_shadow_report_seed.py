@@ -66,8 +66,9 @@ LANDED_SHA = 'b' * 40
 # The contracted C5 columns, spelled out as the pin rather than imported from the report.
 CONTRACTED_COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
-    'stuck', 'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
-    'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
+    'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]',
+    '$/usable cand', '$/usable inc', 'abandoned $', 'credits/usable cand', 'credits/usable inc',
+    'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
 )
 
 # The all-settled section's title and columns, spelled out as the pin like CONTRACTED_COLUMNS.
@@ -202,6 +203,39 @@ def seed_scored_cell(
     scored = replace(cell, result_path=path)
     project.store.insert_shadow_cell(scored)
     return scored
+
+
+LOST_TO_RESTARTS = CellEndReason.LOST_TO_RESTARTS.value
+
+
+@dataclass(frozen=True)
+class RestartLine:
+    """An implementer line restarts touched, as ``seed_restart_line`` seeds it."""
+
+    rerun_settled: ShadowCell
+    lost: ShadowCell
+    failed: ShadowCell
+    first_attempt_settled: ShadowCell
+
+
+def seed_restart_line(project: SeededProject) -> RestartLine:
+    """Two settled pairs, one re-run once, and two failed cells, one lost to three restarts.
+
+    The re-run cells' abandoned spend is unmeasured (NULL), as a re-open records
+    it. The settled cells' own spend is 1.0 and 3.0 dollars.
+    """
+    unmeasured = {'abandoned_cost_usd': None, 'abandoned_cost_credits': None}
+    return RestartLine(
+        rerun_settled=seed_scored_cell(project, cost_usd=1.0, attempts=2, **unmeasured),
+        lost=seed_cell(
+            project.store, state=ShadowCellState.FAILED, reason=LOST_TO_RESTARTS,
+            attempts=3, **unmeasured,
+        ),
+        failed=seed_cell(
+            project.store, state=ShadowCellState.FAILED, reason='runner_raised:RuntimeError',
+        ),
+        first_attempt_settled=seed_scored_cell(project, cost_usd=3.0),
+    )
 
 
 @dataclass(frozen=True)

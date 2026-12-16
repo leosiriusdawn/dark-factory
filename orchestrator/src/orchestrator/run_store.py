@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NoReturn, get_type_hints
 
 from shared.quality_series.rows import CharterClass
@@ -51,6 +54,22 @@ def _utc_iso(moment: datetime) -> str:
     if moment.utcoffset() is None:
         raise ValueError(f'a stored instant must be timezone-aware (got naive {moment!r})')
     return moment.astimezone(UTC).isoformat()
+
+
+_ABANDONED_COST_FIELDS = ('abandoned_cost_usd', 'abandoned_cost_credits')
+
+# The abandoned spend an abandoned attempt records: unmeasured, since only a
+# run's end writes cost (``shadow_run_contract.py::run_end_change``) and no
+# runner reports an interrupted run's spend. A change that measures that
+# spend replaces this constant where it is written.
+_UNMEASURED_ABANDONED_SPEND: Mapping[str, float | None] = MappingProxyType(
+    {name: None for name in _ABANDONED_COST_FIELDS}
+)
+
+# The end reason of a cell whose final attempt a restart abandoned (task 11773).
+# ``shadow_run_contract.py::CellEndReason.LOST_TO_RESTARTS`` takes its value
+# from here: the store records that attempt's spend as unmeasured.
+LOST_TO_RESTARTS_REASON = 'lost_to_restarts'
 
 
 class RunExitKind(StrEnum):
@@ -121,6 +140,9 @@ class ShadowCell:
     owner: str = _SHADOW_CELL_DEFAULT_OWNER
     escalation_id: str | None = None
     tip_sha: str | None = None
+    attempts: int = 1
+    abandoned_cost_usd: float | None = 0.0
+    abandoned_cost_credits: float | None = 0.0
 
     def __post_init__(self) -> None:
         self._check_identity()
@@ -129,6 +151,7 @@ class ShadowCell:
         self._check_tip_sha()
         self._check_timestamps()
         self._check_costs()
+        self._check_attempts()
         self._check_stratum()
         if self.state.requires_reason and _is_blank(self.reason):
             self._refuse(f'state {self.state.value!r} requires a non-blank reason (got {self.reason!r})')
@@ -209,6 +232,26 @@ class ShadowCell:
                 f'(got cost_credits={self.cost_credits!r})'
             )
 
+    def _check_attempts(self) -> None:
+        attempts = self.attempts
+        if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+            self._refuse(f'attempts must be an int >= 1 (got attempts={attempts!r})')
+        lost = self.state is ShadowCellState.FAILED and self.reason == LOST_TO_RESTARTS_REASON
+        for name in _ABANDONED_COST_FIELDS:
+            value = getattr(self, name)
+            if attempts == 1 and value != 0 and not (lost and value is None):
+                self._refuse(
+                    f'a first attempt abandoned nothing unless it was lost to restarts '
+                    f'(unmeasured), so {name} must be 0 (got attempts=1, {name}={value!r})'
+                )
+            if value is not None and not value >= 0:
+                self._refuse(f'{name} must be None (unmeasured) or >= 0 (got {value!r})')
+        if self.cost_basis is CostBasis.METERED and self.abandoned_cost_credits not in (0, None):
+            self._refuse(
+                f'a {CostBasis.METERED.value} arm meters dollars, never credits '
+                f'(got abandoned_cost_credits={self.abandoned_cost_credits!r})'
+            )
+
     def _check_stratum(self) -> None:
         parts = self.stratum
         if len(parts) != 3 or any(
@@ -220,6 +263,25 @@ class ShadowCell:
             )
 
 
+@dataclass(frozen=True)
+class ShadowCellInputs:
+    """What a cell was handed at open that production changes while it runs, kept so a re-run after a restart is driven with the same copies."""
+
+    task: dict[str, Any]
+    plan: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.task, Mapping):
+            raise ValueError(
+                f'ShadowCellInputs.task must be a mapping (got {type(self.task).__name__})'
+            )
+        if self.plan is not None and not isinstance(self.plan, Mapping):
+            raise ValueError(
+                'ShadowCellInputs.plan must be None or a mapping '
+                f'(got {type(self.plan).__name__})'
+            )
+
+
 _REASON_REQUIRED_STATES = ', '.join(
     f"'{state.value}'" for state in ShadowCellState if state.requires_reason
 )
@@ -228,6 +290,15 @@ _SQL_BLANK_CHARS = f"char({', '.join(str(ord(c)) for c in _BLANK_CHARS)})"
 _MODEL_COLUMN_DDL = {
     column: f"TEXT CHECK ({column} IS NULL OR trim({column}, {_SQL_BLANK_CHARS}) <> '')"
     for column in ('configured_model', 'served_model')
+}
+
+# Shared by the fresh DDL and the pre-11773 migration; NULL abandoned cost = unmeasured.
+_ATTEMPT_COLUMN_DDL = {
+    'attempts': 'INTEGER NOT NULL DEFAULT 1 CHECK (attempts >= 1)',
+    **{
+        column: f'REAL DEFAULT 0 CHECK ({column} IS NULL OR {column} >= 0)'
+        for column in _ABANDONED_COST_FIELDS
+    },
 }
 
 _SHADOW_CELLS_SCHEMA = f"""
@@ -262,6 +333,9 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
     owner           TEXT NOT NULL DEFAULT '{_SHADOW_CELL_DEFAULT_OWNER}',
     escalation_id   TEXT,
     tip_sha         TEXT,
+    attempts        {_ATTEMPT_COLUMN_DDL['attempts']},
+    abandoned_cost_usd {_ATTEMPT_COLUMN_DDL['abandoned_cost_usd']},
+    abandoned_cost_credits {_ATTEMPT_COLUMN_DDL['abandoned_cost_credits']},
     CHECK (state NOT IN ({_REASON_REQUIRED_STATES})
            OR trim(coalesce(reason, ''), {_SQL_BLANK_CHARS}) <> ''),
     CHECK (cost_basis <> '{CostBasis.METERED.value}' OR cost_credits = 0),
@@ -272,6 +346,12 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
 
 CREATE INDEX IF NOT EXISTS idx_shadow_cells_project_state
     ON shadow_cells(project_id, state);
+
+CREATE TABLE IF NOT EXISTS shadow_cell_inputs (
+    cell_id   TEXT PRIMARY KEY REFERENCES shadow_cells(cell_id),
+    task_json TEXT NOT NULL,
+    plan_json TEXT
+);
 
 CREATE TABLE IF NOT EXISTS shadow_storm (
     project_id  TEXT PRIMARY KEY,
@@ -372,6 +452,7 @@ class ShadowCellQuery:
     opened_since: datetime | None = None
     run_ended_since: datetime | None = None
     deadline_before: datetime | None = None
+    excluding_reasons: frozenset[str] | None = None
     newest_first: bool = False
     limit: int | None = None
 
@@ -380,6 +461,10 @@ class ShadowCellQuery:
             raise ValueError(f'ShadowCellQuery: project_id must be non-blank (got {self.project_id!r})')
         if self.states is not None and not self.states:
             raise ValueError('ShadowCellQuery: states must be None (any state) or non-empty')
+        if self.excluding_reasons is not None and not self.excluding_reasons:
+            raise ValueError(
+                'ShadowCellQuery: excluding_reasons must be None (exclude none) or non-empty'
+            )
         if self.limit is not None and self.limit < 1:
             raise ValueError(f'ShadowCellQuery: limit must be None or >= 1 (got {self.limit!r})')
 
@@ -408,6 +493,12 @@ def _find_shadow_cells_sql(query: ShadowCellQuery) -> tuple[str, list[Any]]:
         values = sorted(state.value for state in query.states)
         conditions.append(f'state IN ({", ".join("?" for _ in values)})')
         params.extend(values)
+    if query.excluding_reasons is not None:
+        excluded = sorted(query.excluding_reasons)
+        conditions.append(
+            f'(reason IS NULL OR reason NOT IN ({", ".join("?" for _ in excluded)}))'
+        )
+        params.extend(excluded)
     for field_name, condition in _SHADOW_CELL_QUERY_FILTERS:
         value = getattr(query, field_name)
         if value is not None:
@@ -502,6 +593,8 @@ def _successor_cell(cell: ShadowCell, change: CellChange) -> ShadowCell:
         carried['run_ended_at'] = change.at
     if change.state.stamps_settled_at:
         carried['settled_at'] = change.at
+    if change.state is ShadowCellState.FAILED and change.reason == LOST_TO_RESTARTS_REASON:
+        carried.update(_UNMEASURED_ABANDONED_SPEND)
     return replace(cell, state=change.state, **carried)
 
 
@@ -510,6 +603,24 @@ _ADVANCE_SHADOW_CELL_SQL = (
     + ', '.join(f'{name} = :{name}' for name in _SHADOW_CELL_COLUMNS if name != 'cell_id')
     + ' WHERE cell_id = :cell_id AND state = :expected_state'
 )
+
+
+_REOPEN_SHADOW_CELL_SQL = _ADVANCE_SHADOW_CELL_SQL + ' AND run_id IS :expected_run_id'
+
+
+def _reopened_cell(cell: ShadowCell, run_id: str) -> ShadowCell:
+    """*cell* as a fresh attempt held by *run_id*; ``replace`` re-runs every invariant."""
+    return replace(
+        cell,
+        state=ShadowCellState.SAMPLED,
+        run_id=run_id,
+        attempts=cell.attempts + 1,
+        worktree_path=None,
+        running_at=None,
+        cost_usd=0.0,
+        cost_credits=0.0,
+        **_UNMEASURED_ABANDONED_SPEND,
+    )
 
 
 @dataclass(frozen=True)
@@ -787,6 +898,7 @@ class RunStore:
             self._migrate_shadow_cells_model_columns(conn)
             self._migrate_shadow_cells_escalation_key(conn)
             self._migrate_shadow_cells_tip_sha(conn)
+            self._migrate_shadow_cells_attempts(conn)
         finally:
             conn.close()
 
@@ -963,6 +1075,17 @@ class RunStore:
         if add_column_if_missing_sync(conn, 'shadow_cells', 'tip_sha', 'TEXT'):
             conn.commit()
             logger.info('RunStore: migrated shadow_cells — added tip_sha')
+
+    def _migrate_shadow_cells_attempts(self, conn: sqlite3.Connection) -> None:
+        """Add ``attempts`` and the abandoned spend to a pre-11773 ``shadow_cells``; its rows read one attempt."""
+        added = [
+            column
+            for column, column_ddl in _ATTEMPT_COLUMN_DDL.items()
+            if add_column_if_missing_sync(conn, 'shadow_cells', column, column_ddl)
+        ]
+        if added:
+            conn.commit()
+            logger.info('RunStore: migrated shadow_cells — added %s', ', '.join(added))
 
     def start_run(
         self,
@@ -1377,11 +1500,14 @@ class RunStore:
     # Shadow-eval cells (plans/live-shadow-eval-prd.md C1, task 5382)    #
     # ------------------------------------------------------------------ #
 
-    def insert_shadow_cell(self, cell: ShadowCell) -> None:
+    def insert_shadow_cell(
+        self, cell: ShadowCell, *, inputs: ShadowCellInputs | None = None,
+    ) -> None:
         """Insert a new cell; an existing ``cell_id`` raises ``sqlite3.IntegrityError``.
 
         A ``parent_cell_id`` must name a stored cell of the same project, task
-        and base, else ``ValueError`` and nothing is written.
+        and base, else ``ValueError`` and nothing is written. *inputs* are
+        frozen in the same transaction, so a refused insert writes neither.
         """
         conn = self._connect()
         conn.row_factory = sqlite3.Row
@@ -1391,8 +1517,41 @@ class RunStore:
                 if cell.parent_cell_id is not None:
                     _require_valid_parent(conn, cell)
                 conn.execute(_INSERT_SHADOW_CELL_SQL, _shadow_cell_to_row(cell))
+                if inputs is not None:
+                    conn.execute(
+                        'INSERT INTO shadow_cell_inputs (cell_id, task_json, plan_json) '
+                        'VALUES (?, ?, ?)',
+                        (
+                            cell.cell_id,
+                            json.dumps(inputs.task),
+                            None if inputs.plan is None else json.dumps(inputs.plan),
+                        ),
+                    )
         finally:
             conn.close()
+
+    def shadow_cell_inputs(self, cell_id: str) -> ShadowCellInputs | None:
+        """What the cell was handed at open, or ``None`` when nothing was kept.
+
+        The task record, and production's plan for an implementer cell or the
+        candidate's for consequence leg 2: kept so a re-run after a restart is
+        driven with the same copies.
+        """
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT task_json, plan_json FROM shadow_cell_inputs WHERE cell_id = ?',
+                (cell_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        task_json, plan_json = row
+        return ShadowCellInputs(
+            task=json.loads(task_json),
+            plan=None if plan_json is None else json.loads(plan_json),
+        )
 
     def get_shadow_cell(self, cell_id: str) -> ShadowCell | None:
         conn = self._connect()
@@ -1451,6 +1610,66 @@ class RunStore:
                 conn.execute(
                     _ADVANCE_SHADOW_CELL_SQL,
                     {**_shadow_cell_to_row(successor), 'expected_state': expected.value},
+                )
+        finally:
+            conn.close()
+        return successor
+
+    def reopen_shadow_cell(
+        self,
+        cell_id: str,
+        *,
+        expected: ShadowCellState,
+        expected_run_id: str | None,
+        run_id: str,
+    ) -> ShadowCell | None:
+        """Re-open a cell another run held in *expected* as a fresh ``sampled`` attempt (task 11773).
+
+        The only edge that revisits a state, and not an advance:
+        ``ShadowCellState.may_become`` stays forward-only. The successor is
+        held by *run_id*, counts one more attempt, and clears the attempt's
+        worktree, ``running_at`` and cost; ``opened_at``, ``settle_deadline``
+        and ``base_sha`` are kept. A held row carries no spend (only a run's
+        end writes cost), so the abandoned attempt's spend is recorded as
+        unmeasured.
+
+        Returns the stored successor, or ``None`` with nothing written when
+        the stored state is not *expected* or its run is not
+        *expected_run_id* (a lost compare-and-set). An *expected* no run
+        holds, or *run_id* equal to *expected_run_id*, raises ``ValueError``;
+        an unknown cell raises ``KeyError``.
+        """
+        if not expected.held_by_run:
+            raise ValueError(
+                f'shadow cell {cell_id!r}: only a held cell is re-opened, never one in '
+                f'{expected.value!r}'
+            )
+        if run_id == expected_run_id:
+            raise ValueError(
+                f'shadow cell {cell_id!r}: a run re-opens only another run\'s cell '
+                f'(run_id and expected_run_id are both {run_id!r})'
+            )
+        conn = self._connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute(
+                    'SELECT * FROM shadow_cells WHERE cell_id = ?', (cell_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f'shadow cell {cell_id!r} is not stored')
+                stored = _shadow_cell_from_row(row)
+                if stored.state is not expected or stored.run_id != expected_run_id:
+                    return None
+                successor = _reopened_cell(stored, run_id)
+                conn.execute(
+                    _REOPEN_SHADOW_CELL_SQL,
+                    {
+                        **_shadow_cell_to_row(successor),
+                        'expected_state': expected.value,
+                        'expected_run_id': expected_run_id,
+                    },
                 )
         finally:
             conn.close()
