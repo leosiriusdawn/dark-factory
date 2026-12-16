@@ -215,7 +215,7 @@ async def test_a_soft_cancel_clears_the_slot_after_the_retry_status_is_written(r
             assert not rig.scheduler.lock_table.is_held(TID)
             assert await _value_is_exactly_one(sem)
             assert not rig.harness.is_workflow_active(TID)
-            [event] = rig.emitted(EventType.workflow_idle_evicted)
+            [event] = rig.emitted(EventType.workflow_evicted)
             assert event.kwargs['task_id'] == TID
             data = event.kwargs['data']
             assert data['cause'] == 'idle_eviction'
@@ -299,7 +299,7 @@ async def test_no_live_workflow_is_refused(rig: _Rig):
     assert result.evicted is False
     assert result.refusal is EvictionRefusal.NO_LIVE_WORKFLOW
     assert rig.status_writes == []
-    assert rig.emitted(EventType.workflow_idle_evicted) == []
+    assert rig.emitted(EventType.workflow_evicted) == []
 
 
 @virtual_clock_test
@@ -315,7 +315,7 @@ async def test_a_row_not_in_progress_is_refused_untouched(rig: _Rig, monkeypatch
         assert rig.status_writes == []
         assert workflow.cancel_event is not None and not workflow.cancel_event.is_set()
         assert rig.harness.is_workflow_active(TID)
-        assert rig.emitted(EventType.workflow_idle_evicted) == []
+        assert rig.emitted(EventType.workflow_evicted) == []
     finally:
         await rig.retire()
 
@@ -334,7 +334,7 @@ async def test_a_rejected_status_write_cancels_nothing(rig: _Rig, monkeypatch: p
         assert result.refusal is EvictionRefusal.STATUS_WRITE_REJECTED
         assert workflow.cancel_event is not None and not workflow.cancel_event.is_set()
         assert rig.harness.is_workflow_active(TID)
-        assert rig.emitted(EventType.workflow_idle_evicted) == []
+        assert rig.emitted(EventType.workflow_evicted) == []
         assert not rig.scheduler.blocked_writes_suppressed(TID)
     finally:
         await rig.retire()
@@ -444,6 +444,7 @@ class TestIdleWorkflowReaperService:
             await rig.retire()
 
 
+@pytest.mark.defect('review:5153:156809de2be3')
 @virtual_clock_test
 async def test_an_operator_eviction_is_attributed_to_the_operator(rig: _Rig):
     try:
@@ -456,9 +457,13 @@ async def test_an_operator_eviction_is_attributed_to_the_operator(rig: _Rig):
             assert result['target'] == 'pending'
             assert result['cleared_by'] == 'hard'
             assert [(r.task_id, r.block_reason) for r in rig.reports] == [(TID, 'operator_eviction')]
-            [event] = rig.emitted(EventType.workflow_idle_evicted)
+            [event] = rig.emitted(EventType.workflow_evicted)
             assert event.kwargs['data']['reason'] == 'unwedge fleet'
             assert event.kwargs['data']['cause'] == 'operator_eviction'
+            assert [
+                c.args[0] for c in rig.events.emit.call_args_list
+                if c.args and 'evict' in str(c.args[0])
+            ] == [EventType.workflow_evicted]
     finally:
         await rig.retire()
 
