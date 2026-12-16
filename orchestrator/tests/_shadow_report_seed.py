@@ -2,8 +2,9 @@
 
 One home for what ``test_shadow_report.py``, ``test_steward_shadow_report.py``
 and ``test_eval_shadow_cli.py`` share: the seeded cells, their result JSONs and
-production spend, and the C5 table's contracted columns with a parser for the
-rendered rows. Steward cells carry a written ``StewardCellResult``, and
+production spend, and the C5 table's contracted columns and section titles, with
+a parser that finds each rendered table through its title (``titled_rows``).
+``rendered`` renders one shape through the full report, as the CLI prints it. Steward cells carry a written ``StewardCellResult``, and
 production's steward handlings are ``invocation_end`` events. A landed-test
 record sits beside a cell's result, as the landed-test check writes it, and
 the landed-test table is read back like the C5 one. Everything is
@@ -42,6 +43,7 @@ from orchestrator.evals.landed_test_records import (
 )
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.evals.shadow_cell_readings import CellWindow
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_run_contract import CellEndReason
@@ -66,9 +68,15 @@ LANDED_SHA = 'b' * 40
 # The contracted C5 columns, spelled out as the pin rather than imported from the report.
 CONTRACTED_COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
-    'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]',
+    'stuck', 'expired', 'failed', 'lost to restarts', 're-run', 'usable \u0394 [95% CI]', 'pair var',
     '$/usable cand', '$/usable inc', 'abandoned $', 'credits/usable cand', 'credits/usable inc',
-    'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
+    'terminal_kind', 'landed unmod/adapt/np/fail', 'iter/step', 'active min', 'waited min', 'tags',
+)
+
+# The paired table's title, spelled out as the pin like CONTRACTED_COLUMNS.
+PAIRED_TITLE = (
+    "against production (secondary): each line paired against production's landed run "
+    'on the same task'
 )
 
 # The all-settled section's title and columns, spelled out as the pin like CONTRACTED_COLUMNS.
@@ -76,7 +84,26 @@ ALL_SETTLED_TITLE = (
     'all settled cells, referenced or not: usable over decided, unreviewed counted apart '
     '(the paired table above is the headline)'
 )
-ALL_SETTLED_COLUMNS = ('candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
+ALL_SETTLED_COLUMNS = ('shape', 'candidate', 'incumbent', 'settled', 'unreviewed', 'usable', 'usable/decided')
+
+# The per-stratum section's title and columns, pinned like CONTRACTED_COLUMNS.
+STRATA_TITLE = "per stratum: each line's own figures over one stratum's cells (repo/kind/path)"
+STRATA_COLUMNS = (
+    'shape', 'candidate', 'stratum', 'pairs', 'outcome \u0394 [95% CI]', 'pair var', '$/outcome cand',
+    '$/outcome inc', 'tags',
+)
+
+# The architect (leg 1) section's title and columns, pinned like CONTRACTED_COLUMNS.
+ARCHITECT_TITLE = (
+    'architect (leg 1): planned over the pairs, plan_quality the secondary reference-judged '
+    'score; no production cost, since production\'s architect spend cannot be separated'
+)
+ARCHITECT_COLUMNS = (
+    'candidate', 'incumbent', 'settled', 'pairs', 'unpaired', 'cap_excluded', 'stuck', 'expired',
+    'failed', 'lost to restarts', 're-run', 'planned \u0394 [95% CI]', 'pair var',
+    'plan_quality (n)', '$/planned cand', 'abandoned $', 'credits/planned cand', 'terminal_kind',
+    'tags',
+)
 
 FINAL_TREE = 'f' * 40
 
@@ -253,12 +280,14 @@ def seed_consequence_chain(
     leg_two_metrics: Mapping[str, Any] | None = None,
     leg_two_reference: ReferenceKind = ReferenceKind.LANDED,
     with_leg_two: bool = True,
+    leg_two_overrides: Mapping[str, Any] | None = None,
     **overrides: Any,
 ) -> ConsequenceChain:
     """A settled leg-1 architect cell resolved to *terminal_kind*, and optionally its leg 2.
 
     Leg 1's result carries only what an architect run measures; leg 2 is linked
     through ``parent_cell_id`` and scored on the implementer gates.
+    *overrides* apply to both legs; *leg_two_overrides* to leg 2 alone, over them.
     """
     first = build_cell(shape=ShadowShape.ARCHITECT, **overrides)
     leg_one = replace(
@@ -272,13 +301,76 @@ def seed_consequence_chain(
         project,
         metrics=leg_two_metrics,
         shape=ShadowShape.ARCHITECT_CONSEQUENCE,
-        task_id=leg_one.task_id,
         parent_cell_id=leg_one.cell_id,
         plan_source=PlanSource.CANDIDATE,
         reference_kind=leg_two_reference,
-        **overrides,
+        **{**overrides, **(leg_two_overrides or {}), 'task_id': leg_one.task_id},
     )
     return ConsequenceChain(leg_one, leg_two)
+
+
+def seed_architect_cell(
+    project: SeededProject,
+    *,
+    terminal_kind: str,
+    plan_steps: int = 0,
+    plan_quality: float | None = None,
+    metrics: Mapping[str, Any] | None = None,
+    **overrides: Any,
+) -> ShadowCell:
+    """A settled leg-1 architect cell whose result carries what an architect run measures.
+
+    *metrics* adds further measured fields, such as judged_without_reference.
+    """
+    cell = build_cell(shape=ShadowShape.ARCHITECT, **overrides)
+    measured = {
+        'terminal_kind': terminal_kind, 'plan_steps': plan_steps, 'plan_quality': plan_quality,
+        **(metrics or {}),
+    }
+    seeded = replace(cell, result_path=_save_result(project.results_dir, cell, measured))
+    project.store.insert_shadow_cell(seeded)
+    return seeded
+
+
+COST_PER_OUTCOME_KEYS = frozenset({'usd_per_outcome', 'usd_imputed', 'credits_per_outcome', 'cost_basis'})
+"""The keys of a CostPerOutcome's machine form, as every shadow view carries it."""
+
+
+def architect_rows(text: str) -> list[dict[str, str]]:
+    """The architect section's rows, each keyed by its header's column names."""
+    return section_rows(text, ARCHITECT_TITLE)
+
+
+def titled_rows(text: str, title: str) -> tuple[tuple[str, ...], list[dict[str, str]]]:
+    """The header and rows of the section under *title*, each row keyed by the header.
+
+    A dash rule under the header, as ``render_fixed_table`` draws one, is skipped.
+    """
+    lines = text.splitlines()
+    [index] = [i for i, line in enumerate(lines) if line == title]
+    header = tuple(_row_cells(lines[index + 1]))
+    body = lines[index + 2:]
+    if body and _is_dash_rule(body[0]):
+        body = body[1:]
+    rows = []
+    for line in body:
+        if not line.strip():
+            break
+        rows.append(dict(zip(header, _row_cells(line), strict=True)))
+    return header, rows
+
+
+def section_rows(text: str, title: str) -> list[dict[str, str]]:
+    """The rows of the section under *title*, each keyed by its header's column names."""
+    return titled_rows(text, title)[1]
+
+
+def _is_dash_rule(line: str) -> bool:
+    return bool(line.strip()) and all(set(cell) == {'-'} for cell in _row_cells(line))
+
+
+def architect_header(text: str) -> tuple[str, ...]:
+    return titled_rows(text, ARCHITECT_TITLE)[0]
 
 
 def seed_two_lines(project: SeededProject) -> ShadowCell:
@@ -325,26 +417,14 @@ def _row_cells(line: str) -> list[str]:
     return re.split(r'\s{2,}', line.strip())
 
 
-def _header_index(lines: list[str]) -> int:
-    [index] = [i for i, line in enumerate(lines) if _row_cells(line)[0] == 'shape']
-    return index
-
-
 def table_header(text: str) -> tuple[str, ...]:
-    lines = text.splitlines()
-    return tuple(_row_cells(lines[_header_index(lines)]))
+    """The paired table's header, found through its section title."""
+    return titled_rows(text, PAIRED_TITLE)[0]
 
 
 def table_rows(text: str) -> list[dict[str, str]]:
-    """The rendered table's rows, each keyed by the header's column names."""
-    lines = text.splitlines()
-    start = _header_index(lines)
-    rows = []
-    for line in lines[start + 1:]:
-        if not line.strip():
-            break
-        rows.append(dict(zip(_row_cells(lines[start]), _row_cells(line), strict=True)))
-    return rows
+    """The paired table's rows, each keyed by the header's column names."""
+    return section_rows(text, PAIRED_TITLE)
 
 
 def table_row(text: str, candidate: str) -> dict[str, str]:
@@ -354,15 +434,27 @@ def table_row(text: str, candidate: str) -> dict[str, str]:
 
 def all_settled_rows(text: str) -> list[dict[str, str]]:
     """The all-settled section's rows, each keyed by its header's column names."""
-    lines = text.splitlines()
-    [title] = [index for index, line in enumerate(lines) if line == ALL_SETTLED_TITLE]
-    header = _row_cells(lines[title + 1])
-    rows = []
-    for line in lines[title + 2:]:
-        if not line.strip():
-            break
-        rows.append(dict(zip(header, _row_cells(line), strict=True)))
-    return rows
+    return section_rows(text, ALL_SETTLED_TITLE)
+
+
+async def rendered(
+    project: SeededProject,
+    *,
+    shape: ShadowShape = ShadowShape.IMPLEMENTER,
+    candidate: str | None = None,
+    n_min: int = 12,
+    control: str | None = None,
+    window: CellWindow | None = None,
+) -> str:
+    """The full report's text over *project*'s *shape* cells, as ``eval-shadow report --shape`` prints it."""
+    # Imported here so a module that only seeds never loads the report stack.
+    from orchestrator.evals.shadow_full_report import read_full_report, render_full_text
+
+    report = await read_full_report(
+        project.db_path, project_id=PROJECT_ID, shapes=(shape,), candidate=candidate,
+        control=control, n_min=n_min, window=window,
+    )
+    return render_full_text(report)
 
 
 KEPT_TIP = 'e' * 40

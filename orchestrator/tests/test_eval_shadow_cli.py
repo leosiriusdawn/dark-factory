@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import _landed_test_rig as landed_rig
+import _shadow_full_report_seed as golden
+import jsonschema
 import pytest
 from _eval_refusal import answered
 from _shadow_judge_seed import (
@@ -54,10 +56,13 @@ from shared.project_layout import runs_db
 from orchestrator.cli import main
 from orchestrator.config import ShadowEvalConfig
 from orchestrator.evals import shadow_judging
+from orchestrator.evals import shadow_report as shadow_report_module
 from orchestrator.evals.cli import JudgeSeatsHook
 from orchestrator.evals.judge import PairwiseJudge
 from orchestrator.evals.landed_test_records import ArmRecord, ArmUnmeasured, landed_tests_path
 from orchestrator.evals.landed_test_report import build_landed_test_report
+from orchestrator.evals.shadow_arms import HEADLINE_TITLE
+from orchestrator.evals.shadow_cell_readings import UnsupportedShapeError
 from orchestrator.evals.shadow_judge_records import (
     JudgeName,
     PairJudgement,
@@ -67,7 +72,6 @@ from orchestrator.evals.shadow_judge_records import (
     swap_sampled,
 )
 from orchestrator.evals.shadow_judge_report import build_judging_report
-from orchestrator.evals.shadow_report import UnsupportedShapeError
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_types import ReferenceKind
 
@@ -84,6 +88,12 @@ def project(tmp_path, monkeypatch) -> SeededProject:
 
 def _report(*args: str) -> Result:
     return CliRunner().invoke(main, ['eval-shadow', 'report', *args])
+
+
+def _implementer(payload: dict[str, Any]) -> dict[str, Any]:
+    """The implementer shape's entry of the full report's JSON form."""
+    [entry] = [entry for entry in payload['shapes'] if entry['shape'] == 'implementer']
+    return entry
 
 
 def _tags(cell: str) -> list[str]:
@@ -125,7 +135,7 @@ def test_the_json_form_parses_and_carries_the_tables_lines(project, tmp_path):
 
     assert as_json.exit_code == 0, as_json.output
     payload = json.loads(as_json.stdout)
-    assert [(line['candidate'], line['tags']) for line in payload['lines']] == [
+    assert [(line['candidate'], line['tags']) for line in _implementer(payload)['lines']] == [
         (row['candidate'], _tags(row['tags'])) for row in table_rows(text.stdout)
     ]
 
@@ -143,7 +153,7 @@ def test_the_cli_prints_the_all_settled_line_in_text_and_json(project, tmp_path)
     [row] = [row for row in all_settled_rows(text.stdout) if row['candidate'] == CANDIDATE]
     assert (row['settled'], row['usable']) == ('5', '5')
     assert as_json.exit_code == 0, as_json.output
-    [line] = [line for line in json.loads(as_json.stdout)['lines'] if line['candidate'] == CANDIDATE]
+    [line] = [line for line in _implementer(json.loads(as_json.stdout))['lines'] if line['candidate'] == CANDIDATE]
     assert (line['all_settled']['settled'], line['all_settled']['usable']) == (5, 5)
 
 
@@ -162,7 +172,7 @@ def test_a_missing_result_fails_both_forms_and_names_the_cell(project, tmp_path)
     assert as_json.exit_code != 0
     payload = json.loads(as_json.stdout)
     assert payload['complete'] is False
-    missing = [gap['cell_id'] for line in payload['lines'] for gap in line['result_missing']]
+    missing = [gap['cell_id'] for line in _implementer(payload)['lines'] for gap in line['result_missing']]
     assert missing == [gone.cell_id]
 
 
@@ -174,7 +184,7 @@ def test_a_candidate_filter_limits_both_forms_to_that_candidate(project, tmp_pat
     as_json = _report('--config', config, '--candidate', OTHER_CANDIDATE, '--json')
 
     assert [row['candidate'] for row in table_rows(text.stdout)] == [OTHER_CANDIDATE]
-    assert [line['candidate'] for line in json.loads(as_json.stdout)['lines']] == [OTHER_CANDIDATE]
+    assert [line['candidate'] for line in _implementer(json.loads(as_json.stdout))['lines']] == [OTHER_CANDIDATE]
 
 
 def test_a_project_that_has_no_runs_db_is_refused_and_left_without_one(tmp_path):
@@ -185,14 +195,16 @@ def test_a_project_that_has_no_runs_db_is_refused_and_left_without_one(tmp_path)
     assert not runs_db(tmp_path).exists()
 
 
-def test_a_shape_without_a_report_rule_is_refused_naming_the_supported_shapes(project, tmp_path):
+def test_the_architect_shape_is_reported_in_its_own_section(project, tmp_path):
+    # Every phase shape now has a report rule and the steward shape is routed
+    # to its own view, so no --shape value reaches the unsupported-shape refusal.
     result = _report(
         '--config', str(write_config(tmp_path, project.project_root, 3)), '--shape', 'architect',
     )
 
-    assert result.exit_code == 1
-    assert 'Error:' in result.output
-    assert 'implementer' in result.output
+    assert result.exit_code == 0, result.output
+    assert 'Error:' not in result.output
+    assert 'shapes architect' in result.output
 
 
 def test_a_corrupt_row_escapes_rather_than_reading_as_a_usage_error(project, tmp_path):
@@ -272,6 +284,29 @@ def test_an_incomplete_steward_view_exits_1_in_both_forms(project, tmp_path):
     assert gone.cell_id in text.stdout
     assert as_json.exit_code == 1
     assert json.loads(as_json.stdout)['complete'] is False
+
+
+@pytest.mark.parametrize('option', [
+    ['--running-from', '2026-10-01'], ['--running-before', '2026-10-01'], ['--served-model', 'glm-5.3'],
+])
+def test_the_steward_view_refuses_a_window_rather_than_dropping_it(project, tmp_path, option):
+    # The steward view reads no window yet; an ignored filter would print an
+    # unwindowed view as if it were windowed (INV-11).
+    _seed_steward_pairs(project)
+    config = str(write_config(tmp_path, project.project_root, 1))
+
+    result = _report('--config', config, '--shape', 'steward', *option)
+
+    assert result.exit_code == 2, result.output
+    assert option[0] in result.output and 'steward' in result.output
+
+
+def test_the_served_model_help_says_a_consequence_chain_is_kept_by_leg_one():
+    for command in ('report', 'consequence-view'):
+        result = CliRunner().invoke(main, ['eval-shadow', command, '--help'])
+
+        assert result.exit_code == 0, result.output
+        assert 'leg 1' in ' '.join(result.output.split()), command
 
 
 def test_the_steward_view_refuses_a_project_with_no_runs_db(tmp_path):
@@ -605,3 +640,222 @@ def test_judge_refuses_a_project_with_no_runs_db_and_leaves_it_without_one(tmp_p
     assert result.exit_code == 1
     assert str(runs_db(tmp_path)) in result.output
     assert not runs_db(tmp_path).exists()
+
+
+# ---------------------------------------------------------------------------
+# The full report over every phase shape, its window options, and the
+# Fable-as-architect consequence view (task 5392).
+# ---------------------------------------------------------------------------
+
+_SCHEMA = json.loads(Path(shadow_report_module.__file__).with_name('shadow_report.schema.json').read_text())
+_CHANGE = OPENED_AT + timedelta(minutes=30)
+_PHASE_SHAPE_NAMES = [shape.value for shape in golden.PHASE_SHAPES]
+
+
+def _validator(definition: str | None = None) -> jsonschema.Draft202012Validator:
+    """The committed schema, or its *definition* under ``$defs`` resolved against the whole schema."""
+    schema = _SCHEMA if definition is None else {
+        '$schema': _SCHEMA['$schema'], '$defs': _SCHEMA['$defs'], '$ref': f'#/$defs/{definition}',
+    }
+    return jsonschema.Draft202012Validator(schema)
+
+
+def _golden_config(tmp_path: Path, project: SeededProject) -> str:
+    """The golden store seeded, with a config naming its control arm."""
+    asyncio.run(golden.seed_golden_store(project))
+    return str(write_config(
+        tmp_path, project.project_root, golden.N_MIN,
+        shadow_eval={'n_min': golden.N_MIN, 'candidates': [golden.CONTROL], 'control': golden.CONTROL},
+    ))
+
+
+def _consequence_view(*args: str) -> Result:
+    return CliRunner().invoke(main, ['eval-shadow', 'consequence-view', *args])
+
+
+def test_no_shape_reports_every_phase_shape_against_the_configured_control(project, tmp_path):
+    config = _golden_config(tmp_path, project)
+
+    result = _report('--config', config)
+
+    assert result.exit_code == 0, result.output
+    assert f'shapes {", ".join(_PHASE_SHAPE_NAMES)}' in result.stdout
+    assert f'control: {golden.CONTROL}' in result.stdout
+    headline = result.stdout.split(HEADLINE_TITLE, 1)[1].split('\n\n', 1)[0]
+    assert golden.CONTROL in headline and 'HEADLINE' in headline
+
+
+def test_the_architect_shape_renders_the_architect_section(project, tmp_path):
+    config = _golden_config(tmp_path, project)
+
+    result = _report('--config', config, '--shape', 'architect')
+
+    assert result.exit_code == 0, result.output
+    assert 'shapes architect\n' in result.stdout
+    assert 'architect (leg 1)' in result.stdout
+    assert golden.FABLE in result.stdout
+
+
+def test_the_json_form_is_the_full_report_and_validates_against_the_schema(project, tmp_path):
+    config = _golden_config(tmp_path, project)
+
+    result = _report('--config', config, '--json')
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    _validator().validate(payload)
+    assert payload['kind'] == 'shadow_report'
+    assert payload['control'] == golden.CONTROL
+    assert [entry['shape'] for entry in payload['shapes']] == _PHASE_SHAPE_NAMES
+
+
+def _seed_either_side_of_the_change(project: SeededProject) -> None:
+    """Two cells before the change on one model, three after it on another."""
+    for _ in range(2):
+        seed_scored_cell(
+            project, running_at=_CHANGE - timedelta(minutes=5), run_ended_at=_CHANGE,
+            served_model='glm-5.2',
+        )
+    for _ in range(3):
+        seed_scored_cell(
+            project, running_at=_CHANGE + timedelta(minutes=5), run_ended_at=_CHANGE + timedelta(minutes=15),
+            served_model='glm-5.3',
+        )
+
+
+@pytest.mark.parametrize(('options', 'pairs', 'window'), [
+    (
+        ['--running-from', _CHANGE.strftime('%Y-%m-%dT%H:%M:%S')], 3,
+        {'running_from': _CHANGE.isoformat(), 'running_before': None, 'served_model': None},
+    ),
+    (
+        ['--running-before', _CHANGE.strftime('%Y-%m-%dT%H:%M:%S')], 2,
+        {'running_from': None, 'running_before': _CHANGE.isoformat(), 'served_model': None},
+    ),
+    (
+        ['--running-before', (_CHANGE + timedelta(days=1)).strftime('%Y-%m-%d')], 5,
+        {'running_from': None, 'running_before': '2026-10-02T00:00:00+00:00', 'served_model': None},
+    ),
+    (
+        ['--served-model', 'glm-5.2'], 2,
+        {'running_from': None, 'running_before': None, 'served_model': 'glm-5.2'},
+    ),
+])
+def test_the_window_options_restrict_both_forms_and_are_echoed(project, tmp_path, options, pairs, window):
+    _seed_either_side_of_the_change(project)
+    config = str(write_config(tmp_path, project.project_root, 1))
+
+    text = _report('--config', config, '--shape', 'implementer', *options)
+    as_json = _report('--config', config, '--shape', 'implementer', '--json', *options)
+
+    assert text.exit_code == 0, text.output
+    assert f'window: {", ".join(f"{k} {v}" for k, v in window.items() if v is not None)}' in text.stdout
+    assert table_row(text.stdout, CANDIDATE)['pairs'] == str(pairs)
+    assert as_json.exit_code == 0, as_json.output
+    payload = json.loads(as_json.stdout)
+    assert payload['window'] == window
+    [line] = _implementer(payload)['lines']
+    assert line['pairs'] == pairs
+
+
+def test_an_empty_date_window_is_refused_as_a_usage_error(project, tmp_path):
+    config = str(write_config(tmp_path, project.project_root, 1))
+    at = _CHANGE.strftime('%Y-%m-%dT%H:%M:%S')
+
+    result = _report('--config', config, '--running-from', at, '--running-before', at)
+
+    assert result.exit_code == 2
+    assert 'running_from' in result.output
+
+
+def test_an_incomplete_full_report_exits_1_in_both_forms(project, tmp_path):
+    config = _golden_config(tmp_path, project)
+    gone = project.store.get_shadow_cell(f'{golden.FABLE}-9201-leg2')
+    assert gone is not None and gone.result_path is not None
+    gone.result_path.unlink()
+
+    text = _report('--config', config)
+    as_json = _report('--config', config, '--json')
+
+    assert text.exit_code == 1, text.output
+    assert gone.cell_id in text.stdout
+    assert as_json.exit_code == 1, as_json.output
+    assert json.loads(as_json.stdout)['complete'] is False
+
+
+def test_the_consequence_view_renders_the_gate_view_in_both_forms(project, tmp_path):
+    config = _golden_config(tmp_path, project)
+    pair = ('--candidate', golden.FABLE, '--against', golden.OPUS)
+
+    text = _consequence_view('--config', config, *pair)
+    as_json = _consequence_view('--config', config, *pair, '--json')
+
+    assert text.exit_code == 0, text.output
+    assert text.stdout.startswith(
+        f'consequence view (architect-consequence): {golden.FABLE} against {golden.OPUS}, project {PROJECT_ID}\n'
+    )
+    assert 'pairs 2' in text.stdout
+    assert as_json.exit_code == 0, as_json.output
+    payload = json.loads(as_json.stdout)
+    _validator().validate(payload)
+    assert (payload['kind'], payload['pairs']) == ('consequence_view', 2)
+    assert (payload['arm']['candidate'], payload['against']['candidate']) == (golden.FABLE, golden.OPUS)
+
+
+def test_the_consequence_view_honours_the_window_options(project, tmp_path):
+    config = _golden_config(tmp_path, project)
+
+    as_json = _consequence_view(
+        '--config', config, '--candidate', golden.FABLE, '--against', golden.OPUS,
+        '--served-model', 'no-such-model', '--json',
+    )
+
+    assert as_json.exit_code == 0, as_json.output
+    payload = json.loads(as_json.stdout)
+    assert payload['window']['served_model'] == 'no-such-model'
+    assert payload['pairs'] == 0
+
+
+def test_an_incomplete_consequence_view_exits_1_in_both_forms(project, tmp_path):
+    config = _golden_config(tmp_path, project)
+    gone = project.store.get_shadow_cell(f'{golden.FABLE}-9201-leg2')
+    assert gone is not None and gone.result_path is not None
+    gone.result_path.unlink()
+    pair = ('--candidate', golden.FABLE, '--against', golden.OPUS)
+
+    text = _consequence_view('--config', config, *pair)
+    as_json = _consequence_view('--config', config, *pair, '--json')
+
+    assert text.exit_code == 1, text.output
+    assert gone.cell_id in text.stdout
+    assert as_json.exit_code == 1, as_json.output
+    assert json.loads(as_json.stdout)['complete'] is False
+
+
+def test_the_consequence_view_refuses_a_project_with_no_runs_db(tmp_path):
+    result = _consequence_view(
+        '--config', str(write_config(tmp_path, tmp_path, 3)),
+        '--candidate', golden.FABLE, '--against', golden.OPUS,
+    )
+
+    assert result.exit_code == 1
+    assert str(runs_db(tmp_path)) in result.output
+    assert not runs_db(tmp_path).exists()
+
+
+@pytest.mark.parametrize('given', [('--candidate', golden.FABLE), ('--against', golden.OPUS)])
+def test_the_consequence_view_needs_both_arms(project, tmp_path, given):
+    result = _consequence_view('--config', str(write_config(tmp_path, project.project_root, 3)), *given)
+
+    assert result.exit_code == 2
+    assert 'Missing option' in result.output
+
+
+def test_the_judge_json_form_validates_against_the_schemas_judging_definition(project, tmp_path, seats):
+    _seed_judgements(project)
+    config = str(write_config(tmp_path, project.project_root, 3))
+
+    result = _judge(seats, '--config', config, '--report-only', '--control', CONTROL, '--json')
+
+    assert result.exit_code == 0, result.output
+    _validator('judging_report').validate(json.loads(result.stdout))

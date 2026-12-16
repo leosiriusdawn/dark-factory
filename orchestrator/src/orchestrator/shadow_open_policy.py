@@ -31,6 +31,7 @@ from orchestrator.shadow_types import CostBasis, ShadowShape
 from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowState
 
 __all__ = [
+    'ARM_SKIP_REASONS',
     'SHAPE_TRIGGERS',
     'ArmInputs',
     'BlockInputs',
@@ -374,6 +375,8 @@ _ARM_GATES: tuple[tuple[ShadowSkipReason, Callable[[ArmInputs], bool]], ...] = (
     (ShadowSkipReason.NO_CREDENTIALS, lambda i: not i.has_credentials),
     (ShadowSkipReason.CREDITS_EXHAUSTED, lambda i: i.credits_exhausted_recently),
 )
+ARM_SKIP_REASONS: frozenset[ShadowSkipReason] = frozenset(reason for reason, _ in _ARM_GATES)
+"""The reasons that drop one arm of an OPEN block, as against every arm of a refused one."""
 
 
 def decide_block(inputs: BlockInputs) -> OpenDecision:

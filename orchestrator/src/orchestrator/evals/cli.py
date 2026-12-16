@@ -1,6 +1,7 @@
 """Every ``orchestrator eval*`` command and the drivers behind them."""
 
 import asyncio
+import functools
 import json
 import sys
 from dataclasses import dataclass
@@ -707,56 +708,143 @@ def eval_shadow():
     """Live paired shadow evaluation (plans/live-shadow-eval-prd.md)."""
 
 
+_WINDOW_DATE_FORMATS = ('%Y-%m-%d', '%Y-%m-%dT%H:%M:%S')
+
+
+def _window_options(command):
+    """The three cell-window options every shadow view takes, so the views cannot drift.
+
+    The command receives them folded into one ``window`` argument, a
+    shadow_cell_readings.py::CellWindow, or None when none is given.
+    """
+    @click.option('--running-from', type=click.DateTime(_WINDOW_DATE_FORMATS), default=None,
+                  help='Read only cells that started running at or after this instant (UTC).')
+    @click.option('--running-before', type=click.DateTime(_WINDOW_DATE_FORMATS), default=None,
+                  help='Read only cells that started running before this instant (UTC).')
+    @click.option('--served-model', default=None,
+                  help='Read only cells served by this model. A consequence chain is kept by its leg 1 '
+                       "(the candidate architect's) model, since the incumbent implementer serves every leg 2.")
+    @functools.wraps(command)
+    def windowed(*args, running_from, running_before, served_model, **kwargs):
+        kwargs['window'] = _cell_window(running_from, running_before, served_model)
+        return command(*args, **kwargs)
+
+    return windowed
+
+
+def _cell_window(running_from, running_before, served_model):
+    """The CellWindow the options name, with naive instants read as UTC; None when no option is given."""
+    from datetime import UTC
+
+    from orchestrator.evals.shadow_cell_readings import CellWindow
+
+    if running_from is None and running_before is None and served_model is None:
+        return None
+    try:
+        return CellWindow(
+            running_from=None if running_from is None else running_from.replace(tzinfo=UTC),
+            running_before=None if running_before is None else running_before.replace(tzinfo=UTC),
+            served_model=served_model,
+        )
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+
+
 @eval_shadow.command('report')
 @pass_config(help=CONFIG_OPTION_HELP_PREFIX)
-@click.option('--shape', type=click.Choice([s.value for s in ShadowShape]),
-              default=ShadowShape.IMPLEMENTER.value, show_default=True,
-              help='Cell shape to report.')
+@click.option('--shape', type=click.Choice([s.value for s in ShadowShape]), default=None,
+              help='Report only this cell shape (default: every phase shape).')
 @click.option('--candidate', default=None, help='Report only this candidate.')
+@_window_options
 @click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
-def eval_shadow_report_cmd(config, shape, candidate, as_json):
-    """Report one project's shadow cells: one paired line per candidate.
+def eval_shadow_report_cmd(config, shape, candidate, window, as_json):
+    """Report one project's shadow cells: every phase shape, or the one --shape names.
 
-    A phase shape prints the C5 report; the steward shape prints the steward
-    view (paired cost and action agreement per L0). Exits 1 when a settled
-    cell's result is missing, in either form, so a short table never reads as
-    a complete measurement.
+    A phase shape prints the C5 report: the headline against
+    shadow_eval.control, arm against arm, block completeness, the lines
+    against production, the architect and per-stratum sections, all settled
+    and the side-by-side judging. The steward shape prints the steward view
+    (paired cost and action agreement per L0). Exits 1 when a settled cell's
+    result is missing, in either form, so a short table never reads as a
+    complete measurement.
     """
-    from orchestrator.evals.shadow_report import (
-        RunsDbMissingError,
-        UnsupportedShapeError,
-        read_shadow_report,
-        render_text,
-    )
+    from orchestrator.evals.shadow_full_report import read_full_report, render_full_text
+    from orchestrator.evals.shadow_report import RunsDbMissingError
     from orchestrator.evals.steward_shadow_report import (
         read_steward_report,
         render_steward_text,
     )
-    chosen = ShadowShape(shape)
     db_path = runs_db(config.project_root)
     project_id = config.fused_memory.project_id
     n_min = config.shadow_eval.n_min
+    chosen = None if shape is None else ShadowShape(shape)
+    if chosen is not None and chosen.subject is ShadowSubject.L0 and window is not None:
+        # The steward view reads no window yet: refuse rather than print an
+        # unwindowed view as if it were windowed (INV-11).
+        raise click.UsageError(
+            f'--running-from, --running-before and --served-model do not apply to --shape {chosen.value}: '
+            f'the steward view reads every cell'
+        )
     try:
-        if chosen.subject is ShadowSubject.L0:
+        if chosen is not None and chosen.subject is ShadowSubject.L0:
             report = read_steward_report(
                 db_path, project_id=project_id, candidate=candidate, n_min=n_min,
             )
             rendered = render_steward_text(report)
         else:
-            report = asyncio.run(read_shadow_report(
-                db_path, project_id=project_id, shape=chosen, candidate=candidate, n_min=n_min,
+            shapes = (
+                [s for s in ShadowShape if s.subject is ShadowSubject.PHASE]
+                if chosen is None else [chosen]
+            )
+            report = asyncio.run(read_full_report(
+                db_path, project_id=project_id, shapes=shapes, candidate=candidate,
+                control=config.shadow_eval.control, n_min=n_min, window=window,
             ))
-            rendered = render_text(report)
+            rendered = render_full_text(report)
     except RunsDbMissingError as e:
         _refuse_missing_runs_db(e)
-    except UnsupportedShapeError as e:
-        click.echo(f'Error: {e}', err=True)
-        sys.exit(1)
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))
     else:
         click.echo(rendered, nl=False)
     if not report.complete:
+        sys.exit(1)
+
+
+@eval_shadow.command('consequence-view')
+@pass_config(help=CONFIG_OPTION_HELP_PREFIX)
+@click.option('--candidate', required=True, help='The candidate architect whose consequence chains are the arm.')
+@click.option('--against', required=True, help='The candidate architect the arm is set against.')
+@_window_options
+@click.option('--json', 'as_json', is_flag=True, help='Emit the view as JSON.')
+def eval_shadow_consequence_view_cmd(config, candidate, against, window, as_json):
+    """Compare two candidate architects by their plans' consequences: the Fable-as-architect gate view.
+
+    Each arm's chain is its leg-1 plan and the incumbent implementer's leg 2
+    on it; the deltas are paired over the tasks both arms scored, and each
+    arm's whole population (declines and ended cells included) is shown
+    beside them. Exits 1 when a result is missing, in either form.
+    """
+    from orchestrator.evals.shadow_consequence_view import (
+        read_consequence_view,
+        render_consequence_view,
+    )
+    from orchestrator.evals.shadow_report import RunsDbMissingError
+
+    if candidate == against:
+        raise click.UsageError(f'--candidate and --against name the same architect {candidate!r}')
+    try:
+        view = read_consequence_view(
+            runs_db(config.project_root), project_id=config.fused_memory.project_id,
+            arm=candidate, against=against, n_min=config.shadow_eval.n_min, window=window,
+        )
+    except RunsDbMissingError as e:
+        _refuse_missing_runs_db(e)
+    if as_json:
+        click.echo(json.dumps(view.to_dict(), indent=2))
+    else:
+        click.echo(render_consequence_view(view), nl=False)
+    if not view.complete:
         sys.exit(1)
 
 
