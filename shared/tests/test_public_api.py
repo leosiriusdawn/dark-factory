@@ -112,10 +112,13 @@ class TestModuleLevelAll:
         from shared import claude_argv
 
         assert set(claude_argv.__all__) == {
+            'INVOCATION_COST_FLOOR_USD',
+            'InvocationBudgetBelowFloor',
             'apply_spawn_env',
             'build_claude_argv',
             'claude_binary_spec',
             'no_mcp_servers_config',
+            'require_budget_at_floor',
             'require_non_blank_prompt',
             'resolve_claude_binary',
         }
