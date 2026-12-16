@@ -60,6 +60,10 @@ TASKS = [
     # J: medium, 3 files, started before its dependency K landed.
     (10, 'medium', 'in-progress', START - timedelta(hours=20), {'files': _files(3)}, [11]),
     (11, 'medium', 'done', START - timedelta(days=2), {}, []),
+    # L: pending, depends on M, which never landed: not ready at the end.
+    (12, 'medium', 'pending', START - timedelta(hours=10), {'files': _files(2)}, [13]),
+    # M: in progress with no landing and no dispatch, so in neither population.
+    (13, 'medium', 'in-progress', SINCE, {}, []),
 ]
 
 LANDINGS = [
@@ -83,11 +87,11 @@ EVENTS = [
 ]
 
 
-def _write_tasks_db(path: Path) -> Path:
+def _write_tasks_db(path: Path, *, tasks: list = TASKS, landings: list = LANDINGS) -> Path:
     conn = sqlite3.connect(path)
     try:
         conn.executescript(TASK_STORE_DDL)
-        for task_id, priority, status, created, metadata, deps in TASKS:
+        for task_id, priority, status, created, metadata, deps in tasks:
             conn.execute(
                 'INSERT INTO tasks (id, title, status, priority, metadata, updated_at, created_at)'
                 ' VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -96,7 +100,7 @@ def _write_tasks_db(path: Path) -> Path:
             )
             for dep in deps:
                 conn.execute('INSERT INTO dependencies (task_id, depends_on) VALUES (?, ?)', (task_id, dep))
-        for task_id, landed in LANDINGS:
+        for task_id, landed in landings:
             conn.execute(
                 'INSERT INTO task_landings (task_id, commit_sha, landed_at) VALUES (?, ?, ?)',
                 (task_id, f'sha{task_id}', _iso(landed)),
@@ -148,6 +152,7 @@ def test_the_printed_tables_and_counts(stores, capsys):
     assert 'Excluded: deterministic 1, milestone 1, ready unknown 1' in out
     assert 'Started before its dependencies landed: 1' in out
     assert 'Starts with no task-store row: 0' in out
+    assert 'Not ready at the end (an unfinished dependency never landed): 1' in out
 
 
 def test_json_carries_the_same_figures(stores, capsys):
@@ -167,6 +172,7 @@ def test_json_carries_the_same_figures(stores, capsys):
     assert report['excluded'] == {'deterministic': 1, 'milestone': 1, 'ready_unknown': 1}
     assert report['started_before_dependencies_landed'] == 1
     assert report['starts_without_task_row'] == 0
+    assert report['not_ready_at_end'] == 1
 
 
 def test_priority_restricts_both_tables(stores, capsys):
@@ -196,3 +202,38 @@ def test_a_missing_events_db_exits_non_zero_naming_it_and_creates_nothing(stores
     assert str(missing) in capsys.readouterr().err
     assert not missing.exists()
     assert not missing.parent.exists()
+
+
+@pytest.mark.defect('review:12593:3d8a97eac5df')
+def test_a_task_first_started_after_the_window_counts_as_waiting(tmp_path, capsys):
+    """A task ready inside the window whose first start falls after its end is
+    still waiting at the end: its first start must be known to the report."""
+    tasks_db = _write_tasks_db(
+        tmp_path / 'tasks.db',
+        tasks=[(21, 'high', 'in-progress', UNTIL - timedelta(hours=30), {'files': _files(9)}, [])],
+        landings=[],
+    )
+    events_db = write_runs_db_fixture(
+        tmp_path / 'runs.db', events=[_dispatch(21, UNTIL + timedelta(hours=5), 9, 'high')],
+    )
+    argv = [
+        '--events-db', str(events_db), '--tasks-db', str(tasks_db),
+        '--since', _iso(SINCE), '--until', _iso(UNTIL),
+    ]
+
+    code = start_wait_report.main([*argv, '--json'])
+    out = capsys.readouterr().out
+
+    assert code == 0, out
+    report = json.loads(out)
+    row = {'started': 0, 'median_hours': None, 'p90_hours': None, 'max_hours': None,
+           'waiting': 1, 'waiting_median_hours': 30.0}
+    assert report['by_priority'] == [{'group': 'high', **row}]
+    assert report['by_files'] == [{'group': '8-15', **row}]
+    assert report['starts_without_task_row'] == 0
+
+    code = start_wait_report.main(argv)
+    out = capsys.readouterr().out
+
+    assert code == 0, out
+    assert _table(out, 'By priority') == [['high', '0', '-', '-', '-', '1', '30.0']]
