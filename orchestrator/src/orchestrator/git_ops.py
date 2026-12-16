@@ -84,7 +84,7 @@ from shared.proc_group import (
 from shared.process_identity import PROC_ROOT
 from shared.transcript_archive import archive_before_delete
 
-from orchestrator import branch_stack, rebase_recovery
+from orchestrator import branch_stack, rebase_recovery, skip_worktree
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import (
     PreStackTip,
@@ -156,7 +156,6 @@ from orchestrator.quarantine_provenance import (
 from orchestrator.rebase_drops import RebaseDropLedger, run_rebase_reporting_drops
 from orchestrator.recut_ruling import ParkedIncarnation, RecutRuling, RecutRulingViolation
 from orchestrator.script_warnings import log_warnings_despite_success
-from orchestrator.skip_worktree import clear_skip_worktree
 from orchestrator.spec_lane_seed_lock_wait import (
     DEFAULT_SPEC_LANE_SEED_LOCK_WAIT,
     SpecLaneSeedLockWait,
@@ -8994,7 +8993,7 @@ class GitOps:
                     )
                     route = AcquireRoute.RESET_IN_PLACE_REATTACH
                     # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
-                    await clear_skip_worktree(_run, lane)
+                    await skip_worktree.clear_skip_worktree(_run, lane)
                     _co_rc, _, _co_err = await _run(
                         ['git', 'checkout', '-f', full_branch], cwd=lane,
                     )
@@ -9227,7 +9226,7 @@ class GitOps:
             propagate to the caller's try/except-release wrapper.
         """
         # 0. Lift skip-worktree flags so no tree move below is refused (task 14286).
-        await clear_skip_worktree(_run, lane_dir)
+        await skip_worktree.clear_skip_worktree(_run, lane_dir)
 
         # 1. Attach the lane, which release_warm_lane may have detached or a
         #    foreign checkout may have left elsewhere, BEFORE the WIP commit
@@ -9628,7 +9627,7 @@ class GitOps:
         # branch switch — required when the lane is being reused from a prior
         # task that left uncommitted work.  -B creates or resets the branch.
         # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
-        await clear_skip_worktree(_run, lane_dir)
+        await skip_worktree.clear_skip_worktree(_run, lane_dir)
         rc, _, err = await _run(
             ['git', 'checkout', '-f', '-B', full_branch, target_commit],
             cwd=lane_dir,
@@ -17136,6 +17135,12 @@ class GitOps:
             if 'U' in xy or xy in ('AA', 'DD'):
                 unmerged.append(path.strip())
         return sorted(unmerged)
+
+    def skip_worktree_cleared(
+        self, worktree: Path,
+    ) -> contextlib.AbstractAsyncContextManager[skip_worktree.ClearedSkipWorktree]:
+        """orchestrator/src/orchestrator/skip_worktree.py::skip_worktree_cleared over this module's runner."""
+        return skip_worktree.skip_worktree_cleared(_run, worktree)
 
     async def unmerged_paths(self, cwd: Path) -> tuple[str, ...]:
         """The paths left unmerged in *cwd*'s index by a conflicted merge.
