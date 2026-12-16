@@ -694,8 +694,8 @@ class _SessionMetrics:
     tools: dict[str, ToolStats]
 
 
-def is_valid(scan: SessionScan) -> str | None:
-    """The one validity rule: None for a valid session, else the exclusion reason."""
+def exclusion_reason(scan: SessionScan) -> str | None:
+    """The one validity rule: the reason a session is excluded from every figure, or None when it is valid."""
     if scan.error is not None:
         return 'scan_error'
     if scan.n_messages == 0:
@@ -799,7 +799,7 @@ def _cell(session_type: str, project: str, metrics: Sequence[_SessionMetrics]) -
 def aggregate(sessions: Iterable[ClassifiedSession]) -> Report:
     """Fold classified sessions into cells and per-tool rows. Pure, and independent of input order.
 
-    Invalid sessions (see :func:`is_valid`) are counted per reason and feed no
+    Invalid sessions (see :func:`exclusion_reason`) are counted per reason and feed no
     figure. Every session type x project cell is kept.
     """
     exclusions: collections.Counter[str] = collections.Counter()
@@ -807,7 +807,7 @@ def aggregate(sessions: Iterable[ClassifiedSession]) -> Report:
     by_cell: dict[tuple[str, str], list[tuple[str, _SessionMetrics]]] = collections.defaultdict(list)
     for session in sessions:
         scanned += 1
-        reason = is_valid(session.scan)
+        reason = exclusion_reason(session.scan)
         if reason is not None:
             exclusions[reason] += 1
             continue
