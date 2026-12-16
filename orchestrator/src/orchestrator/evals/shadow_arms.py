@@ -8,16 +8,23 @@ reference_kind, because C4 scores gates and review without production. When
 and those comparisons are the headline; every other pair appears once, in
 name order, as the first name minus the second.
 
-Pure over its inputs: every read happened in ``read_shape_cells``.
+Block completeness counts, per candidate, the blocks it misses and why: a
+block is a task with a cell of the shape or an arm-gate skip for it, and each
+missed block has exactly one ``BlockGap``. The comparisons and the census are
+pure over their inputs: every cell read happened in ``read_shape_cells``, and
+``read_arm_skips`` is this module's one read, of the skip events.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from itertools import combinations
+from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from orchestrator.evals.paired_stats import (
@@ -26,9 +33,18 @@ from orchestrator.evals.paired_stats import (
     bootstrap_mean_ci,
     bootstrap_ratio_difference,
 )
-from orchestrator.evals.shadow_cell_readings import ScoredCell, ShapeCells, shape_rule
+from orchestrator.evals.shadow_cell_readings import (
+    CellWindow,
+    MissingResult,
+    ScoredCell,
+    ShapeCells,
+    UnsettledEnd,
+    shape_rule,
+    unsettled_end,
+)
 from orchestrator.evals.shadow_report import (
     CostPerOutcome,
+    RunsDbMissingError,
     cost_figure,
     cost_per_outcome,
     credits_figure,
@@ -38,14 +54,24 @@ from orchestrator.evals.shadow_report import (
     variance_figure,
 )
 from orchestrator.evals.table_render import render_fixed_table
-from orchestrator.shadow_types import CostBasis, ShadowShape
+from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
+from orchestrator.run_store import ShadowCell
+from orchestrator.shadow_open_policy import ARM_SKIP_REASONS
+from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
 
 __all__ = [
     'ArmComparison',
+    'ArmGaps',
     'ArmKey',
+    'ArmSkip',
     'ArmTag',
+    'BlockCompleteness',
+    'BlockGap',
+    'block_completeness',
     'compare_arms',
+    'read_arm_skips',
     'render_arm_pairs',
+    'render_completeness',
     'render_headline',
 ]
 
@@ -279,3 +305,237 @@ def _minutes(difference: PairedDifference) -> str:
     if difference.mean is None:
         return _NO_FIGURE
     return f'{difference.mean / _SECONDS_PER_MINUTE:+.1f} (n={difference.n})'
+
+
+# --------------------------------------------------------------------------- #
+# Block completeness: which blocks each candidate misses, and why              #
+# --------------------------------------------------------------------------- #
+
+COMPLETENESS_TITLE = (
+    "block completeness: a block is a task with a cell or an arm skip; each arm's missed blocks "
+    'by why'
+)
+_SKIP_READER = 'shadow-report-arm-skips'
+_SKIP_FIELDS = ('reason', 'shape', 'candidate')
+
+
+class BlockGap(StrEnum):
+    """Why a candidate has no scored cell on a block, in column order: its cell's end, its arm skip, or neither."""
+
+    CAP_EXCLUDED = 'cap_excluded'
+    STUCK = 'stuck'
+    FAILED = 'failed'
+    LOST_TO_RESTARTS = 'lost_to_restarts'
+    EXPIRED = 'expired'
+    IN_FLIGHT = 'in_flight'
+    UNREVIEWED = 'unreviewed'
+    RESULT_MISSING = 'result_missing'
+    NO_CREDENTIALS = 'no_credentials'
+    CREDITS_EXHAUSTED = 'credits_exhausted'
+    NO_CELL = 'no_cell'
+
+
+_END_GAPS: Mapping[UnsettledEnd, BlockGap] = MappingProxyType({
+    UnsettledEnd.CAP_EXCLUDED: BlockGap.CAP_EXCLUDED,
+    UnsettledEnd.STUCK: BlockGap.STUCK,
+    UnsettledEnd.EXPIRED: BlockGap.EXPIRED,
+    UnsettledEnd.FAILED: BlockGap.FAILED,
+    UnsettledEnd.LOST_TO_RESTARTS: BlockGap.LOST_TO_RESTARTS,
+})
+# Each arm gate's reason is its own gap, so a new arm gate fails here at import, not in a report.
+_SKIP_GAPS: Mapping[ShadowSkipReason, BlockGap] = MappingProxyType({
+    reason: BlockGap(reason.value) for reason in ARM_SKIP_REASONS
+})
+_COMPLETENESS_COLUMNS = (
+    'shape', 'candidate', 'blocks', 'complete', 'missing', *(gap.value for gap in BlockGap),
+)
+
+
+@dataclass(frozen=True)
+class ArmSkip:
+    """One arm-gate ``shadow_cell_skipped`` event: an arm of an open block that opened no cell."""
+
+    task_id: str
+    shape: ShadowShape
+    candidate: str
+    reason: ShadowSkipReason
+    timestamp: datetime
+
+    @classmethod
+    def from_event(cls, event: Mapping[str, Any]) -> ArmSkip:
+        """Parse one event row; a payload ``_emit_skip`` could not have written raises, naming the event."""
+        event_id = event['id']
+        data = event['data']
+        missing = [key for key in _SKIP_FIELDS if not isinstance(data.get(key), str)]
+        if missing or not isinstance(event['task_id'], str):
+            raise ValueError(
+                f'shadow_cell_skipped event {event_id}: payload lacks {", ".join(missing) or "task_id"} '
+                f'(got data={data!r}, task_id={event["task_id"]!r})'
+            )
+        try:
+            timestamp = datetime.fromisoformat(event['timestamp'])
+            skip = cls(
+                task_id=event['task_id'],
+                shape=ShadowShape(data['shape']),
+                candidate=data['candidate'],
+                reason=ShadowSkipReason(data['reason']),
+                timestamp=timestamp,
+            )
+        except (TypeError, ValueError) as e:
+            raise ValueError(f'shadow_cell_skipped event {event_id}: {e}') from e
+        if timestamp.utcoffset() is None:
+            raise ValueError(f'shadow_cell_skipped event {event_id}: naive timestamp {event["timestamp"]!r}')
+        return skip
+
+
+def read_arm_skips(
+    db_path: Path, shape: ShadowShape, window: CellWindow | None,
+) -> tuple[ArmSkip, ...]:
+    """*shape*'s arm-gate skips across every run, oldest first, inside *window*.
+
+    A failed read raises rather than reading as no skips (INV-11). A dated
+    window keeps a skip by its event timestamp; a served_model window keeps
+    none, because a skipped arm served nothing.
+    """
+    if not db_path.is_file():
+        raise RunsDbMissingError(db_path)
+    events = EventStore(db_path, _SKIP_READER).fetch_events_by_type_all_runs(
+        EventType.shadow_cell_skipped, fire_safe=False,
+    )
+    skips = [ArmSkip.from_event(event) for event in events]
+    if window is not None and window.served_model is not None:
+        return ()
+    return tuple(
+        skip for skip in skips
+        if skip.shape is shape and skip.reason in ARM_SKIP_REASONS
+        and (window is None or window.admits_instant(skip.timestamp))
+    )
+
+
+@dataclass(frozen=True)
+class ArmGaps:
+    """One candidate's missed blocks, counted by gap; ``gaps`` holds every BlockGap, in order."""
+
+    candidate: str
+    gaps: Mapping[BlockGap, int]
+
+    @property
+    def missing(self) -> int:
+        return sum(self.gaps.values())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'candidate': self.candidate,
+            'missing': self.missing,
+            'gaps': {gap.value: self.gaps[gap] for gap in BlockGap},
+        }
+
+
+@dataclass(frozen=True)
+class BlockCompleteness:
+    """One shape's blocks, how many every slate candidate scored, and each candidate's gaps."""
+
+    shape: ShadowShape
+    blocks: int
+    complete: int
+    arms: tuple[ArmGaps, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'shape': self.shape.value,
+            'blocks': self.blocks,
+            'complete': self.complete,
+            'arms': [arm.to_dict() for arm in self.arms],
+        }
+
+
+def block_completeness(
+    shape_cells: ShapeCells, skips: Sequence[ArmSkip], *, candidate: str | None = None,
+) -> BlockCompleteness:
+    """Count *shape_cells*' blocks and each slate candidate's gaps; *candidate* keeps only its own row.
+
+    *skips* are ``read_arm_skips``' for the same shape, oldest first: with
+    several for one task and candidate, the latest is the gap, and a cell of
+    that candidate on the task decides the gap over any skip.
+    """
+    cells: defaultdict[tuple[str, str], list[ShadowCell]] = defaultdict(list)
+    for cell in shape_cells.cells:
+        cells[(cell.task_id, cell.candidate)].append(cell)
+    latest_skip: dict[tuple[str, str], ArmSkip] = {}
+    for skip in skips:
+        if skip.shape is not shape_cells.shape or skip.reason not in ARM_SKIP_REASONS:
+            raise ValueError(
+                f'block_completeness({shape_cells.shape.value}): handed a {skip.shape.value} '
+                f'{skip.reason.value} skip, which is no arm skip of this shape'
+            )
+        latest_skip[(skip.task_id, skip.candidate)] = skip
+    seen = cells.keys() | latest_skip.keys()
+    blocks = sorted({task for task, _ in seen})
+    slate = sorted({name for _, name in seen})
+    gaps: dict[str, Counter[BlockGap]] = {name: Counter() for name in slate}
+    complete = 0
+    for task in blocks:
+        missed = False
+        for name in slate:
+            gap = _gap(shape_cells, cells.get((task, name), ()), latest_skip.get((task, name)))
+            if gap is not None:
+                gaps[name][gap] += 1
+                missed = True
+        complete += not missed
+    return BlockCompleteness(
+        shape=shape_cells.shape,
+        blocks=len(blocks),
+        complete=complete,
+        arms=tuple(
+            ArmGaps(name, MappingProxyType({gap: gaps[name][gap] for gap in BlockGap}))
+            for name in slate
+            if candidate is None or name == candidate
+        ),
+    )
+
+
+def _gap(
+    shape_cells: ShapeCells, cells: Sequence[ShadowCell], skip: ArmSkip | None,
+) -> BlockGap | None:
+    """None when one of *cells* scored; otherwise the latest cell's gap, the skip's, or NO_CELL."""
+    if any(_scored(shape_cells, cell) for cell in cells):
+        return None
+    if cells:
+        return _cell_gap(shape_cells, max(cells, key=lambda cell: (cell.opened_at, cell.cell_id)))
+    if skip is not None:
+        return _SKIP_GAPS[skip.reason]
+    return BlockGap.NO_CELL
+
+
+def _scored(shape_cells: ShapeCells, cell: ShadowCell) -> bool:
+    reading = shape_cells.readings.get(cell.cell_id)
+    return isinstance(reading, ScoredCell) and not reading.undecided
+
+
+def _cell_gap(shape_cells: ShapeCells, cell: ShadowCell) -> BlockGap:
+    end = unsettled_end(cell)
+    if end is not None:
+        return _END_GAPS[end]
+    if cell.state is not ShadowCellState.SETTLED:
+        return BlockGap.IN_FLIGHT
+    reading = shape_cells.readings[cell.cell_id]
+    return BlockGap.RESULT_MISSING if isinstance(reading, MissingResult) else BlockGap.UNREVIEWED
+
+
+def render_completeness(completenesses: Sequence[BlockCompleteness]) -> list[str]:
+    """One row per (shape, candidate) under the completeness title; no lines when there is none."""
+    rows = [
+        dict(zip(_COMPLETENESS_COLUMNS, (
+            completeness.shape.value,
+            arm.candidate,
+            str(completeness.blocks),
+            str(completeness.complete),
+            str(arm.missing),
+            *(str(arm.gaps[gap]) for gap in BlockGap),
+        ), strict=True))
+        for completeness in completenesses
+        for arm in completeness.arms
+    ]
+    if not rows:
+        return []
+    return render_fixed_table(_COMPLETENESS_COLUMNS, rows, header=COMPLETENESS_TITLE)

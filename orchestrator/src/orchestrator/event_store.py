@@ -610,7 +610,7 @@ class EventStore:
             return []
 
     def fetch_events_by_type_all_runs(
-        self, event_type: str | EventType, *, task_id: str | None = None,
+        self, event_type: str | EventType, *, task_id: str | None = None, fire_safe: bool = True,
     ) -> list[dict]:
         """Return all events of *event_type* across ALL runs, ordered by id.
 
@@ -625,7 +625,9 @@ class EventStore:
         the result set to that one task's rows (a handful, not the whole
         cross-run history).  The ``data`` column of every returned row is
         parsed from JSON back to a dict.  Returns an empty list when no rows
-        match.  Errors are logged and return [] (read path is fire-safe).
+        match.  Errors are logged and return [] (read path is fire-safe);
+        ``fire_safe=False`` re-raises instead, so a caller can tell a failed
+        read from no rows.
         """
         try:
             type_str = event_type.value if isinstance(event_type, EventType) else str(event_type)
@@ -647,6 +649,8 @@ class EventStore:
                 conn.close()
             return [_event_row_dict(row) for row in rows]
         except Exception:
+            if not fire_safe:
+                raise
             logger.warning(
                 'event_store.fetch_events_by_type_all_runs failed', exc_info=True
             )

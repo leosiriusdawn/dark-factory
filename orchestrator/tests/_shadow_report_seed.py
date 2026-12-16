@@ -291,11 +291,10 @@ def seed_consequence_chain(
         project,
         metrics=leg_two_metrics,
         shape=ShadowShape.ARCHITECT_CONSEQUENCE,
-        task_id=leg_one.task_id,
         parent_cell_id=leg_one.cell_id,
         plan_source=PlanSource.CANDIDATE,
         reference_kind=leg_two_reference,
-        **overrides,
+        **{**overrides, 'task_id': leg_one.task_id},
     )
     return ConsequenceChain(leg_one, leg_two)
 

@@ -260,12 +260,13 @@ class CellWindow:
             return False
         if not self.dated:
             return True
-        started = cell.running_at
-        if started is None:
+        return cell.running_at is not None and self.admits_instant(cell.running_at)
+
+    def admits_instant(self, moment: datetime) -> bool:
+        """Whether *moment* lies inside the date bounds, whatever the served model."""
+        if self.running_from is not None and moment < self.running_from:
             return False
-        if self.running_from is not None and started < self.running_from:
-            return False
-        return self.running_before is None or started < self.running_before
+        return self.running_before is None or moment < self.running_before
 
     def to_dict(self) -> dict[str, Any]:
         return {
