@@ -26,7 +26,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -574,6 +574,26 @@ def _needs_restack(answers: tuple[EdgeAnswer, ...]) -> bool:
 _WAITING = frozenset({EdgeState.LIVE_WORKING, EdgeState.LIVE_IN_ORDER, EdgeState.LIVE_RESUBMITTED, EdgeState.UNKNOWN})
 
 
+@dataclass
+class _SettleRun:
+    """What one run() of the settle carries, from its first ask to its verdict: one wait at merge entry.
+
+    A settle can run more than once (the workflow's way back after a
+    VerifyRed calls run() again on the same settle), and each run is its own
+    wait: it leaves the pre-enqueue window, announces its wait, counts its
+    unknown streak, and files and closes its alarms.
+    """
+
+    #: This run's wait, which the wait alarm reads.
+    waited_secs: float = 0.0
+    left_window: bool = False
+    announced_waiting: bool = False
+    unknown_streak: int = 0
+    filed_unknown: bool = False
+    filed_wait: bool = False
+    alarm_ids: list[str] = field(default_factory=list)
+
+
 class QueuedWorkSettle:
     """One settle of *task_id* at merge entry (PRD 5.6): ask, act, wait; then settle onto main."""
 
@@ -612,19 +632,14 @@ class QueuedWorkSettle:
         self._wait = wait
         self._leave_pre_enqueue_window = leave_pre_enqueue_window
         self._monotonic = monotonic
+        #: The settle's whole wait at merge entry, over every run; early_start_settled reports it.
         self._waited_secs = 0.0
-        self._announced_waiting = False
-        self._left_window = False
         self._restacks = 0
         self._cut: list[EdgeAnswer] = []
         self._start: BuiltOnStart | None = None
         #: The register moment the task was last built on its edges (a re-stack); None for its claim.
         self._built_at: int | None = None
         self._wall_clock = wall_clock
-        self._unknown_streak = 0
-        self._filed_unknown = False
-        self._filed_wait = False
-        self._alarm_ids: list[str] = []
 
     @property
     def _full_branch(self) -> str:
@@ -657,16 +672,14 @@ class QueuedWorkSettle:
         )
 
     async def run(self) -> SettleVerdict:
-        """Settle the task; its alarms are closed however the settle ends, a cancelled slot included."""
-        # A later merge entry (after the way back to the debug loop) wrote its
-        # pre-enqueue stamps again: the first wait of this run leaves them.
-        self._left_window = False
+        """Settle the task; this run's alarms are closed however it ends, a cancelled slot included."""
+        this_run = _SettleRun()
         try:
-            return await self._settle()
+            return await self._settle(this_run)
         finally:
-            self._close_alarms()
+            self._close_alarms(this_run)
 
-    async def _settle(self) -> SettleVerdict:
+    async def _settle(self, this_run: _SettleRun) -> SettleVerdict:
         attempt = self._own_attempt()
         built_at = attempt.serial if self._built_at is None else self._built_at
         while True:
@@ -679,10 +692,10 @@ class QueuedWorkSettle:
                     # An unknown round: nothing moves and nothing is asked.  No
                     # wait alarm either: it names the live attempts waited on,
                     # and none are known.
-                    self._note_unknown(entry.detail)
+                    self._note_unknown(this_run, entry.detail)
                     self._register.work(attempt)
                     # The settle's own move is no news.
-                    await self._wait_once(self._register.moment)
+                    await self._wait_once(this_run, self._register.moment)
                     continue
                 # STACKED: adopt it; its start is read from its base.
                 self._entry = entry
@@ -690,7 +703,7 @@ class QueuedWorkSettle:
             dropped_dependency = _dropped_dependency(answers)
             if dropped_dependency is not None:
                 return self._return(dropped_dependency)
-            self._note_round(answers)
+            self._note_round(this_run, answers)
             if not any(answer.state in _WAITING for answer in answers):
                 return await self._onto_main(attempt, answers)
             if _needs_restack(answers):
@@ -700,59 +713,64 @@ class QueuedWorkSettle:
                     continue
                 if restacked is not None:
                     return restacked
-                self._note_unknown('a git or ledger fault while the settle re-stacked')
+                self._note_unknown(this_run, 'a git or ledger fault while the settle re-stacked')
                 moment = self._register.moment
             else:
                 quiet = self._register.moment == moment
-                self._hold(attempt, answers)
+                self._hold(this_run, attempt, answers)
                 if quiet:
                     # Only the settle's own move changed the register since it asked: that is no news.
                     moment = self._register.moment
-            await self._wait_once(moment)
-            self._check_wait_alarm(answers)
+            await self._wait_once(this_run, moment)
+            self._check_wait_alarm(this_run, answers)
 
-    def _note_round(self, answers: tuple[EdgeAnswer, ...]) -> None:
+    def _note_round(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> None:
         unknown = next((answer for answer in answers if answer.state is EdgeState.UNKNOWN), None)
         if unknown is None:
-            self._unknown_streak = 0
+            this_run.unknown_streak = 0
         else:
-            self._note_unknown(f'task {unknown.edge.task}: {unknown.detail}')
+            self._note_unknown(this_run, f'task {unknown.edge.task}: {unknown.detail}')
 
-    def _note_unknown(self, detail: str) -> None:
-        """One more unknown round; at ``early_start.unknown_streak_alert`` in a row (read live), one escalation."""
-        self._unknown_streak += 1
-        if self._unknown_streak < self._config.early_start.unknown_streak_alert or self._filed_unknown:
+    def _note_unknown(self, this_run: _SettleRun, detail: str) -> None:
+        """One more unknown round; at ``early_start.unknown_streak_alert`` in a row (read live), one escalation per run."""
+        this_run.unknown_streak += 1
+        if this_run.unknown_streak < self._config.early_start.unknown_streak_alert or this_run.filed_unknown:
             return
-        self._filed_unknown = True
-        self._file_alarm(
+        this_run.filed_unknown = True
+        filed = self._file_alarm(
             UNKNOWN_CATEGORY,
-            f'Task {self._task_id} has had {self._unknown_streak} unknown answers in a row at merge entry',
+            f'Task {self._task_id} has had {this_run.unknown_streak} unknown answers in a row at merge entry',
             f'The settle at merge entry could not tell where the work task {self._task_id} is built on '
-            f'is, {self._unknown_streak} rounds in a row. Last: {detail}. It keeps asking every '
+            f'is, {this_run.unknown_streak} rounds in a row. Last: {detail}. It keeps asking every '
             f'early_start.settle_poll_secs and does not submit meanwhile.',
         )
+        if filed is not None:
+            this_run.alarm_ids.append(filed)
 
-    def _check_wait_alarm(self, answers: tuple[EdgeAnswer, ...]) -> None:
-        """Past ``early_start.merge_entry_alert_secs`` (read live), one escalation naming the live attempts waited on."""
-        if self._filed_wait or self._waited_secs < self._config.early_start.merge_entry_alert_secs:
+    def _check_wait_alarm(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> None:
+        """This run's wait past ``early_start.merge_entry_alert_secs`` (read live): one escalation naming the live attempts waited on."""
+        if this_run.filed_wait or this_run.waited_secs < self._config.early_start.merge_entry_alert_secs:
             return
-        self._filed_wait = True
+        this_run.filed_wait = True
         owners = [
             f'task {answer.edge.task} attempt {answer.attempt.serial} ({answer.state.value})'
             for answer in answers if answer.state in _LIVE and answer.attempt is not None
         ]
-        self._file_alarm(
+        filed = self._file_alarm(
             WAIT_CATEGORY,
-            f'Task {self._task_id} has waited {self._waited_secs / 3600:.1f}h at merge entry',
-            f'Task {self._task_id} has waited {self._waited_secs:.0f}s at merge entry on the work it is '
+            f'Task {self._task_id} has waited {this_run.waited_secs / 3600:.1f}h at merge entry',
+            f'Task {self._task_id} has waited {this_run.waited_secs:.0f}s at merge entry on the work it is '
             f'built on: {"; ".join(owners) or "no live attempt"}. The wait holds its slot and files and '
             'stays; it ends when that work lands, is submitted again or drops out.',
         )
+        if filed is not None:
+            this_run.alarm_ids.append(filed)
 
-    def _file_alarm(self, category: str, summary: str, detail: str) -> None:
+    def _file_alarm(self, category: str, summary: str, detail: str) -> str | None:
+        """File one non-gating L1 alarm; its escalation id, or None when nothing was filed."""
         if self._escalations is None:
             logger.warning('%s (no escalation queue): %s', summary, detail)
-            return
+            return None
         try:
             esc = Escalation(
                 id=self._escalations.make_id(self._task_id),
@@ -768,20 +786,20 @@ class QueuedWorkSettle:
             self._escalations.submit(esc)
         except Exception:
             logger.warning('Task %s: could not file the settle alarm %r', self._task_id, summary, exc_info=True)
-            return
-        self._alarm_ids.append(esc.id)
+            return None
         self._events.emit(EventType.escalation_created, task_id=self._task_id, data={
             'escalation_id': esc.id, 'category': category, 'severity': esc.severity, 'level': esc.level,
             'reason': f'queued-work-settle-{category}',
         })
         logger.warning('Filed L1 %s: %s', esc.id, summary)
+        return esc.id
 
-    def _close_alarms(self) -> None:
+    def _close_alarms(self, this_run: _SettleRun) -> None:
         if self._escalations is None:
             return
-        for esc_id in self._alarm_ids:
+        for esc_id in this_run.alarm_ids:
             _resolve_alarm(self._escalations, esc_id, f'The settle of task {self._task_id} at merge entry ended.')
-        self._alarm_ids.clear()
+        this_run.alarm_ids.clear()
 
     async def _restack(
         self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...],
@@ -856,18 +874,19 @@ class QueuedWorkSettle:
         logger.info('Task %s: the settle returns it to pending: %s', self._task_id, detail)
         return Requeued(RequeueCause.QUEUED_WORK_RESTACK_CONFLICT, detail)
 
-    def _hold(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> None:
+    def _hold(self, this_run: _SettleRun, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> None:
         """Sealed only while every edge is live and in order (PRD 5.2); working otherwise."""
         if all(answer.state in _IN_ORDER for answer in answers):
             self._register.seal(attempt)
-            self._announce_waiting(answers)
+            self._announce_waiting(this_run, answers)
         else:
             self._register.work(attempt)
 
-    def _announce_waiting(self, answers: tuple[EdgeAnswer, ...]) -> None:
-        if self._announced_waiting:
+    def _announce_waiting(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> None:
+        """early_start_waiting, once per run: each run is one wait at merge entry."""
+        if this_run.announced_waiting:
             return
-        self._announced_waiting = True
+        this_run.announced_waiting = True
         self._events.emit(EventType.early_start_waiting, task_id=self._task_id, data={
             'attempts': [
                 {
@@ -880,16 +899,22 @@ class QueuedWorkSettle:
             ],
         })
 
-    async def _wait_once(self, moment: int) -> None:
-        """Until the register changes after *moment*, or ``early_start.settle_poll_secs`` (read live) pass."""
-        if not self._left_window:
-            self._left_window = True
+    async def _wait_once(self, this_run: _SettleRun, moment: int) -> None:
+        """Until the register changes after *moment*, or ``early_start.settle_poll_secs`` (read live) pass.
+
+        A run's first wait leaves the pre-enqueue window: each merge entry
+        (a later one after the way back included) wrote its stamps again.
+        """
+        if not this_run.left_window:
+            this_run.left_window = True
             await self._leave_pre_enqueue_window()
         began = self._monotonic()
         try:
             await self._wait(self._register.wait_for_change(moment), self._config.early_start.settle_poll_secs)
         finally:
-            self._waited_secs += self._monotonic() - began
+            waited = self._monotonic() - began
+            this_run.waited_secs += waited
+            self._waited_secs += waited
 
     async def _onto_main(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
         """PRD 5.6 steps 3 and 4: commit what is uncommitted, replay the own commits onto main, verify once more unless nothing changed."""
