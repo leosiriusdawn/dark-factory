@@ -21,6 +21,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
+from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.quality_series.git_lines import (
     GitObjectMissing,
     GitTimeout,
@@ -295,7 +296,11 @@ SELECT task_id, timestamp, json_extract(data, '$.cycle'),
  WHERE event_type = 'review_completed' AND task_id IN ({})
 """
 _FLAKE_SQL = 'SELECT task_id, observed_at, verdict FROM flake_occurrence WHERE task_id IN ({})'
-_INVOCATIONS_SQL = 'SELECT task_id, started_at, role, cost_usd FROM invocations WHERE task_id IN ({})'
+# {returned}: shared/src/shared/invocation_attempts.py, filled per store like charter_column.
+_INVOCATIONS_SQL = (
+    'SELECT task_id, started_at, role, cost_usd, {returned} FROM invocations '
+    'WHERE task_id IN ({{}})'
+)
 _TURNS_SQL = f"""
 SELECT task_id, timestamp, json_extract(data, '$.turns'), json_extract(data, '$.capped_reason')
   FROM events
@@ -368,8 +373,11 @@ class _Review:
 
 @dataclass(frozen=True)
 class _Invocation:
+    """One attempt; ``returned`` marks the one that stands for its invocation."""
+
     role: str
     cost_usd: float
+    returned: bool
 
 
 @dataclass(frozen=True)
@@ -401,8 +409,10 @@ class _Sources:
             reviews=_timelines(conn, _REVIEW_SQL, task_ids,
                                lambda v: _Review(int(v[0]), bool(v[1]))),
             flakes=_timelines(conn, _FLAKE_SQL, task_ids, lambda v: str(v[0])),
-            invocations=_timelines(conn, _INVOCATIONS_SQL, task_ids,
-                                   lambda v: _Invocation(str(v[0]), float(v[1]))),
+            invocations=_timelines(
+                conn, _INVOCATIONS_SQL.format(returned=returned_attempt_sql_sync(conn)), task_ids,
+                lambda v: _Invocation(str(v[0]), float(v[1]), bool(v[2])),
+            ),
             turns=_timelines(conn, _TURNS_SQL, task_ids,
                              lambda v: _Turns(int(v[0]), v[1] == TURNS_CAP_REASON)),
             dispatches=_timelines(
@@ -531,7 +541,7 @@ def _cost(
              if _covers(epochs.invocation_turns, landing) else [])
     dispatches = _landing_dispatches(sources, landing)
     by_role = _usd_by_role(invocations)
-    implementer = sum(1 for i in invocations if i.role in IMPLEMENTER_CLASS_ROLES)
+    implementer = sum(1 for i in invocations if i.returned and i.role in IMPLEMENTER_CLASS_ROLES)
     review_rounds, review_rounds_source = _review_rounds(sources, landing, repo)
     charter = _charter_class(sources, landing)
     return Cost(
