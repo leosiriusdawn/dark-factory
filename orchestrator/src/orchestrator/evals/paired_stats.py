@@ -1,4 +1,7 @@
-"""A seeded percentile bootstrap of the mean of paired differences, for the shadow-eval report.
+"""Seeded percentile bootstraps over paired tasks, for the shadow-eval report.
+
+Two statistics: the mean of paired differences, and the difference of two
+arms' ratios of sums (such as dollars per usable outcome).
 
 The unit of replication is one pair, and one pair is one production task:
 ``shadow_cells``' unique ``(project_id, task_id, shape, candidate)`` index allows
@@ -17,7 +20,9 @@ __all__ = [
     'BOOTSTRAP_RESAMPLES',
     'BOOTSTRAP_SEED',
     'PairedDifference',
+    'RatioDifference',
     'bootstrap_mean_ci',
+    'bootstrap_ratio_difference',
 ]
 
 BOOTSTRAP_RESAMPLES = 10_000
@@ -28,12 +33,13 @@ BOOTSTRAP_SEED = 0
 
 @dataclass(frozen=True)
 class PairedDifference:
-    """The mean paired difference over ``n`` pairs and its interval (none below two pairs)."""
+    """The mean paired difference over ``n`` pairs, its interval and the pairs' sample variance (none below two pairs)."""
 
     n: int
     mean: float | None
     ci_low: float | None
     ci_high: float | None
+    variance: float | None = None
 
     def __post_init__(self) -> None:
         if self.n < 0:
@@ -49,6 +55,11 @@ class PairedDifference:
                 f'PairedDifference: an interval exists exactly when there are two or more '
                 f'pairs (got n={self.n!r}, ci=({self.ci_low!r}, {self.ci_high!r}))'
             )
+        if (self.variance is not None) != (self.n >= 2):
+            raise ValueError(
+                f'PairedDifference: a variance exists exactly when there are two or more '
+                f'pairs (got n={self.n!r}, variance={self.variance!r})'
+            )
 
 
 def bootstrap_mean_ci(
@@ -59,7 +70,7 @@ def bootstrap_mean_ci(
     confidence: float = 0.95,
 ) -> PairedDifference:
     """The mean of *differences* with a percentile-bootstrap interval over pairs."""
-    diffs = [_finite(value) for value in differences]
+    diffs = [_finite(value, 'bootstrap_mean_ci') for value in differences]
     slices = _quantile_slices(confidence)
     n = len(diffs)
     if n == 0:
@@ -70,12 +81,86 @@ def bootstrap_mean_ci(
     rng = random.Random(seed)
     resample_means = [statistics.fmean(rng.choices(diffs, k=n)) for _ in range(resamples)]
     cuts = statistics.quantiles(resample_means, n=slices, method='inclusive')
-    return PairedDifference(n, mean, cuts[0], cuts[-1])
+    return PairedDifference(n, mean, cuts[0], cuts[-1], statistics.variance(diffs))
 
 
-def _finite(value: float) -> float:
+RatioUnit = tuple[float, float, float, float]
+"""One paired task: (numerator_a, denominator_a, numerator_b, denominator_b)."""
+
+
+@dataclass(frozen=True)
+class RatioDifference:
+    """sum(num_a)/sum(den_a) - sum(num_b)/sum(den_b) over ``n`` paired units, with its interval.
+
+    ``difference`` is None when either arm's denominators sum to zero; the
+    interval needs two or more units and a difference.
+    ``undefined_resamples`` counts the resamples dropped from the percentile
+    set because an arm's denominators summed to zero in them.
+    """
+
+    n: int
+    difference: float | None
+    ci_low: float | None
+    ci_high: float | None
+    undefined_resamples: int
+
+    def __post_init__(self) -> None:
+        if self.n < 0 or self.undefined_resamples < 0:
+            raise ValueError(
+                f'RatioDifference: n and undefined_resamples must be >= 0 '
+                f'(got n={self.n!r}, undefined_resamples={self.undefined_resamples!r})'
+            )
+        has_interval = (self.ci_low is not None, self.ci_high is not None)
+        if has_interval != (self.n >= 2 and self.difference is not None,) * 2:
+            raise ValueError(
+                f'RatioDifference: an interval exists exactly when there is a difference over '
+                f'two or more units (got n={self.n!r}, difference={self.difference!r}, '
+                f'ci=({self.ci_low!r}, {self.ci_high!r}))'
+            )
+
+
+def bootstrap_ratio_difference(
+    units: Sequence[RatioUnit],
+    *,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+    confidence: float = 0.95,
+) -> RatioDifference:
+    """The difference of the two arms' ratios of sums, with a percentile-bootstrap interval over units."""
+    checked = [
+        tuple(_finite(value, 'bootstrap_ratio_difference') for value in unit) for unit in units
+    ]
+    slices = _quantile_slices(confidence)
+    n = len(checked)
+    difference = _ratio_difference(checked)
+    if n < 2 or difference is None:
+        return RatioDifference(n, difference, None, None, 0)
+    rng = random.Random(seed)
+    defined: list[float] = []
+    for _ in range(resamples):
+        drawn = _ratio_difference([checked[i] for i in rng.choices(range(n), k=n)])
+        if drawn is not None:
+            defined.append(drawn)
+    undefined = resamples - len(defined)
+    if not defined:
+        raise ValueError(
+            f'bootstrap_ratio_difference: all {resamples} resamples left an arm without a '
+            f'denominator, so no interval can be drawn (n={n})'
+        )
+    cuts = statistics.quantiles(defined, n=slices, method='inclusive')
+    return RatioDifference(n, difference, cuts[0], cuts[-1], undefined)
+
+
+def _ratio_difference(units: Sequence[Sequence[float]]) -> float | None:
+    num_a, den_a, num_b, den_b = (math.fsum(unit[i] for unit in units) for i in range(4))
+    if not den_a or not den_b:
+        return None
+    return num_a / den_a - num_b / den_b
+
+
+def _finite(value: float, where: str) -> float:
     if not math.isfinite(value):
-        raise ValueError(f'bootstrap_mean_ci: every difference must be finite (got {value!r})')
+        raise ValueError(f'{where}: every value must be finite (got {value!r})')
     return value
 
 
