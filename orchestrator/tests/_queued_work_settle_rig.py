@@ -290,7 +290,8 @@ async def build_settle_scene(
     """The module scene (module docstring): N built on each of *built_on*, sealed in that order."""
     predecessors = tuple(built_on)
     git_ops = await make_repo(tmp_path / 'repo')
-    config = rig_config(git_ops.project_root, early_start=early_start or EarlyStartConfig(enabled=True))
+    overrides = {} if early_start is None else {'early_start': early_start}
+    config = rig_config(git_ops.project_root, **overrides)
     clock = VirtualClock()
     rig = build_rig(
         schedulers, tmp_path, monkeypatch, config=config, time_source=clock, escalations=tmp_path / 'escalations',

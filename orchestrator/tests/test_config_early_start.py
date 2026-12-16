@@ -34,9 +34,9 @@ LEAVES = {
 
 
 def test_the_code_default():
-    """One test on purpose: T10 of ``plans/start-on-queued-work-prd.md`` turns ``enabled`` on by changing this one value."""
+    """One test on purpose: the code defaults of the group."""
     assert OrchestratorConfig().early_start == EarlyStartConfig(
-        enabled=False,
+        enabled=True,
         merge_entry_alert_secs=129600,
         unknown_streak_alert=3,
         requeue_streak_alert=3,
@@ -52,11 +52,11 @@ def test_every_leaf_is_hot_reloadable():
 
 def test_a_yaml_stanza_overrides_the_named_leaves_only(tmp_path: Path):
     config_file = tmp_path / 'project.yaml'
-    config_file.write_text('early_start:\n  enabled: true\n  unknown_streak_alert: 7\n')
+    config_file.write_text('early_start:\n  enabled: false\n  unknown_streak_alert: 7\n')
 
     early_start = load_config(config_file).early_start
 
-    assert early_start == EarlyStartConfig(enabled=True, unknown_streak_alert=7)
+    assert early_start == EarlyStartConfig(enabled=False, unknown_streak_alert=7)
     assert early_start.merge_entry_alert_secs == 129600
 
 

@@ -81,14 +81,13 @@ class Rig:
 
 
 def rig_config(project_root: Path, **fields: Any) -> OrchestratorConfig:
-    """The rig's holder limits on the code defaults, the switch on; *fields* set or override any other field."""
+    """The rig's holder limits on the code defaults, the switch at its code default; *fields* set or override any other field."""
     return OrchestratorConfig(**{
         'project_root': project_root,
         'max_per_module': 1,
         'lock_depth': 12,
         'max_concurrent_tasks': 36,
         'module_overrides': {'two.py': 2, 'wide.py': 36},
-        'early_start': EarlyStartConfig(enabled=True),
         **fields,
     })
 
@@ -98,7 +97,7 @@ def build_rig(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    switch: bool = True,
+    switch: bool | None = None,
     project_root: Path | None = None,
     pinned: tuple[str, ...] = (),
     time_source: Callable[[], float] | None = None,
@@ -108,15 +107,17 @@ def build_rig(
 ) -> Rig:
     """A started Scheduler whose status writes are mocked.
 
-    *project_root* defaults to *tmp_path*; each id in *pinned* is pinned in
-    order; *time_source* is the monotonic clock (the real one when None).
-    *escalations*, when given, is the escalation queue's directory, wired
-    before start-up as the harness wires it.  *config*, when given, replaces
-    the one *switch* and *project_root* describe; *mcp_session* replaces a
-    fresh :class:`HermeticMcpSession`.
+    *switch*, when given, pins ``early_start.enabled``; None leaves the code
+    default.  *project_root* defaults to *tmp_path*; each id in *pinned* is
+    pinned in order; *time_source* is the monotonic clock (the real one when
+    None).  *escalations*, when given, is the escalation queue's directory,
+    wired before start-up as the harness wires it.  *config*, when given,
+    replaces the one *switch* and *project_root* describe; *mcp_session*
+    replaces a fresh :class:`HermeticMcpSession`.
     """
     if config is None:
-        config = rig_config(project_root or tmp_path, early_start=EarlyStartConfig(enabled=switch))
+        early_start = {} if switch is None else {'early_start': EarlyStartConfig(enabled=switch)}
+        config = rig_config(project_root or tmp_path, **early_start)
     overrides = OverrideStore(tmp_path / 'overrides.db')
     for task_id in pinned:
         overrides.set_override(str(config.project_root), task_id, pinned=True)

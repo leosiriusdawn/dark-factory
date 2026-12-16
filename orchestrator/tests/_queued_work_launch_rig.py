@@ -256,7 +256,7 @@ async def build_launch_rig(
     config = rig_config(
         git_ops.project_root,
         early_start=EarlyStartConfig(
-            enabled=True, settle_poll_secs=settle_poll_secs, refusal_streak_pause=refusal_streak_pause,
+            settle_poll_secs=settle_poll_secs, refusal_streak_pause=refusal_streak_pause,
         ),
         zero_progress_requeue=ZeroProgressRequeueConfig(threshold=1, min_span_seconds=0.0),
         sandbox=SandboxConfig(enabled=False),

@@ -12,7 +12,7 @@ from typing import NamedTuple
 import pytest
 
 from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
-from orchestrator.config import EarlyStartConfig, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.lock_table import Edge, EdgeKind, ModuleLockTable
 
 
@@ -180,9 +180,7 @@ class TestTheObserverSeesTheTableAfterTheChange:
         attempts = AttemptRegister()
         seen: list[tuple[str, tuple[Edge, ...]]] = []
         table = ModuleLockTable(
-            OrchestratorConfig(
-                max_per_module=1, lock_depth=12, early_start=EarlyStartConfig(enabled=True),
-            ),
+            OrchestratorConfig(max_per_module=1, lock_depth=12),
             attempts=attempts,
             on_held_change=lambda task_id, _keys: seen.append((task_id, table.built_on_of(task_id))),
         )
