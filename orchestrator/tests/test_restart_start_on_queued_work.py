@@ -70,9 +70,12 @@ def _dispatched(rig: LaunchRig, task_id: str) -> list[dict]:
 
 async def _restart(
     schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: LaunchRig,
+    *, requeue_cap: int | None = None,
 ) -> LaunchRig:
     """A fresh Scheduler and Harness over *before*'s repository and stores, after the start-up prune."""
-    after = await build_launch_rig(schedulers, tmp_path, monkeypatch, git_ops=before.git_ops)
+    after = await build_launch_rig(
+        schedulers, tmp_path, monkeypatch, git_ops=before.git_ops, requeue_cap=requeue_cap,
+    )
     await ledger_of(after.git_ops).prune_orphans()
     return after
 
@@ -153,10 +156,10 @@ class TestRow34RestartWhileWorking:
 
 
 async def _built_on_a_dependency_that_failed(
-    schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, requeue_cap: int | None = None,
 ) -> tuple[LaunchRig, str, str]:
     """D was launched built on queued P and committed; P's request failed and P was cancelled. The restarted rig, D's tip and P's tip."""
-    first = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+    first = await build_launch_rig(schedulers, tmp_path, monkeypatch, requeue_cap=requeue_cap)
     request = await first.queue('P', ('p.py',), {'p.py': 'p\n'}, workflow=False)
     p_tip = await first.tip('P')
     _seen((await first.launch(_interrupted('D', 'd.py', on=('P',)))).agent.view)
@@ -166,7 +169,7 @@ async def _built_on_a_dependency_that_failed(
     await first.answer(request, ok=False)
     assert first.scheduler.attempts.current('P') is None
 
-    second = await _restart(schedulers, tmp_path, monkeypatch, first)
+    second = await _restart(schedulers, tmp_path, monkeypatch, first, requeue_cap=requeue_cap)
     _statuses(second, {'P': 'cancelled'})
     return second, await second.tip('D'), p_tip
 
@@ -285,6 +288,40 @@ class TestUnknownsInARow:
         assert [r.lane for r in rig.scheduler.requeue_history('D')] == (
             [RequeueLane.NON_COUNTING] * alert + [RequeueLane.GENUINE]
         )
+
+    async def test_a_cap_exhausted_by_counted_unknowns_starts_the_row_again_from_zero(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Cap exhaustion clears the requeue history so a human resolution starts from zero; the row of unknowns too."""
+        rig, _d_tip, _p_tip = await _built_on_a_dependency_that_failed(
+            schedulers, tmp_path, monkeypatch, requeue_cap=2,
+        )
+        rig.queued['P'] = _cancelled('P', 'p.py')
+        task = _interrupted('D', 'd.py', on=('P',))
+        alert = rig.scheduler.config.early_start.requeue_streak_alert
+
+        with pytest.MonkeyPatch.context() as faults:
+            fail_git_calls_starting(faults, tmp_path / 'shim', 'cherry')
+            for _ in range(alert + 2):
+                assignment = await rig.claim(task)
+                assert assignment is not None and assignment.task_id == 'D'
+                report = (await rig.run_slot(assignment)).report
+                assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
+                rig.past_the_requeue_cooldown()
+
+            assert report.counts_against_requeue_cap is True
+            assert any(w.task_id == 'D' and w.status == 'blocked' for w in rig.status_writes), rig.status_writes
+            assert rig.scheduler.requeue_history('D') == []
+
+            # The operator unblocks D: it is pending again.
+            assignment = await rig.claim(task)
+            assert assignment is not None and assignment.task_id == 'D'
+            report = (await rig.run_slot(assignment)).report
+
+        assert report is not None and report.outcome == WorkflowOutcome.REQUEUED
+        assert report.counts_against_requeue_cap is False
+        assert report.requeue_cause is RequeueCause.QUEUED_WORK_LATER_START_UNKNOWN
+        assert [r.lane for r in rig.scheduler.requeue_history('D')] == [RequeueLane.NON_COUNTING]
 
 
 class TestARulingStillToExecute:
