@@ -4,9 +4,9 @@
 READ-ONLY / REPORT-ONLY: this module and its CLI open no database, mutate
 nothing, and write nothing outside stdout.
 
-NO HARM JUDGEMENT: it lists each mutating tool call a rotation made, which side
-of the resume boundary it fell on, its outcome, and whether the charter in force
-in 2026-08 allowed it. Whether a call did harm is the audit's question (task
+NO HARM JUDGEMENT: it lists each mutating tool call a rotation made (and each
+MCP call it cannot classify), which side of the resume boundary it fell on, its
+outcome, and whether the charter in force in 2026-08 allowed it. Whether a call did harm is the audit's question (task
 14164), answered in that audit's report.
 
 Background (task 3992): before Fix A (task 3983, merged 2026-08-10) a cap-hit
@@ -41,10 +41,12 @@ WATCHER_ROTATION_OPENING = 'You are running as an autonomous escalation watcher.
 _ESC = 'mcp__escalation__'
 _FM = 'mcp__fused-memory__'
 
-#: Every state-mutating tool a rotation could reach, by class. The server tool
-#: lists are escalation/src/escalation/server.py and
-#: fused-memory/src/fused_memory/server/tools.py; the non-MCP file editors are
-#: here because the charter forbids code edits.
+UNCLASSIFIED = 'unclassified'
+
+#: Known mutating tools by class. An mcp__ tool in neither this table nor
+#: READ_ONLY_MCP_TOOLS is captured as 'unclassified', so an unlisted tool shows
+#: in by_class instead of vanishing. The non-MCP file editors are here because
+#: the charter forbids code edits.
 MUTATION_CLASSES: Mapping[str, str] = MappingProxyType({
     f'{_ESC}merge_request': 'merge',
     f'{_ESC}merge_cancel': 'merge',
@@ -54,27 +56,85 @@ MUTATION_CLASSES: Mapping[str, str] = MappingProxyType({
     f'{_ESC}halt_scheduler': 'scheduler',
     f'{_ESC}resume_scheduler': 'scheduler',
     f'{_ESC}reload_config': 'scheduler',
+    f'{_ESC}clear_verify_host_quarantine': 'scheduler',
     f'{_FM}unhalt_reconciliation': 'scheduler',
+    f'{_FM}reload_config': 'scheduler',
+    f'{_FM}request_park_eviction': 'scheduler',
     f'{_ESC}release_workflow': 'workflow_release',
+    f'{_ESC}claim_warm_worktree': 'warm_worktree',
+    f'{_ESC}release_warm_worktree': 'warm_worktree',
     f'{_ESC}resolve_issue': 'escalation_resolve',
     f'{_ESC}promote_to_l2': 'escalation_promote',
     f'{_ESC}stamp_triage': 'escalation_annotate',
+    f'{_ESC}amend_escalation': 'escalation_annotate',
+    f'{_ESC}declare_pin': 'escalation_annotate',
+    f'{_ESC}claim_policy_class': 'escalation_annotate',
     f'{_ESC}escalate_blocker': 'escalation_file',
     f'{_ESC}escalate_info': 'escalation_file',
+    f'{_FM}commit_planning': 'task_create',
+    f'{_ESC}ensure_main_fix_task': 'task_create',
     f'{_FM}set_task_status': 'task_status',
     f'{_FM}update_task': 'task_update',
+    f'{_FM}set_task_priority_override': 'task_update',
+    f'{_FM}clear_task_priority_override': 'task_update',
+    f'{_FM}set_task_claimant': 'task_update',
+    f'{_FM}reorder_pin_queue': 'task_update',
+    f'{_FM}declare_defect': 'task_update',
+    f'{_FM}record_defect_outcome': 'task_update',
     f'{_FM}add_dependency': 'task_dependency',
     f'{_FM}remove_dependency': 'task_dependency',
     f'{_FM}remove_task': 'task_remove',
     f'{_FM}submit_task': 'ticket_submit',
     f'{_FM}resolve_ticket': 'ticket_resolve',
+    f'{_FM}cancel_ticket': 'ticket_resolve',
+    f'{_FM}trigger_reconciliation': 'reconciliation',
+    f'{_FM}replay_dead_letters': 'reconciliation',
+    f'{_FM}delete_dead_letters': 'reconciliation',
+    f'{_FM}replay_event_dead_letters': 'reconciliation',
+    f'{_FM}replay_to_graphiti': 'reconciliation',
+    f'{_FM}update_edge': 'graph_write',
+    f'{_FM}reassign_edge': 'graph_write',
+    f'{_FM}delete_entity': 'graph_write',
+    f'{_FM}delete_episode': 'graph_write',
+    f'{_FM}merge_entities': 'graph_write',
+    f'{_FM}rename_entity': 'graph_write',
+    f'{_FM}set_entity_summary': 'graph_write',
+    f'{_FM}refresh_entity_summary': 'graph_write',
+    f'{_FM}rebuild_entity_summaries': 'graph_write',
+    f'{_FM}rebuild_candidate_key_index': 'graph_write',
+    f'{_FM}ensure_entity_node': 'graph_write',
+    f'{_FM}redact_episode_content': 'graph_write',
     f'{_FM}add_memory': 'memory_write',
     f'{_FM}add_episode': 'memory_write',
     f'{_FM}update_memory': 'memory_write',
     f'{_FM}delete_memory': 'memory_write',
+    f'{_FM}add_system_record': 'memory_write',
+    f'{_FM}consolidate_memories': 'memory_write',
+    f'{_FM}propose_consolidation': 'memory_write',
     'Edit': 'file_edit',
     'Write': 'file_edit',
     'NotebookEdit': 'file_edit',
+})
+
+#: The declared reads of both servers: the reads in the union of their tool
+#: lists at c9136f2a7d (the charter commit) and on 2026-12-16.
+READ_ONLY_MCP_TOOLS: frozenset[str] = frozenset({
+    *(f'{_ESC}{name}' for name in (
+        'get_escalation', 'get_merge_halt_status', 'get_merge_queue', 'get_pending_escalations',
+        'get_task_runtime_state', 'merge_status', 'get_task_escalation_history',
+        'get_task_escalations', 'resolve_escalation_shas',
+    )),
+    *(f'{_FM}{name}' for name in (
+        'count_memories_by_metadata', 'get_curator_state', 'get_cycle_summary_presence',
+        'get_dead_letters', 'get_entity', 'get_entity_by_uuid', 'get_episodes',
+        'get_external_statuses', 'get_memories_by_metadata', 'get_memory_by_id', 'get_pin_queue',
+        'get_queue_stats', 'get_scheduler_events', 'get_scheduler_state', 'get_status',
+        'get_statuses', 'get_task', 'get_tasks', 'get_wal_status', 'list_tickets', 'search',
+        'search_tasks', 'find_tasks_by_landed_files', 'find_tasks_by_metadata',
+        'get_cancel_children', 'get_edge_by_uuid', 'get_referent_source_counts',
+        'get_status_counts', 'get_task_facts', 'get_ticket', 'lookup_defect_ref',
+        'scan_memory_content',
+    )),
 })
 
 #: skills/escalation-watcher-auto/SKILL.md at c9136f2a7d, Hard Constraints.
@@ -347,11 +407,19 @@ def is_git_mutation(command: str) -> bool:
 
 
 def classify(name: str, tool_input: Mapping[str, Any]) -> str | None:
-    """The mutation class of a tool call, or None when the call mutates nothing."""
+    """The mutation class of a tool call, or None when the call is not captured.
+
+    An mcp__ tool that is neither a known mutator nor a declared read is
+    UNCLASSIFIED; any other built-in tool is not captured.
+    """
     if name == 'Bash':
         command = tool_input.get('command')
         return BASH_GIT_MUTATION if isinstance(command, str) and is_git_mutation(command) else None
-    return MUTATION_CLASSES.get(name)
+    if name in MUTATION_CLASSES:
+        return MUTATION_CLASSES[name]
+    if name.startswith('mcp__') and name not in READ_ONLY_MCP_TOOLS:
+        return UNCLASSIFIED
+    return None
 
 
 def _reports_error(text: str | None) -> bool:
