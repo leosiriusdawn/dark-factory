@@ -9,9 +9,10 @@ the filing rather than letting it through unheld.
 
 from __future__ import annotations
 
+import posixpath
 import tomllib
 from collections.abc import Collection, Iterable, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from shared.task_statuses import ACTIVE
@@ -110,18 +111,38 @@ def _read_files_array(path: Path) -> tuple[str, ...]:
     return tuple(files)
 
 
-def matches_held_path(files: Iterable[str], held: Iterable[str]) -> bool:
+def matches_held_path(files: Iterable[str], held: Iterable[str], *, project_root: str) -> bool:
     """True when any of *files* equals a listed path, or lies under a listed path ending in ``/``.
 
     Matching goes one listed path at a time and never by name prefix: ``src/engine/`` holds
     ``src/engine/core.py`` but not ``src/engine_v2/core.py`` nor a file named ``src/engine``.
+    Both sides are compared as repo-relative paths (:func:`_repo_relative`), so ``./src/engine.py``
+    and ``<project_root>/src/engine.py`` are held as ``src/engine.py`` is.
     """
-    listed = tuple(held)
+    root = PurePosixPath(posixpath.normpath(project_root))
+    listed = tuple(_repo_relative(path, root) for path in held)
     return any(
         file == path or (path.endswith('/') and file.startswith(path))
-        for file in files
+        for file in (_repo_relative(file, root) for file in files)
         for path in listed
     )
+
+
+def _repo_relative(path: str, root: PurePosixPath) -> str:
+    """*path* collapsed lexically, with no leading ``./``, and relative to *root* when it lies under it.
+
+    A trailing ``/`` is kept, since it is what names a directory. No filesystem access: a symlink
+    is not followed. An absolute path outside *root*, such as one in another checkout, stays
+    absolute and so matches no listed path.
+    """
+    stripped = path.strip()
+    if not stripped:
+        return stripped
+    collapsed = PurePosixPath(posixpath.normpath(stripped))
+    if collapsed.is_absolute() and collapsed.is_relative_to(root):
+        collapsed = collapsed.relative_to(root)
+    text = str(collapsed)
+    return f'{text}/' if stripped.endswith('/') and text not in {'.', '/'} else text
 
 
 async def path_hold_kwargs(
@@ -146,7 +167,7 @@ async def path_hold_kwargs(
     files = extract_files(fields)
     if fields.get(rule.release_key) or not files:
         return dict(kwargs)
-    if not matches_held_path(files, held_paths(project_root, rule.paths_file)):
+    if not matches_held_path(files, held_paths(project_root, rule.paths_file), project_root=project_root):
         return dict(kwargs)
     try:
         holder = await tm.get_task(str(rule.holder), project_root)

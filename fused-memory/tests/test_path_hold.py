@@ -33,13 +33,24 @@ pytestmark = pytest.mark.medium
 _HOLD_FILE = 'docs/hold.toml'
 
 
+_ROOT = '/srv/proj'
+
+
 @pytest.mark.parametrize(('files', 'held'), [
     (['src/engine.py'], ['src/engine.py']),
     (['src/engine/core.py'], ['src/engine/']),
     (['src/unlisted.py', 'src/engine.py'], ['src/engine.py']),
-], ids=['exact-file', 'under-directory', 'any-one-of-several'])
+    (['src/engine/'], ['src/engine/']),
+    (['./src/engine.py'], ['src/engine.py']),
+    ([f'{_ROOT}/src/engine/core.py'], ['src/engine/']),
+    (['src//engine/./core.py'], ['src/engine/']),
+    (['src/engine/core.py'], ['./src/engine/']),
+], ids=[
+    'exact-file', 'under-directory', 'any-one-of-several', 'the-directory-itself', 'dot-slash-prefixed-file',
+    'absolute-file-under-the-root', 'uncollapsed-file', 'dot-slash-prefixed-listed-directory',
+])
 def test_a_listed_path_holds(files: list[str], held: list[str]) -> None:
-    assert matches_held_path(files, held)
+    assert matches_held_path(files, held, project_root=_ROOT)
 
 
 @pytest.mark.parametrize(('files', 'held'), [
@@ -47,9 +58,14 @@ def test_a_listed_path_holds(files: list[str], held: list[str]) -> None:
     (['src/engine.py.bak'], ['src/engine.py']),
     (['src/engine'], ['src/engine/']),
     ([], ['src/engine/']),
-], ids=['directory-name-prefix-sibling', 'file-name-prefix-sibling', 'directory-name-without-slash', 'no-files'])
+    (['/srv/other/src/engine.py'], ['src/engine.py']),
+    (['/srv/proj-old/src/engine.py'], ['src/engine.py']),
+], ids=[
+    'directory-name-prefix-sibling', 'file-name-prefix-sibling', 'directory-name-without-slash', 'no-files',
+    'absolute-file-outside-the-root', 'absolute-file-under-a-sibling-root',
+])
 def test_a_name_prefix_never_holds(files: list[str], held: list[str]) -> None:
-    assert not matches_held_path(files, held)
+    assert not matches_held_path(files, held, project_root=_ROOT)
 
 
 def _write_hold_file(root: Path, text: str) -> None:

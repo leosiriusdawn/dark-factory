@@ -1335,6 +1335,11 @@ time. A listed path equal to a file holds it. A listed path ending in `/`
 holds every file under that directory. A name prefix never matches:
 `src/engine/` holds neither `src/engine_v2/core.py` nor a file named
 `src/engine`. Any one matching file in `metadata.files` holds the filing.
+Both sides are compared as repo-relative paths, collapsed lexically: a
+leading `./` is dropped, and an absolute path under the project root is made
+relative to it, so `./src/engine.py` and `<root>/src/engine.py` are held as
+`src/engine.py` is. An absolute path outside the root, such as one in
+another checkout, matches nothing.
 
 **Independent of the follow-up hold rule.** Priority, `prd_path`,
 `human_decomposed` and `source` play no part, so a PRD decompose filed in
