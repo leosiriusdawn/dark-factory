@@ -1,0 +1,167 @@
+"""The operator view of a start on queued work (plans/start-on-queued-work-prd.md 5.2, 5.6).
+
+Driven through ``queued_work_view``'s public functions with a real attempt
+register, real lock-table edges and the scheduler state's ``HolderRoles``.
+No I/O.
+"""
+
+from __future__ import annotations
+
+import typing
+
+from shared.built_on_edge import EdgeKind
+from shared.scheduler_state import HolderRoles
+from shared.task_runtime_state import BuiltOnAttempt
+
+from orchestrator.attempt_register import AttemptOrigin, AttemptRegister, AttemptState
+from orchestrator.lock_table import Edge
+from orchestrator.queued_work_view import (
+    BuiltOnView,
+    merge_entry_waits,
+    queued_work_view,
+)
+from orchestrator.workflow_types import WorkflowState
+
+
+class _Scene:
+    """N built on S (lock, sealed) and P (dependency, working)."""
+
+    def __init__(self) -> None:
+        self.register = AttemptRegister()
+        self.s = self.register.create('S', AttemptOrigin.CLAIM)
+        self.register.seal(self.s)
+        self.p = self.register.create('P', AttemptOrigin.CLAIM)
+        self.n = self.register.create('N', AttemptOrigin.CLAIM)
+        self.edges = (
+            Edge(attempt=self.n, built_on=self.s, kind=EdgeKind.LOCK),
+            Edge(attempt=self.n, built_on=self.p, kind=EdgeKind.DEPENDENCY),
+        )
+
+    def view(self, *, phase=WorkflowState.EXECUTE, holder_roles=None, held_keys=()):
+        return queued_work_view(
+            'N',
+            phase=phase,
+            attempts=self.register,
+            edges=self.edges,
+            holder_roles=holder_roles or {},
+            held_keys=held_keys,
+        )
+
+
+class TestBuiltOn:
+    def test_one_entry_per_edge_in_edge_order_with_the_attempts_state(self):
+        scene = _Scene()
+        view = scene.view()
+        assert view is not None
+        assert view.built_on == (
+            BuiltOnView(task_id='S', attempt=scene.s.serial, kind=EdgeKind.LOCK, state=AttemptState.SEALED),
+            BuiltOnView(task_id='P', attempt=scene.p.serial, kind=EdgeKind.DEPENDENCY, state=AttemptState.WORKING),
+        )
+
+
+class TestSealedHolders:
+    def test_lists_other_sealed_holders_of_held_keys_only(self):
+        scene = _Scene()
+        roles = {
+            'a.py': HolderRoles(writers=('N',), sealed=('S',)),
+            'b.py': HolderRoles(writers=(), sealed=('N',)),
+            'c.py': HolderRoles(writers=('N', 'P'), sealed=()),
+            'd.py': HolderRoles(writers=(), sealed=('N', 'Q', 'S')),
+            'e.py': HolderRoles(writers=(), sealed=('S',)),
+        }
+        view = scene.view(holder_roles=roles, held_keys=('a.py', 'b.py', 'c.py', 'd.py'))
+        assert view is not None
+        assert dict(view.sealed_holders) == {'a.py': ('S',), 'd.py': ('Q', 'S')}
+
+    def test_sealed_holders_are_immutable(self):
+        scene = _Scene()
+        view = scene.view(
+            holder_roles={'a.py': HolderRoles(sealed=('S',))}, held_keys=('a.py',),
+        )
+        assert view is not None
+        try:
+            view.sealed_holders['x'] = ('Y',)  # type: ignore[index]
+        except TypeError:
+            pass
+        else:
+            raise AssertionError('sealed_holders accepted an assignment')
+
+
+class TestMergeEntryWait:
+    def test_empty_outside_merge(self):
+        scene = _Scene()
+        for phase in (None, WorkflowState.PLAN, WorkflowState.EXECUTE, WorkflowState.REVIEW):
+            view = scene.view(phase=phase)
+            assert view is not None
+            assert view.merge_entry_wait == ()
+
+    def test_in_merge_lists_the_live_built_on_attempts(self):
+        scene = _Scene()
+        view = scene.view(phase=WorkflowState.MERGE)
+        assert view is not None
+        assert [b.task_id for b in view.merge_entry_wait] == ['S', 'P']
+
+    def test_an_ended_attempt_drops_out_of_the_wait(self):
+        scene = _Scene()
+        scene.register.end(scene.s)
+        view = scene.view(phase=WorkflowState.MERGE)
+        assert view is not None
+        assert view.merge_entry_wait == (
+            BuiltOnView(task_id='P', attempt=scene.p.serial, kind=EdgeKind.DEPENDENCY, state=AttemptState.WORKING),
+        )
+        assert view.built_on[0].state is AttemptState.ENDED
+
+
+class TestNothingToShow:
+    def test_no_edges_no_sealed_co_holder_no_wait_is_none(self):
+        register = AttemptRegister()
+        register.create('N', AttemptOrigin.CLAIM)
+        assert queued_work_view(
+            'N',
+            phase=WorkflowState.MERGE,
+            attempts=register,
+            edges=(),
+            holder_roles={'a.py': HolderRoles(writers=('N',), sealed=())},
+            held_keys=('a.py',),
+        ) is None
+
+
+class TestMergeEntryWaits:
+    def test_live_edges_in_merge(self):
+        scene = _Scene()
+        assert merge_entry_waits(WorkflowState.MERGE, scene.register, scene.edges) == scene.edges
+
+    def test_nothing_in_any_other_phase(self):
+        scene = _Scene()
+        for phase in WorkflowState:
+            if phase is WorkflowState.MERGE:
+                continue
+            assert merge_entry_waits(phase, scene.register, scene.edges) == ()
+        assert merge_entry_waits(None, scene.register, scene.edges) == ()
+
+    def test_nothing_when_every_edge_has_ended(self):
+        scene = _Scene()
+        scene.register.end(scene.s)
+        scene.register.end(scene.p)
+        assert merge_entry_waits(WorkflowState.MERGE, scene.register, scene.edges) == ()
+
+
+class TestWireContract:
+    def test_wire_state_vocabulary_equals_attempt_state(self):
+        wire = set(typing.get_args(BuiltOnAttempt.model_fields['state'].annotation))
+        assert wire == {s.value for s in AttemptState}
+
+    def test_view_values_validate_into_the_wire_model(self):
+        scene = _Scene()
+        view = scene.view()
+        assert view is not None
+        for built_on in view.built_on:
+            wire = BuiltOnAttempt(
+                task_id=built_on.task_id,
+                attempt=built_on.attempt,
+                kind=built_on.kind,
+                state=built_on.state.value,
+            )
+            assert (wire.task_id, wire.attempt, wire.kind, wire.state) == (
+                built_on.task_id, built_on.attempt, built_on.kind, built_on.state.value,
+            )
