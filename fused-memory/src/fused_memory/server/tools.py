@@ -677,52 +677,28 @@ def _category_lines(primary_categories: frozenset[MemoryCategory], store_name: s
 
 FUSED_MEMORY_INSTRUCTIONS = (
     """\
-Fused Memory is one MCP interface over Graphiti (temporal knowledge graph) and Mem0 (vector
-store), plus the project's task store (SQLite; there is no Taskmaster proxy), with automatic
-reconciliation between memory and tasks. Each tool's own description is its full contract;
-this text carries only the conventions that span tools.
+Fused Memory is one MCP interface over Graphiti (temporal knowledge graph), Mem0 (vector
+store) and the project's task store, with reconciliation between memory and tasks. Each
+tool's own description is its full contract; this text carries only cross-tool conventions.
 
-Conventions:
-- Always include project_id on every call (scopes data isolation).
-- Include agent_id for attribution (e.g. "claude-interactive", "claude-task-7").
-- Prefer add_memory over add_episode for discrete, pre-distilled facts. Only a Mem0-primary
-  category is cheap (0-3 LLM calls): a Graphiti-primary category, or dual_write=True, runs
-  Graphiti's full entity and edge extraction on the content, as add_episode does (5-15).
-- Before writing a procedural_knowledge or preferences_and_norms memory, search first and update
-  or skip an existing entry instead of restating it. add_memory soft-blocks such writes; its
-  description names both guards, their error_types, the write_triage redirect and the
-  allow_near_duplicate override, which is only for genuinely distinct content.
-- When a search result carries metadata.topic (a topic_anchored canonical is pinned first) and
-  covers what you would write, write a peer stamped metadata={'topic': '<slug>'}, not a new
-  unstamped entry: unstamped re-emissions regrow the cluster. add_memory numbers a topic peer
-  itself, stamping metadata.x_topic_ordinal and echoing it in the ack's topic_ordinal, so do
-  not self-number a peer in its text ("the fifth ..."); cite other peers by memory id.
-- Never write raw MCP envelope markup into a payload. EVERY tool rejects it in any string
-  parameter. error_type=mcp_markup_detected carries a repaired_call: resubmit that verbatim
-  rather than rewording. mcp_markup_unrepairable carries none: strip the fragment yourself
-  and resubmit. The override metadata={'allow_mcp_markup': True} is only for markup quoted
-  deliberately, never for cleaning up a leaked record: describe the removed fragment in
-  words. Pattern list: fused_memory/server/markup_guard.py.
-- A store='mem0' delete_memory is refused (error_type=CitationRepointRequired) while a live
-  task's metadata cites the entry; delete_memory's description gives the replacement_memory_id
-  repoint and the no-survivor override.
-- Task status transitions (done/blocked/cancelled/deferred) trigger targeted reconciliation.
-  Tasks may carry memory_hints (search queries plus entity names): prefetch them with search
-  and get_entity.
-- A bare "The operation timed out." is your MCP client's own deadline (60 s in Claude Code); you
-  got no reply. A deadline-bound read such as get_task answers first with
-  error_type=ReadDeadlineExceeded: the server is up, so retry after retry_after_s. After a bare
-  timeout, call get_wal_status (no I/O); if it answers, the server is up: retry a READ once. A
-  timed-out WRITE may still land: check (search, get_task) before retrying, unless it carried a
-  client_op_id (set_task_status, update_task, add_dependency, remove_dependency): repeat it with
-  the same client_op_id. Repeat a timed-out add_memory unchanged: it won't write twice
-  (barring a restart mid-write); it answers write_outcome='replayed' (first ids) or
-  'unresolved' (server deadline) while running. Stop at a second bare timeout and report it;
-  do not vary the arguments.
-- "Unable to connect" means this server is unreachable, not that your arguments are wrong: every
-  fused-memory call fails alike, so do not retry with other ids, tickets or tools. Report the
-  outage once, carry on with work that does not need it, and later probe get_wal_status before
-  resuming.
+- Pass project_id on every call (it scopes data isolation) and agent_id for attribution
+  (e.g. "claude-task-7").
+- Prefer add_memory over add_episode for distilled facts: only a Mem0-primary category is
+  cheap (0-3 LLM calls); a Graphiti-primary one, or dual_write=True, runs full graph
+  extraction (5-15).
+- Search before writing procedural_knowledge or preferences_and_norms, and update or skip an
+  existing entry; add_memory's description names the guards that enforce this.
+- A bare "The operation timed out." is your client's own deadline (60 s in Claude Code): no
+  reply came. error_type=ReadDeadlineExceeded means the server is up: retry after
+  retry_after_s. After a bare timeout call get_wal_status (no I/O); if it answers, retry a READ
+  once. A timed-out WRITE may still land: check (search, get_task) before retrying, unless it
+  carried a client_op_id: then repeat it with the same one. Repeat a timed-out add_memory
+  unchanged: it won't write twice (barring a restart mid-write), and answers
+  write_outcome='replayed' (first ids) or 'unresolved' (server deadline) while the first runs.
+  Stop at a second bare timeout and report it; do not vary the arguments.
+- "Unable to connect" means the server is unreachable, not that your arguments are wrong:
+  every call fails alike, so do not retry with other ids or tools. Report it once, carry on
+  without it, and probe get_wal_status before resuming.
 
 Memory categories (primary store in parentheses):
 """
