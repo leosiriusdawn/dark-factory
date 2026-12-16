@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.lane_lifecycle import LaneState
+from orchestrator.queued_work_view import QueuedWorkView
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,9 @@ class TaskRuntimeState:
     structured-facts-at-failure). ``lane``/``lane_state``/``has_worktree``
     are sourced independently (from the lane record / worktree dir, not the
     artifact read) and stay populated even when ``error`` is set.
+    ``queued_work`` (task 12593) is what a start on queued work is built on
+    and waits on, from the harness's live scheduler state, ``None`` when
+    there is nothing to show; it too is sourced independently.
     """
 
     task_id: int
@@ -51,6 +56,11 @@ class TaskRuntimeState:
     phase: str | None
     lane_state: str | None
     error: str | None = None
+    queued_work: QueuedWorkView | None = None
+
+
+QueuedWorkLookup = Callable[[str], QueuedWorkView | None]
+"""A task's ``queued_work`` facet by its id as a string."""
 
 
 def _derive_phase(plan: dict) -> str:
@@ -169,6 +179,7 @@ def _read_task_entry(
     lane: str | None,
     lane_state: str | None,
     started_fallback: _StartedFallbackCache,
+    queued_work: QueuedWorkLookup | None = None,
 ) -> TaskRuntimeState:
     """Read one task's artifacts into a :class:`TaskRuntimeState`.
 
@@ -208,6 +219,7 @@ def _read_task_entry(
         )
         loops = attempts = phase = started = None
         error = f'{type(exc).__name__}: {exc}'[:200]
+    facet = queued_work(str(task_id)) if queued_work is not None else None
     return TaskRuntimeState(
         task_id=task_id,
         has_worktree=has_worktree,
@@ -218,10 +230,13 @@ def _read_task_entry(
         phase=phase,
         lane_state=lane_state,
         error=error,
+        queued_work=facet,
     )
 
 
-def _build_non_pooled_snapshot(*, git_ops, started_fallback: _StartedFallbackCache) -> list[TaskRuntimeState]:
+def _build_non_pooled_snapshot(
+    *, git_ops, started_fallback: _StartedFallbackCache, queued_work: QueuedWorkLookup | None,
+) -> list[TaskRuntimeState]:
     """Enumerate <worktree_base>/<task-id-dir> — per-task worktrees, no
     lane concept (dark_factory-style non-pooled layout).
     """
@@ -242,12 +257,15 @@ def _build_non_pooled_snapshot(*, git_ops, started_fallback: _StartedFallbackCac
             lane=None,
             lane_state=None,
             started_fallback=started_fallback,
+            queued_work=queued_work,
         ))
     results.sort(key=lambda r: r.task_id)
     return results
 
 
-def _build_pooled_snapshot(*, git_ops, started_fallback: _StartedFallbackCache) -> list[TaskRuntimeState]:
+def _build_pooled_snapshot(
+    *, git_ops, started_fallback: _StartedFallbackCache, queued_work: QueuedWorkLookup | None,
+) -> list[TaskRuntimeState]:
     """Enumerate durable ``<worktree_base>/.lane-state/*.json`` records —
     pooled (reify, autopilot-video, …) layout where a lane, not a per-task
     worktree dir, is the durable task<->host binding.
@@ -272,12 +290,15 @@ def _build_pooled_snapshot(*, git_ops, started_fallback: _StartedFallbackCache) 
             lane=lane,
             lane_state=lane_state,
             started_fallback=started_fallback,
+            queued_work=queued_work,
         ))
     results.sort(key=lambda r: r.task_id)
     return results
 
 
-def build_task_runtime_snapshot(*, git_ops, event_store=None) -> list[TaskRuntimeState]:
+def build_task_runtime_snapshot(
+    *, git_ops, event_store=None, queued_work: QueuedWorkLookup | None = None,
+) -> list[TaskRuntimeState]:
     """Per-task runtime snapshot for every active task on this host.
 
     Branches on ``git_ops.pool_in_use()`` (the existing pooled-vs-per-task
@@ -292,8 +313,13 @@ def build_task_runtime_snapshot(*, git_ops, event_store=None) -> list[TaskRuntim
     the underlying event set is fetched at most once per call (see that
     class for the efficiency rationale and its run_id-scoping caveat)
     rather than once per task.
+
+    ``queued_work`` (optional) answers each task's facet by its id as a
+    string; without it every entry's ``queued_work`` is ``None``.
     """
     started_fallback = _StartedFallbackCache(event_store)
     if not git_ops.pool_in_use():
-        return _build_non_pooled_snapshot(git_ops=git_ops, started_fallback=started_fallback)
-    return _build_pooled_snapshot(git_ops=git_ops, started_fallback=started_fallback)
+        return _build_non_pooled_snapshot(
+            git_ops=git_ops, started_fallback=started_fallback, queued_work=queued_work,
+        )
+    return _build_pooled_snapshot(git_ops=git_ops, started_fallback=started_fallback, queued_work=queued_work)
