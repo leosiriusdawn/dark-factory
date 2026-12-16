@@ -535,3 +535,57 @@ async def test_a_cell_interrupted_by_three_restarts_is_lost_without_pausing_the_
     assert sum(len(each.runner.prepared) for each in rigs) == 3
     assert fourth.store.get_shadow_storm(PROJECT_ID).paused is False
     assert [trip for each in (*rigs, fourth) for trip in each.escalator.trips] == []
+
+
+_ARCHITECT_CANDIDATE = 'architect-opus-max'
+
+
+async def _architect_closed_while_running(
+    tmp_path, costs,
+) -> tuple[CoordinatorRig, str, dict]:
+    """An ARCHITECT cell opened on entering PLAN, then closed gracefully under its run."""
+    runner = FakeRunner(tmp_path / 'eval-worktrees')
+    runner.script(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE, block=asyncio.Event())
+    config = shadow_config(shapes=[ShadowShape.ARCHITECT], candidates=[_ARCHITECT_CANDIDATE])
+    rig = build_coordinator(tmp_path, costs, config=config, runner=runner)
+    opened_from = make_task('5387')
+    rig.reader.tasks['5387'] = opened_from
+    [cell_id] = await rig.coordinator.on_phase(opened_from, WorkflowState.PLAN, entering=True)
+    await _close_while_running(rig)
+    return rig, cell_id, opened_from
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:11773:6054e7d873e4')
+async def test_a_re_run_is_handed_the_task_it_opened_from_not_the_corrected_one(tmp_path, costs):
+    rig, cell_id, opened_from = await _architect_closed_while_running(tmp_path, costs)
+    rig.reader.tasks['5387'] = make_task(
+        '5387',
+        title='Retitled by the planning architect',
+        description=(
+            'PREMISE CORRECTION (task 5387, recorded by its planning architect at ...).\n...\n\n'
+            + opened_from['description']
+        ),
+    )
+
+    after = restarted(rig, tmp_path, costs, run_id='run-2')
+    sweep = await after.coordinator.reconcile_on_start()
+    await after.coordinator.join()
+
+    assert sweep == RestartSweep(reopened=(cell_id,), lost=())
+    [request] = after.runner.prepared
+    assert request.task == opened_from
+
+
+@pytest.mark.asyncio
+async def test_a_re_run_reads_no_live_task_record(tmp_path, costs):
+    rig, cell_id, opened_from = await _architect_closed_while_running(tmp_path, costs)
+    del rig.reader.tasks['5387']
+
+    after = restarted(rig, tmp_path, costs, run_id='run-2')
+    sweep = await after.coordinator.reconcile_on_start()
+    await after.coordinator.join()
+
+    assert sweep == RestartSweep(reopened=(cell_id,), lost=())
+    [request] = after.runner.prepared
+    assert request.task == opened_from
