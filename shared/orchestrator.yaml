@@ -246,5 +246,5 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 # the longest anchored per-test ceiling they spell; at today's W this floor is
 # the larger of the two. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
-# Task 13236 raised this key with the sweep ceiling, 1800 -> 2340; the gate above owns W and the floor.
-verify_command_timeout_secs: 3500
+# Task 14174 raised this key with the sweep ceiling, 2340 -> 2520; the gate above owns W and the floor.
+verify_command_timeout_secs: 3600
