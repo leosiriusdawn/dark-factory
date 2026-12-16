@@ -1,10 +1,16 @@
-"""The single home for how fused-memory reads its list-shaped YAML registry
-files: safely (a restricted safe loader only) and fast (libyaml when present).
-Every file-level failure surfaces as one typed YamlListFileError, so the
-CONSUMER decides whether a broken registry fails open. Consumed by the curator's
+"""The single home for how fused-memory reads YAML: safely (a restricted safe
+loader only) and fast (libyaml when present). SAFE_YAML_LOADER is that choice.
+
+load_yaml_list_file reads the list-shaped registry files with it, and every
+file-level failure surfaces as one typed YamlListFileError, so the CONSUMER
+decides whether a broken registry fails open. Consumed by the curator's
 registry loaders in fused_memory/middleware/cancelled_premise_blocklist.py,
 fused_memory/middleware/operational_ask_registry.py and
 fused_memory/middleware/recon_code_fix_premise_guard.py.
+
+The config readers load with SAFE_YAML_LOADER directly and keep their own
+error mapping: fused_memory/config/schema.py::YamlSettingsSource._load_base
+(the base config.yaml) and fused_memory/config/overlay.py::_read (the overlay).
 """
 
 from __future__ import annotations
