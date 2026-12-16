@@ -224,9 +224,54 @@ class TestClassification:
         (call,) = _call_named(name)
         assert (call.name, call.mutation_class) == (name, mutation_class)
 
+    @pytest.mark.defect('review:3992:caf91ed45379')
+    @pytest.mark.parametrize(
+        ('name', 'mutation_class'),
+        [
+            ('mcp__fused-memory__commit_planning', 'task_create'),
+            ('mcp__escalation__ensure_main_fix_task', 'task_create'),
+            ('mcp__fused-memory__trigger_reconciliation', 'reconciliation'),
+            ('mcp__fused-memory__replay_dead_letters', 'reconciliation'),
+            ('mcp__fused-memory__update_edge', 'graph_write'),
+            ('mcp__fused-memory__refresh_entity_summary', 'graph_write'),
+            ('mcp__fused-memory__rebuild_candidate_key_index', 'graph_write'),
+            ('mcp__fused-memory__set_task_priority_override', 'task_update'),
+            ('mcp__fused-memory__set_task_claimant', 'task_update'),
+            ('mcp__fused-memory__cancel_ticket', 'ticket_resolve'),
+            ('mcp__escalation__claim_warm_worktree', 'warm_worktree'),
+            ('mcp__escalation__release_warm_worktree', 'warm_worktree'),
+            ('mcp__fused-memory__add_system_record', 'memory_write'),
+            ('mcp__escalation__amend_escalation', 'escalation_annotate'),
+        ],
+    )
+    def test_a_previously_unlisted_mutating_tool_maps_to_its_class(
+        self, name: str, mutation_class: str
+    ) -> None:
+        (call,) = _call_named(name)
+        assert (call.name, call.mutation_class, call.chartered) == (name, mutation_class, False)
+
+    @pytest.mark.defect('review:3992:caf91ed45379')
+    @pytest.mark.parametrize(
+        'name', ['mcp__fused-memory__frobnicate_everything', 'mcp__some-other-server__do_thing']
+    )
+    def test_an_unknown_mcp_tool_is_captured_as_unclassified(self, name: str) -> None:
+        (call,) = _call_named(name)
+        assert (call.name, call.mutation_class, call.chartered) == (name, 'unclassified', False)
+
     @pytest.mark.parametrize(
         'name',
-        ['mcp__fused-memory__get_task', 'mcp__escalation__get_pending_escalations', 'Read', 'Grep'],
+        [
+            'mcp__fused-memory__get_task',
+            'mcp__escalation__get_pending_escalations',
+            'mcp__fused-memory__search',
+            'mcp__fused-memory__get_memory_by_id',
+            'mcp__escalation__merge_status',
+            'mcp__escalation__resolve_escalation_shas',
+            'Read',
+            'Grep',
+            'ToolSearch',
+            'TodoWrite',
+        ],
     )
     def test_a_read_only_tool_is_not_captured(self, name: str) -> None:
         assert _call_named(name) == ()
@@ -525,6 +570,21 @@ class TestCensusCounts:
             ('merge', arc.Phase.POST_RESUME, arc.Outcome.NO_RESULT): 1,
             ('task_status', arc.Phase.POST_RESUME, arc.Outcome.ERROR): 1,
         }
+
+    @pytest.mark.defect('review:3992:caf91ed45379')
+    def test_an_unclassified_post_resume_call_counts_as_a_breach(self, tmp_path: Path) -> None:
+        transcript = Transcript()
+        unknown = 'mcp__fused-memory__frobnicate_everything'
+        _write(tmp_path, transcript, transcript.rotation(
+            transcript.user(CAP_HIT_RESUME_PROMPT, 5),
+            transcript.tool_use('toolu_u', unknown, {'project_id': 'reify'}, 6),
+            transcript.tool_result('toolu_u', '{"status": "ok"}', 7),
+        ))
+        measured = _census(tmp_path)
+        assert measured.by_class[('unclassified', arc.Phase.POST_RESUME, arc.Outcome.OK)] == 1
+        assert measured.breached_rotations == 1
+        (entry,) = measured.roster()
+        assert (entry.tool, entry.mutation_class) == (unknown, 'unclassified')
 
     def test_a_tool_use_id_seen_in_two_files_is_counted_once(self, tmp_path: Path) -> None:
         projects, archive = tmp_path / 'projects', tmp_path / 'archive'
