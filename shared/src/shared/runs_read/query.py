@@ -29,9 +29,10 @@ Stdlib-only at module level: aiosqlite is named only for type checking.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -116,6 +117,19 @@ def parse_producer_timestamp(text: str) -> datetime:
     if parsed.utcoffset() is None:
         raise ValueError(f"a runs.db timestamp must carry its offset (timestamp={text!r})")
     return parsed
+
+
+def task_ids_param(task_ids: Collection[str]) -> str:
+    """*task_ids* as the one JSON-array parameter of ``task_id IN (SELECT value FROM json_each(?))``.
+
+    A bare str is refused: it is a collection of characters, not of ids.
+    """
+    if isinstance(task_ids, str):
+        raise TypeError(
+            f"task_ids must be a collection of task ids, got the str {task_ids!r}; "
+            f"pass [{task_ids!r}] for one task"
+        )
+    return json.dumps([str(task_id) for task_id in task_ids])
 
 
 def _no_requirements() -> Mapping[str, frozenset[str]]:
