@@ -46,9 +46,8 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.attempt_register import AttemptState, AttemptView
 from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger
-from orchestrator.landed_question import LandedAnswer, answer_landed_question
+from orchestrator.landed_question import BuiltOnStart, LandedAnswer, answer_landed_question
 from orchestrator.queued_work_settle import (
-    DispatchedRows,
     LandingRows,
     SettleEntry,
     SettleEntryState,
@@ -57,6 +56,7 @@ from orchestrator.queued_work_settle import (
     recorded_landings,
 )
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.stack_base_builder import BaseOriginUnreadable
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
@@ -215,8 +215,8 @@ class LaterStartScheduler(Protocol):
     ) -> tuple[dict[str, str], Exception | None]: ...
 
 
-class LaterStartRows(DispatchedRows, LandingRows, Protocol):
-    """The event-store rows the landed question reads: the start that built the task, and each edge task's landing."""
+class LaterStartRows(LandingRows, Protocol):
+    """The event-store rows the landed question reads: each edge task's landing."""
 
 
 async def ask_later_start(
@@ -250,11 +250,26 @@ async def ask_later_start(
     if isinstance(edges, Requeue) or not edges:
         return edges if isinstance(edges, Requeue) else Proceed()
     statuses = await _statuses(scheduler, [edge.task for edge in edges])
+    start = await _read_built_on_start(task_id, entry, git_ops=git_ops, run=run)
     answers = [
-        (edge, await _answer(task_id, edge, entry, git_ops=git_ops, scheduler=scheduler, rows=rows, statuses=statuses))
+        (edge, await _answer(task_id, edge, start, git_ops=git_ops, scheduler=scheduler, rows=rows, statuses=statuses))
         for edge in edges
     ]
     return later_start_verdict(answers)
+
+
+async def _read_built_on_start(
+    task_id: str, entry: SettleEntry, *, git_ops: GitOps, run: GitRunner,
+) -> BuiltOnStart | BaseOriginUnreadable:
+    """The start that built *task_id* on its recorded base, read from the base
+    commit; never raises.  *entry* is STACKED, so it names its base."""
+    base = entry.base
+    assert base is not None, f'a stacked entry names its base, got {entry!r}'
+    try:
+        return await built_on_start(run, git_ops.project_root, entry)
+    except Exception as exc:
+        logger.warning('Task %s: reading the start of base %s at a later start raised', task_id, base, exc_info=True)
+        return BaseOriginUnreadable(base, repr(exc))
 
 
 async def _statuses(scheduler: LaterStartScheduler, ids: Sequence[str]) -> Mapping[str, str]:
@@ -273,7 +288,7 @@ async def _statuses(scheduler: LaterStartScheduler, ids: Sequence[str]) -> Mappi
 async def _answer(
     task_id: str,
     edge: BaseEdge,
-    entry: SettleEntry,
+    start: BuiltOnStart | BaseOriginUnreadable,
     *,
     git_ops: GitOps,
     scheduler: LaterStartScheduler,
@@ -283,14 +298,13 @@ async def _answer(
     if rows is None:
         logger.warning('Task %s: no event store, so dependency %s answers unknown at a later start', task_id, edge.task)
         return DependencyAnswer.UNKNOWN
+    if isinstance(start, BaseOriginUnreadable):
+        logger.warning(
+            'Task %s: the start of base %s is unreadable (%s); dependency %s answers unknown',
+            task_id, start.base, start.detail, edge.task,
+        )
+        return DependencyAnswer.UNKNOWN
     try:
-        start = built_on_start(rows, task_id, entry.base)
-        if start is None:
-            logger.warning(
-                'Task %s: no early_start_dispatched row names base %s; dependency %s answers unknown',
-                task_id, entry.base, edge.task,
-            )
-            return DependencyAnswer.UNKNOWN
         landings = recorded_landings(rows, edge.task)
         landed = await answer_landed_question(git_ops, tip=edge.tip, start=start, landings=landings)
     except Exception:

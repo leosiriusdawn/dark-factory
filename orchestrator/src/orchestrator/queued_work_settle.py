@@ -62,7 +62,14 @@ from orchestrator.own_work_replay import (
 )
 from orchestrator.queued_work_launch import first_enqueued_at
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.stack_base_builder import BaseRefusal, BaseRefusalReason, BaseTip, build_base
+from orchestrator.stack_base_builder import (
+    BaseOriginUnreadable,
+    BaseRefusal,
+    BaseRefusalReason,
+    BaseTip,
+    build_base,
+    read_base_origin,
+)
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -114,12 +121,6 @@ class SettleRegister(Protocol):
     def state(self, attempt: AttemptId) -> AttemptState: ...
 
     def resubmitted_since(self, attempt: AttemptId, moment: int) -> bool: ...
-
-
-class DispatchedRows(Protocol):
-    def fetch_events_by_type_all_runs(
-        self, event_type: str | EventType, *, task_id: str | None = None,
-    ) -> list[dict]: ...
 
 
 class LandingRows(Protocol):
@@ -259,23 +260,17 @@ def _epoch(timestamp: object) -> float | None:
         return None
 
 
-def built_on_start(rows: DispatchedRows, task_id: str, base: str | None) -> BuiltOnStart | None:
-    """The start that built *task_id* on *base*: main and the time of its early_start_dispatched row; None when no row names it."""
-    if base is None:
-        return None
-    for row in reversed(rows.fetch_events_by_type_all_runs(EventType.early_start_dispatched, task_id=task_id)):
-        data = row.get('data') or {}
-        if data.get('base') != base:
-            continue
-        at = _epoch(row.get('timestamp'))
-        main = data.get('main')
-        if at is None or not isinstance(main, str):
-            return None
-        try:
-            return BuiltOnStart(main, at)
-        except ValueError:
-            return None
-    return None
+async def built_on_start(run: GitRunner, repo_root: Path, entry: SettleEntry) -> BuiltOnStart | BaseOriginUnreadable:
+    """The start that built the branch on its recorded base, read from the base commit (``stack_base_builder.py::read_base_origin``)."""
+    if entry.state is not SettleEntryState.STACKED or entry.base is None:
+        raise ValueError(f'the start of a {entry.state} settle entry cannot be read: {entry.detail or "no detail"}')
+    origin = await read_base_origin(run, repo_root, entry.base, merges=len(entry.edges))
+    if isinstance(origin, BaseOriginUnreadable):
+        return origin
+    try:
+        return BuiltOnStart(origin.main, origin.built_at)
+    except ValueError as exc:
+        return BaseOriginUnreadable(entry.base, str(exc))
 
 
 def recorded_landings(rows: LandingRows, task_id: str) -> tuple[RecordedLanding, ...]:
@@ -334,7 +329,7 @@ async def answer_edges(
     entry: SettleEntry,
     *,
     git_ops: GitOps,
-    start: BuiltOnStart | None,
+    start: BuiltOnStart | BaseOriginUnreadable,
     landings: LandingRows,
     register: SettleRegister,
     built_on: Sequence[Edge],
@@ -346,7 +341,8 @@ async def answer_edges(
     on main has landed even while its attempt is live (PRD 5.6 step 1).
     *built_on* is the lock table's edges of the settling attempt; *built_at*
     the register moment it was built on them (its claim, or its last
-    re-stack).  No *start* answers every edge UNKNOWN.
+    re-stack).  An unreadable *start* answers every edge UNKNOWN, naming the
+    base and why.
 
     Raises ValueError for an entry that is not STACKED: edges are asked only
     of a stacked entry, so an entry with no edges never reads as "nothing to
@@ -355,9 +351,9 @@ async def answer_edges(
     if entry.state is not SettleEntryState.STACKED:
         raise ValueError(f'the edges of a {entry.state} settle entry cannot be asked: {entry.detail or "no detail"}')
     edges = sorted(entry.edges, key=lambda edge: edge.task)
-    if start is None:
+    if isinstance(start, BaseOriginUnreadable):
         return tuple(
-            EdgeAnswer(edge, EdgeState.UNKNOWN, detail=f'no early_start_dispatched row names base {entry.base}')
+            EdgeAnswer(edge, EdgeState.UNKNOWN, detail=f'the start of base {entry.base} is unreadable: {start.detail}')
             for edge in edges
         )
     attempts = {edge.built_on.task_id: edge.built_on for edge in built_on}
@@ -399,7 +395,7 @@ class SettleScheduler(Protocol):
     async def get_task(self, task_id: str, /) -> dict | None: ...
 
 
-class SettleEvents(DispatchedRows, LandingRows, Protocol):
+class SettleEvents(LandingRows, Protocol):
     def emit(self, event_type: EventType, *, task_id: str | None = ..., data: dict | None = ...) -> Any: ...
 
 
@@ -638,7 +634,6 @@ class QueuedWorkSettle:
         #: The final answers of edges a re-stack left out of the new base because they had landed or
         #: were cut; early_start_settled reports them beside the last round's answers.
         self._left_out_by_restacks: list[EdgeAnswer] = []
-        self._start: BuiltOnStart | None = None
         #: The register moment the task was last built on its edges (a re-stack); None for its claim.
         self._built_at: int | None = None
         self._wall_clock = wall_clock
@@ -662,7 +657,7 @@ class QueuedWorkSettle:
         return attempt
 
     async def _ask(self, built_at: int) -> tuple[EdgeAnswer, ...]:
-        start = self._start or built_on_start(self._events, self._task_id, self._entry.base)
+        start = await built_on_start(self._run, self._git_ops.project_root, self._entry)
         return await answer_edges(
             self._entry,
             git_ops=self._git_ops,
@@ -841,7 +836,6 @@ class QueuedWorkSettle:
         self._restacks += 1
         self._left_out_by_restacks.extend(answer for answer in answers if answer.state in _SETTLED_OUTCOME)
         self._entry = SettleEntry(SettleEntryState.STACKED, built.commit, built.edges)
-        self._start = BuiltOnStart(built.main, now)
         self._scheduler.keep_edges(self._task_id, [answer.attempt for answer in live if answer.attempt is not None])
         built_at = self._built_at = self._register.moment
         if not await self._verify():

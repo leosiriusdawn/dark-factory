@@ -1,7 +1,7 @@
 """Scenes for the settle at merge entry (task 12590; plans/start-on-queued-work-prd.md section 5.6).
 
-Shared by test_queued_work_settle.py and test_workflow_settle_on_queued_work.py,
-because a test file never imports another test file.  Builders and recording
+Shared by the settle's test files and the later start's, because a test file
+never imports another test file.  Builders and recording
 fakes only: nothing here asserts a test's expectation.
 
 The module scene (:func:`build_settle_scene`), oldest first:
@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import functools
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
@@ -39,6 +41,7 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _merge_worker_drive import make_merge_request
+from _orch_helpers import MERGE_RESULT_TIMEOUT
 from _poll_responsive import poll_responsive
 from _queued_work_launch_rig import LaunchRig, build_launch_rig
 from _queued_work_rig import Rig, build_rig, offer, rig_config, running
@@ -48,7 +51,7 @@ from _workflow_helpers import agent_side_artifacts
 from escalation.queue import EscalationQueue
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.attempt_register import AttemptId, AttemptRegister
+from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister
 from orchestrator.branch_stack import BaseEdge, StackBaseLedger, StackTarget
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.config import EarlyStartConfig, OrchestratorConfig
@@ -61,10 +64,17 @@ from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import InFlightMergeRegistry
 from orchestrator.own_work_replay import OwnWorkReplay
+from orchestrator.queued_work_settle import QueuedWorkSettle, SettleEntry, read_settle_entry
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler
 from orchestrator.slot_lease import SlotLease
-from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
+from orchestrator.stack_base_builder import (
+    BaseOrigin,
+    BaseTip,
+    BuiltBase,
+    build_base,
+    read_base_origin,
+)
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
 
@@ -247,6 +257,28 @@ class SettleScene:
         self.register.end(self.attempt(task_id))
 
 
+def _hold_scene_locks(rig: Rig, built_on: Iterable[tuple[str, EdgeKind]], *, origin: AttemptOrigin) -> None:
+    """The scene's register and lock table: each of *built_on* sealed holding its key, then N claimed built on each.
+
+    Each predecessor's attempt has *origin*: a claim, sealed at once, or (after
+    a restart) a recovered request, which starts sealed.
+    """
+    predecessors = tuple(built_on)
+    for task_id, _kind in predecessors:
+        rig.claim(task_id, origin)
+        assert rig.scheduler.lock_table.try_acquire(task_id, [key_of(task_id)]), task_id
+        if origin is AttemptOrigin.CLAIM:
+            rig.seal(task_id)
+    n_keys = [key_of(task_id) for task_id, kind in predecessors if kind is EdgeKind.LOCK]
+    rig.claim(N)
+    n_edges = [
+        edge
+        for kind in (EdgeKind.LOCK, EdgeKind.DEPENDENCY)
+        for edge in rig.edges(N, *(task_id for task_id, edge_kind in predecessors if edge_kind is kind), kind=kind)
+    ]
+    assert rig.scheduler.lock_table.try_acquire(N, [*n_keys, 'n.py'], edges=n_edges), n_edges
+
+
 async def build_settle_scene(
     schedulers: Schedulers,
     tmp_path: Path,
@@ -270,16 +302,8 @@ async def build_settle_scene(
     for order, (task_id, kind) in enumerate(predecessors):
         worktree = await add_worktree(git_ops, task_id, 'main')
         tip = await commit_files(worktree, {own_file(task_id): f'{task_id}\n'}, f'{task_id}: own work')
-        rig.sealed(task_id, key_of(task_id))
         tips.append(BaseTip(BaseEdge(task_id, tip, BaseEdgeKind(kind.value)), float(order)))
-    n_keys = [key_of(task_id) for task_id, kind in predecessors if kind is EdgeKind.LOCK]
-    rig.claim(N)
-    n_edges = [
-        edge
-        for kind in (EdgeKind.LOCK, EdgeKind.DEPENDENCY)
-        for edge in rig.edges(N, *(task_id for task_id, edge_kind in predecessors if edge_kind is kind), kind=kind)
-    ]
-    assert rig.scheduler.lock_table.try_acquire(N, [*n_keys, 'n.py'], edges=n_edges), n_edges
+    _hold_scene_locks(rig, predecessors, origin=AttemptOrigin.CLAIM)
 
     built = await build_base(_run, git_ops.project_root, main='main', tips=tips)
     assert isinstance(built, BuiltBase), built
@@ -300,6 +324,114 @@ async def build_settle_scene(
         git_ops=git_ops, rig=rig, escalations=queue, clock=clock, config=config, base=built.commit,
         main_at_start=built.main, edges=edges, n_worktree=n_worktree,
     )
+
+
+async def restart_settle_scene(
+    scene: SettleScene, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> SettleScene:
+    """*scene* after a restart: a fresh Scheduler over the same repository, event store and escalation dir.
+
+    The register is rebuilt from what the ledger names now: each task an edge
+    of N's recorded base names is a recovered request, sealed and holding its
+    key, and N is claimed built on each.  The returned scene's ``base``,
+    ``edges`` and ``main_at_start`` describe that recorded base, which is not
+    the dispatch-time one when a settle re-stacked N since.
+    """
+    record = await scene.ledger.read(N_BRANCH)
+    assert record.base is not None, record
+    read = await scene.ledger.edges_of(record.base)
+    assert read.edges, read
+    rig = build_rig(
+        schedulers, tmp_path, monkeypatch, config=scene.config, time_source=scene.clock,
+        escalations=tmp_path / 'escalations',
+    )
+    queue = rig.scheduler.escalation_queue
+    assert isinstance(queue, EscalationQueue)
+    recorded = sorted(read.edges, key=lambda edge: edge.task)
+    _hold_scene_locks(
+        rig, [(edge.task, EdgeKind(edge.kind.value)) for edge in recorded], origin=AttemptOrigin.RECOVERED_REQUEST,
+    )
+    origin = await read_base_origin(_run, scene.root, record.base, merges=len(recorded))
+    assert isinstance(origin, BaseOrigin), origin
+    return dataclasses.replace(
+        scene, rig=rig, escalations=queue,
+        base=record.base, main_at_start=origin.main, edges=tuple(recorded),
+    )
+
+
+async def settle_until(condition: Callable[[], bool], *, within_secs: float = MERGE_RESULT_TIMEOUT) -> None:
+    """Real time, not loop turns: each round of the settle runs real git subprocesses."""
+    await poll_responsive(condition, timeout=within_secs, label='the settle reaches the expected point')
+
+
+@dataclass
+class Settling:
+    """One settle of N on the scene, run as a task, with its ports."""
+
+    scene: SettleScene
+    wait: VirtualWait
+    verify: ScriptedVerify = field(default_factory=ScriptedVerify)
+    merger: ScriptedMerger = field(default_factory=ScriptedMerger)
+    windows_left: list[float] = field(default_factory=list)
+    run: Callable[..., Awaitable[tuple[int, str, str]]] = _run
+    #: The entry the settle starts on; today's merge-entry read of the scene when None.
+    entry: SettleEntry | None = None
+    #: The settle's entry reader; the scene's ledger, read for a marked N, when None.
+    read_entry: Callable[[], Awaitable[SettleEntry]] | None = None
+    #: The settle; built by the first start().
+    settle: QueuedWorkSettle | None = None
+    task: asyncio.Task | None = None
+
+    async def _leave_window(self) -> None:
+        self.windows_left.append(self.scene.clock.now)
+
+    async def start(self) -> None:
+        """Run the settle as a task; a later call runs the SAME settle again.
+
+        That is the workflow's way back:
+        orchestrator/src/orchestrator/workflow.py::TaskWorkflow._run_settle
+        keeps its settle across merge entries, so a merge entry after a VerifyRed calls run() again
+        on the instance that answered it.
+        """
+        if self.settle is None:
+            self.settle = await self._build()
+        self.task = asyncio.create_task(self.settle.run())
+
+    async def _build(self) -> QueuedWorkSettle:
+        entry = self.entry if self.entry is not None else await read_settle_entry(
+            self.scene.ledger, N_BRANCH, marked=False,
+        )
+        read_entry = self.read_entry or functools.partial(
+            read_settle_entry, self.scene.ledger, N_BRANCH, marked=True,
+        )
+        return QueuedWorkSettle(
+            N,
+            entry,
+            read_entry=read_entry,
+            worktree=self.scene.n_worktree,
+            git_ops=self.scene.git_ops,
+            run=self.run,
+            scheduler=self.scene.rig.scheduler,
+            events=self.scene.store,
+            escalations=self.scene.escalations,
+            config=self.scene.config,
+            verify=self.verify,
+            merger=self.merger,
+            wait=self.wait,
+            leave_pre_enqueue_window=self._leave_window,
+            monotonic=self.scene.clock,
+        )
+
+    async def waits(self, count: int) -> None:
+        """Until the settle has begun its *count*-th wait (it is waiting now); counted across runs."""
+        await settle_until(lambda: len(self.wait.timeouts) >= count and self.wait.waiting.is_set())
+        assert len(self.wait.timeouts) == count, self.wait.timeouts
+
+    async def stop(self) -> None:
+        assert self.task is not None
+        self.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await self.task
 
 
 # --- the boundary scene -----------------------------------------------------
@@ -700,6 +832,7 @@ __all__ = [
     'ScriptedTaskVerify',
     'ScriptedVerify',
     'SettleScene',
+    'Settling',
     'VirtualClock',
     'VirtualWait',
     'boundary_scene',
@@ -708,4 +841,6 @@ __all__ = [
     'install_resolving_steward',
     'key_of',
     'own_file',
+    'restart_settle_scene',
+    'settle_until',
 ]
