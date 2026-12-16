@@ -802,12 +802,13 @@ the one apply path since task 6667. It sets only
 `merge_verify_workspace`, `merge_verify_breadth`, the three verify
 commands (see below), the module set (the task-4536 `_module_configs`
 overwrite), the task-7465 keys `scope_cargo` and
-`git.merge_config_only_full_gate_globs`, and
+`git.merge_config_only_full_gate_globs`, the merge-role `verify_cache`
+mode (set only when the spec ships a cache view), and
 `verify_cold_preprovision_command`: a non-empty dispatcher value replaces
 this file's, an empty one leaves this file's in force. It also merges
 `verify_env` (see below). Every other verify-behaviour key comes from
-**this file** and is genuinely load-bearing: `project_root`, the `git.*`
-block, `verify_env`, and the full timeout/concurrency/admission/cgroup
+**this file** and is genuinely load-bearing: `project_root`, the rest of
+the `git.*` block, `verify_env`, and the full timeout/concurrency/admission/cgroup
 surface — `verify_command_timeout_secs`, `verify_cold_command_timeout_secs`,
 `merge_verify_cold_command_timeout_secs`, `verify_timeout_retries`,
 `concurrent_verify`, `max_concurrent_module_verifies`, the
