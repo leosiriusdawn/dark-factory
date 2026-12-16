@@ -14,7 +14,7 @@ import os
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
@@ -321,7 +321,6 @@ from orchestrator.slot_exception_backstop import (
 )
 from orchestrator.slot_lease import (
     SlotLease,
-    SuspendedTask,
     culprit,
     suspended_slot_tasks,
     wedged_slot_escalation,
@@ -401,6 +400,15 @@ from orchestrator.workflow import (
     WorkflowMetrics,
     WorkflowOutcome,
     build_workflow,
+)
+from orchestrator.workflow_eviction import (
+    EvictionCause,
+    EvictionRefusal,
+    EvictionResult,
+    EvictionStage,
+    EvictionTarget,
+    evicted_slot_escalation,
+    wedged_l1_due,
 )
 from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON
 from orchestrator.worktree_identity import identities_match, read_worktree_title
@@ -15733,7 +15741,15 @@ class Harness:
                 task_id=task_id,
                 data={'status': status, 'polls': polls, 'modules': modules},
             )
-        self._file_slot_wedged_l1(task_id, status, polls, modules, stuck)
+        self._file_slot_wedged_l1(task_id, lambda escalation_id: wedged_slot_escalation(
+            escalation_id=escalation_id,
+            task_id=task_id,
+            status=status,
+            polls=polls,
+            modules=modules,
+            stuck=stuck,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        ))
 
     async def _force_release_slot(self, task_id: str, *, requeued: bool) -> tuple[str, ...] | None:
         """Release a live slot's locks, permit and warm lane without its coroutine ending; its sorted modules, or None.
@@ -15804,29 +15820,125 @@ class Harness:
             self._force_released_slots = tasks
         return tasks
 
-    def _file_slot_wedged_l1(
-        self, task_id: str, status: str, polls: int, modules: list[str],
-        stuck: tuple[SuspendedTask, ...],
-    ) -> None:
+    def _file_slot_wedged_l1(self, task_id: str, build: Callable[[str], Escalation]) -> None:
+        """File the ``workflow_slot_wedged`` L1 *build* makes from a minted id, unless one is open for *task_id*.
+
+        Both producers file through here: the terminal-status watcher's
+        force-release and :meth:`evict_workflow`.
+        """
         queue = self._escalation_queue
         if queue is None:
             return
         try:
             if queue.has_open_l1(task_id, category=EscalationCategory.WORKFLOW_SLOT_WEDGED):
                 return
-            queue.submit(wedged_slot_escalation(
-                escalation_id=queue.make_id(task_id),
-                task_id=task_id,
-                status=status,
-                polls=polls,
-                modules=modules,
-                stuck=stuck,
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            ))
+            queue.submit(build(queue.make_id(task_id)))
         except Exception:
             logger.exception(
                 'Task %s: filing the %s L1 failed; the slot is released regardless',
                 task_id, EscalationCategory.WORKFLOW_SLOT_WEDGED,
+            )
+
+    async def evict_workflow(
+        self,
+        task_id: str,
+        *,
+        target: EvictionTarget,
+        cause: EvictionCause,
+        idle_secs: float | None = None,
+        reason: str | None = None,
+    ) -> EvictionResult:
+        """Release-and-retry a live in-progress workflow without a restart (task 5153).
+
+        Writes *target* first, then clears the slot: a soft cancel, after
+        ``idle_workflow_reaper.soft_cancel_grace_secs`` a hard cancel stamped
+        with *cause*, after ``hard_cancel_grace_secs`` a force-release
+        (:meth:`_force_release_slot`). The harness owns the row throughout
+        (:meth:`_owning_task_row`). Never writes a terminal status; refuses
+        unless a live slot is registered and the row reads 'in-progress'.
+        Vocabulary: ``orchestrator/src/orchestrator/workflow_eviction.py``.
+        """
+        slot_task = self._live_slot_task(task_id)
+        if slot_task is None:
+            return EvictionResult.refused(task_id, EvictionRefusal.NO_LIVE_WORKFLOW)
+        observed = await self.scheduler.get_status(task_id)
+        if observed != TaskStatus.IN_PROGRESS:
+            return EvictionResult.refused(
+                task_id, EvictionRefusal.STATUS_NOT_IN_PROGRESS, observed_status=observed,
+            )
+        if self._live_slot_task(task_id) is not slot_task:
+            return EvictionResult.refused(task_id, EvictionRefusal.NO_LIVE_WORKFLOW)
+        modules = tuple(sorted(self._modules_locked_by(task_id)))
+        stuck = suspended_slot_tasks(slot_task)
+        with self._owning_task_row(task_id):
+            try:
+                await self.scheduler.set_task_status(task_id, TaskStatus(target.value))
+            except SetTaskStatusRejected as rejected:
+                logger.warning('evict_workflow: task %s → %s rejected: %s', task_id, target, rejected)
+                return EvictionResult.refused(
+                    task_id, EvictionRefusal.STATUS_WRITE_REJECTED, observed_status=observed,
+                )
+            cleared_by = await self._clear_evicted_slot(
+                task_id, slot_task, cause=cause, requeued=target is EvictionTarget.RETRY,
+            )
+        result = EvictionResult(
+            task_id=task_id, evicted=True, target=target, cause=cause, cleared_by=cleared_by,
+            modules=modules, refusal=None, observed_status=observed, stuck=stuck,
+        )
+        self._record_eviction(result, idle_secs=idle_secs, reason=reason)
+        if wedged_l1_due(result):
+            self._file_slot_wedged_l1(task_id, lambda escalation_id: evicted_slot_escalation(
+                escalation_id=escalation_id, result=result, cause=cause, idle_secs=idle_secs,
+                filing_claimant_run_id=self._filing_claimant_run_id,
+            ))
+        return result
+
+    def _live_slot_task(self, task_id: str) -> asyncio.Task | None:
+        """*task_id*'s registered, not-done slot task when its workflow is active; else None."""
+        slot_task = self._workflow_slot_tasks.get(task_id)
+        if not self.is_workflow_active(task_id) or slot_task is None or slot_task.done():
+            return None
+        return slot_task
+
+    async def _clear_evicted_slot(
+        self, task_id: str, slot_task: asyncio.Task, *, cause: EvictionCause, requeued: bool,
+    ) -> EvictionStage:
+        """Soft-cancel, then hard-cancel, then force-release *slot_task*, each after its grace; the stage that ended it."""
+        settings = self.config.idle_workflow_reaper
+        self.cancel_workflow(task_id)
+        await asyncio.wait({slot_task}, timeout=settings.soft_cancel_grace_secs)
+        if slot_task.done():
+            return EvictionStage.SOFT
+        self.hard_cancel_workflow(task_id, reason=cause.value)
+        await asyncio.wait({slot_task}, timeout=settings.hard_cancel_grace_secs)
+        if slot_task.done():
+            return EvictionStage.HARD
+        await self._force_release_slot(task_id, requeued=requeued)
+        return EvictionStage.FORCED
+
+    def _record_eviction(self, result: EvictionResult, *, idle_secs: float | None, reason: str | None) -> None:
+        """Log the eviction (ERROR when forced) and emit ``workflow_idle_evicted``."""
+        level = logging.ERROR if result.cleared_by is EvictionStage.FORCED else logging.WARNING
+        logger.log(
+            level,
+            'evict_workflow (%s): task %s written %s; slot cleared by the %s stage, '
+            'module locks %s released. Held by %s',
+            result.cause, result.task_id, result.target, result.cleared_by,
+            list(result.modules), result.culprit,
+        )
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.workflow_idle_evicted,
+                task_id=result.task_id,
+                data={
+                    'cause': str(result.cause),
+                    'target': str(result.target),
+                    'cleared_by': str(result.cleared_by),
+                    'modules': list(result.modules),
+                    'culprit': result.culprit,
+                    'idle_secs': idle_secs,
+                    'reason': reason,
+                },
             )
 
     def hard_cancel_workflow(
@@ -15863,6 +15975,9 @@ class Harness:
           (restart / park / abandon).
         - ``SHUTDOWN_DRAIN_CANCEL_REASON`` (``'shutdown_drain'``) —
           ``run()``'s finally drained the slot.
+        - ``'idle_eviction'`` / ``'operator_eviction'`` — :meth:`evict_workflow`
+          (task 5153), the values of
+          ``orchestrator/src/orchestrator/workflow_eviction.py::EvictionCause``.
         - ``'cancelled_unattributed'``  — the honest residue.  A NEW cancel
           source that does not register itself here lands in this bucket; that
           is a signal to add a member above, never something to guess about.
@@ -17839,6 +17954,32 @@ class Harness:
             spawn=self._spawn_background,
         )
 
+    def _stamp_row_owner(self, task_id: str) -> None:
+        """Count one more harness owner of *task_id*'s row (``_action_teardown_tasks``)."""
+        self._action_teardown_tasks[task_id] += 1
+
+    def _unstamp_row_owner(self, task_id: str) -> None:
+        """Drop one harness owner of *task_id*'s row, deleting the key at zero so membership reads False."""
+        self._action_teardown_tasks[task_id] -= 1
+        if self._action_teardown_tasks[task_id] <= 0:
+            del self._action_teardown_tasks[task_id]
+
+    @contextlib.contextmanager
+    def _owning_task_row(self, task_id: str) -> Iterator[None]:
+        """While held, the harness owns *task_id*'s row.
+
+        The workflow's racing 'blocked' writes are absorbed
+        (``Scheduler.blocked_writes_suppressed``) and its run()-exit contract
+        goes unjudged (``TaskWorkflow._action_teardown_owns_row``). The owners
+        are the Table-B teardown (:meth:`_action_teardown_and_set_status`) and
+        workflow eviction (:meth:`evict_workflow`).
+        """
+        self._stamp_row_owner(task_id)
+        try:
+            yield
+        finally:
+            self._unstamp_row_owner(task_id)
+
     async def _action_teardown_and_set_status(
         self,
         task_id: str,
@@ -17973,7 +18114,7 @@ class Harness:
         # the workflow write) would also suppress park's own write → silent no-op.
         _should_stamp = status != TaskStatus.BLOCKED
         if _should_stamp:
-            self._action_teardown_tasks[task_id] += 1
+            self._stamp_row_owner(task_id)
         try:
             try:
                 await self.scheduler.set_task_status(
@@ -18063,9 +18204,7 @@ class Harness:
                 # and a re-dispatched (restart→pending) workflow can write 'blocked'
                 # legitimately in its next incarnation.
                 # (Sync and first, so an await below can never skip it.)
-                self._action_teardown_tasks[task_id] -= 1
-                if self._action_teardown_tasks[task_id] <= 0:
-                    del self._action_teardown_tasks[task_id]
+                self._unstamp_row_owner(task_id)
             # Second, idempotent stamp clear — closes the mirror race the
             # pre-status ordering opens (task 3024 amendment).  Between the first
             # clear and the kill, the still-live workflow can perform any metadata

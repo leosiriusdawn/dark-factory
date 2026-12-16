@@ -1290,6 +1290,14 @@ class EventType(StrEnum):
     # task_id is ALSO a first-class column on both.
     workflow_cleanup_abandoned = 'workflow_cleanup_abandoned'
     workflow_slot_force_released = 'workflow_slot_force_released'
+    # workflow_idle_evicted — harness.py::Harness.evict_workflow (task 5153)
+    #   released and re-pended a live in-progress workflow without a restart:
+    #   the idle-workflow reaper or the operator's evict_workflow tool.  Payload
+    #   {cause, target, cleared_by, modules, culprit, idle_secs, reason}: the
+    #   EvictionCause, the status written, the stage that cleared the slot, the
+    #   modules held, the await that held it, the measured silence (None for an
+    #   operator) and the operator's reason (None for the reaper).
+    workflow_idle_evicted = 'workflow_idle_evicted'
 
     # Task-verify admission gate (task 5628; plans/verify-admission-fifo-prd.md).
     # Every payload carries `order`, so before/after a policy flip is read from

@@ -105,6 +105,7 @@ class _Rig:
         self.slots: list[asyncio.Task] = []
         self.order: list[str] = []
         self.status_writes: list[str] = []
+        self.release_lane = AsyncMock(return_value=True)
 
     async def launch(self, body: Callable[[_Workflow], Any]) -> tuple[asyncio.Task, asyncio.Semaphore, _Workflow]:
         """Dispatch a slot for TID holding module 'lib', and return once its workflow is parked."""
@@ -170,7 +171,7 @@ def _make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Rig:
 
     monkeypatch.setattr(scheduler, 'get_status', AsyncMock(return_value='in-progress'))
     monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock(side_effect=_set_task_status))
-    monkeypatch.setattr(harness.git_ops, 'release_lane_for_terminal_task', AsyncMock(return_value=True))
+    monkeypatch.setattr(harness.git_ops, 'release_lane_for_terminal_task', rig.release_lane)
     return rig
 
 
@@ -255,7 +256,7 @@ async def test_a_slot_ignoring_every_cancel_is_force_released_with_one_wedged_l1
             assert not rig.scheduler.lock_table.is_held(TID)
             assert await _value_is_exactly_one(sem)
             assert not rig.harness.is_workflow_active(TID)
-            rig.harness.git_ops.release_lane_for_terminal_task.assert_awaited_once_with(TID)
+            rig.release_lane.assert_awaited_once_with(TID)
             [l1] = rig.wedged_l1s()
             assert l1.level == 1
             assert l1.detail.startswith('Culprit: ')
