@@ -533,8 +533,9 @@ def _inject_plan_tools_mcp(
     guaranteed-present interpreter with the ``orchestrator`` package importable.
 
     Defense-in-depth composition:
-    - Task 1771: ``apply_mcp_startup_env`` injects ``MCP_TIMEOUT=30000`` so any
-      residual slow start is bounded rather than hanging to the 1200s wall.
+    - Task 1771: ``apply_mcp_startup_env`` injects the default ``MCP_TIMEOUT``
+      (``orchestrator/src/orchestrator/mcp_connect_limit.py::DEFAULT_MCP_CONNECT_LIMIT_MS``)
+      so any residual slow start is bounded rather than hanging to the wall.
     - Task 1775: the ``uv --no-sync --frozen`` fallback is retained in
       ``plan_tools_mcp_server`` for callers that cannot supply an interpreter.
     - Task 1776 (this): ``python_executable=sys.executable`` eliminates ``uv``

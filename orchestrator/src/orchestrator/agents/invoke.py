@@ -57,7 +57,7 @@ from orchestrator.agents.zcode_backend import (
 )
 
 # MCP startup-timeout injection (bounded drop-on-fail for all projects)
-from orchestrator.mcp_lifecycle import apply_mcp_startup_env
+from orchestrator.mcp_connect_limit import apply_mcp_startup_env
 
 logger = logging.getLogger(__name__)
 
