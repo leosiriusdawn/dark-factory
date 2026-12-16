@@ -210,6 +210,9 @@ class TestClassification:
             ('mcp__fused-memory__add_memory', 'memory_write'),
             ('mcp__fused-memory__update_task', 'task_update'),
             ('mcp__escalation__resolve_issue', 'escalation_resolve'),
+            ('mcp__escalation__release_workflow', 'workflow_release'),
+            ('mcp__fused-memory__unhalt_reconciliation', 'scheduler'),
+            ('Edit', 'file_edit'),
         ],
     )
     def test_a_mutating_tool_maps_to_its_class(self, name: str, mutation_class: str) -> None:

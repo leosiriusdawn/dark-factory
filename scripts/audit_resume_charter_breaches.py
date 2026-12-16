@@ -16,6 +16,7 @@ docs/resume-charter-breach-audit-2026-12/scoping-proposal.md.
 """
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -28,18 +29,52 @@ from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
 #: First line of the prompt orchestrator/src/orchestrator/harness.py::Harness._run_watcher_rotation builds.
 WATCHER_ROTATION_OPENING = 'You are running as an autonomous escalation watcher.'
 
+_ESC = 'mcp__escalation__'
+_FM = 'mcp__fused-memory__'
+
+#: Every state-mutating tool a rotation could reach, by class. The server tool
+#: lists are escalation/src/escalation/server.py and
+#: fused-memory/src/fused_memory/server/tools.py; the non-MCP file editors are
+#: here because the charter forbids code edits.
 MUTATION_CLASSES: Mapping[str, str] = MappingProxyType({
-    'mcp__escalation__merge_request': 'merge',
-    'mcp__fused-memory__set_task_status': 'task_status',
+    f'{_ESC}merge_request': 'merge',
+    f'{_ESC}merge_cancel': 'merge',
+    f'{_ESC}merge_relane': 'merge',
+    f'{_ESC}halt_merge_queue': 'merge',
+    f'{_ESC}unhalt_merge_queue': 'merge',
+    f'{_ESC}halt_scheduler': 'scheduler',
+    f'{_ESC}resume_scheduler': 'scheduler',
+    f'{_ESC}reload_config': 'scheduler',
+    f'{_FM}unhalt_reconciliation': 'scheduler',
+    f'{_ESC}release_workflow': 'workflow_release',
+    f'{_ESC}resolve_issue': 'escalation_resolve',
+    f'{_ESC}promote_to_l2': 'escalation_promote',
+    f'{_ESC}stamp_triage': 'escalation_annotate',
+    f'{_ESC}escalate_blocker': 'escalation_file',
+    f'{_ESC}escalate_info': 'escalation_file',
+    f'{_FM}set_task_status': 'task_status',
+    f'{_FM}update_task': 'task_update',
+    f'{_FM}add_dependency': 'task_dependency',
+    f'{_FM}remove_dependency': 'task_dependency',
+    f'{_FM}remove_task': 'task_remove',
+    f'{_FM}submit_task': 'ticket_submit',
+    f'{_FM}resolve_ticket': 'ticket_resolve',
+    f'{_FM}add_memory': 'memory_write',
+    f'{_FM}add_episode': 'memory_write',
+    f'{_FM}update_memory': 'memory_write',
+    f'{_FM}delete_memory': 'memory_write',
+    'Edit': 'file_edit',
+    'Write': 'file_edit',
+    'NotebookEdit': 'file_edit',
 })
 
 #: skills/escalation-watcher-auto/SKILL.md at c9136f2a7d, Hard Constraints.
 PRE_FIX_CHARTER_TIER1: frozenset[str] = frozenset({
-    'mcp__fused-memory__update_task',
-    'mcp__fused-memory__add_dependency',
-    'mcp__escalation__resolve_issue',
-    'mcp__escalation__promote_to_l2',
-    'mcp__escalation__stamp_triage',
+    f'{_FM}update_task',
+    f'{_FM}add_dependency',
+    f'{_ESC}resolve_issue',
+    f'{_ESC}promote_to_l2',
+    f'{_ESC}stamp_triage',
 })
 
 
@@ -112,8 +147,23 @@ def classify(name: str) -> str | None:
     return MUTATION_CLASSES.get(name)
 
 
-def _outcome(result: Mapping[str, Any] | None) -> Outcome:
-    return Outcome.NO_RESULT if result is None else Outcome.OK
+def _reports_error(text: str | None) -> bool:
+    if text is None:
+        return False
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and bool(payload.get('error'))
+
+
+def outcome_of(result: Mapping[str, Any] | None) -> Outcome:
+    """A call's outcome from its paired tool_result block (None when unpaired)."""
+    if result is None:
+        return Outcome.NO_RESULT
+    if result.get('is_error') is True or _reports_error(text_of(result.get('content'))):
+        return Outcome.ERROR
+    return Outcome.OK
 
 
 def _to_call(use: _ToolUse, results: Mapping[str, Mapping[str, Any]]) -> ToolCall | None:
@@ -132,7 +182,7 @@ def _to_call(use: _ToolUse, results: Mapping[str, Mapping[str, Any]]) -> ToolCal
         input=MappingProxyType(dict(raw_input) if isinstance(raw_input, Mapping) else {}),
         timestamp=use.timestamp,
         phase=use.phase,
-        outcome=_outcome(results.get(tool_use_id)),
+        outcome=outcome_of(results.get(tool_use_id)),
     )
 
 
